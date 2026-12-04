@@ -102,8 +102,15 @@ run_opencode() {
   fi
   # Transient provider failures (upstream 5xx, overload, rate limit): resume the
   # same session after a pause instead of burning a review round.
-  local upstream_re='upstream_error|Upstream request failed|overloaded|rate.?limit|"statusCode":5[0-9][0-9]|ECONNRESET|socket hang up'
-  if [[ $rc -ne 0 ]] && grep -Eq "$upstream_re" "$out" "$rd/run-$n.stderr" 2>/dev/null \
+  # Match only real error events / stderr, never task text that mentions these words.
+  local upstream_re='upstream_error|Upstream request failed|overloaded|rate.?limit|too many requests|statusCode.?:5[0-9][0-9]|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up|fetch failed|network'
+  local errors
+  errors="$(python3 -c 'import json,sys
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try: ev = json.loads(line)
+    except ValueError: continue
+    if ev.get("type") == "error": print(json.dumps(ev.get("error", {})))' "$out" 2>/dev/null; tail -n 20 "$rd/run-$n.stderr" 2>/dev/null)"
+  if [[ $rc -ne 0 ]] && grep -Eiq "$upstream_re" <<<"$errors" \
      && [[ "${OC_UPSTREAM_RETRY:-0}" -lt 4 && -s "$rd/session" ]]; then
     local k=$(( ${OC_UPSTREAM_RETRY:-0} + 1 ))
     log "provider lỗi tạm thời (lần $k) — chờ $(( k * 30 ))s rồi tiếp tục cùng session"
