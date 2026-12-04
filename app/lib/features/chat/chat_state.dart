@@ -1,4 +1,5 @@
 import '../../core/opencode/chat_models.dart';
+import '../progress/progress_state.dart';
 
 typedef ChatKey = ({String serverId, String sessionId});
 
@@ -9,6 +10,7 @@ class ChatState {
     List<ChatRequest> requests = const [],
     Map<String, String> replying = const {},
     List<Map<String, dynamic>> todos = const [],
+    List<ProgressEntry> progressEntries = const [],
     this.status = 'idle',
     this.statusMessage,
     this.loading = false,
@@ -21,7 +23,8 @@ class ChatState {
   }) : messages = List.unmodifiable(messages),
        requests = List.unmodifiable(requests),
        replying = Map.unmodifiable(replying),
-       todos = List.unmodifiable(todos);
+       todos = List.unmodifiable(todos),
+       progressEntries = List.unmodifiable(progressEntries);
 
   final String sessionId;
   final List<ChatMessage> messages;
@@ -29,6 +32,9 @@ class ChatState {
   final List<ChatRequest> requests;
   final Map<String, String> replying;
   final List<Map<String, dynamic>> todos;
+  final List<ProgressEntry> progressEntries;
+  ProgressSnapshot get progress => ProgressSnapshot.fromJson(todos);
+  List<Object> get timeline => progressTimeline(messages, progressEntries);
   final String status;
   final String? statusMessage;
   final bool loading;
@@ -50,6 +56,7 @@ class ChatState {
     List<ChatRequest>? requests,
     Map<String, String>? replying,
     List<Map<String, dynamic>>? todos,
+    List<ProgressEntry>? progressEntries,
     String? status,
     String? statusMessage,
     bool? loading,
@@ -68,6 +75,7 @@ class ChatState {
     requests: requests ?? this.requests,
     replying: replying ?? this.replying,
     todos: todos ?? this.todos,
+    progressEntries: progressEntries ?? this.progressEntries,
     status: status ?? this.status,
     statusMessage: clearStatusMessage
         ? null

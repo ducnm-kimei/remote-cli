@@ -1,4 +1,5 @@
 import 'models.dart';
+import 'todo.dart';
 
 class OpencodeEvent {
   const OpencodeEvent({
@@ -12,6 +13,11 @@ class OpencodeEvent {
   final String? directory;
   final Map<String, dynamic> properties;
   final DateTime? receivedAt;
+
+  List<OpencodeTodo>? get todos =>
+      type == 'todo.updated' && properties['todos'] is List
+      ? OpencodeTodo.parse(properties['todos'])
+      : null;
 
   String? get sessionID =>
       jsonString(properties['sessionID']) ??

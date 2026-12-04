@@ -8,6 +8,7 @@ import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../lanes/lanes_controller.dart';
 import '../handoff/handoff_controller.dart';
+import '../progress/progress_prompt.dart';
 import 'chat_reducer.dart';
 import 'chat_state.dart';
 
@@ -184,6 +185,7 @@ class ChatController extends Notifier<ChatState> {
           client.permissionRequests(directory: _directory),
           client.questionRequests(directory: _directory),
           client.sessionStatus(directory: _directory),
+          client.todos(key.sessionId, directory: _directory),
         ]);
         if (!_current(generation)) return;
         final history = results[0] as List<ChatMessage>;
@@ -215,6 +217,9 @@ class ChatController extends Notifier<ChatState> {
               if (pending.any((r) => r.id == entry.key)) entry.key: entry.value,
           },
           status: status?.type ?? 'idle',
+          todos: (results[4] as List<OpencodeTodo>)
+              .map((todo) => todo.toJson())
+              .toList(),
           statusMessage: status?.message,
           clearStatusMessage: status?.message == null,
           loading: false,
@@ -361,6 +366,8 @@ class ChatController extends Notifier<ChatState> {
     final generation = _generation;
     _delivery(message.info.id, MessageDelivery.sending);
     try {
+      final system = await ref.read(progressPromptProvider.future);
+      if (!_current(generation) || !state.connected) return false;
       await client.promptAsync(
         key.sessionId,
         directory: _directory,
@@ -368,6 +375,7 @@ class ChatController extends Notifier<ChatState> {
         messageId: message.info.id,
         model: message.info.model,
         agent: message.info.agent,
+        system: system,
       );
       if (_current(generation)) {
         _delivery(message.info.id, MessageDelivery.accepted);

@@ -1,4 +1,5 @@
 import '../../core/opencode/models.dart';
+import '../../core/opencode/todo.dart';
 
 enum LaneStatus { idle, busy, error }
 
@@ -16,6 +17,7 @@ class Lane {
     this.busySince,
     this.archivedAt,
     this.activity,
+    this.todos = const [],
   });
 
   final String id;
@@ -30,6 +32,7 @@ class Lane {
   final DateTime? busySince;
   final DateTime? archivedAt;
   final String? activity;
+  final List<OpencodeTodo> todos;
 
   bool get needsAttention => pendingPermission > 0 || pendingQuestion > 0;
 
@@ -47,6 +50,8 @@ class Lane {
     DateTime? archivedAt,
     bool restore = false,
     String? activity,
+    bool clearActivity = false,
+    List<OpencodeTodo>? todos,
   }) => Lane(
     id: id,
     title: title ?? this.title,
@@ -59,7 +64,8 @@ class Lane {
     lastError: clearError ? null : lastError ?? this.lastError,
     busySince: busySince ?? this.busySince,
     archivedAt: restore ? null : archivedAt ?? this.archivedAt,
-    activity: activity ?? this.activity,
+    activity: clearActivity ? null : activity ?? this.activity,
+    todos: todos ?? this.todos,
   );
 }
 

@@ -213,6 +213,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ),
           for (final entry in const {
             NotificationKind.idle: 'Agent xong việc',
+            NotificationKind.progress: 'Tiến độ từng bước',
             NotificationKind.created: 'Lane mới',
             NotificationKind.error: 'Lỗi',
             NotificationKind.handoff: 'Tóm tắt và chuyển lane',
@@ -224,6 +225,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               (enabled) =>
                   controller.setKind(entry.key, enabled, serverId: selected),
             ),
+        ],
+      ),
+      GroupedSection(
+        title: 'Tiến độ của agent',
+        footer: const Text(
+          'Nhắc agent lập checklist cho yêu cầu có từ 2 bước. Tiến độ cập nhật trong chat và thông báo không có âm thanh.',
+        ),
+        children: [
+          _switch(
+            'agent-step-progress',
+            'Agent báo tiến độ từng bước',
+            settings.agentStepProgress,
+            controller.setAgentStepProgress,
+          ),
         ],
       ),
       GroupedSection(

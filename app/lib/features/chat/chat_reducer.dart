@@ -1,6 +1,7 @@
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_event.dart';
+import '../progress/progress_state.dart';
 import 'chat_state.dart';
 
 ChatState apply(ChatState state, OpencodeEvent event) {
@@ -90,6 +91,10 @@ ChatState apply(ChatState state, OpencodeEvent event) {
     case 'session.status':
       final status = jsonObject(properties['status']);
       return state.copyWith(
+        todos:
+            status['type'] == 'busy' && !state.busy && state.progress.isComplete
+            ? []
+            : null,
         status: jsonString(status['type']) ?? 'idle',
         statusMessage: jsonString(status['message']),
         clearStatusMessage: status['message'] == null,
@@ -103,7 +108,30 @@ ChatState apply(ChatState state, OpencodeEvent event) {
         sessionError: opencodeError(properties['error']) ?? 'Agent gặp lỗi.',
       );
     case 'todo.updated':
-      return state.copyWith(todos: jsonObjects(properties['todos']));
+      final todos = event.todos;
+      if (todos == null) return state;
+      final change = ProgressChange.between(
+        state.progress,
+        ProgressSnapshot(todos),
+      );
+      final entries = [
+        ...state.progressEntries,
+        if (change.reportable)
+          ProgressEntry(
+            text: change.line,
+            at:
+                event.receivedAt ??
+                state.messages.lastOrNull?.info.createdAt ??
+                DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          ),
+      ];
+      return state.copyWith(
+        todos: todos.map((todo) => todo.toJson()).toList(),
+        progressEntries: entries.length > 100
+            ? entries.sublist(entries.length - 100)
+            : entries,
+        revision: state.revision + (change.reportable ? 1 : 0),
+      );
     default:
       return state;
   }
@@ -161,6 +189,7 @@ ChatState replaySnapshot(
   var live = before;
   for (final event in events) {
     live = apply(live, event);
+    if (event.type == 'todo.updated') continue;
     if (event.type == 'message.updated') {
       final info = MessageInfo.fromJson(jsonObject(event.properties['info']));
       final existing = snapshot.messages
@@ -224,5 +253,12 @@ ChatState replaySnapshot(
     }
     snapshot = apply(snapshot, event);
   }
-  return snapshot;
+  // These entries were already added on arrival. Preserve their order and avoid
+  // generating a second line while replaying the snapshot's buffered events.
+  return snapshot.copyWith(
+    todos: events.any((event) => event.todos != null)
+        ? live.todos
+        : snapshot.todos,
+    progressEntries: live.progressEntries,
+  );
 }

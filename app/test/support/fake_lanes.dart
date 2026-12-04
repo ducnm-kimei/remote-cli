@@ -15,6 +15,8 @@ class FakeLaneClient extends OpencodeClient {
   Map<String, OpencodeSessionStatus> statuses = {};
   List<PendingRequest> permissions = [];
   List<PendingRequest> questions = [];
+  Map<String, List<OpencodeTodo>> todoLists = {};
+  final todoRequests = <({String sessionId, String directory})>[];
   final statusDirectories = <String?>[];
   final permissionDirectories = <String?>[];
   final questionDirectories = <String?>[];
@@ -55,6 +57,15 @@ class FakeLaneClient extends OpencodeClient {
   }) async {
     statusDirectories.add(directory);
     return statuses;
+  }
+
+  @override
+  Future<List<OpencodeTodo>> todos(
+    String sessionId, {
+    required String directory,
+  }) async {
+    todoRequests.add((sessionId: sessionId, directory: directory));
+    return todoLists[sessionId] ?? const [];
   }
 
   @override
@@ -138,6 +149,7 @@ class FakeLaneClient extends OpencodeClient {
       'text': text,
       'model': model?.toJson(),
       'agent': agent,
+      'system': system,
     });
   }
 }

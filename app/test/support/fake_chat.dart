@@ -163,6 +163,7 @@ class FakeChatClient extends FakeLaneClient {
       'messageID': messageId,
       'model': model?.toJson(),
       'agent': agent,
+      'system': system,
     });
     if (promptGate != null) await promptGate!.future;
     if (failPrompt) throw StateError('Offline');

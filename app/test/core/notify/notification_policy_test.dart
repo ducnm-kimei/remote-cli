@@ -32,6 +32,7 @@ OpencodeEvent eventFor(NotificationKind kind) => OpencodeEvent(
     NotificationKind.question => 'question.asked',
     NotificationKind.error => 'session.error',
     NotificationKind.handoff => 'lane.handoff',
+    NotificationKind.progress => 'todo.updated',
   },
   receivedAt: now,
   directory: '/repo/project',
@@ -45,6 +46,12 @@ OpencodeEvent eventFor(NotificationKind kind) => OpencodeEvent(
       },
     },
     NotificationKind.idle => {'sessionID': 'lane'},
+    NotificationKind.progress => {
+      'sessionID': 'lane',
+      'todos': [
+        {'content': 'Viết test', 'status': 'in_progress', 'priority': 'medium'},
+      ],
+    },
     NotificationKind.handoff => {
       'sessionID': 'lane',
       'oldID': 'old',
