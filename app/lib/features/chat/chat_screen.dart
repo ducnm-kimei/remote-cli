@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -8,6 +10,8 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/semver.dart';
+import '../../ui/theme/ios_theme.dart';
+import '../servers/server_repository.dart';
 import '../lanes/lane_state.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_policy.dart';
@@ -15,8 +19,10 @@ import '../handoff/handoff_repository.dart';
 import '../handoff/handoff_transcript.dart';
 import '../handoff/handoff_widgets.dart';
 import 'chat_controller.dart';
+import 'chat_controls.dart';
 import 'chat_state.dart';
 import 'message_view.dart';
+import 'model_picker.dart';
 import 'request_cards.dart';
 
 class ChatScreen extends ConsumerStatefulWidget {
@@ -142,6 +148,116 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  Future<void> _chooseModel(ChatState state, ChatModel? model) async {
+    final chosen = await showChatModelPicker(
+      context: context,
+      serverId: widget.serverId,
+      models: state.options.models,
+      selected: model,
+    );
+    if (chosen != null && mounted) {
+      ref.read(chatPreferencesProvider(_key).notifier).model(chosen);
+    }
+  }
+
+  void _chooseAgent(ChatState state, String? agent) =>
+      showCupertinoModalPopup<void>(
+        context: context,
+        builder: (context) => CupertinoActionSheet(
+          title: const Text('Chọn agent'),
+          actions: [
+            for (final name in {
+              ?agent,
+              ...state.options.agents.map((item) => item.name),
+            })
+              CupertinoActionSheetAction(
+                isDefaultAction: name == agent,
+                onPressed: () {
+                  ref.read(chatPreferencesProvider(_key).notifier).agent(name);
+                  Navigator.pop(context);
+                },
+                child: Text(name),
+              ),
+          ],
+          cancelButton: CupertinoActionSheetAction(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Huỷ'),
+          ),
+        ),
+      );
+
+  Future<void> _more() async {
+    final action = await showCupertinoModalPopup<String>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Thao tác với chat'),
+        actions: [
+          for (final entry in const [
+            ('reload', 'Tải lại chat'),
+            ('install', 'Cài provider…'),
+            ('remove', 'Gỡ provider…'),
+            ('profiles', 'Hồ sơ provider'),
+          ])
+            CupertinoActionSheetAction(
+              onPressed: () => Navigator.pop(context, entry.$1),
+              child: Text(entry.$2),
+            ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'reload') {
+      await _controller.reload();
+    } else {
+      context.push(
+        Uri(
+          path: '/providers',
+          queryParameters: {
+            'serverId': widget.serverId,
+            if (action == 'install' || action == 'remove') 'action': action,
+          },
+        ).toString(),
+      );
+    }
+  }
+
+  Future<void> _addText() async {
+    final paste = await showCupertinoModalPopup<bool>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Thêm nội dung'),
+        actions: [
+          CupertinoActionSheetAction(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Dán văn bản'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    );
+    if (paste != true) return;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted || data?.text == null) return;
+    final selection = _text.selection;
+    final start = selection.isValid ? selection.start : _text.text.length;
+    final end = selection.isValid ? selection.end : start;
+    final value = _text.text.replaceRange(start, end, data!.text!);
+    setState(
+      () => _text.value = TextEditingValue(
+        text: value,
+        selection: TextSelection.collapsed(offset: start + data.text!.length),
+      ),
+    );
+    ref.read(chatPreferencesProvider(_key).notifier).draft(value);
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
@@ -178,6 +294,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         preferences.agent ??
         state.lastAssistant?.agent ??
         state.options.defaultAgent;
+    final serverName =
+        ref
+            .watch(serverRepositoryProvider)
+            .asData
+            ?.value
+            .where((server) => server.id == widget.serverId)
+            .firstOrNull
+            ?.name ??
+        widget.serverId;
+    final projectName =
+        widget.lane.directory
+            .split('/')
+            .where((part) => part.isNotEmpty)
+            .lastOrNull ??
+        widget.lane.projectId;
     ref.listen(chatControllerProvider(_key), (before, next) {
       if (before?.revision == next.revision) return;
       if (_atBottom) {
@@ -200,413 +331,514 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       }
     });
     return Scaffold(
-      appBar: AppBar(
-        toolbarHeight: 78,
-        automaticallyImplyLeading: false,
-        leading: widget.onBack == null
-            ? null
-            : IconButton(
-                tooltip: 'Về danh sách lane',
-                onPressed: widget.onBack,
-                icon: const Icon(Icons.arrow_back),
-              ),
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.lane.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            Text(
-              state.busy
-                  ? '⏳ Đang chạy'
-                  : state.status == 'error'
-                  ? '❌ Lỗi'
-                  : '✅ Rảnh',
-              style: Theme.of(context).textTheme.labelSmall,
-            ),
-            ContextMeter(
-              decision: decision,
-              budget: handoffData?.settings.budget ?? 150000,
-              onTap: () => showDialog<void>(
-                context: context,
-                builder: (dialogContext) => AlertDialog(
-                  title: const Text('Context của lane'),
-                  content: Text(
-                    '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
-                    'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo. Không ngắt agent đang chạy.',
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(dialogContext),
-                      child: const Text('Đóng'),
-                    ),
-                    FilledButton(
-                      onPressed:
-                          state.busy ||
-                              transferring ||
-                              outgoing != null ||
-                              !state.connected
-                          ? null
-                          : () {
-                              Navigator.pop(dialogContext);
-                              unawaited(
-                                _perform(() async {
-                                  await ref
-                                      .read(
-                                        handoffControllerProvider(
-                                          widget.serverId,
-                                        ).notifier,
-                                      )
-                                      .transfer(
-                                        widget.lane.id,
-                                        model: model,
-                                        agent: agent,
-                                        manual: true,
-                                      );
-                                }),
-                              );
-                            },
-                      child: const Text('Tóm tắt & chuyển lane ngay'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
+      body: CupertinoPageScaffold(
+        backgroundColor: IosColors.resolve(
+          IosColors.groupedBackground,
+          context,
         ),
-        actions: [
-          PopupMenuButton<ChatModel>(
-            tooltip: 'Chọn model',
-            icon: const Icon(Icons.memory),
-            onSelected: ref.read(chatPreferencesProvider(_key).notifier).model,
-            itemBuilder: (_) => [
-              for (final item in {
-                ?model?.id: ?model,
-                for (final item in state.options.models) item.id: item,
-              }.values)
-                PopupMenuItem(
-                  value: item,
-                  child: Text('${item.id == model?.id ? '✓ ' : ''}${item.id}'),
-                ),
-            ],
+        navigationBar: CupertinoNavigationBar(
+          backgroundColor: IosColors.resolve(IosColors.cell, context),
+          automaticallyImplyLeading: false,
+          leading: Tooltip(
+            message: 'Về danh sách lane',
+            child: CupertinoButton(
+              padding: EdgeInsets.zero,
+              minimumSize: const Size(44, 44),
+              onPressed:
+                  widget.onBack ?? () => Navigator.of(context).maybePop(),
+              child: const Icon(
+                Icons.arrow_back_ios_new_rounded,
+                semanticLabel: 'Về danh sách lane',
+              ),
+            ),
           ),
-          PopupMenuButton<String>(
-            tooltip: 'Chọn agent',
-            icon: const Icon(Icons.smart_toy_outlined),
-            onSelected: ref.read(chatPreferencesProvider(_key).notifier).agent,
-            itemBuilder: (_) => [
-              for (final item in state.options.agents)
-                PopupMenuItem(
-                  value: item.name,
-                  child: Text('${item.name == agent ? '✓ ' : ''}${item.name}'),
-                ),
-            ],
-          ),
-          IconButton(
-            tooltip: 'Tải lại chat',
-            onPressed: state.loading ? null : () => _controller.reload(),
-            icon: const Icon(Icons.refresh),
-          ),
-          PopupMenuButton<String>(
-            tooltip: 'Provider server',
-            onSelected: (action) {
-              final query = <String, String>{
-                'serverId': widget.serverId,
-                if (action == 'install' || action == 'remove') 'action': action,
-              };
-              context.push(
-                Uri(path: '/providers', queryParameters: query).toString(),
-              );
-            },
-            itemBuilder: (context) => const [
-              PopupMenuItem(value: 'install', child: Text('Cài provider…')),
-              PopupMenuItem(value: 'remove', child: Text('Gỡ provider…')),
-              PopupMenuItem(value: 'profiles', child: Text('Hồ sơ provider')),
-            ],
-          ),
-        ],
-      ),
-      body: SafeArea(
-        top: false,
-        child: LayoutBuilder(
-          builder: (context, constraints) => Column(
+          middle: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              if (outgoing != null)
-                LaneLinkBanner(
-                  link: outgoing,
-                  outgoing: true,
-                  onOpen: () => openLane(outgoing.newId),
+              Text(
+                widget.lane.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: IosTypography.navigationTitle,
+              ),
+              Text(
+                '$projectName · $serverName',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: IosColors.resolve(IosColors.secondaryLabel, context),
                 ),
-              if (incoming != null)
-                LaneLinkBanner(
-                  link: incoming,
-                  outgoing: false,
-                  onOpen: () => openLane(incoming.oldId),
-                ),
-              if (transferring) const HandoffProgress(),
-              if (handoff?.error case final error?)
-                Padding(padding: const EdgeInsets.all(8), child: Text(error)),
-              if (_needsUpgrade(serverConnection.version))
-                _ChatUpgradeBanner(
-                  version: serverConnection.version!,
-                  busy: serverConnection.operationBusy,
-                  onUpdate: _updateOpencode,
-                ),
-              if (serverConnection.operationError case final error?)
-                Padding(padding: const EdgeInsets.all(8), child: Text(error)),
-              if (serverConnection.operationLog.isNotEmpty)
-                ExpansionTile(
-                  title: Text(
-                    serverConnection.operationBusy
-                        ? 'Log đang chạy'
-                        : 'Log thao tác',
+              ),
+            ],
+          ),
+          trailing: CupertinoButton(
+            padding: EdgeInsets.zero,
+            minimumSize: const Size(44, 44),
+            onPressed: _more,
+            child: const Icon(
+              Icons.more_horiz_rounded,
+              semanticLabel: 'Thêm thao tác',
+            ),
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                decoration: BoxDecoration(
+                  color: IosColors.resolve(IosColors.cell, context),
+                  border: Border(
+                    bottom: BorderSide(
+                      color: IosColors.resolve(IosColors.separator, context),
+                      width: .5,
+                    ),
                   ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: SelectableText(serverConnection.operationLog),
+                    Flexible(
+                      flex: 4,
+                      child: ChatControl(
+                        label: model?.name ?? model?.modelId ?? 'Model',
+                        tooltip: 'Chọn model',
+                        dropdown: true,
+                        onPressed: () => _chooseModel(state, model),
+                      ),
+                    ),
+                    Flexible(
+                      flex: 3,
+                      child: ChatControl(
+                        label: 'Agent: ${agent ?? 'mặc định'}',
+                        tooltip: 'Chọn agent',
+                        dropdown: true,
+                        onPressed: () => _chooseAgent(state, agent),
+                      ),
+                    ),
+                    Flexible(
+                      flex: 2,
+                      child: ChatContextControl(
+                        decision: decision,
+                        budget: handoffData?.settings.budget ?? 150000,
+                        onTap: () => showCupertinoDialog<void>(
+                          context: context,
+                          builder: (dialogContext) => CupertinoAlertDialog(
+                            title: const Text('Context của lane'),
+                            content: Text(
+                              '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
+                              'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo. Không ngắt agent đang chạy.',
+                            ),
+                            actions: [
+                              CupertinoDialogAction(
+                                onPressed: () => Navigator.pop(dialogContext),
+                                child: const Text('Đóng'),
+                              ),
+                              CupertinoDialogAction(
+                                onPressed:
+                                    state.busy ||
+                                        transferring ||
+                                        outgoing != null ||
+                                        !state.connected
+                                    ? null
+                                    : () {
+                                        Navigator.pop(dialogContext);
+                                        unawaited(
+                                          _perform(() async {
+                                            await ref
+                                                .read(
+                                                  handoffControllerProvider(
+                                                    widget.serverId,
+                                                  ).notifier,
+                                                )
+                                                .transfer(
+                                                  widget.lane.id,
+                                                  model: model,
+                                                  agent: agent,
+                                                  manual: true,
+                                                );
+                                          }),
+                                        );
+                                      },
+                                child: const Text('Tóm tắt & chuyển lane ngay'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
-              if (serverConnection.status == ConnectionStatus.reconnecting)
-                ReconnectingBanner(
-                  connection: serverConnection,
-                  onRetry: () => ref
-                      .read(connectionManagerProvider.notifier)
-                      .retryNow(widget.serverId),
-                ),
-              if (!state.connected)
-                const Padding(
-                  padding: EdgeInsets.all(6),
-                  child: Text('Đang chờ kết nối với server…'),
-                ),
-              if (state.loading) const LinearProgressIndicator(),
-              if (state.error case final error?)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Text(error),
-                ),
-              if (state.sessionError case final error?)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: ErrorBox(message: error),
-                ),
-              if (state.statusMessage case final message?)
-                Padding(padding: const EdgeInsets.all(6), child: Text(message)),
-              if (state.todos.isNotEmpty)
-                ExpansionTile(
-                  title: Text(
-                    'Công việc (${state.todos.where((todo) => todo['status'] == 'completed').length}/${state.todos.length})',
-                  ),
-                  children: [
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxHeight: constraints.maxHeight * .22,
-                      ),
-                      child: SingleChildScrollView(
-                        child: Column(
-                          children: [
-                            for (final todo in state.todos)
-                              ListTile(
-                                dense: true,
-                                leading: Icon(
-                                  todo['status'] == 'completed'
-                                      ? Icons.check_box_outlined
-                                      : Icons.check_box_outline_blank,
+              ),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, constraints) => Column(
+                    children: [
+                      if (outgoing != null)
+                        LaneLinkBanner(
+                          link: outgoing,
+                          outgoing: true,
+                          onOpen: () => openLane(outgoing.newId),
+                        ),
+                      if (incoming != null)
+                        LaneLinkBanner(
+                          link: incoming,
+                          outgoing: false,
+                          onOpen: () => openLane(incoming.oldId),
+                        ),
+                      if (transferring) const HandoffProgress(),
+                      if (handoff?.error case final error?)
+                        Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Text(error),
+                        ),
+                      if (_needsUpgrade(serverConnection.version))
+                        _ChatUpgradeBanner(
+                          version: serverConnection.version!,
+                          busy: serverConnection.operationBusy,
+                          onUpdate: _updateOpencode,
+                        ),
+                      if (serverConnection.operationError case final error?)
+                        Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Text(error),
+                        ),
+                      if (serverConnection.operationLog.isNotEmpty)
+                        Material(
+                          type: MaterialType.transparency,
+                          child: ExpansionTile(
+                            title: Text(
+                              serverConnection.operationBusy
+                                  ? 'Log đang chạy'
+                                  : 'Log thao tác',
+                            ),
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: SelectableText(
+                                  serverConnection.operationLog,
                                 ),
-                                title: Text('${todo['content'] ?? ''}'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (serverConnection.status ==
+                          ConnectionStatus.reconnecting)
+                        ReconnectingBanner(
+                          connection: serverConnection,
+                          onRetry: () => ref
+                              .read(connectionManagerProvider.notifier)
+                              .retryNow(widget.serverId),
+                        ),
+                      if (!state.connected)
+                        const Padding(
+                          padding: EdgeInsets.all(6),
+                          child: Text('Đang chờ kết nối với server…'),
+                        ),
+                      if (state.loading) const LinearProgressIndicator(),
+                      if (state.error case final error?)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Text(error),
+                        ),
+                      if (state.sessionError case final error?)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: ErrorBox(message: error),
+                        ),
+                      if (state.statusMessage case final message?)
+                        Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: Text(message),
+                        ),
+                      if (state.todos.isNotEmpty)
+                        Material(
+                          type: MaterialType.transparency,
+                          child: ExpansionTile(
+                            title: Text(
+                              'Công việc (${state.todos.where((todo) => todo['status'] == 'completed').length}/${state.todos.length})',
+                            ),
+                            children: [
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxHeight: constraints.maxHeight * .22,
+                                ),
+                                child: SingleChildScrollView(
+                                  child: Column(
+                                    children: [
+                                      for (final todo in state.todos)
+                                        ListTile(
+                                          dense: true,
+                                          leading: Icon(
+                                            todo['status'] == 'completed'
+                                                ? Icons.check_box_outlined
+                                                : Icons.check_box_outline_blank,
+                                          ),
+                                          title: Text(
+                                            '${todo['content'] ?? ''}',
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      Expanded(
+                        child: Stack(
+                          children: [
+                            Positioned.fill(
+                              child:
+                                  NotificationListener<
+                                    ScrollMetricsNotification
+                                  >(
+                                    onNotification: (notification) {
+                                      if (_atBottom &&
+                                          notification.depth == 0 &&
+                                          notification.metrics.axis ==
+                                              Axis.vertical) {
+                                        _scheduleBottom();
+                                      }
+                                      return false;
+                                    },
+                                    child: ListView.builder(
+                                      key: const ValueKey('chat-messages'),
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 9,
+                                      ),
+                                      controller: _scroll,
+                                      itemCount: state.messages.length,
+                                      itemBuilder: (context, index) {
+                                        final message = state.messages[index];
+                                        if (isHandoffMessage(message)) {
+                                          return HandoffContextCard(
+                                            key: ValueKey(message.info.id),
+                                            text: message.text,
+                                          );
+                                        }
+                                        return MessageView(
+                                          key: ValueKey(message.info.id),
+                                          message: message,
+                                          busy: state.busy,
+                                          onRetry:
+                                              state.connected &&
+                                                  !transferring &&
+                                                  outgoing == null
+                                              ? () async {
+                                                  final sent = await _controller
+                                                      .retry(message.info.id);
+                                                  if (!sent &&
+                                                      context.mounted) {
+                                                    ScaffoldMessenger.of(
+                                                      context,
+                                                    ).showSnackBar(
+                                                      const SnackBar(
+                                                        content: Text(
+                                                          'Gửi lại thất bại. Vui lòng thử lại.',
+                                                        ),
+                                                      ),
+                                                    );
+                                                  }
+                                                }
+                                              : null,
+                                        );
+                                      },
+                                    ),
+                                  ),
+                            ),
+                            if (state.messages.isEmpty && !state.loading)
+                              const Center(
+                                child: Text('Nhắn opencode để bắt đầu.'),
+                              ),
+                            if (_newMessages)
+                              Positioned(
+                                bottom: 12,
+                                right: 16,
+                                child: FilledButton.tonal(
+                                  key: const ValueKey('new-messages'),
+                                  onPressed: _bottom,
+                                  child: const Text('↓ Tin mới'),
+                                ),
                               ),
                           ],
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              Expanded(
-                child: Stack(
-                  children: [
-                    Positioned.fill(
-                      child: NotificationListener<ScrollMetricsNotification>(
-                        onNotification: (notification) {
-                          if (_atBottom &&
-                              notification.depth == 0 &&
-                              notification.metrics.axis == Axis.vertical) {
-                            _scheduleBottom();
-                          }
-                          return false;
-                        },
-                        child: ListView.builder(
-                          key: const ValueKey('chat-messages'),
-                          controller: _scroll,
-                          itemCount: state.messages.length,
-                          itemBuilder: (context, index) {
-                            final message = state.messages[index];
-                            if (isHandoffMessage(message)) {
-                              return HandoffContextCard(
-                                key: ValueKey(message.info.id),
-                                text: message.text,
-                              );
-                            }
-                            return MessageView(
-                              key: ValueKey(message.info.id),
-                              message: message,
-                              busy: state.busy,
-                              onRetry:
-                                  state.connected &&
-                                      !transferring &&
-                                      outgoing == null
-                                  ? () async {
-                                      final sent = await _controller.retry(
-                                        message.info.id,
-                                      );
-                                      if (!sent && context.mounted) {
-                                        ScaffoldMessenger.of(context)
-                                            .showSnackBar(
-                                              const SnackBar(
-                                                content: Text(
-                                                  'Gửi lại thất bại. Vui lòng thử lại.',
-                                                ),
-                                              ),
-                                            );
-                                      }
-                                    }
-                                  : null,
-                            );
-                          },
+                      if (state.requests.isNotEmpty)
+                        ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight: constraints.maxHeight * .66,
+                          ),
+                          child: SingleChildScrollView(
+                            reverse: true,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                for (final request in state.requests.reversed)
+                                  switch (request) {
+                                    PermissionRequest() => PermissionCard(
+                                      key: ValueKey(request.id),
+                                      request: request,
+                                      replying: state.replying[request.id],
+                                      onReply: (reply) => unawaited(
+                                        _perform(
+                                          () => _controller.replyPermission(
+                                            request,
+                                            reply,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    QuestionRequest() => QuestionCard(
+                                      key: ValueKey(request.id),
+                                      request: request,
+                                      replying: state.replying[request.id],
+                                      onReply: (answers) => unawaited(
+                                        _perform(
+                                          () => _controller.replyQuestion(
+                                            request,
+                                            answers,
+                                          ),
+                                        ),
+                                      ),
+                                      onReject: () => unawaited(
+                                        _perform(
+                                          () => _controller.rejectQuestion(
+                                            request,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  },
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                    if (state.messages.isEmpty && !state.loading)
-                      const Center(child: Text('Nhắn opencode để bắt đầu.')),
-                    if (_newMessages)
-                      Positioned(
-                        bottom: 12,
-                        right: 16,
-                        child: FilledButton.tonal(
-                          key: const ValueKey('new-messages'),
-                          onPressed: _bottom,
-                          child: const Text('↓ Tin mới'),
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+                        decoration: BoxDecoration(
+                          color: IosColors.resolve(IosColors.cell, context),
+                          border: Border(
+                            top: BorderSide(
+                              color: IosColors.resolve(
+                                IosColors.separator,
+                                context,
+                              ),
+                              width: .5,
+                            ),
+                          ),
                         ),
-                      ),
-                  ],
-                ),
-              ),
-              if (state.requests.isNotEmpty)
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: constraints.maxHeight * .48,
-                  ),
-                  child: SingleChildScrollView(
-                    reverse: true,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (final request in state.requests.reversed)
-                          switch (request) {
-                            PermissionRequest() => PermissionCard(
-                              key: ValueKey(request.id),
-                              request: request,
-                              replying: state.replying[request.id],
-                              onReply: (reply) => unawaited(
-                                _perform(
-                                  () => _controller.replyPermission(
-                                    request,
-                                    reply,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            ChatComposerButton(
+                              label: 'Thêm nội dung',
+                              icon: Icons.add_rounded,
+                              onPressed: transferring || outgoing != null
+                                  ? null
+                                  : _addText,
+                            ),
+                            Expanded(
+                              child: TextField(
+                                key: const ValueKey('chat-input'),
+                                controller: _text,
+                                enabled: !transferring && outgoing == null,
+                                minLines: 1,
+                                maxLines: constraints.maxHeight < 400 ? 2 : 6,
+                                style: const TextStyle(fontSize: 16),
+                                decoration: InputDecoration(
+                                  hintText: 'Nhắn opencode…',
+                                  hintStyle: TextStyle(
+                                    color: IosColors.resolve(
+                                      IosColors.secondaryLabel,
+                                      context,
+                                    ),
+                                  ),
+                                  isDense: true,
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 11,
+                                  ),
+                                  filled: true,
+                                  fillColor: IosColors.resolve(
+                                    IosColors.cell,
+                                    context,
+                                  ),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(22),
+                                    borderSide: BorderSide(
+                                      color: IosColors.resolve(
+                                        IosColors.separator,
+                                        context,
+                                      ),
+                                    ),
+                                  ),
+                                  enabledBorder: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(22),
+                                    borderSide: BorderSide(
+                                      color: IosColors.resolve(
+                                        IosColors.separator,
+                                        context,
+                                      ),
+                                    ),
                                   ),
                                 ),
+                                onChanged: (value) {
+                                  ref
+                                      .read(
+                                        chatPreferencesProvider(_key).notifier,
+                                      )
+                                      .draft(value);
+                                  setState(() {});
+                                },
                               ),
                             ),
-                            QuestionRequest() => QuestionCard(
-                              key: ValueKey(request.id),
-                              request: request,
-                              replying: state.replying[request.id],
-                              onReply: (answers) => unawaited(
-                                _perform(
-                                  () => _controller.replyQuestion(
-                                    request,
-                                    answers,
-                                  ),
-                                ),
+                            const SizedBox(width: 4),
+                            if (state.busy && _text.text.trim().isNotEmpty)
+                              ChatComposerButton(
+                                key: const ValueKey('chat-send-busy'),
+                                label: 'Gửi tin nhắn',
+                                primary: true,
+                                onPressed:
+                                    state.connected &&
+                                        !transferring &&
+                                        outgoing == null
+                                    ? _send
+                                    : null,
+                                icon: Icons.arrow_upward_rounded,
                               ),
-                              onReject: () => unawaited(
-                                _perform(
-                                  () => _controller.rejectQuestion(request),
-                                ),
-                              ),
-                            ),
-                          },
-                      ],
-                    ),
-                  ),
-                ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        key: const ValueKey('chat-input'),
-                        controller: _text,
-                        enabled: !transferring && outgoing == null,
-                        minLines: 1,
-                        maxLines: constraints.maxHeight < 400 ? 2 : 6,
-                        decoration: const InputDecoration(
-                          hintText: 'Nhắn opencode…',
-                          border: OutlineInputBorder(),
-                        ),
-                        onChanged: (value) {
-                          ref
-                              .read(chatPreferencesProvider(_key).notifier)
-                              .draft(value);
-                          setState(() {});
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    if (state.busy && _text.text.trim().isNotEmpty)
-                      IconButton(
-                        key: const ValueKey('chat-send-busy'),
-                        tooltip: 'Gửi tin nhắn',
-                        onPressed:
-                            state.connected && !transferring && outgoing == null
-                            ? _send
-                            : null,
-                        icon: const Icon(Icons.send),
-                      ),
-                    if (state.busy)
-                      FilledButton.icon(
-                        key: const ValueKey('chat-stop'),
-                        onPressed: !state.connected || state.stopping
-                            ? null
-                            : () => unawaited(_perform(_controller.stop)),
-                        icon: state.stopping
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
+                            if (state.busy)
+                              ChatComposerButton(
+                                key: const ValueKey('chat-stop'),
+                                onPressed: !state.connected || state.stopping
+                                    ? null
+                                    : () =>
+                                          unawaited(_perform(_controller.stop)),
+                                busy: state.stopping,
+                                icon: Icons.stop_rounded,
+                                label: 'Dừng agent',
                               )
-                            : const Icon(Icons.stop),
-                        label: const Text('Dừng'),
-                      )
-                    else
-                      FilledButton.icon(
-                        key: const ValueKey('chat-send'),
-                        onPressed:
-                            state.connected &&
-                                !transferring &&
-                                outgoing == null &&
-                                _text.text.trim().isNotEmpty
-                            ? _send
-                            : null,
-                        icon: const Icon(Icons.send),
-                        label: const Text('Gửi'),
+                            else
+                              ChatComposerButton(
+                                key: const ValueKey('chat-send'),
+                                onPressed:
+                                    state.connected &&
+                                        !transferring &&
+                                        outgoing == null &&
+                                        _text.text.trim().isNotEmpty
+                                    ? _send
+                                    : null,
+                                primary: true,
+                                icon: Icons.arrow_upward_rounded,
+                                label: 'Gửi tin nhắn',
+                              ),
+                          ],
+                        ),
                       ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ],

@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -14,19 +14,28 @@ import '../../core/opencode/onboarding_models.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/ssh/local_forwarder.dart';
 import '../../core/ssh/ssh_connector.dart';
+import '../../ui/theme/ios_theme.dart';
+import '../../ui/widgets/widgets.dart';
 import '../servers/provider_config.dart';
 import '../servers/provider_profile.dart';
 import '../servers/provider_profile_form.dart';
 import '../servers/provider_repository.dart';
 import 'onboarding_logic.dart';
+import 'device_login_view.dart';
+import 'model_picker_content.dart';
 import 'temporary_prompt.dart';
 
 enum _ProviderSetupAction { oauth, apiKey }
 
 class ModelProviderScreen extends ConsumerStatefulWidget {
-  const ModelProviderScreen({super.key, required this.serverId});
+  const ModelProviderScreen({
+    super.key,
+    required this.serverId,
+    this.initialAction,
+  });
 
   final String serverId;
+  final ModelSetupAction? initialAction;
 
   @override
   ConsumerState<ModelProviderScreen> createState() =>
@@ -51,7 +60,13 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
   @override
   void initState() {
     super.initState();
-    unawaited(_refresh());
+    unawaited(
+      _refresh().then((_) {
+        if (mounted && _catalog != null && widget.initialAction != null) {
+          _setup(widget.initialAction!);
+        }
+      }),
+    );
   }
 
   Future<void> _refresh() async {
@@ -95,216 +110,142 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: const Text('Model & provider'),
-      actions: [
-        IconButton(
-          tooltip: 'Làm mới',
+    body: CupertinoPageScaffold(
+      backgroundColor: IosColors.resolve(IosColors.groupedBackground, context),
+      navigationBar: CupertinoNavigationBar(
+        backgroundColor: IosColors.resolve(IosColors.cell, context),
+        automaticallyImplyLeading: false,
+        leading: Navigator.of(context).canPop()
+            ? const _ModelBackButton(label: 'Quay lại')
+            : null,
+        middle: const Text('Chọn model'),
+        trailing: CupertinoButton(
+          padding: EdgeInsets.zero,
           onPressed: _busy || _loading ? null : _refresh,
-          icon: const Icon(Icons.refresh),
+          child: const Icon(Icons.refresh_rounded, semanticLabel: 'Làm mới'),
         ),
-      ],
-    ),
-    body: SafeArea(
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 800),
-          child: _loading
-              ? const Center(child: CircularProgressIndicator())
-              : _error != null
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_error!),
-                      TextButton(
-                        onPressed: _refresh,
-                        child: const Text('Thử lại'),
-                      ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 800),
+            child: _loading
+                ? const Center(child: CupertinoActivityIndicator())
+                : _error != null
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(_error!),
+                        CupertinoButton(
+                          onPressed: _refresh,
+                          child: const Text('Thử lại'),
+                        ),
+                      ],
+                    ),
+                  )
+                : ModelPickerContent(
+                    models: [
+                      for (final provider in _catalog!.connectedProviders)
+                        for (final model in provider.models.values)
+                          ModelPickerItem(
+                            model: ChatModel(
+                              providerId: provider.id,
+                              modelId: model.id,
+                              name: model.name,
+                            ),
+                            providerName: provider.name,
+                            free: model.isFree,
+                          ),
                     ],
+                    selectedId: _defaultModel,
+                    enabled: !_busy,
+                    onSelect: (model) => _setDefaultModel(model.id),
+                    onSetup: _setup,
+                    footer: Column(
+                      children: [
+                        if (_defaultModel != null &&
+                            !_catalog!.connectedIds.contains(
+                              _defaultModel!.split('/').first,
+                            ))
+                          GroupedSection(
+                            footer: Text(
+                              'Model mặc định $_defaultModel chưa kết nối.',
+                            ),
+                            children: [
+                              GroupedRow(
+                                title: const Text('Dùng model miễn phí'),
+                                onTap: _busy
+                                    ? null
+                                    : () {
+                                        final free = chooseFreeZenModel(
+                                          _catalog!.freeModels,
+                                        );
+                                        if (free != null) {
+                                          _setDefaultModel(
+                                            '${free.providerId}/${free.model.id}',
+                                          );
+                                        }
+                                      },
+                              ),
+                            ],
+                          ),
+                        GroupedSection(
+                          title: 'Quản lý provider',
+                          children: [
+                            for (final provider in _catalog!.connectedProviders)
+                              GroupedRow(
+                                title: Text(provider.name),
+                                trailing: const Text(
+                                  'Đăng xuất',
+                                  style: TextStyle(fontSize: 15),
+                                ),
+                                onTap: _busy
+                                    ? null
+                                    : () => _disconnectProvider(
+                                        provider,
+                                        isCustom: _customProviderIds.contains(
+                                          provider.id,
+                                        ),
+                                      ),
+                              ),
+                            GroupedRow(
+                              title: const Text(
+                                'Quản lý hồ sơ provider đã lưu',
+                              ),
+                              chevron: true,
+                              onTap: _busy ? null : _openProfiles,
+                            ),
+                          ],
+                        ),
+                        if (_busy)
+                          const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: CupertinoActivityIndicator(),
+                          ),
+                      ],
+                    ),
                   ),
-                )
-              : ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    _defaultModelCard(),
-                    const SizedBox(height: 20),
-                    Text(
-                      'Provider đã kết nối',
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 8),
-                    _connectedProviders(),
-                    const SizedBox(height: 24),
-                    Text(
-                      'Thêm cách đăng nhập',
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 8),
-                    _actionCard(
-                      title: 'Đăng nhập tài khoản',
-                      subtitle: 'OAuth · ChatGPT, GitHub Copilot và các provider khác',
-                      icon: Icons.account_circle_outlined,
-                      onTap: _chooseOAuthProvider,
-                    ),
-                    _actionCard(
-                      title: 'Nhập API key',
-                      subtitle: 'Chọn provider có sẵn trong catalog',
-                      icon: Icons.key_outlined,
-                      onTap: _chooseApiKeyProvider,
-                    ),
-                    _actionCard(
-                      title: 'Provider custom (trợ lý AI)',
-                      subtitle:
-                          'Dán cấu hình hoặc tài liệu để tạo hồ sơ provider',
-                      icon: Icons.auto_awesome_outlined,
-                      onTap: _openAssistant,
-                    ),
-                    const SizedBox(height: 8),
-                    OutlinedButton.icon(
-                      onPressed: _busy ? null : _openProfiles,
-                      icon: const Icon(Icons.settings_outlined),
-                      label: const Text('Quản lý hồ sơ provider đã lưu'),
-                    ),
-                    if (_busy) ...[
-                      const SizedBox(height: 12),
-                      const LinearProgressIndicator(),
-                    ],
-                  ],
-                ),
-        ),
-      ),
-    ),
-  );
-
-  Widget _defaultModelCard() {
-    final catalog = _catalog!;
-    final free = chooseFreeZenModel(catalog.freeModels);
-    final connected = catalog.connectedProviders;
-    final groupedModels = <ProviderCatalogEntry, List<ProviderModelInfo>>{
-      for (final provider in connected)
-        provider: provider.models.values.toList()
-          ..sort((left, right) => left.name.compareTo(right.name)),
-    };
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              'Model mặc định',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 6),
-            Text(_defaultModel ?? 'Chưa đặt'),
-            if (_defaultModel != null &&
-                !catalog.connectedIds.contains(
-                  _defaultModel!.split('/').first,
-                ) &&
-                free != null)
-              TextButton(
-                onPressed: _busy
-                    ? null
-                    : () => _setDefaultModel(
-                        '${free.providerId}/${free.model.id}',
-                      ),
-                child: const Text('Model chưa kết nối · Dùng model miễn phí'),
-              ),
-            const SizedBox(height: 8),
-            DropdownButtonFormField<String>(
-              key: ValueKey('default-model-$_defaultModel'),
-              isExpanded: true,
-              initialValue:
-                  groupedModels.values
-                      .expand((models) => models)
-                      .any(
-                        (model) =>
-                            '${_providerFor(model, groupedModels)}/${model.id}' ==
-                            _defaultModel,
-                      )
-                  ? _defaultModel
-                  : null,
-              decoration: const InputDecoration(
-                labelText: 'Đổi model mặc định',
-              ),
-              items: [
-                for (final entry in groupedModels.entries)
-                  for (final model in entry.value)
-                    DropdownMenuItem(
-                      value: '${entry.key.id}/${model.id}',
-                      child: Text(
-                        '${entry.key.name} · ${model.name}${model.isFree ? ' · Miễn phí' : ''}',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-              ],
-              onChanged: _busy
-                  ? null
-                  : (model) {
-                      if (model != null) unawaited(_setDefaultModel(model));
-                    },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  String _providerFor(
-    ProviderModelInfo model,
-    Map<ProviderCatalogEntry, List<ProviderModelInfo>> grouped,
-  ) =>
-      grouped.entries
-          .where((entry) => entry.value.contains(model))
-          .firstOrNull
-          ?.key
-          .id ??
-      '';
-
-  Widget _connectedProviders() {
-    final providers = _catalog!.connectedProviders;
-    if (providers.isEmpty) return const Text('Chưa có provider kết nối.');
-    return Column(
-      children: [
-        for (final provider in providers)
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.hub_outlined),
-              title: Text(provider.name),
-              subtitle: Text(
-                '${provider.models.length} model · ${provider.id}',
-              ),
-              trailing: TextButton(
-                onPressed: _busy
-                    ? null
-                    : () => _disconnectProvider(
-                        provider,
-                        isCustom: _customProviderIds.contains(provider.id),
-                      ),
-                child: const Text('Đăng xuất'),
-              ),
-            ),
           ),
-      ],
-    );
-  }
-
-  Widget _actionCard({
-    required String title,
-    required String subtitle,
-    required IconData icon,
-    required VoidCallback onTap,
-  }) => Card(
-    child: ListTile(
-      leading: Icon(icon),
-      title: Text(title),
-      subtitle: Text(subtitle),
-      trailing: const Icon(Icons.chevron_right),
-      onTap: _busy ? null : onTap,
+        ),
+      ),
     ),
   );
+
+  void _setup(ModelSetupAction action) {
+    switch (action) {
+      case ModelSetupAction.chatgpt:
+        unawaited(_chooseOAuthProvider('openai'));
+      case ModelSetupAction.copilot:
+        unawaited(_chooseOAuthProvider('github-copilot'));
+      case ModelSetupAction.apiKey:
+        unawaited(_chooseApiKeyProvider());
+      case ModelSetupAction.custom:
+        unawaited(_openAssistant());
+    }
+  }
 
   Future<void> _setDefaultModel(String model) async {
     final client = _client;
@@ -321,7 +262,7 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
     }
   }
 
-  Future<void> _chooseOAuthProvider() async {
+  Future<void> _chooseOAuthProvider([String? preferred]) async {
     final providers = preferredOAuthProviders(
       _authMethods.entries
           .where((entry) => entry.value.any((method) => method.type == 'oauth'))
@@ -331,33 +272,45 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
       _message('Không có provider OAuth trong catalog.');
       return;
     }
-    final selected = await showDialog<String>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: const Text('Chọn tài khoản để đăng nhập'),
-        children: [
-          for (final id in providers)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, id),
-              child: ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(_providerName(id)),
-                subtitle: Text(id),
-              ),
+    if (preferred != null && !providers.contains(preferred)) {
+      _message(
+        'Server chưa hỗ trợ đăng nhập ${preferred == 'openai' ? 'ChatGPT' : 'GitHub Copilot'}.',
+      );
+      return;
+    }
+    final selected =
+        preferred ??
+        await showCupertinoModalPopup<String>(
+          context: context,
+          builder: (context) => CupertinoActionSheet(
+            title: const Text('Chọn tài khoản để đăng nhập'),
+            actions: [
+              for (final id in providers)
+                CupertinoActionSheetAction(
+                  onPressed: () => Navigator.pop(context, id),
+                  child: Text(_providerName(id)),
+                ),
+            ],
+            cancelButton: CupertinoActionSheetAction(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Huỷ'),
             ),
-        ],
-      ),
-    );
+          ),
+        );
     if (selected == null || !mounted) return;
     final provider = _catalog!.providers
         .where((item) => item.id == selected)
         .firstOrNull;
     final loggedIn = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
+      CupertinoPageRoute(
         builder: (_) => OAuthSetupScreen(
           serverId: widget.serverId,
           providerId: selected,
-          providerName: provider?.name ?? _providerName(selected),
+          providerName: selected == 'openai'
+              ? 'ChatGPT Plus/Pro'
+              : selected == 'github-copilot'
+              ? 'GitHub Copilot'
+              : provider?.name ?? _providerName(selected),
           methods: _authMethods[selected] ?? const [],
           onDone: _refresh,
         ),
@@ -550,6 +503,26 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
           .showSnackBar(SnackBar(content: Text(message)));
     }
   }
+}
+
+class _ModelBackButton extends StatelessWidget {
+  const _ModelBackButton({required this.label});
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => CupertinoButton(
+    padding: EdgeInsets.zero,
+    minimumSize: const Size(44, 44),
+    onPressed: () => Navigator.of(context).maybePop(),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
+        const SizedBox(width: 4),
+        Text(label),
+      ],
+    ),
+  );
 }
 
 class _ProviderCatalogDialog extends StatefulWidget {
@@ -857,114 +830,121 @@ class _OAuthSetupScreenState extends ConsumerState<OAuthSetupScreen> {
       for (final entry in _inputs.entries) entry.key: entry.value.text,
     };
     return Scaffold(
-      appBar: AppBar(title: Text('Đăng nhập · ${widget.providerName}')),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            Text(
-              'Phương thức đăng nhập',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            RadioGroup<int>(
-              groupValue: _methodIndex,
-              onChanged: (index) {
-                if (_authorization != null || _authorizing || index == null) {
-                  return;
-                }
-                setState(() {
-                  _method = widget.methods[index];
-                  _methodIndex = index;
-                  for (final controller in _inputs.values) {
-                    controller.clear();
-                  }
-                });
-              },
-              child: Column(
-                children: [
-                  for (final method in methods)
-                    RadioListTile<int>(
-                      value: widget.methods.indexOf(method),
-                      title: Text(method.label),
-                      subtitle: method.isHeadless
-                          ? const Text(
-                              'Khuyên dùng · hoạt động tốt trên iPhone',
-                            )
-                          : null,
+      body: CupertinoPageScaffold(
+        backgroundColor: IosColors.resolve(
+          IosColors.groupedBackground,
+          context,
+        ),
+        navigationBar: CupertinoNavigationBar(
+          backgroundColor: IosColors.resolve(
+            IosColors.groupedBackground,
+            context,
+          ),
+          automaticallyImplyLeading: false,
+          leading: Navigator.of(context).canPop()
+              ? const _ModelBackButton(label: 'Model')
+              : null,
+          middle: _authorization == null
+              ? Text('Đăng nhập · ${widget.providerName}')
+              : null,
+        ),
+        child: SafeArea(
+          top: false,
+          child: _authorization != null
+              ? DeviceLoginView(
+                  providerId: widget.providerId,
+                  providerName: widget.providerName,
+                  authorization: _authorization!,
+                  waiting: _waiting && _error == null,
+                  completing: _authorizing,
+                  onOpen: () => _openOAuthWebView(_authorization!.url),
+                  onCancel: _cancelLogin,
+                  error: _error,
+                  verificationForm: _authorization!.method == 'code'
+                      ? Column(
+                          children: [
+                            TextField(
+                              key: const ValueKey('oauth-code-input'),
+                              controller: _code,
+                              autocorrect: false,
+                              decoration: const InputDecoration(
+                                labelText: 'Dán mã xác thực',
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            PrimaryButton(
+                              onPressed: _authorizing ? null : _submitCode,
+                              busy: _authorizing,
+                              child: const Text('Xác nhận mã'),
+                            ),
+                          ],
+                        )
+                      : null,
+                )
+              : ListView(
+                  padding: const EdgeInsets.all(20),
+                  children: [
+                    Text(
+                      'Phương thức đăng nhập',
+                      style: Theme.of(context).textTheme.titleMedium,
                     ),
-                ],
-              ),
-            ),
-            if (_method != null)
-              for (final prompt in _method!.prompts)
-                if (isAuthPromptVisible(prompt, currentInputs))
-                  _promptField(prompt),
-            if (_authorization case final auth?) ...[
-              const Divider(height: 32),
-              Text('Hướng dẫn', style: Theme.of(context).textTheme.titleMedium),
-              if (findDeviceCode(auth.instructions) case final deviceCode?) ...[
-                const SizedBox(height: 12),
-                SelectableText(
-                  deviceCode,
-                  key: const ValueKey('oauth-device-code'),
-                  style: Theme.of(context).textTheme.headlineMedium,
+                    const SizedBox(height: 8),
+                    Material(
+                      type: MaterialType.transparency,
+                      child: RadioGroup<int>(
+                        groupValue: _methodIndex,
+                        onChanged: (index) {
+                          if (_authorization != null ||
+                              _authorizing ||
+                              index == null) {
+                            return;
+                          }
+                          setState(() {
+                            _method = widget.methods[index];
+                            _methodIndex = index;
+                            for (final controller in _inputs.values) {
+                              controller.clear();
+                            }
+                          });
+                        },
+                        child: Column(
+                          children: [
+                            for (final method in methods)
+                              RadioListTile<int>(
+                                value: widget.methods.indexOf(method),
+                                title: Text(method.label),
+                                subtitle: method.isHeadless
+                                    ? const Text(
+                                        'Khuyên dùng · hoạt động tốt trên iPhone',
+                                      )
+                                    : null,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (_method != null)
+                      for (final prompt in _method!.prompts)
+                        if (isAuthPromptVisible(prompt, currentInputs))
+                          _promptField(prompt),
+                    if (_error != null)
+                      Text(
+                        _error!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                    if (_authorization == null)
+                      PrimaryButton(
+                        onPressed: _method == null || _authorizing
+                            ? null
+                            : _authorize,
+                        child: Text(
+                          _authorizing ? 'Đang kết nối…' : 'Tiếp tục',
+                        ),
+                      ),
+                  ],
                 ),
-                OutlinedButton.icon(
-                  onPressed: () =>
-                      Clipboard.setData(ClipboardData(text: deviceCode)),
-                  icon: const Icon(Icons.copy),
-                  label: const Text('Sao chép mã'),
-                ),
-              ],
-              SelectableText(auth.instructions),
-              if (auth.url.isNotEmpty)
-                FilledButton.icon(
-                  onPressed: () => _openOAuthWebView(auth.url),
-                  icon: const Icon(Icons.open_in_browser),
-                  label: const Text('Mở trang đăng nhập'),
-                ),
-              if (auth.method == 'code') ...[
-                TextField(
-                  key: const ValueKey('oauth-code-input'),
-                  controller: _code,
-                  autocorrect: false,
-                  decoration: const InputDecoration(
-                    labelText: 'Dán mã xác thực',
-                  ),
-                ),
-                FilledButton(
-                  onPressed: _authorizing ? null : _submitCode,
-                  child: const Text('Xác nhận mã'),
-                ),
-              ],
-              if (auth.method == 'auto')
-                ListTile(
-                  leading: _waiting
-                      ? const CircularProgressIndicator()
-                      : const Icon(Icons.check_circle_outline),
-                  title: Text(
-                    _waiting
-                        ? 'Đang chờ bạn đăng nhập…'
-                        : 'Đang hoàn tất đăng nhập',
-                  ),
-                  trailing: TextButton(
-                    onPressed: _cancelLogin,
-                    child: const Text('Huỷ'),
-                  ),
-                ),
-            ],
-            if (_error != null)
-              Text(
-                _error!,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
-            if (_authorization == null)
-              FilledButton(
-                onPressed: _method == null || _authorizing ? null : _authorize,
-                child: Text(_authorizing ? 'Đang kết nối…' : 'Tiếp tục'),
-              ),
-          ],
         ),
       ),
     );
