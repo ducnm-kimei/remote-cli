@@ -28,6 +28,14 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Kết nối SSH tới server của bạn trong mạng nội bộ.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Dùng để giữ kết nối tới server khi app chạy nền, không lưu hay gửi vị trí của bạn.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Dùng để giữ kết nối tới server khi app chạy nền, không lưu hay gửi vị trí của bạn.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'router.dart';
+import 'core/notify/notification_host.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -19,6 +20,8 @@ class RemoteCliApp extends ConsumerWidget {
     darkTheme: _theme(Brightness.dark),
     themeMode: ThemeMode.system,
     routerConfig: ref.watch(routerProvider),
+    builder: (context, child) =>
+        NotificationHost(child: child ?? const SizedBox.shrink()),
   );
 
   ThemeData _theme(Brightness brightness) => ThemeData(
