@@ -7,6 +7,9 @@ ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 ROOT="$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")"
 export ROOT
 OC_MODEL="${OC_MODEL:-xingchi/gpt-6.1-sol}"
+# Run agents on the shared opencode server (the one the app connects to) so their
+# sessions show up live in the app with notifications. Set OC_ATTACH= to disable.
+OC_ATTACH="${OC_ATTACH-http://127.0.0.1:4096}"
 OC_TIMEOUT="${OC_TIMEOUT:-3600}"
 MAX_FIX_ROUNDS="${MAX_FIX_ROUNDS:-3}"
 
@@ -57,7 +60,13 @@ run_opencode() {
   out="$rd/run-$n.jsonl"
   title="task $id: $(task_field "$(task_spec "$id")" title)"
   local args=(run --format json --model "$OC_MODEL" --auto)
-  [[ -n "${OC_ATTACH:-}" ]] && args+=(--attach "$OC_ATTACH" --dir "$wt")
+  if [[ -n "${OC_ATTACH:-}" ]]; then
+    if curl -fsS -m 3 "$OC_ATTACH/global/health" >/dev/null 2>&1; then
+      args+=(--attach "$OC_ATTACH" --dir "$wt")
+    else
+      log "server opencode chung ($OC_ATTACH) không phản hồi — chạy server riêng (app sẽ không thấy realtime)"
+    fi
+  fi
   if [[ -n "$session" ]]; then args+=(--session "$session"); else args+=(--title "$title"); fi
   log "opencode run #$n cho task $id (log: ${out#"$ROOT"/})"
   local rc=0 attempt
