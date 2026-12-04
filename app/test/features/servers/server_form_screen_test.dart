@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/server_profile.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
+import 'package:remote_cli/features/servers/server_list_screen.dart';
 
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
@@ -84,7 +85,7 @@ void main() {
       ),
     );
     expect(saved.secret!.password, ' test-password ');
-    expect(find.text('Servers'), findsOneWidget);
+    expect(find.byType(ServerListScreen), findsOneWidget);
     expect(find.text('Server mới'), findsOneWidget);
     expect(find.text('test-user@test.example.com:65535'), findsOneWidget);
   });
@@ -146,7 +147,7 @@ void main() {
           passphrase.isEmpty ? isNull : passphrase,
         );
         expect(saved.secret!.password, isNull);
-        expect(find.text('Servers'), findsOneWidget);
+        expect(find.byType(ServerListScreen), findsOneWidget);
       },
     );
   }
@@ -278,7 +279,7 @@ void main() {
     expect(fieldText(tester, 'server-name'), 'Server mới');
     expect(await repository.list(), isEmpty);
     await tapSave(tester);
-    expect(find.text('Servers'), findsOneWidget);
+    expect(find.byType(ServerListScreen), findsOneWidget);
     expect(find.text('Server mới'), findsOneWidget);
   });
 
