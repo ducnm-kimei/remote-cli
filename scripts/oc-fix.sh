@@ -8,7 +8,7 @@ source "$(dirname "$0")/lib.sh"
 id="${1:?usage: oc-fix.sh <task-id> <review-file>}"; review="${2:?thiếu file review}"
 rd="$(run_dir "$id")"
 [[ -d "$(wt_dir "$id")" ]] || die "chưa có worktree cho task $id — chạy oc-task.sh trước"
-rounds="$(find "$rd" -maxdepth 1 -name 'fix-*.md' | wc -l | tr -d ' ')"
+rounds="$(find "$rd" -maxdepth 1 -name 'fix-[0-9]*.md' | wc -l | tr -d ' ')"
 (( rounds < MAX_FIX_ROUNDS )) || die "đã sửa $rounds vòng (tối đa $MAX_FIX_ROUNDS) — cần người dùng quyết định"
 cp "$review" "$rd/fix-$((rounds + 1)).md"
 
