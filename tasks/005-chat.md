@@ -35,15 +35,24 @@ Chạm một lane → màn hình chat đầy đủ: xem lịch sử, gửi tin n
 - `tool`: thẻ một dòng `icon + tool + title/đường dẫn` với trạng thái (spinner/✓/✗); chạm để mở rộng xem input/output (giới hạn hiển thị ~200 dòng, có "xem thêm"). Tool `edit`/`write`/`patch`: hiện diff nếu có trong metadata (dòng +/- tô màu).
 - `step-finish`: ẩn; tổng token/cost của tin assistant hiển thị nhỏ dưới tin.
 - Lỗi của assistant (`error`): khung đỏ với thông điệp.
-- **Thẻ quyền** (ghim cuối danh sách, trên ô nhập) khi lane có permission chờ: mô tả (`permission` + `patterns`, lệnh bash nếu có trong metadata), nút **Từ chối / Lần này / Luôn cho phép**; bấm → gọi API, thẻ biến mất khi nhận `permission.replied`.
-- **Thẻ câu hỏi**: hiện từng câu với lựa chọn (chọn một hoặc nhiều theo schema `QuestionInfo`), nút Gửi / Bỏ qua.
+- **Quyền & câu hỏi = lựa chọn, chạm là trả lời luôn** (yêu cầu của người dùng). Thẻ ghim ngay trên ô nhập, nổi bật (viền màu cảnh báo), luôn nhìn thấy:
+  - **Thẻ quyền**: dòng mô tả ngắn (`permission` + `patterns`; lệnh bash nếu có trong metadata, font mono, tối đa 3 dòng, chạm để xem đủ) + **3 nút lựa chọn to, cùng hàng**: `Từ chối` / `Cho phép lần này` / `Luôn cho phép`. **Một chạm = gửi ngay** `POST /permission/{id}/reply`, không có bước xác nhận thứ hai. Trong lúc gửi: nút đã chọn hiện spinner, các nút khác disable; lỗi → snackbar + cho chọn lại. Thẻ biến mất khi nhận `permission.replied`.
+  - **Thẻ câu hỏi** (`QuestionInfo {question, header, options[{label, description}], multiple?, custom?}`):
+    - Mỗi option là một nút/chip lớn hiện `label` (dòng 1) và `description` (dòng 2, chữ nhỏ).
+    - **Câu hỏi chọn một (`multiple` false) và request chỉ có 1 câu → chạm option = gửi ngay** `{answers: [[label]]}`.
+    - `multiple` true hoặc request có nhiều câu → chạm để chọn/bỏ chọn, nút **Gửi** chỉ bật khi mỗi câu đã có ít nhất một lựa chọn.
+    - `custom` true → thêm lựa chọn cuối "Khác…" mở ô nhập ngắn; gửi nội dung đó như một nhãn.
+    - Nút phụ nhỏ "Bỏ qua" → `POST /question/{id}/reject`.
+    - Thẻ biến mất khi nhận `question.replied` / `question.rejected`.
+  - Nhiều yêu cầu cùng lúc: xếp chồng theo thứ tự đến, yêu cầu cũ nhất ở dưới cùng (gần ngón tay nhất).
+  - Khi có thẻ chờ, ô nhập vẫn dùng được (người dùng có thể nhắn thêm).
 - Ô nhập: nhiều dòng, nút Gửi; khi lane busy → nút chuyển thành ⏹ **Dừng** (abort). Giữ bản nháp theo lane khi rời màn hình.
 - Tự cuộn xuống cuối khi có nội dung mới **chỉ khi** người dùng đang ở cuối; ngược lại hiện nút "↓ Tin mới".
 - iPad 2 cột (task 004): chat hiện ở cột phải.
 
 ### 3. Test
 - Unit: reducer với chuỗi sự kiện thật (user msg → assistant msg → part text + nhiều delta → tool pending→running→completed → step-finish → permission.asked → replied → idle); gộp delta đúng thứ tự; model fromJson chịu field lạ; mapping body cho permission/question reply.
-- Widget: render text/markdown, thẻ tool mở rộng, thẻ quyền gọi đúng API, nút Gửi ↔ Dừng theo trạng thái, nút "Tin mới".
+- Widget: render text/markdown, thẻ tool mở rộng; **một chạm** vào nút quyền gọi đúng API với đúng `reply`; câu hỏi chọn một gửi ngay khi chạm; câu hỏi nhiều lựa chọn chỉ gửi khi bấm Gửi; "Khác…" gửi nhãn tự nhập; nút Gửi ↔ Dừng theo trạng thái; nút "Tin mới".
 - **Smoke thật** `tool/chat_smoke.dart`: SSH → tunnel → tạo session `smoke-chat-<ts>` → gửi prompt `Chỉ trả lời đúng một từ: pong` → chờ (≤ 90s) qua SSE đến khi session idle → in nội dung text cuối của assistant (phải chứa `pong`) → xoá session. (Model mặc định của server là `xingchi/gpt-6.1-sol`.)
 
 ## Môi trường test
