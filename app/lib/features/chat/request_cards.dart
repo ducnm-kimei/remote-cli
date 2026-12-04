@@ -1,21 +1,95 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
+import '../../ui/theme/ios_theme.dart';
+import '../../ui/widgets/widgets.dart';
+
+const permissionNames = <String, String>{
+  'bash': 'Chạy lệnh',
+  'edit': 'Sửa file',
+  'write': 'Tạo/ghi file',
+  'read': 'Đọc file',
+  'external_directory': 'Truy cập thư mục ngoài project',
+  'webfetch': 'Tải trang web',
+  'websearch': 'Tìm trên web',
+  'task': 'Chạy agent con',
+  'doom_loop': 'Agent lặp lại cùng thao tác',
+};
+
+String permissionName(String id) => permissionNames[id] ?? id;
 
 class RequestFrame extends StatelessWidget {
-  const RequestFrame({super.key, required this.child});
+  const RequestFrame({super.key, required this.child, required this.hint});
   final Widget child;
+  final String hint;
   @override
-  Widget build(BuildContext context) => Container(
-    margin: const EdgeInsets.fromLTRB(10, 6, 10, 4),
-    padding: const EdgeInsets.all(10),
-    decoration: BoxDecoration(
-      color: Theme.of(context).colorScheme.surfaceContainer,
-      border: Border.all(color: Colors.orange.shade700, width: 2),
-      borderRadius: BorderRadius.circular(12),
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: IosColors.resolve(IosColors.cell, context),
+            borderRadius: BorderRadius.circular(16),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x10000000),
+                blurRadius: 20,
+                offset: Offset(0, 6),
+              ),
+            ],
+          ),
+          child: child,
+        ),
+        const SizedBox(height: 8),
+        Text(
+          hint,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 12,
+            color: IosColors.resolve(IosColors.secondaryLabel, context),
+          ),
+        ),
+      ],
     ),
-    child: child,
+  );
+}
+
+class _RequestHeading extends StatelessWidget {
+  const _RequestHeading(this.label, this.icon);
+  final String label;
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 10),
+    child: Row(
+      children: [
+        Container(
+          width: 26,
+          height: 26,
+          decoration: const BoxDecoration(
+            color: IosColors.warning,
+            shape: BoxShape.circle,
+          ),
+          child: Icon(icon, size: 16, color: CupertinoColors.black),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            letterSpacing: .3,
+            color: IosColors.resolve(IosColors.warningLabel, context),
+          ),
+        ),
+      ],
+    ),
   );
 }
 
@@ -35,79 +109,122 @@ class PermissionCard extends StatelessWidget {
     final command =
         jsonString(request.metadata['command']) ??
         jsonString(jsonObject(request.metadata['input'])['command']);
-    final description = '${request.permission}: ${request.patterns.join(', ')}';
+    final description = permissionName(request.permission);
+    final scope = request.patterns.join(', ');
+    final alwaysScope =
+        (request.always.isEmpty ? request.patterns : request.always).join(', ');
     return RequestFrame(
+      hint: 'Chạm một nút là gửi luôn',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '⚠️ Agent xin quyền',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-          InkWell(
-            onTap: () => showDialog<void>(
+          const _RequestHeading('AGENT XIN QUYỀN', Icons.shield_outlined),
+          CupertinoButton(
+            padding: EdgeInsets.zero,
+            alignment: Alignment.centerLeft,
+            onPressed: () => showCupertinoDialog<void>(
               context: context,
-              builder: (context) => AlertDialog(
-                title: const Text('Chi tiết quyền'),
+              builder: (context) => CupertinoAlertDialog(
+                title: Text(description),
                 content: SingleChildScrollView(
                   child: SelectableText(
-                    '$description${command == null ? '' : '\n$command'}',
-                    style: const TextStyle(fontFamily: 'monospace'),
+                    '${request.permission}\n$scope${command == null ? '' : '\n$command'}',
+                    style: const TextStyle(fontFamily: 'Menlo'),
                   ),
                 ),
                 actions: [
-                  TextButton(
+                  CupertinoDialogAction(
                     onPressed: () => Navigator.pop(context),
                     child: const Text('Đóng'),
                   ),
                 ],
               ),
             ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text(
-                '$description${command == null ? '' : '\n$command'}',
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            child: Text(
+              description,
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+                color: IosColors.resolve(IosColors.label, context),
               ),
             ),
           ),
+          if (command != null) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1C1C1E),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: SelectableText(
+                '\$ $command',
+                style: const TextStyle(
+                  fontFamily: 'Menlo',
+                  fontSize: 13,
+                  height: 1.4,
+                  color: Color(0xFFF2F2F7),
+                ),
+              ),
+            ),
+          ],
+          if (scope.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text('Phạm vi: $scope', style: const TextStyle(fontSize: 13)),
+          ],
+          const SizedBox(height: 10),
+          PrimaryButton(
+            key: ValueKey('${request.id}-once'),
+            busy: replying == PermissionReply.once.name,
+            onPressed: replying != null
+                ? null
+                : () => onReply(PermissionReply.once),
+            child: const Text(
+              'Cho phép lần này',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+            ),
+          ),
+          const SizedBox(height: 8),
           Row(
             children: [
               for (final (reply, label) in [
-                (PermissionReply.reject, 'Từ chối'),
-                (PermissionReply.once, 'Cho phép lần này'),
                 (PermissionReply.always, 'Luôn cho phép'),
-              ])
+                (PermissionReply.reject, 'Từ chối'),
+              ]) ...[
+                if (reply == PermissionReply.reject) const SizedBox(width: 8),
                 Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 2),
-                    child: FilledButton.tonal(
-                      key: ValueKey('${request.id}-${reply.name}'),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 56),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 4,
-                          vertical: 8,
-                        ),
-                      ),
-                      onPressed: replying != null ? null : () => onReply(reply),
-                      child: replying == reply.name
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : Text(
-                              label,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(fontSize: 12),
+                  child: SecondaryButton(
+                    key: ValueKey('${request.id}-${reply.name}'),
+                    onPressed: replying != null ? null : () => onReply(reply),
+                    child: replying == reply.name
+                        ? const CupertinoActivityIndicator()
+                        : Text(
+                            label,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: IosColors.resolve(
+                                reply == PermissionReply.reject
+                                    ? IosColors.destructive
+                                    : IosColors.accent,
+                                context,
+                              ),
                             ),
-                    ),
+                          ),
                   ),
                 ),
+              ],
             ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            '“Luôn cho phép” áp dụng cho ${alwaysScope.isEmpty ? 'quyền này' : alwaysScope} đến khi server khởi động lại.',
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.4,
+              color: IosColors.resolve(IosColors.secondaryLabel, context),
+            ),
           ),
         ],
       ),
@@ -180,12 +297,27 @@ class _QuestionCardState extends State<QuestionCard> {
     _choose(index, value);
   }
 
+  Widget _skipButton() => CupertinoButton(
+    padding: const EdgeInsets.symmetric(horizontal: 4),
+    onPressed: _disabled ? null : widget.onReject,
+    child: Text(
+      'Bỏ qua',
+      style: TextStyle(
+        fontSize: 15,
+        color: IosColors.resolve(IosColors.secondaryLabel, context),
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => RequestFrame(
+    hint: widget.request.immediate
+        ? 'Chạm một lựa chọn là gửi luôn'
+        : 'Chọn câu trả lời rồi chạm Gửi',
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('❓ Agent hỏi', style: Theme.of(context).textTheme.titleSmall),
+        const _RequestHeading('AGENT HỎI', Icons.question_mark_rounded),
         for (
           var index = 0;
           index < widget.request.questions.length;
@@ -193,25 +325,46 @@ class _QuestionCardState extends State<QuestionCard> {
         ) ...[
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Text(
-              '${widget.request.questions[index].header}\n${widget.request.questions[index].question}'
-                  .trim(),
-              style: Theme.of(context).textTheme.titleSmall,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (widget.request.questions.length > 1 &&
+                    widget.request.questions[index].header.isNotEmpty)
+                  Text(
+                    widget.request.questions[index].header,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: IosColors.resolve(
+                        IosColors.secondaryLabel,
+                        context,
+                      ),
+                    ),
+                  ),
+                Text(
+                  widget.request.questions[index].question,
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w600,
+                    height: 1.3,
+                  ),
+                ),
+              ],
             ),
           ),
           for (final option in widget.request.questions[index].options)
             Padding(
               padding: const EdgeInsets.only(bottom: 6),
-              child: OutlinedButton(
+              child: CupertinoButton(
                 key: ValueKey('${widget.request.id}-$index-${option.label}'),
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(double.infinity, 54),
-                  backgroundColor:
-                      _answers[index]?.contains(option.label) == true
-                      ? Theme.of(context).colorScheme.secondaryContainer
-                      : null,
-                  alignment: Alignment.centerLeft,
-                  padding: const EdgeInsets.all(10),
+                minimumSize: const Size(double.infinity, 44),
+                color: _answers[index]?.contains(option.label) == true
+                    ? IosColors.resolve(IosColors.separator, context)
+                    : IosColors.resolve(IosColors.groupedBackground, context),
+                borderRadius: BorderRadius.circular(12),
+                alignment: Alignment.centerLeft,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 11,
                 ),
                 onPressed: _disabled
                     ? null
@@ -219,43 +372,65 @@ class _QuestionCardState extends State<QuestionCard> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(option.label),
+                    Text(
+                      option.label,
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: IosColors.resolve(IosColors.accent, context),
+                      ),
+                    ),
                     if (option.description.isNotEmpty)
                       Text(
                         option.description,
-                        style: const TextStyle(fontSize: 12),
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: IosColors.resolve(IosColors.label, context),
+                        ),
                       ),
                   ],
                 ),
               ),
             ),
           if (widget.request.questions[index].custom) ...[
-            OutlinedButton(
-              style: OutlinedButton.styleFrom(
-                backgroundColor:
-                    _customAnswers[index] != null &&
-                        _answers[index]?.contains(_customAnswers[index]) == true
-                    ? Theme.of(context).colorScheme.secondaryContainer
-                    : null,
-              ),
-              onPressed: _disabled
-                  ? null
-                  : () {
-                      final custom = _customAnswers[index];
-                      if (custom == null) {
-                        setState(() => _customOpen.add(index));
-                      } else {
-                        _choose(index, custom);
-                      }
-                    },
-              child: Text(
-                _customAnswers[index] == null
-                    ? 'Khác…'
-                    : 'Khác: ${_customAnswers[index]}',
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: CupertinoButton(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    alignment: Alignment.centerLeft,
+                    color:
+                        _customAnswers[index] != null &&
+                            _answers[index]?.contains(_customAnswers[index]) ==
+                                true
+                        ? IosColors.resolve(
+                            IosColors.groupedBackground,
+                            context,
+                          )
+                        : null,
+                    onPressed: _disabled
+                        ? null
+                        : () {
+                            final custom = _customAnswers[index];
+                            if (custom == null) {
+                              setState(() => _customOpen.add(index));
+                            } else {
+                              _choose(index, custom);
+                            }
+                          },
+                    child: Text(
+                      _customAnswers[index] == null
+                          ? 'Khác…'
+                          : 'Khác: ${_customAnswers[index]}',
+                      style: const TextStyle(fontSize: 15),
+                    ),
+                  ),
+                ),
+                if (widget.request.immediate) _skipButton(),
+              ],
             ),
             if (_customAnswers[index] != null)
-              TextButton(
+              CupertinoButton(
                 onPressed: _disabled
                     ? null
                     : () => setState(() => _customOpen.add(index)),
@@ -272,17 +447,12 @@ class _QuestionCardState extends State<QuestionCard> {
         Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
-            TextButton(
-              onPressed: _disabled ? null : widget.onReject,
-              child: const Text('Bỏ qua'),
-            ),
+            if (!widget.request.immediate ||
+                !widget.request.questions.single.custom)
+              _skipButton(),
             if (widget.replying != null) ...[
               const SizedBox(width: 12),
-              const SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
+              const CupertinoActivityIndicator(),
             ] else if (!widget.request.immediate)
               FilledButton(
                 key: ValueKey('${widget.request.id}-send'),

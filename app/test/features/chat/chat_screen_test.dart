@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +10,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/message_view.dart';
+import 'package:remote_cli/ui/theme/ios_theme.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
@@ -37,8 +39,12 @@ void main() {
     addTearDown(container.dispose);
   });
 
-  Future<void> showChat(WidgetTester tester) async {
-    tester.view.physicalSize = const Size(390, 900);
+  Future<void> showChat(
+    WidgetTester tester, {
+    Brightness brightness = Brightness.light,
+    Size size = const Size(390, 900),
+  }) async {
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -46,6 +52,7 @@ void main() {
       UncontrolledProviderScope(
         container: container,
         child: MaterialApp(
+          theme: IosTheme.material(brightness),
           home: ChatScreen(serverId: 'server', lane: chatLane),
         ),
       ),
@@ -118,7 +125,7 @@ void main() {
       ];
       await showChat(tester);
       expect(find.text('Đầu vào'), findsNothing);
-      await tester.tap(find.text('edit  lib/main.dart'));
+      await tester.tap(find.text('Sửa  lib/main.dart'));
       await tester.pumpAndSettle();
       expect(find.text('Đầu vào'), findsOneWidget);
       expect(find.text('Xem thêm'), findsOneWidget);
@@ -153,22 +160,25 @@ void main() {
         for (final choice in PermissionReply.values) {
           expect(
             tester
-                .widget<FilledButton>(
-                  find.byKey(ValueKey('per_1-${choice.name}')),
+                .widget<CupertinoButton>(
+                  find.descendant(
+                    of: find.byKey(ValueKey('per_1-${choice.name}')),
+                    matching: find.byType(CupertinoButton),
+                  ),
                 )
                 .onPressed,
             isNull,
           );
         }
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.byType(CupertinoActivityIndicator), findsOneWidget);
         client.replyGate!.complete();
         await tester.pump();
-        expect(find.text('⚠️ Agent xin quyền'), findsOneWidget);
+        expect(find.text('AGENT XIN QUYỀN'), findsOneWidget);
         lanes.emitEvent(
           chatEvent('permission.replied', {'requestID': 'per_1'}),
         );
         await tester.pumpAndSettle();
-        expect(find.text('⚠️ Agent xin quyền'), findsNothing);
+        expect(find.text('AGENT XIN QUYỀN'), findsNothing);
       },
     );
   }
@@ -187,7 +197,12 @@ void main() {
       );
       expect(
         tester
-            .widget<FilledButton>(find.byKey(const ValueKey('per_1-always')))
+            .widget<CupertinoButton>(
+              find.descendant(
+                of: find.byKey(const ValueKey('per_1-always')),
+                matching: find.byType(CupertinoButton),
+              ),
+            )
             .onPressed,
         isNotNull,
       );
@@ -210,7 +225,7 @@ void main() {
     ]);
     lanes.emitEvent(chatEvent('question.replied', {'requestID': 'que_1'}));
     await tester.pumpAndSettle();
-    expect(find.text('❓ Agent hỏi'), findsNothing);
+    expect(find.text('AGENT HỎI'), findsNothing);
     lanes.emitEvent(
       chatEvent('question.asked', {
         'id': 'que_2',
@@ -464,7 +479,7 @@ void main() {
       );
       await tester.tap(find.byTooltip('Chọn model'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('✓ xingchi/gpt-6.1-sol'));
+      await tester.tap(find.byKey(const ValueKey('model-xingchi/gpt-6.1-sol')));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Chọn agent'));
       await tester.pumpAndSettle();
@@ -479,7 +494,7 @@ void main() {
   );
 
   testWidgets(
-    'reasoning starts collapsed; assistant errors and usage stay visible',
+    'reasoning starts collapsed; errors stay visible and busy usage is hidden',
     (tester) async {
       client.history = [
         ChatMessage.fromJson({
@@ -511,11 +526,40 @@ void main() {
       expect(find.text('Đang suy nghĩ…'), findsOneWidget);
       expect(find.text('Nội dung suy nghĩ'), findsNothing);
       expect(find.text('Lỗi thử nghiệm'), findsOneWidget);
-      expect(find.text('12 token · \$0.01000'), findsOneWidget);
+      expect(find.text('12 token · \$0.01000'), findsNothing);
       expect(find.text('step-finish'), findsNothing);
       await tester.tap(find.text('Đang suy nghĩ…'));
       await tester.pumpAndSettle();
       expect(find.text('Nội dung suy nghĩ'), findsOneWidget);
     },
   );
+
+  for (final brightness in Brightness.values) {
+    for (final size in [const Size(390, 844), const Size(1180, 820)]) {
+      testWidgets('iOS chat controls and cards in $brightness at $size', (
+        tester,
+      ) async {
+        client.history = [
+          textMessage('user', 'Xin chào', role: 'user'),
+          textMessage('agent', 'Mình sẽ kiểm tra.'),
+        ];
+        client.questionList = [chatQuestion(custom: true)];
+        await showChat(tester, brightness: brightness, size: size);
+        expect(find.byType(CupertinoNavigationBar), findsOneWidget);
+        expect(find.text('project · server'), findsOneWidget);
+        expect(find.text('gpt-6.1-sol'), findsOneWidget);
+        expect(find.text('Agent: build'), findsOneWidget);
+        expect(find.byKey(const ValueKey('context-meter')), findsOneWidget);
+        expect(find.text('AGENT HỎI'), findsOneWidget);
+        expect(find.text('Chạm một lựa chọn là gửi luôn'), findsOneWidget);
+        expect(find.byTooltip('Thêm nội dung'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('que_1-0-B')));
+        await tester.pump();
+        expect(client.replies.single['answers'], [
+          ['B'],
+        ]);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
 }

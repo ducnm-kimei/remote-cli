@@ -192,7 +192,17 @@ void main() {
       expect(client.callbackMethod, 2);
       expect(client.callbackCode, isNull);
       expect(client.callbackTimeout, const Duration(minutes: 10));
-      expect(find.text('Đang chờ bạn đăng nhập…'), findsOneWidget);
+      expect(find.text('Đang chờ bạn xác nhận trên ChatGPT…'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Huỷ'),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView).first,
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
       await tester.tap(find.text('Huỷ'));
       await tester.pumpAndSettle();
       expect(client.callbackCancelled, isTrue);
@@ -546,12 +556,12 @@ http_headers = { "Authorization" = "Bearer fixture-primary", "x-api-key" = "fixt
             )
             .first;
         await tester.scrollUntilVisible(
-          find.text('Provider custom (trợ lý AI)'),
+          find.text('Provider riêng (relay)'),
           250,
           scrollable: outerScrollable(),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Provider custom (trợ lý AI)'));
+        await tester.tap(find.text('Provider riêng (relay)'));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('assistant-source-input')),
