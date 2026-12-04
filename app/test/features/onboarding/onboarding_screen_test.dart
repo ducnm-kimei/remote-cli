@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/opencode/onboarding_models.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/onboarding/model_provider_screen.dart';
@@ -236,6 +237,12 @@ void main() {
       expect(client.savedKeys, {'openai': 'fixture-api-key'});
       expect(client.prompts.single.model!.modelId, 'cheap');
       expect(client.deleted, ['ses_0']);
+      expect(
+        ProviderScope.containerOf(
+          tester.element(find.byType(ModelProviderScreen)),
+        ).read(ephemeralSessionRegistryProvider('s')).sessionIds,
+        {'ses_0'},
+      );
       expect(find.text('Đặt model mặc định?'), findsOneWidget);
       await tester.tap(find.text('Để sau'));
       await tester.pumpAndSettle();

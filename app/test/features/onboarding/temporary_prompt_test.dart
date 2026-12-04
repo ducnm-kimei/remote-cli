@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_registry.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/features/onboarding/temporary_prompt.dart';
 
@@ -10,6 +11,53 @@ void main() {
   const runner = TemporaryPromptRunner(
     timeout: Duration(seconds: 1),
     pollInterval: Duration(milliseconds: 1),
+  );
+
+  test('tracks pending creation, registers before prompting and retains ID until after deletion', () async {
+    final registry = EphemeralSessionRegistry();
+    addTearDown(registry.dispose);
+    final client = _RegistryPromptClient(registry);
+    final result = runner.run(
+      client: client,
+      registry: registry,
+      model: const ChatModel(providerId: 'paid', modelId: 'configured'),
+      prompt: 'ok',
+      titlePrefix: 'api-key-test',
+    );
+    await client.creating.future;
+    expect(registry.pendingPrefixes, {'api-key-test'});
+    expect(registry.sessionIds, isEmpty);
+    client.createGate.complete();
+    await client.deleting.future;
+    expect(registry.pendingPrefixes, isEmpty);
+    expect(registry.sessionIds, {'ses_0'});
+    client.deleteGate.complete();
+    expect(await result, 'ok');
+    expect(client.deleted, ['ses_0']);
+    expect(registry.sessionIds, {'ses_0'});
+  });
+
+  test(
+    'creation failure releases pending prefix without registering an ID',
+    () async {
+      final registry = EphemeralSessionRegistry();
+      addTearDown(registry.dispose);
+      final client = _RegistryPromptClient(registry)..failCreate = true;
+      client.createGate.complete();
+      await expectLater(
+        runner.run(
+          client: client,
+          registry: registry,
+          model: const ChatModel(providerId: 'paid', modelId: 'configured'),
+          prompt: 'ok',
+          titlePrefix: 'setup-assistant',
+        ),
+        throwsStateError,
+      );
+      expect(registry.pendingPrefixes, isEmpty);
+      expect(registry.sessionIds, isEmpty);
+      expect(client.deleted, isEmpty);
+    },
   );
 
   test(
@@ -224,6 +272,62 @@ void main() {
   );
 }
 
+class _RegistryPromptClient extends FakeOnboardingClient {
+  _RegistryPromptClient(this.registry);
+  final EphemeralSessionRegistry registry;
+  final creating = Completer<void>();
+  final createGate = Completer<void>();
+  final deleting = Completer<void>();
+  final deleteGate = Completer<void>();
+  bool failCreate = false;
+
+  @override
+  Future<OpencodeSession> createSession(
+    String directory, {
+    String? title,
+    bool askToolPermission = false,
+  }) async {
+    creating.complete();
+    await createGate.future;
+    if (failCreate) throw StateError('create failed');
+    return super.createSession(
+      directory,
+      title: title,
+      askToolPermission: askToolPermission,
+    );
+  }
+
+  @override
+  Future<void> promptAsync(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) {
+    expect(registry.sessionIds, contains(sessionId));
+    expect(registry.pendingPrefixes, isEmpty);
+    return super.promptAsync(
+      sessionId,
+      directory: directory,
+      text: text,
+      model: model,
+      system: system,
+    );
+  }
+
+  @override
+  Future<void> deleteSession(String id, {required String directory}) async {
+    deleting.complete();
+    await deleteGate.future;
+    await super.deleteSession(id, directory: directory);
+  }
+}
+
 class _ToolAttemptClient extends FakeOnboardingClient {
   _ToolAttemptClient() {
     permissions.addAll(const [
@@ -258,6 +362,7 @@ class _ToolAttemptClient extends FakeOnboardingClient {
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
+    int? limit = 100,
   }) {
     if (permissionReplies.length >= 2) {
       return super.messages(sessionId, directory: directory);

@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/onboarding_models.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/ssh/local_forwarder.dart';
@@ -413,6 +414,7 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
       } else {
         final result = await const TemporaryPromptRunner().run(
           client: client,
+          registry: ref.read(ephemeralSessionRegistryProvider(widget.serverId)),
           model: ChatModel(
             providerId: provider.id,
             modelId: selectedModel.first.id,
@@ -1532,6 +1534,7 @@ class _ProviderAssistantScreenState
       final catalog = _catalog ?? await client.providerCatalog();
       final response = await const TemporaryPromptRunner().runFree(
         client: client,
+        registry: ref.read(ephemeralSessionRegistryProvider(widget.serverId)),
         catalog: catalog,
         preferredModelId: _selectedModel,
         prompt: prompt,
@@ -1670,6 +1673,7 @@ class _ProviderAssistantScreenState
       );
       final result = await const TemporaryPromptRunner().run(
         client: client,
+        registry: ref.read(ephemeralSessionRegistryProvider(widget.serverId)),
         model: ChatModel(
           providerId: checkedProfile.providerKey,
           modelId: checkedProfile.defaultModel ?? discovered.first,

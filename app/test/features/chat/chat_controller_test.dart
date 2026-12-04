@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
@@ -12,6 +13,7 @@ import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import '../../support/fake_chat.dart';
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
 
 Future<void> flush() async {
   for (var index = 0; index < 8; index++) {
@@ -35,6 +37,7 @@ void main() {
     );
     container = ProviderContainer(
       overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
         laneClientProvider('server').overrideWithValue(client),
         lanesControllerProvider('server').overrideWith(() => lanes),
       ],
@@ -108,6 +111,7 @@ void main() {
       refPreferences().model(const ChatModel(providerId: 'p', modelId: 'm'));
       refPreferences().agent('plan');
       final send = controller().send('hello');
+      await flush();
       expect(state().messages.single.delivery, MessageDelivery.sending);
       expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
       client.promptGate!.complete();
@@ -138,6 +142,7 @@ void main() {
     client.failPrompt = true;
     client.promptGate = Completer<void>();
     final send = controller().send('next');
+    await flush();
     final id = client.prompts.single['messageID'];
     lanes.emitEvent(
       chatEvent('message.updated', {
@@ -251,6 +256,7 @@ void main() {
     manager.clients['server'] = client;
     final recovering = ProviderContainer(
       overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
         lanesControllerProvider('server').overrideWith(() => lanes),
       ],
@@ -264,6 +270,7 @@ void main() {
     client.failPrompt = true;
     client.failReply = true;
     final sending = notifier.send('retry after reconnect');
+    await flush();
     final reply = notifier.replyPermission(
       chatPermission(),
       PermissionReply.once,

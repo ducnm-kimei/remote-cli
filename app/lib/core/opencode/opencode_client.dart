@@ -188,12 +188,16 @@ class OpencodeClient {
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
+    int? limit = 100,
   }) async =>
       _objects(
             await _request(
               'GET',
               '/session/${Uri.encodeComponent(sessionId)}/message',
-              query: {'directory': directory, 'limit': '100'},
+              query: {
+                'directory': directory,
+                if (limit != null) 'limit': '$limit',
+              },
             ),
           )
           .map(ChatMessage.fromJson)
@@ -209,6 +213,7 @@ class OpencodeClient {
     String? agent,
     String? system,
     Map<String, bool>? tools,
+    bool noReply = false,
   }) async {
     await _request(
       'POST',
@@ -223,6 +228,7 @@ class OpencodeClient {
         'agent': ?agent,
         'system': ?system,
         'tools': ?tools,
+        if (noReply) 'noReply': true,
       },
     );
   }

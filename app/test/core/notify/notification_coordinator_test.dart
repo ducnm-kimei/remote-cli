@@ -9,10 +9,15 @@ import 'package:remote_cli/core/notify/notification_banner.dart';
 import 'package:remote_cli/core/notify/notification_coordinator.dart';
 import 'package:remote_cli/core/notify/notification_intent.dart';
 import 'package:remote_cli/core/notify/pending_action_queue.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
+import 'package:remote_cli/core/opencode/onboarding_models.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/handoff/handoff_controller.dart';
+import 'package:remote_cli/features/handoff/handoff_service.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/onboarding/temporary_prompt.dart';
 import 'package:remote_cli/features/settings/settings_controller.dart';
 import 'package:remote_cli/router.dart';
 
@@ -88,6 +93,7 @@ class TestNotifyClient extends FakeLaneClient {
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
+    int? limit = 100,
   }) async => [
     ChatMessage(
       info: MessageInfo(id: 'msg', sessionId: sessionId, role: 'assistant'),
@@ -103,6 +109,147 @@ class TestNotifyClient extends FakeLaneClient {
     required String directory,
     String? message,
   }) async => replies.add('$requestId:${reply.name}:$directory');
+}
+
+class HandoffNotifyClient extends TestNotifyClient {
+  HandoffNotifyClient({required this.createdBeforeResponse}) : super(11001);
+
+  final bool createdBeforeResponse;
+  late void Function(OpencodeEvent) emit;
+  final _waitingCreated = <String, OpencodeEvent>{};
+  final deleted = <String>[];
+  final noReplyMarkers = <String>[];
+
+  @override
+  Future<ChatOptions> chatOptions({required String directory}) async =>
+      const ChatOptions();
+
+  @override
+  Future<ProviderCatalog> providerCatalog() async =>
+      ProviderCatalog(providers: [], connectedIds: {});
+
+  @override
+  Future<OpencodeSession> createSession(
+    String directory, {
+    String? title,
+    bool askToolPermission = false,
+  }) async {
+    final session = OpencodeSession(
+      id: askToolPermission ? 'tmp' : 'next',
+      title: title!,
+      directory: directory,
+      projectId: 'p',
+    );
+    sessionLists[directory] = [...sessionLists[directory]!, session];
+    final event = OpencodeEvent(
+      type: 'session.created',
+      directory: directory,
+      properties: {'info': session.toJson()},
+    );
+    if (createdBeforeResponse) {
+      emit(event);
+      // Allow the SSE consumer to decide while POST is still outstanding.
+      await Future<void>.delayed(Duration.zero);
+    } else {
+      _waitingCreated[session.id] = event;
+    }
+    return session;
+  }
+
+  @override
+  Future<void> promptAsync(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) async {
+    if (_waitingCreated.remove(sessionId) case final event?) emit(event);
+    if (noReply) {
+      noReplyMarkers.add(sessionId);
+      emit(
+        OpencodeEvent(
+          type: 'message.updated',
+          properties: {
+            'info': {'id': 'marker', 'sessionID': sessionId, 'role': 'user'},
+          },
+        ),
+      );
+      emit(
+        OpencodeEvent(
+          type: 'session.idle',
+          properties: {'sessionID': sessionId},
+        ),
+      );
+    } else if (sessionId == 'tmp') {
+      emit(
+        const OpencodeEvent(
+          type: 'session.status',
+          properties: {
+            'sessionID': 'tmp',
+            'status': {'type': 'busy'},
+          },
+        ),
+      );
+      emit(
+        const OpencodeEvent(
+          type: 'permission.asked',
+          properties: {
+            'sessionID': 'tmp',
+            'id': 'tmp_permission',
+            'permission': 'bash',
+          },
+        ),
+      );
+      emit(
+        const OpencodeEvent(
+          type: 'session.idle',
+          properties: {'sessionID': 'tmp'},
+        ),
+      );
+    }
+  }
+
+  @override
+  Future<List<ChatMessage>> messages(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+  }) async => sessionId == 'next'
+      ? []
+      : [
+          ChatMessage(
+            info: MessageInfo(
+              id: 'reply-$sessionId',
+              sessionId: sessionId,
+              role: 'assistant',
+              completedAt: DateTime.utc(2026),
+            ),
+            parts: [
+              ChatPart({'type': 'text', 'text': 'Summary or completed work'}),
+            ],
+          ),
+        ];
+
+  @override
+  Future<void> deleteSession(String id, {required String directory}) async {
+    deleted.add(id);
+    sessionLists[directory] = sessionLists[directory]!
+        .where((s) => s.id != id)
+        .toList();
+    emit(
+      OpencodeEvent(
+        type: 'session.deleted',
+        properties: {
+          'info': {'id': id},
+        },
+      ),
+    );
+  }
 }
 
 Future<void> flush() async {
@@ -254,6 +401,268 @@ void main() {
     expect(await PendingActionQueue(store).read(), isEmpty);
     expect(gateway.cancelled.single.requestId, 'p');
   });
+
+  test('background handoff notifies once, opens its successor and retains permission/idle notifications', () async {
+    await coordinator.start();
+    ready('a');
+    await flush();
+    coordinator.setForeground(false);
+    final stream = streams[11001]!;
+    stream.emit(
+      const OpencodeEvent(
+        type: 'session.updated',
+        directory: '/project',
+        properties: {
+          'info': {
+            'id': 'next',
+            'title': 'Lane (tiếp 1)',
+            'projectID': 'p',
+            'directory': '/project',
+          },
+        },
+      ),
+    );
+    await flush();
+    expect(gateway.shown, isEmpty);
+    const link = LaneLink(
+      serverId: 'a',
+      oldId: 'lane',
+      newId: 'next',
+      oldTitle: 'Lane',
+      newTitle: 'Lane (tiếp 1)',
+      directory: '/project',
+      messageId: 'handoff',
+      summary: 'summary',
+      reason: 'budget',
+    );
+    final lanes = container.read(lanesControllerProvider('a').notifier);
+    lanes.handoffCompleted(link);
+    lanes.handoffCompleted(link);
+    await flush();
+    final handoff = gateway.shown.single;
+    expect(handoff.kind, NotificationKind.handoff);
+    expect(handoff.title, '🔁 Lane: đã tóm tắt và tiếp tục ở lane mới');
+    expect(handoff.sessionId, 'next');
+    coordinator.openLane(handoff.target);
+    expect(
+      container.read(routerProvider).routeInformationProvider.value.uri.path,
+      '/servers/a/lanes/next',
+    );
+
+    stream.emit(
+      const OpencodeEvent(
+        type: 'permission.asked',
+        directory: '/project',
+        properties: {
+          'sessionID': 'next',
+          'id': 'per_next',
+          'permission': 'bash',
+          'patterns': ['dart analyze'],
+        },
+      ),
+    );
+    stream.emit(
+      const OpencodeEvent(
+        type: 'permission.replied',
+        properties: {'sessionID': 'next', 'requestID': 'per_next'},
+      ),
+    );
+    stream.emit(
+      const OpencodeEvent(
+        type: 'session.status',
+        properties: {
+          'sessionID': 'next',
+          'status': {'type': 'busy'},
+        },
+      ),
+    );
+    stream.emit(
+      const OpencodeEvent(
+        type: 'session.idle',
+        properties: {'sessionID': 'next'},
+      ),
+    );
+    await flush();
+    expect(gateway.shown.map((intent) => intent.kind), [
+      NotificationKind.handoff,
+      NotificationKind.permission,
+      NotificationKind.idle,
+    ]);
+    expect(gateway.shown.every((intent) => intent.sessionId == 'next'), true);
+  });
+
+  for (final createdBeforeResponse in [false, true]) {
+    test(
+      'complete handoff has exactly handoff + successor idle; SSE before POST = $createdBeforeResponse',
+      () async {
+        final client = HandoffNotifyClient(
+          createdBeforeResponse: createdBeforeResponse,
+        );
+        manager.clients['a'] = client;
+        await coordinator.start();
+        ready('a');
+        await flush();
+        coordinator.setForeground(false);
+        final stream = streams[11001]!;
+        client.emit = stream.emit;
+        final link = await container
+            .read(handoffControllerProvider('a').notifier)
+            .transfer(
+              'lane',
+              model: const ChatModel(providerId: 'paid', modelId: 'configured'),
+              manual: true,
+            );
+        expect(link?.newId, 'next');
+        expect(client.deleted, ['tmp']);
+        expect(client.noReplyMarkers, ['lane']);
+        final registry = container.read(ephemeralSessionRegistryProvider('a'));
+        expect(registry.sessionIds, {'tmp'});
+        expect(registry.handoffTargetIds, {'next'});
+        expect(
+          container.read(visibleLanesProvider('a')).lanes.keys,
+          contains('next'),
+        );
+        stream.emit(
+          const OpencodeEvent(
+            type: 'session.status',
+            properties: {
+              'sessionID': 'next',
+              'status': {'type': 'busy'},
+            },
+          ),
+        );
+        stream.emit(
+          const OpencodeEvent(
+            type: 'session.idle',
+            properties: {'sessionID': 'next'},
+          ),
+        );
+        stream.emit(
+          const OpencodeEvent(
+            type: 'session.status',
+            properties: {
+              'sessionID': 'next',
+              'status': {'type': 'idle'},
+            },
+          ),
+        );
+        // Delayed events after DELETE lack the original temporary title.
+        stream.emit(
+          const OpencodeEvent(
+            type: 'session.created',
+            properties: {
+              'info': {
+                'id': 'tmp',
+                'title': 'Renamed summary',
+                'directory': '/project',
+              },
+            },
+          ),
+        );
+        stream.emit(
+          const OpencodeEvent(
+            type: 'session.error',
+            properties: {'sessionID': 'tmp', 'error': 'late error'},
+          ),
+        );
+        if (createdBeforeResponse) {
+          await Future<void>.delayed(const Duration(milliseconds: 2100));
+        }
+        await flush();
+        expect(gateway.shown.map((intent) => intent.kind), [
+          NotificationKind.handoff,
+          NotificationKind.idle,
+        ]);
+        expect(
+          gateway.shown.every((intent) => intent.sessionId == 'next'),
+          true,
+        );
+        expect(
+          container.read(visibleLanesProvider('a')).lanes,
+          isNot(contains('tmp')),
+        );
+      },
+    );
+  }
+
+  test(
+    'onboarding API key and assistant temporary sessions never notify',
+    () async {
+      final client = HandoffNotifyClient(createdBeforeResponse: true);
+      manager.clients['a'] = client;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      coordinator.setForeground(false);
+      client.emit = streams[11001]!.emit;
+      for (final prefix in [
+        'api-key-test',
+        'setup-assistant',
+        'custom-provider-test',
+        'another-temporary-prompt',
+      ]) {
+        await const TemporaryPromptRunner(
+          pollInterval: Duration(milliseconds: 1),
+        ).run(
+          client: client,
+          registry: container.read(ephemeralSessionRegistryProvider('a')),
+          model: const ChatModel(providerId: 'paid', modelId: 'configured'),
+          prompt: 'ok',
+          titlePrefix: prefix,
+        );
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 2100));
+      await flush();
+      expect(gateway.shown, isEmpty);
+      expect(client.deleted, hasLength(4));
+    },
+  );
+
+  testWidgets(
+    'unclaimed created event waits at most 2 seconds; unrelated lanes notify immediately',
+    (tester) async {
+      await coordinator.start();
+      ready('a');
+      await tester.pump();
+      coordinator.setForeground(false);
+      final stream = streams[11001]!;
+      final registry = container.read(ephemeralSessionRegistryProvider('a'));
+      registry.beginHandoffTarget('Lane (tiếp 1)');
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.created',
+          properties: {
+            'info': {
+              'id': 'ordinary-same-title',
+              'title': 'Lane (tiếp 1)',
+              'directory': '/project',
+            },
+          },
+        ),
+      );
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.created',
+          properties: {
+            'info': {
+              'id': 'ordinary',
+              'title': 'Another lane',
+              'directory': '/project',
+            },
+          },
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 1999));
+      expect(gateway.shown.map((i) => i.sessionId), ['ordinary']);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(gateway.shown.map((i) => i.sessionId), [
+        'ordinary',
+        'ordinary-same-title',
+      ]);
+      registry.endHandoffTarget('Lane (tiếp 1)');
+      container.dispose();
+    },
+  );
 
   test('background isolate port dispatches through the existing connection without navigation', () async {
     await coordinator.start();

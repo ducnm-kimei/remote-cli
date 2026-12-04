@@ -9,6 +9,11 @@ import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/semver.dart';
 import '../lanes/lane_state.dart';
+import '../handoff/handoff_controller.dart';
+import '../handoff/handoff_policy.dart';
+import '../handoff/handoff_repository.dart';
+import '../handoff/handoff_transcript.dart';
+import '../handoff/handoff_widgets.dart';
 import 'chat_controller.dart';
 import 'chat_state.dart';
 import 'message_view.dart';
@@ -43,6 +48,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     super.initState();
     _text.text = ref.read(chatPreferencesProvider(_key)).draft;
     _scroll.addListener(_onScroll);
+    scheduleMicrotask(() {
+      if (mounted) {
+        unawaited(
+          ref
+              .read(handoffControllerProvider(widget.serverId).notifier)
+              .inspect(widget.lane.id)
+              .catchError((Object _) => const HandoffDecision()),
+        );
+      }
+    });
   }
 
   @override
@@ -95,6 +110,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     _text.clear();
     final sent = await _controller.send(text);
     if (!sent && mounted) {
+      _text.text = text;
+      ref.read(chatPreferencesProvider(_key).notifier).draft(text);
+      setState(() {});
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -128,6 +146,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
     final preferences = ref.watch(chatPreferencesProvider(_key));
+    final handoff = ref.watch(
+      handoffControllerProvider(widget.serverId),
+    )[widget.lane.id];
+    final handoffData = ref.watch(handoffRepositoryProvider).asData?.value;
+    final outgoing = handoffData?.outgoing(widget.serverId, widget.lane.id);
+    final incoming = handoffData?.incoming(widget.serverId, widget.lane.id);
+    final transferring =
+        (handoff?.transferring ?? false) || incoming?.accepted == false;
+    final decision =
+        handoff?.decision ??
+        const HandoffPolicy().evaluate(
+          contextTokens: state.lastAssistant?.contextTokens ?? 0,
+          turns: 0,
+          busy: state.busy,
+        );
+    void openLane(String id) => context.go(
+      '/servers/${Uri.encodeComponent(widget.serverId)}/lanes/${Uri.encodeComponent(id)}',
+    );
     final serverConnection = ref.watch(
       connectionManagerProvider.select(
         (connections) =>
@@ -150,8 +186,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         setState(() => _newMessages = true);
       }
     });
+    ref.listen(handoffControllerProvider(widget.serverId), (before, next) {
+      final old = before?[widget.lane.id]?.decision;
+      final current = next[widget.lane.id]?.decision;
+      if (current?.canTransfer == true && current?.reason != old?.reason) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${current!.reason} Sẽ tóm tắt khi gửi tin tiếp theo.',
+            ),
+          ),
+        );
+      }
+    });
     return Scaffold(
       appBar: AppBar(
+        toolbarHeight: 78,
         automaticallyImplyLeading: false,
         leading: widget.onBack == null
             ? null
@@ -175,6 +225,54 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   ? '❌ Lỗi'
                   : '✅ Rảnh',
               style: Theme.of(context).textTheme.labelSmall,
+            ),
+            ContextMeter(
+              decision: decision,
+              budget: handoffData?.settings.budget ?? 150000,
+              onTap: () => showDialog<void>(
+                context: context,
+                builder: (dialogContext) => AlertDialog(
+                  title: const Text('Context của lane'),
+                  content: Text(
+                    '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
+                    'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo. Không ngắt agent đang chạy.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(dialogContext),
+                      child: const Text('Đóng'),
+                    ),
+                    FilledButton(
+                      onPressed:
+                          state.busy ||
+                              transferring ||
+                              outgoing != null ||
+                              !state.connected
+                          ? null
+                          : () {
+                              Navigator.pop(dialogContext);
+                              unawaited(
+                                _perform(() async {
+                                  await ref
+                                      .read(
+                                        handoffControllerProvider(
+                                          widget.serverId,
+                                        ).notifier,
+                                      )
+                                      .transfer(
+                                        widget.lane.id,
+                                        model: model,
+                                        agent: agent,
+                                        manual: true,
+                                      );
+                                }),
+                              );
+                            },
+                      child: const Text('Tóm tắt & chuyển lane ngay'),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ],
         ),
@@ -235,6 +333,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         child: LayoutBuilder(
           builder: (context, constraints) => Column(
             children: [
+              if (outgoing != null)
+                LaneLinkBanner(
+                  link: outgoing,
+                  outgoing: true,
+                  onOpen: () => openLane(outgoing.newId),
+                ),
+              if (incoming != null)
+                LaneLinkBanner(
+                  link: incoming,
+                  outgoing: false,
+                  onOpen: () => openLane(incoming.oldId),
+                ),
+              if (transferring) const HandoffProgress(),
+              if (handoff?.error case final error?)
+                Padding(padding: const EdgeInsets.all(8), child: Text(error)),
               if (_needsUpgrade(serverConnection.version))
                 _ChatUpgradeBanner(
                   version: serverConnection.version!,
@@ -330,11 +443,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           itemCount: state.messages.length,
                           itemBuilder: (context, index) {
                             final message = state.messages[index];
+                            if (isHandoffMessage(message)) {
+                              return HandoffContextCard(
+                                key: ValueKey(message.info.id),
+                                text: message.text,
+                              );
+                            }
                             return MessageView(
                               key: ValueKey(message.info.id),
                               message: message,
                               busy: state.busy,
-                              onRetry: state.connected
+                              onRetry:
+                                  state.connected &&
+                                      !transferring &&
+                                      outgoing == null
                                   ? () async {
                                       final sent = await _controller.retry(
                                         message.info.id,
@@ -428,6 +550,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       child: TextField(
                         key: const ValueKey('chat-input'),
                         controller: _text,
+                        enabled: !transferring && outgoing == null,
                         minLines: 1,
                         maxLines: constraints.maxHeight < 400 ? 2 : 6,
                         decoration: const InputDecoration(
@@ -447,7 +570,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       IconButton(
                         key: const ValueKey('chat-send-busy'),
                         tooltip: 'Gửi tin nhắn',
-                        onPressed: state.connected ? _send : null,
+                        onPressed:
+                            state.connected && !transferring && outgoing == null
+                            ? _send
+                            : null,
                         icon: const Icon(Icons.send),
                       ),
                     if (state.busy)
@@ -471,7 +597,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       FilledButton.icon(
                         key: const ValueKey('chat-send'),
                         onPressed:
-                            state.connected && _text.text.trim().isNotEmpty
+                            state.connected &&
+                                !transferring &&
+                                outgoing == null &&
+                                _text.text.trim().isNotEmpty
                             ? _send
                             : null,
                         icon: const Icon(Icons.send),

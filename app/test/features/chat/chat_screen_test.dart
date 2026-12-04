@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/message_view.dart';
@@ -13,6 +14,7 @@ import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
 import '../../support/fake_chat.dart';
 import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
 
 void main() {
   late ProviderContainer container;
@@ -27,6 +29,7 @@ void main() {
     );
     container = ProviderContainer(
       overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
         laneClientProvider('server').overrideWithValue(client),
         lanesControllerProvider('server').overrideWith(() => lanes),
       ],

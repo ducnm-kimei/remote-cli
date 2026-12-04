@@ -167,6 +167,7 @@ class FakeOnboardingClient extends OpencodeClient {
     String? agent,
     String? system,
     Map<String, bool>? tools,
+    bool noReply = false,
   }) async => prompts.add((
     id: sessionId,
     text: text,
@@ -194,6 +195,7 @@ class FakeOnboardingClient extends OpencodeClient {
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
+    int? limit = 100,
   }) async {
     final modelId = prompts
         .where((p) => p.id == sessionId)

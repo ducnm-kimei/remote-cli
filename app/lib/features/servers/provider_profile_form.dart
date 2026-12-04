@@ -66,6 +66,9 @@ class _ProviderProfileFormDialogState
     text: widget.profile?.defaultModel ?? '',
   );
   late final _secret = TextEditingController(text: widget.initialSecret ?? '');
+  late final _maxTurns = TextEditingController(
+    text: widget.profile?.maxTurns?.toString() ?? '',
+  );
   late String _npm =
       widget.profile?.npm ?? ProviderNpm.openaiCompatible.packageName;
   late bool _setAsDefault = widget.profile?.setAsDefault ?? false;
@@ -87,6 +90,7 @@ class _ProviderProfileFormDialogState
     _models.dispose();
     _defaultModel.dispose();
     _secret.dispose();
+    _maxTurns.dispose();
     for (final header in _headers) {
       header.dispose();
     }
@@ -267,6 +271,21 @@ class _ProviderProfileFormDialogState
                             : null,
                       ),
                       const SizedBox(height: 8),
+                      TextFormField(
+                        key: const ValueKey('provider-max-turns'),
+                        controller: _maxTurns,
+                        enabled: !_saving,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Giới hạn lượt mỗi lane (tuỳ chọn)',
+                        ),
+                        validator: (value) =>
+                            value == null ||
+                                value.trim().isEmpty ||
+                                (int.tryParse(value.trim()) ?? 0) > 0
+                            ? null
+                            : 'Nhập số nguyên lớn hơn 0.',
+                      ),
                       Text(
                         'Headers',
                         style: Theme.of(context).textTheme.titleMedium,
@@ -407,6 +426,7 @@ class _ProviderProfileFormDialogState
         : _defaultModel.text.trim(),
     headers: _headerValues,
     setAsDefault: widget.allowSetDefault && _setAsDefault,
+    maxTurns: int.tryParse(_maxTurns.text.trim()),
   );
 
   Future<void> _fetchModels() async {

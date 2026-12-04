@@ -24,6 +24,7 @@ class ProviderProfile {
     this.defaultModel,
     this.headers = const {},
     this.setAsDefault = false,
+    this.maxTurns,
   });
 
   final String id;
@@ -35,11 +36,15 @@ class ProviderProfile {
   final String? defaultModel;
   final Map<String, String> headers;
   final bool setAsDefault;
+  final int? maxTurns;
 
   static const providerKeyPattern = r'^[a-z0-9-]+$';
   static final _headerNamePattern = RegExp(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$");
 
   String? validate() {
+    if (maxTurns != null && maxTurns! <= 0) {
+      return 'Giới hạn lượt phải lớn hơn 0.';
+    }
     if (name.trim().isEmpty) return 'Hãy nhập tên hồ sơ provider.';
     if (!RegExp(providerKeyPattern).hasMatch(providerKey)) {
       return 'Khoá provider chỉ được chứa chữ thường, số và dấu gạch ngang.';
@@ -93,6 +98,7 @@ class ProviderProfile {
     'defaultModel': defaultModel,
     'headers': headers,
     'setAsDefault': setAsDefault,
+    'maxTurns': maxTurns,
   };
 
   factory ProviderProfile.fromJson(Map<String, dynamic> json) =>
@@ -108,5 +114,6 @@ class ProviderProfile {
           (key, value) => MapEntry(key, value as String),
         ),
         setAsDefault: json['setAsDefault'] as bool? ?? false,
+        maxTurns: (json['maxTurns'] as num?)?.toInt(),
       );
 }

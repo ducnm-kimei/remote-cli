@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
+import 'package:remote_cli/core/opencode/onboarding_models.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 
 import 'fake_lanes.dart';
@@ -84,6 +85,9 @@ QuestionRequest chatQuestion({
 );
 
 class FakeChatClient extends FakeLaneClient {
+  @override
+  Future<ProviderCatalog> providerCatalog() async =>
+      ProviderCatalog(providers: [], connectedIds: {});
   FakeChatClient() {
     projectList = [OpencodeProject(id: 'p', worktree: '/project')];
     sessionLists = {
@@ -122,6 +126,7 @@ class FakeChatClient extends FakeLaneClient {
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
+    int? limit = 100,
   }) async {
     historyDirectories.add(directory);
     final gate = historyGate;
@@ -149,6 +154,7 @@ class FakeChatClient extends FakeLaneClient {
     String? agent,
     String? system,
     Map<String, bool>? tools,
+    bool noReply = false,
   }) async {
     prompts.add({
       'sessionID': sessionId,

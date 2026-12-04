@@ -6,12 +6,16 @@ class ProviderModelInfo {
     required this.name,
     this.inputCost,
     this.outputCost,
+    this.contextLimit = 0,
+    this.contextTiers = const [],
   });
 
   final String id;
   final String name;
   final double? inputCost;
   final double? outputCost;
+  final int contextLimit;
+  final List<int> contextTiers;
 
   bool get isFree => inputCost == 0 && outputCost == 0;
   double get cost => (inputCost ?? double.infinity) + (outputCost ?? 0);
@@ -23,6 +27,15 @@ class ProviderModelInfo {
       name: jsonString(json['name']) ?? id,
       inputCost: _number(cost['input']),
       outputCost: _number(cost['output']),
+      contextLimit:
+          (jsonObject(json['limit'])['context'] as num?)?.toInt() ?? 0,
+      contextTiers: [
+        if (cost['tiers'] is List)
+          for (final raw in (cost['tiers'] as List).whereType<Map>())
+            if (jsonObject(raw['tier'])['type'] == 'context' &&
+                jsonObject(raw['tier'])['size'] is num)
+              (jsonObject(raw['tier'])['size'] as num).toInt(),
+      ],
     );
   }
 

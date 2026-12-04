@@ -3,8 +3,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_registry.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
+import 'package:remote_cli/features/handoff/handoff_repository.dart';
+import 'package:remote_cli/features/handoff/handoff_service.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_screen.dart';
@@ -119,6 +123,94 @@ void main() {
         );
       }
       expect(find.text('2 phút trước'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'temporary titles and registered IDs stay hidden when transferred lanes are shown',
+    (tester) async {
+      final state = example();
+      await showScreen(
+        tester,
+        state.copyWith(
+          lanes: {
+            'idle': state.lanes['idle']!,
+            'registered': Lane(
+              id: 'registered',
+              title: 'Renamed temporary session',
+              directory: '/workspace/backend',
+              projectId: 'p',
+              updatedAt: DateTime.now().toUtc(),
+            ),
+            for (final prefix in temporarySessionTitlePrefixes)
+              prefix: Lane(
+                id: prefix,
+                title: '$prefix-123',
+                directory: '/workspace/backend',
+                projectId: 'p',
+                updatedAt: DateTime.now().toUtc(),
+              ),
+          },
+        ),
+      );
+      // Registering a title-independent ID must rebuild the visible list too.
+      container
+          .read(ephemeralSessionRegistryProvider(server.id))
+          .register('registered');
+      final repository = container.read(handoffRepositoryProvider.notifier);
+      final data = await container.read(handoffRepositoryProvider.future);
+      await repository.settings(data.settings.copyWith(hideTransferred: false));
+      await tester.pumpAndSettle();
+      expect(find.text('Lane rảnh'), findsOneWidget);
+      expect(find.text('Renamed temporary session'), findsNothing);
+      for (final prefix in temporarySessionTitlePrefixes) {
+        expect(find.text('$prefix-123'), findsNothing);
+      }
+      expect(find.byType(ListTile), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'transferred lanes default hidden, then fade and sort below active lanes',
+    (tester) async {
+      await showScreen(tester, example());
+      final repository = container.read(handoffRepositoryProvider.notifier);
+      await repository.link(
+        LaneLink(
+          serverId: server.id,
+          oldId: 'permission',
+          newId: 'idle',
+          oldTitle: 'Cần duyệt',
+          newTitle: 'Lane rảnh',
+          directory: '/workspace/backend',
+          messageId: 'm',
+          summary: 'summary',
+          reason: 'budget',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('lane-permission')), findsNothing);
+      final settings = (await container.read(handoffRepositoryProvider.future))
+          .settings;
+      await repository.settings(settings.copyWith(hideTransferred: false));
+      await tester.pumpAndSettle();
+      final moved = find.byKey(const ValueKey('lane-permission'));
+      await tester.ensureVisible(moved);
+      expect(find.text('Đã chuyển ›'), findsOneWidget);
+      expect(
+        tester
+            .widget<Opacity>(
+              find.ancestor(of: moved, matching: find.byType(Opacity)).first,
+            )
+            .opacity,
+        .5,
+      );
+      expect(
+        tester.getTopLeft(moved).dy,
+        greaterThan(
+          tester.getTopLeft(find.byKey(const ValueKey('lane-idle'))).dy,
+        ),
+      );
     },
   );
 

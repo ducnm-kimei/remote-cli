@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import '../../core/opencode/ephemeral_session_registry.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/onboarding_models.dart';
 import 'onboarding_logic.dart';
@@ -41,6 +42,7 @@ class TemporaryPromptRunner {
     required ChatModel model,
     required String prompt,
     required String titlePrefix,
+    EphemeralSessionRegistry? registry,
     String? system,
     String? directory,
     Future<void>? cancelWhen,
@@ -62,12 +64,19 @@ class TemporaryPromptRunner {
         directory = projects.first.worktree;
       }
       checkCancellation();
-      final session = await client.createSession(
-        directory,
-        title: '$titlePrefix-${DateTime.now().millisecondsSinceEpoch}',
-        askToolPermission: true,
-      );
-      sessionId = session.id;
+      registry?.beginTemporary(titlePrefix);
+      late OpencodeSession session;
+      try {
+        session = await client.createSession(
+          directory,
+          title: '$titlePrefix-${DateTime.now().millisecondsSinceEpoch}',
+          askToolPermission: true,
+        );
+        sessionId = session.id;
+        registry?.register(session.id);
+      } finally {
+        registry?.endTemporary(titlePrefix);
+      }
       checkCancellation();
       await client.promptAsync(
         session.id,
@@ -138,6 +147,7 @@ class TemporaryPromptRunner {
           }
         }
         await client.deleteSession(sessionId, directory: directory);
+        registry?.unregister(sessionId);
       }
     }
   }
@@ -147,6 +157,7 @@ class TemporaryPromptRunner {
     required ProviderCatalog catalog,
     required String prompt,
     required String titlePrefix,
+    EphemeralSessionRegistry? registry,
     String? preferredModelId,
     String? system,
     String? directory,
@@ -184,6 +195,7 @@ class TemporaryPromptRunner {
           ),
           prompt: prompt,
           titlePrefix: titlePrefix,
+          registry: registry,
           system: system,
           directory: directory,
           cancelWhen: cancelWhen,

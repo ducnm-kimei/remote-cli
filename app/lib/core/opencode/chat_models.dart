@@ -89,6 +89,15 @@ class MessageInfo {
   final double cost;
   final Map<String, dynamic> tokens;
 
+  int get contextTokens {
+    final cache = jsonObject(tokens['cache']);
+    return [
+      tokens['input'],
+      cache['read'],
+      cache['write'],
+    ].whereType<num>().fold(0, (sum, value) => sum + value.toInt());
+  }
+
   int get totalTokens {
     if (tokens['total'] case final num total) return total.toInt();
     final cache = jsonObject(tokens['cache']);

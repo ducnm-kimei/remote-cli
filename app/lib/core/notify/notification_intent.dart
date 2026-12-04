@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-enum NotificationKind { created, idle, permission, question, error }
+enum NotificationKind { created, idle, permission, question, error, handoff }
 
 enum NotificationDelivery { system, banner }
 

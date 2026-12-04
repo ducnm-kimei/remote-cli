@@ -153,7 +153,7 @@ class ServerListScreen extends ConsumerWidget {
                                 Consumer(
                                   builder: (context, ref, _) {
                                     final laneState = ref.watch(
-                                      lanesControllerProvider(profile.id),
+                                      visibleLanesProvider(profile.id),
                                     );
                                     final count = laneState.lanes.values
                                         .where((lane) => lane.needsAttention)
