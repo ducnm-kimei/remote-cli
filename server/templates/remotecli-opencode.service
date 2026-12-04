@@ -1,0 +1,17 @@
+[Unit]
+Description=OpenCode server for remote-cli (loopback only)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment="PATH=@PATH@"
+ExecStart="@OPENCODE@" serve --hostname 127.0.0.1 --port @PORT@
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=remotecli-opencode
+
+[Install]
+WantedBy=default.target
