@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Thao tác với session</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0;font-family:-apple-system,"SF Pro Text","Inter",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:#0060DF;text-decoration:none}a:hover{color:#004BB0}
+button{font-family:inherit;cursor:pointer}
+</style>
+</helmet>
+<div style="position: relative; width: 390px; height: 844px; box-sizing: border-box; background: #F2F2F7; display: flex; flex-direction: column; overflow: hidden; color: #000">
+  <div style="display: flex; justify-content: space-between; align-items: center; padding: 14px 8px 0 12px">
+    <a href="SessionActions.dc.html" style="height: 44px; display: flex; align-items: center; padding: 0 4px; font-size: 17px">Sửa</a>
+    <a href="NewSession.dc.html" aria-label="Session mới" style="width: 44px; height: 44px; display: flex; align-items: center; justify-content: center">
+      <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0060DF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"></path></svg>
+    </a>
+  </div>
+  <h1 style="margin: 0; padding: 2px 20px 8px; font-size: 34px; font-weight: 700">Chat</h1>
+  <div style="margin: 0 16px; background: rgba(118,118,128,0.12); border-radius: 10px; height: 36px; display: flex; align-items: center; gap: 6px; padding: 0 8px">
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6C6C70" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+    <span style="font-size: 17px; color: #6C6C70">Tìm session</span>
+  </div>
+  <div role="tablist" aria-label="Lọc theo máy" style="margin: 10px 16px 0; background: rgba(118,118,128,0.12); border-radius: 9px; padding: 2px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr))">
+    <button role="tab" aria-selected="true" style="border: 0; height: 32px; border-radius: 7px; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.12); font-size: 13px; font-weight: 600">Tất cả</button>
+    <button role="tab" aria-selected="false" style="border: 0; height: 32px; border-radius: 7px; background: transparent; font-size: 13px">Mac mini</button>
+    <button role="tab" aria-selected="false" style="border: 0; height: 32px; border-radius: 7px; background: transparent; font-size: 13px">vps-prod</button>
+  </div>
+    <div style="display: flex; align-items: center; gap: 8px; padding: 18px 32px 6px">
+      <span style="width: 8px; height: 8px; border-radius: 4px; background: #34C759"></span>
+      <span style="font-size: 13px; font-weight: 600; color: #3A3A3C; text-transform: uppercase; letter-spacing: 0.2px">Mac mini</span>
+      <span style="font-size: 13px; color: #6C6C70">· demo-project, remote-cli</span>
+      <span style="margin-left: auto; font-size: 13px; color: #6C6C70">4 session</span>
+    </div>
+    <div style="margin: 0 16px; background: #fff; border-radius: 10px; overflow: hidden">
+      <a href="Chat.dc.html" style="display: flex; align-items: center; gap: 12px; padding: 10px 16px; color: #000">
+        <div style="flex: 1; min-width: 0">
+          <div style="font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Thêm rate limit cho /login</div>
+          <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">demo-project · vừa xong</div>
+          <div style="display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 14px; color: #A84300"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#A84300" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"></path></svg>Agent hỏi: lưu bộ đếm ở đâu?</div>
+        </div>
+        <span style="flex-shrink: 0; background: #FF9500; color: #000; font-size: 14px; font-weight: 600; padding: 6px 12px; border-radius: 15px">Trả lời</span>
+      </a>
+      <div style="height: 1px; background: #E5E5EA; margin-left: 16px"></div>
+      <a href="Permission.dc.html" style="display: flex; align-items: center; gap: 12px; padding: 10px 16px; color: #000">
+        <div style="flex: 1; min-width: 0">
+          <div style="font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Kiểm tra cấu hình hosts</div>
+          <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">demo-project · 1 phút</div>
+          <div style="display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 14px; color: #A84300"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#A84300" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"></path></svg>Xin quyền: thư mục ngoài project</div>
+        </div>
+        <span style="flex-shrink: 0; background: #FF9500; color: #000; font-size: 14px; font-weight: 600; padding: 6px 12px; border-radius: 15px">Duyệt</span>
+      </a>
+      <div style="height: 1px; background: #E5E5EA; margin-left: 16px"></div>
+      <div style="display: flex; align-items: center; gap: 12px; padding: 10px 16px; color: #000">
+        <div style="flex: 1; min-width: 0">
+          <div style="font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Refactor auth middleware</div>
+          <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">demo-project · 3 phút</div>
+          <div style="display: flex; align-items: center; gap: 5px; margin-top: 4px; font-size: 13px; color: #0060DF"><svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#0060DF" stroke-width="3" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9"></path></svg>Đang chạy · sửa src/auth.ts</div>
+        </div>
+        <span style="flex-shrink: 0; font-size: 12px; color: #6C6C70; border: 1px solid #D1D1D6; border-radius: 9px; padding: 2px 7px">ctx 41%</span>
+      </div>
+      <div style="height: 1px; background: #E5E5EA; margin-left: 16px"></div>
+      <div style="display: flex; align-items: center; gap: 12px; padding: 10px 16px; color: #000">
+        <div style="flex: 1; min-width: 0">
+          <div style="font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Màn hình chat (tiếp 2)</div>
+          <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">remote-cli · 32 phút · tiếp nối từ lane trước</div>
+          
+        </div>
+        <svg aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="#C4C4C7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"></path></svg>
+      </div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 8px; padding: 18px 32px 6px">
+      <span style="width: 8px; height: 8px; border-radius: 4px; background: #FFCC00"></span>
+      <span style="font-size: 13px; font-weight: 600; color: #3A3A3C; text-transform: uppercase; letter-spacing: 0.2px">vps-prod</span>
+      <span style="font-size: 13px; color: #6C6C70">· đang kết nối lại…</span>
+      <span style="margin-left: auto; font-size: 13px; color: #6C6C70">2 session</span>
+    </div>
+    <div style="margin: 0 16px; background: #fff; border-radius: 10px; overflow: hidden; opacity: 0.75">
+      <div style="display: flex; align-items: center; gap: 12px; padding: 10px 16px; color: #000">
+        <div style="flex: 1; min-width: 0">
+          <div style="font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Deploy script cho staging</div>
+          <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">api · hôm qua</div>
+          
+        </div>
+        <svg aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="#C4C4C7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"></path></svg>
+      </div>
+      <div style="height: 1px; background: #E5E5EA; margin-left: 16px"></div>
+      <div style="display: flex; align-items: center; gap: 12px; padding: 10px 16px; color: #000">
+        <div style="flex: 1; min-width: 0">
+          <div style="font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Sửa lỗi migrate DB</div>
+          <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">api · 2 ngày</div>
+          
+        </div>
+        <svg aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="#C4C4C7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"></path></svg>
+      </div>
+    </div>
+  <nav aria-label="Tab chính" style="margin-top: auto; background: rgba(249,249,249,0.94); border-top: 1px solid #D8D8DC; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 6px 0 28px; flex-shrink: 0">
+    <a href="Main.dc.html" style="position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 44px; color: #6C6C70; font-size: 11px; font-weight: 500"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#6C6C70" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>Connect</a>
+    <a href="Lanes.dc.html" aria-current="page" style="position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 44px; color: #0060DF; font-size: 11px; font-weight: 500"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#0060DF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12z"></path></svg>Chat<span style="position: absolute; top: -4px; left: 56%; min-width: 18px; height: 18px; border-radius: 9px; background: #FF3B30; color: #fff; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center; padding: 0 4px; box-sizing: border-box">2</span></a>
+    <a href="Usage.dc.html" style="position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 44px; color: #6C6C70; font-size: 11px; font-weight: 500"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#6C6C70" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"></path></svg>Usage</a>
+  </nav>
+  <div style="position: absolute; inset: 0; background: rgba(0,0,0,0.4)"></div>
+  <div role="dialog" aria-label="Thao tác với session" style="position: absolute; left: 8px; right: 8px; bottom: 30px; display: flex; flex-direction: column; gap: 8px">
+    <div style="background: rgba(249,249,249,0.97); border-radius: 14px; overflow: hidden; text-align: center">
+      <div style="padding: 12px 16px; border-bottom: 1px solid #D8D8DC">
+        <div style="font-size: 13px; font-weight: 600; color: #3A3A3C">Refactor auth middleware</div>
+        <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">Mac mini · demo-project · 214K token</div>
+      </div>
+      <button style="display: block; width: 100%; border: 0; border-bottom: 1px solid #D8D8DC; background: transparent; height: 56px; font-size: 20px; color: #0060DF">Đổi tên</button>
+      <button style="display: block; width: 100%; border: 0; border-bottom: 1px solid #D8D8DC; background: transparent; height: 56px; font-size: 20px; color: #0060DF">Ghim lên đầu</button>
+      <button style="display: block; width: 100%; border: 0; border-bottom: 1px solid #D8D8DC; background: transparent; height: 56px; font-size: 20px; color: #0060DF">Tóm tắt &amp; tiếp tục ở session mới</button>
+      <button style="display: block; width: 100%; border: 0; border-bottom: 1px solid #D8D8DC; background: transparent; height: 56px; font-size: 20px; color: #0060DF">Lưu trữ</button>
+      <button style="display: block; width: 100%; border: 0; background: transparent; height: 56px; font-size: 20px; color: #C4161C">Xoá session</button>
+    </div>
+    <a href="Lanes.dc.html" style="display: flex; align-items: center; justify-content: center; background: #fff; border-radius: 14px; height: 56px; font-size: 20px; font-weight: 600">Huỷ</a>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
