@@ -20,6 +20,20 @@ class FakeLaneClient extends OpencodeClient {
   final questionDirectories = <String?>[];
   int snapshots = 0;
   bool failSnapshot = false;
+  bool archiveSupported = true;
+  final updates =
+      <
+        ({
+          String id,
+          String directory,
+          String? title,
+          DateTime? archivedAt,
+          bool restore,
+        })
+      >[];
+  final deletions = <({String id, String directory})>[];
+  final creations = <({String directory, String? title})>[];
+  final sentPrompts = <Map<String, dynamic>>[];
   Completer<List<OpencodeProject>>? nextProjects;
 
   @override
@@ -60,12 +74,72 @@ class FakeLaneClient extends OpencodeClient {
     String directory, {
     String? title,
     bool askToolPermission = false,
-  }) async => OpencodeSession(
-    id: 'ses_created',
-    projectId: projectList.first.id,
-    directory: directory,
-    title: title ?? 'Default title',
-  );
+  }) async {
+    creations.add((directory: directory, title: title));
+    return OpencodeSession(
+      id: 'ses_created',
+      projectId: projectList.first.id,
+      directory: directory,
+      title: title ?? 'Default title',
+    );
+  }
+
+  @override
+  Future<bool> supportsSessionArchive() async => archiveSupported;
+
+  @override
+  Future<OpencodeSession> updateSession(
+    String id, {
+    required String directory,
+    String? title,
+    DateTime? archivedAt,
+    bool restore = false,
+  }) async {
+    updates.add((
+      id: id,
+      directory: directory,
+      title: title,
+      archivedAt: archivedAt,
+      restore: restore,
+    ));
+    final current = sessionLists[directory]
+        ?.where((session) => session.id == id)
+        .firstOrNull;
+    return OpencodeSession(
+      id: id,
+      projectId: current?.projectId ?? projectList.first.id,
+      directory: directory,
+      title: title ?? current?.title ?? 'Session',
+      updatedAt: DateTime.now().toUtc(),
+      archivedAt: restore ? null : archivedAt ?? current?.archivedAt,
+    );
+  }
+
+  @override
+  Future<void> deleteSession(String id, {required String directory}) async {
+    deletions.add((id: id, directory: directory));
+  }
+
+  @override
+  Future<void> promptAsync(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) async {
+    sentPrompts.add({
+      'sessionId': sessionId,
+      'directory': directory,
+      'text': text,
+      'model': model?.toJson(),
+      'agent': agent,
+    });
+  }
 }
 
 class FakeSseClient extends SseClient {

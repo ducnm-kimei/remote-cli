@@ -142,4 +142,65 @@ void main() {
       expect(await client.pendingQuestions(), isEmpty);
     },
   );
+
+  test(
+    'updates session title/archive and detects archive support in doc',
+    () async {
+      final requests = <String>[];
+      final client = await serve((request) async {
+        requests.add('${request.method} ${request.uri.path}');
+        if (request.uri.path == '/doc') {
+          request.response.write(
+            jsonEncode({
+              'paths': {
+                '/session/{sessionID}': {
+                  'patch': {
+                    'requestBody': {
+                      'content': {
+                        'application/json': {
+                          'schema': {
+                            'type': 'object',
+                            'properties': {
+                              'time': {
+                                'type': 'object',
+                                'properties': {
+                                  'archived': {'type': 'number'},
+                                },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            }),
+          );
+        } else {
+          final body =
+              jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+          expect(body['title'], 'Renamed');
+          expect((body['time'] as Map)['archived'], 1234);
+          request.response.write(
+            '{"id":"ses_1","directory":"/workspace/project","title":"Renamed","time":{"archived":1234}}',
+          );
+        }
+        await request.response.close();
+      });
+      expect(await client.supportsSessionArchive(), isTrue);
+      final updated = await client.updateSession(
+        'ses_1',
+        directory: '/workspace/project',
+        title: 'Renamed',
+        archivedAt: DateTime.fromMillisecondsSinceEpoch(1234, isUtc: true),
+      );
+      expect(updated.title, 'Renamed');
+      expect(
+        updated.archivedAt,
+        DateTime.fromMillisecondsSinceEpoch(1234, isUtc: true),
+      );
+      expect(requests, ['GET /doc', 'PATCH /session/ses_1']);
+    },
+  );
 }

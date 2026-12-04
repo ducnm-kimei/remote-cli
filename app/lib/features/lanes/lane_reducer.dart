@@ -79,6 +79,8 @@ LaneState laneSnapshot({
           .where((id) => id == session.id)
           .length,
       lastError: lastError,
+      archivedAt: session.archivedAt,
+      activity: old?.activity,
       busySince: old?.status == LaneStatus.busy
           ? old?.busySince
           : busy
@@ -167,6 +169,10 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       status: old?.status ?? LaneStatus.idle,
       lastError: old?.lastError,
       busySince: old?.busySince,
+      archivedAt: jsonObject(info['time']).containsKey('archived')
+          ? session.archivedAt
+          : old?.archivedAt,
+      activity: old?.activity,
       updatedAt: _latest(
         old?.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         session.updatedAt ?? event.receivedAt,
@@ -236,6 +242,47 @@ LaneState apply(LaneState state, OpencodeEvent event) {
   if (old == null) return state;
   Lane? lane;
   switch (event.type) {
+    case 'todo.updated':
+      final todos = properties['todos'];
+      if (todos is List) {
+        final active = todos
+            .whereType<Map>()
+            .where((todo) => todo['status'] != 'cancelled')
+            .toList();
+        final current = active
+            .where((todo) => todo['status'] == 'in_progress')
+            .firstOrNull;
+        if (current != null) {
+          final completed = active
+              .where((todo) => todo['status'] == 'completed')
+              .length;
+          lane = old.copyWith(
+            activity:
+                '${completed + 1}/${active.length} · ${current['content'] ?? ''}',
+          );
+        }
+      }
+    case 'message.part.updated':
+      final part = jsonObject(properties['part']);
+      final toolState = jsonObject(part['state']);
+      if (part['type'] == 'tool' && toolState['status'] == 'running') {
+        final input = jsonObject(toolState['input']);
+        final target =
+            jsonString(input['filePath']) ??
+            jsonString(input['command']) ??
+            jsonString(toolState['title']);
+        final verb = switch (part['tool']) {
+          'read' => 'Đọc',
+          'edit' => 'Sửa',
+          'write' => 'Ghi',
+          'bash' => 'Chạy',
+          'grep' || 'glob' => 'Tìm',
+          _ => 'Đang làm',
+        };
+        lane = old.copyWith(
+          activity: target == null ? verb : '$verb · $target',
+        );
+      }
     case 'session.status':
       final status = OpencodeSessionStatus.fromJson(
         jsonObject(properties['status']),

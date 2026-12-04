@@ -293,4 +293,74 @@ class LanesController extends Notifier<LaneState> {
     }
     return session;
   }
+
+  Future<void> renameLane(Lane lane, String title) =>
+      _updateLane(lane, title: title);
+
+  Future<void> archiveLane(Lane lane, {bool restore = false}) => _updateLane(
+    lane,
+    archivedAt: restore ? null : DateTime.now().toUtc(),
+    restore: restore,
+  );
+
+  Future<void> _updateLane(
+    Lane lane, {
+    String? title,
+    DateTime? archivedAt,
+    bool restore = false,
+  }) async {
+    final client = _client;
+    final generation = _generation;
+    if (client == null) throw StateError('Máy chưa sẵn sàng.');
+    final session = await client.updateSession(
+      lane.id,
+      directory: lane.directory,
+      title: title,
+      archivedAt: archivedAt,
+      restore: restore,
+    );
+    if (!_current(generation)) return;
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.updated',
+        directory: lane.directory,
+        properties: {
+          'info': {
+            ...session.toJson(),
+            'id': lane.id,
+            'directory': lane.directory,
+            'projectID': lane.projectId,
+            if (title != null) 'title': title.trim(),
+            'time': {
+              'updated':
+                  (session.updatedAt ?? lane.updatedAt).millisecondsSinceEpoch,
+              if (archivedAt != null || restore)
+                'archived': archivedAt?.millisecondsSinceEpoch ?? 0,
+              if (archivedAt == null && !restore && session.archivedAt != null)
+                'archived': session.archivedAt!.millisecondsSinceEpoch,
+            },
+          },
+        },
+        receivedAt: DateTime.now().toUtc(),
+      ),
+    );
+  }
+
+  Future<void> deleteLane(Lane lane) async {
+    final client = _client;
+    final generation = _generation;
+    if (client == null) throw StateError('Máy chưa sẵn sàng.');
+    await client.deleteSession(lane.id, directory: lane.directory);
+    if (_current(generation)) {
+      _onEvent(
+        OpencodeEvent(
+          type: 'session.deleted',
+          directory: lane.directory,
+          properties: {
+            'info': {'id': lane.id},
+          },
+        ),
+      );
+    }
+  }
 }

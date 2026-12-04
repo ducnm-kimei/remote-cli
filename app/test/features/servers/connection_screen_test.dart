@@ -281,7 +281,7 @@ void main() {
       expect(dot.color, IosColors.statusGreen);
       await tester.tap(find.text(server.name));
       await tester.pumpAndSettle();
-      expect(find.text('Chưa có lane nào'), findsOneWidget);
+      expect(find.text('Chưa có session nào'), findsOneWidget);
       expect(manager.connectCalls, isEmpty);
     },
   );

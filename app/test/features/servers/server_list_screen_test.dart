@@ -63,13 +63,18 @@ void main() {
     expect(find.byKey(const ValueKey('server-name')), findsOneWidget);
   });
 
-  testWidgets('tapping a server opens its connection screen', (tester) async {
+  testWidgets('tapping a server opens its filtered Chat list and connects', (
+    tester,
+  ) async {
     await addServer();
     await pumpTestApp(tester, container);
     await tester.tap(find.text('Server thử nghiệm'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Chưa kết nối server.'), findsOneWidget);
+    expect(
+      find.text('Kết nối với một máy ở tab Connect để xem session.'),
+      findsOneWidget,
+    );
     expect(manager.connectCalls, [testServer().id]);
   });
 

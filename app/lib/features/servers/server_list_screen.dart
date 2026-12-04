@@ -329,7 +329,10 @@ class _ServerListScreenState extends ConsumerState<ServerListScreen> {
               )
             : null,
         chevron: !idle && !failed,
-        onTap: () => context.go('/servers/${Uri.encodeComponent(profile.id)}'),
+        onTap: () => context.go(
+          '/servers/${Uri.encodeComponent(profile.id)}',
+          extra: true,
+        ),
       ),
     );
   }
