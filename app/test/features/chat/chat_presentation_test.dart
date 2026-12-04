@@ -142,6 +142,9 @@ void main() {
                   cost: scenario.cost,
                   completedAt: scenario.completed ? DateTime.utc(2026) : null,
                 ),
+                parts: [
+                  ChatPart({'type': 'text', 'text': 'Kết quả'}),
+                ],
               ),
               busy: scenario.busy,
             ),
@@ -236,6 +239,42 @@ void main() {
       await tester.tap(find.text('${entry.value}  src/auth.ts'));
       await tester.pumpAndSettle();
       expect(find.text('Kết quả'), findsOneWidget);
+    }
+  });
+
+  testWidgets('reasoning-only messages occupy no transcript space', (
+    tester,
+  ) async {
+    for (final busy in [true, false]) {
+      await _pump(
+        tester,
+        MessageView(
+          key: const ValueKey('reasoning-only'),
+          message: ChatMessage.fromJson({
+            'info': {
+              'id': 'reasoning',
+              'role': 'assistant',
+              'cost': .01,
+              'time': {'completed': 10},
+            },
+            'parts': [
+              {'id': 'r1', 'type': 'reasoning', 'text': 'Private reasoning'},
+              {'id': 'r2', 'type': 'reasoning', 'text': 'More reasoning'},
+              {'id': 'finish', 'type': 'step-finish', 'reason': 'stop'},
+            ],
+          }),
+          busy: busy,
+        ),
+        Brightness.light,
+      );
+      expect(
+        tester.getSize(find.byKey(const ValueKey('reasoning-only'))).height,
+        0,
+      );
+      expect(find.byType(ExpansionTile), findsNothing);
+      expect(find.byType(ChatMarkdown), findsNothing);
+      expect(find.text('Đang suy nghĩ…'), findsNothing);
+      expect(find.text('Suy nghĩ của agent'), findsNothing);
     }
   });
 }

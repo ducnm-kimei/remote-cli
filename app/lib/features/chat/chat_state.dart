@@ -52,6 +52,16 @@ class ChatState {
   final int revision;
   bool get busy => status == 'busy' || status == 'retry';
 
+  bool get thinking {
+    if (!busy) return false;
+    final latest = messages.lastOrNull?.info;
+    // A new user message starts a turn even if an older assistant is complete.
+    // Earlier reasoning/tool messages must not keep a finished reply thinking.
+    return latest == null ||
+        latest.role != 'assistant' ||
+        (latest.completedAt == null && latest.error == null);
+  }
+
   MessageInfo? get lastAssistant => messages
       .where((message) => message.info.role == 'assistant')
       .lastOrNull

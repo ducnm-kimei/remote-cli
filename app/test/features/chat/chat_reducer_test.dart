@@ -146,6 +146,98 @@ void main() {
     );
   });
 
+  test('thinking follows the current turn across reasoning, final streaming and repeated updates', () {
+    var state = ChatState(sessionId: chatKey.sessionId);
+    expect(state.thinking, isFalse);
+    state = apply(
+      state,
+      chatEvent('session.status', {
+        'status': {'type': 'busy'},
+      }),
+    );
+    expect(state.thinking, isTrue);
+    for (final event in [
+      info('msg_u', 'user', 1),
+      info('msg_a', 'assistant', 2),
+      part('reason-1', 'reasoning', {'text': 'Hidden reasoning'}),
+      delta('reason-1', ' suffix'),
+      part('reason-2', 'reasoning', {'text': 'Another thought'}),
+      part('reason-2', 'reasoning', {
+        'text': 'Another thought',
+        'time': {'end': 3},
+      }),
+      info('msg_b', 'assistant', 4),
+      info('msg_b', 'assistant', 4),
+      chatEvent('message.part.updated', {
+        'part': {
+          'id': 'reason-3',
+          'messageID': 'msg_b',
+          'sessionID': chatKey.sessionId,
+          'type': 'reasoning',
+          'text': 'Later thought',
+        },
+      }),
+    ]) {
+      state = apply(state, event);
+      expect(state.thinking, isTrue);
+    }
+    final finalPart = chatEvent('message.part.updated', {
+      'part': {
+        'id': 'final',
+        'messageID': 'msg_b',
+        'sessionID': chatKey.sessionId,
+        'type': 'text',
+        'text': 'Hoàn',
+      },
+    });
+    state = apply(apply(state, finalPart), finalPart);
+    for (final delta in [' tất', '!', '!']) {
+      state = apply(
+        state,
+        chatEvent('message.part.delta', {
+          'messageID': 'msg_b',
+          'partID': 'final',
+          'field': 'text',
+          'delta': delta,
+        }),
+      );
+    }
+    expect(state.messages.last.text, 'Hoàn tất!!');
+    expect(state.thinking, isTrue);
+    final completed = chatEvent('message.updated', {
+      'info': {
+        'id': 'msg_b',
+        'sessionID': chatKey.sessionId,
+        'role': 'assistant',
+        'time': {'created': 4, 'completed': 10},
+      },
+    });
+    state = apply(apply(state, completed), completed);
+    expect(state.thinking, isFalse);
+    expect(state.messages.map((message) => message.info.id), [
+      'msg_u',
+      'msg_a',
+      'msg_b',
+    ]);
+    expect(
+      state.messages.last.parts.where((part) => part.type == 'text'),
+      hasLength(1),
+    );
+    expect(state.messages.last.text, 'Hoàn tất!!');
+    state = apply(state, chatEvent('session.idle'));
+    expect(state.thinking, isFalse);
+    state = apply(state, info('msg_next_user', 'user', 11));
+    state = apply(
+      state,
+      chatEvent('session.status', {
+        'status': {'type': 'retry'},
+      }),
+    );
+    expect(state.thinking, isTrue);
+    state = apply(state, chatEvent('session.error', {'error': 'Run failed'}));
+    expect(state.thinking, isFalse);
+  });
+
   test(
     'optimistic user is reconciled by ID and its temporary part is replaced',
     () {

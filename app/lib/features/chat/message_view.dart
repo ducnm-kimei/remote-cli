@@ -23,6 +23,18 @@ class MessageView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final user = message.info.role == 'user';
+    // A delta received before its part has no authoritative type or prefix yet;
+    // it may be reasoning. Wait for a typed part update or history snapshot.
+    final parts = message.parts.where(
+      (part) => switch (part.type) {
+        'text' => part.text.isNotEmpty && !part.partialFields.contains('text'),
+        'tool' || 'retry' => true,
+        _ => false,
+      },
+    );
+    if (!user && parts.isEmpty && message.info.error == null) {
+      return const SizedBox.shrink();
+    }
     final bubbleColor = IosColors.resolve(IosColors.accent, context);
     final bubbleText = CupertinoTheme.brightnessOf(context) == Brightness.dark
         ? Colors.black
@@ -30,7 +42,7 @@ class MessageView extends StatelessWidget {
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (final part in message.parts)
+        for (final part in parts)
           switch (part.type) {
             'text' =>
               user
@@ -43,26 +55,6 @@ class MessageView extends StatelessWidget {
                       ),
                     )
                   : ChatMarkdown(text: part.text),
-            'reasoning' => Material(
-              type: MaterialType.transparency,
-              child: ExpansionTile(
-                key: PageStorageKey('reasoning-${part.id}'),
-                tilePadding: EdgeInsets.zero,
-                title: Text(
-                  busy &&
-                          message.info.completedAt == null &&
-                          jsonObject(part.data['time'])['end'] == null
-                      ? 'Đang suy nghĩ…'
-                      : 'Suy nghĩ của agent',
-                ),
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: ChatMarkdown(text: part.text),
-                  ),
-                ],
-              ),
-            ),
             'tool' => ToolCard(key: ValueKey(part.id), part: part),
             'retry' => Text(
               'Đang thử lại… ${opencodeError(part.data['error']) ?? ''}',
