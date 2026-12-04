@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/servers/server_repository.dart';
@@ -11,6 +10,7 @@ import '../opencode/opencode_client.dart';
 import '../opencode/opencode_connection.dart';
 import '../ssh/dartssh_connector.dart';
 import '../ssh/host_key_policy.dart';
+import '../ssh/local_forwarder.dart';
 import '../ssh/ssh_connector.dart';
 import 'connection_failure.dart';
 import 'reconnect_backoff.dart';
@@ -89,6 +89,10 @@ final connectivityEventsProvider = Provider<Stream<List<ConnectivityResult>>>(
   (ref) => Connectivity().onConnectivityChanged,
 );
 
+final reconnectDelayProvider = Provider<Duration Function(int)>(
+  (ref) => const ReconnectBackoff().delayFor,
+);
+
 // Kept alive for the lifetime of the app, including when no screen watches it.
 final connectionManagerProvider =
     NotifierProvider<ConnectionManager, Map<String, ServerConnection>>(
@@ -97,30 +101,16 @@ final connectionManagerProvider =
 
 class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
   final _attempts = <String, _ConnectionAttempt>{};
-  final _backoff = const ReconnectBackoff();
-  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
-  _ConnectionLifecycleObserver? _lifecycleObserver;
+  final _manuallyDisconnected = <String>{};
   Set<ConnectivityResult>? _lastConnectivity;
   bool _networkAvailable = true;
+  bool _restored = false;
   bool _disposed = false;
 
   @override
   Map<String, ServerConnection> build() {
-    final observer = _ConnectionLifecycleObserver(_checkAllHealth);
-    _lifecycleObserver = observer;
-    WidgetsBinding.instance.addObserver(observer);
-    try {
-      _connectivitySubscription = ref
-          .read(connectivityEventsProvider)
-          .listen(_onConnectivityChanged, onError: (Object _) {});
-    } catch (_) {
-      // Platform connectivity is optional; SSH/SSE monitoring remains active.
-    }
     ref.onDispose(() {
       _disposed = true;
-      WidgetsBinding.instance.removeObserver(observer);
-      unawaited(_connectivitySubscription?.cancel());
-      _lifecycleObserver = null;
       for (final attempt in _attempts.values) {
         unawaited(attempt.close());
       }
@@ -133,8 +123,14 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       _attempts[serverId]?.opencode?.client;
 
   SshConnection? sshFor(String serverId) => _attempts[serverId]?.ssh;
+  PortForwarder? tunnelFor(String serverId) =>
+      _attempts[serverId]?.opencode?.tunnel;
+
+  bool wasManuallyDisconnected(String serverId) =>
+      _manuallyDisconnected.contains(serverId);
 
   Future<void> connect(String serverId) async {
+    _manuallyDisconnected.remove(serverId);
     final active = _attempts[serverId];
     if (active != null) {
       if (active.reconnecting && !active.running) retryNow(serverId);
@@ -173,6 +169,10 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     );
     ServerSecret? secret;
     try {
+      if (attempt.cleanup != null) {
+        await attempt.cancellation.bind(attempt.cleanup!);
+        attempt.cancellation.check();
+      }
       final repository = ref.read(serverRepositoryProvider.notifier);
       final profile = await repository.get(serverId);
       attempt.cancellation.check();
@@ -198,13 +198,15 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             cancellation: attempt.cancellation,
             onVerifyHostKey: (key) async {
               attempt.cancellation.check();
-              _set(
-                serverId,
-                attempt,
-                const ServerConnection(
-                  status: ConnectionStatus.verifyingHostKey,
-                ),
-              );
+              if (!reconnecting) {
+                _set(
+                  serverId,
+                  attempt,
+                  const ServerConnection(
+                    status: ConnectionStatus.verifyingHostKey,
+                  ),
+                );
+              }
               final decision = const HostKeyPolicy().evaluate(
                 profile.hostKeyFingerprint,
                 key.fingerprint,
@@ -286,7 +288,6 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         ssh,
         knownBinary: reconnecting ? attempt.knownBinary : null,
       );
-      if (_isCurrent(serverId, attempt)) unawaited(_rememberConnected(serverId));
     } on ConnectionCancelled {
       await attempt.close();
     } catch (error) {
@@ -307,7 +308,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             details = details?.replaceAll(value, '[đã ẩn]');
           }
         }
-        if (reconnecting) {
+        if (reconnecting && _retryable(failure.code)) {
           await _queueReconnect(
             serverId,
             attempt,
@@ -330,7 +331,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           );
         }
       }
-      if (!reconnecting && failure.code != ConnectionErrorCode.opencodeMissing) {
+      if ((!reconnecting &&
+              failure.code != ConnectionErrorCode.opencodeMissing) ||
+          (reconnecting && !_retryable(failure.code))) {
         await attempt.close();
       }
     } finally {
@@ -417,10 +420,10 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
   Future<void> _openAttempt(
     String serverId,
     _ConnectionAttempt attempt,
-    SshConnection ssh,
-    {String? knownBinary}
-  ) async {
-    final onStage = (stage) {
+    SshConnection ssh, {
+    String? knownBinary,
+  }) async {
+    void onStage(BootstrapStage stage) {
       attempt.cancellation.check();
       final current = state[serverId];
       _set(
@@ -434,21 +437,22 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
                     ConnectionStatus.locatingOpencode,
                   BootstrapStage.startingServer =>
                     ConnectionStatus.startingServer,
-                  BootstrapStage.openingTunnel => ConnectionStatus.openingTunnel,
+                  BootstrapStage.openingTunnel =>
+                    ConnectionStatus.openingTunnel,
                 },
           reconnectAttempt: attempt.reconnectAttempt,
           nextRetryAt: current?.nextRetryAt,
           lastError: current?.lastError,
+          version: current?.version,
+          localPort: current?.localPort,
           operationBusy: current?.operationBusy ?? false,
           operationLog: current?.operationLog ?? '',
         ),
       );
-    };
-    final opened = knownBinary == null
-        ? await ref.read(openOpencodeProvider)(
-            ssh,
-            onStage: onStage,
-          )
+    }
+
+    final opened = !attempt.reconnecting
+        ? await ref.read(openOpencodeProvider)(ssh, onStage: onStage)
         : await ref.read(reopenOpencodeProvider)(
             ssh,
             knownBinary: knownBinary,
@@ -463,6 +467,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     attempt.reconnecting = false;
     attempt.reconnectAttempt = 0;
     attempt.lossHandled = false;
+    attempt.running = false;
     _set(
       serverId,
       attempt,
@@ -473,6 +478,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         operationLog: state[serverId]?.operationLog ?? '',
       ),
     );
+    unawaited(_rememberConnected(serverId));
   }
 
   void _beginOperation(String id, _ConnectionAttempt attempt) {
@@ -572,6 +578,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
   }
 
   Future<void> disconnect(String serverId) async {
+    _manuallyDisconnected.add(serverId);
     final attempt = _attempts.remove(serverId);
     attempt?.retryTimer?.cancel();
     if (!_disposed) state = {...state, serverId: const ServerConnection()};
@@ -588,7 +595,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         ConnectionErrorCode.connectionLost,
         'Mất kết nối. Đang thử kết nối lại…',
       ),
-      1,
+      attempt.reconnectAttempt + 1,
     );
   }
 
@@ -601,16 +608,13 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     if (!_isCurrent(id, previous)) return;
     final knownBinary = previous.knownBinary;
     final current = state[id];
-    await previous.close();
-    if (!_disposed && identical(_attempts[id], previous)) _attempts.remove(id);
-    if (_disposed) return;
-
     final retry = _ConnectionAttempt()
       ..reconnecting = true
       ..reconnectAttempt = attemptNumber
       ..knownBinary = knownBinary;
     _attempts[id] = retry;
-    final delay = _backoff.delayFor(attemptNumber);
+    retry.cleanup = previous.close();
+    final delay = ref.read(reconnectDelayProvider)(attemptNumber);
     final retryAt = DateTime.now().toUtc().add(delay);
     state = {
       ...state,
@@ -655,33 +659,43 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
 
   void reportSseFailure(String serverId) {
     final attempt = _attempts[serverId];
-    if (attempt != null) unawaited(_connectionLost(serverId, attempt));
+    if (attempt != null && state[serverId]?.status == ConnectionStatus.ready) {
+      unawaited(_connectionLost(serverId, attempt));
+    }
   }
 
   Future<void> checkHealth(String serverId) async {
     final attempt = _attempts[serverId];
-    if (attempt == null || attempt.reconnecting || attempt.running) return;
+    if (attempt == null ||
+        attempt.reconnecting ||
+        attempt.running ||
+        attempt.checkingHealth) {
+      return;
+    }
     final client = attempt.opencode?.client;
     if (client == null) return;
+    attempt.checkingHealth = true;
     try {
       final health = await client.health();
       if (!health.healthy) throw const FormatException('Health unavailable.');
     } catch (_) {
       await _connectionLost(serverId, attempt);
+    } finally {
+      attempt.checkingHealth = false;
     }
   }
 
-  Future<void> _checkAllHealth() async {
-    for (final id in _attempts.keys.toList()) {
-      await checkHealth(id);
-    }
-  }
+  Future<void> checkAllHealth() =>
+      Future.wait([for (final id in _attempts.keys.toList()) checkHealth(id)]);
 
-  void _onConnectivityChanged(List<ConnectivityResult> results) {
+  void networkChanged(List<ConnectivityResult> results) {
     final current = results.toSet();
-    final changed = _lastConnectivity != null &&
+    final changed =
+        _lastConnectivity == null ||
         !_sameConnectivity(_lastConnectivity!, current);
-    final available = current.any((result) => result != ConnectivityResult.none);
+    final available = current.any(
+      (result) => result != ConnectivityResult.none,
+    );
     final restored = available && !_networkAvailable;
     _lastConnectivity = current;
     _networkAvailable = available;
@@ -695,11 +709,17 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     }
   }
 
-  bool _sameConnectivity(Set<ConnectivityResult> a, Set<ConnectivityResult> b) =>
-      a.length == b.length && a.containsAll(b);
+  bool _sameConnectivity(
+    Set<ConnectivityResult> a,
+    Set<ConnectivityResult> b,
+  ) => a.length == b.length && a.containsAll(b);
 
   Future<void> _rememberConnected(String serverId) async {
     try {
+      final settings = await ref.read(settingsControllerProvider.future);
+      if (_disposed || settings.lastConnectedServerIds.contains(serverId)) {
+        return;
+      }
       await ref
           .read(settingsControllerProvider.notifier)
           .markServerConnected(serverId);
@@ -707,6 +727,35 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       // Persistence must not interrupt a healthy server connection.
     }
   }
+
+  Future<void> autoConnectSavedServers() async {
+    if (_restored) return;
+    _restored = true;
+    try {
+      final settings = await ref.read(settingsControllerProvider.future);
+      if (_disposed || !settings.autoConnectOnLaunch) return;
+      final profiles = await ref.read(serverRepositoryProvider.future);
+      if (_disposed) return;
+      for (final profile in profiles) {
+        if (settings.lastConnectedServerIds.contains(profile.id) &&
+            !_manuallyDisconnected.contains(profile.id)) {
+          unawaited(connect(profile.id));
+        }
+      }
+    } catch (_) {
+      // The server list/settings expose storage failures and permit manual retry.
+    }
+  }
+
+  bool _retryable(ConnectionErrorCode code) => switch (code) {
+    ConnectionErrorCode.hostKeyChanged ||
+    ConnectionErrorCode.hostKeyRejected ||
+    ConnectionErrorCode.authenticationFailed ||
+    ConnectionErrorCode.invalidPrivateKey ||
+    ConnectionErrorCode.serverMissing ||
+    ConnectionErrorCode.storageFailed => false,
+    _ => true,
+  };
 
   bool _isCurrent(String id, _ConnectionAttempt attempt) =>
       !_disposed &&
@@ -741,6 +790,8 @@ class _ConnectionAttempt {
   bool reconnecting = false;
   bool running = false;
   bool lossHandled = false;
+  bool checkingHealth = false;
+  Future<void>? cleanup;
 
   Future<void> close() async {
     retryTimer?.cancel();
@@ -763,16 +814,5 @@ class _ConnectionAttempt {
     } catch (_) {
       // A disconnected transport may already have closed its socket.
     }
-  }
-}
-
-class _ConnectionLifecycleObserver with WidgetsBindingObserver {
-  _ConnectionLifecycleObserver(this.onResume);
-
-  final Future<void> Function() onResume;
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(onResume());
   }
 }

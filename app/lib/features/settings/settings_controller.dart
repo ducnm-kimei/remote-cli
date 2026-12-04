@@ -64,10 +64,7 @@ class SettingsController extends AsyncNotifier<AppSettings> {
 
   Future<void> markServerConnected(String serverId) => _update(
     (current) => current.copyWith(
-      lastConnectedServerIds: {
-        ...current.lastConnectedServerIds,
-        serverId,
-      },
+      lastConnectedServerIds: {...current.lastConnectedServerIds, serverId},
     ),
   );
   Future<void> markNotificationPermissionRequested() => _update(

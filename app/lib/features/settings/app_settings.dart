@@ -72,9 +72,7 @@ class AppSettings {
           json['notificationPermissionRequested'] == true,
       autoConnectOnLaunch: json['autoConnectOnLaunch'] != false,
       lastConnectedServerIds: json['lastConnectedServerIds'] is List
-          ? (json['lastConnectedServerIds'] as List)
-                .whereType<String>()
-                .toSet()
+          ? (json['lastConnectedServerIds'] as List).whereType<String>().toSet()
           : const {},
     );
   }

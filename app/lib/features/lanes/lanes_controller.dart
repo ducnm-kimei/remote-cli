@@ -24,7 +24,7 @@ final laneClientProvider = Provider.family<OpencodeClient?, String>((
 
 final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
   (ref) =>
-      (uri) => SseClient(baseUrl: uri),
+      (uri) => SseClient(baseUrl: uri, reconnectAutomatically: false),
 );
 
 // One retained controller/SSE stream per server, also while visiting another route.
@@ -43,8 +43,7 @@ class LanesController extends Notifier<LaneState> {
   Future<void>? _refreshing;
   List<OpencodeEvent>? _buffer;
   bool _refreshAgain = false;
-  bool _compareReconnectSnapshot = false;
-  bool _hadReadyClient = false;
+  bool _hasSnapshot = false;
   int _generation = 0;
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
@@ -79,14 +78,12 @@ class LanesController extends Notifier<LaneState> {
 
   void _setClient(OpencodeClient? client) {
     if (identical(_client, client)) return;
-    if (client == null && _hadReadyClient) _compareReconnectSnapshot = true;
     final generation = ++_generation;
     unawaited(_subscription?.cancel());
     unawaited(_sse?.close());
     _subscription = null;
     _sse = null;
     _client = client;
-    if (client != null) _hadReadyClient = true;
     _refreshing = null;
     _buffer = null;
     _refreshAgain = false;
@@ -106,28 +103,33 @@ class LanesController extends Notifier<LaneState> {
     if (!_current(generation)) return;
     final sse = ref.read(sseClientFactoryProvider)(client.baseUrl);
     sse.onTransportFailure = () {
+      if (!_current(generation)) return;
       ref.read(connectionManagerProvider.notifier).reportSseFailure(serverId);
     };
     _sse = sse;
-    _subscription = sse.events.listen((event) {
-      if (!_current(generation)) return;
-      _events.add(event);
-      switch (event.type) {
-        case 'reconnecting':
-          state = state.copyWith(reconnecting: true);
-        case 'reconnected':
-        case 'server.connected':
-          state = state.copyWith(reconnecting: false);
-          // Also close the gap between the initial snapshot and SSE subscription.
-          if (_refreshing != null) {
-            _refreshAgain = true;
-          } else {
-            unawaited(refresh());
-          }
-        default:
-          _onEvent(event);
-      }
-    });
+    _subscription = sse.events.listen(
+      (event) {
+        if (!_current(generation)) return;
+        _events.add(event);
+        switch (event.type) {
+          case 'reconnecting':
+            state = state.copyWith(reconnecting: true);
+          case 'reconnected':
+          case 'server.connected':
+            state = state.copyWith(reconnecting: false);
+            // Also close the gap between the snapshot and SSE subscription.
+            if (_refreshing != null) {
+              _refreshAgain = true;
+            } else {
+              unawaited(refresh());
+            }
+          default:
+            _onEvent(event);
+        }
+      },
+      onError: (Object _) => sse.onTransportFailure?.call(),
+      onDone: () => sse.onTransportFailure?.call(),
+    );
   }
 
   void _onEvent(OpencodeEvent event) {
@@ -144,8 +146,6 @@ class LanesController extends Notifier<LaneState> {
     if (client == null) return Future.value();
     if (_refreshing case final current?) return current;
     final generation = _generation;
-    final beforeSnapshot = state;
-    final compareAfterReconnect = _compareReconnectSnapshot;
     final buffer = <OpencodeEvent>[];
     _buffer = buffer;
     state = state.copyWith(isLoading: true, clearError: true);
@@ -155,13 +155,10 @@ class LanesController extends Notifier<LaneState> {
           for (final event in buffer) {
             snapshot = apply(snapshot, event);
           }
+          final beforeSnapshot = state;
           state = snapshot.copyWith(reconnecting: state.reconnecting);
-          if (compareAfterReconnect) {
-            _compareReconnectSnapshot = false;
-            for (final event in reconnectSnapshotDiff(
-              beforeSnapshot,
-              state,
-            )) {
+          if (_hasSnapshot) {
+            for (final event in reconnectSnapshotDiff(beforeSnapshot, state)) {
               _transitions.add(
                 LaneTransition(
                   event: event,
@@ -171,6 +168,7 @@ class LanesController extends Notifier<LaneState> {
               );
             }
           }
+          _hasSnapshot = true;
         })
         .catchError((Object error) {
           if (_current(generation)) {

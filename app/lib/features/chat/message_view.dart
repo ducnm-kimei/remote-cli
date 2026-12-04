@@ -64,7 +64,8 @@ class MessageView extends StatelessWidget {
         if (user && message.delivery != MessageDelivery.confirmed)
           Padding(
             padding: const EdgeInsets.only(top: 6),
-            child: message.delivery == MessageDelivery.failed ||
+            child:
+                message.delivery == MessageDelivery.failed ||
                     message.delivery == MessageDelivery.uncertain
                 ? TextButton.icon(
                     onPressed: onRetry,

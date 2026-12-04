@@ -273,7 +273,7 @@ void main() {
     await flush();
     var current = recovering.read(chatControllerProvider(chatKey));
     expect(current.replying, isEmpty);
-    expect(current.messages.single.delivery, MessageDelivery.failed);
+    expect(current.messages.single.delivery, MessageDelivery.uncertain);
     client.promptGate!.complete();
     client.replyGate!.complete();
     expect(await sending, isFalse);
@@ -289,6 +289,8 @@ void main() {
     expect(current.connected, isTrue);
     expect(current.requests.single.id, 'per_1');
     expect(current.replying, isEmpty);
+    expect(current.messages.single.delivery, MessageDelivery.uncertain);
+    expect(replacement.prompts, isEmpty);
     expect(await notifier.retry(current.messages.single.info.id), isTrue);
     await notifier.replyPermission(chatPermission(), PermissionReply.reject);
     expect(replacement.replies.single['reply'], 'reject');

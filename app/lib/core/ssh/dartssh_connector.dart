@@ -10,6 +10,7 @@ import '../../features/servers/server_secret.dart';
 import '../connection/connection_failure.dart';
 import 'host_key_policy.dart';
 import 'ssh_connector.dart';
+import 'ssh_keepalive.dart';
 
 class DartSshConnector implements SshConnector {
   const DartSshConnector();
@@ -62,7 +63,8 @@ class DartSshConnector implements SshConnector {
         onPasswordRequest: profile.authType == ServerAuthType.password
             ? () => secret.password
             : null,
-        keepAliveInterval: keepAliveInterval,
+        // The library's keepalive has no response deadline or failure threshold.
+        keepAliveInterval: null,
         authTimeout: connectTimeout,
         onVerifyHostKey: (type, bytes) async {
           // Give the person time to read the TOFU dialog. The network handshake
@@ -152,9 +154,22 @@ class DartSshConnector implements SshConnector {
 
 class _DartSshConnection
     implements SshConnection, RemoteStreamExecutor, RemoteSftpConnection {
-  _DartSshConnection(this._client);
+  _DartSshConnection(this._client) {
+    _keepalive = SshKeepalive(
+      ping: _client.ping,
+      interval: DartSshConnector.keepAliveInterval,
+      onLost: () => unawaited(close()),
+    )..start();
+    unawaited(
+      _client.done.then<void>(
+        (_) => _keepalive.stop(),
+        onError: (Object _) => _keepalive.stop(),
+      ),
+    );
+  }
 
   final SSHClient _client;
+  late final SshKeepalive _keepalive;
 
   @override
   Future<void> get done => _client.done;
@@ -253,7 +268,10 @@ class _DartSshConnection
       _DartForwardChannel(await _client.forwardLocal(host, port));
 
   @override
-  Future<void> close() => _client.close();
+  Future<void> close() {
+    _keepalive.stop();
+    return _client.close();
+  }
 }
 
 class _DartRemoteSftp implements RemoteSftp {

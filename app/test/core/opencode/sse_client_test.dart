@@ -148,4 +148,47 @@ void main() {
     await client.close().timeout(const Duration(milliseconds: 200));
     expect(requests, 1);
   });
+
+  for (final failure in ['eof', 'http error', 'heartbeat timeout']) {
+    test(
+      'managed SSE reports $failure without retrying an obsolete tunnel',
+      () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        var requests = 0;
+        server.listen((request) async {
+          requests++;
+          final response = request.response;
+          if (failure == 'http error') {
+            response.statusCode = 503;
+            await response.close();
+            return;
+          }
+          response.bufferOutput = false;
+          response.headers.contentType = ContentType('text', 'event-stream');
+          response.write('data: {"type":"server.connected"}\n\n');
+          await response.flush();
+          if (failure == 'eof') await response.close();
+        });
+        final lost = Completer<void>();
+        var losses = 0;
+        final client =
+            SseClient(
+                baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+                idleTimeout: const Duration(milliseconds: 60),
+                reconnectAutomatically: false,
+              )
+              ..onTransportFailure = () {
+                losses++;
+                if (!lost.isCompleted) lost.complete();
+              };
+        final subscription = client.events.listen((_) {});
+        await lost.future.timeout(const Duration(seconds: 3));
+        await client.close();
+        await subscription.cancel();
+        expect(losses, 1);
+        expect(requests, 1);
+      },
+    );
+  }
 }

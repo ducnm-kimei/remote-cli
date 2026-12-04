@@ -13,6 +13,7 @@ class Lane {
     this.pendingPermission = 0,
     this.pendingQuestion = 0,
     this.lastError,
+    this.busySince,
   });
 
   final String id;
@@ -24,6 +25,7 @@ class Lane {
   final int pendingQuestion;
   final DateTime updatedAt;
   final String? lastError;
+  final DateTime? busySince;
 
   bool get needsAttention => pendingPermission > 0 || pendingQuestion > 0;
 
@@ -36,6 +38,7 @@ class Lane {
     int? pendingQuestion,
     DateTime? updatedAt,
     String? lastError,
+    DateTime? busySince,
     bool clearError = false,
   }) => Lane(
     id: id,
@@ -47,6 +50,7 @@ class Lane {
     pendingQuestion: pendingQuestion ?? this.pendingQuestion,
     updatedAt: updatedAt ?? this.updatedAt,
     lastError: clearError ? null : lastError ?? this.lastError,
+    busySince: busySince ?? this.busySince,
   );
 }
 

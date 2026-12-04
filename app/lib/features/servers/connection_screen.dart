@@ -62,7 +62,8 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
       });
     }
 
-    if (connection.status == ConnectionStatus.ready) {
+    if (connection.status == ConnectionStatus.ready ||
+        connection.status == ConnectionStatus.reconnecting) {
       return LanesScreen(
         serverId: widget.serverId,
         selectedSessionId: widget.selectedSessionId,

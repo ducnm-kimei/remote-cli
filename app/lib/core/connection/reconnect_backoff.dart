@@ -11,7 +11,9 @@ class ReconnectBackoff {
     final base = _seconds[(attempt - 1).clamp(0, _seconds.length - 1)];
     final variation = (random ?? Random()).nextDouble() * 2 - 1;
     return Duration(
-      milliseconds: (base * 1000 * (1 + variation * jitterFraction)).round(),
+      milliseconds: (base * 1000 * (1 + variation * jitterFraction))
+          .round()
+          .clamp(0, 30000),
     );
   }
 }

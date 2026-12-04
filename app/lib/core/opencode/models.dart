@@ -117,11 +117,7 @@ class PendingRequest {
   final String sessionId;
   final Map<String, dynamic> data;
 
-  Map<String, dynamic> toJson() => {
-    ...data,
-    'id': id,
-    'sessionID': sessionId,
-  };
+  Map<String, dynamic> toJson() => {...data, 'id': id, 'sessionID': sessionId};
 
   factory PendingRequest.fromJson(Map<String, dynamic> json) => PendingRequest(
     id: jsonString(json['id']) ?? jsonString(json['requestID']) ?? '',

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -333,14 +334,21 @@ class ChatController extends Notifier<ChatState> {
         _delivery(message.info.id, MessageDelivery.accepted);
       }
       return true;
-    } catch (_) {
+    } catch (error) {
       if (_current(generation)) {
         // SSE confirmation takes precedence over an HTTP timeout.
         final current = state.messages
             .where((m) => m.info.id == message.info.id)
             .firstOrNull;
         if (current?.delivery == MessageDelivery.confirmed) return true;
-        _delivery(message.info.id, MessageDelivery.failed);
+        _delivery(
+          message.info.id,
+          error is TimeoutException ||
+                  error is SocketException ||
+                  (error is HttpException && error is! OpencodeHttpException)
+              ? MessageDelivery.uncertain
+              : MessageDelivery.failed,
+        );
       }
       return false;
     }

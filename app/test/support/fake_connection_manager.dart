@@ -8,6 +8,8 @@ class FakeConnectionManager extends ConnectionManager {
   final Map<String, ServerConnection> initial;
   final connectCalls = <String>[];
   final disconnectCalls = <String>[];
+  final retryCalls = <String>[];
+  int healthChecks = 0;
   final answers = <bool>[];
   final clients = <String, OpencodeClient>{};
 
@@ -22,6 +24,12 @@ class FakeConnectionManager extends ConnectionManager {
 
   @override
   Future<void> connect(String serverId) async => connectCalls.add(serverId);
+
+  @override
+  void retryNow(String serverId) => retryCalls.add(serverId);
+
+  @override
+  Future<void> checkAllHealth() async => healthChecks++;
 
   @override
   Future<void> disconnect(String serverId) async {

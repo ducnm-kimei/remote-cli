@@ -79,6 +79,11 @@ LaneState laneSnapshot({
           .where((id) => id == session.id)
           .length,
       lastError: lastError,
+      busySince: old?.status == LaneStatus.busy
+          ? old?.busySince
+          : busy
+          ? session.updatedAt
+          : old?.busySince,
     );
   }
   return LaneState(
@@ -125,6 +130,10 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         ..removeWhere((_, sessionId) => sessionId == id),
       questions: {...state.questions}
         ..removeWhere((_, sessionId) => sessionId == id),
+      permissionDetails: {...state.permissionDetails}
+        ..removeWhere((requestId, _) => state.permissions[requestId] == id),
+      questionDetails: {...state.questionDetails}
+        ..removeWhere((requestId, _) => state.questions[requestId] == id),
     );
   }
   if (event.type == 'session.created' || event.type == 'session.updated') {
@@ -157,6 +166,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       projectId: project.id,
       status: old?.status ?? LaneStatus.idle,
       lastError: old?.lastError,
+      busySince: old?.busySince,
       updatedAt: _latest(
         old?.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         session.updatedAt ?? event.receivedAt,
@@ -231,7 +241,13 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         jsonObject(properties['status']),
       );
       if (status.isBusy) {
-        lane = old.copyWith(status: LaneStatus.busy, clearError: true);
+        lane = old.copyWith(
+          status: LaneStatus.busy,
+          clearError: true,
+          busySince: old.status == LaneStatus.busy
+              ? old.busySince
+              : event.receivedAt ?? old.updatedAt,
+        );
       } else if (status.type == 'idle') {
         lane = old.copyWith(
           status: old.lastError == null ? LaneStatus.idle : LaneStatus.error,

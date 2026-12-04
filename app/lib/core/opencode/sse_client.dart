@@ -35,12 +35,14 @@ class SseClient {
     this.connectTimeout = const Duration(seconds: 5),
     this.idleTimeout = const Duration(seconds: 45),
     this.retryDelay = backoffFor,
+    this.reconnectAutomatically = true,
   });
 
   final Uri baseUrl;
   final Duration connectTimeout;
   final Duration idleTimeout;
   final Duration Function(int attempt) retryDelay;
+  final bool reconnectAutomatically;
 
   late final _controller = StreamController<OpencodeEvent>(
     onListen: () => _running = _run(),
@@ -88,13 +90,13 @@ class SseClient {
           }
           if (!_closed) _notifyTransportFailure();
         } catch (_) {
-          // The owning connection manager reports SSH failures; SSE retries locally.
+          // The app delegates to ConnectionManager; standalone clients may retry.
           if (!_closed) _notifyTransportFailure();
         } finally {
           http.close(force: true);
           _http = null;
         }
-        if (_closed) break;
+        if (_closed || !reconnectAutomatically) break;
         reconnecting = true;
         _emit(const OpencodeEvent(type: 'reconnecting'));
         final wake = Completer<void>();

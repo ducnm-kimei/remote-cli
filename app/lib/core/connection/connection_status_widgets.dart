@@ -22,7 +22,9 @@ class ReconnectingBanner extends StatelessWidget {
           const ConnectionStatusDot(size: 10),
           const SizedBox(width: 8),
           Expanded(
-            child: Text('Đang kết nối lại… (lần ${connection.reconnectAttempt})'),
+            child: Text(
+              'Đang kết nối lại… (lần ${connection.reconnectAttempt})',
+            ),
           ),
           TextButton(onPressed: onRetry, child: const Text('Thử ngay')),
         ],

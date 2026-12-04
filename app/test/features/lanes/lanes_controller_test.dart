@@ -6,6 +6,7 @@ import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/lane_transition.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
 import '../../support/fake_connection_manager.dart';
@@ -216,5 +217,45 @@ void main() {
     expect(streams, hasLength(2));
     expect(state().lanes.keys, ['ses_1']);
     expect(container.read(lanesControllerProvider('other')).lanes, isEmpty);
+  });
+
+  test('reconnect snapshot emits missed transitions once and preserves pre-loss lane state', () async {
+    ready();
+    await flushAsync();
+    final transitions = <LaneTransition>[];
+    final subscription = controller().transitions.listen(transitions.add);
+    addTearDown(subscription.cancel);
+    manager.emit(
+      'server',
+      const ServerConnection(
+        status: ConnectionStatus.reconnecting,
+        reconnectAttempt: 1,
+      ),
+    );
+    await flushAsync();
+    expect(state().lanes['ses_1']!.status, LaneStatus.busy);
+    expect(streams.first.closed, isTrue);
+    final replacement = FakeLaneClient()
+      ..projectList = [project]
+      ..sessionLists = {
+        '/backend': const [
+          OpencodeSession(id: 'ses_1', projectId: 'p', directory: '/backend'),
+          OpencodeSession(id: 'ses_new', projectId: 'p', directory: '/backend'),
+        ],
+      }
+      ..permissions = const [PendingRequest(id: 'per_new', sessionId: 'ses_1')];
+    manager.clients['server'] = replacement;
+    ready();
+    await flushAsync();
+    expect(state().lanes['ses_1']!.status, LaneStatus.idle);
+    expect(
+      transitions.map((transition) => transition.event.type),
+      containsAll(['session.created', 'session.status', 'permission.asked']),
+    );
+    final count = transitions.length;
+    streams.last.emit(const OpencodeEvent(type: 'server.connected'));
+    await flushAsync();
+    expect(transitions.length, count);
+    expect(replacement.snapshots, 2);
   });
 }

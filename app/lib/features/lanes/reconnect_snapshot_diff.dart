@@ -42,7 +42,7 @@ List<OpencodeEvent> reconnectSnapshotDiff(
     }
   }
   for (final entry in after.permissionDetails.entries) {
-    if (before.permissionDetails.containsKey(entry.key)) continue;
+    if (before.permissions.containsKey(entry.key)) continue;
     events.add(
       OpencodeEvent(
         type: 'permission.asked',
@@ -53,7 +53,7 @@ List<OpencodeEvent> reconnectSnapshotDiff(
     );
   }
   for (final entry in after.questionDetails.entries) {
-    if (before.questionDetails.containsKey(entry.key)) continue;
+    if (before.questions.containsKey(entry.key)) continue;
     events.add(
       OpencodeEvent(
         type: 'question.asked',
