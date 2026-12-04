@@ -56,8 +56,16 @@ class OpencodeConnection {
       OpencodeHealth health;
       try {
         health = await client.health();
-        if (!health.healthy) throw const FormatException('Health unavailable.');
-      } catch (_) {
+        if (!health.healthy) {
+          throw const ConnectionFailure(
+            ConnectionErrorCode.opencodeUnhealthy,
+            'opencode không phản hồi.',
+            step: ConnectionStep.health,
+            detail: 'GET /global/health returned healthy=false.',
+          );
+        }
+      } catch (error) {
+        if (error is ConnectionFailure) rethrow;
         if (!reconnecting) rethrow;
         // The common reconnect path only checks health through the new tunnel.
         // Bootstrap/discovery is needed again only after that health check fails.
@@ -65,7 +73,12 @@ class OpencodeConnection {
         health = await client.health();
       }
       if (!health.healthy) {
-        throw const FormatException('Health không sẵn sàng.');
+        throw const ConnectionFailure(
+          ConnectionErrorCode.opencodeUnhealthy,
+          'opencode không phản hồi.',
+          step: ConnectionStep.health,
+          detail: 'GET /global/health returned healthy=false.',
+        );
       }
       return OpencodeConnection(
         tunnel: tunnel,
@@ -73,11 +86,14 @@ class OpencodeConnection {
         version: health.version,
         binaryPath: binaryPath,
       );
-    } catch (_) {
+    } catch (error) {
       await tunnel.close();
-      throw const ConnectionFailure(
+      if (error is ConnectionFailure) rethrow;
+      throw ConnectionFailure(
         ConnectionErrorCode.tunnelFailed,
-        'Không gọi được opencode qua tunnel SSH. Kiểm tra quyền port-forward trên server.',
+        'Không gọi được opencode qua tunnel SSH.',
+        step: ConnectionStep.tunnel,
+        detail: '${error.runtimeType}: $error',
       );
     }
   }

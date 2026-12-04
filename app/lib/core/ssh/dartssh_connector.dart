@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
+import '../../features/onboarding/onboarding_logic.dart';
 import '../../features/servers/server_profile.dart';
 import '../../features/servers/server_secret.dart';
 import '../connection/connection_failure.dart';
@@ -63,6 +64,12 @@ class DartSshConnector implements SshConnector {
         onPasswordRequest: profile.authType == ServerAuthType.password
             ? () => secret.password
             : null,
+        onUserInfoRequest: profile.authType == ServerAuthType.password
+            ? (request) => passwordResponsesForUserInfo(
+                request,
+                secret.password,
+              )
+            : null,
         // The library's keepalive has no response deadline or failure threshold.
         keepAliveInterval: null,
         authTimeout: connectTimeout,
@@ -118,38 +125,48 @@ class DartSshConnector implements SshConnector {
         }
       }
       cancellation.check();
-      if (verificationError is ConnectionFailure) throw verificationError!;
-      if (error is ConnectionFailure) rethrow;
-      if (error is SSHAuthFailError) {
-        throw ConnectionFailure(
-          ConnectionErrorCode.authenticationFailed,
-          profile.authType == ServerAuthType.password
-              ? 'Sai tên người dùng hoặc mật khẩu SSH.'
-              : 'SSH từ chối private key. Kiểm tra tên người dùng và public key trên server.',
-        );
-      }
-      if (error is SSHHostkeyError || verificationError != null) {
-        throw const ConnectionFailure(
-          ConnectionErrorCode.hostKeyRejected,
-          'Đã huỷ xác minh host key.',
-        );
-      }
-      if (error is SocketException ||
-          error is TimeoutException ||
-          error is SSHSocketError ||
-          error is SSHAuthAbortError ||
-          error is SSHHandshakeError) {
-        throw const ConnectionFailure(
-          ConnectionErrorCode.hostUnreachable,
-          'Không tới được host SSH. Kiểm tra host, cổng và kết nối mạng.',
-        );
-      }
-      throw const ConnectionFailure(
-        ConnectionErrorCode.unknown,
-        'Không thể thiết lập kết nối SSH. Vui lòng thử lại.',
+      final failure = verificationError is ConnectionFailure
+          ? verificationError! as ConnectionFailure
+          : error is ConnectionFailure
+          ? error
+          : classifyConnectionError(
+              error,
+              step: ConnectionStep.ssh,
+              address: '${profile.host}:${profile.port}',
+            );
+      final detail = failure.detail;
+      final safeDetail = detail == null
+          ? null
+          : SecretMasker.mask(
+              detail,
+              knownSecrets: [
+                ?secret.password,
+                ?secret.privateKey,
+                ?secret.passphrase,
+              ],
+            ).text;
+      throw ConnectionFailure(
+        failure.code,
+        failure.message,
+        step: failure.step ?? ConnectionStep.ssh,
+        detail: safeDetail,
       );
     }
   }
+}
+
+List<String>? passwordResponsesForUserInfo(
+  SSHUserInfoRequest request,
+  String? password,
+) {
+  if (password == null || password.isEmpty) return null;
+  if (request.prompts.isEmpty ||
+      request.prompts.any(
+        (prompt) => !prompt.promptText.toLowerCase().contains('password'),
+      )) {
+    return null;
+  }
+  return List.filled(request.prompts.length, password);
 }
 
 class _DartSshConnection
