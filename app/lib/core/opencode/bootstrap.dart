@@ -5,6 +5,7 @@ import '../connection/connection_failure.dart';
 import '../ssh/ssh_connector.dart';
 
 const opencodeRemotePort = 4096;
+const opencodeInstallTimeout = Duration(minutes: 5);
 
 enum BootstrapStage { locatingOpencode, startingServer, openingTunnel }
 
@@ -43,6 +44,150 @@ if [ -n "$rc_npm_prefix" ] && [ -f "$rc_npm_prefix/bin/opencode" ] && [ -x "$rc_
       "curl -s -m 2 -w '\\n%{http_code}' "
       'http://127.0.0.1:$opencodeRemotePort/global/health';
   static const logCommand = 'tail -n 20 ~/.local/state/remote-cli/opencode.log';
+
+  static String loginShellCommand(String script) =>
+      r'${SHELL:-/bin/sh} -lc ' + shellQuote(script);
+
+  static String get installerToolCommand => loginShellCommand(
+    'if command -v curl >/dev/null 2>&1; then printf curl; '
+    'elif command -v wget >/dev/null 2>&1; then printf wget; '
+    'else printf \'Không tìm thấy curl hoặc wget.\\n\' >&2; exit 127; fi',
+  );
+
+  static String installCommand(String downloader, {String? home}) {
+    final fetch = switch (downloader) {
+      'curl' => 'curl -fsSL https://opencode.ai/install | bash',
+      'wget' => 'wget -qO- https://opencode.ai/install | bash',
+      _ => throw ArgumentError.value(downloader, 'downloader'),
+    };
+    final environment = home == null
+        ? ''
+        : 'export HOME=${shellQuote(home)}; '
+              'export XDG_CONFIG_HOME=${shellQuote('$home/.config')}; '
+              'export XDG_DATA_HOME=${shellQuote('$home/.local/share')}; ';
+    return loginShellCommand(
+      '$environment bash -o pipefail -c ${shellQuote(fetch)}',
+    );
+  }
+
+  static String upgradeCommand(String binary) =>
+      loginShellCommand('${shellQuote(binary)} upgrade');
+
+  static String get restartCommand => loginShellCommand(r'''
+set -eu
+rc_label=dev.remotecli.opencode
+rc_domain="gui/$(id -u)/$rc_label"
+if command -v launchctl >/dev/null 2>&1 && launchctl print "$rc_domain" >/dev/null 2>&1; then
+  launchctl kickstart -k "$rc_domain"
+  exit $?
+fi
+if command -v systemctl >/dev/null 2>&1 && systemctl --user cat remotecli-opencode >/dev/null 2>&1; then
+  systemctl --user restart remotecli-opencode
+  exit $?
+fi
+if command -v lsof >/dev/null 2>&1; then
+  rc_pids=$(lsof -tiTCP:4096 -sTCP:LISTEN 2>/dev/null || true)
+  for rc_pid in $rc_pids; do
+    rc_command=$(ps -p "$rc_pid" -o command= 2>/dev/null || true)
+    case "$rc_command" in
+      *opencode*serve*4096*) kill "$rc_pid" ;;
+      *) printf 'Không dừng tiến trình lạ đang nghe cổng 4096.\n' >&2; exit 1 ;;
+    esac
+  done
+  exit 0
+fi
+printf 'Không tìm được dịch vụ hoặc tiến trình opencode để khởi động lại.\n' >&2
+exit 1
+''');
+
+  Future<String> install({required void Function(String) onOutput}) async {
+    final tool = await executor.exec(
+      installerToolCommand,
+      timeout: const Duration(seconds: 15),
+    );
+    if (tool.exitCode != 0) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.opencodeInstallFailed,
+        'Server không có curl hoặc wget để tải bộ cài opencode.',
+        details: _lastLines(
+          tool.stderr.isEmpty
+              ? 'Không tìm thấy curl hoặc wget trong PATH của login shell.'
+              : tool.stderr,
+          20,
+        ),
+      );
+    }
+    final downloader = tool.stdout.trim();
+    if (downloader != 'curl' && downloader != 'wget') {
+      throw const ConnectionFailure(
+        ConnectionErrorCode.opencodeInstallFailed,
+        'Không xác định được curl hoặc wget trên server.',
+      );
+    }
+    final result = await executor.execStreaming(
+      installCommand(downloader),
+      timeout: opencodeInstallTimeout,
+      onOutput: onOutput,
+    );
+    if (result.exitCode != 0) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.opencodeInstallFailed,
+        'Cài opencode thất bại. Kiểm tra kết nối Internet và thử lại.',
+        details: _lastLines('${result.stdout}${result.stderr}', 20),
+      );
+    }
+    try {
+      return await locateBinary();
+    } on ConnectionFailure {
+      throw const ConnectionFailure(
+        ConnectionErrorCode.opencodeInstallFailed,
+        'Bộ cài đã chạy nhưng không tìm thấy binary opencode. Kiểm tra log cuối.',
+      );
+    }
+  }
+
+  Future<void> upgrade({required void Function(String) onOutput}) async {
+    final binary = await locateBinary();
+    final upgraded = await executor.execStreaming(
+      upgradeCommand(binary),
+      timeout: opencodeInstallTimeout,
+      onOutput: onOutput,
+    );
+    if (upgraded.exitCode != 0) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.opencodeUpgradeFailed,
+        'Cập nhật opencode thất bại. Kiểm tra kết nối Internet và log cuối.',
+        details: _lastLines('${upgraded.stdout}${upgraded.stderr}', 20),
+      );
+    }
+    final restarted = await executor.execStreaming(
+      restartCommand,
+      timeout: const Duration(seconds: 30),
+      onOutput: onOutput,
+    );
+    if (restarted.exitCode != 0) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.opencodeUpgradeFailed,
+        'Đã cập nhật binary nhưng không khởi động lại được server opencode.',
+        details: _lastLines('${restarted.stdout}${restarted.stderr}', 20),
+      );
+    }
+  }
+
+  Future<void> restartServer({void Function(String)? onOutput}) async {
+    final result = await executor.execStreaming(
+      restartCommand,
+      timeout: const Duration(seconds: 30),
+      onOutput: onOutput ?? (_) {},
+    );
+    if (result.exitCode != 0) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.serverStartFailed,
+        'Không khởi động lại được server opencode.',
+        details: _lastLines('${result.stdout}${result.stderr}', 20),
+      );
+    }
+  }
 
   Future<String> ensureServer({void Function(BootstrapStage)? onStage}) async {
     onStage?.call(BootstrapStage.locatingOpencode);
@@ -191,4 +336,14 @@ if [ -n "$rc_npm_prefix" ] && [ -f "$rc_npm_prefix/bin/opencode" ] && [ -x "$rc_
   }
 
   static Duration _min(Duration a, Duration b) => a < b ? a : b;
+
+  static String _lastLines(String text, int count) => text
+      .split('\n')
+      .where((line) => line.isNotEmpty)
+      .toList()
+      .reversed
+      .take(count)
+      .toList()
+      .reversed
+      .join('\n');
 }

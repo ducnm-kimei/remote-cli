@@ -79,6 +79,20 @@ void main() {
     );
   });
 
+  test('prefers the binary installed in ~/.opencode/bin', () async {
+    final candidate = '/home/test/.opencode/bin/opencode';
+    final exec = FakeExecutor((command) {
+      if (command.contains('-lc') || command.contains('-lic')) {
+        return execOutput('');
+      }
+      if (command == OpencodeBootstrap.probeCommand) {
+        return execOutput('/usr/local/bin/opencode\n$candidate\n');
+      }
+      return execOutput('', exitCode: command.contains(candidate) ? 0 : 1);
+    });
+    expect(await OpencodeBootstrap(exec).locateBinary(), candidate);
+  });
+
   test('interactive output without markers is not treated as a path', () async {
     final exec = FakeExecutor(
       (command) =>
@@ -117,6 +131,47 @@ void main() {
       expect(exec.commands, hasLength(3));
     },
   );
+
+  test(
+    'installer command supports curl and wget and uses a five-minute timeout',
+    () async {
+      expect(
+        OpencodeBootstrap.installCommand('curl'),
+        contains('curl -fsSL https://opencode.ai/install | bash'),
+      );
+      expect(
+        OpencodeBootstrap.installCommand('wget'),
+        contains('wget -qO- https://opencode.ai/install | bash'),
+      );
+    expect(
+      OpencodeBootstrap.installCommand('curl', home: '/tmp/rc test'),
+      contains('export HOME='),
+    );
+    expect(
+      OpencodeBootstrap.installCommand('curl', home: '/tmp/rc test'),
+      contains('/tmp/rc test'),
+    );
+      expect(opencodeInstallTimeout, const Duration(minutes: 5));
+    },
+  );
+
+  test('install streams output, rediscovers binary and sets timeout', () async {
+    final exec = FakeExecutor((command) {
+      if (command == OpencodeBootstrap.installerToolCommand) {
+        return execOutput('curl');
+      }
+      if (command == OpencodeBootstrap.installCommand('curl')) {
+        return execOutput('downloaded\n');
+      }
+      if (command.contains('-lc')) return execOutput(binary);
+      if (command.contains('test -f')) return execOutput('');
+      return execOutput('');
+    });
+    final log = StringBuffer();
+    expect(await OpencodeBootstrap(exec).install(onOutput: log.write), binary);
+    expect(log.toString(), 'downloaded\n');
+    expect(exec.timeouts, contains(opencodeInstallTimeout));
+  });
 
   test(
     'existing healthy server is reused without starting a process',

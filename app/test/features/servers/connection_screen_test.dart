@@ -147,6 +147,35 @@ void main() {
     });
   }
 
+  testWidgets(
+    'missing opencode offers install and shows a collapsed stream log',
+    (tester) async {
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.failed,
+          failedAt: ConnectionStatus.locatingOpencode,
+          error: ConnectionFailure(
+            ConnectionErrorCode.opencodeMissing,
+            'Server chưa cài opencode.',
+          ),
+          operationLog: 'Downloading installer\nInstalling opencode',
+        ),
+      );
+      await showScreen(tester);
+      expect(find.text('Server chưa cài opencode'), findsOneWidget);
+      expect(find.text('Cài opencode'), findsOneWidget);
+      expect(find.text('Log cài đặt'), findsOneWidget);
+      expect(find.text('Installing opencode'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('opencode-install-log')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Downloading installer\nInstalling opencode'),
+        findsOneWidget,
+      );
+    },
+  );
+
   for (final accepted in [true, false]) {
     testWidgets(
       'TOFU dialog displays host, key type and fingerprint; consent=$accepted',

@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/models.dart';
+import '../../core/opencode/semver.dart';
 import '../chat/chat_screen.dart';
 import '../servers/server_repository.dart';
 import 'lane_state.dart';
@@ -54,6 +55,12 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(lanesControllerProvider(widget.serverId));
+    final connection = ref.watch(
+      connectionManagerProvider.select(
+        (connections) =>
+            connections[widget.serverId] ?? const ServerConnection(),
+      ),
+    );
     final profiles = ref.watch(serverRepositoryProvider).asData?.value;
     final profile = profiles
         ?.where((profile) => profile.id == widget.serverId)
@@ -97,6 +104,23 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                 .disconnect(widget.serverId),
             icon: const Icon(Icons.link_off),
           ),
+          PopupMenuButton<String>(
+            tooltip: 'Provider',
+            onSelected: (action) {
+              final query = <String, String>{
+                'serverId': widget.serverId,
+                if (action == 'install' || action == 'remove') 'action': action,
+              };
+              context.push(
+                Uri(path: '/providers', queryParameters: query).toString(),
+              );
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem(value: 'install', child: Text('Cài provider…')),
+              PopupMenuItem(value: 'remove', child: Text('Gỡ provider…')),
+              PopupMenuItem(value: 'profiles', child: Text('Hồ sơ provider')),
+            ],
+          ),
         ],
       ),
       floatingActionButton: chatOnly
@@ -114,6 +138,37 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
       body: SafeArea(
         child: Column(
           children: [
+            if (_needsUpgrade(connection.version))
+              _UpgradeBanner(
+                version: connection.version!,
+                busy: connection.operationBusy,
+                onUpdate: () => _updateOpencode(),
+              ),
+            if (connection.operationError case final error?)
+              _StatusBanner(icon: Icons.error_outline, message: error),
+            if (connection.operationLog.isNotEmpty)
+              ExpansionTile(
+                title: Text(
+                  connection.operationBusy ? 'Log đang chạy' : 'Log thao tác',
+                ),
+                children: [
+                  Container(
+                    width: double.infinity,
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    padding: const EdgeInsets.all(12),
+                    color: Theme.of(context)
+                        .colorScheme
+                        .surfaceContainerHighest,
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        connection.operationLog,
+                        style: Theme.of(context).textTheme.bodySmall
+                            ?.copyWith(fontFamily: 'monospace'),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             if (state.reconnecting)
               const _StatusBanner(
                 icon: Icons.sync,
@@ -253,6 +308,58 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
       onCreate: (directory, title) => ref
           .read(lanesControllerProvider(widget.serverId).notifier)
           .createLane(directory, title: title),
+    ),
+  );
+
+  bool _needsUpgrade(String? version) {
+    if (version == null) return false;
+    try {
+      return compareSemver(version, minSupportedOpencode) < 0;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  Future<void> _updateOpencode() async {
+    try {
+      await ref
+          .read(connectionManagerProvider.notifier)
+          .updateOpencode(widget.serverId);
+    } catch (_) {
+      // The connection state shows the Vietnamese error and the final log lines.
+    }
+  }
+}
+
+class _UpgradeBanner extends StatelessWidget {
+  const _UpgradeBanner({
+    required this.version,
+    required this.busy,
+    required this.onUpdate,
+  });
+
+  final String version;
+  final bool busy;
+  final VoidCallback onUpdate;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Theme.of(context).colorScheme.errorContainer,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: Row(
+        children: [
+          const Icon(Icons.system_update_alt, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text('opencode $version cũ, cần ≥ $minSupportedOpencode'),
+          ),
+          FilledButton(
+            onPressed: busy ? null : onUpdate,
+            child: Text(busy ? 'Đang cập nhật…' : 'Cập nhật'),
+          ),
+        ],
+      ),
     ),
   );
 }

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/connection_failure.dart';
 import '../../core/ssh/host_key_policy.dart';
 import '../lanes/lanes_screen.dart';
 import 'server_repository.dart';
@@ -118,6 +119,77 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     SelectableText(error.details!),
                   ],
                 ],
+                if (connection.error?.code ==
+                        ConnectionErrorCode.opencodeMissing ||
+                    connection.error?.code ==
+                        ConnectionErrorCode.opencodeInstallFailed) ...[
+                  const SizedBox(height: 16),
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            connection.error?.code ==
+                                    ConnectionErrorCode.opencodeMissing
+                                ? 'Server chưa cài opencode'
+                                : 'Cài opencode chưa thành công',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Ứng dụng sẽ tải bộ cài chính thức qua SSH và hiển thị log tại đây.',
+                          ),
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            key: const ValueKey('install-opencode'),
+                            onPressed: connection.operationBusy
+                                ? null
+                                : _installOpencode,
+                            icon: connection.operationBusy
+                                ? const SizedBox.square(
+                                    dimension: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.download),
+                            label: Text(
+                              connection.operationBusy
+                                  ? 'Đang cài opencode…'
+                                  : 'Cài opencode',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                if (connection.operationLog.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  ExpansionTile(
+                    key: const ValueKey('opencode-install-log'),
+                    title: const Text('Log cài đặt'),
+                    children: [
+                      Container(
+                        width: double.infinity,
+                        constraints: const BoxConstraints(maxHeight: 300),
+                        padding: const EdgeInsets.all(12),
+                        color: Theme.of(context)
+                            .colorScheme
+                            .surfaceContainerHighest,
+                        child: SingleChildScrollView(
+                          child: SelectableText(
+                            connection.operationLog,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(fontFamily: 'monospace'),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 24),
                 if (!connection.isBusy &&
                     connection.status != ConnectionStatus.ready)
@@ -144,6 +216,16 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _installOpencode() async {
+    try {
+      await ref
+          .read(connectionManagerProvider.notifier)
+          .installOpencode(widget.serverId);
+    } catch (_) {
+      // The connection state displays the failure message and the last log lines.
+    }
   }
 
   Future<void> _confirmHostKey(HostKeyInfo key) async {
