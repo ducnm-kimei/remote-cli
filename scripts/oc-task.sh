@@ -10,8 +10,9 @@ spec="$(task_spec "$id")"
 wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"; br="$(branch "$id")"
 mkdir -p "$rd"
 
+git -C "$ROOT" fetch -q origin main
 for dep in $(task_field "$spec" depends | tr -d '[]",'); do
-  git -C "$ROOT" log origin/main --oneline | grep -q "task $dep:" \
+  [[ -n "$(git -C "$ROOT" log origin/main --oneline --fixed-strings --grep "task $dep:")" ]] \
     || die "task $id phụ thuộc task $dep chưa merge vào main"
 done
 
