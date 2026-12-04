@@ -7,6 +7,10 @@ depends: ["009b", "009c"]
 ## Làm
 Toàn bộ **mục 1e** của `docs/design/ios-ui-spec.md`: `todo.updated` + `GET /session/{id}/todo`, lời dặn `system` cho agent (công tắc Cài đặt), thẻ tiến độ + checklist + dòng hệ thống trong chat, `3/7 · <bước>` trong danh sách session, thông báo `progress` cập nhật tại chỗ, không âm thanh, gộp 5s, thay bằng ✅ khi xong.
 
+## Lưu ý
+- Danh sách session (009c) đã có chỗ hiển thị `3/7 · <bước>` với dữ liệu giả — nối với dữ liệu thật từ `todo.updated`.
+- Chụp ảnh trên **iOS Simulator** theo cách 009b/009c (preview dữ liệu giả); **không** viết test ghi file hay đường dẫn tuyệt đối.
+
 ## Phạm vi file
 `lib/core/opencode/**` (model todo, sự kiện), `lib/features/progress/**` (mới, logic thuần), chỗ hiển thị trong chat và danh sách session, `lib/core/notify/**` (kiểu `progress`), Cài đặt, test tương ứng, `tool/progress_smoke.dart`.
 

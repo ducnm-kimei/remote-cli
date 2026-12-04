@@ -8,6 +8,11 @@ depends: ["009b", "009c"]
 - **Usage** (`Usage.dc.html`): tổng hợp từ `GET /session` từng server theo Hôm nay/7/30 ngày; thẻ tổng; biểu đồ cột tự vẽ; theo máy / theo model; "Nhập giá" cho model cost 0 không miễn phí.
 - **iPad** (`iPad.dc.html`): ≥ 768px → 2 cột, tab thành segmented ở đầu cột trái, chọn session đổi chat bên phải không push route.
 
+- **Sửa nhỏ từ review 009c**: app không có font `cupertino_icons` nên icon kính lúp mặc định của `CupertinoSearchTextField` (tab Chat, và mọi chỗ khác dùng widget này) hiện "?". Đặt `prefixIcon` bằng icon Material (`Icons.search`) — không thêm dependency. Rà `lib/` không còn `CupertinoIcons` nào.
+
+## Lưu ý chụp ảnh
+Chụp trên **iOS Simulator** theo cách 009b/009c (preview dữ liệu giả trong `test/features/**/ios_*_preview.dart`); **không** viết test ghi file hay đường dẫn tuyệt đối.
+
 ## Phạm vi file
 `lib/features/usage/**` (mới), app shell/router cho iPad, test tương ứng. Logic tổng hợp Usage là hàm thuần có unit test.
 
