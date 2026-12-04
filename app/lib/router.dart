@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'features/servers/server_form_screen.dart';
 import 'features/servers/server_list_screen.dart';
 import 'features/servers/connection_screen.dart';
+import 'features/settings/settings_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final router = GoRouter(
@@ -13,6 +14,10 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/',
         builder: (context, state) => const ServerListScreen(),
         routes: [
+          GoRoute(
+            path: 'settings',
+            builder: (context, state) => const SettingsScreen(),
+          ),
           GoRoute(
             path: 'servers/new',
             builder: (context, state) => const ServerFormScreen(),

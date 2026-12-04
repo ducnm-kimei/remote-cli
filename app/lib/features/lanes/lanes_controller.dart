@@ -8,6 +8,7 @@ import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/sse_client.dart';
 import 'lane_reducer.dart';
 import 'lane_state.dart';
+import 'lane_transition.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -43,9 +44,11 @@ class LanesController extends Notifier<LaneState> {
   bool _refreshAgain = false;
   int _generation = 0;
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
+  final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
 
   // Chat subscribers share the existing transport; no additional HTTP SSE stream.
   Stream<OpencodeEvent> get events => _events.stream;
+  Stream<LaneTransition> get transitions => _transitions.stream;
 
   @override
   LaneState build() {
@@ -62,6 +65,7 @@ class LanesController extends Notifier<LaneState> {
       unawaited(_subscription?.cancel());
       unawaited(_sse?.close());
       unawaited(_events.close());
+      unawaited(_transitions.close());
     });
     // Defer writes until the provider has finished building.
     scheduleMicrotask(() {
@@ -120,7 +124,11 @@ class LanesController extends Notifier<LaneState> {
 
   void _onEvent(OpencodeEvent event) {
     _buffer?.add(event);
+    final before = state;
     state = apply(state, event);
+    _transitions.add(
+      LaneTransition(event: event, before: before, after: state),
+    );
   }
 
   Future<void> refresh() {

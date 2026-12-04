@@ -1,0 +1,94 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/notify/notification_intent.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/settings/app_settings.dart';
+import 'package:remote_cli/features/settings/settings_controller.dart';
+
+import '../../support/fake_secure_store.dart';
+import '../../support/widget_helpers.dart';
+
+void main() {
+  testWidgets(
+    'settings gear opens screen, toggles persist and restore after restart',
+    (tester) async {
+      final store = FakeSecureStore();
+      final container = ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+      await pumpTestApp(tester, container);
+      await tester.tap(find.byTooltip('Cài đặt'));
+      await tester.pumpAndSettle();
+      expect(find.text('Cài đặt'), findsOneWidget);
+      for (final kind in NotificationKind.values) {
+        final finder = find.byKey(ValueKey('notification-${kind.name}'));
+        await tester.ensureVisible(finder);
+        expect(tester.widget<SwitchListTile>(finder).value, isTrue);
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+        expect(tester.widget<SwitchListTile>(finder).value, isFalse);
+      }
+      final keeper = find.byKey(const ValueKey('keep-background-connection'));
+      await tester.ensureVisible(keeper);
+      await tester.tap(keeper);
+      await tester.pumpAndSettle();
+      final saved = AppSettings.decode(store.values['settings.v1']!);
+      expect(saved.disabledKinds, NotificationKind.values.toSet());
+      expect(saved.keepBackgroundConnection, isTrue);
+      final restarted = ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(restarted.dispose);
+      final restored = await restarted.read(settingsControllerProvider.future);
+      expect(restored.encode(), saved.encode());
+    },
+  );
+
+  testWidgets(
+    'failed settings write keeps previous switch and shows retry message',
+    (tester) async {
+      final store = FakeSecureStore()..failNextWriteForKey = 'settings.v1';
+      final container = ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+      await pumpTestApp(tester, container, location: '/settings');
+      final idle = find.byKey(const ValueKey('notification-idle'));
+      await tester.tap(idle);
+      await tester.pumpAndSettle();
+      expect(tester.widget<SwitchListTile>(idle).value, isTrue);
+      expect(find.text('Không lưu được cài đặt. Hãy thử lại.'), findsOneWidget);
+    },
+  );
+
+  test('global defaults, server overrides and simultaneous settings writes are retained', () async {
+    final store = FakeSecureStore();
+    final container = ProviderContainer(
+      overrides: [secureStoreProvider.overrideWithValue(store)],
+    );
+    addTearDown(container.dispose);
+    await container.read(settingsControllerProvider.future);
+    final controller = container.read(settingsControllerProvider.notifier);
+    await Future.wait([
+      controller.setKind(NotificationKind.idle, false),
+      controller.setKeepBackground(true),
+      controller.markNotificationPermissionRequested(),
+    ]);
+    await controller.setKind(NotificationKind.question, false, serverId: 'a');
+    final settings = AppSettings.decode(store.values['settings.v1']!);
+    expect(settings.disabledFor('a'), {
+      NotificationKind.idle,
+      NotificationKind.question,
+    });
+    expect(settings.disabledFor('b'), {NotificationKind.idle});
+    expect(settings.keepBackgroundConnection, isTrue);
+    expect(settings.notificationPermissionRequested, isTrue);
+    await controller.useDefaults('a');
+    expect(
+      container.read(settingsControllerProvider).requireValue.disabledFor('a'),
+      {NotificationKind.idle},
+    );
+  });
+}

@@ -1,0 +1,342 @@
+import 'dart:async';
+import 'dart:isolate';
+import 'dart:ui';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../features/lanes/lane_transition.dart';
+import '../../features/lanes/lanes_controller.dart';
+import '../../features/settings/app_settings.dart';
+import '../../features/settings/settings_controller.dart';
+import '../../router.dart';
+import '../background/background_keeper.dart';
+import '../connection/connection_manager.dart';
+import '../storage/secure_store.dart';
+import 'local_notifier.dart';
+import 'notification_action_dispatcher.dart';
+import 'notification_banner.dart';
+import 'notification_intent.dart';
+import 'notification_policy.dart';
+import 'pending_action_queue.dart';
+
+final notificationCoordinatorProvider = Provider<NotificationCoordinator>((
+  ref,
+) {
+  final coordinator = NotificationCoordinator(ref);
+  ref.onDispose(coordinator.dispose);
+  return coordinator;
+});
+
+class NotificationCoordinator {
+  NotificationCoordinator(this.ref);
+  final Ref ref;
+  final _subscriptions = <String, StreamSubscription<LaneTransition>>{};
+  final _gentleTimes = <String, DateTime>{};
+  ProviderSubscription<Map<String, ServerConnection>>? _connections;
+  ProviderSubscription<AsyncValue<AppSettings>>? _settingsSubscription;
+  ReceivePort? _actionPort;
+  NotificationActionDispatcher? _dispatcher;
+  AppSettings _settings = const AppSettings();
+  bool _started = false;
+  bool _disposed = false;
+  bool foreground = true;
+
+  NotificationGateway get _gateway => ref.read(notificationGatewayProvider);
+  ConnectionManager get _manager =>
+      ref.read(connectionManagerProvider.notifier);
+
+  Future<void> start() async {
+    if (_started || !_gateway.supported) return;
+    _started = true;
+    try {
+      final queue = PendingActionQueue(ref.read(secureStoreProvider));
+      _dispatcher = NotificationActionDispatcher(
+        queue: queue,
+        clientFor: (id) =>
+            ref.read(connectionManagerProvider)[id]?.status ==
+                ConnectionStatus.ready
+            ? _manager.clientFor(id)
+            : null,
+        onSent: (action) => _gateway.cancelAction(action),
+        onExpired: (action) async {
+          await _gateway.cancelAction(action);
+          _notice('Yêu cầu này đã hết hạn.', target: action.target);
+        },
+        onFailure: (action) async {
+          if (!_disposed && !foreground) await _gateway.actionFailed(action);
+          _notice('Không gửi được — mở app để trả lời', target: action.target);
+        },
+      );
+      final port = ReceivePort();
+      _actionPort = port;
+      IsolateNameServer.removePortNameMapping(notificationActionPortName);
+      IsolateNameServer.registerPortWithName(
+        port.sendPort,
+        notificationActionPortName,
+      );
+      port.listen((message) {
+        if (message == 'drain') {
+          unawaited(_restoreActions());
+          return;
+        }
+        final action = message is String
+            ? PendingNotificationAction.decode(message)
+            : null;
+        if (action != null) unawaited(_handleAction(action));
+      });
+      final launch = await _gateway.initialize(
+        onOpen: openLane,
+        onAction: (action) => unawaited(_handleAction(action)),
+      );
+      if (_disposed) return;
+      _settings = await ref.read(settingsControllerProvider.future);
+      if (_disposed) return;
+      ref.read(backgroundKeeperProvider).onIssue = (issue) => _notice(issue);
+      _settingsSubscription = ref.container.listen(settingsControllerProvider, (
+        _,
+        next,
+      ) {
+        final value = next.asData?.value;
+        if (_disposed || value == null) return;
+        final enabledNow =
+            value.keepBackgroundConnection &&
+            !_settings.keepBackgroundConnection;
+        _settings = value;
+        unawaited(_updateKeeper(requestPermission: enabledNow));
+      });
+      _connections = ref.container.listen(connectionManagerProvider, (_, next) {
+        if (!_disposed) _syncConnections(next);
+      });
+      _syncConnections(ref.read(connectionManagerProvider));
+      if (launch != null) openLane(launch);
+      await _restoreActions();
+    } catch (_) {
+      if (!_disposed) {
+        _notice('Không khởi tạo được thông báo. Mở lại app để thử lại.');
+      }
+    }
+  }
+
+  void _syncConnections(Map<String, ServerConnection> connections) {
+    final ready = connections.entries
+        .where((entry) => entry.value.status == ConnectionStatus.ready)
+        .map((entry) => entry.key)
+        .toSet();
+    for (final id in _subscriptions.keys.toList()) {
+      if (!ready.contains(id)) unawaited(_subscriptions.remove(id)!.cancel());
+    }
+    var added = false;
+    for (final id in ready) {
+      if (_subscriptions.containsKey(id)) continue;
+      added = true;
+      // Retain every ready server, even if its lane list has never been visited.
+      _subscriptions[id] = ref
+          .read(lanesControllerProvider(id).notifier)
+          .transitions
+          .listen((transition) => _onTransition(id, transition));
+    }
+    if (added) {
+      unawaited(_onServerReady(requestKeeperPermission: true));
+    } else {
+      unawaited(_updateKeeper());
+    }
+  }
+
+  Future<void> _onServerReady({bool requestKeeperPermission = false}) async {
+    try {
+      if (_subscriptions.isNotEmpty &&
+          !_settings.notificationPermissionRequested &&
+          foreground) {
+        // Persist first so simultaneous ready servers cannot prompt twice.
+        _settings = _settings.copyWith(notificationPermissionRequested: true);
+        await ref
+            .read(settingsControllerProvider.notifier)
+            .markNotificationPermissionRequested();
+        if (_disposed) return;
+        if (!await _gateway.requestPermission()) {
+          _notice(
+            'Thông báo chưa được cấp quyền. Bạn có thể bật trong Cài đặt của điện thoại.',
+          );
+        }
+      }
+      await _dispatcher?.drain();
+      if (!_disposed) {
+        await _updateKeeper(requestPermission: requestKeeperPermission);
+      }
+    } catch (_) {
+      if (!_disposed) {
+        _notice('Không xử lý được hành động đang chờ. Hãy kết nối lại server.');
+      }
+    }
+  }
+
+  Future<void> _restoreActions() async {
+    try {
+      final pending = await PendingActionQueue(ref.read(secureStoreProvider))
+          .read();
+      if (_disposed) return;
+      for (final id
+          in pending.map((action) => action.target.serverId).toSet()) {
+        final connection = ref.read(connectionManagerProvider)[id];
+        if (connection?.status != ConnectionStatus.ready &&
+            connection?.isBusy != true) {
+          unawaited(_manager.connect(id));
+        }
+      }
+      await _dispatcher?.drain();
+    } catch (_) {
+      if (!_disposed) {
+        _notice('Không đọc được hành động đã lưu. Hãy mở lane để trả lời.');
+      }
+    }
+  }
+
+  Future<void> _handleAction(PendingNotificationAction action) async {
+    if (_disposed) return;
+    await _dispatcher?.handle(action);
+  }
+
+  void _onTransition(String serverId, LaneTransition transition) {
+    final target = NotificationPayload(
+      serverId: serverId,
+      sessionId: transition.event.sessionID ?? '',
+    );
+    final now = transition.event.receivedAt ?? DateTime.now().toUtc();
+    final intent = const NotificationPolicy().evaluate(
+      event: transition.event,
+      before: transition.before,
+      after: transition.after,
+      context: NotificationContext(
+        serverId: serverId,
+        foreground: foreground,
+        now: now,
+        openLane: _openLane,
+        disabledKinds: _settings.disabledFor(serverId),
+        lastGentleNotificationAt: _gentleTimes[target.threadIdentifier],
+      ),
+    );
+    if (intent == null) return;
+    if (intent.throttled) _gentleTimes[target.threadIdentifier] = now;
+    unawaited(_deliver(intent, transition));
+  }
+
+  Future<void> _deliver(
+    NotificationIntent intent,
+    LaneTransition transition,
+  ) async {
+    try {
+      if (intent.kind == NotificationKind.idle) {
+        final lane = transition.after.lanes[intent.sessionId];
+        final client = _manager.clientFor(intent.serverId);
+        if (lane != null && client != null) {
+          try {
+            final messages = await client.messages(
+              intent.sessionId,
+              directory: lane.directory,
+            );
+            final text = messages
+                .where(
+                  (message) =>
+                      message.info.role == 'assistant' &&
+                      message.text.trim().isNotEmpty,
+                )
+                .lastOrNull
+                ?.text;
+            if (text != null) intent = intent.withBody(assistantPreview(text));
+          } catch (_) {
+            // Still report completion if history could not be fetched over SSH.
+          }
+        }
+      }
+      if (_disposed ||
+          _settings.disabledFor(intent.serverId).contains(intent.kind)) {
+        return;
+      }
+      if (foreground) {
+        final open = _openLane;
+        if (open?.serverId == intent.serverId &&
+            open?.sessionId == intent.sessionId) {
+          return;
+        }
+        ref
+            .read(notificationBannerProvider.notifier)
+            .show(InAppNotice.fromIntent(intent));
+      } else {
+        await _gateway.show(intent);
+      }
+    } catch (_) {
+      if (!_disposed) {
+        _notice('Không hiển thị được thông báo.', target: intent.target);
+      }
+    }
+  }
+
+  NotificationPayload? get _openLane {
+    final segments = ref
+        .read(routerProvider)
+        .routeInformationProvider
+        .value
+        .uri
+        .pathSegments;
+    if (segments.length != 4 ||
+        segments[0] != 'servers' ||
+        segments[2] != 'lanes') {
+      return null;
+    }
+    return NotificationPayload(serverId: segments[1], sessionId: segments[3]);
+  }
+
+  void openLane(NotificationPayload target) {
+    if (_disposed) return;
+    final connection = ref.read(connectionManagerProvider)[target.serverId];
+    if (connection?.status != ConnectionStatus.ready &&
+        connection?.isBusy != true) {
+      unawaited(_manager.connect(target.serverId));
+    }
+    // The route displays connection progress/TOFU while connect completes.
+    ref.read(routerProvider).go(target.route);
+    ref.read(notificationBannerProvider.notifier).dismiss();
+  }
+
+  void setForeground(bool value) {
+    foreground = value;
+    if (_started && !_disposed && value) {
+      unawaited(_onServerReady());
+      unawaited(_updateKeeper());
+      unawaited(_restoreActions());
+    }
+  }
+
+  Future<void> _updateKeeper({bool requestPermission = false}) async {
+    if (_disposed) return;
+    await ref
+        .read(backgroundKeeperProvider)
+        .update(
+          enabled: _settings.keepBackgroundConnection,
+          readyServers: _subscriptions.length,
+          requestPermission: requestPermission && foreground,
+        );
+  }
+
+  void _notice(String title, {NotificationPayload? target}) {
+    if (!_disposed) {
+      ref
+          .read(notificationBannerProvider.notifier)
+          .show(InAppNotice(title: title, target: target));
+    }
+  }
+
+  void dispose() {
+    _disposed = true;
+    _connections?.close();
+    _settingsSubscription?.close();
+    for (final subscription in _subscriptions.values) {
+      unawaited(subscription.cancel());
+    }
+    if (IsolateNameServer.lookupPortByName(notificationActionPortName) ==
+        _actionPort?.sendPort) {
+      IsolateNameServer.removePortNameMapping(notificationActionPortName);
+    }
+    _actionPort?.close();
+  }
+}

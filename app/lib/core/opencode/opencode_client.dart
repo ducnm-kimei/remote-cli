@@ -8,6 +8,13 @@ import 'chat_models.dart';
 export 'models.dart';
 export 'chat_models.dart';
 
+class OpencodeHttpException extends HttpException {
+  OpencodeHttpException(this.statusCode, String method, String path)
+    : super('opencode $method $path: HTTP $statusCode.');
+
+  final int statusCode;
+}
+
 class OpencodeHealth {
   const OpencodeHealth({required this.healthy, required this.version});
 
@@ -296,9 +303,7 @@ class OpencodeClient {
         }
         final response = await request.close();
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw HttpException(
-            'opencode $method $path: HTTP ${response.statusCode}.',
-          );
+          throw OpencodeHttpException(response.statusCode, method, path);
         }
         final responseBody = await utf8.decoder.bind(response).join();
         return responseBody.isEmpty ? null : jsonDecode(responseBody);

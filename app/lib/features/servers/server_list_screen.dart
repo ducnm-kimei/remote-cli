@@ -19,6 +19,11 @@ class ServerListScreen extends ConsumerWidget {
         title: const Text('Servers'),
         actions: [
           IconButton(
+            tooltip: 'Cài đặt',
+            onPressed: () => context.push('/settings'),
+            icon: const Icon(Icons.settings_outlined),
+          ),
+          IconButton(
             tooltip: 'Thêm server',
             onPressed: () => context.push('/servers/new'),
             icon: const Icon(Icons.add),

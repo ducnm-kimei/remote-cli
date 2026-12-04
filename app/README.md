@@ -106,3 +106,86 @@ server khác ưu tiên project chứa thư mục hiện tại, hoặc project c�
 dung stream và lịch sử chứa `pong`, rồi xoá đúng session đó. Nếu lỗi, script dừng
 và dọn session của nó trước khi đóng SSH/tunnel. Không dừng server ở cổng 4096.
 Đặt `RC_CHAT_SMOKE_TRACE=1` để in loại sự kiện và tên field, không in payload.
+
+## Thông báo và giữ kết nối nền (task 006)
+
+- Nút ⚙ ở danh sách server mở **Cài đặt**: bật/tắt lane mới, hoàn tất, xin quyền,
+  câu hỏi và lỗi. Có mặc định chung và tuỳ chỉnh từng server. Công tắc giữ kết
+  nối nền mặc định tắt; chỉ chạy khi bật và có ít nhất một server ready.
+- `settings.v1` lưu các lựa chọn và việc đã xin quyền thông báo trong secure store.
+  App chỉ xin quyền thông báo khi server đầu tiên ready. Khi foreground, chỉ hiện
+  banner 4 giây; đang xem đúng lane thì không hiện. `created` và `idle` dùng chung
+  giới hạn một thông báo mỗi lane/server trong 10 giây. Quyền, câu hỏi và lỗi bỏ qua
+  giới hạn này. Mọi server ready đều có SSE, kể cả chưa mở danh sách lane của nó.
+- Payload hệ thống chỉ gồm `{serverId, sessionId}`. Chạm mở lane qua màn hình kết
+  nối nếu cần; khi mở app từ thông báo cũng khôi phục đúng đường dẫn.
+- Ba action quyền gửi `reject`, `once`, `always`. Câu hỏi một câu, chọn đơn và tối
+  đa ba lựa chọn có action theo nhãn. Các câu hỏi còn lại mở lane khi chạm thông báo.
+  iOS dùng action không foreground; isolate nền chuyển sang port
+  `rc.notification.actions`. Không có port thì lưu `pending_actions.v1` vào Keychain,
+  kết nối lại khi app mở và gửi hàng đợi. HTTP 404 bỏ yêu cầu đã hết hạn; lỗi khác
+  giữ để thử lại và báo “Không gửi được — mở app để trả lời”. Thành công gỡ thông báo.
+- iOS xin When In Use qua geolocator, sau đó xin Always qua cầu nối Core Location.
+  Stream dùng reduced accuracy, distance filter 1 km, không tự pause và bật chỉ báo
+  nền. Mọi giá trị vị trí đều được bỏ qua, không lưu/gửi/hiển thị. Chỉ khai báo
+  background mode `location`. Android dùng foreground service `dataSync`, wake/Wi-Fi
+  lock và thông báo cố định với số server ready; tắt khi không còn kết nối.
+- iOS dùng cầu nối để đăng ký category theo từng request/nhãn, giữ category của các
+  thông báo còn hiện khi app khởi động lại. Android cấu hình compile SDK 37 và Java
+  desugaring theo yêu cầu của plugin. Máy thực thi task không có Android SDK nên
+  phần Android chưa build hoặc chạy trên thiết bị.
+
+### Smoke thông báo thật
+
+```sh
+RC_SSH_HOST=localhost RC_SSH_PORT=22 RC_SSH_USER="$USER" \
+  RC_SSH_KEY="$HOME/.ssh/remote_cli_test_ed25519" \
+  dart run tool/notify_smoke.dart
+```
+
+Script Dart thuần, không UI/plugin thông báo; tạo `smoke-notify-<timestamp>`, chờ
+qua giới hạn 10 giây, gửi `Chỉ trả lời: ok`, áp dụng cùng reducer/policy trên SSE,
+đọc preview từ messages, rồi xoá đúng session đó. `RC_SMOKE_DIRECTORY` tuỳ chọn;
+localhost mặc định dùng worktree chứa script. Không thao tác các request/session
+khác và không dừng opencode ở cổng 4096.
+
+Output lần chạy thật của task 006:
+
+```text
+NotificationIntent(created, smoke-notify, ses_dc05d0700ffekgG7lhUyPXazRX, 🆕 001, Lane mới: smoke-notify-1796363973482)
+NotificationIntent(idle, smoke-notify, ses_dc05d0700ffekgG7lhUyPXazRX, ✅ smoke-notify-1796363973482, ok)
+Đã xoá session smoke.
+NOTIFY SMOKE: OK (created + idle)
+Đã đóng tunnel và SSH.
+```
+
+### Kiểm tra tay trên iPhone thật
+
+1. Cài bản ký lên iPhone. Mở app lần đầu: chưa được hỏi quyền thông báo. Kết nối
+   server đầu tiên, cấp quyền thông báo; nối thêm server và xác nhận không hỏi lại.
+2. Mở ⚙, bật **Giữ kết nối khi chạy nền**. Chọn **Khi dùng ứng dụng**, sau đó
+   **Luôn luôn**. Nếu từ chối, kiểm tra hướng dẫn và nút mở Cài đặt → Remote CLI →
+   Vị trí → Luôn luôn. Bật lại công tắc/quay lại app; xác nhận có chỉ báo định vị nền.
+3. Kết nối hai server. Ở danh sách server hoặc đang xem server A, khoá máy khoảng
+   30 phút. Từ terminal tạo lane thử ở project của server B, gửi prompt sau hơn
+   10 giây; kiểm tra lần lượt thông báo lane mới và hoàn tất với preview `ok`.
+   Lặp lại với server A/project khác để kiểm tra mọi server/lane.
+4. Trong các lane thử riêng, tạo lần lượt request quyền bash/edit/external_directory,
+   câu hỏi và một lỗi có chủ đích. Kiểm tra mô tả/lệnh/đường dẫn, câu hỏi và thông
+   điệp lỗi; thông báo cùng lane được gom chung. Không dùng hai lane demo đang chờ.
+5. Nhấn giữ thông báo quyền và thử đủ **Từ chối / Lần này / Luôn cho phép** trên ba
+   request riêng. Mỗi chạm phải gửi ngay, không mở giao diện app, thông báo tự gỡ và
+   agent tiếp tục theo đáp án. Với câu hỏi chọn đơn ≤ 3 nhãn, thử chạm nhãn; câu hỏi
+   nhiều câu/nhiều lựa chọn/> 3 nhãn chỉ mở lane, không có nút trả lời nhanh.
+6. Chạm thân thông báo từ cả hai server, kể cả khi app chưa chạy: đúng server/lane
+   được mở, thấy tiến trình kết nối nếu cần. Khi foreground kiểm tra banner tự ẩn
+   sau 4 giây, chạm mở lane; đang mở chính lane đó không có banner/thông báo hệ thống.
+7. Sau khi có thông báo request của lane thử, đóng app rồi chạm action: khi mở lại,
+   hành động đã lưu được gửi sau kết nối. Với request thử đã hết hạn, kiểm tra báo
+   nhẹ và hàng đợi được bỏ; với lỗi kết nối, kiểm tra thông báo lỗi và thử lại.
+8. Tắt từng loại thông báo và thử lại; khởi động lại app để kiểm tra lưu cài đặt.
+   Tắt giữ nền hoặc ngắt hết server, xác nhận chỉ báo nền dừng.
+
+Đã kiểm tra tự động bằng unit/widget tests, SSH smoke thật và build iOS simulator.
+Khả năng nhận thông báo khi khoá máy lâu và action trên màn hình khoá cần kiểm tra
+trên iPhone thật. iOS vẫn có thể huỷ process (vuốt tắt/thiếu RAM); MVP không có APNs.
