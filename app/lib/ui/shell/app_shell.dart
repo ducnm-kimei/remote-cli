@@ -54,49 +54,54 @@ class AppShell extends ConsumerWidget {
             width: 380,
             child: ColoredBox(
               color: IosColors.resolve(IosColors.groupedBackground, context),
-              child: Column(
-                children: [
-                  SafeArea(
-                    bottom: false,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: CupertinoSlidingSegmentedControl<int>(
-                          key: const ValueKey('ipad-tabs'),
-                          groupValue: navigationShell.currentIndex,
-                          children: {
-                            0: const Text(
-                              'Connect',
-                              style: TextStyle(fontSize: 13),
-                            ),
-                            1: Semantics(
-                              label: 'Chat, $count session đang chờ bạn',
-                              child: Text(
-                                count > 0 ? 'Chat · $count' : 'Chat',
-                                style: const TextStyle(fontSize: 13),
+              child: DefaultTextStyle(
+                style: CupertinoTheme.of(context).textTheme.textStyle.copyWith(
+                  color: IosColors.resolve(IosColors.label, context),
+                ),
+                child: Column(
+                  children: [
+                    SafeArea(
+                      bottom: false,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: CupertinoSlidingSegmentedControl<int>(
+                            key: const ValueKey('ipad-tabs'),
+                            groupValue: navigationShell.currentIndex,
+                            children: {
+                              0: const Text(
+                                'Connect',
+                                style: TextStyle(fontSize: 13),
                               ),
-                            ),
-                            2: const Text(
-                              'Usage',
-                              style: TextStyle(fontSize: 13),
-                            ),
-                          },
-                          onValueChanged: (index) {
-                            if (index != null) switchTab(index);
-                          },
+                              1: Semantics(
+                                label: 'Chat, $count session đang chờ bạn',
+                                child: Text(
+                                  count > 0 ? 'Chat · $count' : 'Chat',
+                                  style: const TextStyle(fontSize: 13),
+                                ),
+                              ),
+                              2: const Text(
+                                'Usage',
+                                style: TextStyle(fontSize: 13),
+                              ),
+                            },
+                            onValueChanged: (index) {
+                              if (index != null) switchTab(index);
+                            },
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                  Expanded(
-                    child: MediaQuery.removePadding(
-                      context: context,
-                      removeTop: true,
-                      child: navigationShell,
+                    Expanded(
+                      child: MediaQuery.removePadding(
+                        context: context,
+                        removeTop: true,
+                        child: navigationShell,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),

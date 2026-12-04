@@ -68,182 +68,198 @@ class _UsageScreenState extends ConsumerState<UsageScreen> {
       ..sort((a, b) => b.value.tokens.total.compareTo(a.value.tokens.total));
     final secondary = IosColors.resolve(IosColors.secondaryLabel, context);
 
-    return CupertinoPageScaffold(
-      backgroundColor: IosColors.resolve(IosColors.groupedBackground, context),
-      child: CustomScrollView(
-        key: const PageStorageKey('usage-scroll'),
-        physics: const AlwaysScrollableScrollPhysics(
-          parent: BouncingScrollPhysics(),
+    final textStyle = CupertinoTheme.of(context).textTheme.textStyle
+        .copyWith(color: IosColors.resolve(IosColors.label, context));
+
+    return DefaultTextStyle(
+      style: textStyle,
+      child: CupertinoPageScaffold(
+        backgroundColor: IosColors.resolve(
+          IosColors.groupedBackground,
+          context,
         ),
-        slivers: [
-          const CupertinoSliverNavigationBar(
-            automaticallyImplyLeading: false,
-            largeTitle: Text('Usage'),
+        child: CustomScrollView(
+          key: const PageStorageKey('usage-scroll'),
+          physics: const AlwaysScrollableScrollPhysics(
+            parent: BouncingScrollPhysics(),
           ),
-          CupertinoSliverRefreshControl(onRefresh: _refresh),
-          SliverSafeArea(
-            top: false,
-            sliver: SliverToBoxAdapter(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Semantics(
-                      label: 'Khoảng thời gian',
-                      child: CupertinoSlidingSegmentedControl<UsagePeriod>(
-                        key: const ValueKey('usage-period'),
-                        groupValue: _period,
-                        children: {
-                          for (final period in UsagePeriod.values)
-                            period: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 8),
-                              child: Text(
-                                period.label,
-                                style: const TextStyle(fontSize: 13),
+          slivers: [
+            const CupertinoSliverNavigationBar(
+              automaticallyImplyLeading: false,
+              largeTitle: Text('Usage'),
+            ),
+            CupertinoSliverRefreshControl(onRefresh: _refresh),
+            SliverSafeArea(
+              top: false,
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Semantics(
+                        label: 'Khoảng thời gian',
+                        child: CupertinoSlidingSegmentedControl<UsagePeriod>(
+                          key: const ValueKey('usage-period'),
+                          groupValue: _period,
+                          children: {
+                            for (final period in UsagePeriod.values)
+                              period: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 8,
+                                ),
+                                child: Text(
+                                  period.label,
+                                  style: const TextStyle(fontSize: 13),
+                                ),
                               ),
-                            ),
-                        },
-                        onValueChanged: (value) {
-                          if (value != null) setState(() => _period = value);
-                        },
-                      ),
-                    ),
-                  ),
-                  if (usage.isLoading || data.refreshing)
-                    const Padding(
-                      padding: EdgeInsets.only(top: 10),
-                      child: CupertinoActivityIndicator(),
-                    ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
-                    child: Container(
-                      key: const ValueKey('usage-summary'),
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: IosColors.resolve(IosColors.cell, context),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              _metric(
-                                'Token',
-                                formatUsageTokens(summary.total.tokens.total),
-                              ),
-                              _metric(
-                                'Chi phí ước tính',
-                                _money(summary.total.cost),
-                              ),
-                              _metric('Session', '${summary.total.sessions}'),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            'Cache đọc lại ${(summary.total.tokens.cacheRatio * 100).round()}% · '
-                            'tiết kiệm nhờ tự tóm tắt ≈ ${formatUsageTokens(summary.savedTokens)} token',
-                            style: TextStyle(fontSize: 12, color: secondary),
-                          ),
-                          const SizedBox(height: 12),
-                          UsageBarChart(days: summary.days),
-                        ],
-                      ),
-                    ),
-                  ),
-                  if (summary.total.unpriced > 0)
-                    _note(
-                      '${summary.total.unpriced} session chưa có giá. '
-                      'Phần đã biết: ${_money(summary.total.knownCost)}.',
-                    ),
-                  if (data.staleServers.isNotEmpty)
-                    _note(
-                      'Chưa làm mới được: ${data.staleServers.map((id) => names[id] ?? id).join(', ')}. '
-                      '${data.updatedAt == null ? 'Kết nối máy rồi kéo xuống để tải.' : 'Đang hiển thị dữ liệu đã lưu.'}',
-                    ),
-                  if (data.error != null || usage.hasError || prices.hasError)
-                    _note(
-                      data.error ?? 'Không tải được dữ liệu hoặc bảng giá. Kéo xuống để thử lại.',
-                    ),
-                  if (summary.total.sessions == 0 &&
-                      !data.refreshing &&
-                      !usage.isLoading)
-                    _note('Chưa có session trong khoảng thời gian này.'),
-                  GroupedSection(
-                    title: 'Theo máy',
-                    children: [
-                      for (final entry in byServer)
-                        _usageRow(
-                          title: names[entry.key] ?? entry.key,
-                          subtitle: '${entry.value.sessions} session',
-                          total: entry.value,
-                        ),
-                      if (byServer.isEmpty)
-                        _emptyRow('Chưa có dữ liệu theo máy'),
-                    ],
-                  ),
-                  GroupedSection(
-                    title: 'Theo model',
-                    children: [
-                      for (final entry in byModel)
-                        Builder(
-                          builder: (context) {
-                            final modelSessions = sessions.where(
-                              (row) => row.model == entry.key,
-                            );
-                            final providerName =
-                                modelSessions.firstOrNull?.providerName ??
-                                entry.key.providerId;
-                            final free = modelSessions.every((row) => row.free);
-                            final price =
-                                prices.asData?.value[usagePriceKey(entry.key)];
-                            final editable =
-                                entry.value.unpriced > 0 || price != null;
-                            return _usageRow(
-                              title: entry.key.modelId,
-                              subtitle:
-                                  '$providerName · ${entry.value.unpriced > 0
-                                      ? 'chưa có bảng giá'
-                                      : free
-                                      ? 'miễn phí'
-                                      : price != null
-                                      ? 'giá tự nhập'
-                                      : '${entry.value.sessions} session'}',
-                              total: entry.value,
-                              action: editable
-                                  ? CupertinoButton(
-                                      key: ValueKey(
-                                        'usage-price-${usagePriceKey(entry.key)}',
-                                      ),
-                                      padding: EdgeInsets.zero,
-                                      minimumSize: const Size(44, 44),
-                                      onPressed: () =>
-                                          _editPrice(entry.key, price),
-                                      child: Text(
-                                        price == null ? 'Nhập giá' : 'Sửa giá',
-                                        style: const TextStyle(fontSize: 13),
-                                      ),
-                                    )
-                                  : null,
-                            );
+                          },
+                          onValueChanged: (value) {
+                            if (value != null) setState(() => _period = value);
                           },
                         ),
-                      if (byModel.isEmpty)
-                        _emptyRow('Chưa có dữ liệu theo model'),
-                    ],
-                  ),
-                  _note(
-                    'USD · Tổng hợp theo lần cập nhật cuối của session. '
-                    'Tiết kiệm là ước tính một lần dùng lại context cho mỗi lần chuyển lane, trừ độ dài bản tóm tắt.',
-                  ),
-                  const SizedBox(height: 24),
-                ],
+                      ),
+                    ),
+                    if (usage.isLoading || data.refreshing)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 10),
+                        child: CupertinoActivityIndicator(),
+                      ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+                      child: Container(
+                        key: const ValueKey('usage-summary'),
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: IosColors.resolve(IosColors.cell, context),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _metric(
+                                  'Token',
+                                  formatUsageTokens(summary.total.tokens.total),
+                                ),
+                                _metric(
+                                  'Chi phí ước tính',
+                                  _money(summary.total.cost),
+                                ),
+                                _metric('Session', '${summary.total.sessions}'),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              'Cache đọc lại ${(summary.total.tokens.cacheRatio * 100).round()}% · '
+                              'tiết kiệm nhờ tự tóm tắt ≈ ${formatUsageTokens(summary.savedTokens)} token',
+                              style: TextStyle(fontSize: 12, color: secondary),
+                            ),
+                            const SizedBox(height: 12),
+                            UsageBarChart(days: summary.days),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (summary.total.unpriced > 0)
+                      _note(
+                        '${summary.total.unpriced} session chưa có giá. '
+                        'Phần đã biết: ${_money(summary.total.knownCost)}.',
+                      ),
+                    if (data.staleServers.isNotEmpty)
+                      _note(
+                        'Chưa làm mới được: ${data.staleServers.map((id) => names[id] ?? id).join(', ')}. '
+                        '${data.updatedAt == null ? 'Kết nối máy rồi kéo xuống để tải.' : 'Đang hiển thị dữ liệu đã lưu.'}',
+                      ),
+                    if (data.error != null || usage.hasError || prices.hasError)
+                      _note(
+                        data.error ?? 'Không tải được dữ liệu hoặc bảng giá. Kéo xuống để thử lại.',
+                      ),
+                    if (summary.total.sessions == 0 &&
+                        !data.refreshing &&
+                        !usage.isLoading)
+                      _note('Chưa có session trong khoảng thời gian này.'),
+                    GroupedSection(
+                      title: 'Theo máy',
+                      children: [
+                        for (final entry in byServer)
+                          _usageRow(
+                            title: names[entry.key] ?? entry.key,
+                            subtitle: '${entry.value.sessions} session',
+                            total: entry.value,
+                          ),
+                        if (byServer.isEmpty)
+                          _emptyRow('Chưa có dữ liệu theo máy'),
+                      ],
+                    ),
+                    GroupedSection(
+                      title: 'Theo model',
+                      children: [
+                        for (final entry in byModel)
+                          Builder(
+                            builder: (context) {
+                              final modelSessions = sessions.where(
+                                (row) => row.model == entry.key,
+                              );
+                              final providerName =
+                                  modelSessions.firstOrNull?.providerName ??
+                                  entry.key.providerId;
+                              final free = modelSessions.every(
+                                (row) => row.free,
+                              );
+                              final price = prices
+                                  .asData
+                                  ?.value[usagePriceKey(entry.key)];
+                              final editable =
+                                  entry.value.unpriced > 0 || price != null;
+                              return _usageRow(
+                                title: entry.key.modelId,
+                                subtitle:
+                                    '$providerName · ${entry.value.unpriced > 0
+                                        ? 'chưa có bảng giá'
+                                        : free
+                                        ? 'miễn phí'
+                                        : price != null
+                                        ? 'giá tự nhập'
+                                        : '${entry.value.sessions} session'}',
+                                total: entry.value,
+                                action: editable
+                                    ? CupertinoButton(
+                                        key: ValueKey(
+                                          'usage-price-${usagePriceKey(entry.key)}',
+                                        ),
+                                        padding: EdgeInsets.zero,
+                                        minimumSize: const Size(44, 44),
+                                        onPressed: () =>
+                                            _editPrice(entry.key, price),
+                                        child: Text(
+                                          price == null
+                                              ? 'Nhập giá'
+                                              : 'Sửa giá',
+                                          style: const TextStyle(fontSize: 13),
+                                        ),
+                                      )
+                                    : null,
+                              );
+                            },
+                          ),
+                        if (byModel.isEmpty)
+                          _emptyRow('Chưa có dữ liệu theo model'),
+                      ],
+                    ),
+                    _note(
+                      'USD · Tổng hợp theo lần cập nhật cuối của session. '
+                      'Tiết kiệm là ước tính một lần dùng lại context cho mỗi lần chuyển lane, trừ độ dài bản tóm tắt.',
+                    ),
+                    const SizedBox(height: 24),
+                  ],
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -465,92 +481,99 @@ class _UsagePriceSheetState extends ConsumerState<_UsagePriceSheet> {
     heightFactor: 1,
     child: Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-      child: Container(
-        constraints: BoxConstraints(
-          maxWidth: 560,
-          maxHeight: MediaQuery.sizeOf(context).height * .85,
-        ),
-        decoration: BoxDecoration(
-          color: IosColors.resolve(IosColors.groupedBackground, context),
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
-        ),
-        child: SafeArea(
-          top: false,
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    CupertinoButton(
-                      onPressed: _saving ? null : () => Navigator.pop(context),
-                      child: const Text('Huỷ'),
+      child: DefaultTextStyle(
+        style: CupertinoTheme.of(context).textTheme.textStyle
+            .copyWith(color: IosColors.resolve(IosColors.label, context)),
+        child: Container(
+          key: const ValueKey('usage-price-sheet'),
+          constraints: BoxConstraints(
+            maxWidth: 560,
+            maxHeight: MediaQuery.sizeOf(context).height * .85,
+          ),
+          decoration: BoxDecoration(
+            color: IosColors.resolve(IosColors.groupedBackground, context),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      CupertinoButton(
+                        onPressed: _saving
+                            ? null
+                            : () => Navigator.pop(context),
+                        child: const Text('Huỷ'),
+                      ),
+                      const Expanded(
+                        child: Text(
+                          'Nhập giá',
+                          textAlign: TextAlign.center,
+                          style: IosTypography.navigationTitle,
+                        ),
+                      ),
+                      CupertinoButton(
+                        onPressed: _saving ? null : _save,
+                        child: Text(_saving ? 'Đang lưu…' : 'Lưu'),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '${widget.model.providerId} / ${widget.model.modelId}',
+                    textAlign: TextAlign.center,
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      'USD cho mỗi 1 triệu token. Nhập 0 cho loại token không tính phí.',
+                      style: TextStyle(fontSize: 13),
                     ),
-                    const Expanded(
+                  ),
+                  for (var i = 0; i < _fields.length; i++) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10, bottom: 5),
                       child: Text(
-                        'Nhập giá',
-                        textAlign: TextAlign.center,
-                        style: IosTypography.navigationTitle,
+                        [
+                          'Input',
+                          'Output / suy luận',
+                          'Cache đọc',
+                          'Cache ghi',
+                        ][i],
+                        style: IosTypography.caption,
                       ),
                     ),
-                    CupertinoButton(
-                      onPressed: _saving ? null : _save,
-                      child: Text(_saving ? 'Đang lưu…' : 'Lưu'),
+                    CupertinoTextField(
+                      key: ValueKey('usage-price-field-$i'),
+                      controller: _fields[i],
+                      enabled: !_saving,
+                      padding: const EdgeInsets.all(12),
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      placeholder: '0,00',
                     ),
                   ],
-                ),
-                Text(
-                  '${widget.model.providerId} / ${widget.model.modelId}',
-                  textAlign: TextAlign.center,
-                ),
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Text(
-                    'USD cho mỗi 1 triệu token. Nhập 0 cho loại token không tính phí.',
-                    style: TextStyle(fontSize: 13),
-                  ),
-                ),
-                for (var i = 0; i < _fields.length; i++) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(top: 10, bottom: 5),
-                    child: Text(
-                      [
-                        'Input',
-                        'Output / suy luận',
-                        'Cache đọc',
-                        'Cache ghi',
-                      ][i],
-                      style: IosTypography.caption,
-                    ),
-                  ),
-                  CupertinoTextField(
-                    key: ValueKey('usage-price-field-$i'),
-                    controller: _fields[i],
-                    enabled: !_saving,
-                    padding: const EdgeInsets.all(12),
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    placeholder: '0,00',
-                  ),
-                ],
-                if (_error != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: Text(
-                      _error!,
-                      style: TextStyle(
-                        color: IosColors.resolve(
-                          IosColors.destructive,
-                          context,
+                  if (_error != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Text(
+                        _error!,
+                        style: TextStyle(
+                          color: IosColors.resolve(
+                            IosColors.destructive,
+                            context,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                const SizedBox(height: 12),
-              ],
+                  const SizedBox(height: 12),
+                ],
+              ),
             ),
           ),
         ),

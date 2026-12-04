@@ -13,6 +13,7 @@ import '../../support/fake_connection_manager.dart';
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
+import '../../support/widget_text_style_expectations.dart';
 import 'usage_fixtures.dart';
 
 void main() {
@@ -41,6 +42,7 @@ void main() {
               );
         }
         await pumpTestApp(tester, container, location: '/usage');
+        expectHealthyTextStyles(tester, find.byType(UsageScreen));
         expect(find.text('THEO MÁY'), findsOneWidget);
         expect(find.text('THEO MODEL'), findsOneWidget);
         expect(find.text('Mac mini'), findsOneWidget);
@@ -89,6 +91,10 @@ void main() {
         await tester.ensureVisible(edit);
         await tester.tap(edit);
         await tester.pumpAndSettle();
+        expectHealthyTextStyles(
+          tester,
+          find.byKey(const ValueKey('usage-price-sheet')),
+        );
         await tester.tap(find.text('Lưu'));
         await tester.pumpAndSettle();
         expect(

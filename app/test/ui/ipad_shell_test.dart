@@ -19,6 +19,7 @@ import '../support/fake_lanes.dart';
 import '../support/fake_secure_store.dart';
 import '../support/server_fixtures.dart';
 import '../support/widget_helpers.dart';
+import '../support/widget_text_style_expectations.dart';
 
 void main() {
   for (final brightness in Brightness.values) {
@@ -69,6 +70,10 @@ void main() {
             size: Size(width, 834),
           );
           expect(find.byKey(const ValueKey('ipad-tabs')), findsOneWidget);
+          expectHealthyTextStyles(
+            tester,
+            find.byKey(const ValueKey('ipad-tabs')),
+          );
           expect(find.byType(CupertinoTabBar), findsNothing);
           expect(
             tester.getSize(find.byKey(const ValueKey('ipad-sidebar'))).width,
