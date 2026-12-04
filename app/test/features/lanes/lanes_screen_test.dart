@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_registry.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/handoff/handoff_repository.dart';
@@ -121,6 +123,50 @@ void main() {
         );
       }
       expect(find.text('2 phút trước'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'temporary titles and registered IDs stay hidden when transferred lanes are shown',
+    (tester) async {
+      final state = example();
+      await showScreen(
+        tester,
+        state.copyWith(
+          lanes: {
+            'idle': state.lanes['idle']!,
+            'registered': Lane(
+              id: 'registered',
+              title: 'Renamed temporary session',
+              directory: '/workspace/backend',
+              projectId: 'p',
+              updatedAt: DateTime.now().toUtc(),
+            ),
+            for (final prefix in temporarySessionTitlePrefixes)
+              prefix: Lane(
+                id: prefix,
+                title: '$prefix-123',
+                directory: '/workspace/backend',
+                projectId: 'p',
+                updatedAt: DateTime.now().toUtc(),
+              ),
+          },
+        ),
+      );
+      // Registering a title-independent ID must rebuild the visible list too.
+      container
+          .read(ephemeralSessionRegistryProvider(server.id))
+          .register('registered');
+      final repository = container.read(handoffRepositoryProvider.notifier);
+      final data = await container.read(handoffRepositoryProvider.future);
+      await repository.settings(data.settings.copyWith(hideTransferred: false));
+      await tester.pumpAndSettle();
+      expect(find.text('Lane rảnh'), findsOneWidget);
+      expect(find.text('Renamed temporary session'), findsNothing);
+      for (final prefix in temporarySessionTitlePrefixes) {
+        expect(find.text('$prefix-123'), findsNothing);
+      }
+      expect(find.byType(ListTile), findsOneWidget);
     },
   );
 

@@ -1,5 +1,6 @@
 import '../../features/lanes/lane_state.dart';
 import '../opencode/chat_models.dart';
+import '../opencode/ephemeral_session_registry.dart';
 import '../opencode/opencode_event.dart';
 import '../opencode/models.dart';
 import 'notification_intent.dart';
@@ -13,6 +14,9 @@ class NotificationContext {
     this.disabledKinds = const {},
     this.lastGentleNotificationAt,
     this.lastAssistantText,
+    this.ephemeralSessionIds = const {},
+    this.temporaryTitlePrefixes = temporarySessionTitlePrefixes,
+    this.handoffTargetIds = const {},
   });
 
   final String serverId;
@@ -23,6 +27,9 @@ class NotificationContext {
   // Shared by created/idle for this server + lane; callers update only on delivery.
   final DateTime? lastGentleNotificationAt;
   final String? lastAssistantText;
+  final Set<String> ephemeralSessionIds;
+  final Set<String> temporaryTitlePrefixes;
+  final Set<String> handoffTargetIds;
 }
 
 String assistantPreview(String text) =>
@@ -90,7 +97,11 @@ class NotificationPolicy {
     required NotificationContext context,
   }) {
     final sessionId = event.sessionID;
-    if (sessionId == null || sessionId.isEmpty) return null;
+    if (sessionId == null ||
+        sessionId.isEmpty ||
+        context.ephemeralSessionIds.contains(sessionId)) {
+      return null;
+    }
     final target = NotificationPayload(
       serverId: context.serverId,
       sessionId: sessionId,
@@ -101,7 +112,12 @@ class NotificationPolicy {
       return null;
     }
     final lane = after.lanes[sessionId] ?? before.lanes[sessionId];
-    if (lane?.title.startsWith('handoff (tạm)') == true) return null;
+    if (isTemporarySessionTitle(
+      lane?.title ?? jsonString(jsonObject(event.properties['info'])['title']),
+      prefixes: context.temporaryTitlePrefixes,
+    )) {
+      return null;
+    }
     final directory = lane?.directory ?? event.directory ?? '';
     final laneTitle = lane?.title ?? 'Lane $sessionId';
     NotificationKind kind;
@@ -116,7 +132,8 @@ class NotificationPolicy {
             '🔁 ${event.properties['title'] ?? laneTitle}: đã tóm tắt và tiếp tục ở lane mới';
         body = 'Chạm để mở lane mới.';
       case 'session.created':
-        if (jsonObject(event.properties['info'])['parentID'] != null ||
+        if (context.handoffTargetIds.contains(sessionId) ||
+            jsonObject(event.properties['info'])['parentID'] != null ||
             after.childSessionIds.contains(sessionId) ||
             lane == null ||
             before.lanes.containsKey(sessionId)) {

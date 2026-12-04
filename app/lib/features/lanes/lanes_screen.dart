@@ -70,7 +70,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         );
       }
     });
-    final state = ref.watch(lanesControllerProvider(widget.serverId));
+    final state = ref.watch(visibleLanesProvider(widget.serverId));
     final connection = ref.watch(
       connectionManagerProvider.select(
         (connections) =>
@@ -256,9 +256,8 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
           group.lanes
               .where(
                 (lane) =>
-                    !lane.title.startsWith('handoff (tạm)') &&
                     (!(data?.settings.hideTransferred ?? true) ||
-                        !transferred(lane)),
+                    !transferred(lane)),
               )
               .toList()
             ..sort((a, b) {

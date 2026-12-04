@@ -1,3 +1,4 @@
+import '../../core/opencode/ephemeral_session_registry.dart';
 import '../../core/opencode/message_id.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../onboarding/temporary_prompt.dart';
@@ -94,6 +95,7 @@ class HandoffService {
     required String serverId,
     required OpencodeSession lane,
     required ChatModel model,
+    EphemeralSessionRegistry? registry,
     String? agent,
     String? pending,
     required String reason,
@@ -109,6 +111,7 @@ class HandoffService {
       serverId: serverId,
       lane: lane,
       model: model,
+      registry: registry,
       agent: agent,
       pending: pending,
       reason: reason,
@@ -129,6 +132,7 @@ class HandoffService {
     required String serverId,
     required OpencodeSession lane,
     required ChatModel model,
+    EphemeralSessionRegistry? registry,
     String? agent,
     String? pending,
     required String reason,
@@ -150,6 +154,7 @@ class HandoffService {
         model: model,
         prompt: '$handoffPrompt$transcript',
         titlePrefix: 'handoff (tạm)',
+        registry: registry,
         system: handoffSystem,
         directory: lane.directory,
       );
@@ -163,10 +168,15 @@ class HandoffService {
         true) {
       throw StateError('Lane đã chạy trở lại; sẽ kiểm tra sau khi rảnh.');
     }
-    final next = await client.createSession(
-      lane.directory,
-      title: nextLaneTitle(lane.title),
-    );
+    final title = nextLaneTitle(lane.title);
+    registry?.beginHandoffTarget(title);
+    late OpencodeSession next;
+    try {
+      next = await client.createSession(lane.directory, title: title);
+      registry?.markHandoffTarget(next.id);
+    } finally {
+      registry?.endHandoffTarget(title);
+    }
     final link = LaneLink(
       serverId: serverId,
       oldId: lane.id,

@@ -11,6 +11,7 @@ import '../../features/settings/settings_controller.dart';
 import '../../router.dart';
 import '../background/background_keeper.dart';
 import '../connection/connection_manager.dart';
+import '../opencode/ephemeral_session_provider.dart';
 import '../storage/secure_store.dart';
 import 'local_notifier.dart';
 import 'notification_action_dispatcher.dart';
@@ -33,6 +34,7 @@ class NotificationCoordinator {
   final Ref ref;
   final _subscriptions = <String, StreamSubscription<LaneTransition>>{};
   final _gentleTimes = <String, DateTime>{};
+  final _pendingCreated = <String, Timer>{};
   final _deduplicator = NotificationDeduplicator();
   Set<String> _readyServers = {};
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
@@ -211,6 +213,34 @@ class NotificationCoordinator {
   }
 
   void _onTransition(String serverId, LaneTransition transition) {
+    if (_disposed) return;
+    final event = transition.event;
+    final id = event.sessionID;
+    final registry = ref.read(ephemeralSessionRegistryProvider(serverId));
+    final lane = transition.after.lanes[id] ?? transition.before.lanes[id];
+    if (event.type == 'session.created' &&
+        id != null &&
+        registry.shouldDeferCreated(id, lane?.title)) {
+      final key = NotificationPayload(
+        serverId: serverId,
+        sessionId: id,
+      ).threadIdentifier;
+      // SSE can beat POST /session. Give the creator time to register the ID,
+      // while ordinary sessions with the same title still notify within 2s.
+      _pendingCreated.putIfAbsent(
+        key,
+        () => Timer(const Duration(seconds: 2), () {
+          _pendingCreated.remove(key);
+          if (!_disposed) _evaluateTransition(serverId, transition);
+        }),
+      );
+      return;
+    }
+    _evaluateTransition(serverId, transition);
+  }
+
+  void _evaluateTransition(String serverId, LaneTransition transition) {
+    final registry = ref.read(ephemeralSessionRegistryProvider(serverId));
     final target = NotificationPayload(
       serverId: serverId,
       sessionId: transition.event.sessionID ?? '',
@@ -227,6 +257,9 @@ class NotificationCoordinator {
         openLane: _openLane,
         disabledKinds: _settings.disabledFor(serverId),
         lastGentleNotificationAt: _gentleTimes[target.threadIdentifier],
+        ephemeralSessionIds: registry.sessionIds,
+        temporaryTitlePrefixes: registry.titlePrefixes,
+        handoffTargetIds: registry.handoffTargetIds,
       ),
     );
     if (intent == null) return;
@@ -345,6 +378,10 @@ class NotificationCoordinator {
     _disposed = true;
     _connections?.close();
     _settingsSubscription?.close();
+    for (final timer in _pendingCreated.values) {
+      timer.cancel();
+    }
+    _pendingCreated.clear();
     for (final subscription in _subscriptions.values) {
       unawaited(subscription.cancel());
     }

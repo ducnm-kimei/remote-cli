@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_registry.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/features/handoff/handoff_service.dart';
 import 'package:remote_cli/features/onboarding/temporary_prompt.dart';
@@ -23,6 +24,7 @@ class SummaryRunner extends TemporaryPromptRunner {
     required ChatModel model,
     required String prompt,
     required String titlePrefix,
+    EphemeralSessionRegistry? registry,
     String? system,
     String? directory,
     Future<void>? cancelWhen,

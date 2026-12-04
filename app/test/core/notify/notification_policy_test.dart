@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/notify/notification_intent.dart';
 import 'package:remote_cli/core/notify/notification_policy.dart';
 import 'package:remote_cli/core/opencode/chat_models.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_registry.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/lanes/lane_reducer.dart';
@@ -112,6 +113,168 @@ NotificationIntent? decide(
 }
 
 void main() {
+  test(
+    'registry IDs suppress every kind even without a lane or temporary title',
+    () {
+      for (final kind in NotificationKind.values) {
+        final event = eventFor(kind);
+        final before = kind == NotificationKind.created
+            ? LaneState()
+            : lanes(status: LaneStatus.busy);
+        expect(
+          const NotificationPolicy().evaluate(
+            event: event,
+            before: before,
+            after: apply(before, event),
+            context: NotificationContext(
+              serverId: 'server',
+              foreground: false,
+              now: now,
+              ephemeralSessionIds: {'lane'},
+            ),
+          ),
+          isNull,
+          reason: kind.name,
+        );
+      }
+    },
+  );
+
+  test('all known temporary prefixes suppress created, idle and requests without registry IDs', () {
+    for (final prefix in temporarySessionTitlePrefixes) {
+      for (final kind in NotificationKind.values) {
+        final original = eventFor(kind);
+        final event = kind == NotificationKind.created
+            ? OpencodeEvent(
+                type: original.type,
+                properties: {
+                  'info': {
+                    ...jsonObject(original.properties['info']),
+                    'title': '$prefix-123',
+                  },
+                },
+              )
+            : original;
+        final before = kind == NotificationKind.created
+            ? LaneState()
+            : lanes(status: LaneStatus.busy).copyWith(
+                lanes: {
+                  'lane': lanes().lanes['lane']!.copyWith(
+                    title: '$prefix-123',
+                    status: LaneStatus.busy,
+                  ),
+                },
+              );
+        expect(
+          const NotificationPolicy().evaluate(
+            event: event,
+            before: before,
+            after: apply(before, event),
+            context: NotificationContext(
+              serverId: 'server',
+              foreground: false,
+              now: now,
+            ),
+          ),
+          isNull,
+          reason: '$prefix / ${kind.name}',
+        );
+      }
+    }
+  });
+
+  test(
+    'handoff targets suppress only created and retain normal lane intents',
+    () {
+      for (final kind in NotificationKind.values) {
+        final event = eventFor(kind);
+        final before = kind == NotificationKind.created
+            ? LaneState()
+            : lanes(status: LaneStatus.busy);
+        final intent = const NotificationPolicy().evaluate(
+          event: event,
+          before: before,
+          after: apply(before, event),
+          context: NotificationContext(
+            serverId: 'server',
+            foreground: false,
+            now: now,
+            handoffTargetIds: {'lane'},
+          ),
+        );
+        expect(intent?.kind, kind == NotificationKind.created ? null : kind);
+      }
+    },
+  );
+
+  test(
+    'noReply handoff marker on an idle source never emits another completion',
+    () {
+      var state = lanes();
+      final events = [
+        const OpencodeEvent(
+          type: 'message.updated',
+          properties: {
+            'info': {
+              'id': 'marker',
+              'sessionID': 'lane',
+              'role': 'user',
+              'noReply': true,
+            },
+          },
+        ),
+        const OpencodeEvent(
+          type: 'message.part.updated',
+          properties: {
+            'part': {
+              'id': 'marker-part',
+              'sessionID': 'lane',
+              'messageID': 'marker',
+              'type': 'text',
+              'text': '➡️ Đã chuyển sang lane mới: Sửa API (tiếp 1) (next)',
+            },
+          },
+        ),
+        const OpencodeEvent(
+          type: 'session.updated',
+          properties: {
+            'info': {'id': 'lane'},
+          },
+        ),
+        const OpencodeEvent(
+          type: 'session.status',
+          properties: {
+            'sessionID': 'lane',
+            'status': {'type': 'idle'},
+          },
+        ),
+        const OpencodeEvent(
+          type: 'session.idle',
+          properties: {'sessionID': 'lane'},
+        ),
+      ];
+      for (final event in events) {
+        final after = apply(state, event);
+        expect(
+          const NotificationPolicy().evaluate(
+            event: event,
+            before: state,
+            after: after,
+            context: NotificationContext(
+              serverId: 'server',
+              foreground: false,
+              now: now,
+            ),
+          ),
+          isNull,
+          reason: event.type,
+        );
+        expect(after.lanes['lane']!.status, LaneStatus.idle);
+        state = after;
+      }
+    },
+  );
+
   test(
     'root session creates project/title notification; duplicate/child ignored',
     () {

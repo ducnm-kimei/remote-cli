@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/sse_client.dart';
@@ -34,6 +35,21 @@ final lanesControllerProvider =
     NotifierProvider.family<LanesController, LaneState, String>(
       LanesController.new,
     );
+
+// Reuse this view for user-facing lane lists and future usage summaries.
+final visibleLanesProvider = Provider.family<LaneState, String>((
+  ref,
+  serverId,
+) {
+  final state = ref.watch(lanesControllerProvider(serverId));
+  final registry = ref.watch(ephemeralSessionRegistryProvider(serverId));
+  return state.copyWith(
+    lanes: {
+      for (final lane in state.lanes.values)
+        if (!registry.isEphemeral(lane.id, title: lane.title)) lane.id: lane,
+    },
+  );
+});
 
 class LanesController extends Notifier<LaneState> {
   LanesController(this.serverId);

@@ -3,6 +3,7 @@ import 'dart:developer' as developer;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/onboarding_models.dart';
@@ -99,7 +100,9 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     if (client == null ||
         lane == null ||
         lanes.childSessionIds.contains(id) ||
-        lane.title.startsWith('handoff (tạm)')) {
+        ref
+            .read(ephemeralSessionRegistryProvider(serverId))
+            .isEphemeral(id, title: lane.title)) {
       return const HandoffDecision();
     }
     final data = await ref.read(handoffRepositoryProvider.future);
@@ -230,9 +233,11 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     if (client == null) return;
     try {
       final data = await ref.read(handoffRepositoryProvider.future);
-      for (final link in data.links.where(
-        (l) => l.serverId == serverId && !l.accepted,
-      )) {
+      for (final link in data.links.where((l) => l.serverId == serverId)) {
+        ref
+            .read(ephemeralSessionRegistryProvider(serverId))
+            .markHandoffTarget(link.newId);
+        if (link.accepted) continue;
         if (_transfers.containsKey(link.oldId)) continue;
         final operation = _recover(client, link);
         _transfers[link.oldId] = operation;
@@ -287,7 +292,9 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     if (client == null ||
         lane == null ||
         lanes.childSessionIds.contains(id) ||
-        lane.title.startsWith('handoff (tạm)')) {
+        ref
+            .read(ephemeralSessionRegistryProvider(serverId))
+            .isEphemeral(id, title: lane.title)) {
       return null;
     }
     final data = await ref.read(handoffRepositoryProvider.future);
@@ -324,6 +331,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
           .transfer(
             client: client,
             serverId: serverId,
+            registry: ref.read(ephemeralSessionRegistryProvider(serverId)),
             lane: OpencodeSession(
               id: id,
               title: lane.title,
