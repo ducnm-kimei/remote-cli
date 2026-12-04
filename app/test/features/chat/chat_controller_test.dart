@@ -1,0 +1,296 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/features/chat/chat_controller.dart';
+import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+
+import '../../support/fake_chat.dart';
+import '../../support/fake_connection_manager.dart';
+import '../../support/fake_lanes.dart';
+
+Future<void> flush() async {
+  for (var index = 0; index < 8; index++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
+void main() {
+  late ProviderContainer container;
+  late FakeChatClient client;
+  late FakeLanesController lanes;
+  ChatState state() => container.read(chatControllerProvider(chatKey));
+  ChatController controller() =>
+      container.read(chatControllerProvider(chatKey).notifier);
+
+  setUp(() {
+    client = FakeChatClient();
+    lanes = FakeLanesController(
+      'server',
+      LaneState(lanes: {chatLane.id: chatLane}),
+    );
+    container = ProviderContainer(
+      overrides: [
+        laneClientProvider('server').overrideWithValue(client),
+        lanesControllerProvider('server').overrideWith(() => lanes),
+      ],
+    );
+    addTearDown(container.dispose);
+  });
+
+  Future<void> start() async {
+    container.listen(chatControllerProvider(chatKey), (_, _) {});
+    await flush();
+  }
+
+  test('loads directory-scoped history, pending requests and config; reconnect refreshes', () async {
+    client.history = [textMessage('msg_a', 'old')];
+    client.permissionList = [
+      chatPermission(),
+      PermissionRequest(
+        id: 'per_other',
+        sessionId: 'other',
+        permission: 'read',
+      ),
+    ];
+    await start();
+    expect(state().messages.single.text, 'old');
+    expect(state().requests.map((r) => r.id), ['per_1']);
+    expect(state().options.defaultModel!.id, chatModel.id);
+    expect(client.historyDirectories, ['/project']);
+    lanes.emitEvent(chatEvent('reconnecting'));
+    expect(state().connected, isFalse);
+    client.history = [textMessage('msg_a', 'recovered')];
+    client.permissionList = [];
+    lanes.emitEvent(chatEvent('reconnected'));
+    await flush();
+    expect(state().messages.single.text, 'recovered');
+    expect(state().requests, isEmpty);
+    expect(state().connected, isTrue);
+  });
+
+  test(
+    'buffers refresh events and reconciles deltas already included in history',
+    () async {
+      client.history = [textMessage('msg_a', 'po')];
+      await start();
+      final gate = Completer<List<ChatMessage>>();
+      client.historyGate = gate;
+      final refresh = controller().refresh();
+      lanes.emitEvent(
+        chatEvent('message.part.delta', {
+          'messageID': 'msg_a',
+          'partID': 'prt_msg_a',
+          'field': 'text',
+          'delta': 'ng',
+        }),
+      );
+      expect(state().messages.single.text, 'pong');
+      gate.complete([textMessage('msg_a', 'pong')]);
+      await refresh;
+      expect(state().messages.single.text, 'pong');
+    },
+  );
+
+  test(
+    'optimistic failure can retry with stable ID and chosen model/agent',
+    () async {
+      await start();
+      client.failPrompt = true;
+      client.promptGate = Completer<void>();
+      refPreferences() =>
+          container.read(chatPreferencesProvider(chatKey).notifier);
+      refPreferences().draft('hello');
+      refPreferences().model(const ChatModel(providerId: 'p', modelId: 'm'));
+      refPreferences().agent('plan');
+      final send = controller().send('hello');
+      expect(state().messages.single.delivery, MessageDelivery.sending);
+      expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
+      client.promptGate!.complete();
+      expect(await send, isFalse);
+      expect(state().messages.single.delivery, MessageDelivery.failed);
+      final id = state().messages.single.info.id;
+      client.failPrompt = false;
+      client.promptGate = null;
+      expect(await controller().retry(id), isTrue);
+      expect(client.prompts.map((p) => p['messageID']), [id, id]);
+      expect(client.prompts.last['model'], {'providerID': 'p', 'modelID': 'm'});
+      expect(client.prompts.last['agent'], 'plan');
+      lanes.emitEvent(
+        chatEvent('message.updated', {
+          'info': {'id': id, 'sessionID': chatKey.sessionId, 'role': 'user'},
+        }),
+      );
+      expect(state().messages.single.delivery, MessageDelivery.confirmed);
+      await controller().refresh();
+      // A confirmed server message absent from a refreshed history is removed.
+      expect(state().messages, isEmpty);
+    },
+  );
+
+  test('last assistant supplies model/agent and SSE confirmation wins over HTTP failure', () async {
+    client.history = [textMessage('msg_a', 'answer')];
+    await start();
+    client.failPrompt = true;
+    client.promptGate = Completer<void>();
+    final send = controller().send('next');
+    final id = client.prompts.single['messageID'];
+    lanes.emitEvent(
+      chatEvent('message.updated', {
+        'info': {'id': id, 'sessionID': chatKey.sessionId, 'role': 'user'},
+      }),
+    );
+    client.promptGate!.complete();
+    expect(await send, isTrue);
+    expect(client.prompts.single['model'], chatModel.toJson());
+    expect(client.prompts.single['agent'], 'build');
+    expect(
+      state().messages.where((m) => m.info.id == id).single.delivery,
+      MessageDelivery.confirmed,
+    );
+  });
+
+  test(
+    'reply locks choices through SSE acknowledgement; failure enables retry',
+    () async {
+      client.permissionList = [chatPermission()];
+      await start();
+      client.replyGate = Completer<void>();
+      final sending = controller().replyPermission(
+        chatPermission(),
+        PermissionReply.once,
+      );
+      expect(state().replying['per_1'], 'once');
+      await controller().replyPermission(
+        chatPermission(),
+        PermissionReply.always,
+      );
+      expect(client.replies, hasLength(1));
+      client.replyGate!.complete();
+      await sending;
+      expect(state().requests, hasLength(1));
+      lanes.emitEvent(chatEvent('permission.replied', {'requestID': 'per_1'}));
+      expect(state().requests, isEmpty);
+      expect(state().replying, isEmpty);
+      client.replyGate = null;
+      client.failReply = true;
+      await expectLater(
+        controller().replyQuestion(chatQuestion(), [
+          ['A'],
+        ]),
+        throwsStateError,
+      );
+      expect(state().replying, isEmpty);
+      client.failReply = false;
+      await controller().replyQuestion(chatQuestion(), [
+        ['B'],
+      ]);
+      expect(client.replies.last['answers'], [
+        ['B'],
+      ]);
+      await controller().stop();
+      expect(client.aborts, 1);
+      expect(state().stopping, isFalse);
+    },
+  );
+
+  test('two open chat controllers use the same lane SSE transport', () async {
+    final manager = FakeConnectionManager({
+      'server': const ServerConnection(status: ConnectionStatus.ready),
+    });
+    manager.clients['server'] = client;
+    final streams = <FakeSseClient>[];
+    final shared = ProviderContainer(
+      overrides: [
+        connectionManagerProvider.overrideWith(() => manager),
+        sseClientFactoryProvider.overrideWithValue((uri) {
+          final stream = FakeSseClient(uri);
+          streams.add(stream);
+          return stream;
+        }),
+      ],
+    );
+    addTearDown(shared.dispose);
+    shared.listen(chatControllerProvider(chatKey), (_, _) {});
+    shared.listen(
+      chatControllerProvider((serverId: 'server', sessionId: 'other')),
+      (_, _) {},
+    );
+    await flush();
+    expect(streams, hasLength(1));
+    streams.single.emit(
+      chatEvent('message.part.delta', {
+        'messageID': 'msg_a',
+        'partID': 'prt_a',
+        'field': 'text',
+        'delta': 'pong',
+      }),
+    );
+    expect(
+      shared.read(chatControllerProvider(chatKey)).messages.single.text,
+      'pong',
+    );
+    expect(
+      shared
+          .read(
+            chatControllerProvider((serverId: 'server', sessionId: 'other')),
+          )
+          .messages,
+      isEmpty,
+    );
+  });
+
+  test('transport replacement unlocks replies and makes interrupted prompts retryable', () async {
+    final manager = FakeConnectionManager({
+      'server': const ServerConnection(status: ConnectionStatus.ready),
+    });
+    manager.clients['server'] = client;
+    final recovering = ProviderContainer(
+      overrides: [
+        connectionManagerProvider.overrideWith(() => manager),
+        lanesControllerProvider('server').overrideWith(() => lanes),
+      ],
+    );
+    addTearDown(recovering.dispose);
+    recovering.listen(chatControllerProvider(chatKey), (_, _) {});
+    await flush();
+    final notifier = recovering.read(chatControllerProvider(chatKey).notifier);
+    client.promptGate = Completer<void>();
+    client.replyGate = Completer<void>();
+    client.failPrompt = true;
+    client.failReply = true;
+    final sending = notifier.send('retry after reconnect');
+    final reply = notifier.replyPermission(
+      chatPermission(),
+      PermissionReply.once,
+    );
+    final replyFailure = expectLater(reply, throwsStateError);
+    await manager.disconnect('server');
+    await flush();
+    var current = recovering.read(chatControllerProvider(chatKey));
+    expect(current.replying, isEmpty);
+    expect(current.messages.single.delivery, MessageDelivery.failed);
+    client.promptGate!.complete();
+    client.replyGate!.complete();
+    expect(await sending, isFalse);
+    await replyFailure;
+    final replacement = FakeChatClient()..permissionList = [chatPermission()];
+    manager.clients['server'] = replacement;
+    manager.emit(
+      'server',
+      const ServerConnection(status: ConnectionStatus.ready),
+    );
+    await flush();
+    current = recovering.read(chatControllerProvider(chatKey));
+    expect(current.connected, isTrue);
+    expect(current.requests.single.id, 'per_1');
+    expect(current.replying, isEmpty);
+    expect(await notifier.retry(current.messages.single.info.id), isTrue);
+    await notifier.replyPermission(chatPermission(), PermissionReply.reject);
+    expect(replacement.replies.single['reply'], 'reject');
+  });
+}

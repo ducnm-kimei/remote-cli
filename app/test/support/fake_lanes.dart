@@ -92,9 +92,18 @@ class FakeLanesController extends LanesController {
   int refreshCalls = 0;
   bool failCreate = false;
   final creations = <({String directory, String? title})>[];
+  final eventController = StreamController<OpencodeEvent>.broadcast(sync: true);
 
   @override
-  LaneState build() => initial;
+  Stream<OpencodeEvent> get events => eventController.stream;
+
+  void emitEvent(OpencodeEvent event) => eventController.add(event);
+
+  @override
+  LaneState build() {
+    ref.onDispose(() => unawaited(eventController.close()));
+    return initial;
+  }
 
   void emit(LaneState next) => state = next;
 

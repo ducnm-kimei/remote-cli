@@ -1,0 +1,259 @@
+import 'models.dart';
+
+List<Map<String, dynamic>> jsonObjects(Object? value) =>
+    value is List ? value.whereType<Map>().map(jsonObject).toList() : const [];
+
+List<String> jsonStrings(Object? value) =>
+    value is List ? value.whereType<String>().toList() : const [];
+
+String? opencodeError(Object? value) {
+  if (value is String) return value;
+  final error = jsonObject(value);
+  if (error.isEmpty) return null;
+  return jsonString(jsonObject(error['data'])['message']) ??
+      jsonString(error['message']) ??
+      jsonString(error['name']) ??
+      'Agent gặp lỗi.';
+}
+
+class ChatModel {
+  const ChatModel({required this.providerId, required this.modelId, this.name});
+
+  final String providerId;
+  final String modelId;
+  final String? name;
+  String get id => '$providerId/$modelId';
+
+  factory ChatModel.fromJson(Map<String, dynamic> json) => ChatModel(
+    providerId: jsonString(json['providerID']) ?? '',
+    modelId: jsonString(json['modelID']) ?? jsonString(json['id']) ?? '',
+    name: jsonString(json['name']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'providerID': providerId,
+    'modelID': modelId,
+  };
+}
+
+class ChatAgent {
+  const ChatAgent({required this.name, this.mode = 'primary', this.model});
+  final String name;
+  final String mode;
+  final ChatModel? model;
+
+  factory ChatAgent.fromJson(Map<String, dynamic> json) => ChatAgent(
+    name: jsonString(json['name']) ?? '',
+    mode: jsonString(json['mode']) ?? '',
+    model: json['model'] is Map
+        ? ChatModel.fromJson(jsonObject(json['model']))
+        : null,
+  );
+}
+
+class ChatOptions {
+  const ChatOptions({
+    this.models = const [],
+    this.agents = const [],
+    this.defaultModel,
+    this.defaultAgent,
+  });
+  final List<ChatModel> models;
+  final List<ChatAgent> agents;
+  final ChatModel? defaultModel;
+  final String? defaultAgent;
+}
+
+class MessageInfo {
+  MessageInfo({
+    required this.id,
+    required this.sessionId,
+    required this.role,
+    this.createdAt,
+    this.completedAt,
+    this.model,
+    this.agent,
+    this.error,
+    this.cost = 0,
+    Map<String, dynamic> tokens = const {},
+  }) : tokens = Map.unmodifiable(tokens);
+
+  final String id;
+  final String sessionId;
+  final String role;
+  final DateTime? createdAt;
+  final DateTime? completedAt;
+  final ChatModel? model;
+  final String? agent;
+  final String? error;
+  final double cost;
+  final Map<String, dynamic> tokens;
+
+  int get totalTokens {
+    if (tokens['total'] case final num total) return total.toInt();
+    final cache = jsonObject(tokens['cache']);
+    return [
+      tokens['input'],
+      tokens['output'],
+      cache['read'],
+      cache['write'],
+    ].whereType<num>().fold(0, (sum, value) => sum + value.toInt());
+  }
+
+  factory MessageInfo.fromJson(Map<String, dynamic> json) {
+    final time = jsonObject(json['time']);
+    final model = json['model'] is Map ? jsonObject(json['model']) : json;
+    return MessageInfo(
+      id: jsonString(json['id']) ?? '',
+      sessionId: jsonString(json['sessionID']) ?? '',
+      role: jsonString(json['role']) ?? 'assistant',
+      createdAt: jsonTime(time['created']),
+      completedAt: jsonTime(time['completed']),
+      model: model['modelID'] is String ? ChatModel.fromJson(model) : null,
+      agent: jsonString(json['agent']) ?? jsonString(json['mode']),
+      error: opencodeError(json['error']),
+      cost: json['cost'] is num ? (json['cost'] as num).toDouble() : 0,
+      tokens: jsonObject(json['tokens']),
+    );
+  }
+}
+
+class ChatPart {
+  ChatPart(Map<String, dynamic> data) : data = Map.unmodifiable(data);
+  factory ChatPart.fromJson(Map<String, dynamic> json) => ChatPart(json);
+  final Map<String, dynamic> data;
+  String get id => jsonString(data['id']) ?? '';
+  String get messageId => jsonString(data['messageID']) ?? '';
+  String get type => jsonString(data['type']) ?? '';
+  String get text => data['text'] is String ? data['text'] as String : '';
+  String get tool => jsonString(data['tool']) ?? '';
+  Map<String, dynamic> get toolState => jsonObject(data['state']);
+  String get toolStatus => jsonString(toolState['status']) ?? 'pending';
+  Map<String, dynamic> get input => jsonObject(toolState['input']);
+  Map<String, dynamic> get metadata => {
+    ...jsonObject(data['metadata']),
+    ...jsonObject(toolState['metadata']),
+  };
+
+  ChatPart append(String field, String delta) => ChatPart({
+    ...data,
+    field: '${data[field] is String ? data[field] : ''}$delta',
+  });
+}
+
+enum MessageDelivery { confirmed, sending, accepted, failed }
+
+class ChatMessage {
+  ChatMessage({
+    required this.info,
+    List<ChatPart> parts = const [],
+    this.delivery = MessageDelivery.confirmed,
+  }) : parts = List.unmodifiable(parts);
+
+  final MessageInfo info;
+  final List<ChatPart> parts;
+  final MessageDelivery delivery;
+  String get text =>
+      parts.where((p) => p.type == 'text').map((p) => p.text).join();
+
+  factory ChatMessage.fromJson(Map<String, dynamic> json) => ChatMessage(
+    info: MessageInfo.fromJson(jsonObject(json['info'])),
+    parts: jsonObjects(json['parts']).map(ChatPart.new).toList(),
+  );
+
+  ChatMessage copyWith({
+    MessageInfo? info,
+    List<ChatPart>? parts,
+    MessageDelivery? delivery,
+  }) => ChatMessage(
+    info: info ?? this.info,
+    parts: parts ?? this.parts,
+    delivery: delivery ?? this.delivery,
+  );
+}
+
+sealed class ChatRequest {
+  const ChatRequest({required this.id, required this.sessionId});
+  final String id;
+  final String sessionId;
+}
+
+class PermissionRequest extends ChatRequest {
+  PermissionRequest({
+    required super.id,
+    required super.sessionId,
+    required this.permission,
+    List<String> patterns = const [],
+    List<String> always = const [],
+    Map<String, dynamic> metadata = const {},
+  }) : patterns = List.unmodifiable(patterns),
+       always = List.unmodifiable(always),
+       metadata = Map.unmodifiable(metadata);
+
+  final String permission;
+  final List<String> patterns;
+  final List<String> always;
+  final Map<String, dynamic> metadata;
+
+  factory PermissionRequest.fromJson(Map<String, dynamic> json) =>
+      PermissionRequest(
+        id: jsonString(json['id']) ?? '',
+        sessionId: jsonString(json['sessionID']) ?? '',
+        permission: jsonString(json['permission']) ?? 'Quyền truy cập',
+        patterns: jsonStrings(json['patterns']),
+        always: jsonStrings(json['always']),
+        metadata: jsonObject(json['metadata']),
+      );
+}
+
+enum PermissionReply { once, always, reject }
+
+class QuestionOption {
+  const QuestionOption({required this.label, this.description = ''});
+  final String label;
+  final String description;
+  factory QuestionOption.fromJson(Map<String, dynamic> json) => QuestionOption(
+    label: jsonString(json['label']) ?? '',
+    description: jsonString(json['description']) ?? '',
+  );
+}
+
+class QuestionInfo {
+  const QuestionInfo({
+    required this.question,
+    this.header = '',
+    this.options = const [],
+    this.multiple = false,
+    this.custom = false,
+  });
+  final String question;
+  final String header;
+  final List<QuestionOption> options;
+  final bool multiple;
+  final bool custom;
+  factory QuestionInfo.fromJson(Map<String, dynamic> json) => QuestionInfo(
+    question: jsonString(json['question']) ?? '',
+    header: jsonString(json['header']) ?? '',
+    options: jsonObjects(json['options']).map(QuestionOption.fromJson).toList(),
+    multiple: json['multiple'] == true,
+    custom: json['custom'] == true,
+  );
+}
+
+class QuestionRequest extends ChatRequest {
+  QuestionRequest({
+    required super.id,
+    required super.sessionId,
+    required List<QuestionInfo> questions,
+  }) : questions = List.unmodifiable(questions);
+  final List<QuestionInfo> questions;
+  bool get immediate => questions.length == 1 && !questions.single.multiple;
+  factory QuestionRequest.fromJson(Map<String, dynamic> json) =>
+      QuestionRequest(
+        id: jsonString(json['id']) ?? '',
+        sessionId: jsonString(json['sessionID']) ?? '',
+        questions: jsonObjects(json['questions'])
+            .map(QuestionInfo.fromJson)
+            .toList(),
+      );
+}

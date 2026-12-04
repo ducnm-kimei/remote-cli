@@ -42,6 +42,10 @@ class LanesController extends Notifier<LaneState> {
   List<OpencodeEvent>? _buffer;
   bool _refreshAgain = false;
   int _generation = 0;
+  final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
+
+  // Chat subscribers share the existing transport; no additional HTTP SSE stream.
+  Stream<OpencodeEvent> get events => _events.stream;
 
   @override
   LaneState build() {
@@ -57,6 +61,7 @@ class LanesController extends Notifier<LaneState> {
       _generation++;
       unawaited(_subscription?.cancel());
       unawaited(_sse?.close());
+      unawaited(_events.close());
     });
     // Defer writes until the provider has finished building.
     scheduleMicrotask(() {
@@ -94,6 +99,7 @@ class LanesController extends Notifier<LaneState> {
     _sse = sse;
     _subscription = sse.events.listen((event) {
       if (!_current(generation)) return;
+      _events.add(event);
       switch (event.type) {
         case 'reconnecting':
           state = state.copyWith(reconnecting: true);

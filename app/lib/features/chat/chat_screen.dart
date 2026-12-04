@@ -1,0 +1,414 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/opencode/chat_models.dart';
+import '../lanes/lane_state.dart';
+import 'chat_controller.dart';
+import 'chat_state.dart';
+import 'message_view.dart';
+import 'request_cards.dart';
+
+class ChatScreen extends ConsumerStatefulWidget {
+  const ChatScreen({
+    super.key,
+    required this.serverId,
+    required this.lane,
+    this.onBack,
+  });
+  final String serverId;
+  final Lane lane;
+  final VoidCallback? onBack;
+  @override
+  ConsumerState<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ChatScreenState extends ConsumerState<ChatScreen> {
+  final _text = TextEditingController();
+  final _scroll = ScrollController();
+  bool _atBottom = true;
+  bool _newMessages = false;
+  bool _bottomScheduled = false;
+  ChatKey get _key => (serverId: widget.serverId, sessionId: widget.lane.id);
+  ChatController get _controller =>
+      ref.read(chatControllerProvider(_key).notifier);
+
+  @override
+  void initState() {
+    super.initState();
+    _text.text = ref.read(chatPreferencesProvider(_key)).draft;
+    _scroll.addListener(_onScroll);
+  }
+
+  @override
+  void dispose() {
+    _text.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    _atBottom = _scroll.position.maxScrollExtent - _scroll.offset < 72;
+    if (_atBottom && _newMessages) setState(() => _newMessages = false);
+  }
+
+  void _bottom() {
+    if (!_scroll.hasClients) return;
+    _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    _atBottom = true;
+    if (_newMessages) setState(() => _newMessages = false);
+  }
+
+  void _scheduleBottom() {
+    if (_bottomScheduled) return;
+    _bottomScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _bottomScheduled = false;
+      if (mounted && _atBottom) _bottom();
+    });
+  }
+
+  Future<void> _perform(Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Không gửi được yêu cầu. Vui lòng thử lại.'),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _send() async {
+    final text = _text.text;
+    if (text.trim().isEmpty) return;
+    _atBottom = true;
+    _text.clear();
+    final sent = await _controller.send(text);
+    if (!sent && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Không gửi được tin nhắn. Bấm Gửi lại dưới tin để thử lại.',
+          ),
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = ref.watch(chatControllerProvider(_key));
+    final preferences = ref.watch(chatPreferencesProvider(_key));
+    final model =
+        preferences.model ??
+        state.lastAssistant?.model ??
+        state.options.defaultModel;
+    final agent =
+        preferences.agent ??
+        state.lastAssistant?.agent ??
+        state.options.defaultAgent;
+    ref.listen(chatControllerProvider(_key), (before, next) {
+      if (before?.revision == next.revision) return;
+      if (_atBottom) {
+        _scheduleBottom();
+      } else if (!_newMessages) {
+        setState(() => _newMessages = true);
+      }
+    });
+    return Scaffold(
+      appBar: AppBar(
+        automaticallyImplyLeading: false,
+        leading: widget.onBack == null
+            ? null
+            : IconButton(
+                tooltip: 'Về danh sách lane',
+                onPressed: widget.onBack,
+                icon: const Icon(Icons.arrow_back),
+              ),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.lane.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            Text(
+              state.busy
+                  ? '⏳ Đang chạy'
+                  : state.status == 'error'
+                  ? '❌ Lỗi'
+                  : '✅ Rảnh',
+              style: Theme.of(context).textTheme.labelSmall,
+            ),
+          ],
+        ),
+        actions: [
+          PopupMenuButton<ChatModel>(
+            tooltip: 'Chọn model',
+            icon: const Icon(Icons.memory),
+            onSelected: ref.read(chatPreferencesProvider(_key).notifier).model,
+            itemBuilder: (_) => [
+              for (final item in {
+                ?model?.id: ?model,
+                for (final item in state.options.models) item.id: item,
+              }.values)
+                PopupMenuItem(
+                  value: item,
+                  child: Text('${item.id == model?.id ? '✓ ' : ''}${item.id}'),
+                ),
+            ],
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Chọn agent',
+            icon: const Icon(Icons.smart_toy_outlined),
+            onSelected: ref.read(chatPreferencesProvider(_key).notifier).agent,
+            itemBuilder: (_) => [
+              for (final item in state.options.agents)
+                PopupMenuItem(
+                  value: item.name,
+                  child: Text('${item.name == agent ? '✓ ' : ''}${item.name}'),
+                ),
+            ],
+          ),
+          IconButton(
+            tooltip: 'Tải lại chat',
+            onPressed: state.loading ? null : () => _controller.reload(),
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: LayoutBuilder(
+          builder: (context, constraints) => Column(
+            children: [
+              if (!state.connected)
+                const Padding(
+                  padding: EdgeInsets.all(6),
+                  child: Text('Đang chờ kết nối với server…'),
+                ),
+              if (state.loading) const LinearProgressIndicator(),
+              if (state.error case final error?)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Text(error),
+                ),
+              if (state.sessionError case final error?)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: ErrorBox(message: error),
+                ),
+              if (state.statusMessage case final message?)
+                Padding(padding: const EdgeInsets.all(6), child: Text(message)),
+              if (state.todos.isNotEmpty)
+                ExpansionTile(
+                  title: Text(
+                    'Công việc (${state.todos.where((todo) => todo['status'] == 'completed').length}/${state.todos.length})',
+                  ),
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: constraints.maxHeight * .22,
+                      ),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          children: [
+                            for (final todo in state.todos)
+                              ListTile(
+                                dense: true,
+                                leading: Icon(
+                                  todo['status'] == 'completed'
+                                      ? Icons.check_box_outlined
+                                      : Icons.check_box_outline_blank,
+                                ),
+                                title: Text('${todo['content'] ?? ''}'),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              Expanded(
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: NotificationListener<ScrollMetricsNotification>(
+                        onNotification: (notification) {
+                          if (_atBottom &&
+                              notification.depth == 0 &&
+                              notification.metrics.axis == Axis.vertical) {
+                            _scheduleBottom();
+                          }
+                          return false;
+                        },
+                        child: ListView.builder(
+                          key: const ValueKey('chat-messages'),
+                          controller: _scroll,
+                          itemCount: state.messages.length,
+                          itemBuilder: (context, index) {
+                            final message = state.messages[index];
+                            return MessageView(
+                              key: ValueKey(message.info.id),
+                              message: message,
+                              busy: state.busy,
+                              onRetry: state.connected
+                                  ? () async {
+                                      final sent = await _controller.retry(
+                                        message.info.id,
+                                      );
+                                      if (!sent && context.mounted) {
+                                        ScaffoldMessenger.of(context)
+                                            .showSnackBar(
+                                              const SnackBar(
+                                                content: Text(
+                                                  'Gửi lại thất bại. Vui lòng thử lại.',
+                                                ),
+                                              ),
+                                            );
+                                      }
+                                    }
+                                  : null,
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                    if (state.messages.isEmpty && !state.loading)
+                      const Center(child: Text('Nhắn opencode để bắt đầu.')),
+                    if (_newMessages)
+                      Positioned(
+                        bottom: 12,
+                        right: 16,
+                        child: FilledButton.tonal(
+                          key: const ValueKey('new-messages'),
+                          onPressed: _bottom,
+                          child: const Text('↓ Tin mới'),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (state.requests.isNotEmpty)
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: constraints.maxHeight * .48,
+                  ),
+                  child: SingleChildScrollView(
+                    reverse: true,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final request in state.requests.reversed)
+                          switch (request) {
+                            PermissionRequest() => PermissionCard(
+                              key: ValueKey(request.id),
+                              request: request,
+                              replying: state.replying[request.id],
+                              onReply: (reply) => unawaited(
+                                _perform(
+                                  () => _controller.replyPermission(
+                                    request,
+                                    reply,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            QuestionRequest() => QuestionCard(
+                              key: ValueKey(request.id),
+                              request: request,
+                              replying: state.replying[request.id],
+                              onReply: (answers) => unawaited(
+                                _perform(
+                                  () => _controller.replyQuestion(
+                                    request,
+                                    answers,
+                                  ),
+                                ),
+                              ),
+                              onReject: () => unawaited(
+                                _perform(
+                                  () => _controller.rejectQuestion(request),
+                                ),
+                              ),
+                            ),
+                          },
+                      ],
+                    ),
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('chat-input'),
+                        controller: _text,
+                        minLines: 1,
+                        maxLines: constraints.maxHeight < 400 ? 2 : 6,
+                        decoration: const InputDecoration(
+                          hintText: 'Nhắn opencode…',
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (value) {
+                          ref
+                              .read(chatPreferencesProvider(_key).notifier)
+                              .draft(value);
+                          setState(() {});
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    if (state.busy && _text.text.trim().isNotEmpty)
+                      IconButton(
+                        key: const ValueKey('chat-send-busy'),
+                        tooltip: 'Gửi tin nhắn',
+                        onPressed: state.connected ? _send : null,
+                        icon: const Icon(Icons.send),
+                      ),
+                    if (state.busy)
+                      FilledButton.icon(
+                        key: const ValueKey('chat-stop'),
+                        onPressed: !state.connected || state.stopping
+                            ? null
+                            : () => unawaited(_perform(_controller.stop)),
+                        icon: state.stopping
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.stop),
+                        label: const Text('Dừng'),
+                      )
+                    else
+                      FilledButton.icon(
+                        key: const ValueKey('chat-send'),
+                        onPressed:
+                            state.connected && _text.text.trim().isNotEmpty
+                            ? _send
+                            : null,
+                        icon: const Icon(Icons.send),
+                        label: const Text('Gửi'),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

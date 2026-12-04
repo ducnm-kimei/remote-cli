@@ -67,3 +67,42 @@ RC_SSH_HOST=localhost RC_SSH_PORT=22 RC_SSH_USER="$USER" \
 bước, fingerprint và version, chấp nhận host key chỉ cho lần chạy này rồi
 đóng tunnel/SSH. Script dùng cùng `lib/core/` với app và giữ nguyên tiến trình
 opencode đang chạy trên server.
+
+## Chat trong lane
+
+- Chạm lane để mở chat; iPad từ 900 pt giữ danh sách bên trái và chat bên phải.
+- Chat tải tối đa 100 tin gần nhất, dùng chung một SSE `/global/event` với danh
+  sách lane trên mỗi server, lọc theo session. Reconnect và khi agent về idle sẽ
+  tải lại lịch sử, trạng thái và các yêu cầu chờ để bù sự kiện bị lỡ.
+- Tin gửi xuất hiện ngay; nếu HTTP thất bại, bấm **Gửi lại** dưới tin. Bản nháp,
+  model và agent được giữ riêng theo server/lane trong bộ nhớ khi chuyển màn hình.
+- Menu model/agent áp dụng cho lượt tiếp theo; mặc định theo assistant gần nhất,
+  sau đó theo cấu hình server. Agent `subagent` và agent ẩn không có trong menu.
+- Markdown/code có cuộn ngang và sao chép. Tool mở rộng input/output, tối đa
+  200 dòng (hoặc 40.000 ký tự) trước khi bấm **Xem thêm**; metadata diff của
+  edit/write/patch hiển thị dòng thêm/xoá. Suy nghĩ thu gọn, step-finish ẩn.
+- Thẻ quyền/câu hỏi ghim trên ô nhập; yêu cầu đến trước ở dưới cùng. Một chạm
+  quyền hoặc đáp án đơn gửi ngay. Câu hỏi nhiều lựa chọn/nhiều câu chỉ gửi khi
+  mỗi câu có đáp án và bấm **Gửi**. **Khác…** gửi văn bản như một nhãn; **Bỏ qua**
+  từ chối câu hỏi. Thẻ giữ trạng thái đang gửi đến khi SSE xác nhận; lỗi cho thử lại.
+- Khi agent chạy, **Dừng** gọi abort. Nhập thêm văn bản sẽ hiện nút gửi bên cạnh
+  Dừng để vẫn có thể nhắn trong lúc chờ duyệt. Tin mới tự cuộn khi đang ở cuối;
+  nếu đang đọc phía trên, bấm **↓ Tin mới** để về cuối.
+- Markdown dùng `flutter_markdown_plus`, gói thay thế được pub.dev chỉ định cho
+  `flutter_markdown` đã ngừng hỗ trợ; không thêm dependency trực tiếp nào khác.
+
+### Smoke chat thật
+
+```sh
+RC_SSH_HOST=localhost RC_SSH_PORT=22 RC_SSH_USER="$USER" \
+  RC_SSH_KEY="$HOME/.ssh/remote_cli_test_ed25519" \
+  RC_SMOKE_DIRECTORY="/Users/nguyenduc/Workspace/remote-cli/.worktrees/005" \
+  dart run tool/chat_smoke.dart
+```
+
+`RC_SMOKE_DIRECTORY` tuỳ chọn: SSH localhost mặc định dùng worktree chứa script;
+server khác ưu tiên project chứa thư mục hiện tại, hoặc project có sẵn. Script tạo riêng `smoke-chat-<timestamp>`, gửi
+`Chỉ trả lời đúng một từ: pong`, chờ idle qua SSE tối đa 90 giây, kiểm tra cả nội
+dung stream và lịch sử chứa `pong`, rồi xoá đúng session đó. Nếu lỗi, script dừng
+và dọn session của nó trước khi đóng SSH/tunnel. Không dừng server ở cổng 4096.
+Đặt `RC_CHAT_SMOKE_TRACE=1` để in loại sự kiện và tên field, không in payload.
