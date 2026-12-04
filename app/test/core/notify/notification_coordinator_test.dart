@@ -360,6 +360,94 @@ void main() {
     expect(streams.values.every((stream) => stream.closed), isTrue);
   });
 
+  test('new lanes notify by default once per session across live replay, reconnect and catch-up', () async {
+    await coordinator.start();
+    ready('a');
+    await flush();
+    coordinator.setForeground(false);
+    final stream = streams[11001]!;
+    final registry = container.read(ephemeralSessionRegistryProvider('a'));
+    registry.register('temporary');
+    const root = OpencodeSession(
+      id: 'new-lane',
+      title: 'Lane mới',
+      projectId: 'p',
+      directory: '/project',
+    );
+    const missed = OpencodeSession(
+      id: 'missed-lane',
+      title: 'Lane mở khi mất kết nối',
+      projectId: 'p',
+      directory: '/project',
+    );
+    OpencodeEvent created(OpencodeSession session) => OpencodeEvent(
+      type: 'session.created',
+      directory: '/project',
+      properties: {'info': session.toJson()},
+    );
+    for (final session in [
+      root,
+      root,
+      const OpencodeSession(
+        id: 'temporary',
+        title: 'Renamed temporary session',
+        projectId: 'p',
+        directory: '/project',
+      ),
+      const OpencodeSession(
+        id: 'temporary-title',
+        title: 'setup-assistant-123',
+        projectId: 'p',
+        directory: '/project',
+      ),
+      const OpencodeSession(
+        id: 'child',
+        title: 'Child',
+        parentId: 'new-lane',
+        projectId: 'p',
+        directory: '/project',
+      ),
+    ]) {
+      stream.emit(created(session));
+    }
+    await flush();
+    expect(gateway.shown.single.kind, NotificationKind.created);
+    expect(gateway.shown.single.sessionId, root.id);
+
+    final client = manager.clients['a']! as TestNotifyClient;
+    client.sessionLists['/project'] = [
+      ...client.sessionLists['/project']!,
+      root,
+      missed,
+    ];
+    manager.emit(
+      'a',
+      const ServerConnection(status: ConnectionStatus.reconnecting),
+    );
+    await flush();
+    ready('a');
+    await flush();
+    expect(gateway.shown.map((intent) => intent.sessionId), [
+      root.id,
+      missed.id,
+    ]);
+    final reconnected = streams[11001]!;
+    for (final session in [root, missed, root, missed]) {
+      reconnected.emit(created(session));
+    }
+    await container.read(lanesControllerProvider('a').notifier).refresh();
+    await flush();
+    expect(gateway.shown.map((intent) => intent.sessionId), [
+      root.id,
+      missed.id,
+    ]);
+    expect(
+      gateway.shown.every((intent) => intent.kind == NotificationKind.created),
+      true,
+    );
+    expect(container.read(notificationBannerProvider), isNull);
+  });
+
   testWidgets(
     'default five-step run only notifies once at idle with the final conclusion',
     (tester) async {
@@ -942,9 +1030,6 @@ void main() {
     'unclaimed created event waits at most 2 seconds; unrelated lanes notify immediately',
     (tester) async {
       await coordinator.start();
-      await container
-          .read(settingsControllerProvider.notifier)
-          .setKind(NotificationKind.created, true);
       ready('a');
       await tester.pump();
       coordinator.setForeground(false);

@@ -3,11 +3,8 @@ import 'dart:convert';
 import '../../core/notify/notification_intent.dart';
 
 class AppSettings {
-  static const currentNotificationDefaultsVersion = 1;
-  static const defaultDisabledKinds = {
-    NotificationKind.created,
-    NotificationKind.progress,
-  };
+  static const currentNotificationDefaultsVersion = 2;
+  static const defaultDisabledKinds = {NotificationKind.progress};
 
   const AppSettings({
     this.disabledKinds = defaultDisabledKinds,
@@ -32,16 +29,22 @@ class AppSettings {
   bool get needsNotificationDefaultsMigration =>
       notificationDefaultsVersion < currentNotificationDefaultsVersion;
 
-  AppSettings migrateNotificationDefaults() =>
-      needsNotificationDefaultsMigration
-      ? copyWith(
-          disabledKinds: defaultDisabledKinds,
-          serverDisabledKinds: {
-            for (final id in serverDisabledKinds.keys) id: defaultDisabledKinds,
-          },
-          notificationDefaultsVersion: currentNotificationDefaultsVersion,
-        )
-      : this;
+  AppSettings migrateNotificationDefaults() {
+    if (!needsNotificationDefaultsMigration) return this;
+    // Version 1 already migrated the other notification defaults.
+    Set<NotificationKind> migrate(Set<NotificationKind> disabled) =>
+        notificationDefaultsVersion < 1
+        ? defaultDisabledKinds
+        : ({...disabled}..remove(NotificationKind.created));
+    return copyWith(
+      disabledKinds: migrate(disabledKinds),
+      serverDisabledKinds: {
+        for (final entry in serverDisabledKinds.entries)
+          entry.key: migrate(entry.value),
+      },
+      notificationDefaultsVersion: currentNotificationDefaultsVersion,
+    );
+  }
 
   Set<NotificationKind> disabledFor(String serverId) =>
       serverDisabledKinds[serverId] ?? disabledKinds;

@@ -27,7 +27,7 @@ void main() {
         final finder = find.byKey(ValueKey('notification-${kind.name}'));
         await Scrollable.ensureVisible(tester.element(finder), alignment: .5);
         await tester.pumpAndSettle();
-        final enabled = !AppSettings.defaultDisabledKinds.contains(kind);
+        final enabled = kind != NotificationKind.progress;
         expect(tester.widget<CupertinoSwitch>(finder).value, enabled);
         await tester.tap(finder);
         await tester.pumpAndSettle();

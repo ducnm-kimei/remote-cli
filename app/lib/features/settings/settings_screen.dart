@@ -147,7 +147,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       GroupedSection(
         title: 'Thông báo',
         footer: const Text(
-          'Mặc định chỉ báo khi agent cần bạn, xong việc hoặc chuyển lane. Nếu bật tiến độ, mỗi lane có một thông báo im lặng, cập nhật tối đa mỗi 30 giây.',
+          'Mặc định báo khi có lane mới, agent cần bạn, xong việc hoặc chuyển lane. Nếu bật tiến độ, mỗi lane có một thông báo im lặng, cập nhật tối đa mỗi 30 giây.',
         ),
         children: [
           if (servers.isNotEmpty)
