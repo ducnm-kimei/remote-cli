@@ -275,8 +275,9 @@ void main() {
       );
       expect(state().messages.single.delivery, MessageDelivery.confirmed);
       await controller().refresh();
-      // A confirmed server message absent from a refreshed history is removed.
-      expect(state().messages, isEmpty);
+      // A history page cannot prove that a confirmed message was deleted.
+      expect(state().messages.single.info.id, id);
+      expect(state().messages.single.delivery, MessageDelivery.confirmed);
     },
   );
 

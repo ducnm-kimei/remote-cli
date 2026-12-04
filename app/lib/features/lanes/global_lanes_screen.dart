@@ -14,8 +14,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
-import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/opencode_client.dart';
+import '../../core/opencode/request_failure.dart';
 import '../../ui/shell/session_selection.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/grouped_page.dart';
@@ -23,7 +23,7 @@ import '../../ui/widgets/grouped_section.dart';
 import '../../ui/widgets/pill.dart';
 import '../../ui/widgets/status_dot.dart';
 import '../handoff/handoff_controller.dart';
-import '../progress/progress_prompt.dart';
+import '../chat/chat_controller.dart';
 import '../lanes/lane_state.dart';
 import '../servers/server_profile.dart';
 import '../servers/server_repository.dart';
@@ -957,9 +957,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   final _message = TextEditingController();
   final _directoryInput = TextEditingController();
   bool _loading = true;
+  bool _optionsReady = false;
   bool _creating = false;
   String? _error;
   int _loadGeneration = 0;
+  OpencodeSession? _createdSession;
 
   @override
   void initState() {
@@ -982,6 +984,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     setState(() {
       _loading = true;
       _error = null;
+      _options = const ChatOptions();
+      _optionsReady = false;
+      _model = null;
+      _agent = null;
     });
     try {
       final client = ref.read(laneClientProvider(serverId));
@@ -1012,6 +1018,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _options = options;
+        _optionsReady = true;
         _model = options.defaultModel;
         _agent = options.defaultAgent;
         _loading = false;
@@ -1092,11 +1099,18 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                           child: CupertinoButton(
                             padding: EdgeInsets.zero,
                             onPressed:
-                                _loading || _creating || _directory == null
+                                _loading ||
+                                    _creating ||
+                                    _directory == null ||
+                                    !_optionsReady
                                 ? null
                                 : _create,
                             child: Text(
-                              _creating ? 'Đang tạo…' : 'Tạo',
+                              _creating
+                                  ? 'Đang tạo…'
+                                  : _createdSession != null
+                                  ? 'Mở chat'
+                                  : 'Tạo',
                               style: const TextStyle(
                                 fontWeight: FontWeight.w600,
                               ),
@@ -1273,7 +1287,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     bool accent = false,
   }) => CupertinoButton(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-    onPressed: enabled ? onTap : null,
+    onPressed: enabled && !_creating && _createdSession == null ? onTap : null,
     child: Row(
       children: [
         Expanded(
@@ -1312,7 +1326,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     required VoidCallback onTap,
   }) => CupertinoButton(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-    onPressed: onTap,
+    onPressed: !_creating && !_loading && _createdSession == null
+        ? onTap
+        : null,
     child: Row(
       children: [
         Expanded(
@@ -1477,38 +1493,87 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       );
 
   Future<void> _create() async {
+    if (_creating) return;
     final directory = _directory;
+    final serverId = _serverId;
     if (directory == null) {
       setState(() => _error = 'Hãy chọn project trước.');
       return;
     }
+    if (_createdSession case final session?) {
+      Navigator.pop(context, (serverId: serverId, sessionId: session.id));
+      return;
+    }
+    final client = ref.read(laneClientProvider(serverId));
+    if (client == null) {
+      setState(() => _error = 'Máy chưa sẵn sàng. Hãy kết nối lại.');
+      return;
+    }
+    final model = _model;
+    final agent = _agent;
+    final firstMessage = _message.text.trim();
     setState(() {
       _creating = true;
       _error = null;
     });
     try {
-      final controller = ref.read(lanesControllerProvider(_serverId).notifier);
+      final controller = ref.read(lanesControllerProvider(serverId).notifier);
       final session = await controller.createLane(directory);
-      final firstMessage = _message.text.trim();
+      if (!mounted) return;
+      _createdSession = session;
+      final preferences = ref.read(
+        chatPreferencesProvider((serverId: serverId, sessionId: session.id))
+            .notifier,
+      );
+      if (model != null) preferences.model(model);
+      if (agent != null) preferences.agent(agent);
       if (firstMessage.isNotEmpty) {
-        final client = ref.read(laneClientProvider(_serverId));
-        await client?.promptAsync(
-          session.id,
-          directory: directory,
-          text: firstMessage,
-          model: _model,
-          agent: _agent,
-          system: await ref.read(progressPromptProvider.future),
-        );
+        final key = (serverId: serverId, sessionId: session.id);
+        // Retain the optimistic first message across the sheet -> chat route
+        // transition, including HTTP acceptance before persistence/SSE catches up.
+        ref.listenManual(chatControllerProvider(key), (_, _) {});
+        await Future<void>.delayed(Duration.zero);
+        if (!mounted) return;
+        final sent = await ref
+            .read(chatControllerProvider(key).notifier)
+            .send(firstMessage);
+        if (!mounted) return;
+        if (!sent) {
+          final chat = ref.read(chatControllerProvider(key));
+          setState(() {
+            _creating = false;
+            _error =
+                'Session đã tạo. ${chat.error ?? 'Tin nhắn đầu chưa được xác nhận.'} '
+                'Mở chat để kiểm tra và gửi lại.';
+          });
+          return;
+        }
       }
       if (mounted) {
-        Navigator.pop(context, (serverId: _serverId, sessionId: session.id));
+        Navigator.pop(context, (serverId: serverId, sessionId: session.id));
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
+        final session = _createdSession;
+        final endpoint = session == null
+            ? 'POST /session'
+            : 'POST /session/{id}/prompt_async';
+        final failure = OpencodeRequestFailure.from(error, endpoint: endpoint);
+        if (session != null) {
+          ref
+              .read(
+                chatPreferencesProvider((
+                  serverId: serverId,
+                  sessionId: session.id,
+                )).notifier,
+              )
+              .draft(firstMessage);
+        }
         setState(() {
           _creating = false;
-          _error = 'Không tạo được session. Hãy kiểm tra kết nối rồi thử lại.';
+          _error = session == null
+              ? '$failure Hãy kiểm tra kết nối rồi thử lại.'
+              : 'Session đã tạo. $failure Mở chat để kiểm tra và gửi lại.';
         });
       }
     }

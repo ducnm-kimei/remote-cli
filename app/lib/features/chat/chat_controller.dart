@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/opencode/message_id.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
+import '../../core/opencode/opencode_diagnostics.dart';
+import '../../core/opencode/request_failure.dart';
 import '../lanes/lanes_controller.dart';
 import '../handoff/handoff_controller.dart';
 import '../progress/progress_prompt.dart';
@@ -51,16 +53,29 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
 final chatControllerProvider = NotifierProvider.autoDispose
     .family<ChatController, ChatState, ChatKey>(ChatController.new);
 
+class _HistoryOperation {
+  final completion = Completer<void>();
+  final events = <OpencodeEvent>[];
+  Future<void> get done => completion.future;
+}
+
 class ChatController extends Notifier<ChatState> {
   ChatController(this.key);
   final ChatKey key;
   OpencodeClient? _client;
   String _directory = '';
   int _generation = 0;
-  Future<void>? _refreshing;
-  List<OpencodeEvent>? _buffer;
+  _HistoryOperation? _refreshing;
+  Completer<void>? _olderPending;
   bool _refreshAgain = false;
   bool _preparingSend = false;
+  bool _historyInitialized = false;
+  int _historyLimit = 100;
+  final _seenCursors = <String>{};
+  final _failures = <String, OpencodeRequestFailure>{};
+  final _unanchoredMessages = <String>{};
+  Future<void>? _optionsLoading;
+  bool _optionsReady = false;
 
   @override
   ChatState build() {
@@ -77,7 +92,14 @@ class ChatController extends Notifier<ChatState> {
         _directory = directory;
         _generation++;
         _refreshing = null;
-        _buffer = null;
+        _olderPending = null;
+        _historyInitialized = false;
+        _historyLimit = 100;
+        _seenCursors.clear();
+        _failures.clear();
+        _unanchoredMessages.clear();
+        _optionsReady = false;
+        _optionsLoading = null;
         scheduleMicrotask(() {
           if (ref.mounted) unawaited(reload());
         });
@@ -103,9 +125,16 @@ class ChatController extends Notifier<ChatState> {
     _client = client;
     _generation++;
     _refreshing = null;
-    _buffer = null;
+    _olderPending = null;
     _refreshAgain = false;
-    state = state.copyWith(connected: client != null, loading: false);
+    _optionsReady = false;
+    _optionsLoading = null;
+    _historyInitialized = false;
+    state = state.copyWith(
+      connected: client != null,
+      loading: false,
+      loadingOlder: false,
+    );
     state = state.copyWith(
       replying: {},
       stopping: false,
@@ -119,7 +148,7 @@ class ChatController extends Notifier<ChatState> {
     );
     if (client != null) {
       unawaited(refresh());
-      unawaited(_loadOptions(client, _generation));
+      _optionsLoading = _loadOptions(client, _generation);
     }
   }
 
@@ -127,16 +156,16 @@ class ChatController extends Notifier<ChatState> {
 
   Future<void> _loadOptions(OpencodeClient client, int generation) async {
     if (_directory.isEmpty) return;
-    try {
-      final options = await client.chatOptions(directory: _directory);
-      if (_current(generation)) state = state.copyWith(options: options);
-    } catch (_) {
-      if (_current(generation)) {
-        state = state.copyWith(
-          error: 'Không tải được model/agent. Bấm tải lại để thử lại.',
-        );
-      }
-    }
+    await _readPart(
+      client,
+      generation,
+      'GET /config/providers, /agent, /config',
+      () => client.chatOptions(directory: _directory),
+      (options) {
+        _optionsReady = true;
+        state = state.copyWith(options: options);
+      },
+    );
   }
 
   void _onEvent(OpencodeEvent event) {
@@ -146,6 +175,9 @@ class ChatController extends Notifier<ChatState> {
     } else if (event.type == 'server.connected' ||
         event.type == 'reconnected') {
       state = state.copyWith(connected: _client != null);
+      // Start from the newest cursor after an SSE gap, including when a live
+      // event already overlaps that page but intervening history is missing.
+      _historyInitialized = false;
       if (_refreshing != null) {
         _refreshAgain = true;
       } else {
@@ -153,8 +185,27 @@ class ChatController extends Notifier<ChatState> {
       }
     } else if (event.sessionID == key.sessionId) {
       final wasBusy = state.busy;
-      _buffer?.add(event);
+      _refreshing?.events.add(event);
       state = apply(state, event);
+      if (event.type == 'message.updated') {
+        final info = MessageInfo.fromJson(jsonObject(event.properties['info']));
+        _trace('message.confirmed', messageId: info.id, model: info.model);
+      } else if (event.type == 'session.error') {
+        final status = opencodeErrorStatus(event.properties['error']);
+        _trace(
+          providerUnauthorized(event.properties['error'])
+              ? 'model.unauthorized'
+              : 'model.error',
+          endpoint: 'SSE session.error',
+          model: state.lastModel,
+          failure: OpencodeRequestFailure(
+            endpoint: 'SSE session.error',
+            kind: 'model',
+            attempts: 1,
+            statusCode: status,
+          ),
+        );
+      }
       // An authoritative final snapshot also closes any overlap between a
       // reconnect snapshot and deltas that were already in flight.
       if (wasBusy &&
@@ -170,100 +221,438 @@ class ChatController extends Notifier<ChatState> {
   }
 
   Future<void> refresh() {
-    if (_refreshing != null) return _refreshing!;
+    if (_refreshing case final operation?) return operation.done;
     final client = _client;
     if (client == null || _directory.isEmpty) return Future.value();
     final generation = _generation;
     final before = state;
-    final buffer = <OpencodeEvent>[];
-    _buffer = buffer;
-    state = state.copyWith(loading: true, clearError: true);
-    final operation = (() async {
-      try {
-        final results = await Future.wait<Object>([
-          client.messages(key.sessionId, directory: _directory),
-          client.permissionRequests(directory: _directory),
-          client.questionRequests(directory: _directory),
-          client.sessionStatus(directory: _directory),
-          client.todos(key.sessionId, directory: _directory),
-        ]);
-        if (!_current(generation)) return;
-        final history = results[0] as List<ChatMessage>;
-        final ids = history.map((m) => m.info.id).toSet();
-        final local = state.messages.where(
-          (m) =>
-              m.delivery != MessageDelivery.confirmed &&
-              !ids.contains(m.info.id),
-        );
-        final pending = <ChatRequest>[
-          ...(results[1] as List<PermissionRequest>),
-          ...(results[2] as List<QuestionRequest>),
-        ].where((request) => request.sessionId == key.sessionId).toList();
-        final pendingById = {
-          for (final request in pending) request.id: request,
-        };
-        final ordered = <ChatRequest>[
-          for (final old in state.requests)
-            if (pendingById.containsKey(old.id)) pendingById.remove(old.id)!,
-          ...pendingById.values,
-        ];
-        final status =
-            (results[3] as Map<String, OpencodeSessionStatus>)[key.sessionId];
-        var snapshot = state.copyWith(
-          messages: [...history, ...local],
-          requests: ordered,
-          replying: {
-            for (final entry in state.replying.entries)
-              if (pending.any((r) => r.id == entry.key)) entry.key: entry.value,
+    final directory = _directory;
+    return _runHistoryOperation(generation, older: false, (buffer) async {
+      // Commit each endpoint independently, even while others are retrying.
+      // A failure retains that endpoint's previous state and all live events.
+      await Future.wait([
+        _readPage(client, generation, directory, before, buffer, older: false),
+        _readPart(
+          client,
+          generation,
+          'GET /permission',
+          () => client.permissionRequests(directory: directory),
+          (requests) => _applyRequests<PermissionRequest>(requests, buffer),
+        ),
+        _readPart(
+          client,
+          generation,
+          'GET /question',
+          () => client.questionRequests(directory: directory),
+          (requests) => _applyRequests<QuestionRequest>(requests, buffer),
+        ),
+        _readPart(
+          client,
+          generation,
+          'GET /session/status',
+          () => client.sessionStatus(directory: directory),
+          (statuses) {
+            final status = statuses[key.sessionId];
+            var snapshot = state.copyWith(
+              status: status?.type ?? 'idle',
+              statusMessage: status?.message,
+              clearStatusMessage: status?.message == null,
+            );
+            for (final event in buffer.where(
+              (event) => event.type.startsWith('session.'),
+            )) {
+              snapshot = apply(snapshot, event);
+            }
+            state = snapshot;
           },
-          status: status?.type ?? 'idle',
-          todos: (results[4] as List<OpencodeTodo>)
-              .map((todo) => todo.toJson())
-              .toList(),
-          statusMessage: status?.message,
-          clearStatusMessage: status?.message == null,
-          loading: false,
-          clearError: true,
-          revision: state.revision + 1,
-        );
-        snapshot = replaySnapshot(snapshot, before, buffer);
-        final messages = [...snapshot.messages]
-          ..sort(
-            (a, b) => (a.info.createdAt?.millisecondsSinceEpoch ?? 0).compareTo(
-              b.info.createdAt?.millisecondsSinceEpoch ?? 0,
-            ),
-          );
-        state = snapshot.copyWith(
-          messages: messages.length > 100
-              ? messages.sublist(messages.length - 100)
-              : messages,
-        );
-      } catch (_) {
-        if (_current(generation)) {
-          state = state.copyWith(
-            loading: false,
-            error: 'Không tải được cuộc trò chuyện. Bấm tải lại để thử lại.',
-          );
+        ),
+        _readPart(
+          client,
+          generation,
+          'GET /session/{id}/todo',
+          () => client.todos(key.sessionId, directory: directory),
+          (todos) {
+            state = state.copyWith(
+              todos: buffer.any((event) => event.todos != null)
+                  ? state.todos
+                  : todos.map((todo) => todo.toJson()).toList(),
+            );
+          },
+        ),
+      ]);
+    });
+  }
+
+  String get _messageEndpoint => 'GET /session/{id}/message';
+
+  Future<void> _readPage(
+    OpencodeClient client,
+    int generation,
+    String directory,
+    ChatState before,
+    List<OpencodeEvent> buffer, {
+    required bool older,
+    String? cursor,
+    int limit = 100,
+  }) async {
+    final unanchored = {..._unanchoredMessages};
+    await _readPart(
+      client,
+      generation,
+      _messageEndpoint,
+      () => client.messagePage(
+        key.sessionId,
+        directory: directory,
+        before: cursor,
+        limit: limit,
+      ),
+      (page) {
+        if (older) {
+          if (cursor != null) _seenCursors.add(cursor);
+          _historyLimit = limit;
         }
-      } finally {
-        if (_current(generation)) {
-          _buffer = null;
-          _refreshing = null;
-          if (_refreshAgain) {
-            _refreshAgain = false;
-            unawaited(refresh());
-          }
+        _applyPage(
+          page,
+          before,
+          buffer,
+          older: older,
+          onUnanchoredDelta: (id) {
+            unanchored.add(id);
+            _unanchoredMessages.add(id);
+          },
+        );
+      },
+      onFailure: () => state = older
+          ? state.copyWith(loadingOlder: false)
+          : state.copyWith(loading: false),
+    );
+    // Keep repairs in the same slot/buffer. Without offsets, deltas arriving
+    // during a repair may still overlap GET. Allow one further confirmation,
+    // then retain the ID for reload/reconnect instead of recursively refreshing.
+    if (!_current(generation)) return;
+    for (final id in unanchored) {
+      final endpoint = 'GET /session/{id}/message/$id';
+      for (var confirmation = 1; confirmation <= 2; confirmation++) {
+        if (!_current(generation)) return;
+        if (!state.messages.any((message) => message.info.id == id)) {
+          _unanchoredMessages.remove(id);
+          break;
+        }
+        final beforeRepair = state.copyWith(
+          messages: [
+            for (final message in state.messages)
+              if (message.info.id == id)
+                message.copyWith(
+                  parts: [
+                    for (final part in message.parts)
+                      ChatPart(
+                        part.data,
+                        partialFields: {
+                          for (final entry in part.data.entries)
+                            if (entry.value is String) entry.key,
+                        },
+                      ),
+                  ],
+                )
+              else
+                message,
+          ],
+        );
+        final eventOffset = buffer.length;
+        var needsConfirmation = false;
+        await _readPart(
+          client,
+          generation,
+          endpoint,
+          () => client.message(key.sessionId, id, directory: directory),
+          (message) {
+            state = _reconcileMessages(
+              [message],
+              beforeRepair,
+              buffer.sublist(eventOffset),
+              onUnanchoredDelta: (messageId) {
+                _unanchoredMessages.add(messageId);
+                if (messageId == id) needsConfirmation = true;
+              },
+            );
+            if (!needsConfirmation) _unanchoredMessages.remove(id);
+          },
+        );
+        if (!_current(generation) || !needsConfirmation) break;
+        if (confirmation == 2) {
+          final failure = OpencodeRequestFailure(
+            endpoint: endpoint,
+            kind: 'snapshot_overlap',
+            attempts: confirmation,
+          );
+          _failures[endpoint] = failure;
+          _trace('request.failed', endpoint: endpoint, failure: failure);
+          _showReadFailures();
         }
       }
-    })();
-    _refreshing = operation;
-    return operation;
+    }
   }
+
+  Future<void> _readPart<T>(
+    OpencodeClient client,
+    int generation,
+    String endpoint,
+    Future<T> Function() read,
+    void Function(T) commit, {
+    void Function()? onFailure,
+  }) async {
+    try {
+      final result = await retryOpencodeRead(
+        read,
+        endpoint: endpoint,
+        timeout: client.timeout,
+        isCurrent: () => _current(generation),
+      );
+      if (!_current(generation)) return;
+      commit(result);
+      _failures.remove(endpoint);
+    } catch (error) {
+      if (!_current(generation)) return;
+      final failure = error is OpencodeRequestFailure
+          ? error
+          : OpencodeRequestFailure.from(error, endpoint: endpoint);
+      _failures[endpoint] = failure;
+      onFailure?.call();
+      _trace('request.failed', endpoint: failure.endpoint, failure: failure);
+    }
+    if (!_current(generation)) return;
+    _showReadFailures();
+  }
+
+  void _showReadFailures() {
+    state = state.copyWith(
+      error: _failures.isEmpty
+          ? null
+          : '${_failures.values.join(' ')} Bấm Tải lại để phục hồi.',
+      clearError: _failures.isEmpty,
+    );
+  }
+
+  void _applyRequests<T extends ChatRequest>(
+    List<T> requests,
+    List<OpencodeEvent> buffer,
+  ) {
+    final pending = <String, ChatRequest>{
+      for (final request in state.requests)
+        if (request is! T) request.id: request,
+      for (final request in requests)
+        if (request.sessionId == key.sessionId) request.id: request,
+    };
+    var snapshot = state.copyWith(
+      requests: [
+        for (final old in state.requests)
+          if (pending.containsKey(old.id)) pending.remove(old.id)!,
+        ...pending.values,
+      ],
+    );
+    for (final event in buffer.where(
+      (event) => event.type.startsWith(
+        T == PermissionRequest ? 'permission.' : 'question.',
+      ),
+    )) {
+      snapshot = apply(snapshot, event);
+    }
+    state = snapshot.copyWith(
+      replying: {
+        for (final entry in snapshot.replying.entries)
+          if (snapshot.requests.any((r) => r.id == entry.key))
+            entry.key: entry.value,
+      },
+    );
+  }
+
+  void _applyPage(
+    MessagePage page,
+    ChatState before,
+    List<OpencodeEvent> buffer, {
+    required bool older,
+    void Function(String messageId)? onUnanchoredDelta,
+  }) {
+    final previousIds = before.messages.map((m) => m.info.id).toSet();
+    // Reconnect can miss more than one page. Retain the oldest cursor when the
+    // new page overlaps known history, or start a new one to fill the gap.
+    final resetCursor =
+        !older &&
+        (!_historyInitialized ||
+            !page.messages.any((m) => previousIds.contains(m.info.id)));
+    if (resetCursor) {
+      _seenCursors.clear();
+      _historyLimit = page.limit ?? 100;
+    }
+    final updateCursor = older || resetCursor;
+    final cursorStalled =
+        older &&
+        page.nextCursor != null &&
+        _seenCursors.contains(page.nextCursor);
+    final windowStalled =
+        older &&
+        page.nextCursor == null &&
+        state.olderCursor == null &&
+        !page.messages.any((m) => !previousIds.contains(m.info.id));
+    final snapshot = _reconcileMessages(
+      page.messages,
+      before,
+      buffer,
+      onUnanchoredDelta: onUnanchoredDelta,
+    );
+    state = snapshot.copyWith(
+      loading: older ? state.loading : false,
+      loadingOlder: false,
+      hasOlderMessages: updateCursor
+          ? page.hasMore && !cursorStalled && !windowStalled
+          : state.hasOlderMessages,
+      olderCursor: updateCursor ? page.nextCursor : null,
+      clearOlderCursor: updateCursor && page.nextCursor == null,
+    );
+    _historyInitialized = true;
+    _trace(
+      older ? 'history.older' : 'history.latest',
+      endpoint: _messageEndpoint,
+      messageIds: page.messages.map((m) => m.info.id).toList(),
+      hasMore: state.hasOlderMessages,
+    );
+  }
+
+  ChatState _reconcileMessages(
+    List<ChatMessage> messages,
+    ChatState before,
+    List<OpencodeEvent> buffer, {
+    void Function(String messageId)? onUnanchoredDelta,
+  }) {
+    // A page cannot prove deletion. Use the pre-request prefix so replay does
+    // not append buffered deltas twice to a message missing from this page.
+    final snapshot = state.copyWith(
+      messages: mergeChatMessages([
+        ...before.messages,
+        ...state.messages.where((m) => m.delivery != MessageDelivery.confirmed),
+      ], messages),
+      revision: state.revision + 1,
+    );
+    return replaySnapshot(
+      snapshot,
+      before.copyWith(progressEntries: state.progressEntries),
+      buffer.where((event) => event.type.startsWith('message.')).toList(),
+      onUnanchoredDelta: onUnanchoredDelta,
+    );
+  }
+
+  Future<void> loadOlder() {
+    if (_olderPending case final pending?) return pending.future;
+    final pending = Completer<void>();
+    _olderPending = pending;
+    unawaited(() async {
+      try {
+        await _loadOlder(_generation);
+        pending.complete();
+      } catch (error, stack) {
+        pending.completeError(error, stack);
+      } finally {
+        if (identical(_olderPending, pending)) _olderPending = null;
+      }
+    }());
+    return pending.future;
+  }
+
+  Future<void> _loadOlder(int generation) async {
+    // A queued reconnect refresh can acquire the slot in its predecessor's
+    // finally. Recheck after EVERY await before reserving our own operation.
+    while (_current(generation)) {
+      final operation = _refreshing;
+      if (operation == null) break;
+      await operation.done;
+    }
+    if (!_current(generation) ||
+        state.loadingOlder ||
+        !state.hasOlderMessages) {
+      return;
+    }
+    final client = _client;
+    if (client == null || !state.connected) return;
+    final before = state;
+    final cursor = state.olderCursor;
+    final limit = cursor == null ? _historyLimit + 100 : 100;
+    final directory = _directory;
+    await _runHistoryOperation(generation, older: true, (buffer) async {
+      await _readPage(
+        client,
+        generation,
+        directory,
+        before,
+        buffer,
+        older: true,
+        cursor: cursor,
+        limit: limit,
+      );
+    });
+  }
+
+  Future<void> _runHistoryOperation(
+    int generation,
+    Future<void> Function(List<OpencodeEvent>) read, {
+    required bool older,
+  }) {
+    assert(_refreshing == null);
+    final operation = _HistoryOperation();
+    // Reserve the slot before notifying listeners or starting any request.
+    _refreshing = operation;
+    state = state.copyWith(loading: !older, loadingOlder: older);
+    unawaited(() async {
+      try {
+        await read(operation.events);
+        operation.completion.complete();
+      } catch (error, stack) {
+        operation.completion.completeError(error, stack);
+      } finally {
+        _finishRefresh(generation, operation);
+      }
+    }());
+    return operation.done;
+  }
+
+  void _finishRefresh(int generation, _HistoryOperation operation) {
+    if (!_current(generation) || !identical(_refreshing, operation)) return;
+    _refreshing = null;
+    if (_refreshAgain) {
+      _refreshAgain = false;
+      unawaited(refresh());
+    }
+  }
+
+  void _trace(
+    String event, {
+    String? endpoint,
+    String? messageId,
+    List<String>? messageIds,
+    ChatModel? model,
+    OpencodeRequestFailure? failure,
+    bool? hasMore,
+  }) => ref.read(opencodeDiagnosticsProvider)(
+    OpencodeDiagnostic(
+      event: event,
+      serverId: key.serverId,
+      sessionId: key.sessionId,
+      directory: _directory,
+      endpoint: endpoint,
+      messageId: messageId,
+      messageIds: messageIds,
+      model: model,
+      failure: failure,
+      hasMore: hasMore,
+    ),
+  );
 
   Future<void> reload() async {
     await refresh();
     final client = _client;
-    if (client != null) await _loadOptions(client, _generation);
+    if (client != null) {
+      _optionsLoading = _loadOptions(client, _generation);
+      await _optionsLoading;
+    }
   }
 
   Future<bool> send(String text) async {
@@ -276,14 +665,24 @@ class ChatController extends Notifier<ChatState> {
     }
     final preferences = ref.read(chatPreferencesProvider(key));
     final generation = _generation;
+    if (preferences.model == null &&
+        state.lastModel == null &&
+        !_optionsReady) {
+      _preparingSend = true;
+      try {
+        _optionsLoading ??= _loadOptions(_client!, generation);
+        await _optionsLoading;
+      } finally {
+        _preparingSend = false;
+      }
+      if (!_current(generation) || !_optionsReady || !state.connected) {
+        return false;
+      }
+    }
     final model =
-        preferences.model ??
-        state.lastAssistant?.model ??
-        state.options.defaultModel;
+        preferences.model ?? state.lastModel ?? state.options.defaultModel;
     final agent =
-        preferences.agent ??
-        state.lastAssistant?.agent ??
-        state.options.defaultAgent;
+        preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
     final now = DateTime.now().toUtc();
     final id = newMessageId();
     final message = ChatMessage(
@@ -372,6 +771,12 @@ class ChatController extends Notifier<ChatState> {
     try {
       final system = await ref.read(progressPromptProvider.future);
       if (!_current(generation) || !state.connected) return false;
+      _trace(
+        'prompt.started',
+        endpoint: 'POST /session/{id}/prompt_async',
+        messageId: message.info.id,
+        model: message.info.model,
+      );
       await client.promptAsync(
         key.sessionId,
         directory: _directory,
@@ -383,15 +788,35 @@ class ChatController extends Notifier<ChatState> {
       );
       if (_current(generation)) {
         _delivery(message.info.id, MessageDelivery.accepted);
+        _trace(
+          'prompt.accepted',
+          endpoint: 'POST /session/{id}/prompt_async',
+          messageId: message.info.id,
+          model: message.info.model,
+        );
       }
       return true;
     } catch (error) {
       if (_current(generation)) {
+        final failure = OpencodeRequestFailure.from(
+          error,
+          endpoint: 'POST /session/{id}/prompt_async',
+        );
+        _trace(
+          'prompt.failed',
+          endpoint: failure.endpoint,
+          messageId: message.info.id,
+          model: message.info.model,
+          failure: failure,
+        );
         // SSE confirmation takes precedence over an HTTP timeout.
         final current = state.messages
             .where((m) => m.info.id == message.info.id)
             .firstOrNull;
         if (current?.delivery == MessageDelivery.confirmed) return true;
+        state = state.copyWith(
+          error: '$failure Kiểm tra kết nối hoặc model/provider rồi gửi lại.',
+        );
         _delivery(
           message.info.id,
           error is TimeoutException ||

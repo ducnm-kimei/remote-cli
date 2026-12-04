@@ -14,6 +14,9 @@ class ChatState {
     this.status = 'idle',
     this.statusMessage,
     this.loading = false,
+    this.loadingOlder = false,
+    this.hasOlderMessages = false,
+    this.olderCursor,
     this.connected = false,
     this.stopping = false,
     this.error,
@@ -38,6 +41,9 @@ class ChatState {
   final String status;
   final String? statusMessage;
   final bool loading;
+  final bool loadingOlder;
+  final bool hasOlderMessages;
+  final String? olderCursor;
   final bool connected;
   final bool stopping;
   final String? error;
@@ -51,6 +57,18 @@ class ChatState {
       .lastOrNull
       ?.info;
 
+  ChatModel? get lastModel => messages.reversed
+      .where((message) => message.info.model != null)
+      .firstOrNull
+      ?.info
+      .model;
+
+  String? get lastAgent => messages.reversed
+      .where((message) => message.info.agent != null)
+      .firstOrNull
+      ?.info
+      .agent;
+
   ChatState copyWith({
     List<ChatMessage>? messages,
     List<ChatRequest>? requests,
@@ -60,6 +78,10 @@ class ChatState {
     String? status,
     String? statusMessage,
     bool? loading,
+    bool? loadingOlder,
+    bool? hasOlderMessages,
+    String? olderCursor,
+    bool clearOlderCursor = false,
     bool? connected,
     bool? stopping,
     String? error,
@@ -81,6 +103,9 @@ class ChatState {
         ? null
         : statusMessage ?? this.statusMessage,
     loading: loading ?? this.loading,
+    loadingOlder: loadingOlder ?? this.loadingOlder,
+    hasOlderMessages: hasOlderMessages ?? this.hasOlderMessages,
+    olderCursor: clearOlderCursor ? null : olderCursor ?? this.olderCursor,
     connected: connected ?? this.connected,
     stopping: stopping ?? this.stopping,
     error: clearError ? null : error ?? this.error,
