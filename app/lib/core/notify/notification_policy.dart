@@ -38,13 +38,14 @@ String assistantPreview(String text) =>
 String friendlyPermission(PermissionRequest request) {
   final label = switch (request.permission) {
     'bash' => 'Chạy lệnh',
-    'edit' || 'write' || 'apply_patch' => 'Sửa file',
+    'edit' || 'apply_patch' => 'Sửa file',
+    'write' => 'Tạo/ghi file',
     'external_directory' => 'Truy cập thư mục ngoài project',
     'read' => 'Đọc file',
-    'webfetch' => 'Truy cập trang web',
-    'websearch' => 'Tìm kiếm trên web',
-    'doom_loop' => 'Tiếp tục thao tác lặp lại',
-    'task' => 'Chạy agent phụ',
+    'webfetch' => 'Tải trang web',
+    'websearch' => 'Tìm trên web',
+    'doom_loop' => 'Agent lặp lại cùng thao tác',
+    'task' => 'Chạy agent con',
     _ => request.permission,
   };
   final detail =
@@ -151,7 +152,7 @@ class NotificationPolicy {
           return null;
         }
         kind = NotificationKind.idle;
-        title = '✅ $laneTitle';
+        title = 'Đã xong · $laneTitle';
         body = assistantPreview(
           context.lastAssistantText ?? 'Agent đã hoàn tất.',
         );
@@ -159,14 +160,14 @@ class NotificationPolicy {
         final request = PermissionRequest.fromJson(event.properties);
         kind = NotificationKind.permission;
         requestId = request.id;
-        title = '⚠️ Xin quyền: ${friendlyPermission(request)}';
-        body = laneTitle;
+        title = 'Xin quyền · $laneTitle';
+        body = friendlyPermission(request);
         if (request.id.isNotEmpty && directory.isNotEmpty) {
           actions = [
             for (final reply in const {
-              'reject': 'Từ chối',
-              'once': 'Lần này',
+              'once': 'Cho phép lần này',
               'always': 'Luôn cho phép',
+              'reject': 'Từ chối',
             }.entries)
               NotificationAction(
                 title: reply.value,
@@ -185,8 +186,7 @@ class NotificationPolicy {
         final question = request.questions.firstOrNull;
         kind = NotificationKind.question;
         requestId = request.id;
-        title =
-            '❓ ${question?.header.isNotEmpty == true ? question!.header : 'Agent hỏi'}';
+        title = 'Agent hỏi · $laneTitle';
         body = question?.question ?? 'Mở lane để trả lời.';
         actions = questionActions(
           request,

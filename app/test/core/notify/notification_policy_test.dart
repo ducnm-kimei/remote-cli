@@ -322,7 +322,7 @@ void main() {
   test('busy to idle through either SSE event, preview limited by Unicode characters', () {
     final text = '  ${List.filled(150, '🙂').join()}  ';
     final intent = decide(NotificationKind.idle, text: text)!;
-    expect(intent.title, '✅ Sửa API');
+    expect(intent.title, 'Đã xong · Sửa API');
     expect(intent.body.runes.length, 140);
     expect(intent.body, List.filled(140, '🙂').join());
     for (final type in ['session.idle', 'session.status']) {
@@ -357,16 +357,17 @@ void main() {
     'permission describes command and supplies all three exact reply values',
     () {
       final intent = decide(NotificationKind.permission)!;
-      expect(intent.title, '⚠️ Xin quyền: Chạy lệnh: npm test');
+      expect(intent.title, 'Xin quyền · Sửa API');
+      expect(intent.body, 'Chạy lệnh: npm test');
       expect(intent.actions.map((action) => action.title), [
-        'Từ chối',
-        'Lần này',
+        'Cho phép lần này',
         'Luôn cho phép',
+        'Từ chối',
       ]);
       expect(intent.actions.map((action) => action.response.value), [
-        'reject',
         'once',
         'always',
+        'reject',
       ]);
       expect(
         intent.actions.every((action) => action.response.id == intent.id),
@@ -377,7 +378,7 @@ void main() {
 
   test('question title/body/options and nested error message', () {
     final question = decide(NotificationKind.question)!;
-    expect(question.title, '❓ Chọn màu');
+    expect(question.title, 'Agent hỏi · Sửa API');
     expect(question.body, 'Bạn chọn màu nào?');
     expect(question.actions.map((action) => action.title), ['Xanh', 'Đỏ']);
     expect(question.actions.last.response.value, 'Đỏ');

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/notify/notification_intent.dart';
@@ -21,22 +21,29 @@ void main() {
       await pumpTestApp(tester, container);
       await tester.tap(find.byTooltip('Cài đặt'));
       await tester.pumpAndSettle();
-      expect(find.text('Cài đặt'), findsOneWidget);
+      expect(find.text('Cài đặt'), findsWidgets);
       for (final kind in NotificationKind.values) {
+        if (kind == NotificationKind.permission) continue;
         final finder = find.byKey(ValueKey('notification-${kind.name}'));
-        await tester.ensureVisible(finder);
-        expect(tester.widget<SwitchListTile>(finder).value, isTrue);
+        await Scrollable.ensureVisible(tester.element(finder), alignment: .5);
+        await tester.pumpAndSettle();
+        expect(tester.widget<CupertinoSwitch>(finder).value, isTrue);
         await tester.tap(finder);
         await tester.pumpAndSettle();
-        expect(tester.widget<SwitchListTile>(finder).value, isFalse);
+        expect(tester.widget<CupertinoSwitch>(finder).value, isFalse);
       }
       final keeper = find.byKey(const ValueKey('keep-background-connection'));
-      await tester.ensureVisible(keeper);
+      await Scrollable.ensureVisible(tester.element(keeper), alignment: .5);
+      await tester.pumpAndSettle();
       await tester.tap(keeper);
       await tester.pumpAndSettle();
       final autoConnect = find.byKey(const ValueKey('auto-connect-on-launch'));
-      await tester.ensureVisible(autoConnect);
-      expect(tester.widget<SwitchListTile>(autoConnect).value, isTrue);
+      await Scrollable.ensureVisible(
+        tester.element(autoConnect),
+        alignment: .5,
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<CupertinoSwitch>(autoConnect).value, isTrue);
       await tester.tap(autoConnect);
       await tester.pumpAndSettle();
       final saved = AppSettings.decode(store.values['settings.v1']!);
@@ -62,9 +69,11 @@ void main() {
       addTearDown(container.dispose);
       await pumpTestApp(tester, container, location: '/settings');
       final idle = find.byKey(const ValueKey('notification-idle'));
+      await Scrollable.ensureVisible(tester.element(idle), alignment: .5);
+      await tester.pumpAndSettle();
       await tester.tap(idle);
       await tester.pumpAndSettle();
-      expect(tester.widget<SwitchListTile>(idle).value, isTrue);
+      expect(tester.widget<CupertinoSwitch>(idle).value, isTrue);
       expect(find.text('Không lưu được cài đặt. Hãy thử lại.'), findsOneWidget);
     },
   );

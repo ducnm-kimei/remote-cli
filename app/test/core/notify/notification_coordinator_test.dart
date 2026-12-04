@@ -343,7 +343,7 @@ void main() {
     stream.emit(permission());
     await flush();
     expect(
-      container.read(notificationBannerProvider)?.title,
+      container.read(notificationBannerProvider)?.body,
       contains('Chạy lệnh'),
     );
     expect(gateway.shown, isEmpty);

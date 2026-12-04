@@ -7,6 +7,7 @@ import 'package:remote_cli/core/ssh/host_key_policy.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/connection_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
+import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_secure_store.dart';
@@ -172,6 +173,11 @@ void main() {
       await showScreen(tester);
       expect(find.text('Server chưa cài opencode'), findsOneWidget);
       expect(find.text('Cài opencode'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('opencode-install-log')),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
       expect(find.text('Log cài đặt'), findsOneWidget);
       expect(find.text('Installing opencode'), findsNothing);
       await tester.ensureVisible(
@@ -272,7 +278,7 @@ void main() {
       final dot = tester.widget<Icon>(
         find.byKey(ValueKey('status-${server.id}')),
       );
-      expect(dot.color, Colors.green);
+      expect(dot.color, IosColors.statusGreen);
       await tester.tap(find.text(server.name));
       await tester.pumpAndSettle();
       expect(find.text('Chưa có lane nào'), findsOneWidget);

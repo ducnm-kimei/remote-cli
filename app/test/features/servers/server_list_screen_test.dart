@@ -1,8 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
-import 'package:remote_cli/core/connection/connection_status_widgets.dart';
+import 'package:remote_cli/ui/theme/ios_theme.dart';
+import 'package:remote_cli/ui/widgets/status_dot.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
@@ -72,22 +73,20 @@ void main() {
     expect(manager.connectCalls, [testServer().id]);
   });
 
-  testWidgets('overflow menu opens the edit form', (tester) async {
+  testWidgets('swiping right opens the edit form', (tester) async {
     await addServer();
     await pumpTestApp(tester, container);
-    await tester.tap(find.byTooltip('Tuỳ chọn server'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Sửa server'));
+    await tester.drag(find.byType(Dismissible), const Offset(500, 0));
     await tester.pumpAndSettle();
     expect(find.text('Sửa server'), findsOneWidget);
     expect(fieldText(tester, 'server-name'), 'Server thử nghiệm');
   });
 
   for (final entry in {
-    ConnectionStatus.idle: Colors.grey,
-    ConnectionStatus.connecting: Colors.amber,
-    ConnectionStatus.ready: Colors.green,
-    ConnectionStatus.failed: Colors.red,
+    ConnectionStatus.idle: IosColors.secondaryLabel.color,
+    ConnectionStatus.connecting: IosColors.warning,
+    ConnectionStatus.ready: IosColors.statusGreen,
+    ConnectionStatus.failed: IosColors.destructive.color,
   }.entries) {
     testWidgets('list dot reflects ${entry.key.name}', (tester) async {
       await addServer();
@@ -97,8 +96,9 @@ void main() {
       expect(
         tester
             .widget<Icon>(find.byKey(ValueKey('status-${testServer().id}')))
-            .color,
-        entry.value,
+            .color!
+            .toARGB32(),
+        entry.value.toARGB32(),
       );
     });
   }
@@ -150,10 +150,10 @@ void main() {
       );
       await tester.pump();
       final icon = find.byKey(ValueKey('status-${testServer().id}'));
-      expect(tester.widget<Icon>(icon).color, Colors.amber);
-      expect(find.text('⚠️/❓ 2 lane cần chú ý'), findsOneWidget);
+      expect(tester.widget<Icon>(icon).color, IosColors.warning);
+      expect(find.text('2 cần bạn'), findsOneWidget);
       final fade = find.descendant(
-        of: find.byType(ConnectionStatusDot),
+        of: find.byType(StatusDot),
         matching: find.byType(FadeTransition),
       );
       final before = tester.widget<FadeTransition>(fade).opacity.value;
@@ -173,7 +173,7 @@ void main() {
     await addServer();
     await pumpTestApp(tester, container);
     await swipeServer(tester);
-    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.byType(CupertinoActionSheet), findsOneWidget);
     await tester.tap(find.text('Huỷ'));
     await tester.pumpAndSettle();
 
@@ -196,7 +196,7 @@ void main() {
     await addServer();
     await pumpTestApp(tester, container);
     await swipeServer(tester);
-    await tester.tap(find.text('Xoá'));
+    await tester.tap(find.widgetWithText(CupertinoActionSheetAction, 'Xoá'));
     await tester.pumpAndSettle();
 
     expect(find.text('Chưa có server nào — bấm ＋ để thêm'), findsOneWidget);
@@ -215,7 +215,7 @@ void main() {
     await pumpTestApp(tester, container);
     store.failNextDelete = true;
     await swipeServer(tester);
-    await tester.tap(find.text('Xoá'));
+    await tester.tap(find.widgetWithText(CupertinoActionSheetAction, 'Xoá'));
     await tester.pumpAndSettle();
 
     expect(find.text('Server thử nghiệm'), findsOneWidget);
