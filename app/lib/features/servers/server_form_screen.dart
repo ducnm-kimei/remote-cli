@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../core/connection/connection_manager.dart';
 import 'server_profile.dart';
 import 'server_repository.dart';
 
@@ -317,6 +318,17 @@ class _ServerFormScreenState extends ConsumerState<ServerFormScreen> {
                                 onFieldSubmitted: (_) => _save(),
                               ),
                             ],
+                            if (_original?.hostKeyFingerprint != null) ...[
+                              const SizedBox(height: 24),
+                              const Text('Host key đã tin cậy'),
+                              const SizedBox(height: 8),
+                              SelectableText(_original!.hostKeyFingerprint!),
+                              TextButton.icon(
+                                onPressed: _isSaving ? null : _forgetHostKey,
+                                icon: const Icon(Icons.key_off_outlined),
+                                label: const Text('Quên host key'),
+                              ),
+                            ],
                             const SizedBox(height: 24),
                             FilledButton.icon(
                               onPressed: _isSaving ? null : _save,
@@ -343,6 +355,42 @@ class _ServerFormScreenState extends ConsumerState<ServerFormScreen> {
 
   String? _required(String? value, String message) =>
       value == null || value.trim().isEmpty ? message : null;
+
+  Future<void> _forgetHostKey() async {
+    final original = _original;
+    if (original == null || _isSaving) return;
+    setState(() => _isSaving = true);
+    try {
+      final repository = ref.read(serverRepositoryProvider.notifier);
+      final latest = await repository.get(original.id);
+      if (latest == null) throw StateError('Server missing');
+      await ref
+          .read(connectionManagerProvider.notifier)
+          .disconnect(original.id);
+      final updated = latest.withHostKeyFingerprint(null);
+      await repository.save(updated);
+      if (mounted) {
+        setState(() => _original = updated);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Đã quên host key. Lần kết nối tới sẽ yêu cầu xác minh lại.',
+            ),
+          ),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Không thể quên host key. Vui lòng thử lại.'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
 
   Future<void> _save() async {
     if (_isSaving || !_formKey.currentState!.validate()) return;
@@ -377,6 +425,11 @@ class _ServerFormScreenState extends ConsumerState<ServerFormScreen> {
       await ref
           .read(serverRepositoryProvider.notifier)
           .save(profile, secret: secret);
+      if (_isEditing) {
+        await ref
+            .read(connectionManagerProvider.notifier)
+            .disconnect(profile.id);
+      }
       if (mounted) context.go('/');
     } catch (_) {
       if (mounted) {

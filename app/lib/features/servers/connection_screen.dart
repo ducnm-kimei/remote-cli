@@ -1,0 +1,275 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../core/connection/connection_manager.dart';
+import '../../core/ssh/host_key_policy.dart';
+import 'server_repository.dart';
+
+class ConnectionScreen extends ConsumerStatefulWidget {
+  const ConnectionScreen({super.key, required this.serverId});
+
+  final String serverId;
+
+  @override
+  ConsumerState<ConnectionScreen> createState() => _ConnectionScreenState();
+}
+
+class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
+  HostKeyInfo? _shownKey;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final connection = ref.read(connectionManagerProvider)[widget.serverId];
+      if (connection == null || connection.status == ConnectionStatus.idle) {
+        unawaited(
+          ref.read(connectionManagerProvider.notifier).connect(widget.serverId),
+        );
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final connection = ref.watch(
+      connectionManagerProvider.select(
+        (connections) =>
+            connections[widget.serverId] ?? const ServerConnection(),
+      ),
+    );
+    final profiles = ref.watch(serverRepositoryProvider).asData?.value;
+    final profile = profiles
+        ?.where((profile) => profile.id == widget.serverId)
+        .firstOrNull;
+    final hostKey = connection.hostKey;
+    if (hostKey != null && !identical(_shownKey, hostKey)) {
+      _shownKey = hostKey;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_confirmHostKey(hostKey));
+      });
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(profile?.name ?? 'Kết nối server'),
+        leading: IconButton(
+          tooltip: 'Về danh sách server',
+          onPressed: () => context.go('/'),
+          icon: const Icon(Icons.arrow_back),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Sửa server',
+            onPressed: () => context.push(
+              '/servers/${Uri.encodeComponent(widget.serverId)}/edit',
+            ),
+            icon: const Icon(Icons.edit_outlined),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: ListView(
+              padding: const EdgeInsets.all(24),
+              children: [
+                if (profile != null) ...[
+                  Text('${profile.username}@${profile.host}:${profile.port}'),
+                  const SizedBox(height: 16),
+                ],
+                for (final step in _steps.entries)
+                  _ConnectionStep(
+                    status: step.key,
+                    label: step.value,
+                    connection: connection,
+                  ),
+                const SizedBox(height: 16),
+                if (connection.status == ConnectionStatus.ready) ...[
+                  Text(
+                    'opencode ${connection.version} — sẵn sàng',
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                  const SizedBox(height: 8),
+                  SelectableText(
+                    'Cổng local: ${connection.localPort} (127.0.0.1)',
+                  ),
+                  const SizedBox(height: 16),
+                  const Text('Danh sách lane sẽ xuất hiện tại đây.'),
+                ],
+                if (connection.status == ConnectionStatus.idle)
+                  const Text('Chưa kết nối server.'),
+                if (connection.error case final error?) ...[
+                  Text(
+                    error.message,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                  if (error.details?.isNotEmpty == true) ...[
+                    const SizedBox(height: 12),
+                    SelectableText(error.details!),
+                  ],
+                ],
+                const SizedBox(height: 24),
+                if (!connection.isBusy &&
+                    connection.status != ConnectionStatus.ready)
+                  FilledButton.icon(
+                    onPressed: () => ref
+                        .read(connectionManagerProvider.notifier)
+                        .connect(widget.serverId),
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Thử lại'),
+                  ),
+                if (connection.status != ConnectionStatus.idle) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: () => ref
+                        .read(connectionManagerProvider.notifier)
+                        .disconnect(widget.serverId),
+                    icon: const Icon(Icons.link_off),
+                    label: const Text('Ngắt kết nối'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmHostKey(HostKeyInfo key) async {
+    if (!identical(
+      ref.read(connectionManagerProvider)[widget.serverId]?.hostKey,
+      key,
+    )) {
+      return;
+    }
+    final accepted = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => Consumer(
+        builder: (context, ref, child) {
+          ref.listen(
+            connectionManagerProvider.select(
+              (connections) => connections[widget.serverId]?.hostKey,
+            ),
+            (_, next) {
+              if (!identical(next, key) &&
+                  context.mounted &&
+                  ModalRoute.of(context)?.isCurrent == true) {
+                Navigator.pop(context, false);
+              }
+            },
+          );
+          return AlertDialog(
+            title: const Text('Tin cậy host key?'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Host: ${key.host}:${key.port}'),
+                  Text('Loại key: ${key.keyType}'),
+                  const SizedBox(height: 12),
+                  SelectableText(key.fingerprint),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Chỉ tiếp tục nếu fingerprint này đúng với server của bạn.',
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Huỷ'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Tin cậy & kết nối'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (!mounted) return;
+    ref
+        .read(connectionManagerProvider.notifier)
+        .answerHostKey(widget.serverId, key, accepted == true);
+  }
+}
+
+const _steps = {
+  ConnectionStatus.connecting: 'Kết nối SSH',
+  ConnectionStatus.verifyingHostKey: 'Xác minh host key',
+  ConnectionStatus.locatingOpencode: 'Tìm opencode',
+  ConnectionStatus.startingServer: 'Chuẩn bị server opencode',
+  ConnectionStatus.openingTunnel: 'Mở tunnel và kiểm tra health',
+};
+
+class _ConnectionStep extends StatelessWidget {
+  const _ConnectionStep({
+    required this.status,
+    required this.label,
+    required this.connection,
+  });
+
+  final ConnectionStatus status;
+  final String label;
+  final ServerConnection connection;
+
+  @override
+  Widget build(BuildContext context) {
+    var active = connection.status == ConnectionStatus.failed
+        ? connection.failedAt ?? ConnectionStatus.connecting
+        : connection.status;
+    if (connection.status == ConnectionStatus.failed &&
+        active == ConnectionStatus.ready) {
+      active = ConnectionStatus.openingTunnel;
+    }
+    final failed =
+        connection.status == ConnectionStatus.failed && active == status;
+    final complete = active.index > status.index;
+    final running = connection.isBusy && active == status;
+    return ListTile(
+      key: ValueKey('step-${status.name}'),
+      contentPadding: EdgeInsets.zero,
+      leading: running
+          ? const SizedBox.square(
+              dimension: 24,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(
+              failed
+                  ? Icons.error_outline
+                  : complete
+                  ? Icons.check_circle
+                  : Icons.radio_button_unchecked,
+              color: failed
+                  ? Theme.of(context).colorScheme.error
+                  : complete
+                  ? Colors.green
+                  : Colors.grey,
+            ),
+      title: Text(label),
+      subtitle: Text(
+        failed
+            ? 'Lỗi'
+            : running
+            ? 'Đang chạy…'
+            : complete
+            ? 'Xong'
+            : 'Đang chờ',
+      ),
+    );
+  }
+}

@@ -1,0 +1,36 @@
+import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/ssh/host_key_policy.dart';
+
+class FakeConnectionManager extends ConnectionManager {
+  FakeConnectionManager([this.initial = const {}]);
+
+  final Map<String, ServerConnection> initial;
+  final connectCalls = <String>[];
+  final disconnectCalls = <String>[];
+  final answers = <bool>[];
+
+  @override
+  Map<String, ServerConnection> build() => initial;
+
+  void emit(String id, ServerConnection connection) =>
+      state = {...state, id: connection};
+
+  @override
+  Future<void> connect(String serverId) async => connectCalls.add(serverId);
+
+  @override
+  Future<void> disconnect(String serverId) async {
+    disconnectCalls.add(serverId);
+    emit(serverId, const ServerConnection());
+  }
+
+  @override
+  void answerHostKey(String serverId, HostKeyInfo key, bool accepted) {
+    if (!identical(state[serverId]?.hostKey, key)) return;
+    answers.add(accepted);
+    emit(
+      serverId,
+      const ServerConnection(status: ConnectionStatus.verifyingHostKey),
+    );
+  }
+}

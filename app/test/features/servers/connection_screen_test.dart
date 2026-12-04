@@ -1,0 +1,244 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/connection/connection_failure.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/ssh/host_key_policy.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/servers/connection_screen.dart';
+import 'package:remote_cli/features/servers/server_repository.dart';
+
+import '../../support/fake_connection_manager.dart';
+import '../../support/fake_secure_store.dart';
+import '../../support/fake_ssh.dart';
+import '../../support/server_fixtures.dart';
+import '../../support/widget_helpers.dart';
+
+void main() {
+  late ProviderContainer container;
+  late FakeConnectionManager manager;
+  final server = testServer();
+
+  setUp(() async {
+    manager = FakeConnectionManager();
+    container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        connectionManagerProvider.overrideWith(() => manager),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(server, secret: testPasswordSecret);
+    container.read(connectionManagerProvider);
+  });
+
+  Future<void> showScreen(WidgetTester tester) =>
+      pumpTestApp(tester, container, location: '/servers/${server.id}');
+
+  testWidgets(
+    'starts on entry; idle and ready expose actions and tunnel details',
+    (tester) async {
+      await showScreen(tester);
+      expect(manager.connectCalls, [server.id]);
+      expect(find.text('Chưa kết nối server.'), findsOneWidget);
+      await tester.tap(find.text('Thử lại'));
+      expect(manager.connectCalls, hasLength(2));
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.ready,
+          version: '1.19.6',
+          localPort: 54321,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('opencode 1.19.6 — sẵn sàng'), findsOneWidget);
+      expect(find.text('Cổng local: 54321 (127.0.0.1)'), findsOneWidget);
+      expect(find.byIcon(Icons.check_circle), findsNWidgets(5));
+      expect(find.text('Thử lại'), findsNothing);
+      await tester.tap(find.text('Ngắt kết nối'));
+      await tester.pumpAndSettle();
+      expect(manager.disconnectCalls, [server.id]);
+      expect(find.text('Chưa kết nối server.'), findsOneWidget);
+    },
+  );
+
+  for (final status in [
+    ConnectionStatus.connecting,
+    ConnectionStatus.verifyingHostKey,
+    ConnectionStatus.locatingOpencode,
+    ConnectionStatus.startingServer,
+    ConnectionStatus.openingTunnel,
+  ]) {
+    testWidgets(
+      'renders current step ${status.name} with completed preceding steps',
+      (tester) async {
+        manager.emit(server.id, ServerConnection(status: status));
+        // Animated progress indicators intentionally never settle.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(home: ConnectionScreen(serverId: server.id)),
+          ),
+        );
+        await tester.pump();
+        final step = find.byKey(ValueKey('step-${status.name}'));
+        expect(
+          find.descendant(
+            of: step,
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.byIcon(Icons.check_circle),
+          findsNWidgets(status.index - 1),
+        );
+        expect(find.text('Thử lại'), findsNothing);
+        expect(find.text('Ngắt kết nối'), findsOneWidget);
+      },
+    );
+  }
+
+  for (final failure in [
+    const ConnectionFailure(
+      ConnectionErrorCode.authenticationFailed,
+      'Sai tên người dùng hoặc mật khẩu SSH.',
+    ),
+    const ConnectionFailure(
+      ConnectionErrorCode.hostUnreachable,
+      'Không tới được host SSH. Kiểm tra host, cổng và kết nối mạng.',
+    ),
+    const ConnectionFailure(
+      ConnectionErrorCode.hostKeyChanged,
+      'Host key đã thay đổi.',
+      details:
+          'Fingerprint cũ: $testFingerprint\nFingerprint mới: $otherFingerprint',
+    ),
+    const ConnectionFailure(
+      ConnectionErrorCode.opencodeMissing,
+      'Server chưa cài opencode.',
+    ),
+    const ConnectionFailure(
+      ConnectionErrorCode.serverStartFailed,
+      'Server opencode không khởi động được trong 15 giây.',
+      details: 'log khởi động',
+    ),
+  ]) {
+    testWidgets('renders Vietnamese error ${failure.code.name} with retry', (
+      tester,
+    ) async {
+      manager.emit(
+        server.id,
+        ServerConnection(
+          status: ConnectionStatus.failed,
+          failedAt: ConnectionStatus.locatingOpencode,
+          error: failure,
+        ),
+      );
+      await showScreen(tester);
+      expect(find.text(failure.message), findsOneWidget);
+      if (failure.details != null) {
+        expect(find.text(failure.details!), findsOneWidget);
+      }
+      expect(find.byIcon(Icons.error_outline), findsOneWidget);
+      expect(find.text('Thử lại'), findsOneWidget);
+      expect(manager.connectCalls, isEmpty);
+    });
+  }
+
+  for (final accepted in [true, false]) {
+    testWidgets(
+      'TOFU dialog displays host, key type and fingerprint; consent=$accepted',
+      (tester) async {
+        await showScreen(tester);
+        manager.emit(
+          server.id,
+          const ServerConnection(
+            status: ConnectionStatus.verifyingHostKey,
+            hostKey: HostKeyInfo(
+              host: 'test.example.com',
+              port: 22,
+              keyType: 'ssh-ed25519',
+              fingerprint: testFingerprint,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Host: test.example.com:22'), findsOneWidget);
+        expect(find.text('Loại key: ssh-ed25519'), findsOneWidget);
+        expect(find.text(testFingerprint), findsOneWidget);
+        await tester.tap(find.text(accepted ? 'Tin cậy & kết nối' : 'Huỷ'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(manager.answers, [accepted]);
+      },
+    );
+  }
+
+  testWidgets(
+    'a failed or cancelled pending handshake dismisses the stale TOFU dialog',
+    (tester) async {
+      await showScreen(tester);
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.verifyingHostKey,
+          hostKey: HostKeyInfo(
+            host: 'test.example.com',
+            port: 22,
+            keyType: 'ssh-ed25519',
+            fingerprint: testFingerprint,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(AlertDialog), findsOneWidget);
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.failed,
+          failedAt: ConnectionStatus.verifyingHostKey,
+          error: ConnectionFailure(
+            ConnectionErrorCode.connectionLost,
+            'Mất kết nối SSH.',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Mất kết nối SSH.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'returning to list retains ready connection and shows status dot',
+    (tester) async {
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.ready,
+          version: '1.19.6',
+          localPort: 12345,
+        ),
+      );
+      await showScreen(tester);
+      await tester.tap(find.byTooltip('Về danh sách server'));
+      await tester.pumpAndSettle();
+      expect(manager.disconnectCalls, isEmpty);
+      final dot = tester.widget<Icon>(
+        find.byKey(ValueKey('status-${server.id}')),
+      );
+      expect(dot.color, Colors.green);
+      await tester.tap(find.text(server.name));
+      await tester.pumpAndSettle();
+      expect(find.text('opencode 1.19.6 — sẵn sàng'), findsOneWidget);
+      expect(manager.connectCalls, isEmpty);
+    },
+  );
+}

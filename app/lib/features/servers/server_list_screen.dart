@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/connection/connection_manager.dart';
 import 'server_profile.dart';
 import 'server_repository.dart';
 
@@ -11,6 +12,7 @@ class ServerListScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final servers = ref.watch(serverRepositoryProvider);
+    final connections = ref.watch(connectionManagerProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -75,6 +77,9 @@ class ServerListScreen extends ConsumerWidget {
                           const Divider(height: 1),
                       itemBuilder: (context, index) {
                         final profile = profiles[index];
+                        final status =
+                            connections[profile.id]?.status ??
+                            ConnectionStatus.idle;
                         return Dismissible(
                           key: ValueKey(profile.id),
                           direction: DismissDirection.endToStart,
@@ -97,7 +102,23 @@ class ServerListScreen extends ConsumerWidget {
                           confirmDismiss: (_) =>
                               _confirmDelete(context, ref, profile),
                           child: ListTile(
-                            leading: const Icon(Icons.dns_outlined),
+                            leading: Icon(
+                              Icons.circle,
+                              key: ValueKey('status-${profile.id}'),
+                              semanticLabel: switch (status) {
+                                ConnectionStatus.idle => 'Chưa kết nối',
+                                ConnectionStatus.ready => 'Sẵn sàng',
+                                ConnectionStatus.failed => 'Lỗi kết nối',
+                                _ => 'Đang kết nối',
+                              },
+                              size: 14,
+                              color: switch (status) {
+                                ConnectionStatus.idle => Colors.grey,
+                                ConnectionStatus.ready => Colors.green,
+                                ConnectionStatus.failed => Colors.red,
+                                _ => Colors.amber,
+                              },
+                            ),
                             title: Text(
                               profile.name,
                               maxLines: 1,
@@ -108,9 +129,21 @@ class ServerListScreen extends ConsumerWidget {
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            trailing: const Icon(Icons.chevron_right),
+                            trailing: PopupMenuButton<String>(
+                              tooltip: 'Tuỳ chọn server',
+                              icon: const Icon(Icons.more_horiz),
+                              itemBuilder: (context) => const [
+                                PopupMenuItem(
+                                  value: 'edit',
+                                  child: Text('Sửa server'),
+                                ),
+                              ],
+                              onSelected: (_) => context.push(
+                                '/servers/${Uri.encodeComponent(profile.id)}/edit',
+                              ),
+                            ),
                             onTap: () => context.push(
-                              '/servers/${Uri.encodeComponent(profile.id)}/edit',
+                              '/servers/${Uri.encodeComponent(profile.id)}',
                             ),
                           ),
                         );
@@ -153,6 +186,7 @@ class ServerListScreen extends ConsumerWidget {
     if (confirmed != true || !context.mounted) return false;
     try {
       await ref.read(serverRepositoryProvider.notifier).delete(profile.id);
+      await ref.read(connectionManagerProvider.notifier).disconnect(profile.id);
     } catch (_) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

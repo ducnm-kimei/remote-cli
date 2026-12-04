@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import 'features/servers/server_form_screen.dart';
 import 'features/servers/server_list_screen.dart';
+import 'features/servers/connection_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final router = GoRouter(
@@ -19,6 +20,13 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: 'servers/:id/edit',
             builder: (context, state) => ServerFormScreen(
+              key: ValueKey(state.pathParameters['id']),
+              serverId: state.pathParameters['id']!,
+            ),
+          ),
+          GoRoute(
+            path: 'servers/:id',
+            builder: (context, state) => ConnectionScreen(
               key: ValueKey(state.pathParameters['id']),
               serverId: state.pathParameters['id']!,
             ),
