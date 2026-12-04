@@ -1,0 +1,168 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import 'server_profile.dart';
+import 'server_repository.dart';
+
+class ServerListScreen extends ConsumerWidget {
+  const ServerListScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final servers = ref.watch(serverRepositoryProvider);
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Servers'),
+        actions: [
+          IconButton(
+            tooltip: 'Thêm server',
+            onPressed: () => context.push('/servers/new'),
+            icon: const Icon(Icons.add),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: servers.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (error, stackTrace) => Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('Không thể tải danh sách server.'),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: () => ref.invalidate(serverRepositoryProvider),
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Thử lại'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          data: (profiles) => profiles.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.dns_outlined,
+                          size: 56,
+                          color: Theme.of(context).colorScheme.primary,
+                        ),
+                        const SizedBox(height: 16),
+                        const Text(
+                          'Chưa có server nào — bấm ＋ để thêm',
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 840),
+                    child: ListView.separated(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      itemCount: profiles.length,
+                      separatorBuilder: (context, index) =>
+                          const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final profile = profiles[index];
+                        return Dismissible(
+                          key: ValueKey(profile.id),
+                          direction: DismissDirection.endToStart,
+                          background: ColoredBox(
+                            color: Theme.of(context).colorScheme.errorContainer,
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Icon(
+                                  Icons.delete_outline,
+                                  semanticLabel: 'Xoá server',
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onErrorContainer,
+                                ),
+                              ),
+                            ),
+                          ),
+                          confirmDismiss: (_) =>
+                              _confirmDelete(context, ref, profile),
+                          child: ListTile(
+                            leading: const Icon(Icons.dns_outlined),
+                            title: Text(
+                              profile.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              '${profile.username}@${profile.host}:${profile.port}',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => context.push(
+                              '/servers/${Uri.encodeComponent(profile.id)}/edit',
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+
+  Future<bool> _confirmDelete(
+    BuildContext context,
+    WidgetRef ref,
+    ServerProfile profile,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Xoá server?'),
+        content: Text('Xoá “${profile.name}” và thông tin xác thực đã lưu?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Huỷ'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Xoá'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !context.mounted) return false;
+    try {
+      await ref.read(serverRepositoryProvider.notifier).delete(profile.id);
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Không thể xoá server. Vui lòng thử lại.'),
+          ),
+        );
+      }
+    }
+    // Repository state removes the row after persistence succeeds.
+    return false;
+  }
+}
