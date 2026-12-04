@@ -107,6 +107,11 @@ App xuống nền → BackgroundKeeper giữ process sống (iOS: định vị n
 - Notification action iOS: "Cho phép" / "Từ chối" cho `permission.asked` → gọi API ngay khi app đang sống.
 - Cài đặt bật/tắt từng loại thông báo, theo server.
 
+### 4.5b Push từ xa — hoãn (quyết định 2026-12-04)
+- Người dùng **chưa có tài khoản Apple Developer** → iOS không cho push từ xa (APNs). MVP chỉ dùng thông báo trên máy + giữ app sống bằng định vị (4.5).
+- Khi có tài khoản: dùng **OneSignal** thay Firebase (đã đánh giá): server chỉ giữ REST API key của 1 app; plugin `remote-notify` gọi `POST /notifications` với `include_aliases.external_id` + `buttons`; app dùng `onesignal_flutter` 5.x (`OneSignal.login`, `addClickListener` → `actionId`). Miễn phí ≤ 1.000 MAU. Plugin chỉ gửi khi app không còn kết nối, chống trùng theo id sự kiện; nội dung push chỉ là tóm tắt ngắn.
+- Hệ quả của việc ký app bằng Apple ID miễn phí (Personal Team): app **hết hạn sau 7 ngày**, phải build/cài lại từ Xcode; tối đa 3 app tự ký trên một máy; không có capability Push Notifications. Định vị nền + thông báo trên máy vẫn dùng được.
+
 ### 4.6 Kết nối lại
 - SSH keepalive 15s; phát hiện mất kết nối → backoff 1s, 2s, 5s, 10s, 30s (tối đa).
 - Nghe thay đổi mạng (Wi-Fi ↔ 4G) → reconnect ngay.
@@ -176,7 +181,7 @@ remote-cli/
 | **3. Chat** | Lịch sử, gửi prompt, stream delta, thẻ tool, permission, question, abort, chọn model/agent, markdown/code | Hoàn tất một tác vụ code thật chỉ bằng app |
 | **4. Thông báo & nền** | Local notification, deep link, action Cho phép/Từ chối, giữ nền bằng định vị (iOS) / foreground service (Android), chống spam | Khoá máy 30 phút, agent làm xong → nhận thông báo, bấm vào đúng lane |
 | **5. Ổn định** | Reconnect + bù sự kiện, đổi mạng, nhiều server, layout iPad split view, cache offline | Tắt Wi-Fi giữa chừng → app tự nối lại, không mất trạng thái |
-| **6. (Sau MVP)** | Push APNs qua plugin opencode, xem file/diff nâng cao, gửi ảnh, nhập giọng nói | — |
+| **6. (Sau MVP, cần Apple Developer)** | Push từ xa qua plugin opencode + OneSignal (xem 4.5b), xem file/diff nâng cao, gửi ảnh, nhập giọng nói | — |
 
 Ước tính khi agent viết code:
 - Giai đoạn 0–3: khoảng vài giờ, test hoàn toàn trên Mac này + iOS Simulator, không cần người dùng ngồi cạnh.
