@@ -83,7 +83,11 @@ class LanesController extends Notifier<LaneState> {
     final connectionSubscription = ref.container.listen(
       laneClientProvider(serverId),
       (_, client) {
-        if (ref.mounted) _setClient(client);
+        // A connection change can be flushed while a badge/list provider is
+        // rebuilding. Defer lane writes until that dependency read finishes.
+        scheduleMicrotask(() {
+          if (ref.mounted) _setClient(ref.read(laneClientProvider(serverId)));
+        });
       },
     );
     ref.onDispose(() {
@@ -201,7 +205,10 @@ class LanesController extends Notifier<LaneState> {
             snapshot = apply(snapshot, event);
           }
           final beforeSnapshot = state;
-          state = snapshot.copyWith(reconnecting: state.reconnecting);
+          state = snapshot.copyWith(
+            hasSnapshot: true,
+            reconnecting: state.reconnecting,
+          );
           if (_hasSnapshot) {
             for (final event in reconnectSnapshotDiff(beforeSnapshot, state)) {
               _transitions.add(
@@ -322,7 +329,7 @@ class LanesController extends Notifier<LaneState> {
         OpencodeEvent(
           type: 'session.created',
           directory: directory,
-          properties: {'info': session.toJson()},
+          properties: {'sessionID': session.id, 'info': session.toJson()},
           receivedAt: DateTime.now().toUtc(),
         ),
       );

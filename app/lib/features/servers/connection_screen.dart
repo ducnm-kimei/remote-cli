@@ -1,14 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/connection/connection_failure.dart';
-import '../../core/ssh/host_key_policy.dart';
-import '../lanes/lanes_screen.dart';
 import 'server_repository.dart';
 
 class ConnectionScreen extends ConsumerStatefulWidget {
@@ -16,18 +15,21 @@ class ConnectionScreen extends ConsumerStatefulWidget {
     super.key,
     required this.serverId,
     this.selectedSessionId,
+    this.autoLeaveOnReady = true,
+    this.autoFocusInput = false,
   });
 
   final String serverId;
   final String? selectedSessionId;
+  final bool autoLeaveOnReady;
+  final bool autoFocusInput;
 
   @override
   ConsumerState<ConnectionScreen> createState() => _ConnectionScreenState();
 }
 
 class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
-  HostKeyInfo? _shownKey;
-
+  bool _leaving = false;
   @override
   void initState() {
     super.initState();
@@ -38,12 +40,27 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
         unawaited(
           ref.read(connectionManagerProvider.notifier).connect(widget.serverId),
         );
+      } else if (connection.status == ConnectionStatus.ready &&
+          widget.autoLeaveOnReady) {
+        _leaveForChat();
       }
     });
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(
+      connectionManagerProvider.select(
+        (connections) => connections[widget.serverId]?.status,
+      ),
+      (_, status) {
+        if (status == ConnectionStatus.ready && widget.autoLeaveOnReady) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _leaveForChat();
+          });
+        }
+      },
+    );
     final connection = ref.watch(
       connectionManagerProvider.select(
         (connections) =>
@@ -54,20 +71,14 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
     final profile = profiles
         ?.where((profile) => profile.id == widget.serverId)
         .firstOrNull;
-    final hostKey = connection.hostKey;
-    if (hostKey != null && !identical(_shownKey, hostKey)) {
-      _shownKey = hostKey;
+    if (connection.status == ConnectionStatus.ready &&
+        widget.autoLeaveOnReady) {
+      // A root host-key dialog can pause this route's provider listener. A fast
+      // handshake may reach ready before that dialog finishes closing.
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_confirmHostKey(hostKey));
+        if (mounted) _leaveForChat();
       });
-    }
-
-    if (connection.status == ConnectionStatus.ready ||
-        connection.status == ConnectionStatus.reconnecting) {
-      return LanesScreen(
-        serverId: widget.serverId,
-        selectedSessionId: widget.selectedSessionId,
-      );
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
     return Scaffold(
@@ -125,10 +136,40 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                       color: Theme.of(context).colorScheme.error,
                     ),
                   ),
-                  if (error.details?.isNotEmpty == true) ...[
-                    const SizedBox(height: 12),
-                    SelectableText(error.details!),
-                  ],
+                  const SizedBox(height: 8),
+                  ExpansionTile(
+                    key: const ValueKey('connection-error-details'),
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('Chi tiết'),
+                    children: [
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: SelectableText(
+                          error.detail?.isNotEmpty == true
+                              ? error.detail!
+                              : '${error.code.name}: ${error.message}',
+                          key: const ValueKey('connection-error-detail-text'),
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(fontFamily: 'monospace'),
+                        ),
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          key: const ValueKey('copy-connection-error-detail'),
+                          onPressed: () => Clipboard.setData(
+                            ClipboardData(
+                              text: error.detail?.isNotEmpty == true
+                                  ? error.detail!
+                                  : '${error.code.name}: ${error.message}',
+                            ),
+                          ),
+                          icon: const Icon(Icons.copy),
+                          label: const Text('Sao chép'),
+                        ),
+                      ),
+                    ],
+                  ),
                 ],
                 if (connection.error?.code ==
                         ConnectionErrorCode.opencodeMissing ||
@@ -229,6 +270,21 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
     );
   }
 
+  void _leaveForChat() {
+    if (!mounted || _leaving) return;
+    _leaving = true;
+    final server = Uri.encodeComponent(widget.serverId);
+    final selected = widget.selectedSessionId;
+    if (selected == null) {
+      context.go('/chat?serverId=$server');
+    } else {
+      context.go(
+        '/chat/session/$server/${Uri.encodeComponent(selected)}'
+        '${widget.autoFocusInput ? '?focus=1' : ''}',
+      );
+    }
+  }
+
   Future<void> _installOpencode() async {
     try {
       await ref
@@ -237,68 +293,6 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
     } catch (_) {
       // The connection state displays the failure message and the last log lines.
     }
-  }
-
-  Future<void> _confirmHostKey(HostKeyInfo key) async {
-    if (!identical(
-      ref.read(connectionManagerProvider)[widget.serverId]?.hostKey,
-      key,
-    )) {
-      return;
-    }
-    final accepted = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => Consumer(
-        builder: (context, ref, child) {
-          ref.listen(
-            connectionManagerProvider.select(
-              (connections) => connections[widget.serverId]?.hostKey,
-            ),
-            (_, next) {
-              if (!identical(next, key) &&
-                  context.mounted &&
-                  ModalRoute.of(context)?.isCurrent == true) {
-                Navigator.pop(context, false);
-              }
-            },
-          );
-          return AlertDialog(
-            title: const Text('Tin cậy host key?'),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Host: ${key.host}:${key.port}'),
-                  Text('Loại key: ${key.keyType}'),
-                  const SizedBox(height: 12),
-                  SelectableText(key.fingerprint),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'Chỉ tiếp tục nếu fingerprint này đúng với server của bạn.',
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: const Text('Huỷ'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: const Text('Tin cậy & kết nối'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    if (!mounted) return;
-    ref
-        .read(connectionManagerProvider.notifier)
-        .answerHostKey(widget.serverId, key, accepted == true);
   }
 }
 

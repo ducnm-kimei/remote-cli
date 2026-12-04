@@ -1,12 +1,16 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/todo.dart';
+import 'package:remote_cli/core/opencode/opencode_event.dart';
+import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
+import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
 
@@ -14,6 +18,7 @@ import '../../support/fake_chat.dart';
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
+import '../../support/fake_ssh.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
 
@@ -21,8 +26,15 @@ void main() {
   late ProviderContainer container;
   late FakeChatClient mac;
   late FakeChatClient vps;
+  late FakeConnectionManager manager;
+  late Map<String, FakeSseClient> streams;
 
-  Future<void> show(WidgetTester tester, {String location = '/chat'}) async {
+  Future<void> show(
+    WidgetTester tester, {
+    String location = '/chat',
+    bool emptyMacSessions = false,
+    bool singleWaitingMac = false,
+  }) async {
     mac = FakeChatClient()
       ..projectList = [
         OpencodeProject(id: 'backend', worktree: '/workspace/backend'),
@@ -54,6 +66,29 @@ void main() {
       }
       ..questions = [const PendingRequest(id: 'que_1', sessionId: 'question')]
       ..statuses = {'running': const OpencodeSessionStatus(type: 'busy')};
+    if (emptyMacSessions) {
+      mac.sessionLists = {
+        for (final project in mac.projectList) project.worktree: [],
+      };
+      mac.questions = [];
+      mac.statuses = {};
+    } else if (singleWaitingMac) {
+      mac.sessionLists = {
+        '/workspace/backend': [
+          const OpencodeSession(
+            id: 'question',
+            projectId: 'backend',
+            directory: '/workspace/backend',
+            title: 'Cần trả lời',
+          ),
+        ],
+        '/workspace/web': [],
+      };
+      mac.questions = [
+        const PendingRequest(id: 'que_1', sessionId: 'question'),
+      ];
+      mac.statuses = {};
+    }
     vps = FakeChatClient()
       ..projectList = [OpencodeProject(id: 'api', worktree: '/srv/api')]
       ..sessionLists = {
@@ -68,18 +103,22 @@ void main() {
       };
     final a = testServer(id: 'mac', name: 'Mac mini');
     final b = testServer(id: 'vps', name: 'vps-prod');
-    final manager =
+    manager =
         FakeConnectionManager({
             a.id: const ServerConnection(status: ConnectionStatus.ready),
             b.id: const ServerConnection(status: ConnectionStatus.ready),
           })
           ..clients[a.id] = mac
           ..clients[b.id] = vps;
+    streams = {};
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
-        sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
+        sseClientFactoryProvider.overrideWithValue((uri) {
+          final id = streams.containsKey('mac') ? 'vps' : 'mac';
+          return streams[id] = FakeSseClient(uri);
+        }),
       ],
     );
     addTearDown(container.dispose);
@@ -108,7 +147,11 @@ void main() {
       OpencodeTodo(content: 'Viết model', status: TodoStatus.completed),
       OpencodeTodo(content: 'Viết test', status: TodoStatus.inProgress),
     ];
-    await container.read(lanesControllerProvider('mac').notifier).refresh();
+    final refreshing = container
+        .read(lanesControllerProvider('mac').notifier)
+        .refresh();
+    await tester.pump();
+    await refreshing;
     await tester.pumpAndSettle();
     expect(find.text('2/2 · Viết test'), findsOneWidget);
   });
@@ -152,6 +195,174 @@ void main() {
   );
 
   testWidgets(
+    'empty server waits for explicit Session mới and focuses created chat',
+    (tester) async {
+      await show(
+        tester,
+        location: '/chat?serverId=mac',
+        emptyMacSessions: true,
+      );
+      await tester.pumpAndSettle();
+
+      expect(mac.sessionPostRequests, isEmpty);
+      expect(find.text('Chưa có session nào'), findsOneWidget);
+      expect(find.byType(ChatScreen), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('new-session-primary')));
+      await tester.pumpAndSettle(
+        const Duration(milliseconds: 100),
+        EnginePhase.sendSemanticsUpdate,
+        const Duration(seconds: 5),
+      );
+      await tester.tap(find.text('Tạo'));
+      await tester.pumpAndSettle(
+        const Duration(milliseconds: 100),
+        EnginePhase.sendSemanticsUpdate,
+        const Duration(seconds: 5),
+      );
+      expect(mac.sessionPostRequests, [
+        (
+          method: 'POST',
+          path: '/session',
+          directory: '/workspace/backend',
+          title: null,
+        ),
+      ]);
+      expect(mac.prompts, isEmpty);
+      expect(
+        container.read(visibleLanesProvider('mac')).lanes,
+        contains('ses_created'),
+      );
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri.path,
+        '/chat/session/mac/ses_created',
+      );
+      expect(find.byType(ChatScreen), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('chat-input')))
+            .focusNode!
+            .hasFocus,
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets('a single waiting session stays in the filtered list', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac', singleWaitingMac: true);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ChatScreen), findsNothing);
+    expect(find.text('Cần trả lời'), findsOneWidget);
+    expect(
+      container.read(routerProvider).routeInformationProvider.value.uri.path,
+      '/chat',
+    );
+    expect(mac.creations, isEmpty);
+  });
+
+  testWidgets(
+    'summary counts snapshot and SSE, excluding archived, child and temporary sessions',
+    (tester) async {
+      await show(tester, location: '/chat?serverId=mac');
+      expect(
+        find.text('● Đã kết nối · 3 session · 1 đang chạy · 1 chờ bạn'),
+        findsOneWidget,
+      );
+      expect(find.text('Mac mini · 3'), findsOneWidget);
+      final stream = streams['mac']!;
+      void event(String type, Map<String, dynamic> properties) => stream.emit(
+        OpencodeEvent(
+          type: type,
+          directory: '/workspace/backend',
+          properties: properties,
+        ),
+      );
+      event('session.status', {
+        'sessionID': 'idle',
+        'status': {'type': 'busy'},
+      });
+      event('permission.asked', {'id': 'per_idle', 'sessionID': 'idle'});
+      await tester.pump();
+      expect(
+        find.text('● Đã kết nối · 3 session · 2 đang chạy · 2 chờ bạn'),
+        findsOneWidget,
+      );
+      for (final info in [
+        {'id': 'child', 'parentID': 'question'},
+        {
+          'id': 'archived',
+          'time': {'archived': 10},
+        },
+        {'id': 'temporary'},
+      ]) {
+        event('session.created', {
+          'info': {
+            'directory': '/workspace/backend',
+            'projectID': 'backend',
+            'title': 'Hidden',
+            ...info,
+          },
+        });
+      }
+      container
+          .read(ephemeralSessionRegistryProvider('mac'))
+          .register('temporary');
+      await container.read(sessionPreferencesProvider.notifier).setFlags((
+        serverId: 'mac',
+        sessionId: 'running',
+      ), archived: true);
+      await tester.pump();
+      expect(
+        find.text('● Đã kết nối · 2 session · 1 đang chạy · 2 chờ bạn'),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('session-search')),
+        'không có',
+      );
+      await tester.pump();
+      expect(
+        find.text('● Đã kết nối · 2 session · 1 đang chạy · 2 chờ bạn'),
+        findsOneWidget,
+      );
+      manager.emit('mac', const ServerConnection());
+      await tester.pump();
+      expect(find.text('○ Chưa kết nối — Kết nối'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('session-summary-mac')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byKey(const ValueKey('step-connecting')), findsOneWidget);
+      expect(manager.connectCalls, ['mac']);
+    },
+  );
+
+  testWidgets('new session defaults to the most recently used project', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    await container
+        .read(recentProjectProvider.notifier)
+        .remember('mac', '/workspace/web');
+    await tester.tap(find.byKey(const ValueKey('new-session-primary')));
+    await tester.pumpAndSettle(
+      const Duration(milliseconds: 100),
+      EnginePhase.sendSemanticsUpdate,
+      const Duration(seconds: 5),
+    );
+    await tester.tap(find.text('Tạo'));
+    await tester.pumpAndSettle(
+      const Duration(milliseconds: 100),
+      EnginePhase.sendSemanticsUpdate,
+      const Duration(seconds: 5),
+    );
+    expect(mac.creations.single.directory, '/workspace/web');
+    expect(mac.prompts, isEmpty);
+    expect(find.byType(ChatScreen), findsOneWidget);
+  });
+
+  testWidgets(
     'rename and archive use PATCH; unsupported archive is hidden locally',
     (tester) async {
       await show(tester, location: '/chat?serverId=mac');
@@ -185,6 +396,30 @@ void main() {
       expect(find.text('Tên mới'), findsOneWidget);
     },
   );
+
+  testWidgets('new session falls back to SSH home when no project exists', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac', emptyMacSessions: true);
+    mac.projectList = [];
+    manager.sshConnections['mac'] = FakeSshConnection()
+      ..execHandler = (command) {
+        expect(command, r'printf %s "$HOME"');
+        return execOutput('/home/ssh-user');
+      };
+    await tester.tap(find.byKey(const ValueKey('new-session-primary')));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(find.text('/home/ssh-user'), findsOneWidget);
+    await tester.tap(find.text('Tạo'));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(mac.creations.single.directory, '/home/ssh-user');
+    expect(mac.prompts, isEmpty);
+    expect(find.byType(ChatScreen), findsOneWidget);
+  });
 
   testWidgets(
     'supported archive uses PATCH and exposes pinned and bulk actions',
@@ -279,7 +514,7 @@ void main() {
       expect(find.text('Default title'), findsOneWidget);
       expect(
         container.read(routerProvider).routeInformationProvider.value.uri.path,
-        '/servers/vps/lanes/ses_created',
+        '/chat/session/vps/ses_created',
       );
     },
   );

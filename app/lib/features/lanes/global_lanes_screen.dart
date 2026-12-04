@@ -11,6 +11,7 @@ import 'package:flutter/material.dart'
         ScaffoldMessenger,
         SnackBar;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/chat_models.dart';
@@ -75,9 +76,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   void initState() {
     super.initState();
     _filter = widget.initialServerId;
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _connectFilteredServer(),
-    );
   }
 
   @override
@@ -85,9 +83,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.initialServerId != widget.initialServerId) {
       _filter = widget.initialServerId;
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _connectFilteredServer(),
-      );
     }
   }
 
@@ -113,10 +108,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final servers = <_ServerLanes>[];
     for (final id in serverIds) {
       final connection = connections[id] ?? const ServerConnection();
-      if (connection.status != ConnectionStatus.ready &&
-          connection.status != ConnectionStatus.reconnecting) {
-        continue;
-      }
       final profile = profiles.where((item) => item.id == id).firstOrNull;
       if (profile == null) continue;
       servers.add(
@@ -130,6 +121,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final selectedFilter = servers.any((server) => server.profile.id == _filter)
         ? _filter
         : null;
+    final canCreate = servers.any(
+      (server) =>
+          (selectedFilter == null || selectedFilter == server.profile.id) &&
+          server.connection.status == ConnectionStatus.ready,
+    );
     final query = _search.text.trim().toLowerCase();
     final entries =
         <_SessionEntry>[
@@ -159,8 +155,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         a.lane.needsAttention ? 1 : 0,
       );
       if (attention != 0) return attention;
-      final pinned = (b.flags.pinned ? 1 : 0).compareTo(a.flags.pinned ? 1 : 0);
-      if (pinned != 0) return pinned;
       final busy = (b.lane.status == LaneStatus.busy ? 1 : 0).compareTo(
         a.lane.status == LaneStatus.busy ? 1 : 0,
       );
@@ -198,11 +192,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             key: const ValueKey('new-session'),
             minimumSize: const Size(44, 44),
             padding: EdgeInsets.zero,
-            onPressed: servers.isEmpty ? null : _newSession,
-            child: const Icon(
-              Icons.edit_outlined,
-              semanticLabel: 'Session mới',
-            ),
+            onPressed: canCreate ? _newSession : null,
+            child: const Text('＋ Session mới'),
           ),
         ],
       ),
@@ -218,6 +209,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             onChanged: (_) => setState(() {}),
           ),
         ),
+        if (selectedFilter != null)
+          _connectionSummary(
+            servers.firstWhere((server) => server.profile.id == selectedFilter),
+          ),
         if (servers.isNotEmpty)
           SizedBox(
             height: 48,
@@ -244,11 +239,17 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               textAlign: TextAlign.center,
             ),
           ),
+        if (servers.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: CupertinoButton.filled(
+              key: const ValueKey('new-session-primary'),
+              onPressed: canCreate ? _newSession : null,
+              child: const Text('＋ Session mới'),
+            ),
+          ),
         for (final server in servers)
-          if ((selectedFilter == null || selectedFilter == server.profile.id) &&
-              visible.any(
-                (entry) => entry.server.profile.id == server.profile.id,
-              ))
+          if (selectedFilter == null || selectedFilter == server.profile.id)
             _serverGroup(
               server,
               visible
@@ -256,8 +257,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                     (entry) => entry.server.profile.id == server.profile.id,
                   )
                   .toList(),
+              showSummary: selectedFilter == null,
             ),
-        if (active.isEmpty && archived.isEmpty && servers.isNotEmpty)
+        if (active.isEmpty && servers.isNotEmpty)
           Padding(
             padding: const EdgeInsets.all(32),
             child: Text(
@@ -346,16 +348,57 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     ),
   );
 
-  Widget _serverGroup(_ServerLanes server, List<_SessionEntry> entries) {
+  Widget _connectionSummary(_ServerLanes server) {
+    final ready = server.connection.status == ConnectionStatus.ready;
+    final sessions = ref.watch(activeSessionsProvider(server.profile.id));
+    final running = sessions
+        .where((lane) => lane.status == LaneStatus.busy)
+        .length;
+    final waiting = sessions.where((lane) => lane.needsAttention).length;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: CupertinoButton(
+        key: ValueKey('session-summary-${server.profile.id}'),
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        alignment: Alignment.centerLeft,
+        onPressed: ready
+            ? null
+            : () => context.go(
+                '/servers/${Uri.encodeComponent(server.profile.id)}',
+              ),
+        child: Text(
+          ready
+              ? '● Đã kết nối · ${sessions.length} session · $running đang chạy · $waiting chờ bạn'
+              : '○ Chưa kết nối — Kết nối',
+          style: IosTypography.caption.copyWith(
+            color: IosColors.resolve(
+              ready ? IosColors.secondaryLabel : IosColors.accent,
+              context,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _serverGroup(
+    _ServerLanes server,
+    List<_SessionEntry> entries, {
+    required bool showSummary,
+  }) {
     final directories = entries
         .map((entry) => _projectName(server.state, entry.lane))
         .toSet()
         .join(', ');
     final reconnecting =
         server.connection.status == ConnectionStatus.reconnecting;
+    final ready = server.connection.status == ConnectionStatus.ready;
+    final count = ref.watch(activeSessionsProvider(server.profile.id)).length;
     final statusColor = reconnecting
         ? IosColors.warning
-        : IosColors.statusGreen;
+        : ready
+        ? IosColors.statusGreen
+        : IosColors.secondaryLabel;
     return Opacity(
       opacity: reconnecting ? .75 : 1,
       child: Column(
@@ -367,12 +410,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               children: [
                 StatusDot(
                   color: statusColor,
-                  label: reconnecting ? 'Đang kết nối lại' : 'Sẵn sàng',
+                  label: ready ? 'Đã kết nối' : 'Chưa kết nối',
                 ),
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
-                    server.profile.name.toUpperCase(),
+                    '${server.profile.name} · $count',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: IosTypography.groupLabel.copyWith(
@@ -395,43 +438,39 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                       ),
                     ),
                   ),
-                const SizedBox(width: 8),
-                Text(
-                  '${entries.length} session',
-                  style: IosTypography.caption.copyWith(
-                    color: IosColors.resolve(IosColors.secondaryLabel, context),
-                  ),
-                ),
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: ColoredBox(
-                color: IosColors.resolve(IosColors.cell, context),
-                child: Column(
-                  children: [
-                    for (var index = 0; index < entries.length; index++) ...[
-                      if (index > 0)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 16),
-                          child: Container(
-                            height: 1 / MediaQuery.devicePixelRatioOf(context),
-                            color: IosColors.resolve(
-                              IosColors.separator,
-                              context,
+          if (showSummary) _connectionSummary(server),
+          if (entries.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: ColoredBox(
+                  color: IosColors.resolve(IosColors.cell, context),
+                  child: Column(
+                    children: [
+                      for (var index = 0; index < entries.length; index++) ...[
+                        if (index > 0)
+                          Padding(
+                            padding: const EdgeInsets.only(left: 16),
+                            child: Container(
+                              height:
+                                  1 / MediaQuery.devicePixelRatioOf(context),
+                              color: IosColors.resolve(
+                                IosColors.separator,
+                                context,
+                              ),
                             ),
                           ),
-                        ),
-                      _sessionRow(entries[index]),
+                        _sessionRow(entries[index]),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -674,6 +713,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   );
 
   Future<void> _open(_SessionEntry entry) async {
+    unawaited(
+      ref
+          .read(recentProjectProvider.notifier)
+          .remember(entry.server.profile.id, entry.lane.directory)
+          .catchError((Object _) {}),
+    );
     openSession(context, ref, entry.key);
   }
 
@@ -861,8 +906,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final connections = ref.read(connectionManagerProvider);
     final ready = profiles.where((profile) {
       final status = connections[profile.id]?.status;
-      return status == ConnectionStatus.ready ||
-          status == ConnectionStatus.reconnecting;
+      return status == ConnectionStatus.ready;
     }).toList();
     if (ready.isEmpty) return;
     final created =
@@ -873,16 +917,18 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               _NewSessionSheet(serverProfiles: ready, initialServerId: _filter),
         );
     if (created == null || !mounted) return;
-    openSession(context, ref, created);
-  }
-
-  void _connectFilteredServer() {
-    final id = _filter;
-    if (!mounted || id == null) return;
-    final connection = ref.read(connectionManagerProvider)[id];
-    if (connection == null || connection.status == ConnectionStatus.idle) {
-      unawaited(ref.read(connectionManagerProvider.notifier).connect(id));
+    final lane = ref
+        .read(visibleLanesProvider(created.serverId))
+        .lanes[created.sessionId];
+    if (lane != null) {
+      unawaited(
+        ref
+            .read(recentProjectProvider.notifier)
+            .remember(created.serverId, lane.directory)
+            .catchError((Object _) {}),
+      );
     }
+    openSession(context, ref, created, focusInput: true);
   }
 }
 
@@ -909,11 +955,14 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   bool _loading = true;
   bool _creating = false;
   String? _error;
+  int _loadGeneration = 0;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_load());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_load());
+    });
   }
 
   @override
@@ -924,27 +973,47 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   }
 
   Future<void> _load() async {
+    final generation = ++_loadGeneration;
+    final serverId = _serverId;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final state = ref.read(visibleLanesProvider(_serverId));
-      final client = ref.read(laneClientProvider(_serverId));
+      final client = ref.read(laneClientProvider(serverId));
       if (client == null) throw StateError('Máy chưa sẵn sàng.');
-      final directory =
-          _directory ?? state.projects.firstOrNull?.worktree ?? '';
+      await ref.read(lanesControllerProvider(serverId).notifier).refresh();
+      if (!mounted || generation != _loadGeneration) return;
+      final state = ref.read(visibleLanesProvider(serverId));
+      final recent = await ref.read(recentProjectProvider.future);
+      var directory =
+          _directory ??
+          recent[serverId] ??
+          state.projects.firstOrNull?.worktree;
+      if (directory == null || directory.isEmpty) {
+        final ssh = ref
+            .read(connectionManagerProvider.notifier)
+            .sshFor(serverId);
+        final home = await ssh?.exec(r'printf %s "$HOME"');
+        if (home?.exitCode == 0 && home!.stdout.trim().startsWith('/')) {
+          directory = home.stdout.trim();
+        }
+      }
+      if (!mounted || generation != _loadGeneration) return;
+      if (directory == null || directory.isEmpty) {
+        throw StateError('Chưa xác định được thư mục project.');
+      }
+      _directory = directory;
       final options = await client.chatOptions(directory: directory);
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
-        _directory ??= state.projects.firstOrNull?.worktree;
         _options = options;
         _model = options.defaultModel;
         _agent = options.defaultAgent;
         _loading = false;
       });
     } catch (_) {
-      if (mounted) {
+      if (mounted && generation == _loadGeneration) {
         setState(() {
           _loading = false;
           _error = 'Không tải được project, model hoặc agent.';
@@ -1067,6 +1136,15 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                         _label('Project'),
                         GroupedSection(
                           children: [
+                            if (_directory != null &&
+                                !state.projects.any(
+                                  (project) => project.worktree == _directory,
+                                ))
+                              _selectionRow(
+                                _directory!,
+                                selected: true,
+                                onTap: () {},
+                              ),
                             for (final project in state.projects)
                               _selectionRow(
                                 project.name,

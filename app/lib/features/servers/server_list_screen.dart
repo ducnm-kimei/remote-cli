@@ -2,11 +2,18 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart'
-    show Dismissible, DismissDirection, Tooltip, Icons;
+    show
+        Dismissible,
+        DismissDirection,
+        Tooltip,
+        Icons,
+        PopupMenuButton,
+        PopupMenuItem;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/connection_failure.dart';
 import '../../ui/shell/ui_preferences.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/grouped_page.dart';
@@ -310,32 +317,80 @@ class _ServerListScreenState extends ConsumerState<ServerListScreen> {
             ),
           ],
         ),
-        subtitle: reconnecting
-            ? _RetrySubtitle(connection: connection)
-            : Text(
-                '$address${ready && connection.version != null ? ' · opencode ${connection.version}' : ''}${failed ? ' · Lỗi kết nối' : ''}',
-                maxLines: 2,
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (failed)
+              Text(
+                _shortError(connection.error),
+                key: ValueKey('connection-error-${profile.id}'),
+                maxLines: 1,
                 overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: IosColors.resolve(IosColors.destructive, context),
+                  fontWeight: FontWeight.w500,
+                ),
               ),
-        trailing: count > 0
-            ? Pill(label: '$count cần bạn')
-            : idle || failed
-            ? Text(
+            if (reconnecting) _RetrySubtitle(connection: connection),
+            Text(
+              '$address${ready && connection.version != null ? ' · opencode ${connection.version}' : ''}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (count > 0) Pill(label: '$count cần bạn'),
+            if ((idle || failed) && count == 0)
+              Text(
                 'Kết nối',
                 style: TextStyle(
                   fontSize: 15,
                   color: IosColors.resolve(IosColors.accent, context),
                 ),
-              )
-            : null,
-        chevron: !idle && !failed,
-        onTap: () => context.go(
-          '/servers/${Uri.encodeComponent(profile.id)}',
-          extra: true,
+              ),
+            PopupMenuButton<String>(
+              tooltip: 'Tùy chọn server',
+              icon: const Icon(Icons.more_vert, size: 20),
+              onSelected: (action) {
+                final path = '/servers/${Uri.encodeComponent(profile.id)}';
+                if (action == 'connection') {
+                  context.go('$path?details=1');
+                } else if (action == 'edit') {
+                  context.push('$path/edit');
+                }
+              },
+              itemBuilder: (context) => const [
+                PopupMenuItem(value: 'connection', child: Text('Màn kết nối')),
+                PopupMenuItem(value: 'edit', child: Text('Sửa server')),
+              ],
+            ),
+          ],
         ),
+        chevron: false,
+        onTap: () {
+          final path = '/servers/${Uri.encodeComponent(profile.id)}';
+          context.go(
+            ready ? '/chat?serverId=${Uri.encodeComponent(profile.id)}' : path,
+          );
+        },
       ),
     );
   }
+
+  String _shortError(ConnectionFailure? failure) => switch (failure?.code) {
+    ConnectionErrorCode.authenticationFailed =>
+      'Sai mật khẩu hoặc tên người dùng SSH',
+    ConnectionErrorCode.hostUnreachable =>
+      failure?.message ?? 'Không tới được server',
+    ConnectionErrorCode.hostKeyRejected ||
+    ConnectionErrorCode.hostKeyChanged => 'Host key bị từ chối',
+    ConnectionErrorCode.opencodeMissing => 'Không tìm thấy opencode',
+    ConnectionErrorCode.opencodeUnhealthy => 'opencode không phản hồi',
+    _ => failure?.message ?? 'Kết nối thất bại',
+  };
 
   Widget _swipeBackground(
     String label,

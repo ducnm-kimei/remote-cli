@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/servers/server_repository.dart';
+import '../../features/onboarding/onboarding_logic.dart';
 import '../../features/settings/settings_controller.dart';
 import '../opencode/bootstrap.dart';
 import '../opencode/opencode_client.dart';
@@ -183,6 +185,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         );
       }
       secret = await repository.readSecret(serverId);
+      attempt.secret = secret;
       attempt.cancellation.check();
       if (secret == null) {
         throw const ConnectionFailure(
@@ -234,6 +237,8 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
                 throw const ConnectionFailure(
                   ConnectionErrorCode.hostKeyRejected,
                   'Đã huỷ xác minh host key. Server chưa được tin cậy.',
+                  step: ConnectionStep.hostKey,
+                  detail: 'Host key consent was declined.',
                 );
               }
               attempt.cancellation.check();
@@ -293,26 +298,24 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     } catch (error) {
       final failure = error is ConnectionFailure
           ? error
-          : const ConnectionFailure(
-              ConnectionErrorCode.unknown,
-              'Không thể kết nối server. Vui lòng thử lại.',
+          : classifyConnectionError(
+              error,
+              step:
+                  _stepForStatus(state[serverId]?.status) ?? ConnectionStep.ssh,
             );
       if (_isCurrent(serverId, attempt)) {
-        var details = failure.details;
-        for (final value in [
-          secret?.password,
-          secret?.privateKey,
-          secret?.passphrase,
-        ]) {
-          if (value != null && value.isNotEmpty) {
-            details = details?.replaceAll(value, '[đã ẩn]');
-          }
-        }
+        final safeFailure = _safeFailure(
+          failure,
+          secret,
+          fallbackStep:
+              _stepForStatus(state[serverId]?.status) ?? ConnectionStep.ssh,
+        );
+        _finishStep(serverId, attempt, 'error', detail: safeFailure.detail);
         if (reconnecting && _retryable(failure.code)) {
           await _queueReconnect(
             serverId,
             attempt,
-            ConnectionFailure(failure.code, failure.message, details: details),
+            safeFailure,
             reconnectAttempt + 1,
           );
         } else {
@@ -321,12 +324,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             attempt,
             ServerConnection(
               status: ConnectionStatus.failed,
-              failedAt: state[serverId]?.status,
-              error: ConnectionFailure(
-                failure.code,
-                failure.message,
-                details: details,
-              ),
+              failedAt:
+                  _statusForStep(safeFailure.step) ?? state[serverId]?.status,
+              error: safeFailure,
             ),
           );
         }
@@ -506,7 +506,8 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
   ) {
     final current = state[id];
     if (current == null) return;
-    final lines = '${current.operationLog}$chunk'.split('\n');
+    final safeChunk = _redact(chunk, attempt.secret);
+    final lines = '${current.operationLog}$safeChunk'.split('\n');
     if (lines.length > 500) lines.removeRange(0, lines.length - 500);
     _set(
       id,
@@ -537,12 +538,17 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     final failure = error is ConnectionFailure
         ? error
         : ConnectionFailure(fallbackCode, fallbackMessage);
-    final details = failure.details ?? _lastLines(current.operationLog, 20);
+    final details = _redact(
+      failure.detail ?? _lastLines(current.operationLog, 20),
+      attempt.secret,
+    );
     final displayFailure = ConnectionFailure(
       failure.code,
       failure.message,
-      details: details.isEmpty ? null : details,
+      step: failure.step ?? _stepForStatus(current.status),
+      detail: details.isEmpty ? null : details,
     );
+    _finishStep(id, attempt, 'error', detail: displayFailure.detail);
     _set(
       id,
       attempt,
@@ -767,15 +773,132 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     _ConnectionAttempt attempt,
     ServerConnection connection,
   ) {
-    if (_isCurrent(id, attempt)) state = {...state, id: connection};
+    if (!_isCurrent(id, attempt)) return;
+    _recordStepChange(id, attempt, connection.status);
+    state = {...state, id: connection};
   }
 
   ConnectionFailure _changedKey(String oldKey, String newKey) =>
       ConnectionFailure(
         ConnectionErrorCode.hostKeyChanged,
         'Host key đã thay đổi. Kết nối bị chặn. Kiểm tra server trước khi quên host key trong màn hình sửa server.',
-        details: 'Fingerprint cũ: $oldKey\nFingerprint mới: $newKey',
+        step: ConnectionStep.hostKey,
+        detail: 'Fingerprint cũ: $oldKey\nFingerprint mới: $newKey',
       );
+
+  ConnectionFailure _safeFailure(
+    ConnectionFailure failure,
+    ServerSecret? secret, {
+    required ConnectionStep fallbackStep,
+  }) {
+    final step = failure.step ?? fallbackStep;
+    final detail = failure.detail == null
+        ? null
+        : _redact(failure.detail!, secret);
+    return ConnectionFailure(
+      failure.code,
+      failure.message,
+      step: step,
+      detail: detail,
+    );
+  }
+
+  String _redact(String value, ServerSecret? secret) {
+    final fingerprints = <String>[];
+    final knownSecrets = [
+      ?secret?.password,
+      ?secret?.privateKey,
+      ?secret?.passphrase,
+    ];
+    final protected = value.replaceAllMapped(
+      RegExp(r'SHA256:[A-Za-z0-9+/]{43}=?'),
+      (match) {
+        final fingerprint = match.group(0)!;
+        if (knownSecrets.contains(fingerprint)) return fingerprint;
+        var slot = fingerprints.indexOf(fingerprint);
+        if (slot < 0) {
+          slot = fingerprints.length;
+          fingerprints.add(fingerprint);
+        }
+        return '~PUB$slot~';
+      },
+    );
+    final masked = SecretMasker.mask(protected, knownSecrets: knownSecrets);
+    var result = masked.text;
+    for (final placeholder in masked.secrets.keys) {
+      result = result.replaceAll(placeholder, '[đã ẩn]');
+    }
+    for (var index = 0; index < fingerprints.length; index++) {
+      result = result.replaceAll('~PUB$index~', fingerprints[index]);
+    }
+    return result;
+  }
+
+  void _recordStepChange(
+    String serverId,
+    _ConnectionAttempt attempt,
+    ConnectionStatus? status,
+  ) {
+    final next = _stepForStatus(status);
+    if (next == attempt.activeStep) return;
+    if (attempt.activeStep != null) {
+      _finishStep(serverId, attempt, 'ok');
+    }
+    if (next != null) {
+      attempt.activeStep = next;
+      attempt.stepWatch = Stopwatch()..start();
+      developer.log(
+        'event=start step=${next.name} server=$serverId',
+        name: 'rc.connect',
+      );
+    }
+  }
+
+  void _finishStep(
+    String serverId,
+    _ConnectionAttempt attempt,
+    String outcome, {
+    String? detail,
+  }) {
+    final step = attempt.activeStep;
+    if (step == null) return;
+    final elapsed = attempt.stepWatch?.elapsedMilliseconds ?? 0;
+    final safeDetail = detail == null
+        ? ''
+        : ' detail="${_redact(detail, attempt.secret).replaceAll('\n', r'\n').replaceAll('"', r'\"')}"';
+    developer.log(
+      'event=$outcome step=${step.name} server=$serverId elapsedMs=$elapsed$safeDetail',
+      name: 'rc.connect',
+      level: outcome == 'error' ? 1000 : 800,
+    );
+    attempt.activeStep = null;
+    attempt.stepWatch = null;
+  }
+
+  static ConnectionStep? _stepForStatus(ConnectionStatus? status) =>
+      switch (status) {
+        ConnectionStatus.connecting ||
+        ConnectionStatus.reconnecting => ConnectionStep.ssh,
+        ConnectionStatus.verifyingHostKey => ConnectionStep.hostKey,
+        ConnectionStatus.locatingOpencode => ConnectionStep.locateOpencode,
+        ConnectionStatus.startingServer => ConnectionStep.startServer,
+        ConnectionStatus.openingTunnel => ConnectionStep.tunnel,
+        ConnectionStatus.idle ||
+        ConnectionStatus.ready ||
+        ConnectionStatus.failed ||
+        null => null,
+      };
+
+  static ConnectionStatus? _statusForStep(ConnectionStep? step) =>
+      switch (step) {
+        ConnectionStep.ssh => ConnectionStatus.connecting,
+        ConnectionStep.hostKey => ConnectionStatus.verifyingHostKey,
+        ConnectionStep.locateOpencode => ConnectionStatus.locatingOpencode,
+        ConnectionStep.startServer => ConnectionStatus.startingServer,
+        ConnectionStep.tunnel ||
+        ConnectionStep.health => ConnectionStatus.openingTunnel,
+        null => null,
+      };
 }
 
 class _ConnectionAttempt {
@@ -792,6 +915,9 @@ class _ConnectionAttempt {
   bool lossHandled = false;
   bool checkingHealth = false;
   Future<void>? cleanup;
+  ServerSecret? secret;
+  ConnectionStep? activeStep;
+  Stopwatch? stepWatch;
 
   Future<void> close() async {
     retryTimer?.cancel();

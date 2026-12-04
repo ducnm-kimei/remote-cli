@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
@@ -51,6 +52,32 @@ void main() {
           }),
         ),
         lanesControllerProvider(server.id).overrideWith(() => lanes),
+        // These are component tests for the project-grouped lane view. App
+        // navigation now lands on GlobalLanesScreen (covered separately).
+        if (size.width < 768)
+          routerProvider.overrideWith((ref) {
+            final router = GoRouter(
+              routes: [
+                GoRoute(path: '/', builder: (_, _) => const SizedBox.shrink()),
+                GoRoute(
+                  path: '/servers/:id',
+                  builder: (_, state) =>
+                      LanesScreen(serverId: state.pathParameters['id']!),
+                  routes: [
+                    GoRoute(
+                      path: 'lanes/:sessionId',
+                      builder: (_, state) => LanesScreen(
+                        serverId: state.pathParameters['id']!,
+                        selectedSessionId: state.pathParameters['sessionId'],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            );
+            ref.onDispose(router.dispose);
+            return router;
+          }),
       ],
     );
     addTearDown(container.dispose);

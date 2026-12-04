@@ -142,6 +142,7 @@ exit 1
       throw const ConnectionFailure(
         ConnectionErrorCode.opencodeInstallFailed,
         'Bộ cài đã chạy nhưng không tìm thấy binary opencode. Kiểm tra log cuối.',
+        step: ConnectionStep.locateOpencode,
       );
     }
   }
@@ -195,7 +196,8 @@ exit 1
   }) async {
     onStage?.call(BootstrapStage.locatingOpencode);
     final binary = knownBinary ?? await locateBinary();
-    if (await _isHealthy()) return binary;
+    var healthDetail = (await _healthCheck()).$2;
+    if (healthDetail == null) return binary;
 
     onStage?.call(BootstrapStage.startingServer);
     final started = await executor.exec(startCommand(binary));
@@ -203,9 +205,11 @@ exit 1
       final deadline = _now().add(startTimeout);
       while (_now().isBefore(deadline)) {
         final remaining = deadline.difference(_now());
-        if (await _isHealthy(
+        final health = await _healthCheck(
           timeout: _min(remaining, const Duration(seconds: 3)),
-        )) {
+        );
+        healthDetail = health.$2;
+        if (healthDetail == null) {
           return binary;
         }
         final wait = deadline.difference(_now());
@@ -231,19 +235,41 @@ exit 1
     } catch (_) {
       logTail = 'Không đọc được log khởi động.';
     }
+    final commandDetail =
+        'Lệnh khởi động: exit code ${started.exitCode}'
+        '${started.stderr.trim().isEmpty ? '' : '\nstderr: ${_lastLines(started.stderr, 10)}'}';
+    if (started.exitCode != 0) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.serverStartFailed,
+        'Không khởi động được server opencode.',
+        step: ConnectionStep.startServer,
+        detail: '$commandDetail\n$logTail',
+      );
+    }
     throw ConnectionFailure(
-      ConnectionErrorCode.serverStartFailed,
-      'Server opencode không khởi động được trong 15 giây.',
-      details: logTail,
+      ConnectionErrorCode.opencodeUnhealthy,
+      'opencode không phản hồi.',
+      step: ConnectionStep.health,
+      detail: '$commandDetail\n$healthDetail\n$logTail',
     );
   }
 
   Future<String> locateBinary() async {
+    final diagnostics = <String>[];
     final login = await executor.exec(loginLookup);
+    diagnostics.add(
+      _commandDiagnostic('command -v opencode (login shell)', login),
+    );
     final loginPath = _absolutePath(login.stdout);
     if (loginPath != null && await _isExecutable(loginPath)) return loginPath;
 
     final interactive = await executor.exec(interactiveLookup);
+    diagnostics.add(
+      _commandDiagnostic(
+        'command -v opencode (interactive shell)',
+        interactive,
+      ),
+    );
     final marked = RegExp(
       r'__RC_BEGIN__(.*?)__RC_END__',
       dotAll: true,
@@ -254,6 +280,7 @@ exit 1
     }
 
     final probe = await executor.exec(probeCommand);
+    diagnostics.add(_commandDiagnostic('opencode path probe', probe));
     final candidates = probe.stdout
         .split('\n')
         .map(_absolutePath)
@@ -286,9 +313,11 @@ exit 1
     for (final path in ordered) {
       if (await _isExecutable(path)) return path;
     }
-    throw const ConnectionFailure(
+    throw ConnectionFailure(
       ConnectionErrorCode.opencodeMissing,
-      'Server chưa cài opencode.',
+      'Không tìm thấy opencode.',
+      step: ConnectionStep.locateOpencode,
+      detail: diagnostics.join('\n'),
     );
   }
 
@@ -298,28 +327,45 @@ exit 1
       )).exitCode ==
       0;
 
-  Future<bool> _isHealthy({
+  Future<(bool, String?)> _healthCheck({
     Duration timeout = const Duration(seconds: 3),
   }) async {
-    if (timeout <= Duration.zero) return false;
+    if (timeout <= Duration.zero) return (false, 'Health probe timed out.');
     try {
       final result = await executor
           .exec(healthCommand, timeout: timeout)
           .timeout(timeout);
-      if (result.exitCode != 0) return false;
+      if (result.exitCode != 0) {
+        return (
+          false,
+          'GET /global/health: exit code ${result.exitCode}'
+              '${result.stderr.trim().isEmpty ? '' : '\nstderr: ${_lastLines(result.stderr, 5)}'}',
+        );
+      }
       final separator = result.stdout.lastIndexOf('\n');
       if (separator == -1 ||
           result.stdout.substring(separator + 1).trim() != '200') {
-        return false;
+        return (
+          false,
+          'GET /global/health: HTTP status '
+              '${separator == -1 ? 'unknown' : result.stdout.substring(separator + 1).trim()}',
+        );
       }
       final json = jsonDecode(result.stdout.substring(0, separator));
-      return json is Map && json['healthy'] == true;
-    } on TimeoutException {
-      return false;
-    } on FormatException {
-      return false;
+      if (json is Map && json['healthy'] == true) return (true, null);
+      return (false, 'GET /global/health: HTTP 200, healthy=false.');
+    } on TimeoutException catch (error) {
+      return (false, '${error.runtimeType}: $error');
+    } on FormatException catch (error) {
+      return (false, '${error.runtimeType}: $error');
+    } catch (error) {
+      return (false, '${error.runtimeType}: $error');
     }
   }
+
+  static String _commandDiagnostic(String label, ExecResult result) =>
+      '$label: exit code ${result.exitCode}'
+      '${result.stderr.trim().isEmpty ? '' : '\nstderr: ${_lastLines(result.stderr, 5)}'}';
 
   static String? _absolutePath(String output) {
     final path = output.trim();

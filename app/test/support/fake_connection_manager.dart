@@ -1,6 +1,7 @@
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/ssh/host_key_policy.dart';
+import 'package:remote_cli/core/ssh/ssh_connector.dart';
 
 class FakeConnectionManager extends ConnectionManager {
   FakeConnectionManager([this.initial = const {}]);
@@ -10,8 +11,13 @@ class FakeConnectionManager extends ConnectionManager {
   final disconnectCalls = <String>[];
   final retryCalls = <String>[];
   int healthChecks = 0;
+  bool readyAfterHostKey = false;
   final answers = <bool>[];
   final clients = <String, OpencodeClient>{};
+  final sshConnections = <String, SshConnection>{};
+
+  @override
+  SshConnection? sshFor(String serverId) => sshConnections[serverId];
 
   @override
   OpencodeClient? clientFor(String serverId) => clients[serverId];
@@ -43,7 +49,11 @@ class FakeConnectionManager extends ConnectionManager {
     answers.add(accepted);
     emit(
       serverId,
-      const ServerConnection(status: ConnectionStatus.verifyingHostKey),
+      ServerConnection(
+        status: readyAfterHostKey && accepted
+            ? ConnectionStatus.ready
+            : ConnectionStatus.verifyingHostKey,
+      ),
     );
   }
 }

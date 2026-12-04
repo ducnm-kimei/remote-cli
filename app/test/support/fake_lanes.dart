@@ -35,6 +35,8 @@ class FakeLaneClient extends OpencodeClient {
       >[];
   final deletions = <({String id, String directory})>[];
   final creations = <({String directory, String? title})>[];
+  final sessionPostRequests =
+      <({String method, String path, String directory, String? title})>[];
   final sentPrompts = <Map<String, dynamic>>[];
   Completer<List<OpencodeProject>>? nextProjects;
 
@@ -87,9 +89,15 @@ class FakeLaneClient extends OpencodeClient {
     bool askToolPermission = false,
   }) async {
     creations.add((directory: directory, title: title));
+    sessionPostRequests.add((
+      method: 'POST',
+      path: '/session',
+      directory: directory,
+      title: title,
+    ));
     return OpencodeSession(
       id: 'ses_created',
-      projectId: projectList.first.id,
+      projectId: projectList.firstOrNull?.id ?? 'global',
       directory: directory,
       title: title ?? 'Default title',
     );

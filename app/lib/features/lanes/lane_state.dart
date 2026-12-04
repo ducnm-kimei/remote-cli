@@ -98,6 +98,7 @@ class LaneState {
     Map<String, Map<String, dynamic>> questionDetails = const {},
     Set<String> childSessionIds = const {},
     this.isLoading = false,
+    this.hasSnapshot = false,
     this.reconnecting = false,
     this.error,
   }) : projects = List.unmodifiable(projects),
@@ -116,6 +117,7 @@ class LaneState {
   final Map<String, Map<String, dynamic>> questionDetails;
   final Set<String> childSessionIds;
   final bool isLoading;
+  final bool hasSnapshot;
   final bool reconnecting;
   final String? error;
 
@@ -148,6 +150,7 @@ class LaneState {
     Map<String, Map<String, dynamic>>? questionDetails,
     Set<String>? childSessionIds,
     bool? isLoading,
+    bool? hasSnapshot,
     bool? reconnecting,
     String? error,
     bool clearError = false,
@@ -160,6 +163,7 @@ class LaneState {
     questionDetails: questionDetails ?? this.questionDetails,
     childSessionIds: childSessionIds ?? this.childSessionIds,
     isLoading: isLoading ?? this.isLoading,
+    hasSnapshot: hasSnapshot ?? this.hasSnapshot,
     reconnecting: reconnecting ?? this.reconnecting,
     error: clearError ? null : error ?? this.error,
   );

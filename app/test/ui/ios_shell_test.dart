@@ -6,6 +6,7 @@ import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/notify/notification_coordinator.dart';
 import 'package:remote_cli/core/notify/notification_intent.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/core/ssh/host_key_policy.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
@@ -267,6 +268,29 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(ChatScreen), findsOneWidget);
       expect(find.byType(CupertinoTabBar).hitTestable(), findsNothing);
+      const pending = ServerConnection(
+        status: ConnectionStatus.verifyingHostKey,
+        hostKey: HostKeyInfo(
+          host: 'reconnect.example',
+          port: 22,
+          keyType: 'ssh-ed25519',
+          fingerprint: 'SHA256:reconnect-fixture',
+        ),
+      );
+      manager.emit('reconnect', pending);
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.text('Tin cậy host key?'), findsOneWidget);
+      manager.emit('reconnect', pending);
+      await tester.pump();
+      expect(find.text('Tin cậy host key?'), findsOneWidget);
+      await tester.tap(find.text('Tin cậy & kết nối'));
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(manager.answers, [true]);
+      expect(find.byType(ChatScreen), findsOneWidget);
       final router = container.read(routerProvider);
       router.pop();
       await tester.pumpAndSettle();
@@ -276,7 +300,7 @@ void main() {
             .currentIndex,
         1,
       );
-      expect(router.routeInformationProvider.value.uri.path, '/servers/server');
+      expect(router.routeInformationProvider.value.uri.path, '/chat');
       router.go('remotecli://server/server/session/${chatLane.id}');
       await tester.pumpAndSettle();
       expect(find.byType(ChatScreen), findsOneWidget);

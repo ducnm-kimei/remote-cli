@@ -30,10 +30,12 @@ class LanesScreen extends ConsumerStatefulWidget {
     super.key,
     required this.serverId,
     this.selectedSessionId,
+    this.autoFocusInput = false,
   });
 
   final String serverId;
   final String? selectedSessionId;
+  final bool autoFocusInput;
 
   @override
   ConsumerState<LanesScreen> createState() => _LanesScreenState();
@@ -89,6 +91,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         key: ValueKey('${widget.serverId}/${selected.id}'),
         serverId: widget.serverId,
         lane: selected,
+        autoFocusInput: widget.autoFocusInput,
         onBack: () => context.go(_serverPath),
       );
     }
@@ -243,6 +246,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
           key: ValueKey('${widget.serverId}/${lane.id}'),
           serverId: widget.serverId,
           lane: lane,
+          autoFocusInput: widget.autoFocusInput,
         );
 
   Widget _laneList(LaneState state) {

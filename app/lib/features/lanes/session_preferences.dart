@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/storage/secure_store.dart';
 import 'lanes_controller.dart';
+import 'lane_state.dart';
 
 typedef SessionKey = ({String serverId, String sessionId});
 
@@ -104,3 +105,57 @@ final sessionArchiveSupportProvider = FutureProvider.family<bool, String>((
   final client = ref.watch(laneClientProvider(serverId));
   return client == null ? false : client.supportsSessionArchive();
 });
+
+/// The same live set backs counts and badges, independent of search text.
+final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
+  final state = ref.watch(visibleLanesProvider(id));
+  final preferences = ref.watch(sessionPreferencesProvider).asData?.value;
+  return state.lanes.values
+      .where(
+        (lane) =>
+            !state.childSessionIds.contains(lane.id) &&
+            lane.archivedAt == null &&
+            preferences?.flags((serverId: id, sessionId: lane.id)).archived !=
+                true,
+      )
+      .toList();
+});
+
+final recentProjectProvider =
+    AsyncNotifierProvider<RecentProjectController, Map<String, String>>(
+      RecentProjectController.new,
+      retry: (count, error) => null,
+    );
+
+class RecentProjectController extends AsyncNotifier<Map<String, String>> {
+  static const storageKey = 'ui.server-projects.v1';
+  Future<void> _tail = Future.value();
+
+  @override
+  Future<Map<String, String>> build() async {
+    final raw = await ref.read(secureStoreProvider).read(storageKey);
+    if (raw == null) return const {};
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return const {};
+    return Map.unmodifiable({
+      for (final entry in decoded.entries)
+        if (entry.key is String && entry.value is String)
+          entry.key as String: entry.value as String,
+    });
+  }
+
+  Future<void> remember(String serverId, String directory) {
+    if (directory.isEmpty) return Future.value();
+    final operation = _tail.then((_) async {
+      final previous = state.asData?.value ?? await future;
+      final next = Map<String, String>.unmodifiable({
+        ...previous,
+        serverId: directory,
+      });
+      await ref.read(secureStoreProvider).write(storageKey, jsonEncode(next));
+      if (ref.mounted) state = AsyncData(next);
+    });
+    _tail = operation.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return operation;
+  }
+}

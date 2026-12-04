@@ -11,6 +11,7 @@ import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/semver.dart';
 import '../../ui/theme/ios_theme.dart';
+import '../../ui/shell/session_selection.dart';
 import '../servers/server_repository.dart';
 import '../lanes/lane_state.dart';
 import '../handoff/handoff_controller.dart';
@@ -33,10 +34,12 @@ class ChatScreen extends ConsumerStatefulWidget {
     required this.serverId,
     required this.lane,
     this.onBack,
+    this.autoFocusInput = false,
   });
   final String serverId;
   final Lane lane;
   final VoidCallback? onBack;
+  final bool autoFocusInput;
   @override
   ConsumerState<ChatScreen> createState() => _ChatScreenState();
 }
@@ -44,6 +47,7 @@ class ChatScreen extends ConsumerStatefulWidget {
 class _ChatScreenState extends ConsumerState<ChatScreen> {
   final _text = TextEditingController();
   final _scroll = ScrollController();
+  final _inputFocus = FocusNode(debugLabel: 'chat-input');
   bool _atBottom = true;
   bool _newMessages = false;
   bool _bottomScheduled = false;
@@ -56,6 +60,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     super.initState();
     _text.text = ref.read(chatPreferencesProvider(_key)).draft;
     _scroll.addListener(_onScroll);
+    if (widget.autoFocusInput) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _inputFocus.requestFocus();
+        ref.read(autoFocusSessionProvider.notifier).clear((
+          serverId: widget.serverId,
+          sessionId: widget.lane.id,
+        ));
+      });
+    }
     scheduleMicrotask(() {
       if (mounted) {
         unawaited(
@@ -72,6 +86,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   void dispose() {
     _text.dispose();
     _scroll.dispose();
+    _inputFocus.dispose();
     super.dispose();
   }
 
@@ -723,6 +738,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             Expanded(
                               child: TextField(
                                 key: const ValueKey('chat-input'),
+                                focusNode: _inputFocus,
                                 controller: _text,
                                 enabled: !transferring && outgoing == null,
                                 minLines: 1,

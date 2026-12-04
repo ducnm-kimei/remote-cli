@@ -6,7 +6,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
-import 'package:remote_cli/features/servers/connection_screen.dart';
+import 'package:remote_cli/features/lanes/lanes_screen.dart';
 
 import '../../support/fake_chat.dart';
 import '../../support/fake_connection_manager.dart';
@@ -42,7 +42,7 @@ void main() {
         UncontrolledProviderScope(
           container: container,
           child: MaterialApp(
-            home: ConnectionScreen(
+            home: LanesScreen(
               serverId: 'server',
               selectedSessionId: chatLane.id,
             ),

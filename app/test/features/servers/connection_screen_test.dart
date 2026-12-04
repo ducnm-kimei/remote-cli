@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_failure.dart';
@@ -7,9 +8,15 @@ import 'package:remote_cli/core/ssh/host_key_policy.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/connection_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
+import 'package:remote_cli/router.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 import '../../support/fake_connection_manager.dart';
+import '../../support/fake_chat.dart';
+import '../../support/fake_lanes.dart';
+
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+
 import '../../support/fake_secure_store.dart';
 import '../../support/fake_ssh.dart';
 import '../../support/server_fixtures.dart';
@@ -26,6 +33,7 @@ void main() {
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
+        sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
       ],
     );
     addTearDown(container.dispose);
@@ -38,7 +46,7 @@ void main() {
   Future<void> showScreen(WidgetTester tester) =>
       pumpTestApp(tester, container, location: '/servers/${server.id}');
 
-  testWidgets('starts on entry; ready shows lanes and exposes disconnect', (
+  testWidgets('starts on entry; ready moves to filtered Chat automatically', (
     tester,
   ) async {
     await showScreen(tester);
@@ -55,13 +63,13 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Chưa có lane nào'), findsOneWidget);
-    expect(find.text('Lane mới'), findsOneWidget);
+    expect(find.text('Chưa có session nào'), findsOneWidget);
+    expect(
+      container.read(routerProvider).routeInformationProvider.value.uri.path,
+      '/chat',
+    );
+    expect(find.byKey(ValueKey('filter-${server.id}')), findsOneWidget);
     expect(find.text('Thử lại'), findsNothing);
-    await tester.tap(find.byTooltip('Ngắt kết nối'));
-    await tester.pumpAndSettle();
-    expect(manager.disconnectCalls, [server.id]);
-    expect(find.text('Chưa kết nối server.'), findsOneWidget);
   });
 
   for (final status in [
@@ -140,7 +148,10 @@ void main() {
       await showScreen(tester);
       expect(find.text(failure.message), findsOneWidget);
       if (failure.details != null) {
+        await tester.tap(find.text('Chi tiết'));
+        await tester.pumpAndSettle();
         expect(find.text(failure.details!), findsOneWidget);
+        expect(find.text('Sao chép'), findsOneWidget);
       }
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
       if (failure.code == ConnectionErrorCode.opencodeMissing) {
@@ -193,11 +204,59 @@ void main() {
     },
   );
 
+  testWidgets(
+    'details copies the displayed diagnostic and retry starts a new attempt',
+    (tester) async {
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.failed,
+          failedAt: ConnectionStatus.connecting,
+          error: ConnectionFailure(
+            ConnectionErrorCode.authenticationFailed,
+            'Sai mật khẩu',
+            step: ConnectionStep.ssh,
+            detail: 'SSHAuthFailError: All authentication methods failed',
+          ),
+        ),
+      );
+      await showScreen(tester);
+      await tester.tap(find.text('Chi tiết'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.ensureVisible(find.text('Sao chép'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Sao chép'));
+      await tester.pump();
+      expect(copied, 'SSHAuthFailError: All authentication methods failed');
+      await tester.ensureVisible(find.text('Thử lại'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Thử lại'));
+      expect(manager.connectCalls, [server.id]);
+    },
+  );
+
   for (final accepted in [true, false]) {
     testWidgets(
       'TOFU dialog displays host, key type and fingerprint; consent=$accepted',
       (tester) async {
-        await showScreen(tester);
+        await pumpTestApp(tester, container, location: '/chat');
         manager.emit(
           server.id,
           const ServerConnection(
@@ -219,6 +278,8 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         expect(manager.answers, [accepted]);
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.byType(AlertDialog), findsNothing);
       },
     );
   }
@@ -261,6 +322,49 @@ void main() {
   );
 
   testWidgets(
+    'fast ready while host-key dialog closes still reaches filtered Chat',
+    (tester) async {
+      manager.readyAfterHostKey = true;
+      manager.clients[server.id] = FakeChatClient();
+      await showScreen(tester);
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.verifyingHostKey,
+          hostKey: HostKeyInfo(
+            host: 'test.example.com',
+            port: 22,
+            keyType: 'ssh-ed25519',
+            fingerprint: testFingerprint,
+          ),
+        ),
+      );
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.tap(find.text('Tin cậy & kết nối'));
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(manager.answers, [true]);
+      expect(
+        container
+            .read(routerProvider)
+            .routeInformationProvider
+            .value
+            .uri
+            .toString(),
+        '/chat?serverId=${server.id}',
+      );
+      expect(
+        find.byKey(ValueKey('session-row-${server.id}/ses_chat')),
+        findsOneWidget,
+      );
+      expect(find.byType(ConnectionScreen), findsNothing);
+    },
+  );
+
+  testWidgets(
     'returning to list retains ready connection and shows status dot',
     (tester) async {
       manager.emit(
@@ -271,8 +375,7 @@ void main() {
           localPort: 12345,
         ),
       );
-      await showScreen(tester);
-      await tester.tap(find.byTooltip('Về danh sách server'));
+      await pumpTestApp(tester, container);
       await tester.pumpAndSettle();
       expect(manager.disconnectCalls, isEmpty);
       final dot = tester.widget<Icon>(
