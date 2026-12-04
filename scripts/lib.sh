@@ -118,7 +118,7 @@ PY
   # Transient provider failures (upstream 5xx, overload, rate limit): resume the
   # same session after a pause instead of burning a review round.
   # Match only real error events / stderr, never task text that mentions these words.
-  local upstream_re='upstream_error|Upstream request failed|overloaded|rate.?limit|too many requests|statusCode.?:5[0-9][0-9]|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up|fetch failed|network'
+  local upstream_re='upstream_error|Upstream request failed|overloaded|rate.?limit|too many requests|statusCode.?:5[0-9][0-9]|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up|fetch failed|network|Unable to forward upstream|response\.failed'
   local errors
   errors="$(python3 -c 'import json,sys
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
