@@ -142,6 +142,13 @@ void main() {
         expect(find.text(failure.details!), findsOneWidget);
       }
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
+      if (failure.code == ConnectionErrorCode.opencodeMissing) {
+        await tester.scrollUntilVisible(
+          find.text('Thử lại'),
+          300,
+          scrollable: find.byType(Scrollable).first,
+        );
+      }
       expect(find.text('Thử lại'), findsOneWidget);
       expect(manager.connectCalls, isEmpty);
     });
@@ -167,6 +174,10 @@ void main() {
       expect(find.text('Cài opencode'), findsOneWidget);
       expect(find.text('Log cài đặt'), findsOneWidget);
       expect(find.text('Installing opencode'), findsNothing);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('opencode-install-log')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('opencode-install-log')));
       await tester.pumpAndSettle();
       expect(

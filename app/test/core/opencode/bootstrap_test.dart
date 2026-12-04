@@ -143,14 +143,14 @@ void main() {
         OpencodeBootstrap.installCommand('wget'),
         contains('wget -qO- https://opencode.ai/install | bash'),
       );
-    expect(
-      OpencodeBootstrap.installCommand('curl', home: '/tmp/rc test'),
-      contains('export HOME='),
-    );
-    expect(
-      OpencodeBootstrap.installCommand('curl', home: '/tmp/rc test'),
-      contains('/tmp/rc test'),
-    );
+      expect(
+        OpencodeBootstrap.installCommand('curl', home: '/tmp/rc test'),
+        contains('export HOME='),
+      );
+      expect(
+        OpencodeBootstrap.installCommand('curl', home: '/tmp/rc test'),
+        contains('/tmp/rc test'),
+      );
       expect(opencodeInstallTimeout, const Duration(minutes: 5));
     },
   );

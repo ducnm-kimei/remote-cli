@@ -61,17 +61,22 @@ void main() {
     await enterField(tester, 'provider-base-url', 'https://api.example/v1');
     await enterField(tester, 'provider-api-key', 'fixture-value');
     await enterField(tester, 'provider-models', 'gpt-6.1-sol');
-    await enterField(tester, 'provider-default-model', 'gpt-6.1-sol');
+    await enterField(tester, 'provider-default-model', 'unknown-model');
     await tester.tap(find.text('Thêm header'));
     await tester.pumpAndSettle();
-    await enterField(tester, 'provider-header-name-0', 'User-Agent');
-    await enterField(tester, 'provider-header-value-0', 'bad\nheader');
     await tester.tap(find.byKey(const ValueKey('provider-save')));
     await tester.pumpAndSettle();
     expect(
-      find.text('Giá trị header không được chứa dòng mới.'),
+      find.text('Model mặc định phải có trong danh sách.'),
       findsOneWidget,
     );
+
+    await enterField(tester, 'provider-default-model', 'gpt-6.1-sol');
+    await enterField(tester, 'provider-header-name-0', 'bad name');
+    await enterField(tester, 'provider-header-value-0', 'header-value');
+    await tester.tap(find.byKey(const ValueKey('provider-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('Tên header “bad name” không hợp lệ.'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

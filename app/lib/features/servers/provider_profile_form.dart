@@ -113,175 +113,179 @@ class _ProviderProfileFormDialogState
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                    TextFormField(
-                      key: const ValueKey('provider-name'),
-                      controller: _name,
-                      enabled: !_saving,
-                      decoration: const InputDecoration(
-                        labelText: 'Tên hiển thị',
-                      ),
-                      validator: (value) =>
-                          value == null || value.trim().isEmpty
-                          ? 'Hãy nhập tên hồ sơ provider.'
-                          : null,
-                    ),
-                    const SizedBox(height: 12),
-                    TextFormField(
-                      key: const ValueKey('provider-key'),
-                      controller: _providerKey,
-                      enabled: !_saving,
-                      autocorrect: false,
-                      decoration: const InputDecoration(
-                        labelText: 'Khoá provider',
-                        hintText: 'xingchi',
-                      ),
-                      validator: (value) =>
-                          value == null ||
-                              !RegExp(ProviderProfile.providerKeyPattern)
-                                  .hasMatch(value)
-                          ? 'Chỉ dùng chữ thường, số và dấu gạch ngang.'
-                          : null,
-                    ),
-                    const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      key: const ValueKey('provider-npm'),
-                      initialValue: _npm,
-                      decoration: const InputDecoration(
-                        labelText: 'NPM provider',
-                      ),
-                      items: [
-                        for (final npm in ProviderNpm.values)
-                          DropdownMenuItem(
-                            value: npm.packageName,
-                            child: Text(npm.packageName),
-                          ),
-                      ],
-                      onChanged: _saving
-                          ? null
-                          : (value) => setState(() => _npm = value!),
-                    ),
-                    const SizedBox(height: 12),
-                    TextFormField(
-                      key: const ValueKey('provider-base-url'),
-                      controller: _baseURL,
-                      enabled: !_saving && !_fetching,
-                      keyboardType: TextInputType.url,
-                      autocorrect: false,
-                      decoration: const InputDecoration(labelText: 'Base URL'),
-                      validator: (value) {
-                        final uri = Uri.tryParse(value?.trim() ?? '');
-                        if (uri == null ||
-                            !uri.hasAuthority ||
-                            !{'http', 'https'}.contains(uri.scheme)) {
-                          return 'Nhập URL http:// hoặc https:// hợp lệ.';
-                        }
-                        return null;
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                    TextFormField(
-                      key: const ValueKey('provider-api-key'),
-                      controller: _secret,
-                      enabled: !_saving && !_fetching,
-                      obscureText: true,
-                      autocorrect: false,
-                      decoration: InputDecoration(
-                        labelText: widget.profile == null
-                            ? 'API key'
-                            : 'API key mới (để trống để giữ key đã lưu)',
-                      ),
-                      validator: (value) =>
-                          widget.profile == null &&
-                              (value == null || value.isEmpty)
-                          ? 'Hãy nhập API key.'
-                          : null,
-                    ),
-                    const SizedBox(height: 12),
-                    TextFormField(
-                      key: const ValueKey('provider-models'),
-                      controller: _models,
-                      enabled: !_saving && !_fetching,
-                      minLines: 2,
-                      maxLines: 4,
-                      decoration: const InputDecoration(
-                        labelText:
-                            'Model ID (mỗi dòng hoặc cách nhau bằng dấu phẩy)',
-                      ),
-                      validator: (value) => _modelIds.isEmpty
-                          ? 'Hãy nhập ít nhất một model.'
-                          : null,
-                    ),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        key: const ValueKey('provider-fetch-models'),
-                        onPressed: _saving || _fetching ? null : _fetchModels,
-                        icon: _fetching
-                            ? const SizedBox.square(
-                                dimension: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.download_outlined),
-                        label: Text(
-                          _fetching ? 'Đang lấy model…' : 'Lấy danh sách model',
+                      TextFormField(
+                        key: const ValueKey('provider-name'),
+                        controller: _name,
+                        enabled: !_saving,
+                        decoration: const InputDecoration(
+                          labelText: 'Tên hiển thị',
                         ),
+                        validator: (value) =>
+                            value == null || value.trim().isEmpty
+                            ? 'Hãy nhập tên hồ sơ provider.'
+                            : null,
                       ),
-                    ),
-                    const SizedBox(height: 12),
-                    TextFormField(
-                      key: const ValueKey('provider-default-model'),
-                      controller: _defaultModel,
-                      enabled: !_saving,
-                      decoration: const InputDecoration(
-                        labelText: 'Model mặc định (tuỳ chọn)',
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        key: const ValueKey('provider-key'),
+                        controller: _providerKey,
+                        enabled: !_saving,
+                        autocorrect: false,
+                        decoration: const InputDecoration(
+                          labelText: 'Khoá provider',
+                          hintText: 'xingchi',
+                        ),
+                        validator: (value) =>
+                            value == null ||
+                                !RegExp(ProviderProfile.providerKeyPattern)
+                                    .hasMatch(value)
+                            ? 'Chỉ dùng chữ thường, số và dấu gạch ngang.'
+                            : null,
                       ),
-                      validator: (value) =>
-                          value != null &&
-                              value.trim().isNotEmpty &&
-                              !_modelIds.contains(value.trim())
-                          ? 'Model mặc định phải có trong danh sách.'
-                          : null,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'Headers',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    for (var index = 0; index < _headers.length; index++)
-                      _headerRow(index),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        onPressed: _saving
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        key: const ValueKey('provider-npm'),
+                        initialValue: _npm,
+                        decoration: const InputDecoration(
+                          labelText: 'NPM provider',
+                        ),
+                        items: [
+                          for (final npm in ProviderNpm.values)
+                            DropdownMenuItem(
+                              value: npm.packageName,
+                              child: Text(npm.packageName),
+                            ),
+                        ],
+                        onChanged: _saving
                             ? null
-                            : () => setState(
-                                () => _headers.add(_HeaderControllers('', '')),
-                              ),
-                        icon: const Icon(Icons.add),
-                        label: const Text('Thêm header'),
+                            : (value) => setState(() => _npm = value!),
                       ),
-                    ),
-                    CheckboxListTile(
-                      key: const ValueKey('provider-set-default'),
-                      contentPadding: EdgeInsets.zero,
-                      value: _setAsDefault,
-                      title: const Text('Đặt model này làm mặc định server'),
-                      onChanged: _saving
-                          ? null
-                          : (value) => setState(() => _setAsDefault = value!),
-                    ),
-                    if (_error != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 8),
-                        child: Text(
-                          _error!,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        key: const ValueKey('provider-base-url'),
+                        controller: _baseURL,
+                        enabled: !_saving && !_fetching,
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                        decoration: const InputDecoration(
+                          labelText: 'Base URL',
+                        ),
+                        validator: (value) {
+                          final uri = Uri.tryParse(value?.trim() ?? '');
+                          if (uri == null ||
+                              !uri.hasAuthority ||
+                              !{'http', 'https'}.contains(uri.scheme)) {
+                            return 'Nhập URL http:// hoặc https:// hợp lệ.';
+                          }
+                          return null;
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        key: const ValueKey('provider-api-key'),
+                        controller: _secret,
+                        enabled: !_saving && !_fetching,
+                        obscureText: true,
+                        autocorrect: false,
+                        decoration: InputDecoration(
+                          labelText: widget.profile == null
+                              ? 'API key'
+                              : 'API key mới (để trống để giữ key đã lưu)',
+                        ),
+                        validator: (value) =>
+                            widget.profile == null &&
+                                (value == null || value.isEmpty)
+                            ? 'Hãy nhập API key.'
+                            : null,
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        key: const ValueKey('provider-models'),
+                        controller: _models,
+                        enabled: !_saving && !_fetching,
+                        minLines: 2,
+                        maxLines: 4,
+                        decoration: const InputDecoration(
+                          labelText: 'Model ID (mỗi dòng hoặc cách nhau bằng dấu phẩy)',
+                        ),
+                        validator: (value) => _modelIds.isEmpty
+                            ? 'Hãy nhập ít nhất một model.'
+                            : null,
+                      ),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          key: const ValueKey('provider-fetch-models'),
+                          onPressed: _saving || _fetching ? null : _fetchModels,
+                          icon: _fetching
+                              ? const SizedBox.square(
+                                  dimension: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.download_outlined),
+                          label: Text(
+                            _fetching
+                                ? 'Đang lấy model…'
+                                : 'Lấy danh sách model',
                           ),
                         ),
                       ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        key: const ValueKey('provider-default-model'),
+                        controller: _defaultModel,
+                        enabled: !_saving,
+                        decoration: const InputDecoration(
+                          labelText: 'Model mặc định (tuỳ chọn)',
+                        ),
+                        validator: (value) =>
+                            value != null &&
+                                value.trim().isNotEmpty &&
+                                !_modelIds.contains(value.trim())
+                            ? 'Model mặc định phải có trong danh sách.'
+                            : null,
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Headers',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      for (var index = 0; index < _headers.length; index++)
+                        _headerRow(index),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: _saving
+                              ? null
+                              : () => setState(
+                                  () =>
+                                      _headers.add(_HeaderControllers('', '')),
+                                ),
+                          icon: const Icon(Icons.add),
+                          label: const Text('Thêm header'),
+                        ),
+                      ),
+                      CheckboxListTile(
+                        key: const ValueKey('provider-set-default'),
+                        contentPadding: EdgeInsets.zero,
+                        value: _setAsDefault,
+                        title: const Text('Đặt model này làm mặc định server'),
+                        onChanged: _saving
+                            ? null
+                            : (value) => setState(() => _setAsDefault = value!),
+                      ),
+                      if (_error != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(
+                            _error!,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ),
