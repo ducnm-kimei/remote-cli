@@ -1,0 +1,51 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/features/servers/server_profile.dart';
+
+import '../../support/server_fixtures.dart';
+
+void main() {
+  for (final authType in ServerAuthType.values) {
+    test('JSON round trip preserves all fields for ${authType.name}', () {
+      final profile = testServer(
+        authType: authType,
+        port: 2222,
+        hostKeyFingerprint: 'SHA256:test-fingerprint',
+      );
+      final json =
+          jsonDecode(jsonEncode(profile.toJson())) as Map<String, dynamic>;
+      final restored = ServerProfile.fromJson(json);
+
+      expect(restored.toJson(), profile.toJson());
+      expect(restored.createdAt, profile.createdAt);
+      expect(json['authType'], authType.name);
+      expect(
+        json.keys,
+        unorderedEquals([
+          'id',
+          'name',
+          'host',
+          'port',
+          'username',
+          'authType',
+          'hostKeyFingerprint',
+          'createdAt',
+        ]),
+      );
+    });
+  }
+
+  test('port defaults to 22 and fingerprint can be absent', () {
+    final profile = testServer();
+    final json = profile.toJson()
+      ..remove('port')
+      ..remove('hostKeyFingerprint');
+    final restored = ServerProfile.fromJson(json);
+
+    expect(profile.port, 22);
+    expect(restored.port, 22);
+    expect(restored.hostKeyFingerprint, isNull);
+    expect(restored.toJson(), profile.toJson());
+  });
+}

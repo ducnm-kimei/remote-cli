@@ -1,0 +1,41 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import 'features/servers/server_form_screen.dart';
+import 'features/servers/server_list_screen.dart';
+
+final routerProvider = Provider<GoRouter>((ref) {
+  final router = GoRouter(
+    routes: [
+      GoRoute(
+        path: '/',
+        builder: (context, state) => const ServerListScreen(),
+        routes: [
+          GoRoute(
+            path: 'servers/new',
+            builder: (context, state) => const ServerFormScreen(),
+          ),
+          GoRoute(
+            path: 'servers/:id/edit',
+            builder: (context, state) => ServerFormScreen(
+              key: ValueKey(state.pathParameters['id']),
+              serverId: state.pathParameters['id']!,
+            ),
+          ),
+        ],
+      ),
+    ],
+    errorBuilder: (context, state) => Scaffold(
+      appBar: AppBar(title: const Text('Không tìm thấy trang')),
+      body: Center(
+        child: TextButton(
+          onPressed: () => context.go('/'),
+          child: const Text('Về danh sách server'),
+        ),
+      ),
+    ),
+  );
+  ref.onDispose(router.dispose);
+  return router;
+});
