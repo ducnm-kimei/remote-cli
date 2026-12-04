@@ -8,6 +8,7 @@ import 'features/servers/connection_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/servers/provider_profiles_screen.dart';
 import 'features/onboarding/model_provider_screen.dart';
+import 'features/lanes/global_lanes_screen.dart';
 import 'ui/shell/app_shell.dart';
 
 Page<void> _page(GoRouterState state, Widget child) =>
@@ -91,17 +92,41 @@ final routerProvider = Provider<GoRouter>((ref) {
             routes: [
               GoRoute(
                 path: '/chat',
-                pageBuilder: (context, state) =>
-                    _page(state, const ChatTabPlaceholder()),
+                pageBuilder: (context, state) => _page(
+                  state,
+                  GlobalLanesScreen(
+                    initialServerId: state.uri.queryParameters['serverId'],
+                  ),
+                ),
+                routes: [
+                  GoRoute(
+                    path: 'session/:serverId/:sessionId',
+                    parentNavigatorKey: root,
+                    pageBuilder: (context, state) => _page(
+                      state,
+                      ConnectionScreen(
+                        key: ValueKey(
+                          '${state.pathParameters['serverId']}/${state.pathParameters['sessionId']}',
+                        ),
+                        serverId: state.pathParameters['serverId']!,
+                        selectedSessionId: state.pathParameters['sessionId'],
+                      ),
+                    ),
+                  ),
+                ],
               ),
               GoRoute(
                 path: '/servers/:id',
                 pageBuilder: (context, state) => _page(
                   state,
-                  ConnectionScreen(
-                    key: ValueKey(state.pathParameters['id']),
-                    serverId: state.pathParameters['id']!,
-                  ),
+                  state.extra == true
+                      ? GlobalLanesScreen(
+                          initialServerId: state.pathParameters['id'],
+                        )
+                      : ConnectionScreen(
+                          key: ValueKey(state.pathParameters['id']),
+                          serverId: state.pathParameters['id']!,
+                        ),
                 ),
                 routes: [
                   GoRoute(

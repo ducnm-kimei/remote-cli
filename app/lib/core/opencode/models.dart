@@ -58,6 +58,7 @@ class OpencodeSession {
     this.parentId,
     this.title = 'Lane chưa có tiêu đề',
     this.updatedAt,
+    this.archivedAt,
   });
 
   final String id;
@@ -66,6 +67,7 @@ class OpencodeSession {
   final String? parentId;
   final String title;
   final DateTime? updatedAt;
+  final DateTime? archivedAt;
 
   factory OpencodeSession.fromJson(Map<String, dynamic> json) {
     final time = jsonObject(json['time']);
@@ -76,6 +78,9 @@ class OpencodeSession {
       parentId: jsonString(json['parentID']),
       title: jsonString(json['title']) ?? 'Lane chưa có tiêu đề',
       updatedAt: jsonTime(time['updated']) ?? jsonTime(time['created']),
+      archivedAt: time['archived'] is num && (time['archived'] as num) > 0
+          ? jsonTime(time['archived'])
+          : null,
     );
   }
 
@@ -85,8 +90,11 @@ class OpencodeSession {
     'directory': directory,
     'title': title,
     if (parentId != null) 'parentID': parentId,
-    if (updatedAt != null)
-      'time': {'updated': updatedAt!.millisecondsSinceEpoch},
+    if (updatedAt != null || archivedAt != null)
+      'time': {
+        if (updatedAt != null) 'updated': updatedAt!.millisecondsSinceEpoch,
+        if (archivedAt != null) 'archived': archivedAt!.millisecondsSinceEpoch,
+      },
   };
 }
 

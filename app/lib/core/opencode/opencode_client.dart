@@ -167,6 +167,64 @@ class OpencodeClient {
     );
   }
 
+  Future<OpencodeSession> updateSession(
+    String id, {
+    required String directory,
+    String? title,
+    DateTime? archivedAt,
+    bool restore = false,
+  }) async => OpencodeSession.fromJson(
+    jsonObject(
+      await _request(
+        'PATCH',
+        '/session/${Uri.encodeComponent(id)}',
+        query: {'directory': directory},
+        body: {
+          if (title != null) 'title': title.trim(),
+          if (archivedAt != null || restore)
+            'time': {'archived': archivedAt?.millisecondsSinceEpoch ?? 0},
+        },
+      ),
+    ),
+  );
+
+  // Discover support without changing a real session to probe the server.
+  Future<bool> supportsSessionArchive() async {
+    Map<String, dynamic> document;
+    try {
+      document = jsonObject(await _request('GET', '/doc'));
+    } on OpencodeHttpException catch (error) {
+      if (error.statusCode == 404 || error.statusCode == 405) return false;
+      rethrow;
+    }
+    Map<String, dynamic> resolve(Object? value) {
+      var schema = jsonObject(value);
+      final seen = <String>{};
+      while (true) {
+        final reference = schema[r'$ref'];
+        if (reference is! String) break;
+        if (!reference.startsWith('#/') || !seen.add(reference)) return {};
+        Object? target = document;
+        for (final part in reference.substring(2).split('/')) {
+          target = jsonObject(
+            target,
+          )[part.replaceAll('~1', '/').replaceAll('~0', '~')];
+        }
+        schema = jsonObject(target);
+      }
+      return schema;
+    }
+
+    final paths = jsonObject(document['paths']);
+    final session = jsonObject(paths['/session/{sessionID}']);
+    final patch = jsonObject(session['patch']);
+    final body = resolve(patch['requestBody']);
+    final content = jsonObject(jsonObject(body['content'])['application/json']);
+    final properties = jsonObject(resolve(content['schema'])['properties']);
+    return jsonObject(resolve(properties['time'])['properties'])
+        .containsKey('archived');
+  }
+
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
   }) async {
