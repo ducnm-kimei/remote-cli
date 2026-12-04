@@ -80,6 +80,11 @@ Sự kiện SSE quan trọng:
 4. Mở local port-forward `127.0.0.1:<random>` → `127.0.0.1:4096`.
 5. Mở SSE `/global/event`, tải `/project`, `/session`, `/session/status`, `/permission`, `/question`.
 
+### 4.2b Onboarding model (quyết định 2026-12-04)
+- Sau khi SSH ready, server chưa có provider trả phí → vẫn **dùng được ngay** bằng model miễn phí của OpenCode Zen (không cần key).
+- Màn hình "Model & provider" cho 3 cách: đăng nhập tài khoản OAuth (ChatGPT Plus/Pro, GitHub Copilot…, ưu tiên kiểu headless/mã thiết bị), nhập API key cho provider có sẵn, hoặc provider custom do **trợ lý AI chạy bằng model miễn phí** tạo cấu hình từ thông tin người dùng dán vào.
+- Secret luôn bị che trước khi gửi cho model miễn phí; key thật chỉ ghi thẳng vào file key trên server.
+
 ### 4.3 Chat trong một lane
 - Mở lane → `GET /session/{id}/message` (phân trang) → render.
 - Gửi → `prompt_async` → nội dung về qua SSE (`message.part.delta` để hiện chữ chạy).
