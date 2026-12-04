@@ -1,0 +1,359 @@
+import 'dart:async';
+import 'dart:developer' as developer;
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/opencode/opencode_client.dart';
+import '../../core/opencode/opencode_event.dart';
+import '../../core/opencode/onboarding_models.dart';
+import '../lanes/lanes_controller.dart';
+import '../servers/provider_repository.dart';
+import 'handoff_policy.dart';
+import 'handoff_repository.dart';
+import 'handoff_service.dart';
+
+class LaneHandoffState {
+  const LaneHandoffState({
+    this.decision = const HandoffDecision(),
+    this.transferring = false,
+    this.link,
+    this.error,
+  });
+  final HandoffDecision decision;
+  final bool transferring;
+  final LaneLink? link;
+  final String? error;
+}
+
+final handoffServiceProvider = Provider((ref) => HandoffService());
+final handoffControllerProvider =
+    NotifierProvider.family<
+      HandoffController,
+      Map<String, LaneHandoffState>,
+      String
+    >(HandoffController.new);
+
+class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
+  HandoffController(this.serverId);
+  final String serverId;
+  final _errors = <String, String>{};
+  final _checking = <String, Future<HandoffDecision>>{};
+  final _transfers = <String, Future<LaneLink?>>{};
+  Timer? _recoveryTimer;
+  @override
+  Map<String, LaneHandoffState> build() {
+    ref.onDispose(() => _recoveryTimer?.cancel());
+    return {};
+  }
+
+  void _retryDeliveryLater() {
+    if (!ref.mounted || _recoveryTimer?.isActive == true) return;
+    _recoveryTimer = Timer(const Duration(seconds: 5), () {
+      if (ref.mounted) unawaited(recoverPending());
+    });
+  }
+
+  void _put(String id, LaneHandoffState value) {
+    if (ref.mounted) state = {...state, id: value};
+  }
+
+  void onEvent(OpencodeEvent event) {
+    final id = event.sessionID;
+    if (id == null || _transfers.containsKey(id)) return;
+    final error = event.type == 'session.error'
+        ? opencodeError(event.properties['error'])
+        : event.type == 'message.updated'
+        ? MessageInfo.fromJson(jsonObject(event.properties['info'])).error
+        : null;
+    if (HandoffPolicy.isLimitError(error)) _errors[id] = error!;
+    if (error != null ||
+        event.type == 'session.idle' ||
+        (event.type == 'session.status' &&
+            jsonObject(event.properties['status'])['type'] == 'idle')) {
+      unawaited(
+        inspect(id)
+            .then((decision) async {
+              if (decision.reactive && decision.canTransfer) await transfer(id);
+            })
+            .catchError((Object _) {
+              // Re-evaluate from an authoritative snapshot at the next send/reconnect.
+            }),
+      );
+    }
+  }
+
+  Future<HandoffDecision> inspect(String id, {ChatModel? selectedModel}) {
+    if (_checking[id] case final operation?) return operation;
+    final operation = _inspect(id, selectedModel: selectedModel);
+    _checking[id] = operation;
+    return operation.whenComplete(() => _checking.remove(id));
+  }
+
+  Future<HandoffDecision> _inspect(
+    String id, {
+    ChatModel? selectedModel,
+  }) async {
+    final client = ref.read(laneClientProvider(serverId));
+    final lanes = ref.read(lanesControllerProvider(serverId));
+    final lane = lanes.lanes[id];
+    if (client == null ||
+        lane == null ||
+        lanes.childSessionIds.contains(id) ||
+        lane.title.startsWith('handoff (tạm)')) {
+      return const HandoffDecision();
+    }
+    final data = await ref.read(handoffRepositoryProvider.future);
+    if (data.outgoing(serverId, id) != null) return const HandoffDecision();
+    final history = await client.messages(
+      id,
+      directory: lane.directory,
+      limit: null,
+    );
+    final usage = lastUsage(history);
+    final model =
+        selectedModel ??
+        history.reversed
+            .where((m) => m.info.model != null)
+            .firstOrNull
+            ?.info
+            .model;
+    final error =
+        _errors[id] ??
+        history.reversed
+            .where((m) => m.info.role == 'assistant')
+            .firstOrNull
+            ?.info
+            .error;
+    final learned = HandoffPolicy.learnMaxTurns(error);
+    if (learned != null &&
+        model != null &&
+        data.limits[model.providerId] != learned) {
+      await ref
+          .read(handoffRepositoryProvider.notifier)
+          .limit(model.providerId, learned);
+    }
+    final profiles = await ref.read(providerRepositoryProvider.future);
+    final declared = profiles
+        .where((p) => p.providerKey == model?.providerId)
+        .firstOrNull
+        ?.maxTurns;
+    ProviderModelInfo? metadata;
+    try {
+      final catalog = await client.providerCatalog();
+      metadata = catalog.providers
+          .where((p) => p.id == model?.providerId)
+          .firstOrNull
+          ?.models[model?.modelId];
+    } catch (_) {
+      // Unknown context limits still use the absolute budget and error limits.
+    }
+    final busy =
+        (await client.sessionStatus(directory: lane.directory))[id]?.isBusy ==
+        true;
+    final decision = const HandoffPolicy().evaluate(
+      contextTokens: usage?.contextTokens ?? 0,
+      turns: modelTurns(history),
+      model: metadata,
+      providerId: model?.providerId,
+      maxTurns: data.limits[model?.providerId] ?? learned ?? declared,
+      error: error,
+      busy: busy,
+      settings: data.settings,
+    );
+    final previous = state[id];
+    _put(
+      id,
+      LaneHandoffState(
+        decision: decision,
+        link: previous?.link,
+        transferring: previous?.transferring ?? false,
+      ),
+    );
+    if (decision.needed && decision.reason != previous?.decision.reason) {
+      developer.log('${lane.id}: ${decision.reason}', name: 'handoff');
+    }
+    return decision;
+  }
+
+  Future<bool> beforeSend(
+    String id,
+    String text, {
+    ChatModel? model,
+    String? agent,
+  }) async {
+    if (_transfers.containsKey(id)) throw StateError('Đang tóm tắt context.');
+    HandoffDecision decision;
+    try {
+      decision = await inspect(id, selectedModel: model);
+    } catch (_) {
+      // A metadata/settings outage must not prevent ordinary chat.
+      return false;
+    }
+    // Another request may have started transferring while inspection was awaited.
+    // Joining its future would acknowledge text that was never handed over.
+    if (_transfers.containsKey(id)) throw StateError('Đang tóm tắt context.');
+    if (ref
+            .read(handoffRepositoryProvider)
+            .asData
+            ?.value
+            .outgoing(serverId, id) !=
+        null) {
+      throw StateError('Lane đã được chuyển. Hãy mở lane kế tiếp.');
+    }
+    if (!decision.canTransfer) return false;
+    final link = await transfer(id, pending: text, model: model, agent: agent);
+    if (link == null) throw StateError('Chưa chuyển được lane. Hãy thử lại.');
+    return true;
+  }
+
+  Future<LaneLink?> transfer(
+    String id, {
+    String? pending,
+    ChatModel? model,
+    String? agent,
+    bool manual = false,
+  }) {
+    if (_transfers[id] case final operation?) return operation;
+    final operation = _transfer(
+      id,
+      pending: pending,
+      model: model,
+      agent: agent,
+      manual: manual,
+    );
+    _transfers[id] = operation;
+    return operation.whenComplete(() => _transfers.remove(id));
+  }
+
+  Future<void> recoverPending() async {
+    final client = ref.read(laneClientProvider(serverId));
+    if (client == null) return;
+    try {
+      final data = await ref.read(handoffRepositoryProvider.future);
+      for (final link in data.links.where(
+        (l) => l.serverId == serverId && !l.accepted,
+      )) {
+        if (_transfers.containsKey(link.oldId)) continue;
+        final operation = _recover(client, link);
+        _transfers[link.oldId] = operation;
+        try {
+          await operation;
+        } finally {
+          _transfers.remove(link.oldId);
+        }
+      }
+    } catch (_) {
+      // Retained links are reconciled again on the next snapshot/reconnect.
+    }
+  }
+
+  Future<LaneLink?> _recover(OpencodeClient client, LaneLink link) async {
+    _put(link.oldId, const LaneHandoffState(transferring: true));
+    try {
+      final recovered = await ref
+          .read(handoffServiceProvider)
+          .resume(
+            client: client,
+            link: link,
+            saveLink: ref.read(handoffRepositoryProvider.notifier).link,
+          );
+      _put(link.oldId, LaneHandoffState(link: recovered));
+      ref
+          .read(lanesControllerProvider(serverId).notifier)
+          .handoffCompleted(recovered);
+      return recovered;
+    } catch (_) {
+      _put(
+        link.oldId,
+        const LaneHandoffState(
+          error: 'Bàn giao đang chờ kết nối lại để gửi tiếp.',
+        ),
+      );
+      _retryDeliveryLater();
+      return null;
+    }
+  }
+
+  Future<LaneLink?> _transfer(
+    String id, {
+    String? pending,
+    ChatModel? model,
+    String? agent,
+    required bool manual,
+  }) async {
+    final client = ref.read(laneClientProvider(serverId));
+    final lanes = ref.read(lanesControllerProvider(serverId));
+    final lane = lanes.lanes[id];
+    if (client == null ||
+        lane == null ||
+        lanes.childSessionIds.contains(id) ||
+        lane.title.startsWith('handoff (tạm)')) {
+      return null;
+    }
+    final data = await ref.read(handoffRepositoryProvider.future);
+    if (data.outgoing(serverId, id) case final link?) return link;
+    // Never abort an active agent, including when the user taps the manual action.
+    if ((await client.sessionStatus(directory: lane.directory))[id]?.isBusy ==
+        true) {
+      return null;
+    }
+    final decision = state[id]?.decision ?? const HandoffDecision();
+    _put(id, LaneHandoffState(decision: decision, transferring: true));
+    try {
+      final history = await client.messages(
+        id,
+        directory: lane.directory,
+        limit: null,
+      );
+      final last = history.reversed
+          .where((m) => m.info.role == 'assistant')
+          .firstOrNull
+          ?.info;
+      final options = await client.chatOptions(directory: lane.directory);
+      model ??= last?.model ?? options.defaultModel;
+      agent ??= last?.agent ?? options.defaultAgent;
+      if (model == null) throw StateError('Lane chưa có model để tóm tắt.');
+      if (decision.reactive && pending == null) {
+        pending = history.reversed
+            .where((m) => m.info.role == 'user')
+            .firstOrNull
+            ?.text;
+      }
+      final link = await ref
+          .read(handoffServiceProvider)
+          .transfer(
+            client: client,
+            serverId: serverId,
+            lane: OpencodeSession(
+              id: id,
+              title: lane.title,
+              directory: lane.directory,
+              projectId: lane.projectId,
+            ),
+            model: model,
+            agent: agent,
+            pending: pending,
+            history: history,
+            reason: manual ? 'Chuyển lane thủ công.' : decision.reason,
+            saveLink: ref.read(handoffRepositoryProvider.notifier).link,
+            writeMarker: true,
+          );
+      await ref.read(lanesControllerProvider(serverId).notifier).refresh();
+      _put(id, LaneHandoffState(decision: decision, link: link));
+      ref
+          .read(lanesControllerProvider(serverId).notifier)
+          .handoffCompleted(link);
+      return link;
+    } catch (_) {
+      _put(
+        id,
+        LaneHandoffState(
+          decision: decision,
+          error: 'Không hoàn tất chuyển lane. Kiểm tra kết nối; liên kết lane đã tạo được giữ lại.',
+        ),
+      );
+      _retryDeliveryLater();
+      rethrow;
+    }
+  }
+}

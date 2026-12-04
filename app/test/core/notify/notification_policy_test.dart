@@ -30,6 +30,7 @@ OpencodeEvent eventFor(NotificationKind kind) => OpencodeEvent(
     NotificationKind.permission => 'permission.asked',
     NotificationKind.question => 'question.asked',
     NotificationKind.error => 'session.error',
+    NotificationKind.handoff => 'lane.handoff',
   },
   receivedAt: now,
   directory: '/repo/project',
@@ -43,6 +44,11 @@ OpencodeEvent eventFor(NotificationKind kind) => OpencodeEvent(
       },
     },
     NotificationKind.idle => {'sessionID': 'lane'},
+    NotificationKind.handoff => {
+      'sessionID': 'lane',
+      'oldID': 'old',
+      'title': 'Sửa API',
+    },
     NotificationKind.permission => {
       'id': 'per_1',
       'sessionID': 'lane',

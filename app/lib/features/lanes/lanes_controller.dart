@@ -6,6 +6,8 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/sse_client.dart';
+import '../handoff/handoff_controller.dart';
+import '../handoff/handoff_service.dart';
 import 'lane_reducer.dart';
 import 'lane_state.dart';
 import 'lane_transition.dart';
@@ -139,6 +141,26 @@ class LanesController extends Notifier<LaneState> {
     _transitions.add(
       LaneTransition(event: event, before: before, after: state),
     );
+    ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
+  }
+
+  void handoffCompleted(LaneLink link) {
+    _transitions.add(
+      LaneTransition(
+        event: OpencodeEvent(
+          type: 'lane.handoff',
+          directory: link.directory,
+          properties: {
+            'sessionID': link.newId,
+            'oldID': link.oldId,
+            'title': link.oldTitle,
+          },
+          receivedAt: DateTime.now().toUtc(),
+        ),
+        before: state,
+        after: state,
+      ),
+    );
   }
 
   Future<void> refresh() {
@@ -166,9 +188,17 @@ class LanesController extends Notifier<LaneState> {
                   after: state,
                 ),
               );
+              ref
+                  .read(handoffControllerProvider(serverId).notifier)
+                  .onEvent(event);
             }
           }
           _hasSnapshot = true;
+          unawaited(
+            ref
+                .read(handoffControllerProvider(serverId).notifier)
+                .recoverPending(),
+          );
         })
         .catchError((Object error) {
           if (_current(generation)) {

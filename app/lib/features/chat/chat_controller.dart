@@ -7,6 +7,7 @@ import '../../core/opencode/message_id.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../lanes/lanes_controller.dart';
+import '../handoff/handoff_controller.dart';
 import 'chat_reducer.dart';
 import 'chat_state.dart';
 
@@ -58,6 +59,7 @@ class ChatController extends Notifier<ChatState> {
   Future<void>? _refreshing;
   List<OpencodeEvent>? _buffer;
   bool _refreshAgain = false;
+  bool _preparingSend = false;
 
   @override
   ChatState build() {
@@ -260,6 +262,7 @@ class ChatController extends Notifier<ChatState> {
   }
 
   Future<bool> send(String text) async {
+    if (_preparingSend) return false;
     if (text.trim().isEmpty ||
         _client == null ||
         !state.connected ||
@@ -267,6 +270,7 @@ class ChatController extends Notifier<ChatState> {
       return false;
     }
     final preferences = ref.read(chatPreferencesProvider(key));
+    final generation = _generation;
     final model =
         preferences.model ??
         state.lastAssistant?.model ??
@@ -275,6 +279,21 @@ class ChatController extends Notifier<ChatState> {
         preferences.agent ??
         state.lastAssistant?.agent ??
         state.options.defaultAgent;
+    _preparingSend = true;
+    try {
+      final moved = await ref
+          .read(handoffControllerProvider(key.serverId).notifier)
+          .beforeSend(key.sessionId, text, model: model, agent: agent);
+      if (moved) {
+        ref.read(chatPreferencesProvider(key).notifier).draft('');
+        return true;
+      }
+    } catch (_) {
+      return false;
+    } finally {
+      _preparingSend = false;
+    }
+    if (!_current(generation) || !state.connected) return false;
     final now = DateTime.now().toUtc();
     final id = newMessageId();
     final message = ChatMessage(
@@ -307,12 +326,32 @@ class ChatController extends Notifier<ChatState> {
   }
 
   Future<bool> retry(String id) async {
+    if (_preparingSend) return false;
     final message = state.messages.where((m) => m.info.id == id).firstOrNull;
     if (message == null ||
         (message.delivery != MessageDelivery.failed &&
             message.delivery != MessageDelivery.uncertain)) {
       return false;
     }
+    _preparingSend = true;
+    final generation = _generation;
+    try {
+      if (await ref
+          .read(handoffControllerProvider(key.serverId).notifier)
+          .beforeSend(
+            key.sessionId,
+            message.text,
+            model: message.info.model,
+            agent: message.info.agent,
+          )) {
+        return true;
+      }
+    } catch (_) {
+      return false;
+    } finally {
+      _preparingSend = false;
+    }
+    if (!_current(generation)) return false;
     return _send(message);
   }
 

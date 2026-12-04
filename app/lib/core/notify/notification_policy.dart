@@ -101,6 +101,7 @@ class NotificationPolicy {
       return null;
     }
     final lane = after.lanes[sessionId] ?? before.lanes[sessionId];
+    if (lane?.title.startsWith('handoff (tạm)') == true) return null;
     final directory = lane?.directory ?? event.directory ?? '';
     final laneTitle = lane?.title ?? 'Lane $sessionId';
     NotificationKind kind;
@@ -109,6 +110,11 @@ class NotificationPolicy {
     String? requestId;
     List<NotificationAction> actions = const [];
     switch (event.type) {
+      case 'lane.handoff':
+        kind = NotificationKind.handoff;
+        title =
+            '🔁 ${event.properties['title'] ?? laneTitle}: đã tóm tắt và tiếp tục ở lane mới';
+        body = 'Chạm để mở lane mới.';
       case 'session.created':
         if (jsonObject(event.properties['info'])['parentID'] != null ||
             after.childSessionIds.contains(sessionId) ||

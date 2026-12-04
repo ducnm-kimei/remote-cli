@@ -12,6 +12,7 @@ class NotificationDeduplicator {
       case NotificationKind.permission || NotificationKind.question:
         identity = intent.requestId ?? '';
       case NotificationKind.created:
+      case NotificationKind.handoff:
         identity = intent.sessionId;
       case NotificationKind.idle:
         final lane = transition.before.lanes[intent.sessionId];

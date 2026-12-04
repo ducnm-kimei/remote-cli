@@ -12,6 +12,7 @@ import 'package:remote_cli/core/notify/pending_action_queue.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/handoff/handoff_service.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/settings/settings_controller.dart';
 import 'package:remote_cli/router.dart';
@@ -88,6 +89,7 @@ class TestNotifyClient extends FakeLaneClient {
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
+    int? limit = 100,
   }) async => [
     ChatMessage(
       info: MessageInfo(id: 'msg', sessionId: sessionId, role: 'assistant'),
@@ -253,6 +255,95 @@ void main() {
     ]);
     expect(await PendingActionQueue(store).read(), isEmpty);
     expect(gateway.cancelled.single.requestId, 'p');
+  });
+
+  test('background handoff notifies once, opens its successor and retains permission/idle notifications', () async {
+    await coordinator.start();
+    ready('a');
+    await flush();
+    coordinator.setForeground(false);
+    final stream = streams[11001]!;
+    stream.emit(
+      const OpencodeEvent(
+        type: 'session.updated',
+        directory: '/project',
+        properties: {
+          'info': {
+            'id': 'next',
+            'title': 'Lane (tiếp 1)',
+            'projectID': 'p',
+            'directory': '/project',
+          },
+        },
+      ),
+    );
+    await flush();
+    expect(gateway.shown, isEmpty);
+    const link = LaneLink(
+      serverId: 'a',
+      oldId: 'lane',
+      newId: 'next',
+      oldTitle: 'Lane',
+      newTitle: 'Lane (tiếp 1)',
+      directory: '/project',
+      messageId: 'handoff',
+      summary: 'summary',
+      reason: 'budget',
+    );
+    final lanes = container.read(lanesControllerProvider('a').notifier);
+    lanes.handoffCompleted(link);
+    lanes.handoffCompleted(link);
+    await flush();
+    final handoff = gateway.shown.single;
+    expect(handoff.kind, NotificationKind.handoff);
+    expect(handoff.title, '🔁 Lane: đã tóm tắt và tiếp tục ở lane mới');
+    expect(handoff.sessionId, 'next');
+    coordinator.openLane(handoff.target);
+    expect(
+      container.read(routerProvider).routeInformationProvider.value.uri.path,
+      '/servers/a/lanes/next',
+    );
+
+    stream.emit(
+      const OpencodeEvent(
+        type: 'permission.asked',
+        directory: '/project',
+        properties: {
+          'sessionID': 'next',
+          'id': 'per_next',
+          'permission': 'bash',
+          'patterns': ['dart analyze'],
+        },
+      ),
+    );
+    stream.emit(
+      const OpencodeEvent(
+        type: 'permission.replied',
+        properties: {'sessionID': 'next', 'requestID': 'per_next'},
+      ),
+    );
+    stream.emit(
+      const OpencodeEvent(
+        type: 'session.status',
+        properties: {
+          'sessionID': 'next',
+          'status': {'type': 'busy'},
+        },
+      ),
+    );
+    stream.emit(
+      const OpencodeEvent(
+        type: 'session.idle',
+        properties: {'sessionID': 'next'},
+      ),
+    );
+    await flush();
+    expect(gateway.shown.map((intent) => intent.kind), [
+      NotificationKind.handoff,
+      NotificationKind.permission,
+      NotificationKind.idle,
+    ]);
+    expect(gateway.shown.every((intent) => intent.sessionId == 'next'), true);
   });
 
   test('background isolate port dispatches through the existing connection without navigation', () async {

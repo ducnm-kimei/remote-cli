@@ -11,6 +11,8 @@ import '../../core/opencode/semver.dart';
 import '../chat/chat_screen.dart';
 import '../servers/server_repository.dart';
 import '../onboarding/model_provider_screen.dart';
+import '../handoff/handoff_controller.dart';
+import '../handoff/handoff_repository.dart';
 import 'lane_state.dart';
 import 'lanes_controller.dart';
 
@@ -56,6 +58,18 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(handoffControllerProvider(widget.serverId), (before, next) {
+      final id = widget.selectedSessionId;
+      final link = next[id]?.link;
+      if (link != null && before?[id]?.link == null) {
+        context.go('$_serverPath/lanes/${Uri.encodeComponent(link.newId)}');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Đã tóm tắt và chuyển sang lane mới. ${link.reason}'),
+          ),
+        );
+      }
+    });
     final state = ref.watch(lanesControllerProvider(widget.serverId));
     final connection = ref.watch(
       connectionManagerProvider.select(
@@ -231,96 +245,129 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
           lane: lane,
         );
 
-  Widget _laneList(LaneState state) => RefreshIndicator(
-    onRefresh: () =>
-        ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
-    child: CustomScrollView(
-      key: const ValueKey('lane-list'),
-      physics: const AlwaysScrollableScrollPhysics(),
-      slivers: [
-        if (state.lanes.isEmpty)
-          SliverFillRemaining(
-            hasScrollBody: false,
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.forum_outlined, size: 48),
-                    const SizedBox(height: 12),
-                    Text(
-                      state.isLoading ? 'Đang tải lane…' : 'Chưa có lane nào',
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      state.projects.isEmpty
-                          ? 'Kéo xuống để tải lại danh sách project.'
-                          : 'Bấm ＋ Lane mới để bắt đầu.',
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        for (final group in state.groups) ...[
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
-              child: Text(
-                group.project.name,
-                key: ValueKey('project-${group.project.id}'),
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-            ),
-          ),
-          SliverList.builder(
-            itemCount: group.lanes.length,
-            itemBuilder: (context, index) {
-              final lane = group.lanes[index];
-              return ListTile(
-                key: ValueKey('lane-${lane.id}'),
-                selected: lane.id == widget.selectedSessionId,
-                title: Text(
-                  lane.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 4, bottom: 8),
+  Widget _laneList(LaneState state) {
+    final data = ref.watch(handoffRepositoryProvider).asData?.value;
+    bool transferred(Lane lane) =>
+        data?.outgoing(widget.serverId, lane.id) != null;
+    final groups = [
+      for (final group in state.groups)
+        LaneGroup(
+          group.project,
+          group.lanes
+              .where(
+                (lane) =>
+                    !lane.title.startsWith('handoff (tạm)') &&
+                    (!(data?.settings.hideTransferred ?? true) ||
+                        !transferred(lane)),
+              )
+              .toList()
+            ..sort((a, b) {
+              final moved = (transferred(a) ? 1 : 0).compareTo(
+                transferred(b) ? 1 : 0,
+              );
+              return moved != 0 ? moved : compareLanes(a, b);
+            }),
+        ),
+    ].where((g) => g.lanes.isNotEmpty).toList();
+    return RefreshIndicator(
+      onRefresh: () =>
+          ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
+      child: CustomScrollView(
+        key: const ValueKey('lane-list'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          if (groups.isEmpty)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
+                      const Icon(Icons.forum_outlined, size: 48),
+                      const SizedBox(height: 12),
                       Text(
-                        relativeUpdatedAt(
-                          lane.updatedAt,
-                          DateTime.now().toUtc(),
-                        ),
+                        state.isLoading
+                            ? 'Đang tải lane…'
+                            : state.lanes.isEmpty
+                            ? 'Chưa có lane nào'
+                            : 'Không có lane hiển thị',
                       ),
-                      const SizedBox(height: 4),
-                      LaneBadges(lane: lane),
-                      if (lane.lastError case final error?)
-                        Text(
-                          error,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
+                      const SizedBox(height: 8),
+                      Text(
+                        state.projects.isEmpty
+                            ? 'Kéo xuống để tải lại danh sách project.'
+                            : 'Bấm ＋ Lane mới để bắt đầu.',
+                        textAlign: TextAlign.center,
+                      ),
                     ],
                   ),
                 ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => context.go(
-                  '$_serverPath/lanes/${Uri.encodeComponent(lane.id)}',
+              ),
+            ),
+          for (final group in groups) ...[
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
+                child: Text(
+                  group.project.name,
+                  key: ValueKey('project-${group.project.id}'),
+                  style: Theme.of(context).textTheme.titleMedium,
                 ),
-              );
-            },
-          ),
+              ),
+            ),
+            SliverList.builder(
+              itemCount: group.lanes.length,
+              itemBuilder: (context, index) {
+                final lane = group.lanes[index];
+                return Opacity(
+                  opacity: transferred(lane) ? .5 : 1,
+                  child: ListTile(
+                    key: ValueKey('lane-${lane.id}'),
+                    selected: lane.id == widget.selectedSessionId,
+                    title: Text(
+                      lane.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 4, bottom: 8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            relativeUpdatedAt(
+                              lane.updatedAt,
+                              DateTime.now().toUtc(),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          LaneBadges(lane: lane),
+                          if (transferred(lane)) const Text('Đã chuyển ›'),
+                          if (lane.lastError case final error?)
+                            Text(
+                              error,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                        ],
+                      ),
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => context.go(
+                      '$_serverPath/lanes/${Uri.encodeComponent(lane.id)}',
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+          const SliverToBoxAdapter(child: SizedBox(height: 96)),
         ],
-        const SliverToBoxAdapter(child: SizedBox(height: 96)),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 
   Future<void> _newLane(List<OpencodeProject> projects) => showDialog<void>(
     context: context,

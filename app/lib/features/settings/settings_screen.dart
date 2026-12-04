@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/background/background_keeper.dart';
 import '../../core/notify/notification_intent.dart';
 import '../servers/server_repository.dart';
+import '../handoff/handoff_settings_panel.dart';
 import 'app_settings.dart';
 import 'settings_controller.dart';
 
@@ -115,6 +116,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   NotificationKind.permission => 'Agent xin quyền',
                   NotificationKind.question => 'Agent hỏi',
                   NotificationKind.error => 'Lỗi',
+                  NotificationKind.handoff => 'Tóm tắt và chuyển lane',
                 }),
                 value: !disabled.contains(kind),
                 onChanged: _saving
@@ -184,6 +186,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               label: const Text('Mở Cài đặt của điện thoại'),
             ),
             const SizedBox(height: 16),
+            const HandoffSettingsPanel(),
             const Text(
               'Khi app đang mở, thông báo hiện bằng banner trong app. Lane đang xem sẽ không hiện banner.',
             ),

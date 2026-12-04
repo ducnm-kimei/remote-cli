@@ -28,6 +28,7 @@ class _SmokeClient extends OpencodeClient {
     String? agent,
     String? system,
     Map<String, bool>? tools,
+    bool noReply = false,
   }) async {
     if ([text, system ?? ''].any(
       (value) => value.contains(_fakeApiKey) || value.contains(_fakeHeader),

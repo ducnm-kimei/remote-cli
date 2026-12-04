@@ -258,6 +258,7 @@ class _ToolAttemptClient extends FakeOnboardingClient {
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
+    int? limit = 100,
   }) {
     if (permissionReplies.length >= 2) {
       return super.messages(sessionId, directory: directory);
