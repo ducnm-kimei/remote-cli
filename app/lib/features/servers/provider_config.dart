@@ -115,7 +115,11 @@ class ProviderInstaller {
     }
     final headerError = ProviderProfile.validateHeaders(profile.headers);
     if (headerError != null) throw ArgumentError(headerError);
-    final headers = <String, String>{...profile.headers};
+    final keyReference = '{file:~/.config/opencode/${profile.providerKey}.key}';
+    final headers = <String, String>{
+      for (final entry in profile.headers.entries)
+        entry.key: entry.value.replaceAll(keyReference, secret),
+    };
     headers['Authorization'] = 'Bearer $secret';
     final config = StringBuffer()
       ..writeln(
@@ -129,7 +133,7 @@ class ProviderInstaller {
       config.writeln('header = ${_curlConfig('${entry.key}: ${entry.value}')}');
     }
     final result = await ssh.execStreaming(
-      'curl -fsS --config -',
+      r"curl -sS --write-out '\nREMOTE_CLI_HTTP:%{http_code}' --config -",
       timeout: const Duration(seconds: 30),
       stdin: utf8.encode(config.toString()),
       onOutput: (_) {},
@@ -139,7 +143,16 @@ class ProviderInstaller {
         'Không lấy được model. Kiểm tra URL, API key và log server.',
       );
     }
-    final decoded = jsonDecode(result.stdout);
+    final status = RegExp(r'\nREMOTE_CLI_HTTP:(\d{3})$')
+        .firstMatch(result.stdout);
+    if (status != null && int.parse(status.group(1)!) >= 400) {
+      throw StateError(
+        'Không lấy được model: HTTP ${status.group(1)}. Kiểm tra URL, key và header.',
+      );
+    }
+    final decoded = jsonDecode(
+      status == null ? result.stdout : result.stdout.substring(0, status.start),
+    );
     final rows = decoded is List
         ? decoded
         : decoded is Map

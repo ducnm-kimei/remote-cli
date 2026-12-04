@@ -10,6 +10,7 @@ import '../../core/opencode/models.dart';
 import '../../core/opencode/semver.dart';
 import '../chat/chat_screen.dart';
 import '../servers/server_repository.dart';
+import '../onboarding/model_provider_screen.dart';
 import 'lane_state.dart';
 import 'lanes_controller.dart';
 
@@ -106,8 +107,12 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
             icon: const Icon(Icons.link_off),
           ),
           PopupMenuButton<String>(
-            tooltip: 'Provider',
+            tooltip: 'Model & provider',
             onSelected: (action) {
+              if (action == 'models') {
+                context.push('$_serverPath/models');
+                return;
+              }
               final query = <String, String>{
                 'serverId': widget.serverId,
                 if (action == 'install' || action == 'remove') 'action': action,
@@ -117,6 +122,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
               );
             },
             itemBuilder: (context) => const [
+              PopupMenuItem(value: 'models', child: Text('Model & provider')),
               PopupMenuItem(value: 'install', child: Text('Cài provider…')),
               PopupMenuItem(value: 'remove', child: Text('Gỡ provider…')),
               PopupMenuItem(value: 'profiles', child: Text('Hồ sơ provider')),
@@ -139,6 +145,12 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
       body: SafeArea(
         child: Column(
           children: [
+            if (!chatOnly)
+              FreeModelBanner(
+                key: ValueKey('models-${widget.serverId}'),
+                serverId: widget.serverId,
+                onOpen: () => context.push('$_serverPath/models'),
+              ),
             if (_needsUpgrade(connection.version))
               _UpgradeBanner(
                 version: connection.version!,

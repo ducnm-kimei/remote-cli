@@ -10,20 +10,38 @@ Future<bool> showProviderProfileForm(
   BuildContext context, {
   ProviderProfile? profile,
   String? serverId,
+  String? initialSecret,
+  bool requireSecret = false,
+  bool allowSetDefault = true,
 }) async =>
     await showDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (context) =>
-          ProviderProfileFormDialog(profile: profile, serverId: serverId),
+      builder: (context) => ProviderProfileFormDialog(
+        profile: profile,
+        serverId: serverId,
+        initialSecret: initialSecret,
+        requireSecret: requireSecret,
+        allowSetDefault: allowSetDefault,
+      ),
     ) ??
     false;
 
 class ProviderProfileFormDialog extends ConsumerStatefulWidget {
-  const ProviderProfileFormDialog({super.key, this.profile, this.serverId});
+  const ProviderProfileFormDialog({
+    super.key,
+    this.profile,
+    this.serverId,
+    this.initialSecret,
+    this.requireSecret = false,
+    this.allowSetDefault = true,
+  });
 
   final ProviderProfile? profile;
   final String? serverId;
+  final String? initialSecret;
+  final bool requireSecret;
+  final bool allowSetDefault;
 
   @override
   ConsumerState<ProviderProfileFormDialog> createState() =>
@@ -47,7 +65,7 @@ class _ProviderProfileFormDialogState
   late final _defaultModel = TextEditingController(
     text: widget.profile?.defaultModel ?? '',
   );
-  final _secret = TextEditingController();
+  late final _secret = TextEditingController(text: widget.initialSecret ?? '');
   late String _npm =
       widget.profile?.npm ?? ProviderNpm.openaiCompatible.packageName;
   late bool _setAsDefault = widget.profile?.setAsDefault ?? false;
@@ -188,12 +206,13 @@ class _ProviderProfileFormDialogState
                         obscureText: true,
                         autocorrect: false,
                         decoration: InputDecoration(
-                          labelText: widget.profile == null
+                          labelText:
+                              widget.profile == null || widget.requireSecret
                               ? 'API key'
                               : 'API key mới (để trống để giữ key đã lưu)',
                         ),
                         validator: (value) =>
-                            widget.profile == null &&
+                            (widget.profile == null || widget.requireSecret) &&
                                 (value == null || value.isEmpty)
                             ? 'Hãy nhập API key.'
                             : null,
@@ -267,15 +286,19 @@ class _ProviderProfileFormDialogState
                           label: const Text('Thêm header'),
                         ),
                       ),
-                      CheckboxListTile(
-                        key: const ValueKey('provider-set-default'),
-                        contentPadding: EdgeInsets.zero,
-                        value: _setAsDefault,
-                        title: const Text('Đặt model này làm mặc định server'),
-                        onChanged: _saving
-                            ? null
-                            : (value) => setState(() => _setAsDefault = value!),
-                      ),
+                      if (widget.allowSetDefault)
+                        CheckboxListTile(
+                          key: const ValueKey('provider-set-default'),
+                          contentPadding: EdgeInsets.zero,
+                          value: _setAsDefault,
+                          title: const Text(
+                            'Đặt model này làm mặc định server',
+                          ),
+                          onChanged: _saving
+                              ? null
+                              : (value) =>
+                                    setState(() => _setAsDefault = value!),
+                        ),
                       if (_error != null)
                         Padding(
                           padding: const EdgeInsets.only(top: 8),
@@ -366,7 +389,10 @@ class _ProviderProfileFormDialogState
   Map<String, String> get _headerValues => {
     for (final header in _headers)
       if (header.name.text.trim().isNotEmpty)
-        header.name.text.trim(): header.value.text,
+        header.name.text.trim(): header.value.text.replaceAll(
+          '{file:~/.config/opencode/${widget.profile?.providerKey}.key}',
+          '{file:~/.config/opencode/${_providerKey.text.trim()}.key}',
+        ),
   };
 
   ProviderProfile _profile() => ProviderProfile(
@@ -380,7 +406,7 @@ class _ProviderProfileFormDialogState
         ? null
         : _defaultModel.text.trim(),
     headers: _headerValues,
-    setAsDefault: _setAsDefault,
+    setAsDefault: widget.allowSetDefault && _setAsDefault,
   );
 
   Future<void> _fetchModels() async {

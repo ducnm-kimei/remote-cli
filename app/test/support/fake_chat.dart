@@ -147,6 +147,8 @@ class FakeChatClient extends FakeLaneClient {
     String? messageId,
     ChatModel? model,
     String? agent,
+    String? system,
+    Map<String, bool>? tools,
   }) async {
     prompts.add({
       'sessionID': sessionId,

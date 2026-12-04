@@ -113,11 +113,52 @@ void main() {
         'fixture-value',
       );
       expect(models, ['model-a', 'model-b']);
-      expect(ssh.streamedCommand, 'curl -fsS --config -');
+      expect(ssh.streamedCommand, contains('--config -'));
       expect(ssh.streamedCommand, isNot(contains('fixture-value')));
       expect(utf8.decode(ssh.streamedInput!), contains('Bearer fixture-value'));
     },
   );
+
+  test(
+    'fetch models reports HTTP status without echoing the response or secret',
+    () async {
+      final ssh = FakeSshConnection()
+        ..execHandler = (_) =>
+            execOutput('fixture-sensitive-response\nREMOTE_CLI_HTTP:403');
+      await expectLater(
+        ProviderInstaller().fetchModels(ssh, profile(), 'fixture-value'),
+        throwsA(
+          isA<StateError>()
+              .having((e) => e.message, 'status', contains('HTTP 403'))
+              .having(
+                (e) => e.message,
+                'safe error',
+                isNot(contains('fixture-sensitive')),
+              ),
+        ),
+      );
+    },
+  );
+
+  test('header file reference resolves only in SSH request stdin', () async {
+    final ssh = FakeSshConnection()
+      ..execHandler = (_) =>
+          execOutput('{"data":[{"id":"model"}]}\nREMOTE_CLI_HTTP:200');
+    final referenceProfile = profile().copyWithForTest(
+      headers: {'X-Api-Key': '{file:~/.config/opencode/xingchi.key}'},
+    );
+    await ProviderInstaller().fetchModels(
+      ssh,
+      referenceProfile,
+      'fixture-value',
+    );
+    expect(
+      utf8.decode(ssh.streamedInput!),
+      contains('X-Api-Key: fixture-value'),
+    );
+    expect(referenceProfile.headers['X-Api-Key'], contains('{file:'));
+    expect(ssh.streamedCommand, isNot(contains('fixture-value')));
+  });
 }
 
 extension _ProviderProfileTestCopy on ProviderProfile {

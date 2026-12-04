@@ -252,3 +252,120 @@ RECONNECT SMOKE: OK 3/3
 (9,998–10,006 giây), phù hợp timeout 45 giây; không cần polling health mỗi 30 giây.
 Kiểm tra đổi Wi-Fi ↔ 4G và chạy nền lâu trên iPhone thật vẫn cần thiết cho hành vi
 của hệ điều hành; các nhánh mạng/foreground/retry đã có unit và widget test.
+
+## Model & provider (task 010)
+
+Từ menu server chọn **Model & provider**, hoặc chạm thẻ **Đang dùng model miễn phí**
+trên danh sách lane. Chọn model mặc định trong các provider đã kết nối; model có cả
+hai giá input/output bằng 0 được gắn nhãn **Miễn phí**. Server có model mặc định
+thuộc provider chưa kết nối sẽ được đề nghị chuyển sang Zen miễn phí.
+
+- **Đăng nhập tài khoản** giữ nguyên index method từ API, hỗ trợ prompt có điều kiện,
+  mã xác thực và chờ tự động tối đa 10 phút. Có thể huỷ chờ hoặc rời màn hình.
+  ChatGPT ưu tiên headless và ẩn method browser khi có headless, vì chuyển hướng
+  localhost của browser OAuth chưa được xác minh trên iPhone thật. `webview_flutter`
+  là dependency được đặc tả cho phép, dùng để mở trang đăng nhập khi dự án chưa có
+  `url_launcher`; callback localhost của các provider khác được chuyển qua SSH.
+- **Nhập API key** có tìm kiếm catalog, ô bảo mật, thử model rẻ nhất trong session
+  tạm và đề nghị đặt mặc định sau khi có phản hồi. Key chỉ gửi thẳng đến API auth
+  của opencode qua tunnel.
+- **Provider custom (trợ lý AI)** che secret trên thiết bị, hiển thị bản đã che,
+  dùng Zen miễn phí và thử model tiếp theo nếu model gặp lỗi/hết hạn mức. Session
+  tạm giữ đầy đủ bộ tool, đặt quyền `ask` cho `*`; ứng dụng tự từ chối mọi yêu cầu
+  quyền thuộc đúng session tạm và tiếp tục chờ câu trả lời văn bản. System prompt
+  yêu cầu chỉ trả lời văn bản, không gọi công cụ. Session được huỷ/xoá khi rời màn
+  hình. JSON được điền vào form hồ sơ
+  của task 008 để xem/sửa, lấy `/models`, rồi xác nhận áp dụng. API key được khôi
+  phục trong ô bảo mật; header chứa cùng key dùng tham chiếu file key trên server.
+  Header có tên liên quan đến key/token/authorization/cookie/session/signature,
+  giá trị header dạng secret và query `key`/`token` trong base URL đều được che.
+  Header và URL dùng secret riêng được khôi phục từ bảng placeholder trong bộ nhớ
+  trước khi mở form; placeholder không có trong bảng bị từ chối. `User-Agent`
+  thông thường như `opencode/2.4.4` được giữ nguyên. Khi nhờ sửa, toàn bộ cấu hình
+  đã sửa trong form và lỗi HTTP đi qua cùng bộ che; bảng còn nhớ API key mới nhập
+  cùng các biến thể JSON/URL để che lỗi server và lịch sử hội thoại.
+  Việc đổi model mặc định trong onboarding dùng `PATCH /config` sau xác nhận của
+  người dùng.
+- Nếu mọi model miễn phí đều báo `retry` với `action.reason = free_tier_limit`
+  hoặc thông điệp `Free usage exceeded`, trợ lý hiện thông báo hết hạn mức tạm
+  thời cùng nút **Đăng nhập ChatGPT/Copilot** và **Nhập API key**. Mỗi lần gặp hạn
+  mức, ứng dụng abort/xoá session trước khi thử model tiếp theo.
+
+### Smoke onboarding thật
+
+Trong `app/`, chạy `dart run tool/onboarding_smoke.dart` với server local 4096 đã
+chạy sẵn; `RC_OPENCODE_URL` có thể chỉ tới tunnel có sẵn. Để mở tunnel SSH bằng
+script, đặt `RC_SSH_HOST`, `RC_SSH_PORT`, `RC_SSH_USER`, `RC_SSH_KEY` như smoke SSH.
+Localhost mặc định dùng worktree chứa script; server khác có thể đặt
+`RC_SMOKE_DIRECTORY`. Script không cài provider, ghi auth hay đổi model mặc định.
+Mọi session thử đều được dọn và cấu hình được so sánh trước/sau kể cả khi lỗi.
+
+Lần chạy thật 04/12/2026 sau Review 3 thành công trên opencode 1.19.6, server 4096,
+dùng `deepseek-v4.1-flash-free`. Input có thêm header bí mật giả khác API key.
+Script kiểm tra payload ngay trước khi gọi HTTP, kiểm tra JSON trả về giữ header
+placeholder, rồi khôi phục đúng giá trị giả trong bộ nhớ. Zen miễn phí dùng session
+có quyền `ask` và giữ nguyên bộ tool như bản sửa Review 2.
+
+Trích output từ `dart run tool/onboarding_smoke.dart`:
+
+```text
+Provider có OAuth: 7
+OpenAI có method headless: true
+Input gửi model (đã che):
+model_provider = "example-relay"
+model = "gpt-example"
+[model_providers.example-relay]
+name = "Example Relay"
+base_url = "https://api.example-relay.test/v1"
+wire_api = "responses"
+http_headers = { "User-Agent" = "opencode/2.4.4", "x-api-key" = "<SECRET_1>" }
+experimental_bearer_token = "<SECRET_2>"
+
+Thử model miễn phí: deepseek-v4.1-flash-free
+Model miễn phí trả lời: ok
+Model trợ lý: deepseek-v4.1-flash-free
+Đã xác nhận payload gửi model chỉ có placeholder cho API key/header.
+```
+
+Trợ lý trả về JSON được parser kiểm tra thành công; các trường chính trong output:
+
+```json
+{
+  "npm": "@ai-sdk/openai",
+  "baseURL": "https://api.example-relay.test/v1",
+  "headers": {
+    "User-Agent": "opencode/2.4.4",
+    "x-api-key": "<SECRET_1>",
+    "Authorization": "Bearer <SECRET_2>"
+  },
+  "models": ["gpt-example"],
+  "defaultModel": "gpt-example",
+  "apiKeyPlaceholder": "<SECRET_2>"
+}
+```
+
+```text
+Đã khôi phục đúng header từ placeholder trong bộ nhớ; không áp dụng lên server.
+Cấu hình server và model mặc định trước/sau trùng nhau.
+Đã xác nhận dọn session tạm.
+ONBOARDING SMOKE: OK
+```
+
+Unit/widget test bao phủ header nhạy cảm và header tuỳ biến, query `key`/`token`,
+khôi phục các secret độc lập, placeholder lạ, lỗi server có credential được encode,
+và luồng sửa form → lỗi kiểm tra → nhờ trợ lý sửa mà prompt/hội thoại chỉ có bản đã che.
+
+### Kiểm tra OAuth trên iPhone thật
+
+1. Cài bản ký lên iPhone, SSH vào server thử và mở **Model & provider → Đăng nhập
+   tài khoản → GitHub Copilot**. Chọn GitHub.com hoặc Enterprise, kiểm tra ô URL
+   chỉ xuất hiện khi chọn Enterprise.
+2. Bấm **Tiếp tục**, sao chép mã thiết bị, mở trang đăng nhập trong ứng dụng và
+   hoàn tất uỷ quyền. Quay lại, kiểm tra provider/model mới xuất hiện và dialog đề
+   nghị đặt mặc định. Chọn **Để sau** nếu muốn giữ model hiện tại.
+3. Lặp lại với **ChatGPT Pro/Plus (headless)**. Kiểm tra nhãn **Khuyên dùng**, mã
+   thiết bị/copy và khả năng hoàn tất callback qua SSH. Method browser được ẩn.
+4. Bắt đầu lại một lượt thử, bấm **Huỷ**, rồi thử rời màn hình khi đang chờ. Kiểm
+   tra spinner dừng và app không báo đăng nhập thành công sau khi đã huỷ.
+5. Trong tài khoản/server thử, kiểm tra **Đăng xuất**, đăng nhập lại và đổi model
+   mặc định sau khi xác nhận. Các thao tác OAuth thật này cần tài khoản của người dùng.

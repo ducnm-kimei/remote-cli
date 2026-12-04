@@ -7,6 +7,7 @@ import 'features/servers/server_list_screen.dart';
 import 'features/servers/connection_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/servers/provider_profiles_screen.dart';
+import 'features/onboarding/model_provider_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final router = GoRouter(
@@ -28,6 +29,13 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (context, state) => ProviderProfilesScreen(
               serverId: state.uri.queryParameters['serverId'],
               action: state.uri.queryParameters['action'],
+            ),
+          ),
+          GoRoute(
+            path: 'servers/:id/models',
+            builder: (context, state) => ModelProviderScreen(
+              key: ValueKey('models-${state.pathParameters['id']}'),
+              serverId: state.pathParameters['id']!,
             ),
           ),
           GoRoute(

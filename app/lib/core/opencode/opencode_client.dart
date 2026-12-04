@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'models.dart';
 import 'chat_models.dart';
+import 'onboarding_models.dart';
 
 export 'models.dart';
 export 'chat_models.dart';
@@ -47,6 +48,72 @@ class OpencodeClient {
     jsonObject(await _request('GET', '/global/health')),
   );
 
+  Future<ProviderCatalog> providerCatalog() async =>
+      ProviderCatalog.fromJson(jsonObject(await _request('GET', '/provider')));
+
+  Future<Map<String, List<ProviderAuthMethod>>> providerAuthMethods() async {
+    final response = jsonObject(await _request('GET', '/provider/auth'));
+    return {
+      for (final entry in response.entries)
+        entry.key: (entry.value is List ? entry.value as List : const [])
+            .whereType<Map>()
+            .map((method) => ProviderAuthMethod.fromJson(jsonObject(method)))
+            .toList(),
+    };
+  }
+
+  Future<OAuthAuthorization> authorizeProvider({
+    required String providerId,
+    required int method,
+    Map<String, dynamic> inputs = const {},
+  }) async => OAuthAuthorization.fromJson(
+    jsonObject(
+      await _request(
+        'POST',
+        '/provider/${Uri.encodeComponent(providerId)}/oauth/authorize',
+        body: {'method': method, if (inputs.isNotEmpty) 'inputs': inputs},
+      ),
+    ),
+  );
+
+  Future<void> providerOAuthCallback({
+    required String providerId,
+    required int method,
+    String? code,
+    Duration? timeout,
+    Future<void>? cancelWhen,
+  }) async {
+    final result = await _request(
+      'POST',
+      '/provider/${Uri.encodeComponent(providerId)}/oauth/callback',
+      body: {'method': method, 'code': ?code},
+      requestTimeout: timeout,
+      cancelWhen: cancelWhen,
+    );
+    if (result != true) {
+      throw const FormatException('Đăng nhập OAuth chưa hoàn tất.');
+    }
+  }
+
+  Future<void> saveProviderApiKey(String providerId, String key) async {
+    await _request(
+      'PUT',
+      '/auth/${Uri.encodeComponent(providerId)}',
+      body: {'type': 'api', 'key': key},
+    );
+  }
+
+  Future<void> deleteProviderAuth(String providerId) async {
+    await _request('DELETE', '/auth/${Uri.encodeComponent(providerId)}');
+  }
+
+  Future<Map<String, dynamic>> serverConfig() async =>
+      jsonObject(await _request('GET', '/config'));
+
+  Future<void> setDefaultModel(String model) async {
+    await _request('PATCH', '/config', body: {'model': model});
+  }
+
   Future<List<OpencodeProject>> projects() async =>
       _objects(await _request('GET', '/project'))
           .map(OpencodeProject.fromJson)
@@ -68,6 +135,7 @@ class OpencodeClient {
   Future<OpencodeSession> createSession(
     String directory, {
     String? title,
+    bool askToolPermission = false,
   }) async {
     final session = OpencodeSession.fromJson(
       jsonObject(
@@ -77,6 +145,10 @@ class OpencodeClient {
           query: {'directory': directory},
           body: {
             if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+            if (askToolPermission)
+              'permission': [
+                {'permission': '*', 'pattern': '*', 'action': 'ask'},
+              ],
           },
         ),
       ),
@@ -135,6 +207,8 @@ class OpencodeClient {
     String? messageId,
     ChatModel? model,
     String? agent,
+    String? system,
+    Map<String, bool>? tools,
   }) async {
     await _request(
       'POST',
@@ -147,6 +221,8 @@ class OpencodeClient {
         ],
         if (model != null) 'model': model.toJson(),
         'agent': ?agent,
+        'system': ?system,
+        'tools': ?tools,
       },
     );
   }
@@ -343,12 +419,21 @@ class OpencodeClient {
     String path, {
     Map<String, String> query = const {},
     Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
   }) async {
+    final effectiveTimeout = requestTimeout ?? timeout;
     final http = HttpClient()
-      ..connectionTimeout = timeout
+      ..connectionTimeout = effectiveTimeout
       ..findProxy = (_) => 'DIRECT';
+    var cancelled = false;
+    final cancellation = cancelWhen?.asStream().listen((_) {
+      cancelled = true;
+      http.close(force: true);
+    });
     try {
       return await (() async {
+        if (cancelled) throw const HttpException('Đã huỷ yêu cầu.');
         final request = await http.openUrl(
           method,
           baseUrl
@@ -367,8 +452,9 @@ class OpencodeClient {
         }
         final responseBody = await utf8.decoder.bind(response).join();
         return responseBody.isEmpty ? null : jsonDecode(responseBody);
-      })().timeout(timeout);
+      })().timeout(effectiveTimeout);
     } finally {
+      await cancellation?.cancel();
       http.close(force: true);
     }
   }
