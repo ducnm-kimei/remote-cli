@@ -8,6 +8,7 @@ import '../../features/lanes/lane_transition.dart';
 import '../../features/lanes/lanes_controller.dart';
 import '../../features/settings/app_settings.dart';
 import '../../features/settings/settings_controller.dart';
+import '../../features/progress/progress_state.dart';
 import '../../router.dart';
 import '../background/background_keeper.dart';
 import '../connection/connection_manager.dart';
@@ -20,6 +21,7 @@ import 'notification_intent.dart';
 import 'notification_policy.dart';
 import 'notification_deduplicator.dart';
 import 'pending_action_queue.dart';
+import 'progress_notifications.dart';
 
 final notificationCoordinatorProvider = Provider<NotificationCoordinator>((
   ref,
@@ -35,6 +37,8 @@ class NotificationCoordinator {
   final _subscriptions = <String, StreamSubscription<LaneTransition>>{};
   final _gentleTimes = <String, DateTime>{};
   final _pendingCreated = <String, Timer>{};
+  final _progressTimers = <String, Timer>{};
+  final _progress = ProgressNotifications();
   final _deduplicator = NotificationDeduplicator();
   Set<String> _readyServers = {};
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
@@ -246,6 +250,22 @@ class NotificationCoordinator {
       sessionId: transition.event.sessionID ?? '',
     );
     final now = transition.event.receivedAt ?? DateTime.now().toUtc();
+    final key = target.threadIdentifier;
+    final event = transition.event;
+    final todos = event.todos;
+    final progress = todos == null ? null : ProgressSnapshot(todos);
+    if (progress?.isComplete == true ||
+        progress?.total == 0 ||
+        event.type == 'session.idle' ||
+        event.type == 'session.deleted' ||
+        event.type == 'session.error' ||
+        (event.type == 'session.status' &&
+            event.properties['status'] is Map &&
+            (event.properties['status'] as Map)['type'] == 'idle')) {
+      // Never let an older batch replace completion after its history request.
+      _progressTimers.remove(key)?.cancel();
+      _progress.take(key);
+    }
     final intent = const NotificationPolicy().evaluate(
       event: transition.event,
       before: transition.before,
@@ -263,6 +283,18 @@ class NotificationCoordinator {
       ),
     );
     if (intent == null) return;
+    if (intent.kind == NotificationKind.progress) {
+      if (_progress.add(intent)) {
+        _progressTimers[key] = Timer(ProgressNotifications.window, () {
+          _progressTimers.remove(key);
+          final pending = _progress.take(key);
+          if (!_disposed && pending != null) {
+            unawaited(_deliver(pending, transition));
+          }
+        });
+      }
+      return;
+    }
     if (!_deduplicator.accept(intent, transition)) return;
     if (intent.throttled) _gentleTimes[target.threadIdentifier] = now;
     unawaited(_deliver(intent, transition));
@@ -382,6 +414,11 @@ class NotificationCoordinator {
       timer.cancel();
     }
     _pendingCreated.clear();
+    for (final timer in _progressTimers.values) {
+      timer.cancel();
+    }
+    _progressTimers.clear();
+    _progress.clear();
     for (final subscription in _subscriptions.values) {
       unawaited(subscription.cancel());
     }

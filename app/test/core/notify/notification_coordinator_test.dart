@@ -335,6 +335,147 @@ void main() {
     expect(streams.values.every((stream) => stream.closed), isTrue);
   });
 
+  testWidgets(
+    'progress coalesces for 5s, updates one ID, final todo replaces it once before idle',
+    (tester) async {
+      await coordinator.start();
+      ready('a');
+      await tester.pump();
+      coordinator.setForeground(false);
+      final stream = streams[11001]!;
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.status',
+          properties: {
+            'sessionID': 'lane',
+            'status': {'type': 'busy'},
+          },
+        ),
+      );
+      void todo(String first, String second) => stream.emit(
+        OpencodeEvent(
+          type: 'todo.updated',
+          properties: {
+            'sessionID': 'lane',
+            'todos': [
+              {'content': 'Viết model', 'status': first},
+              {'content': 'Viết test', 'status': second},
+            ],
+          },
+        ),
+      );
+      todo('in_progress', 'pending');
+      await tester.pump(const Duration(seconds: 4));
+      expect(gateway.shown, isEmpty);
+      todo('completed', 'in_progress');
+      await tester.pump(const Duration(seconds: 1));
+      expect(gateway.shown.single.kind, NotificationKind.progress);
+      expect(gateway.shown.single.title, contains('Bước 2/2: Viết test'));
+      expect(gateway.shown.single.body, '✓ Xong: Viết model');
+      expect(gateway.shown.single.silent, true);
+      final identifier = gateway.shown.single.id;
+      todo('completed', 'pending');
+      todo('completed', 'in_progress');
+      await tester.pump(const Duration(seconds: 5));
+      expect(gateway.shown, hasLength(2));
+      expect(gateway.shown.last.id, identifier);
+      // Completion arrives within a pending batch, then both idle variants arrive.
+      todo('completed', 'pending');
+      todo('completed', 'in_progress');
+      todo('completed', 'completed');
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.idle',
+          properties: {'sessionID': 'lane'},
+        ),
+      );
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.status',
+          properties: {
+            'sessionID': 'lane',
+            'status': {'type': 'idle'},
+          },
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 6));
+      expect(gateway.shown, hasLength(3));
+      final done = gateway.shown.last;
+      expect(done.kind, NotificationKind.idle);
+      expect(done.title, startsWith('✅'));
+      expect(done.id, identifier);
+      expect(done.silent, false);
+      expect(
+        gateway.shown.where((intent) => intent.kind == NotificationKind.idle),
+        hasLength(1),
+      );
+      container.dispose();
+    },
+  );
+
+  testWidgets(
+    'queued progress respects open lane and settings at delivery; temporary/child sessions excluded',
+    (tester) async {
+      await coordinator.start();
+      ready('a');
+      await tester.pump();
+      final stream = streams[11001]!;
+      OpencodeEvent todo(String id) => OpencodeEvent(
+        type: 'todo.updated',
+        properties: {
+          'sessionID': id,
+          'todos': [
+            {'content': 'Kiểm tra', 'status': 'in_progress'},
+          ],
+        },
+      );
+      stream.emit(todo('lane'));
+      container.read(routerProvider).go('/servers/a/lanes/lane');
+      await tester.pump(const Duration(seconds: 5));
+      expect(container.read(notificationBannerProvider), isNull);
+      coordinator.setForeground(false);
+      stream.emit(
+        OpencodeEvent(
+          type: 'todo.updated',
+          properties: {
+            'sessionID': 'lane',
+            'todos': [
+              {'content': 'Bước mới', 'status': 'in_progress'},
+            ],
+          },
+        ),
+      );
+      await container
+          .read(settingsControllerProvider.notifier)
+          .setKind(NotificationKind.progress, false, serverId: 'a');
+      await tester.pump(const Duration(seconds: 5));
+      expect(gateway.shown, isEmpty);
+      await container
+          .read(settingsControllerProvider.notifier)
+          .setKind(NotificationKind.progress, true, serverId: 'a');
+      container.read(ephemeralSessionRegistryProvider('a')).register('tmp');
+      for (final id in ['tmp', 'child']) {
+        stream.emit(
+          OpencodeEvent(
+            type: 'session.created',
+            properties: {
+              'info': {
+                'id': id,
+                'title': id,
+                if (id == 'child') 'parentID': 'lane',
+              },
+            },
+          ),
+        );
+        stream.emit(todo(id));
+      }
+      await tester.pump(const Duration(seconds: 6));
+      expect(gateway.shown, isEmpty);
+      container.dispose();
+    },
+  );
+
   test('foreground uses banner, suppresses open lane, background idle fetches assistant history', () async {
     await coordinator.start();
     ready('a');

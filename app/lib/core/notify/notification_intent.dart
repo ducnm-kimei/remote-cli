@@ -1,6 +1,14 @@
 import 'dart:convert';
 
-enum NotificationKind { created, idle, permission, question, error, handoff }
+enum NotificationKind {
+  created,
+  idle,
+  permission,
+  question,
+  error,
+  handoff,
+  progress,
+}
 
 enum NotificationDelivery { system, banner }
 
@@ -138,10 +146,19 @@ class NotificationIntent {
   final List<NotificationAction> actions;
   final NotificationDelivery delivery;
   final String? requestId;
+  bool get silent => kind == NotificationKind.progress;
   bool get throttled =>
       kind == NotificationKind.created || kind == NotificationKind.idle;
-  int get id =>
-      notificationId(jsonEncode([serverId, sessionId, kind.name, requestId]));
+  int get id => notificationId(
+    jsonEncode([
+      serverId,
+      sessionId,
+      kind == NotificationKind.progress
+          ? NotificationKind.idle.name
+          : kind.name,
+      requestId,
+    ]),
+  );
 
   NotificationIntent withBody(String body) => NotificationIntent(
     kind: kind,

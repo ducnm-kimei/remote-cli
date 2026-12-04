@@ -9,6 +9,8 @@ import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/progress/progress_state.dart';
+import 'package:remote_cli/features/settings/settings_controller.dart';
 
 import '../../support/fake_chat.dart';
 import '../../support/fake_connection_manager.dart';
@@ -75,6 +77,44 @@ void main() {
     expect(state().requests, isEmpty);
     expect(state().connected, isTrue);
   });
+
+  test(
+    'initial todo GET, live replay and prompt system follow persisted setting',
+    () async {
+      client.todoLists[chatKey.sessionId] = const [
+        OpencodeTodo(content: 'Viết model', status: TodoStatus.inProgress),
+      ];
+      await start();
+      expect(state().progress.current!.content, 'Viết model');
+      expect(state().progressEntries, isEmpty);
+      expect(client.todoRequests.single, (
+        sessionId: chatKey.sessionId,
+        directory: '/project',
+      ));
+      final gate = Completer<List<ChatMessage>>();
+      client.historyGate = gate;
+      final refresh = controller().refresh();
+      lanes.emitEvent(
+        chatEvent('todo.updated', {
+          'todos': [
+            {'content': 'Viết model', 'status': 'completed'},
+            {'content': 'Viết test', 'status': 'in_progress'},
+          ],
+        }),
+      );
+      gate.complete([]);
+      await refresh;
+      expect(state().progress.activity, '2/2 · Viết test');
+      expect(state().progressEntries, hasLength(1));
+      expect(await controller().send('Làm tiếp'), true);
+      expect(client.prompts.last['system'], progressSystemPrompt);
+      await container
+          .read(settingsControllerProvider.notifier)
+          .setAgentStepProgress(false);
+      expect(await controller().send('Tiếp nữa'), true);
+      expect(client.prompts.last['system'], isNull);
+    },
+  );
 
   test(
     'buffers refresh events and reconciles deltas already included in history',

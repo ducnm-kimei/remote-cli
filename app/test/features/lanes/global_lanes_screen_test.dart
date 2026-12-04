@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
+import 'package:remote_cli/core/opencode/todo.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
@@ -98,6 +99,19 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(CupertinoActionSheet), findsOneWidget);
   }
+
+  testWidgets('running lane restores real todo activity from snapshot', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    mac.todoLists['running'] = const [
+      OpencodeTodo(content: 'Viết model', status: TodoStatus.completed),
+      OpencodeTodo(content: 'Viết test', status: TodoStatus.inProgress),
+    ];
+    await container.read(lanesControllerProvider('mac').notifier).refresh();
+    await tester.pumpAndSettle();
+    expect(find.text('2/2 · Viết test'), findsOneWidget);
+  });
 
   testWidgets(
     'groups sessions by machine, prioritizes questions, filters and searches',

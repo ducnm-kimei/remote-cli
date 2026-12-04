@@ -1,5 +1,7 @@
 import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_event.dart';
+import '../../core/opencode/chat_models.dart';
+import '../progress/progress_state.dart';
 import 'lane_state.dart';
 
 DateTime _latest(DateTime a, DateTime? b) => b != null && b.isAfter(a) ? b : a;
@@ -81,6 +83,7 @@ LaneState laneSnapshot({
       lastError: lastError,
       archivedAt: session.archivedAt,
       activity: old?.activity,
+      todos: old?.todos ?? const [],
       busySince: old?.status == LaneStatus.busy
           ? old?.busySince
           : busy
@@ -173,6 +176,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           ? session.archivedAt
           : old?.archivedAt,
       activity: old?.activity,
+      todos: old?.todos ?? const [],
       updatedAt: _latest(
         old?.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         session.updatedAt ?? event.receivedAt,
@@ -243,44 +247,27 @@ LaneState apply(LaneState state, OpencodeEvent event) {
   Lane? lane;
   switch (event.type) {
     case 'todo.updated':
-      final todos = properties['todos'];
-      if (todos is List) {
-        final active = todos
-            .whereType<Map>()
-            .where((todo) => todo['status'] != 'cancelled')
-            .toList();
-        final current = active
-            .where((todo) => todo['status'] == 'in_progress')
-            .firstOrNull;
-        if (current != null) {
-          final completed = active
-              .where((todo) => todo['status'] == 'completed')
-              .length;
-          lane = old.copyWith(
-            activity:
-                '${completed + 1}/${active.length} · ${current['content'] ?? ''}',
-          );
-        }
+      final todos = event.todos;
+      if (todos != null) {
+        final progress = ProgressSnapshot(todos);
+        lane = old.copyWith(
+          todos: todos,
+          busySince: old.status == LaneStatus.busy
+              ? old.busySince ?? old.updatedAt
+              : null,
+          activity: progress.activity,
+          clearActivity: progress.activity == null,
+        );
       }
     case 'message.part.updated':
       final part = jsonObject(properties['part']);
       final toolState = jsonObject(part['state']);
-      if (part['type'] == 'tool' && toolState['status'] == 'running') {
-        final input = jsonObject(toolState['input']);
-        final target =
-            jsonString(input['filePath']) ??
-            jsonString(input['command']) ??
-            jsonString(toolState['title']);
-        final verb = switch (part['tool']) {
-          'read' => 'Đọc',
-          'edit' => 'Sửa',
-          'write' => 'Ghi',
-          'bash' => 'Chạy',
-          'grep' || 'glob' => 'Tìm',
-          _ => 'Đang làm',
-        };
+      if (old.todos.isEmpty && part['type'] == 'tool') {
         lane = old.copyWith(
-          activity: target == null ? verb : '$verb · $target',
+          activity: toolState['status'] == 'running'
+              ? toolActivity(ChatPart(part))
+              : null,
+          clearActivity: toolState['status'] != 'running',
         );
       }
     case 'session.status':
@@ -289,20 +276,28 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       );
       if (status.isBusy) {
         lane = old.copyWith(
+          todos:
+              old.status != LaneStatus.busy &&
+                  ProgressSnapshot(old.todos).isComplete
+              ? []
+              : null,
           status: LaneStatus.busy,
           clearError: true,
           busySince: old.status == LaneStatus.busy
               ? old.busySince
               : event.receivedAt ?? old.updatedAt,
+          clearActivity: old.status != LaneStatus.busy,
         );
       } else if (status.type == 'idle') {
         lane = old.copyWith(
           status: old.lastError == null ? LaneStatus.idle : LaneStatus.error,
+          clearActivity: true,
         );
       }
     case 'session.idle':
       lane = old.copyWith(
         status: old.lastError == null ? LaneStatus.idle : LaneStatus.error,
+        clearActivity: true,
       );
     case 'session.error':
       final error = jsonObject(properties['error']);

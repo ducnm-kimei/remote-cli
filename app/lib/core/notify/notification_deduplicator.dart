@@ -17,9 +17,13 @@ class NotificationDeduplicator {
       case NotificationKind.idle:
         final lane = transition.before.lanes[intent.sessionId];
         identity =
-            '${(lane?.busySince ?? lane?.updatedAt)?.microsecondsSinceEpoch}';
+            '${(lane?.busySince ?? transition.after.lanes[intent.sessionId]?.busySince ?? lane?.updatedAt)?.microsecondsSinceEpoch}';
       case NotificationKind.error:
         identity = '${transition.event.receivedAt?.microsecondsSinceEpoch}';
+      case NotificationKind.progress:
+        // The todo diff ignores identical events; a later return to the same
+        // step is still meaningful and must update the existing notification.
+        return true;
     }
     return _reported.add(
       '${intent.serverId}:${intent.sessionId}:${intent.kind.name}:$identity',

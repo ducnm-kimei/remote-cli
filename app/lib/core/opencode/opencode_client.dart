@@ -5,9 +5,11 @@ import 'dart:io';
 import 'models.dart';
 import 'chat_models.dart';
 import 'onboarding_models.dart';
+import 'todo.dart';
 
 export 'models.dart';
 export 'chat_models.dart';
+export 'todo.dart';
 
 class OpencodeHttpException extends HttpException {
   OpencodeHttpException(this.statusCode, String method, String path)
@@ -43,6 +45,14 @@ class OpencodeClient {
 
   final Uri baseUrl;
   final Duration timeout;
+
+  // Keep the transport's const construction and identity stable when settings
+  // change. The resolver also covers deferred delivery after a lane handoff.
+  static final _systemPrompts = Expando<Future<String?> Function()>();
+
+  void setDefaultSystemPrompt(Future<String?> Function() resolver) {
+    _systemPrompts[this] = resolver;
+  }
 
   Future<OpencodeHealth> health() async => OpencodeHealth.fromJson(
     jsonObject(await _request('GET', '/global/health')),
@@ -262,6 +272,17 @@ class OpencodeClient {
           .where((message) => message.info.id.isNotEmpty)
           .toList();
 
+  Future<List<OpencodeTodo>> todos(
+    String sessionId, {
+    required String directory,
+  }) async => OpencodeTodo.parse(
+    await _request(
+      'GET',
+      '/session/${Uri.encodeComponent(sessionId)}/todo',
+      query: {'directory': directory},
+    ),
+  );
+
   Future<void> promptAsync(
     String sessionId, {
     required String directory,
@@ -284,7 +305,8 @@ class OpencodeClient {
         ],
         if (model != null) 'model': model.toJson(),
         'agent': ?agent,
-        'system': ?system,
+        'system':
+            ?(system ?? (noReply ? null : await _systemPrompts[this]?.call())),
         'tools': ?tools,
         if (noReply) 'noReply': true,
       },

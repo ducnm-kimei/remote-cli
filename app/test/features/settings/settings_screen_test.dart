@@ -50,12 +50,25 @@ void main() {
       expect(saved.disabledKinds, NotificationKind.values.toSet());
       expect(saved.keepBackgroundConnection, isTrue);
       expect(saved.autoConnectOnLaunch, isFalse);
+      final progress = find.byKey(const ValueKey('agent-step-progress'));
+      await Scrollable.ensureVisible(tester.element(progress), alignment: .5);
+      await tester.pumpAndSettle();
+      expect(tester.widget<CupertinoSwitch>(progress).value, isTrue);
+      await tester.tap(progress);
+      await tester.pumpAndSettle();
+      expect(
+        AppSettings.decode(store.values['settings.v1']!).agentStepProgress,
+        isFalse,
+      );
       final restarted = ProviderContainer(
         overrides: [secureStoreProvider.overrideWithValue(store)],
       );
       addTearDown(restarted.dispose);
       final restored = await restarted.read(settingsControllerProvider.future);
-      expect(restored.encode(), saved.encode());
+      expect(
+        restored.encode(),
+        saved.copyWith(agentStepProgress: false).encode(),
+      );
     },
   );
 

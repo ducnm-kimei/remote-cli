@@ -1,5 +1,5 @@
 // Simulator fixture: flutter run -t test/features/chat/ios_chat_preview.dart.
-// GET http://127.0.0.1:18909/{chat,permission,models,login} to select a shot.
+// GET http://127.0.0.1:18909/{chat,permission,models,login,progress} to select a shot.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -14,6 +14,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/chat/chat_reducer.dart' as reducer;
 import 'package:remote_cli/features/chat/model_picker.dart';
 import 'package:remote_cli/features/handoff/handoff_controller.dart';
 import 'package:remote_cli/features/handoff/handoff_policy.dart';
@@ -70,6 +71,48 @@ class _PreviewChat extends ChatController {
   ChatState build() => _state(false);
 
   void showPermission(bool permission) => state = _state(permission);
+
+  void showProgress() {
+    final todos = [
+      {'content': 'Khảo sát yêu cầu', 'status': 'completed'},
+      {'content': 'Viết model', 'status': 'in_progress'},
+      {'content': 'Viết test', 'status': 'pending'},
+      {'content': 'Kết nối giao diện', 'status': 'pending'},
+      {'content': 'Kiểm tra thông báo', 'status': 'pending'},
+      {'content': 'Chạy smoke', 'status': 'pending'},
+      {'content': 'Tổng kết', 'status': 'pending'},
+      {'content': 'Thêm dependency', 'status': 'cancelled'},
+    ];
+    state = reducer.apply(
+      ChatState(
+        sessionId: chatKey.sessionId,
+        connected: true,
+        status: 'busy',
+        options: _state(false).options,
+        todos: todos,
+        messages: [
+          textMessage(
+            'u',
+            'Thêm tiến độ từng bước cho agent, kèm checklist và thông báo.',
+            role: 'user',
+          ),
+          textMessage(
+            'a',
+            'Mình đã hoàn thành model và kết nối sự kiện todo. Tiếp theo sẽ viết test cho tiến độ và thông báo.',
+            created: 2,
+          ),
+        ],
+      ),
+      chatEvent('todo.updated', {
+        'todos': [
+          todos[0],
+          {...todos[1], 'status': 'completed'},
+          {...todos[2], 'status': 'in_progress'},
+          ...todos.skip(3),
+        ],
+      }),
+    );
+  }
 
   ChatState _state(bool permission) => ChatState(
     sessionId: chatKey.sessionId,
@@ -220,7 +263,9 @@ Future<void> main() async {
             serverId: 'server',
             lane: chatLane.copyWith(
               directory: '/demo-project',
-              title: mode == 'permission'
+              title: mode == 'progress'
+                  ? 'Agent tự báo tiến độ'
+                  : mode == 'permission'
                   ? 'Kiểm tra cấu hình hosts'
                   : 'Thêm rate limit cho /login',
             ),
@@ -238,7 +283,23 @@ Future<void> main() async {
       display.value = mode;
       (container.read(chatControllerProvider(chatKey).notifier) as _PreviewChat)
           .showPermission(mode == 'permission');
-      if (mode == 'models') {
+      if (mode == 'progress') {
+        (container.read(
+          chatControllerProvider(chatKey).notifier,
+        ) as _PreviewChat).showProgress();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          void expand(Element element) {
+            final widget = element.widget;
+            if (widget.key == const ValueKey('progress-checklist-toggle') &&
+                widget is CupertinoButton) {
+              widget.onPressed?.call();
+            }
+            element.visitChildren(expand);
+          }
+
+          WidgetsBinding.instance.rootElement?.visitChildren(expand);
+        });
+      } else if (mode == 'models') {
         unawaited(
           showChatModelPicker(
             context: navigator.currentContext!,

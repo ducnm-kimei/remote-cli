@@ -1,4 +1,5 @@
 import '../../features/lanes/lane_state.dart';
+import '../../features/progress/progress_state.dart';
 import '../opencode/chat_models.dart';
 import '../opencode/ephemeral_session_registry.dart';
 import '../opencode/opencode_event.dart';
@@ -126,7 +127,33 @@ class NotificationPolicy {
     String body;
     String? requestId;
     List<NotificationAction> actions = const [];
+    var progressCompletion = false;
     switch (event.type) {
+      case 'todo.updated':
+        if (lane == null ||
+            event.todos == null ||
+            after.childSessionIds.contains(sessionId) ||
+            before.childSessionIds.contains(sessionId)) {
+          return null;
+        }
+        final progress = ProgressSnapshot(event.todos!);
+        final change = ProgressChange.between(
+          ProgressSnapshot(before.lanes[sessionId]?.todos ?? const []),
+          progress,
+        );
+        if (!change.reportable) return null;
+        if (progress.isComplete) {
+          kind = NotificationKind.idle;
+          progressCompletion = true;
+          title = '✅ Đã xong · $laneTitle';
+          body = 'Đã hoàn tất ${progress.total}/${progress.total} bước.';
+        } else {
+          kind = NotificationKind.progress;
+          title = progress.current == null
+              ? '▶ $laneTitle · ${progress.label}'
+              : '▶ $laneTitle · Bước ${progress.step}/${progress.total}: ${progress.current!.content}';
+          body = change.finishedLabel;
+        }
       case 'lane.handoff':
         kind = NotificationKind.handoff;
         title =
@@ -152,7 +179,9 @@ class NotificationPolicy {
           return null;
         }
         kind = NotificationKind.idle;
-        title = 'Đã xong · $laneTitle';
+        progressCompletion =
+            lane != null && ProgressSnapshot(lane.todos).isComplete;
+        title = '${progressCompletion ? '✅ ' : ''}Đã xong · $laneTitle';
         body = assistantPreview(
           context.lastAssistantText ?? 'Agent đã hoàn tất.',
         );
@@ -205,6 +234,7 @@ class NotificationPolicy {
     }
     if (context.disabledKinds.contains(kind)) return null;
     if ((kind == NotificationKind.created || kind == NotificationKind.idle) &&
+        !progressCompletion &&
         context.lastGentleNotificationAt != null &&
         context.now.difference(context.lastGentleNotificationAt!) <
             const Duration(seconds: 10)) {

@@ -10,6 +10,7 @@ class AppSettings {
     this.notificationPermissionRequested = false,
     this.autoConnectOnLaunch = true,
     this.lastConnectedServerIds = const {},
+    this.agentStepProgress = true,
   });
 
   final Set<NotificationKind> disabledKinds;
@@ -18,6 +19,7 @@ class AppSettings {
   final bool notificationPermissionRequested;
   final bool autoConnectOnLaunch;
   final Set<String> lastConnectedServerIds;
+  final bool agentStepProgress;
 
   Set<NotificationKind> disabledFor(String serverId) =>
       serverDisabledKinds[serverId] ?? disabledKinds;
@@ -29,6 +31,7 @@ class AppSettings {
     bool? notificationPermissionRequested,
     bool? autoConnectOnLaunch,
     Set<String>? lastConnectedServerIds,
+    bool? agentStepProgress,
   }) => AppSettings(
     disabledKinds: disabledKinds ?? this.disabledKinds,
     serverDisabledKinds: serverDisabledKinds ?? this.serverDisabledKinds,
@@ -39,6 +42,7 @@ class AppSettings {
     autoConnectOnLaunch: autoConnectOnLaunch ?? this.autoConnectOnLaunch,
     lastConnectedServerIds:
         lastConnectedServerIds ?? this.lastConnectedServerIds,
+    agentStepProgress: agentStepProgress ?? this.agentStepProgress,
   );
 
   String encode() => jsonEncode({
@@ -50,6 +54,7 @@ class AppSettings {
     'notificationPermissionRequested': notificationPermissionRequested,
     'autoConnectOnLaunch': autoConnectOnLaunch,
     'lastConnectedServerIds': lastConnectedServerIds.toList(),
+    'agentStepProgress': agentStepProgress,
   });
 
   factory AppSettings.decode(String encoded) {
@@ -71,6 +76,7 @@ class AppSettings {
       notificationPermissionRequested:
           json['notificationPermissionRequested'] == true,
       autoConnectOnLaunch: json['autoConnectOnLaunch'] != false,
+      agentStepProgress: json['agentStepProgress'] != false,
       lastConnectedServerIds: json['lastConnectedServerIds'] is List
           ? (json['lastConnectedServerIds'] as List).whereType<String>().toSet()
           : const {},

@@ -9,6 +9,7 @@ import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/sse_client.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_service.dart';
+import '../progress/progress_prompt.dart';
 import 'lane_reducer.dart';
 import 'lane_state.dart';
 import 'lane_transition.dart';
@@ -22,7 +23,13 @@ final laneClientProvider = Provider.family<OpencodeClient?, String>((
     connectionManagerProvider.select((connections) => connections[serverId]),
   );
   if (connection?.status != ConnectionStatus.ready) return null;
-  return ref.read(connectionManagerProvider.notifier).clientFor(serverId);
+  final client = ref
+      .read(connectionManagerProvider.notifier)
+      .clientFor(serverId);
+  client?.setDefaultSystemPrompt(
+    () async => ref.mounted ? ref.read(progressPromptProvider.future) : null,
+  );
+  return client;
 });
 
 final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
@@ -266,7 +273,7 @@ class LanesController extends Notifier<LaneState> {
         ]);
       }),
     );
-    return laneSnapshot(
+    var snapshot = laneSnapshot(
       projects: projects,
       sessions: sessions,
       statuses: statuses,
@@ -274,6 +281,35 @@ class LanesController extends Notifier<LaneState> {
       questions: questions,
       previous: ref.mounted ? state : LaneState(),
     );
+    // Restore progress for running lanes and those whose final todo may have
+    // changed while disconnected, without requesting every archived session.
+    await Future.wait(
+      snapshot.lanes.values
+          .where(
+            (lane) => lane.status == LaneStatus.busy || lane.todos.isNotEmpty,
+          )
+          .map((lane) async {
+            try {
+              final todos = await client.todos(
+                lane.id,
+                directory: lane.directory,
+              );
+              snapshot = apply(
+                snapshot,
+                OpencodeEvent(
+                  type: 'todo.updated',
+                  properties: {
+                    'sessionID': lane.id,
+                    'todos': todos.map((todo) => todo.toJson()).toList(),
+                  },
+                ),
+              );
+            } catch (_) {
+              // A missing todo endpoint must not prevent the lane list from loading.
+            }
+          }),
+    );
+    return snapshot;
   }
 
   Future<OpencodeSession> createLane(String directory, {String? title}) async {

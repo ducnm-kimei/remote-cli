@@ -22,6 +22,7 @@ import '../../ui/widgets/grouped_section.dart';
 import '../../ui/widgets/pill.dart';
 import '../../ui/widgets/status_dot.dart';
 import '../handoff/handoff_controller.dart';
+import '../progress/progress_prompt.dart';
 import '../lanes/lane_state.dart';
 import '../servers/server_profile.dart';
 import '../servers/server_repository.dart';
@@ -1391,6 +1392,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
           text: firstMessage,
           model: _model,
           agent: _agent,
+          system: await ref.read(progressPromptProvider.future),
         );
       }
       if (mounted) {

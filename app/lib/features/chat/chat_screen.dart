@@ -18,6 +18,8 @@ import '../handoff/handoff_policy.dart';
 import '../handoff/handoff_repository.dart';
 import '../handoff/handoff_transcript.dart';
 import '../handoff/handoff_widgets.dart';
+import '../progress/progress_state.dart';
+import '../progress/progress_widgets.dart';
 import 'chat_controller.dart';
 import 'chat_controls.dart';
 import 'chat_state.dart';
@@ -261,6 +263,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
+    final timeline = state.timeline;
     final preferences = ref.watch(chatPreferencesProvider(_key));
     final handoff = ref.watch(
       handoffControllerProvider(widget.serverId),
@@ -472,6 +475,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   ],
                 ),
               ),
+              ProgressCard(
+                progress: state.progress,
+                busy: state.busy,
+                activity: runningToolActivity(state.messages),
+              ),
               Expanded(
                 child: LayoutBuilder(
                   builder: (context, constraints) => Column(
@@ -553,40 +561,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           padding: const EdgeInsets.all(6),
                           child: Text(message),
                         ),
-                      if (state.todos.isNotEmpty)
-                        Material(
-                          type: MaterialType.transparency,
-                          child: ExpansionTile(
-                            title: Text(
-                              'Công việc (${state.todos.where((todo) => todo['status'] == 'completed').length}/${state.todos.length})',
-                            ),
-                            children: [
-                              ConstrainedBox(
-                                constraints: BoxConstraints(
-                                  maxHeight: constraints.maxHeight * .22,
-                                ),
-                                child: SingleChildScrollView(
-                                  child: Column(
-                                    children: [
-                                      for (final todo in state.todos)
-                                        ListTile(
-                                          dense: true,
-                                          leading: Icon(
-                                            todo['status'] == 'completed'
-                                                ? Icons.check_box_outlined
-                                                : Icons.check_box_outline_blank,
-                                          ),
-                                          title: Text(
-                                            '${todo['content'] ?? ''}',
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
                       Expanded(
                         child: Stack(
                           children: [
@@ -610,9 +584,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         vertical: 9,
                                       ),
                                       controller: _scroll,
-                                      itemCount: state.messages.length,
+                                      itemCount: timeline.length,
                                       itemBuilder: (context, index) {
-                                        final message = state.messages[index];
+                                        final item = timeline[index];
+                                        if (item is ProgressEntry) {
+                                          return ProgressSystemLine(
+                                            entry: item,
+                                          );
+                                        }
+                                        final message = item as ChatMessage;
                                         if (isHandoffMessage(message)) {
                                           return HandoffContextCard(
                                             key: ValueKey(message.info.id),
@@ -649,7 +629,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     ),
                                   ),
                             ),
-                            if (state.messages.isEmpty && !state.loading)
+                            if (timeline.isEmpty && !state.loading)
                               const Center(
                                 child: Text('Nhắn opencode để bắt đầu.'),
                               ),
