@@ -181,14 +181,14 @@ void main() {
   );
 
   test(
-    'removal, request order/deduplication, errors, todo and 100-message bound',
+    'removal, request order/deduplication, errors and todo retain long history',
     () {
       var state = ChatState(sessionId: chatKey.sessionId);
       for (var index = 0; index < 105; index++) {
         state = apply(state, info('msg_$index', 'assistant', index));
       }
-      expect(state.messages, hasLength(100));
-      expect(state.messages.first.info.id, 'msg_5');
+      expect(state.messages, hasLength(105));
+      expect(state.messages.first.info.id, 'msg_0');
       for (final id in ['per_1', 'per_2', 'per_1']) {
         state = apply(state, chatEvent('permission.asked', {'id': id}));
       }

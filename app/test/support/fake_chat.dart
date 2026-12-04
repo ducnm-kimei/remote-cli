@@ -123,6 +123,17 @@ class FakeChatClient extends FakeLaneClient {
   Completer<List<ChatMessage>>? historyGate;
 
   @override
+  Future<MessagePage> messagePage(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+    String? before,
+  }) async => MessagePage(
+    messages: await messages(sessionId, directory: directory, limit: limit),
+    limit: limit,
+  );
+
+  @override
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,

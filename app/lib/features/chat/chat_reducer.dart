@@ -151,20 +151,8 @@ ChatState _upsert(ChatState state, ChatMessage message) {
   } else {
     messages[index] = message;
   }
-  messages.sort((a, b) {
-    final created =
-        (a.info.createdAt?.millisecondsSinceEpoch ?? 8640000000000000)
-            .compareTo(
-              b.info.createdAt?.millisecondsSinceEpoch ?? 8640000000000000,
-            );
-    return created != 0 ? created : a.info.id.compareTo(b.info.id);
-  });
-  return state.copyWith(
-    messages: messages.length > 100
-        ? messages.sublist(messages.length - 100)
-        : messages,
-    revision: state.revision + 1,
-  );
+  messages.sort(compareChatMessages);
+  return state.copyWith(messages: messages, revision: state.revision + 1);
 }
 
 ChatState _request(ChatState state, ChatRequest request) {

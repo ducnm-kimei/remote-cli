@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
+import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/core/opencode/todo.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
@@ -11,6 +12,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
+import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
@@ -565,11 +567,125 @@ void main() {
       expect(vps.creations.single.directory, '/srv/api');
       expect(vps.prompts.single['text'], 'Sửa lỗi API');
       expect(vps.prompts.single['agent'], 'plan');
+      expect(vps.prompts.single['model'], chatModel.toJson());
+      final createdKey = (serverId: 'vps', sessionId: 'ses_created');
+      expect(
+        container.read(chatControllerProvider(createdKey)).messages.single.text,
+        'Sửa lỗi API',
+      );
+      expect(
+        container
+            .read(chatControllerProvider(createdKey))
+            .messages
+            .single
+            .delivery,
+        MessageDelivery.accepted,
+      );
+      await container
+          .read(chatControllerProvider(createdKey).notifier)
+          .refresh();
+      await tester.pumpAndSettle();
+      expect(
+        container.read(chatControllerProvider(createdKey)).messages.single.text,
+        'Sửa lỗi API',
+      );
       expect(find.text('Default title'), findsOneWidget);
       expect(
         container.read(routerProvider).routeInformationProvider.value.uri.path,
         '/chat/session/vps/ses_created',
       );
+    },
+  );
+
+  testWidgets(
+    'failure of the first prompt retains the created session and its retryable message',
+    (tester) async {
+      await show(tester, location: '/chat?serverId=vps');
+      vps.failPrompt = true;
+      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('first-session-message')),
+        'Câu hỏi cần thử lại',
+      );
+      await tester.tap(find.text('Tạo'));
+      await tester.pumpAndSettle();
+      expect(vps.creations, hasLength(1));
+      expect(vps.prompts, hasLength(1));
+      expect(find.textContaining('Session đã tạo.'), findsOneWidget);
+      expect(find.text('Mở chat'), findsOneWidget);
+      await tester.tap(find.text('Mở chat'));
+      await tester.pumpAndSettle();
+      final key = (serverId: 'vps', sessionId: 'ses_created');
+      final message = container
+          .read(chatControllerProvider(key))
+          .messages
+          .single;
+      expect(message.text, 'Câu hỏi cần thử lại');
+      expect(message.delivery, MessageDelivery.failed);
+      vps.failPrompt = false;
+      expect(
+        await container
+            .read(chatControllerProvider(key).notifier)
+            .retry(message.info.id),
+        isTrue,
+      );
+      expect(vps.creations, hasLength(1));
+      expect(vps.prompts.map((prompt) => prompt['messageID']), [
+        message.info.id,
+        message.info.id,
+      ]);
+    },
+  );
+
+  testWidgets(
+    'custom model selected for an empty new session is used by its first chat prompt',
+    (tester) async {
+      await show(tester, location: '/chat?serverId=vps');
+      const custom = ChatModel(
+        providerId: 'custom-lab',
+        modelId: 'family/model',
+        name: 'Custom model',
+      );
+      vps.options = ChatOptions(
+        models: [chatModel, custom],
+        agents: vps.options.agents,
+        defaultModel: chatModel,
+        defaultAgent: 'build',
+      );
+      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Custom model').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tạo'));
+      await tester.pumpAndSettle();
+      expect(vps.creations.single.directory, '/srv/api');
+      expect(vps.prompts, isEmpty);
+      expect(
+        container
+            .read(
+              chatPreferencesProvider((
+                serverId: 'vps',
+                sessionId: 'ses_created',
+              )),
+            )
+            .model!
+            .id,
+        custom.id,
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('chat-input')),
+        'Câu hỏi đầu',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('chat-send')));
+      await tester.pumpAndSettle();
+      expect(vps.prompts.single['model'], custom.toJson());
+      expect(vps.prompts.single['sessionID'], 'ses_created');
+      expect(vps.prompts.single['directory'], '/srv/api');
+      expect(mac.prompts, isEmpty);
     },
   );
 }

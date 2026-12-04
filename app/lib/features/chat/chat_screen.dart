@@ -326,13 +326,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ),
     );
     final model =
-        preferences.model ??
-        state.lastAssistant?.model ??
-        state.options.defaultModel;
+        preferences.model ?? state.lastModel ?? state.options.defaultModel;
     final agent =
-        preferences.agent ??
-        state.lastAssistant?.agent ??
-        state.options.defaultAgent;
+        preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
     final serverName =
         ref
             .watch(serverRepositoryProvider)
@@ -585,7 +581,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       if (state.error case final error?)
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Text(error),
+                          child: Column(
+                            children: [
+                              Text(error),
+                              TextButton(
+                                key: const ValueKey('chat-reload'),
+                                onPressed: state.loading
+                                    ? null
+                                    : _controller.reload,
+                                child: const Text('Tải lại'),
+                              ),
+                            ],
+                          ),
                         ),
                       if (state.sessionError case final error?)
                         Padding(
@@ -620,7 +627,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         vertical: 9,
                                       ),
                                       controller: _scroll,
-                                      itemCount: timeline.length,
+                                      itemCount:
+                                          timeline.length +
+                                          (state.hasOlderMessages ||
+                                                  state.loadingOlder
+                                              ? 1
+                                              : 0),
                                       findChildIndexCallback: (key) {
                                         if (key is! ValueKey<String>) {
                                           return null;
@@ -638,6 +650,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                                   1;
                                       },
                                       itemBuilder: (context, index) {
+                                        if (index == timeline.length) {
+                                          return SizedBox(
+                                            key: const ValueKey('chat-older'),
+                                            height: 48,
+                                            child: TextButton(
+                                              onPressed:
+                                                  state.loadingOlder ||
+                                                      !state.connected
+                                                  ? null
+                                                  : _controller.loadOlder,
+                                              child: Text(
+                                                state.loadingOlder
+                                                    ? 'Đang tải tin cũ…'
+                                                    : 'Tải tin nhắn cũ hơn',
+                                              ),
+                                            ),
+                                          );
+                                        }
                                         final item =
                                             timeline[timeline.length -
                                                 index -

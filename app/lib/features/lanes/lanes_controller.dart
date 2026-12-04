@@ -6,6 +6,8 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
+import '../../core/opencode/opencode_diagnostics.dart';
+import '../../core/opencode/request_failure.dart';
 import '../../core/opencode/sse_client.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_service.dart';
@@ -323,8 +325,35 @@ class LanesController extends Notifier<LaneState> {
     final client = _client;
     final generation = _generation;
     if (client == null) throw StateError('Server chưa sẵn sàng.');
-    final session = await client.createSession(directory, title: title);
+    OpencodeSession session;
+    try {
+      session = await client.createSession(directory, title: title);
+    } catch (error) {
+      ref.read(opencodeDiagnosticsProvider)(
+        OpencodeDiagnostic(
+          event: 'session.create_failed',
+          serverId: serverId,
+          sessionId: '',
+          directory: directory,
+          endpoint: 'POST /session',
+          failure: OpencodeRequestFailure.from(
+            error,
+            endpoint: 'POST /session',
+          ),
+        ),
+      );
+      rethrow;
+    }
     if (_current(generation)) {
+      ref.read(opencodeDiagnosticsProvider)(
+        OpencodeDiagnostic(
+          event: 'session.created',
+          serverId: serverId,
+          sessionId: session.id,
+          directory: directory,
+          endpoint: 'POST /session',
+        ),
+      );
       _onEvent(
         OpencodeEvent(
           type: 'session.created',

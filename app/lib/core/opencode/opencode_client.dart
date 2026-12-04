@@ -12,10 +12,12 @@ export 'chat_models.dart';
 export 'todo.dart';
 
 class OpencodeHttpException extends HttpException {
-  OpencodeHttpException(this.statusCode, String method, String path)
+  OpencodeHttpException(this.statusCode, this.method, this.path)
     : super('opencode $method $path: HTTP $statusCode.');
 
   final int statusCode;
+  final String method;
+  final String path;
 }
 
 class OpencodeHealth {
@@ -257,20 +259,54 @@ class OpencodeClient {
     String sessionId, {
     required String directory,
     int? limit = 100,
-  }) async =>
-      _objects(
-            await _request(
-              'GET',
-              '/session/${Uri.encodeComponent(sessionId)}/message',
-              query: {
-                'directory': directory,
-                if (limit != null) 'limit': '$limit',
-              },
-            ),
-          )
-          .map(ChatMessage.fromJson)
-          .where((message) => message.info.id.isNotEmpty)
-          .toList();
+  }) async => (await messagePage(
+    sessionId,
+    directory: directory,
+    limit: limit,
+  )).messages;
+
+  Future<MessagePage> messagePage(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+    String? before,
+  }) async {
+    String? nextCursor;
+    final response = await _request(
+      'GET',
+      '/session/${Uri.encodeComponent(sessionId)}/message',
+      query: {
+        'directory': directory,
+        if (limit != null) 'limit': '$limit',
+        'before': ?before,
+      },
+      onResponse: (headers) {
+        nextCursor = headers.value('x-next-cursor');
+        if (nextCursor?.isEmpty == true) nextCursor = null;
+        if (nextCursor != null) return;
+        final link = headers.value('link') ?? '';
+        for (final match in RegExp(
+          r'<([^>]+)>;\s*rel="?next"?',
+        ).allMatches(link)) {
+          nextCursor = Uri.tryParse(match.group(1)!)?.queryParameters['before'];
+          if (nextCursor != null) return;
+        }
+      },
+    );
+    final rows = _objects(response).map(ChatMessage.fromJson).toList();
+    if (rows.any(
+      (message) =>
+          message.info.sessionId.isNotEmpty &&
+          message.info.sessionId != sessionId,
+    )) {
+      throw const FormatException('Lịch sử thuộc session khác.');
+    }
+    return MessagePage(
+      messages: rows.where((message) => message.info.id.isNotEmpty).toList(),
+      nextCursor: nextCursor,
+      limit: limit,
+    );
+  }
 
   Future<List<OpencodeTodo>> todos(
     String sessionId, {
@@ -401,23 +437,30 @@ class OpencodeClient {
         )
         .toList();
     final configured = jsonString(config['model']);
-    final defaults = jsonObject(providers['default']);
-    final fallback = defaults.entries.firstOrNull;
+    final separator = configured?.indexOf('/') ?? -1;
+    final configuredModel = separator > 0 && separator < configured!.length - 1
+        ? ChatModel(
+            providerId: configured.substring(0, separator),
+            modelId: configured.substring(separator + 1),
+          )
+        : null;
+    final defaultAgent =
+        jsonString(config['default_agent']) ??
+        agents.where((agent) => agent.name == 'build').firstOrNull?.name ??
+        agents.firstOrNull?.name;
     return ChatOptions(
       models: models,
       agents: agents,
       defaultModel:
           models.where((model) => model.id == configured).firstOrNull ??
-          (fallback == null
-              ? models.firstOrNull
-              : ChatModel(
-                  providerId: fallback.key,
-                  modelId: '${fallback.value}',
-                )),
-      defaultAgent:
-          jsonString(config['default_agent']) ??
-          agents.where((agent) => agent.name == 'build').firstOrNull?.name ??
-          agents.firstOrNull?.name,
+          configuredModel ??
+          agents
+              .where((agent) => agent.name == defaultAgent)
+              .firstOrNull
+              ?.model,
+      // `providers.default` is a default PER provider, not the server's chosen
+      // provider. If no model is configured, let OpenCode resolve its default.
+      defaultAgent: defaultAgent,
     );
   }
 
@@ -507,6 +550,7 @@ class OpencodeClient {
     Map<String, dynamic>? body,
     Duration? requestTimeout,
     Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
   }) async {
     final effectiveTimeout = requestTimeout ?? timeout;
     final http = HttpClient()
@@ -536,6 +580,7 @@ class OpencodeClient {
         if (response.statusCode < 200 || response.statusCode >= 300) {
           throw OpencodeHttpException(response.statusCode, method, path);
         }
+        onResponse?.call(response.headers);
         final responseBody = await utf8.decoder.bind(response).join();
         return responseBody.isEmpty ? null : jsonDecode(responseBody);
       })().timeout(effectiveTimeout);

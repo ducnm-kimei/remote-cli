@@ -300,14 +300,9 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         clearActivity: true,
       );
     case 'session.error':
-      final error = jsonObject(properties['error']);
       lane = old.copyWith(
         status: LaneStatus.error,
-        lastError:
-            jsonString(jsonObject(error['data'])['message']) ??
-            jsonString(error['message']) ??
-            jsonString(error['name']) ??
-            'Đã xảy ra lỗi.',
+        lastError: opencodeError(properties['error']) ?? 'Đã xảy ra lỗi.',
       );
     case 'message.updated':
       final time = jsonObject(jsonObject(properties['info'])['time']);
