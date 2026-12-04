@@ -72,6 +72,26 @@ run_opencode() {
   done
   grep -m1 -o '"sessionID":"[^"]*"' "$out" | cut -d'"' -f4 | head -n1 >"$rd/session.tmp" || true
   if [[ -s "$rd/session.tmp" ]]; then mv "$rd/session.tmp" "$rd/session"; else rm -f "$rd/session.tmp"; fi
+  # The provider caps one conversation at 100 model turns: continue in a fresh session.
+  if grep -q 'model turns' "$out" && [[ "${OC_CONTINUATION:-0}" -lt 3 ]]; then
+    log "session chạm giới hạn 100 lượt của provider — mở session mới để làm tiếp"
+    {
+      echo "Bạn đang tiếp tục một task đã làm dở (phiên trước bị cắt vì giới hạn 100 lượt của provider)."
+      echo "Đọc AGENTS.md. Code hiện có trong worktree này là kết quả phiên trước — xem bằng git status / git diff, KHÔNG làm lại từ đầu."
+      echo
+      echo "### Trạng thái hiện tại"
+      echo '```'; git -C "$wt" log --oneline origin/main..HEAD; git -C "$wt" status --short | head -60; echo '```'
+      echo
+      echo "### Yêu cầu đang làm"
+      cat "$msg"
+      if [[ "$msg" != "$rd/prompt.md" && -f "$rd/prompt.md" ]]; then
+        echo; echo "### Đặc tả gốc của task"; cat "$rd/prompt.md"
+      fi
+    } >"$rd/continue-$n.md"
+    rm -f "$rd/session"
+    OC_CONTINUATION=$(( ${OC_CONTINUATION:-0} + 1 )) run_opencode "$id" "$rd/continue-$n.md"
+    return $?
+  fi
   python3 - "$out" >"$rd/report-$n.md" <<'PY' || true
 import json, sys
 texts = []
