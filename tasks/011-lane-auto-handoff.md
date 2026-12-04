@@ -1,11 +1,11 @@
 ---
 id: "011"
-title: Lane tự tóm tắt context rồi chuyển sang lane mới khi sắp/đã chạm giới hạn lượt của provider
+title: Lane tự tóm tắt context rồi chuyển sang lane mới — theo ngưỡng context/chi phí và giới hạn riêng của từng provider
 phase: 5
 depends: ["007", "010"]
 ---
 ## Mục tiêu
-Một số provider (vd. relay xingchi) giới hạn mỗi cuộc hội thoại ~100 lượt gọi model; vượt quá thì trả lỗi 400 `This conversation has reached 100 model turns…`. App phải **tự động**: tóm tắt lane hiện tại thành bản bàn giao, mở lane mới tiếp tục công việc, và gửi lại tin nhắn đang dở — người dùng không phải làm gì. (Quyết định của người dùng, 2026-12-04.)
+Mỗi lượt gọi model gửi lại **toàn bộ context** của lane, nên lane càng dài càng tốn token (đo thật: lượt cuối của một session dài gửi ~224K token/lượt). Ngoài ra vài provider (vd. relay xingchi) còn giới hạn ~100 lượt/hội thoại. App phải **tự đánh giá theo từng model/provider** khi nào nên tóm tắt, rồi **tự động** tóm tắt lane thành bản bàn giao, mở lane mới (context ~15–20K) và tiếp tục — để tiết kiệm chi phí và không bị cắt ngang. Người dùng không phải làm gì. (Quyết định của người dùng, 2026-12-04.)
 
 ## Tham chiếu: cơ chế đã chạy thật trong workflow
 Xem `scripts/oc-handoff.py` (đã kiểm chứng trên session 101 lượt: 3,4 MB export → 20 KB nhật ký rút gọn → bàn giao 6 KB, ~90s). Port đúng logic này sang Dart:
@@ -19,10 +19,25 @@ Xem `scripts/oc-handoff.py` (đã kiểm chứng trên session 101 lượt: 3,4 
 
 ## Yêu cầu chi tiết
 
-### 1. Khi nào chuyển lane
-- **Phản ứng**: nhận `session.error` (hoặc lỗi trong `AssistantMessage.error`) có thông điệp khớp regex không phân biệt hoa thường `(\d+)\s*model turns|达到上限|turn limit|too many turns` → chuyển lane ngay.
-- **Chủ động**: đếm số lượt model của lane = số part `step-finish` trong lịch sử (+ cập nhật qua SSE). Khi lane **idle** và số lượt ≥ ngưỡng (mặc định 90; chỉnh trong Cài đặt, 0 = tắt), lúc người dùng gửi tin tiếp theo → chuyển lane trước rồi gửi tin vào lane mới.
+### 1. Khi nào chuyển lane — `HandoffPolicy` (logic thuần, unit test kỹ)
+Đầu vào sau mỗi lượt assistant hoàn tất (và trước khi gửi tin mới): `tokens` của `AssistantMessage` cuối (`input`, `cache.read`, `cache.write`, `output`), số lượt model của lane (= số part `step-finish`), thông tin model từ `GET /provider` (`limit.context`, `cost`, `cost.tiers[].tier.size`), cấu hình người dùng.
+
+`contextTokens = input + cache.read + cache.write` của lượt gần nhất.
+
+| Điều kiện | Mặc định | Ghi chú |
+|---|---|---|
+| **A. Tỉ lệ context** `contextTokens ≥ ratio × limit.context` | ratio 0.6 | Chỉ khi `limit.context > 0` |
+| **B. Bậc giá** `contextTokens ≥ 0.9 × tier.size` | bật | Khi model có `cost.tiers` kiểu `context` (vd. 272K) — tránh rơi vào bậc giá gấp đôi |
+| **C. Ngân sách context tuyệt đối** `contextTokens ≥ budget` | 150 000 | Dùng cho model không rõ `limit.context` (= 0, vd. provider custom) và làm trần chung để tiết kiệm; 0 = tắt |
+| **D. Giới hạn lượt của provider** `turns ≥ maxTurns − 10` | không đặt | Chỉ khi biết `maxTurns`: (1) người dùng khai trong hồ sơ provider (task 008 — thêm trường `maxTurns` tuỳ chọn), hoặc (2) **tự học** từ lỗi lần đầu: thông điệp chứa số (`reached 100 model turns`) → lưu `maxTurns = 100` cho provider đó (secure store `provider_limits.v1`) |
+| **E. Phản ứng khi lỗi** | luôn bật | `session.error`/`AssistantMessage.error` khớp regex giới hạn lượt (`(\d+)\s*model turns|达到上限|turn limit|too many turns`) hoặc tràn context (`context length|context window|maximum context|too many tokens|prompt is too long`) → chuyển lane ngay |
+
+- A–D là **chủ động**: chỉ thực hiện khi lane **idle** — đánh dấu "cần tóm tắt", và chuyển ngay lúc người dùng gửi tin kế tiếp (tin đó đi vào lane mới). Không bao giờ ngắt agent đang chạy (giữa lượt, opencode tự compaction khi tràn context).
+- Kết quả trả về kèm **lý do** (vd. "Context 182K ≥ 60% của 272K"), hiển thị trong snackbar và log.
+- Model miễn phí (cost 0 và provider `opencode`): bỏ qua điều kiện C (không tốn tiền), vẫn áp dụng A, D, E.
 - Không áp dụng cho session con (`parentID`).
+- **Cài đặt** (màn hình Cài đặt task 006, mục "Tự tóm tắt lane"): bật/tắt (mặc định bật), ratio, budget, bậc giá, và bảng `maxTurns` đã biết theo provider (sửa/xoá được).
+- **Đồng hồ context** trên thanh tiêu đề chat: `224K / 1M · 21%` (hoặc `224K / ngân sách 150K` khi không rõ limit), màu vàng khi ≥ 80% ngưỡng gần nhất, đỏ khi đã đánh dấu cần tóm tắt; chạm → giải thích + nút "Tóm tắt & chuyển lane ngay" (thủ công).
 
 ### 2. Chuyển lane
 - Tạo lane mới cùng `directory`, tiêu đề `<tiêu đề cũ> (tiếp N)` (N tăng dần nếu đã có).
@@ -39,9 +54,9 @@ Xem `scripts/oc-handoff.py` (đã kiểm chứng trên session 101 lượt: 3,4 
 - Lane đã được chuyển đi: hiển thị mờ + nhãn "Đã chuyển ›", xếp xuống dưới; có thể ẩn bằng tuỳ chọn "Ẩn lane đã chuyển" (mặc định bật).
 
 ### 4. Test
-- Unit: rút gọn nhật ký (giới hạn ký tự, cắt đầu/cuối, tool lỗi), nhận diện lỗi giới hạn (tiếng Anh/Trung, không nhận nhầm lỗi khác), đếm lượt, quyết định chủ động/phản ứng, chống lặp, tiêu đề `(tiếp N)`.
-- Widget: banner lane cũ/lane mới, thẻ "Ngữ cảnh từ lane trước" thu gọn, tiến trình đang tóm tắt.
-- **Smoke thật** `tool/handoff_smoke.dart`: tạo lane `smoke-handoff-<ts>` → gửi 3 lượt hội thoại ngắn (vd. đặt tên biến, chọn ngôn ngữ, viết 1 hàm nhỏ — **không** cho model sửa file) → gọi chuyển lane thủ công (ngưỡng = 1) → in bản bàn giao (phải có đủ 7 mục) → lane mới nhận tin bàn giao và trả lời được câu hỏi kiểm tra "Hàm vừa viết tên gì?" đúng → kiểm tra session tạm đã bị xoá → xoá cả hai lane smoke.
+- Unit: `HandoffPolicy` cho từng điều kiện A–E (có/không `limit.context`, có/không `tiers`, model miễn phí, `maxTurns` khai báo/tự học, lane đang busy không chuyển), parse số lượt từ thông điệp lỗi, rút gọn nhật ký (giới hạn ký tự, cắt đầu/cuối, tool lỗi), nhận diện lỗi (tiếng Anh/Trung, không nhận nhầm lỗi khác), chống lặp, tiêu đề `(tiếp N)`.
+- Widget: đồng hồ context (màu theo ngưỡng), banner lane cũ/lane mới, thẻ "Ngữ cảnh từ lane trước" thu gọn, tiến trình đang tóm tắt, mục Cài đặt "Tự tóm tắt lane".
+- **Smoke thật** `tool/handoff_smoke.dart`: tạo lane `smoke-handoff-<ts>` → gửi 3 lượt hội thoại ngắn (vd. đặt tên biến, chọn ngôn ngữ, viết 1 hàm nhỏ — **không** cho model sửa file) → in `contextTokens` thật của lượt cuối và kết quả `HandoffPolicy` với cấu hình mặc định → đặt `budget = 1` để buộc kích hoạt (điều kiện C) → chuyển lane → in bản bàn giao (phải có đủ 7 mục) → lane mới nhận tin bàn giao và trả lời được câu hỏi kiểm tra "Hàm vừa viết tên gì?" đúng → kiểm tra session tạm đã bị xoá → xoá cả hai lane smoke.
 
 ## Môi trường test
 Như các task trước (`RC_SSH_*`, key test, opencode 4096 — không dừng). Không động vào session khác.
