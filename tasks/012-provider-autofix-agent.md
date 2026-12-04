@@ -3,6 +3,7 @@ id: "012"
 title: Agent tự chẩn đoán & sửa cấu hình provider custom cho tới khi kết nối được (vòng thử–test tự động)
 phase: 1
 depends: ["010"]
+status: paused  # người dùng: tạm hoãn, làm sau buổi test máy thật
 ---
 ## Mục tiêu
 Người dùng đưa cấu hình provider custom vào (dán config Codex, curl, tài liệu…) mà **chưa dùng được** → agent **tự tìm cách kết nối và tự test**, lặp cho tới khi chạy được rồi đề xuất áp dụng — người dùng không phải tự đoán. (Yêu cầu người dùng 2026-12-04.)
