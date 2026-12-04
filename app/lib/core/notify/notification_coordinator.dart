@@ -35,9 +35,9 @@ class NotificationCoordinator {
   NotificationCoordinator(this.ref);
   final Ref ref;
   final _subscriptions = <String, StreamSubscription<LaneTransition>>{};
-  final _gentleTimes = <String, DateTime>{};
   final _pendingCreated = <String, Timer>{};
   final _progressTimers = <String, Timer>{};
+  final _progressTargets = <String, NotificationPayload>{};
   final _progress = ProgressNotifications();
   final _deduplicator = NotificationDeduplicator();
   Set<String> _readyServers = {};
@@ -111,6 +111,13 @@ class NotificationCoordinator {
             value.keepBackgroundConnection &&
             !_settings.keepBackgroundConnection;
         _settings = value;
+        for (final target in _progressTargets.values.toList()) {
+          if (_settings
+              .disabledFor(target.serverId)
+              .contains(NotificationKind.progress)) {
+            _clearProgress(target);
+          }
+        }
         unawaited(_updateKeeper(requestPermission: enabledNow));
       });
       _connections = ref.container.listen(connectionManagerProvider, (_, next) {
@@ -262,9 +269,7 @@ class NotificationCoordinator {
         (event.type == 'session.status' &&
             event.properties['status'] is Map &&
             (event.properties['status'] as Map)['type'] == 'idle')) {
-      // Never let an older batch replace completion after its history request.
-      _progressTimers.remove(key)?.cancel();
-      _progress.take(key);
+      _clearProgress(target);
     }
     final intent = const NotificationPolicy().evaluate(
       event: transition.event,
@@ -276,7 +281,6 @@ class NotificationCoordinator {
         now: now,
         openLane: _openLane,
         disabledKinds: _settings.disabledFor(serverId),
-        lastGentleNotificationAt: _gentleTimes[target.threadIdentifier],
         ephemeralSessionIds: registry.sessionIds,
         temporaryTitlePrefixes: registry.titlePrefixes,
         handoffTargetIds: registry.handoffTargetIds,
@@ -284,6 +288,7 @@ class NotificationCoordinator {
     );
     if (intent == null) return;
     if (intent.kind == NotificationKind.progress) {
+      _progressTargets[key] = target;
       if (_progress.add(intent)) {
         _progressTimers[key] = Timer(ProgressNotifications.window, () {
           _progressTimers.remove(key);
@@ -296,8 +301,27 @@ class NotificationCoordinator {
       return;
     }
     if (!_deduplicator.accept(intent, transition)) return;
-    if (intent.throttled) _gentleTimes[target.threadIdentifier] = now;
     unawaited(_deliver(intent, transition));
+  }
+
+  void _clearProgress(NotificationPayload target) {
+    final key = target.threadIdentifier;
+    _progressTimers.remove(key)?.cancel();
+    _progress.take(key);
+    if (_progressTargets.remove(key) != null) {
+      unawaited(_cancelProgress(target));
+    }
+  }
+
+  Future<void> _cancelProgress(NotificationPayload target) async {
+    try {
+      final Object gateway = _gateway;
+      if (gateway is ProgressNotificationGateway) {
+        await gateway.cancelProgress(target);
+      }
+    } catch (_) {
+      // Cleanup must not create another alert for the same completed run.
+    }
   }
 
   Future<void> _deliver(
@@ -310,10 +334,9 @@ class NotificationCoordinator {
         final client = _manager.clientFor(intent.serverId);
         if (lane != null && client != null) {
           try {
-            final messages = await client.messages(
-              intent.sessionId,
-              directory: lane.directory,
-            );
+            final messages = await client
+                .messages(intent.sessionId, directory: lane.directory)
+                .timeout(const Duration(seconds: 5));
             final text = messages
                 .where(
                   (message) =>
@@ -333,6 +356,7 @@ class NotificationCoordinator {
         return;
       }
       if (foreground) {
+        if (!intent.allowsBanner) return;
         final open = _openLane;
         if (open?.serverId == intent.serverId &&
             open?.sessionId == intent.sessionId) {
@@ -380,6 +404,11 @@ class NotificationCoordinator {
 
   void setForeground(bool value) {
     foreground = value;
+    if (value) {
+      for (final target in _progressTargets.values.toList()) {
+        _clearProgress(target);
+      }
+    }
     if (_started && !_disposed && value) {
       unawaited(_onServerReady());
       unawaited(_updateKeeper());
@@ -399,7 +428,7 @@ class NotificationCoordinator {
   }
 
   void _notice(String title, {NotificationPayload? target}) {
-    if (!_disposed) {
+    if (!_disposed && foreground) {
       ref
           .read(notificationBannerProvider.notifier)
           .show(InAppNotice(title: title, target: target));
@@ -418,6 +447,7 @@ class NotificationCoordinator {
       timer.cancel();
     }
     _progressTimers.clear();
+    _progressTargets.clear();
     _progress.clear();
     for (final subscription in _subscriptions.values) {
       unawaited(subscription.cancel());

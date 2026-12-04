@@ -3,14 +3,21 @@ import 'dart:convert';
 import '../../core/notify/notification_intent.dart';
 
 class AppSettings {
+  static const currentNotificationDefaultsVersion = 1;
+  static const defaultDisabledKinds = {
+    NotificationKind.created,
+    NotificationKind.progress,
+  };
+
   const AppSettings({
-    this.disabledKinds = const {},
+    this.disabledKinds = defaultDisabledKinds,
     this.serverDisabledKinds = const {},
     this.keepBackgroundConnection = false,
     this.notificationPermissionRequested = false,
     this.autoConnectOnLaunch = true,
     this.lastConnectedServerIds = const {},
     this.agentStepProgress = true,
+    this.notificationDefaultsVersion = currentNotificationDefaultsVersion,
   });
 
   final Set<NotificationKind> disabledKinds;
@@ -20,6 +27,21 @@ class AppSettings {
   final bool autoConnectOnLaunch;
   final Set<String> lastConnectedServerIds;
   final bool agentStepProgress;
+  final int notificationDefaultsVersion;
+
+  bool get needsNotificationDefaultsMigration =>
+      notificationDefaultsVersion < currentNotificationDefaultsVersion;
+
+  AppSettings migrateNotificationDefaults() =>
+      needsNotificationDefaultsMigration
+      ? copyWith(
+          disabledKinds: defaultDisabledKinds,
+          serverDisabledKinds: {
+            for (final id in serverDisabledKinds.keys) id: defaultDisabledKinds,
+          },
+          notificationDefaultsVersion: currentNotificationDefaultsVersion,
+        )
+      : this;
 
   Set<NotificationKind> disabledFor(String serverId) =>
       serverDisabledKinds[serverId] ?? disabledKinds;
@@ -32,6 +54,7 @@ class AppSettings {
     bool? autoConnectOnLaunch,
     Set<String>? lastConnectedServerIds,
     bool? agentStepProgress,
+    int? notificationDefaultsVersion,
   }) => AppSettings(
     disabledKinds: disabledKinds ?? this.disabledKinds,
     serverDisabledKinds: serverDisabledKinds ?? this.serverDisabledKinds,
@@ -43,6 +66,8 @@ class AppSettings {
     lastConnectedServerIds:
         lastConnectedServerIds ?? this.lastConnectedServerIds,
     agentStepProgress: agentStepProgress ?? this.agentStepProgress,
+    notificationDefaultsVersion:
+        notificationDefaultsVersion ?? this.notificationDefaultsVersion,
   );
 
   String encode() => jsonEncode({
@@ -55,6 +80,7 @@ class AppSettings {
     'autoConnectOnLaunch': autoConnectOnLaunch,
     'lastConnectedServerIds': lastConnectedServerIds.toList(),
     'agentStepProgress': agentStepProgress,
+    'notificationDefaultsVersion': notificationDefaultsVersion,
   });
 
   factory AppSettings.decode(String encoded) {
@@ -77,6 +103,9 @@ class AppSettings {
           json['notificationPermissionRequested'] == true,
       autoConnectOnLaunch: json['autoConnectOnLaunch'] != false,
       agentStepProgress: json['agentStepProgress'] != false,
+      notificationDefaultsVersion: json['notificationDefaultsVersion'] is int
+          ? json['notificationDefaultsVersion'] as int
+          : 0,
       lastConnectedServerIds: json['lastConnectedServerIds'] is List
           ? (json['lastConnectedServerIds'] as List).whereType<String>().toSet()
           : const {},

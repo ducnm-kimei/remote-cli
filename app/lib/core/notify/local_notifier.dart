@@ -79,11 +79,16 @@ abstract interface class NotificationGateway {
   Future<void> actionFailed(PendingNotificationAction action);
 }
 
+abstract interface class ProgressNotificationGateway {
+  Future<void> cancelProgress(NotificationPayload target);
+}
+
 final notificationGatewayProvider = Provider<NotificationGateway>(
   (ref) => LocalNotifier(),
 );
 
-class LocalNotifier implements NotificationGateway {
+class LocalNotifier
+    implements NotificationGateway, ProgressNotificationGateway {
   LocalNotifier({FlutterLocalNotificationsPlugin? plugin})
     : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
   final FlutterLocalNotificationsPlugin _plugin;
@@ -266,6 +271,16 @@ class LocalNotifier implements NotificationGateway {
     if (!supported) return;
     await _plugin.cancel(id: action.id);
     await _plugin.cancel(id: actionFailureId(action));
+  }
+
+  @override
+  Future<void> cancelProgress(NotificationPayload target) {
+    // Serialize removal after any queued update, so a late show cannot revive it.
+    final result = _showTail.then((_) async {
+      if (supported) await _plugin.cancel(id: progressNotificationId(target));
+    });
+    _showTail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
   }
 
   @override

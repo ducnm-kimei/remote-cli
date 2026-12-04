@@ -27,10 +27,11 @@ void main() {
         final finder = find.byKey(ValueKey('notification-${kind.name}'));
         await Scrollable.ensureVisible(tester.element(finder), alignment: .5);
         await tester.pumpAndSettle();
-        expect(tester.widget<CupertinoSwitch>(finder).value, isTrue);
+        final enabled = !AppSettings.defaultDisabledKinds.contains(kind);
+        expect(tester.widget<CupertinoSwitch>(finder).value, enabled);
         await tester.tap(finder);
         await tester.pumpAndSettle();
-        expect(tester.widget<CupertinoSwitch>(finder).value, isFalse);
+        expect(tester.widget<CupertinoSwitch>(finder).value, !enabled);
       }
       final keeper = find.byKey(const ValueKey('keep-background-connection'));
       await Scrollable.ensureVisible(tester.element(keeper), alignment: .5);
@@ -47,7 +48,12 @@ void main() {
       await tester.tap(autoConnect);
       await tester.pumpAndSettle();
       final saved = AppSettings.decode(store.values['settings.v1']!);
-      expect(saved.disabledKinds, NotificationKind.values.toSet());
+      expect(
+        saved.disabledKinds,
+        NotificationKind.values.toSet().difference(
+          AppSettings.defaultDisabledKinds,
+        ),
+      );
       expect(saved.keepBackgroundConnection, isTrue);
       expect(saved.autoConnectOnLaunch, isFalse);
       final progress = find.byKey(const ValueKey('agent-step-progress'));
@@ -107,16 +113,20 @@ void main() {
     await controller.setKind(NotificationKind.question, false, serverId: 'a');
     final settings = AppSettings.decode(store.values['settings.v1']!);
     expect(settings.disabledFor('a'), {
+      ...AppSettings.defaultDisabledKinds,
       NotificationKind.idle,
       NotificationKind.question,
     });
-    expect(settings.disabledFor('b'), {NotificationKind.idle});
+    expect(settings.disabledFor('b'), {
+      ...AppSettings.defaultDisabledKinds,
+      NotificationKind.idle,
+    });
     expect(settings.keepBackgroundConnection, isTrue);
     expect(settings.notificationPermissionRequested, isTrue);
     await controller.useDefaults('a');
     expect(
       container.read(settingsControllerProvider).requireValue.disabledFor('a'),
-      {NotificationKind.idle},
+      {...AppSettings.defaultDisabledKinds, NotificationKind.idle},
     );
   });
 }

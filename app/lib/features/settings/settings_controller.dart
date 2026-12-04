@@ -15,8 +15,15 @@ class SettingsController extends AsyncNotifier<AppSettings> {
 
   @override
   Future<AppSettings> build() async {
-    final encoded = await ref.read(secureStoreProvider).read(storageKey);
-    return encoded == null ? const AppSettings() : AppSettings.decode(encoded);
+    final store = ref.read(secureStoreProvider);
+    final encoded = await store.read(storageKey);
+    if (encoded == null) return const AppSettings();
+    final saved = AppSettings.decode(encoded);
+    final settings = saved.migrateNotificationDefaults();
+    if (saved.needsNotificationDefaultsMigration) {
+      await store.write(storageKey, settings.encode());
+    }
+    return settings;
   }
 
   Future<void> _update(AppSettings Function(AppSettings) change) {

@@ -3,7 +3,7 @@ import 'notification_intent.dart';
 /// Pure fixed-window coalescing: a stream of updates cannot postpone delivery
 /// indefinitely. A completion can discard the batch before its timer fires.
 class ProgressNotifications {
-  static const window = Duration(seconds: 5);
+  static const window = Duration(seconds: 30);
   final _pending = <String, NotificationIntent>{};
 
   bool add(NotificationIntent intent) {

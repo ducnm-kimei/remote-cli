@@ -58,6 +58,14 @@ int notificationId(String value) {
   return hash;
 }
 
+int progressNotificationId(NotificationPayload target) => notificationId(
+  jsonEncode([
+    target.serverId,
+    target.sessionId,
+    NotificationKind.progress.name,
+  ]),
+);
+
 class PendingNotificationAction {
   const PendingNotificationAction({
     required this.target,
@@ -135,6 +143,7 @@ class NotificationIntent {
     this.actions = const [],
     this.delivery = NotificationDelivery.system,
     this.requestId,
+    this.runId,
   });
 
   final NotificationKind kind;
@@ -146,19 +155,20 @@ class NotificationIntent {
   final List<NotificationAction> actions;
   final NotificationDelivery delivery;
   final String? requestId;
+  final String? runId;
   bool get silent => kind == NotificationKind.progress;
+  // Compatibility with notification probes that record gentle delivery times.
   bool get throttled =>
       kind == NotificationKind.created || kind == NotificationKind.idle;
-  int get id => notificationId(
-    jsonEncode([
-      serverId,
-      sessionId,
-      kind == NotificationKind.progress
-          ? NotificationKind.idle.name
-          : kind.name,
-      requestId,
-    ]),
-  );
+  bool get allowsBanner =>
+      kind == NotificationKind.question ||
+      kind == NotificationKind.permission ||
+      kind == NotificationKind.error;
+  int get id => kind == NotificationKind.progress
+      ? progressNotificationId(target)
+      : notificationId(
+          jsonEncode([serverId, sessionId, kind.name, requestId ?? runId]),
+        );
 
   NotificationIntent withBody(String body) => NotificationIntent(
     kind: kind,
@@ -168,6 +178,7 @@ class NotificationIntent {
     actions: actions,
     delivery: delivery,
     requestId: requestId,
+    runId: runId,
   );
 
   @override

@@ -11,7 +11,8 @@ NotificationIntent progress(String session, String title, [String body = '']) =>
     );
 
 void main() {
-  test('per-lane batches keep latest step and completed detail; IDs match completion', () {
+  test('30s per-lane batches keep latest step; progress ID is independent of the run', () {
+    expect(ProgressNotifications.window, const Duration(seconds: 30));
     final batch = ProgressNotifications();
     final first = progress('a', 'Bước 1/3');
     expect(batch.add(first), true);
@@ -31,10 +32,30 @@ void main() {
       title: '✅ Đã xong',
       body: '',
     );
-    expect(done.id, latest.id);
+    expect(done.id, isNot(latest.id));
+    expect(latest.id, progressNotificationId(first.target));
+    expect(
+      NotificationIntent(
+        kind: NotificationKind.progress,
+        target: first.target,
+        title: 'Lượt tiếp theo',
+        body: '',
+        runId: 'another-run',
+      ).id,
+      latest.id,
+    );
     expect(done.target.threadIdentifier, latest.target.threadIdentifier);
     expect(done.silent, false);
     expect(progress('b', '').id, isNot(latest.id));
+    expect(
+      const NotificationIntent(
+        kind: NotificationKind.progress,
+        target: NotificationPayload(serverId: 'other-server', sessionId: 'a'),
+        title: '',
+        body: '',
+      ).id,
+      isNot(latest.id),
+    );
     expect(batch.take(first.target.threadIdentifier), isNull);
     batch.clear();
     expect(batch.take(progress('b', '').target.threadIdentifier), isNull);
