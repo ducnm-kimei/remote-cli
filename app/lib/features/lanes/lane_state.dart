@@ -1,0 +1,137 @@
+import '../../core/opencode/models.dart';
+
+enum LaneStatus { idle, busy, error }
+
+class Lane {
+  const Lane({
+    required this.id,
+    required this.title,
+    required this.directory,
+    required this.projectId,
+    required this.updatedAt,
+    this.status = LaneStatus.idle,
+    this.pendingPermission = 0,
+    this.pendingQuestion = 0,
+    this.lastError,
+  });
+
+  final String id;
+  final String title;
+  final String directory;
+  final String projectId;
+  final LaneStatus status;
+  final int pendingPermission;
+  final int pendingQuestion;
+  final DateTime updatedAt;
+  final String? lastError;
+
+  bool get needsAttention => pendingPermission > 0 || pendingQuestion > 0;
+
+  Lane copyWith({
+    String? title,
+    String? directory,
+    String? projectId,
+    LaneStatus? status,
+    int? pendingPermission,
+    int? pendingQuestion,
+    DateTime? updatedAt,
+    String? lastError,
+    bool clearError = false,
+  }) => Lane(
+    id: id,
+    title: title ?? this.title,
+    directory: directory ?? this.directory,
+    projectId: projectId ?? this.projectId,
+    status: status ?? this.status,
+    pendingPermission: pendingPermission ?? this.pendingPermission,
+    pendingQuestion: pendingQuestion ?? this.pendingQuestion,
+    updatedAt: updatedAt ?? this.updatedAt,
+    lastError: clearError ? null : lastError ?? this.lastError,
+  );
+}
+
+int compareLanes(Lane a, Lane b) {
+  int priority(Lane lane) => lane.needsAttention
+      ? 0
+      : lane.status == LaneStatus.busy
+      ? 1
+      : 2;
+  final order = priority(a).compareTo(priority(b));
+  if (order != 0) return order;
+  final recent = b.updatedAt.compareTo(a.updatedAt);
+  return recent != 0 ? recent : a.id.compareTo(b.id);
+}
+
+class LaneGroup {
+  const LaneGroup(this.project, this.lanes);
+
+  final OpencodeProject project;
+  final List<Lane> lanes;
+}
+
+class LaneState {
+  LaneState({
+    List<OpencodeProject> projects = const [],
+    Map<String, Lane> lanes = const {},
+    Map<String, String> permissions = const {},
+    Map<String, String> questions = const {},
+    Set<String> childSessionIds = const {},
+    this.isLoading = false,
+    this.reconnecting = false,
+    this.error,
+  }) : projects = List.unmodifiable(projects),
+       lanes = Map.unmodifiable(lanes),
+       permissions = Map.unmodifiable(permissions),
+       questions = Map.unmodifiable(questions),
+       childSessionIds = Set.unmodifiable(childSessionIds);
+
+  final List<OpencodeProject> projects;
+  final Map<String, Lane> lanes;
+  final Map<String, String> permissions;
+  final Map<String, String> questions;
+  final Set<String> childSessionIds;
+  final bool isLoading;
+  final bool reconnecting;
+  final String? error;
+
+  List<Lane> get sortedLanes =>
+      List.unmodifiable(lanes.values.toList()..sort(compareLanes));
+
+  List<LaneGroup> get groups {
+    final sorted = sortedLanes;
+    final result = projects
+        .map(
+          (project) => LaneGroup(
+            project,
+            List.unmodifiable(
+              sorted.where((lane) => lane.projectId == project.id),
+            ),
+          ),
+        )
+        .where((group) => group.lanes.isNotEmpty)
+        .toList();
+    result.sort((a, b) => compareLanes(a.lanes.first, b.lanes.first));
+    return List.unmodifiable(result);
+  }
+
+  LaneState copyWith({
+    List<OpencodeProject>? projects,
+    Map<String, Lane>? lanes,
+    Map<String, String>? permissions,
+    Map<String, String>? questions,
+    Set<String>? childSessionIds,
+    bool? isLoading,
+    bool? reconnecting,
+    String? error,
+    bool clearError = false,
+  }) => LaneState(
+    projects: projects ?? this.projects,
+    lanes: lanes ?? this.lanes,
+    permissions: permissions ?? this.permissions,
+    questions: questions ?? this.questions,
+    childSessionIds: childSessionIds ?? this.childSessionIds,
+    isLoading: isLoading ?? this.isLoading,
+    reconnecting: reconnecting ?? this.reconnecting,
+    error: clearError ? null : error ?? this.error,
+  );
+}

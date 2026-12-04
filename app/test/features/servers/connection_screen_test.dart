@@ -37,33 +37,31 @@ void main() {
   Future<void> showScreen(WidgetTester tester) =>
       pumpTestApp(tester, container, location: '/servers/${server.id}');
 
-  testWidgets(
-    'starts on entry; idle and ready expose actions and tunnel details',
-    (tester) async {
-      await showScreen(tester);
-      expect(manager.connectCalls, [server.id]);
-      expect(find.text('Chưa kết nối server.'), findsOneWidget);
-      await tester.tap(find.text('Thử lại'));
-      expect(manager.connectCalls, hasLength(2));
-      manager.emit(
-        server.id,
-        const ServerConnection(
-          status: ConnectionStatus.ready,
-          version: '1.19.6',
-          localPort: 54321,
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('opencode 1.19.6 — sẵn sàng'), findsOneWidget);
-      expect(find.text('Cổng local: 54321 (127.0.0.1)'), findsOneWidget);
-      expect(find.byIcon(Icons.check_circle), findsNWidgets(5));
-      expect(find.text('Thử lại'), findsNothing);
-      await tester.tap(find.text('Ngắt kết nối'));
-      await tester.pumpAndSettle();
-      expect(manager.disconnectCalls, [server.id]);
-      expect(find.text('Chưa kết nối server.'), findsOneWidget);
-    },
-  );
+  testWidgets('starts on entry; ready shows lanes and exposes disconnect', (
+    tester,
+  ) async {
+    await showScreen(tester);
+    expect(manager.connectCalls, [server.id]);
+    expect(find.text('Chưa kết nối server.'), findsOneWidget);
+    await tester.tap(find.text('Thử lại'));
+    expect(manager.connectCalls, hasLength(2));
+    manager.emit(
+      server.id,
+      const ServerConnection(
+        status: ConnectionStatus.ready,
+        version: '1.19.6',
+        localPort: 54321,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Chưa có lane nào'), findsOneWidget);
+    expect(find.text('Lane mới'), findsOneWidget);
+    expect(find.text('Thử lại'), findsNothing);
+    await tester.tap(find.byTooltip('Ngắt kết nối'));
+    await tester.pumpAndSettle();
+    expect(manager.disconnectCalls, [server.id]);
+    expect(find.text('Chưa kết nối server.'), findsOneWidget);
+  });
 
   for (final status in [
     ConnectionStatus.connecting,
@@ -237,7 +235,7 @@ void main() {
       expect(dot.color, Colors.green);
       await tester.tap(find.text(server.name));
       await tester.pumpAndSettle();
-      expect(find.text('opencode 1.19.6 — sẵn sàng'), findsOneWidget);
+      expect(find.text('Chưa có lane nào'), findsOneWidget);
       expect(manager.connectCalls, isEmpty);
     },
   );

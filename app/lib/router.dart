@@ -30,6 +30,18 @@ final routerProvider = Provider<GoRouter>((ref) {
               key: ValueKey(state.pathParameters['id']),
               serverId: state.pathParameters['id']!,
             ),
+            routes: [
+              GoRoute(
+                path: 'lanes/:sessionId',
+                builder: (context, state) => ConnectionScreen(
+                  key: ValueKey(
+                    '${state.pathParameters['id']}/${state.pathParameters['sessionId']}',
+                  ),
+                  serverId: state.pathParameters['id']!,
+                  selectedSessionId: state.pathParameters['sessionId'],
+                ),
+              ),
+            ],
           ),
         ],
       ),

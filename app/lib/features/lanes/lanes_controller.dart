@@ -1,0 +1,213 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/connection/connection_manager.dart';
+import '../../core/opencode/opencode_client.dart';
+import '../../core/opencode/opencode_event.dart';
+import '../../core/opencode/sse_client.dart';
+import 'lane_reducer.dart';
+import 'lane_state.dart';
+
+final laneClientProvider = Provider.family<OpencodeClient?, String>((
+  ref,
+  serverId,
+) {
+  final connection = ref.watch(
+    connectionManagerProvider.select((connections) => connections[serverId]),
+  );
+  if (connection?.status != ConnectionStatus.ready) return null;
+  return ref.read(connectionManagerProvider.notifier).clientFor(serverId);
+});
+
+final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
+  (ref) =>
+      (uri) => SseClient(baseUrl: uri),
+);
+
+// One retained controller/SSE stream per server, also while visiting another route.
+final lanesControllerProvider =
+    NotifierProvider.family<LanesController, LaneState, String>(
+      LanesController.new,
+    );
+
+class LanesController extends Notifier<LaneState> {
+  LanesController(this.serverId);
+
+  final String serverId;
+  OpencodeClient? _client;
+  SseClient? _sse;
+  StreamSubscription<OpencodeEvent>? _subscription;
+  Future<void>? _refreshing;
+  List<OpencodeEvent>? _buffer;
+  bool _refreshAgain = false;
+  int _generation = 0;
+
+  @override
+  LaneState build() {
+    // Keep connection cleanup active even when Riverpod pauses an offscreen route.
+    final connectionSubscription = ref.container.listen(
+      laneClientProvider(serverId),
+      (_, client) {
+        if (ref.mounted) _setClient(client);
+      },
+    );
+    ref.onDispose(() {
+      connectionSubscription.close();
+      _generation++;
+      unawaited(_subscription?.cancel());
+      unawaited(_sse?.close());
+    });
+    // Defer writes until the provider has finished building.
+    scheduleMicrotask(() {
+      if (ref.mounted) _setClient(ref.read(laneClientProvider(serverId)));
+    });
+    return LaneState();
+  }
+
+  void _setClient(OpencodeClient? client) {
+    if (identical(_client, client)) return;
+    final generation = ++_generation;
+    unawaited(_subscription?.cancel());
+    unawaited(_sse?.close());
+    _subscription = null;
+    _sse = null;
+    _client = client;
+    _refreshing = null;
+    _buffer = null;
+    _refreshAgain = false;
+    state = state.copyWith(
+      isLoading: false,
+      reconnecting: false,
+      clearError: true,
+    );
+    if (client == null) return;
+    unawaited(_start(client, generation));
+  }
+
+  bool _current(int generation) => ref.mounted && generation == _generation;
+
+  Future<void> _start(OpencodeClient client, int generation) async {
+    await refresh();
+    if (!_current(generation)) return;
+    final sse = ref.read(sseClientFactoryProvider)(client.baseUrl);
+    _sse = sse;
+    _subscription = sse.events.listen((event) {
+      if (!_current(generation)) return;
+      switch (event.type) {
+        case 'reconnecting':
+          state = state.copyWith(reconnecting: true);
+        case 'reconnected':
+        case 'server.connected':
+          state = state.copyWith(reconnecting: false);
+          // Also close the gap between the initial snapshot and SSE subscription.
+          if (_refreshing != null) {
+            _refreshAgain = true;
+          } else {
+            unawaited(refresh());
+          }
+        default:
+          _onEvent(event);
+      }
+    });
+  }
+
+  void _onEvent(OpencodeEvent event) {
+    _buffer?.add(event);
+    state = apply(state, event);
+  }
+
+  Future<void> refresh() {
+    final client = _client;
+    if (client == null) return Future.value();
+    if (_refreshing case final current?) return current;
+    final generation = _generation;
+    final buffer = <OpencodeEvent>[];
+    _buffer = buffer;
+    state = state.copyWith(isLoading: true, clearError: true);
+    final operation = _loadSnapshot(client)
+        .then((snapshot) {
+          if (!_current(generation)) return;
+          for (final event in buffer) {
+            snapshot = apply(snapshot, event);
+          }
+          state = snapshot.copyWith(reconnecting: state.reconnecting);
+        })
+        .catchError((Object error) {
+          if (_current(generation)) {
+            state = state.copyWith(
+              isLoading: false,
+              error: 'Không tải được danh sách lane. Kéo xuống để thử lại.',
+            );
+          }
+        })
+        .whenComplete(() {
+          if (!_current(generation)) return;
+          _buffer = null;
+          _refreshing = null;
+          if (_refreshAgain) {
+            _refreshAgain = false;
+            unawaited(refresh());
+          }
+        });
+    _refreshing = operation;
+    return operation;
+  }
+
+  Future<LaneState> _loadSnapshot(OpencodeClient client) async {
+    final projects = await client.projects();
+    final sessionLists = await Future.wait(
+      projects.map((project) => client.sessions(project.worktree)),
+    );
+    final sessions = {
+      for (final session in sessionLists.expand((list) => list))
+        session.id: session,
+    }.values.toList();
+    final directories = {
+      for (final project in projects) project.worktree,
+      for (final project in projects) ...project.sandboxes,
+      for (final session in sessions)
+        if (session.directory.isNotEmpty) session.directory,
+    };
+    final statuses = <String, OpencodeSessionStatus>{};
+    final permissions = <PendingRequest>[];
+    final questions = <PendingRequest>[];
+    await Future.wait(
+      directories.map((directory) async {
+        await Future.wait([
+          client.sessionStatus(directory: directory).then(statuses.addAll),
+          client
+              .pendingPermissions(directory: directory)
+              .then(permissions.addAll),
+          client.pendingQuestions(directory: directory).then(questions.addAll),
+        ]);
+      }),
+    );
+    return laneSnapshot(
+      projects: projects,
+      sessions: sessions,
+      statuses: statuses,
+      permissions: permissions,
+      questions: questions,
+      previous: ref.mounted ? state : LaneState(),
+    );
+  }
+
+  Future<OpencodeSession> createLane(String directory, {String? title}) async {
+    final client = _client;
+    final generation = _generation;
+    if (client == null) throw StateError('Server chưa sẵn sàng.');
+    final session = await client.createSession(directory, title: title);
+    if (_current(generation)) {
+      _onEvent(
+        OpencodeEvent(
+          type: 'session.created',
+          directory: directory,
+          properties: {'info': session.toJson()},
+          receivedAt: DateTime.now().toUtc(),
+        ),
+      );
+    }
+    return session;
+  }
+}

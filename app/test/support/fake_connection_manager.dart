@@ -1,4 +1,5 @@
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/ssh/host_key_policy.dart';
 
 class FakeConnectionManager extends ConnectionManager {
@@ -8,6 +9,10 @@ class FakeConnectionManager extends ConnectionManager {
   final connectCalls = <String>[];
   final disconnectCalls = <String>[];
   final answers = <bool>[];
+  final clients = <String, OpencodeClient>{};
+
+  @override
+  OpencodeClient? clientFor(String serverId) => clients[serverId];
 
   @override
   Map<String, ServerConnection> build() => initial;

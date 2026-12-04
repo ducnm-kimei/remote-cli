@@ -1,0 +1,54 @@
+import 'models.dart';
+
+class OpencodeEvent {
+  const OpencodeEvent({
+    required this.type,
+    this.directory,
+    this.properties = const {},
+    this.receivedAt,
+  });
+
+  final String type;
+  final String? directory;
+  final Map<String, dynamic> properties;
+  final DateTime? receivedAt;
+
+  String? get sessionID =>
+      jsonString(properties['sessionID']) ??
+      jsonString(jsonObject(properties['info'])['sessionID']) ??
+      jsonString(jsonObject(properties['part'])['sessionID']) ??
+      (type.startsWith('session.')
+          ? jsonString(jsonObject(properties['info'])['id'])
+          : null);
+
+  factory OpencodeEvent.fromJson(
+    Map<String, dynamic> json, {
+    DateTime? receivedAt,
+  }) {
+    var payload = json;
+    String? directory = jsonString(json['directory']);
+    for (var depth = 0; depth < 8 && payload['type'] is! String; depth++) {
+      final nested = jsonObject(payload['payload']);
+      if (nested.isEmpty) break;
+      payload = nested;
+      directory ??= jsonString(payload['directory']);
+    }
+    var type = jsonString(payload['type']) ?? '';
+    var properties = jsonObject(payload['properties']);
+    // Newer servers also publish versioned session/message changes as sync events.
+    if (type == 'sync') {
+      final sync = jsonObject(payload['syncEvent']);
+      type = (jsonString(sync['type']) ?? '').replaceFirst(
+        RegExp(r'\.\d+$'),
+        '',
+      );
+      properties = jsonObject(sync['data']);
+    }
+    return OpencodeEvent(
+      type: type,
+      directory: directory,
+      properties: Map.unmodifiable(properties),
+      receivedAt: receivedAt ?? DateTime.now().toUtc(),
+    );
+  }
+}
