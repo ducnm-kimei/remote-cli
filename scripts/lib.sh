@@ -73,7 +73,20 @@ run_opencode() {
   grep -m1 -o '"sessionID":"[^"]*"' "$out" | cut -d'"' -f4 | head -n1 >"$rd/session.tmp" || true
   if [[ -s "$rd/session.tmp" ]]; then mv "$rd/session.tmp" "$rd/session"; else rm -f "$rd/session.tmp"; fi
   # The provider caps one conversation at 100 model turns: continue in a fresh session.
-  if grep -q 'model turns' "$out" && [[ "${OC_CONTINUATION:-0}" -lt 3 ]]; then
+  # Only an error event counts: the phrase may also appear in code the agent read.
+  local cap_hit=0
+  python3 - "$out" <<'PY' && cap_hit=1
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get("type") == "error" and "model turns" in json.dumps(e):
+        sys.exit(0)
+sys.exit(1)
+PY
+  if [[ $cap_hit -eq 1 && "${OC_CONTINUATION:-0}" -lt 3 ]]; then
     log "session chạm giới hạn 100 lượt của provider — tóm tắt rồi mở session mới để làm tiếp"
     local old_session; old_session="$(grep -m1 -o '"sessionID":"[^"]*"' "$out" | cut -d'"' -f4 | head -n1)"
     local handoff="$rd/handoff-$n.md"
