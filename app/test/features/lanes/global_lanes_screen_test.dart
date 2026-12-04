@@ -13,6 +13,7 @@ import 'package:remote_cli/features/lanes/session_preferences.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
+import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 import '../../support/fake_chat.dart';
 import '../../support/fake_connection_manager.dart';
@@ -137,6 +138,59 @@ void main() {
     await tester.longPress(row);
     await tester.pumpAndSettle();
     expect(find.byType(CupertinoActionSheet), findsOneWidget);
+  }
+
+  double contrastRatio(Color foreground, Color background) {
+    final foregroundLuminance = foreground.computeLuminance();
+    final backgroundLuminance = background.computeLuminance();
+    final lighter = foregroundLuminance > backgroundLuminance
+        ? foregroundLuminance
+        : backgroundLuminance;
+    final darker = foregroundLuminance > backgroundLuminance
+        ? backgroundLuminance
+        : foregroundLuminance;
+    return (lighter + .05) / (darker + .05);
+  }
+
+  for (final brightness in Brightness.values) {
+    testWidgets('server filter colors are readable in $brightness mode', (
+      tester,
+    ) async {
+      tester.platformDispatcher.platformBrightnessTestValue = brightness;
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      await show(tester, location: '/chat?serverId=mac');
+
+      final selectedFinder = find.byKey(const ValueKey('filter-mac'));
+      final selectedButton = tester.widget<CupertinoButton>(selectedFinder);
+      final selectedContext = tester.element(selectedFinder);
+      final selectedText = tester.widget<Text>(
+        find.descendant(of: selectedFinder, matching: find.text('Mac mini')),
+      );
+      expect(
+        selectedButton.color,
+        IosColors.resolve(IosColors.accent, selectedContext),
+      );
+      expect(selectedText.style!.color, CupertinoColors.white);
+      expect(
+        contrastRatio(selectedText.style!.color!, selectedButton.color!),
+        greaterThanOrEqualTo(4.5),
+      );
+
+      final unselectedFinder = find.byKey(const ValueKey('filter-vps'));
+      final unselectedButton = tester.widget<CupertinoButton>(unselectedFinder);
+      final unselectedContext = tester.element(unselectedFinder);
+      final unselectedText = tester.widget<Text>(
+        find.descendant(of: unselectedFinder, matching: find.text('vps-prod')),
+      );
+      expect(
+        unselectedButton.color,
+        IosColors.resolve(CupertinoColors.systemGrey5, unselectedContext),
+      );
+      expect(
+        unselectedText.style!.color,
+        IosColors.resolve(IosColors.label, unselectedContext),
+      );
+    });
   }
 
   testWidgets('running lane restores real todo activity from snapshot', (

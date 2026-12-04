@@ -7,6 +7,7 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/handoff/handoff_controller.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/progress/progress_state.dart';
@@ -16,6 +17,30 @@ import '../../support/fake_chat.dart';
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
+
+class _FakeHandoffController extends HandoffController {
+  _FakeHandoffController(super.serverId);
+
+  Completer<void>? beforeSendGate;
+  Object? beforeSendError;
+  bool moved = false;
+
+  @override
+  Map<String, LaneHandoffState> build() => {};
+
+  @override
+  Future<bool> beforeSend(
+    String id,
+    String text, {
+    ChatModel? model,
+    String? agent,
+  }) async {
+    final gate = beforeSendGate;
+    if (gate != null) await gate.future;
+    if (beforeSendError case final error?) throw error;
+    return moved;
+  }
+}
 
 Future<void> flush() async {
   for (var index = 0; index < 8; index++) {
@@ -27,6 +52,7 @@ void main() {
   late ProviderContainer container;
   late FakeChatClient client;
   late FakeLanesController lanes;
+  late _FakeHandoffController handoff;
   ChatState state() => container.read(chatControllerProvider(chatKey));
   ChatController controller() =>
       container.read(chatControllerProvider(chatKey).notifier);
@@ -37,11 +63,13 @@ void main() {
       'server',
       LaneState(lanes: {chatLane.id: chatLane}),
     );
+    handoff = _FakeHandoffController('server');
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         laneClientProvider('server').overrideWithValue(client),
         lanesControllerProvider('server').overrideWith(() => lanes),
+        handoffControllerProvider('server').overrideWith(() => handoff),
       ],
     );
     addTearDown(container.dispose);
@@ -136,6 +164,82 @@ void main() {
       gate.complete([textMessage('msg_a', 'pong')]);
       await refresh;
       expect(state().messages.single.text, 'pong');
+    },
+  );
+
+  test('send adds and clears its optimistic message before handoff inspection completes', () async {
+    await start();
+    final gate = Completer<void>();
+    handoff.beforeSendGate = gate;
+    container.read(chatPreferencesProvider(chatKey).notifier).draft('hello');
+
+    final sending = controller().send('hello');
+    expect(state().messages.single.delivery, MessageDelivery.sending);
+    expect(state().messages.single.text, 'hello');
+    expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
+    expect(client.prompts, isEmpty);
+
+    gate.complete();
+    expect(await sending, isTrue);
+    expect(client.prompts.single['text'], 'hello');
+  });
+
+  test('a moved send is removed from the old lane', () async {
+    await start();
+    handoff.moved = true;
+    container.read(chatPreferencesProvider(chatKey).notifier).draft('hello');
+
+    expect(await controller().send('hello'), isTrue);
+    expect(state().messages, isEmpty);
+    expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
+    expect(client.prompts, isEmpty);
+  });
+
+  test(
+    'a handoff inspection error retains a failed message for retry',
+    () async {
+      await start();
+      handoff.beforeSendError = StateError('temporary inspection failure');
+      container.read(chatPreferencesProvider(chatKey).notifier).draft('hello');
+
+      expect(await controller().send('hello'), isFalse);
+      expect(state().messages.single.delivery, MessageDelivery.failed);
+      expect(state().messages.single.text, 'hello');
+      expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
+      expect(client.prompts, isEmpty);
+    },
+  );
+
+  test(
+    'retry waits optimistically and handles handoff error or move',
+    () async {
+      await start();
+      client.failPrompt = true;
+      expect(await controller().send('retry this'), isFalse);
+      final id = state().messages.single.info.id;
+      expect(state().messages.single.delivery, MessageDelivery.failed);
+
+      final gate = Completer<void>();
+      handoff.beforeSendGate = gate;
+      final retrying = controller().retry(id);
+      expect(state().messages.single.delivery, MessageDelivery.sending);
+      gate.complete();
+      expect(await retrying, isFalse);
+      expect(state().messages.single.delivery, MessageDelivery.failed);
+      expect(state().messages.single.text, 'retry this');
+
+      handoff.beforeSendGate = null;
+      handoff.beforeSendError = StateError('inspection failed');
+      client.failPrompt = false;
+      expect(await controller().retry(id), isFalse);
+      expect(state().messages.single.delivery, MessageDelivery.failed);
+      expect(state().messages.single.text, 'retry this');
+
+      handoff.beforeSendError = null;
+      handoff.moved = true;
+      expect(await controller().retry(id), isTrue);
+      expect(state().messages, isEmpty);
+      expect(client.prompts, hasLength(2));
     },
   );
 

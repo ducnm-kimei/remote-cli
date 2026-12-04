@@ -334,7 +334,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       key: ValueKey('filter-${id ?? 'all'}'),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
       minimumSize: const Size(44, 32),
-      color: selected ? CupertinoColors.white : CupertinoColors.systemGrey5,
+      color: selected
+          ? IosColors.resolve(IosColors.accent, context)
+          : IosColors.resolve(CupertinoColors.systemGrey5, context),
       borderRadius: BorderRadius.circular(8),
       onPressed: () => setState(() => _filter = id),
       child: Text(
@@ -342,7 +344,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         style: TextStyle(
           fontSize: 13,
           fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
-          color: IosColors.resolve(IosColors.label, context),
+          color: selected
+              ? CupertinoColors.white
+              : IosColors.resolve(IosColors.label, context),
         ),
       ),
     ),
@@ -1054,7 +1058,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     width: 36,
                     height: 5,
                     decoration: BoxDecoration(
-                      color: CupertinoColors.systemGrey3,
+                      color: IosColors.resolve(
+                        CupertinoColors.systemGrey3,
+                        context,
+                      ),
                       borderRadius: BorderRadius.circular(3),
                     ),
                   ),
@@ -1421,7 +1428,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                 width: 36,
                 height: 5,
                 decoration: BoxDecoration(
-                  color: CupertinoColors.systemGrey3,
+                  color: IosColors.resolve(
+                    CupertinoColors.systemGrey3,
+                    context,
+                  ),
                   borderRadius: BorderRadius.circular(3),
                 ),
               ),

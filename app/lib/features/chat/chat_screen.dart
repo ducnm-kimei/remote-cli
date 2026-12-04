@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -50,7 +51,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   final _inputFocus = FocusNode(debugLabel: 'chat-input');
   bool _atBottom = true;
   bool _newMessages = false;
-  bool _bottomScheduled = false;
   ChatKey get _key => (serverId: widget.serverId, sessionId: widget.lane.id);
   ChatController get _controller =>
       ref.read(chatControllerProvider(_key).notifier);
@@ -92,24 +92,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   void _onScroll() {
     if (!_scroll.hasClients) return;
-    _atBottom = _scroll.position.maxScrollExtent - _scroll.offset < 72;
-    if (_atBottom && _newMessages) setState(() => _newMessages = false);
+    final atBottom = _scroll.offset <= 48;
+    if (atBottom == _atBottom && (!atBottom || !_newMessages)) return;
+    setState(() {
+      _atBottom = atBottom;
+      if (atBottom) _newMessages = false;
+    });
   }
 
   void _bottom() {
     if (!_scroll.hasClients) return;
-    _scroll.jumpTo(_scroll.position.maxScrollExtent);
     _atBottom = true;
     if (_newMessages) setState(() => _newMessages = false);
-  }
-
-  void _scheduleBottom() {
-    if (_bottomScheduled) return;
-    _bottomScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _bottomScheduled = false;
-      if (mounted && _atBottom) _bottom();
-    });
+    unawaited(
+      _scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      ),
+    );
   }
 
   Future<void> _perform(Future<void> Function() action) async {
@@ -129,13 +130,33 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   Future<void> _send() async {
     final text = _text.text;
     if (text.trim().isEmpty) return;
-    _atBottom = true;
+    final priorIds = ref
+        .read(chatControllerProvider(_key))
+        .messages
+        .map((message) => message.info.id)
+        .toSet();
     _text.clear();
-    final sent = await _controller.send(text);
+    final sending = _controller.send(text);
+    _atBottom = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _bottom();
+    });
+    final sent = await sending;
     if (!sent && mounted) {
-      _text.text = text;
-      ref.read(chatPreferencesProvider(_key).notifier).draft(text);
-      setState(() {});
+      final retained = ref
+          .read(chatControllerProvider(_key))
+          .messages
+          .any(
+            (message) =>
+                !priorIds.contains(message.info.id) &&
+                message.info.role == 'user' &&
+                message.text == text.trim(),
+          );
+      if (!retained) {
+        _text.text = text;
+        ref.read(chatPreferencesProvider(_key).notifier).draft(text);
+        setState(() {});
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -329,10 +350,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         widget.lane.projectId;
     ref.listen(chatControllerProvider(_key), (before, next) {
       if (before?.revision == next.revision) return;
-      if (_atBottom) {
-        _scheduleBottom();
-      } else if (!_newMessages) {
+      if (!_atBottom && !_newMessages) {
         setState(() => _newMessages = true);
+      } else if (_atBottom && _newMessages) {
+        setState(() => _newMessages = false);
       }
     });
     ref.listen(handoffControllerProvider(widget.serverId), (before, next) {
@@ -581,20 +602,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           children: [
                             Positioned.fill(
                               child:
-                                  NotificationListener<
-                                    ScrollMetricsNotification
-                                  >(
+                                  NotificationListener<UserScrollNotification>(
                                     onNotification: (notification) {
-                                      if (_atBottom &&
-                                          notification.depth == 0 &&
-                                          notification.metrics.axis ==
-                                              Axis.vertical) {
-                                        _scheduleBottom();
+                                      if (notification.direction !=
+                                          ScrollDirection.idle) {
+                                        _onScroll();
                                       }
                                       return false;
                                     },
                                     child: ListView.builder(
                                       key: const ValueKey('chat-messages'),
+                                      reverse: true,
                                       keyboardDismissBehavior:
                                           ScrollViewKeyboardDismissBehavior
                                               .onDrag,
@@ -603,8 +621,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       ),
                                       controller: _scroll,
                                       itemCount: timeline.length,
+                                      findChildIndexCallback: (key) {
+                                        if (key is! ValueKey<String>) {
+                                          return null;
+                                        }
+                                        final timelineIndex = timeline
+                                            .indexWhere(
+                                              (item) =>
+                                                  item is ChatMessage &&
+                                                  item.info.id == key.value,
+                                            );
+                                        return timelineIndex < 0
+                                            ? null
+                                            : timeline.length -
+                                                  timelineIndex -
+                                                  1;
+                                      },
                                       itemBuilder: (context, index) {
-                                        final item = timeline[index];
+                                        final item =
+                                            timeline[timeline.length -
+                                                index -
+                                                1];
                                         if (item is ProgressEntry) {
                                           return ProgressSystemLine(
                                             entry: item,
