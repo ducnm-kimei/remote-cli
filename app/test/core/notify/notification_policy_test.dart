@@ -91,7 +91,6 @@ NotificationIntent? decide(
   NotificationKind kind, {
   bool foreground = false,
   NotificationPayload? open,
-  DateTime? last,
   Set<NotificationKind> disabled = const {},
   String? text,
 }) {
@@ -99,7 +98,8 @@ NotificationIntent? decide(
   final before = kind == NotificationKind.created
       ? LaneState(projects: lanes().projects)
       : lanes(
-          status: kind == NotificationKind.idle
+          status:
+              kind == NotificationKind.idle || kind == NotificationKind.progress
               ? LaneStatus.busy
               : LaneStatus.idle,
         );
@@ -112,7 +112,6 @@ NotificationIntent? decide(
       foreground: foreground,
       now: now,
       openLane: open,
-      lastGentleNotificationAt: last,
       disabledKinds: disabled,
       lastAssistantText: text,
     ),
@@ -329,7 +328,7 @@ void main() {
   test('busy to idle through either SSE event, preview limited by Unicode characters', () {
     final text = '  ${List.filled(150, '🙂').join()}  ';
     final intent = decide(NotificationKind.idle, text: text)!;
-    expect(intent.title, 'Đã xong · Sửa API');
+    expect(intent.title, '✅ Đã xong · Sửa API');
     expect(intent.body.runes.length, 140);
     expect(intent.body, List.filled(140, '🙂').join());
     for (final type in ['session.idle', 'session.status']) {
@@ -364,7 +363,7 @@ void main() {
     'permission describes command and supplies all three exact reply values',
     () {
       final intent = decide(NotificationKind.permission)!;
-      expect(intent.title, 'Xin quyền · Sửa API');
+      expect(intent.title, '⚠️ Xin quyền · Sửa API');
       expect(intent.body, 'Chạy lệnh: npm test');
       expect(intent.actions.map((action) => action.title), [
         'Cho phép lần này',
@@ -385,7 +384,7 @@ void main() {
 
   test('question title/body/options and nested error message', () {
     final question = decide(NotificationKind.question)!;
-    expect(question.title, 'Agent hỏi · Sửa API');
+    expect(question.title, '❓ Agent hỏi · Sửa API');
     expect(question.body, 'Bạn chọn màu nào?');
     expect(question.actions.map((action) => action.title), ['Xanh', 'Đỏ']);
     expect(question.actions.last.response.value, 'Đỏ');
@@ -396,12 +395,17 @@ void main() {
 
   for (final kind in NotificationKind.values) {
     test(
-      '${kind.name}: foreground banner except the exact open lane; settings disable',
+      '${kind.name}: only requests and errors banner outside the exact open lane',
       () {
+        final banners = {
+          NotificationKind.question,
+          NotificationKind.permission,
+          NotificationKind.error,
+        }.contains(kind);
         expect(decide(kind)!.delivery, NotificationDelivery.system);
         expect(
-          decide(kind, foreground: true)!.delivery,
-          NotificationDelivery.banner,
+          decide(kind, foreground: true)?.delivery,
+          banners ? NotificationDelivery.banner : null,
         );
         expect(decide(kind, foreground: true, open: target), isNull);
         expect(
@@ -413,7 +417,7 @@ void main() {
               sessionId: 'lane',
             ),
           ),
-          isNotNull,
+          banners ? isNotNull : isNull,
         );
         expect(
           decide(
@@ -424,28 +428,53 @@ void main() {
               sessionId: 'another',
             ),
           ),
-          isNotNull,
+          banners ? isNotNull : isNull,
         );
         expect(decide(kind, open: target), isNotNull); // The screen is locked.
         expect(decide(kind, disabled: {kind}), isNull);
       },
     );
-
-    test(
-      '${kind.name}: only gentle notifications obey shared 10 second cooldown',
-      () {
-        final recent = now.subtract(const Duration(milliseconds: 9999));
-        expect(
-          decide(kind, last: recent) == null,
-          kind == NotificationKind.created || kind == NotificationKind.idle,
-        );
-        expect(
-          decide(kind, last: now.subtract(const Duration(seconds: 10))),
-          isNotNull,
-        );
-      },
-    );
   }
+
+  test('completion preview uses the final paragraph, trims whitespace and Unicode safely', () {
+    expect(
+      assistantPreview(
+        'Đang viết test.\n\nĐã sửa xong API.\n  Kiểm tra đều xanh.\n',
+      ),
+      'Đã sửa xong API. Kiểm tra đều xanh.',
+    );
+    expect(assistantPreview(''), '');
+  });
+
+  test(
+    'finished todos never notify completion before the final idle event',
+    () {
+      final before = lanes(status: LaneStatus.busy);
+      final event = OpencodeEvent(
+        type: 'todo.updated',
+        properties: {
+          'sessionID': 'lane',
+          'todos': [
+            for (var i = 0; i < 5; i++)
+              {'content': 'Bước $i', 'status': 'completed'},
+          ],
+        },
+      );
+      expect(
+        const NotificationPolicy().evaluate(
+          event: event,
+          before: before,
+          after: apply(before, event),
+          context: NotificationContext(
+            serverId: 'server',
+            foreground: false,
+            now: now,
+          ),
+        ),
+        isNull,
+      );
+    },
+  );
 
   test('non-notifying and malformed events do not produce intents', () {
     for (final event in [

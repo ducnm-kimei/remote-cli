@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -25,11 +26,13 @@ import '../../support/fake_connection_manager.dart';
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 
-class TestGateway implements NotificationGateway {
+class TestGateway implements NotificationGateway, ProgressNotificationGateway {
   @override
   bool get supported => true;
   NotificationPayload? launch;
   final shown = <NotificationIntent>[];
+  final active = <int, NotificationIntent>{};
+  final removedProgress = <int>[];
   final cancelled = <PendingNotificationAction>[];
   final failed = <PendingNotificationAction>[];
   int permissionRequests = 0;
@@ -46,7 +49,18 @@ class TestGateway implements NotificationGateway {
   }
 
   @override
-  Future<void> show(NotificationIntent intent) async => shown.add(intent);
+  Future<void> show(NotificationIntent intent) async {
+    shown.add(intent);
+    active[intent.id] = intent;
+  }
+
+  @override
+  Future<void> cancelProgress(NotificationPayload target) async {
+    final id = progressNotificationId(target);
+    removedProgress.add(id);
+    active.remove(id);
+  }
+
   @override
   Future<void> cancelAction(PendingNotificationAction action) async =>
       cancelled.add(action);
@@ -89,19 +103,30 @@ class TestNotifyClient extends FakeLaneClient {
   @override
   Uri get baseUrl => url;
   final replies = <String>[];
+  List<ChatMessage>? history;
+  Completer<List<ChatMessage>>? pendingHistory;
   @override
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
     int? limit = 100,
-  }) async => [
-    ChatMessage(
-      info: MessageInfo(id: 'msg', sessionId: sessionId, role: 'assistant'),
-      parts: [
-        ChatPart({'type': 'text', 'text': 'Đã làm xong'}),
-      ],
-    ),
-  ];
+  }) async {
+    if (pendingHistory case final pending?) return pending.future;
+    return history ??
+        [
+          ChatMessage(
+            info: MessageInfo(
+              id: 'msg',
+              sessionId: sessionId,
+              role: 'assistant',
+            ),
+            parts: [
+              ChatPart({'type': 'text', 'text': 'Đã làm xong'}),
+            ],
+          ),
+        ];
+  }
+
   @override
   Future<void> replyPermission(
     String requestId,
@@ -335,10 +360,180 @@ void main() {
     expect(streams.values.every((stream) => stream.closed), isTrue);
   });
 
+  test('new lanes notify by default once per session across live replay, reconnect and catch-up', () async {
+    await coordinator.start();
+    ready('a');
+    await flush();
+    coordinator.setForeground(false);
+    final stream = streams[11001]!;
+    final registry = container.read(ephemeralSessionRegistryProvider('a'));
+    registry.register('temporary');
+    const root = OpencodeSession(
+      id: 'new-lane',
+      title: 'Lane mới',
+      projectId: 'p',
+      directory: '/project',
+    );
+    const missed = OpencodeSession(
+      id: 'missed-lane',
+      title: 'Lane mở khi mất kết nối',
+      projectId: 'p',
+      directory: '/project',
+    );
+    OpencodeEvent created(OpencodeSession session) => OpencodeEvent(
+      type: 'session.created',
+      directory: '/project',
+      properties: {'info': session.toJson()},
+    );
+    for (final session in [
+      root,
+      root,
+      const OpencodeSession(
+        id: 'temporary',
+        title: 'Renamed temporary session',
+        projectId: 'p',
+        directory: '/project',
+      ),
+      const OpencodeSession(
+        id: 'temporary-title',
+        title: 'setup-assistant-123',
+        projectId: 'p',
+        directory: '/project',
+      ),
+      const OpencodeSession(
+        id: 'child',
+        title: 'Child',
+        parentId: 'new-lane',
+        projectId: 'p',
+        directory: '/project',
+      ),
+    ]) {
+      stream.emit(created(session));
+    }
+    await flush();
+    expect(gateway.shown.single.kind, NotificationKind.created);
+    expect(gateway.shown.single.sessionId, root.id);
+
+    final client = manager.clients['a']! as TestNotifyClient;
+    client.sessionLists['/project'] = [
+      ...client.sessionLists['/project']!,
+      root,
+      missed,
+    ];
+    manager.emit(
+      'a',
+      const ServerConnection(status: ConnectionStatus.reconnecting),
+    );
+    await flush();
+    ready('a');
+    await flush();
+    expect(gateway.shown.map((intent) => intent.sessionId), [
+      root.id,
+      missed.id,
+    ]);
+    final reconnected = streams[11001]!;
+    for (final session in [root, missed, root, missed]) {
+      reconnected.emit(created(session));
+    }
+    await container.read(lanesControllerProvider('a').notifier).refresh();
+    await flush();
+    expect(gateway.shown.map((intent) => intent.sessionId), [
+      root.id,
+      missed.id,
+    ]);
+    expect(
+      gateway.shown.every((intent) => intent.kind == NotificationKind.created),
+      true,
+    );
+    expect(container.read(notificationBannerProvider), isNull);
+  });
+
   testWidgets(
-    'progress coalesces for 5s, updates one ID, final todo replaces it once before idle',
+    'default five-step run only notifies once at idle with the final conclusion',
     (tester) async {
       await coordinator.start();
+      ready('a');
+      await tester.pump();
+      coordinator.setForeground(false);
+      final client = manager.clients['a']! as TestNotifyClient;
+      final conclusion = List.filled(145, '🙂').join();
+      client.history = [
+        ChatMessage(
+          info: MessageInfo(id: 'early', sessionId: 'lane', role: 'assistant'),
+          parts: [
+            ChatPart({'type': 'text', 'text': 'Đang thực hiện bước 1.'}),
+          ],
+        ),
+        ChatMessage(
+          info: MessageInfo(id: 'final', sessionId: 'lane', role: 'assistant'),
+          parts: [
+            ChatPart({
+              'type': 'text',
+              'text': 'Kết quả chi tiết.\n\n$conclusion',
+            }),
+          ],
+        ),
+      ];
+      final stream = streams[11001]!;
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.status',
+          properties: {
+            'sessionID': 'lane',
+            'status': {'type': 'busy'},
+          },
+        ),
+      );
+      for (var step = 0; step <= 5; step++) {
+        stream.emit(
+          OpencodeEvent(
+            type: 'todo.updated',
+            properties: {
+              'sessionID': 'lane',
+              'todos': [
+                for (var i = 0; i < 5; i++)
+                  {
+                    'content': 'Bước ${i + 1}',
+                    'status': i < step
+                        ? 'completed'
+                        : i == step
+                        ? 'in_progress'
+                        : 'pending',
+                  },
+              ],
+            },
+          ),
+        );
+        await tester.pump(const Duration(seconds: 31));
+      }
+      expect(gateway.shown, isEmpty);
+      for (final type in ['session.idle', 'session.status', 'session.idle']) {
+        stream.emit(
+          OpencodeEvent(
+            type: type,
+            properties: {
+              'sessionID': 'lane',
+              'status': {'type': 'idle'},
+            },
+          ),
+        );
+      }
+      await tester.pump();
+      expect(gateway.shown.single.kind, NotificationKind.idle);
+      expect(gateway.shown.single.title, startsWith('✅'));
+      expect(gateway.shown.single.body, List.filled(140, '🙂').join());
+      expect(gateway.removedProgress, isEmpty);
+      container.dispose();
+    },
+  );
+
+  testWidgets(
+    'enabled progress updates one ID at most every 30s and is removed before one idle notification',
+    (tester) async {
+      await coordinator.start();
+      await container
+          .read(settingsControllerProvider.notifier)
+          .setKind(NotificationKind.progress, true);
       ready('a');
       await tester.pump();
       coordinator.setForeground(false);
@@ -365,7 +560,7 @@ void main() {
         ),
       );
       todo('in_progress', 'pending');
-      await tester.pump(const Duration(seconds: 4));
+      await tester.pump(const Duration(seconds: 29));
       expect(gateway.shown, isEmpty);
       todo('completed', 'in_progress');
       await tester.pump(const Duration(seconds: 1));
@@ -376,13 +571,19 @@ void main() {
       final identifier = gateway.shown.single.id;
       todo('completed', 'pending');
       todo('completed', 'in_progress');
-      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 29));
+      expect(gateway.shown, hasLength(1));
+      await tester.pump(const Duration(seconds: 1));
       expect(gateway.shown, hasLength(2));
       expect(gateway.shown.last.id, identifier);
       // Completion arrives within a pending batch, then both idle variants arrive.
       todo('completed', 'pending');
       todo('completed', 'in_progress');
       todo('completed', 'completed');
+      await tester.pump();
+      expect(gateway.shown, hasLength(2));
+      expect(gateway.removedProgress, [identifier]);
+      expect(gateway.active, isEmpty);
       stream.emit(
         const OpencodeEvent(
           type: 'session.idle',
@@ -399,12 +600,20 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.pump(const Duration(seconds: 6));
+      await tester.pump(const Duration(seconds: 31));
       expect(gateway.shown, hasLength(3));
       final done = gateway.shown.last;
       expect(done.kind, NotificationKind.idle);
       expect(done.title, startsWith('✅'));
-      expect(done.id, identifier);
+      expect(done.id, isNot(identifier));
+      expect(gateway.active.keys, [done.id]);
+      expect(
+        gateway.shown
+            .where((intent) => intent.kind == NotificationKind.progress)
+            .map((intent) => intent.id)
+            .toSet(),
+        {identifier},
+      );
       expect(done.silent, false);
       expect(
         gateway.shown.where((intent) => intent.kind == NotificationKind.idle),
@@ -415,9 +624,61 @@ void main() {
   );
 
   testWidgets(
+    'unfinished progress is removed at idle even if completion notifications are off',
+    (tester) async {
+      await coordinator.start();
+      final settings = container.read(settingsControllerProvider.notifier);
+      await settings.setKind(NotificationKind.progress, true);
+      await settings.setKind(NotificationKind.idle, false);
+      ready('a');
+      await tester.pump();
+      coordinator.setForeground(false);
+      final stream = streams[11001]!;
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.status',
+          properties: {
+            'sessionID': 'lane',
+            'status': {'type': 'busy'},
+          },
+        ),
+      );
+      stream.emit(
+        const OpencodeEvent(
+          type: 'todo.updated',
+          properties: {
+            'sessionID': 'lane',
+            'todos': [
+              {'content': 'Kiểm tra', 'status': 'in_progress'},
+            ],
+          },
+        ),
+      );
+      await tester.pump(const Duration(seconds: 30));
+      final progress = gateway.shown.single;
+      expect(gateway.active.keys, [progress.id]);
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.idle',
+          properties: {'sessionID': 'lane'},
+        ),
+      );
+      await tester.pump();
+      expect(gateway.active, isEmpty);
+      expect(gateway.removedProgress, [progress.id]);
+      await tester.pump(const Duration(seconds: 31));
+      expect(gateway.shown, hasLength(1));
+      container.dispose();
+    },
+  );
+
+  testWidgets(
     'queued progress respects open lane and settings at delivery; temporary/child sessions excluded',
     (tester) async {
       await coordinator.start();
+      await container
+          .read(settingsControllerProvider.notifier)
+          .setKind(NotificationKind.progress, true);
       ready('a');
       await tester.pump();
       final stream = streams[11001]!;
@@ -432,7 +693,7 @@ void main() {
       );
       stream.emit(todo('lane'));
       container.read(routerProvider).go('/servers/a/lanes/lane');
-      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 30));
       expect(container.read(notificationBannerProvider), isNull);
       coordinator.setForeground(false);
       stream.emit(
@@ -449,7 +710,7 @@ void main() {
       await container
           .read(settingsControllerProvider.notifier)
           .setKind(NotificationKind.progress, false, serverId: 'a');
-      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 30));
       expect(gateway.shown, isEmpty);
       await container
           .read(settingsControllerProvider.notifier)
@@ -470,7 +731,7 @@ void main() {
         );
         stream.emit(todo(id));
       }
-      await tester.pump(const Duration(seconds: 6));
+      await tester.pump(const Duration(seconds: 31));
       expect(gateway.shown, isEmpty);
       container.dispose();
     },
@@ -494,6 +755,12 @@ void main() {
     await flush();
     expect(container.read(notificationBannerProvider), isNull);
     coordinator.setForeground(false);
+    stream.emit(permission());
+    await flush();
+    expect(
+      gateway.shown,
+      isEmpty,
+    ); // The earlier banner already reported this request.
     stream.emit(
       const OpencodeEvent(
         type: 'session.status',
@@ -801,6 +1068,87 @@ void main() {
         'ordinary-same-title',
       ]);
       registry.endHandoffTarget('Lane (tiếp 1)');
+      container.dispose();
+    },
+  );
+
+  test(
+    'question replay after reconnect and snapshot catch-up cannot notify again',
+    () async {
+      await coordinator.start();
+      ready('a');
+      await flush();
+      coordinator.setForeground(false);
+      const question = OpencodeEvent(
+        type: 'question.asked',
+        properties: {
+          'sessionID': 'lane',
+          'id': 'question-1',
+          'questions': [
+            {'question': 'Bạn muốn tiếp tục không?'},
+          ],
+        },
+      );
+      streams[11001]!.emit(question);
+      await flush();
+      expect(gateway.shown.single.kind, NotificationKind.question);
+      streams[11001]!.emit(
+        const OpencodeEvent(
+          type: 'question.replied',
+          properties: {'sessionID': 'lane', 'requestID': 'question-1'},
+        ),
+      );
+      final client = manager.clients['a']! as TestNotifyClient;
+      client.questions = [PendingRequest.fromJson(question.properties)];
+      manager.emit(
+        'a',
+        const ServerConnection(status: ConnectionStatus.reconnecting),
+      );
+      await flush();
+      ready('a');
+      await flush();
+      streams[11001]!.emit(question);
+      await container.read(lanesControllerProvider('a').notifier).refresh();
+      await flush();
+      expect(gateway.shown, hasLength(1));
+      coordinator.setForeground(true);
+      streams[11001]!.emit(question);
+      await flush();
+      expect(container.read(notificationBannerProvider), isNull);
+    },
+  );
+
+  testWidgets(
+    'a stalled history request falls back after 5s and cannot duplicate completion',
+    (tester) async {
+      await coordinator.start();
+      ready('a');
+      await tester.pump();
+      coordinator.setForeground(false);
+      final pending = Completer<List<ChatMessage>>();
+      (manager.clients['a']! as TestNotifyClient).pendingHistory = pending;
+      final stream = streams[11001]!;
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.status',
+          properties: {
+            'sessionID': 'lane',
+            'status': {'type': 'busy'},
+          },
+        ),
+      );
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.idle',
+          properties: {'sessionID': 'lane'},
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      expect(gateway.shown.single.body, 'Agent đã hoàn tất.');
+      pending.complete([]);
+      await tester.pump();
+      expect(gateway.shown, hasLength(1));
       container.dispose();
     },
   );

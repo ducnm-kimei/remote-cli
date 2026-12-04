@@ -146,6 +146,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ),
       GroupedSection(
         title: 'Thông báo',
+        footer: const Text(
+          'Mặc định báo khi có lane mới, agent cần bạn, xong việc hoặc chuyển lane. Nếu bật tiến độ, mỗi lane có một thông báo im lặng, cập nhật tối đa mỗi 30 giây.',
+        ),
         children: [
           if (servers.isNotEmpty)
             _value(
@@ -230,7 +233,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       GroupedSection(
         title: 'Tiến độ của agent',
         footer: const Text(
-          'Nhắc agent lập checklist cho yêu cầu có từ 2 bước. Tiến độ cập nhật trong chat và thông báo không có âm thanh.',
+          'Nhắc agent lập checklist cho yêu cầu có từ 2 bước. Tiến độ cập nhật trong chat; thông báo tiến độ có công tắc riêng ở trên.',
         ),
         children: [
           _switch(
@@ -298,7 +301,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       GroupedSection(
         title: 'Tuỳ chọn nâng cao',
         footer: const Text(
-          'Trên iPhone, chọn Vị trí → Luôn luôn để giữ kết nối khi chạy nền. Khi app đang mở, thông báo hiện bằng banner; lane đang xem sẽ không hiện banner.',
+          'Trên iPhone, chọn Vị trí → Luôn luôn để giữ kết nối khi chạy nền. Khi app đang mở, chỉ hiện banner cho câu hỏi, xin quyền hoặc lỗi của lane khác lane đang xem.',
         ),
         children: [
           _switch(

@@ -5,6 +5,7 @@ import '../opencode/ephemeral_session_registry.dart';
 import '../opencode/opencode_event.dart';
 import '../opencode/models.dart';
 import 'notification_intent.dart';
+import 'notification_identity.dart';
 
 class NotificationContext {
   const NotificationContext({
@@ -25,7 +26,7 @@ class NotificationContext {
   final DateTime now;
   final NotificationPayload? openLane;
   final Set<NotificationKind> disabledKinds;
-  // Shared by created/idle for this server + lane; callers update only on delivery.
+  // Retained for notification probes; completions now deduplicate by run.
   final DateTime? lastGentleNotificationAt;
   final String? lastAssistantText;
   final Set<String> ephemeralSessionIds;
@@ -33,8 +34,12 @@ class NotificationContext {
   final Set<String> handoffTargetIds;
 }
 
-String assistantPreview(String text) =>
-    String.fromCharCodes(text.trim().runes.take(140));
+String assistantPreview(String text) {
+  final conclusion = text.trim().split(RegExp(r'\n\s*\n')).last.trim();
+  return String.fromCharCodes(
+    conclusion.replaceAll(RegExp(r'\s+'), ' ').runes.take(140),
+  );
+}
 
 String friendlyPermission(PermissionRequest request) {
   final label = switch (request.permission) {
@@ -127,10 +132,10 @@ class NotificationPolicy {
     String body;
     String? requestId;
     List<NotificationAction> actions = const [];
-    var progressCompletion = false;
     switch (event.type) {
       case 'todo.updated':
         if (lane == null ||
+            lane.status != LaneStatus.busy ||
             event.todos == null ||
             after.childSessionIds.contains(sessionId) ||
             before.childSessionIds.contains(sessionId)) {
@@ -141,19 +146,13 @@ class NotificationPolicy {
           ProgressSnapshot(before.lanes[sessionId]?.todos ?? const []),
           progress,
         );
-        if (!change.reportable) return null;
-        if (progress.isComplete) {
-          kind = NotificationKind.idle;
-          progressCompletion = true;
-          title = '✅ Đã xong · $laneTitle';
-          body = 'Đã hoàn tất ${progress.total}/${progress.total} bước.';
-        } else {
-          kind = NotificationKind.progress;
-          title = progress.current == null
-              ? '▶ $laneTitle · ${progress.label}'
-              : '▶ $laneTitle · Bước ${progress.step}/${progress.total}: ${progress.current!.content}';
-          body = change.finishedLabel;
-        }
+        // A finished checklist is not the agent's final response. Wait for idle.
+        if (!change.reportable || progress.isComplete) return null;
+        kind = NotificationKind.progress;
+        title = progress.current == null
+            ? '▶ $laneTitle · ${progress.label}'
+            : '▶ $laneTitle · Bước ${progress.step}/${progress.total}: ${progress.current!.content}';
+        body = change.finishedLabel;
       case 'lane.handoff':
         kind = NotificationKind.handoff;
         title =
@@ -179,17 +178,16 @@ class NotificationPolicy {
           return null;
         }
         kind = NotificationKind.idle;
-        progressCompletion =
-            lane != null && ProgressSnapshot(lane.todos).isComplete;
-        title = '${progressCompletion ? '✅ ' : ''}Đã xong · $laneTitle';
+        title = '✅ Đã xong · $laneTitle';
         body = assistantPreview(
           context.lastAssistantText ?? 'Agent đã hoàn tất.',
         );
       case 'permission.asked':
         final request = PermissionRequest.fromJson(event.properties);
+        if (request.id.isEmpty) return null;
         kind = NotificationKind.permission;
         requestId = request.id;
-        title = 'Xin quyền · $laneTitle';
+        title = '⚠️ Xin quyền · $laneTitle';
         body = friendlyPermission(request);
         if (request.id.isNotEmpty && directory.isNotEmpty) {
           actions = [
@@ -212,10 +210,11 @@ class NotificationPolicy {
         }
       case 'question.asked':
         final request = QuestionRequest.fromJson(event.properties);
+        if (request.id.isEmpty) return null;
         final question = request.questions.firstOrNull;
         kind = NotificationKind.question;
         requestId = request.id;
-        title = 'Agent hỏi · $laneTitle';
+        title = '❓ Agent hỏi · $laneTitle';
         body = question?.question ?? 'Mở lane để trả lời.';
         actions = questionActions(
           request,
@@ -224,6 +223,7 @@ class NotificationPolicy {
         );
       case 'session.error':
         kind = NotificationKind.error;
+        requestId = jsonString(event.properties['requestID']);
         title = '❌ $laneTitle';
         body =
             opencodeError(event.properties['error']) ??
@@ -233,11 +233,10 @@ class NotificationPolicy {
         return null;
     }
     if (context.disabledKinds.contains(kind)) return null;
-    if ((kind == NotificationKind.created || kind == NotificationKind.idle) &&
-        !progressCompletion &&
-        context.lastGentleNotificationAt != null &&
-        context.now.difference(context.lastGentleNotificationAt!) <
-            const Duration(seconds: 10)) {
+    if (context.foreground &&
+        kind != NotificationKind.question &&
+        kind != NotificationKind.permission &&
+        kind != NotificationKind.error) {
       return null;
     }
     return NotificationIntent(
@@ -247,6 +246,12 @@ class NotificationPolicy {
       body: body,
       actions: actions,
       requestId: requestId,
+      runId:
+          kind == NotificationKind.idle ||
+              kind == NotificationKind.error ||
+              kind == NotificationKind.progress
+          ? notificationRunId(event: event, before: before, after: after)
+          : null,
       delivery: context.foreground
           ? NotificationDelivery.banner
           : NotificationDelivery.system,
