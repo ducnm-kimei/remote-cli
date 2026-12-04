@@ -59,6 +59,7 @@ class FakeLaneClient extends OpencodeClient {
   Future<OpencodeSession> createSession(
     String directory, {
     String? title,
+    bool askToolPermission = false,
   }) async => OpencodeSession(
     id: 'ses_created',
     projectId: projectList.first.id,

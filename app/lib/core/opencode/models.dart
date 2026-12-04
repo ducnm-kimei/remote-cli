@@ -91,17 +91,27 @@ class OpencodeSession {
 }
 
 class OpencodeSessionStatus {
-  const OpencodeSessionStatus({this.type = 'idle', this.message});
+  const OpencodeSessionStatus({
+    this.type = 'idle',
+    this.message,
+    this.actionReason,
+  });
 
   final String type;
   final String? message;
+  final String? actionReason;
 
   bool get isBusy => type == 'busy' || type == 'retry';
+  bool get isFreeTierLimited =>
+      type == 'retry' &&
+      (actionReason == 'free_tier_limit' ||
+          (message?.toLowerCase().contains('free usage exceeded') ?? false));
 
   factory OpencodeSessionStatus.fromJson(Map<String, dynamic> json) =>
       OpencodeSessionStatus(
         type: jsonString(json['type']) ?? 'idle',
         message: jsonString(json['message']),
+        actionReason: jsonString(jsonObject(json['action'])['reason']),
       );
 }
 
