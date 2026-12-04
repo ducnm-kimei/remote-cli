@@ -142,6 +142,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           .setKeepBackground(enabled),
                     ),
             ),
+            SwitchListTile(
+              key: const ValueKey('auto-connect-on-launch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Tự kết nối các server khi mở app'),
+              subtitle: const Text(
+                'Chỉ áp dụng cho server đã từng kết nối thành công.',
+              ),
+              value: settings.autoConnectOnLaunch,
+              onChanged: _saving
+                  ? null
+                  : (enabled) => _save(
+                      () => ref
+                          .read(settingsControllerProvider.notifier)
+                          .setAutoConnectOnLaunch(enabled),
+                    ),
+            ),
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 12),
               child: Text(

@@ -34,9 +34,15 @@ void main() {
       await tester.ensureVisible(keeper);
       await tester.tap(keeper);
       await tester.pumpAndSettle();
+      final autoConnect = find.byKey(const ValueKey('auto-connect-on-launch'));
+      await tester.ensureVisible(autoConnect);
+      expect(tester.widget<SwitchListTile>(autoConnect).value, isTrue);
+      await tester.tap(autoConnect);
+      await tester.pumpAndSettle();
       final saved = AppSettings.decode(store.values['settings.v1']!);
       expect(saved.disabledKinds, NotificationKind.values.toSet());
       expect(saved.keepBackgroundConnection, isTrue);
+      expect(saved.autoConnectOnLaunch, isFalse);
       final restarted = ProviderContainer(
         overrides: [secureStoreProvider.overrideWithValue(store)],
       );

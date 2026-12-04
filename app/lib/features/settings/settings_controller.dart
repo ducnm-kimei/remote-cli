@@ -59,6 +59,14 @@ class SettingsController extends AsyncNotifier<AppSettings> {
 
   Future<void> setKeepBackground(bool enabled) =>
       _update((current) => current.copyWith(keepBackgroundConnection: enabled));
+  Future<void> setAutoConnectOnLaunch(bool enabled) =>
+      _update((current) => current.copyWith(autoConnectOnLaunch: enabled));
+
+  Future<void> markServerConnected(String serverId) => _update(
+    (current) => current.copyWith(
+      lastConnectedServerIds: {...current.lastConnectedServerIds, serverId},
+    ),
+  );
   Future<void> markNotificationPermissionRequested() => _update(
     (current) => current.copyWith(notificationPermissionRequested: true),
   );

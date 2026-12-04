@@ -1,0 +1,317 @@
+import 'dart:async';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/connection/connection_failure.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/opencode/opencode_connection.dart';
+import 'package:remote_cli/core/ssh/host_key_policy.dart';
+import 'package:remote_cli/core/ssh/local_forwarder.dart';
+import 'package:remote_cli/core/ssh/ssh_connector.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/servers/server_profile.dart';
+import 'package:remote_cli/features/servers/server_repository.dart';
+import 'package:remote_cli/features/settings/app_settings.dart';
+import 'package:remote_cli/features/settings/settings_controller.dart';
+
+import '../../support/fake_secure_store.dart';
+import '../../support/fake_ssh.dart';
+import '../../support/server_fixtures.dart';
+
+class ReconnectConnector implements SshConnector {
+  final sockets = <FakeSshConnection>[];
+  int calls = 0;
+  int failures = 0;
+
+  @override
+  Future<SshConnection> connect({
+    required ServerProfile profile,
+    required ServerSecret secret,
+    required HostKeyVerifier onVerifyHostKey,
+    required ConnectionCancellation cancellation,
+  }) async {
+    calls++;
+    if (failures > 0) {
+      failures--;
+      throw const ConnectionFailure(
+        ConnectionErrorCode.hostUnreachable,
+        'Mất mạng',
+      );
+    }
+    await onVerifyHostKey(
+      HostKeyInfo(
+        host: profile.host,
+        port: profile.port,
+        keyType: 'ssh-ed25519',
+        fingerprint: testFingerprint,
+      ),
+    );
+    cancellation.check();
+    final socket = FakeSshConnection();
+    sockets.add(socket);
+    return socket;
+  }
+}
+
+class ReconnectTunnel implements PortForwarder {
+  ReconnectTunnel(this.localPort);
+  @override
+  final int localPort;
+  bool closed = false;
+  @override
+  Future<int> start(int remotePort) async => localPort;
+  @override
+  Future<void> close() async => closed = true;
+}
+
+class HealthClient extends OpencodeClient {
+  HealthClient(int port) : super(baseUrl: Uri.parse('http://127.0.0.1:$port'));
+  bool fail = false;
+  int checks = 0;
+  @override
+  Future<OpencodeHealth> health() async {
+    checks++;
+    if (fail) throw StateError('Health unavailable');
+    return const OpencodeHealth(healthy: true, version: '1.19.6');
+  }
+}
+
+Future<void> flush() async {
+  for (var i = 0; i < 12; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
+void main() {
+  const serverId = 'server';
+  late ProviderContainer container;
+  late ConnectionManager manager;
+  late ReconnectConnector connector;
+  late FakeSecureStore store;
+  late List<ReconnectTunnel> tunnels;
+  late List<HealthClient> clients;
+  late List<int> retries;
+  late List<String?> binaries;
+  Completer<OpencodeConnection>? gate;
+
+  ServerConnection state([String id = serverId]) =>
+      container.read(connectionManagerProvider)[id]!;
+
+  setUp(() async {
+    connector = ReconnectConnector();
+    store = FakeSecureStore();
+    tunnels = [];
+    clients = [];
+    retries = [];
+    binaries = [];
+    gate = null;
+    Future<OpencodeConnection> open() async {
+      final tunnel = ReconnectTunnel(12000 + tunnels.length);
+      tunnels.add(tunnel);
+      final client = HealthClient(tunnel.localPort);
+      clients.add(client);
+      final opened = OpencodeConnection(
+        tunnel: tunnel,
+        client: client,
+        version: '1.19.6',
+        binaryPath: '/known/opencode',
+      );
+      return gate?.future ?? opened;
+    }
+
+    container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(store),
+        sshConnectorProvider.overrideWithValue(connector),
+        reconnectDelayProvider.overrideWithValue((attempt) {
+          retries.add(attempt);
+          return const Duration(hours: 1);
+        }),
+        openOpencodeProvider.overrideWithValue((ssh, {onStage}) => open()),
+        reopenOpencodeProvider.overrideWithValue((ssh, {knownBinary, onStage}) {
+          binaries.add(knownBinary);
+          return open();
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(
+          testServer(id: serverId, hostKeyFingerprint: testFingerprint),
+          secret: testPasswordSecret,
+        );
+    manager = container.read(connectionManagerProvider.notifier);
+  });
+
+  test('SSH loss closes old resources, uses known binary/new URL and resets retries', () async {
+    await manager.connect(serverId);
+    final oldUrl = manager.clientFor(serverId)!.baseUrl;
+    connector.sockets.first.ended.completeError(StateError('Socket closed'));
+    await flush();
+    expect(state().status, ConnectionStatus.reconnecting);
+    expect(state().reconnectAttempt, 1);
+    expect(state().nextRetryAt, isNotNull);
+    expect(state().lastError, isNotEmpty);
+    expect(manager.clientFor(serverId), isNull);
+    expect(tunnels.first.closed, isTrue);
+    manager.retryNow(serverId);
+    await flush();
+    expect(state().status, ConnectionStatus.ready);
+    expect(state().reconnectAttempt, 0);
+    expect(state().lastError, isNull);
+    expect(manager.clientFor(serverId)!.baseUrl, isNot(oldUrl));
+    expect(binaries, ['/known/opencode']);
+    connector.sockets.last.ended.complete();
+    await flush();
+    expect(state().reconnectAttempt, 1);
+    expect(retries, [1, 1]);
+  });
+
+  test(
+    'SSE loss is coalesced; failures advance retries until recovery',
+    () async {
+      await manager.connect(serverId);
+      manager.reportSseFailure(serverId);
+      manager.reportSseFailure(serverId);
+      await flush();
+      expect(retries, [1]);
+      connector.failures = 2;
+      for (var number = 2; number <= 3; number++) {
+        manager.retryNow(serverId);
+        await flush();
+        expect(state().status, ConnectionStatus.reconnecting);
+        expect(state().reconnectAttempt, number);
+      }
+      manager.retryNow(serverId);
+      await flush();
+      expect(state().status, ConnectionStatus.ready);
+      expect(retries, [1, 2, 3]);
+      expect(connector.calls, 4);
+    },
+  );
+
+  test('network type changes probe health and restored connectivity retries immediately', () async {
+    await manager.connect(serverId);
+    manager.networkChanged([ConnectivityResult.wifi]);
+    await flush();
+    expect(clients.single.checks, 1);
+    manager.networkChanged([ConnectivityResult.wifi]);
+    await flush();
+    expect(clients.single.checks, 1);
+    clients.single.fail = true;
+    manager.networkChanged([ConnectivityResult.mobile]);
+    await flush();
+    expect(state().status, ConnectionStatus.reconnecting);
+    manager.networkChanged([ConnectivityResult.none]);
+    await flush();
+    expect(connector.calls, 1);
+    manager.networkChanged([ConnectivityResult.wifi]);
+    await flush();
+    expect(connector.calls, 2);
+    expect(state().status, ConnectionStatus.ready);
+  });
+
+  test('manual disconnect cancels retry and ignores health/network/late SSH callbacks', () async {
+    await manager.connect(serverId);
+    manager.reportSseFailure(serverId);
+    await manager.disconnect(serverId);
+    manager.retryNow(serverId);
+    manager.networkChanged([ConnectivityResult.none]);
+    manager.networkChanged([ConnectivityResult.wifi]);
+    await manager.checkAllHealth();
+    await flush();
+    expect(state().status, ConnectionStatus.idle);
+    expect(connector.calls, 1);
+    expect(manager.clientFor(serverId), isNull);
+  });
+
+  test(
+    'disconnect during an in-flight reconnect closes a late tunnel',
+    () async {
+      await manager.connect(serverId);
+      manager.reportSseFailure(serverId);
+      await flush();
+      gate = Completer<OpencodeConnection>();
+      manager.retryNow(serverId);
+      await flush();
+      await manager.disconnect(serverId);
+      gate!.complete(
+        OpencodeConnection(
+          tunnel: tunnels.last,
+          client: clients.last,
+          version: '1.19.6',
+        ),
+      );
+      await flush();
+      expect(tunnels.last.closed, isTrue);
+      expect(state().status, ConnectionStatus.idle);
+      expect(connector.calls, 2);
+    },
+  );
+
+  test(
+    'two healthy servers keep independent sockets/tunnels during one recovery',
+    () async {
+      await container
+          .read(serverRepositoryProvider.notifier)
+          .save(
+            testServer(id: 'second', hostKeyFingerprint: testFingerprint),
+            secret: testPasswordSecret,
+          );
+      await Future.wait([manager.connect(serverId), manager.connect('second')]);
+      final unaffected = manager.clientFor('second');
+      manager.reportSseFailure(serverId);
+      await flush();
+      expect(state().status, ConnectionStatus.reconnecting);
+      expect(state('second').status, ConnectionStatus.ready);
+      expect(manager.clientFor('second'), same(unaffected));
+      expect(tunnels.last.closed, isFalse);
+      expect(connector.sockets.last.closed, isFalse);
+      manager.retryNow(serverId);
+      await flush();
+      expect(state().status, ConnectionStatus.ready);
+      expect(manager.clientFor('second'), same(unaffected));
+    },
+  );
+
+  test('successful server IDs persist and startup connects only saved successful servers', () async {
+    await manager.connect(serverId);
+    await flush();
+    final settings = await container.read(settingsControllerProvider.future);
+    expect(settings.autoConnectOnLaunch, isTrue);
+    expect(settings.lastConnectedServerIds, {serverId});
+    await manager.disconnect(serverId);
+    final restarted = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(store),
+        connectionManagerProvider.overrideWith(() => StartupManager()),
+      ],
+    );
+    addTearDown(restarted.dispose);
+    final startup =
+        restarted.read(connectionManagerProvider.notifier) as StartupManager;
+    await startup.autoConnectSavedServers();
+    expect(startup.ids, [serverId]);
+    await startup.autoConnectSavedServers();
+    expect(startup.ids, [serverId]);
+  });
+
+  test('startup honors disabled setting and a manual disconnect while storage loads', () async {
+    store.values[SettingsController.storageKey] = const AppSettings(
+      autoConnectOnLaunch: false,
+      lastConnectedServerIds: {serverId},
+    ).encode();
+    await manager.autoConnectSavedServers();
+    await flush();
+    expect(connector.calls, 0);
+  });
+}
+
+class StartupManager extends ConnectionManager {
+  final ids = <String>[];
+  @override
+  Future<void> connect(String serverId) async => ids.add(serverId);
+}

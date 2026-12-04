@@ -17,6 +17,7 @@ import 'notification_action_dispatcher.dart';
 import 'notification_banner.dart';
 import 'notification_intent.dart';
 import 'notification_policy.dart';
+import 'notification_deduplicator.dart';
 import 'pending_action_queue.dart';
 
 final notificationCoordinatorProvider = Provider<NotificationCoordinator>((
@@ -32,6 +33,8 @@ class NotificationCoordinator {
   final Ref ref;
   final _subscriptions = <String, StreamSubscription<LaneTransition>>{};
   final _gentleTimes = <String, DateTime>{};
+  final _deduplicator = NotificationDeduplicator();
+  Set<String> _readyServers = {};
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
   ProviderSubscription<AsyncValue<AppSettings>>? _settingsSubscription;
   ReceivePort? _actionPort;
@@ -122,11 +125,21 @@ class NotificationCoordinator {
         .where((entry) => entry.value.status == ConnectionStatus.ready)
         .map((entry) => entry.key)
         .toSet();
+    final active = connections.entries
+        .where(
+          (entry) =>
+              entry.value.status == ConnectionStatus.ready ||
+              entry.value.status == ConnectionStatus.reconnecting,
+        )
+        .map((entry) => entry.key)
+        .toSet();
+    final becameReady = ready.difference(_readyServers).isNotEmpty;
+    _readyServers = ready;
     for (final id in _subscriptions.keys.toList()) {
-      if (!ready.contains(id)) unawaited(_subscriptions.remove(id)!.cancel());
+      if (!active.contains(id)) unawaited(_subscriptions.remove(id)!.cancel());
     }
     var added = false;
-    for (final id in ready) {
+    for (final id in active) {
       if (_subscriptions.containsKey(id)) continue;
       added = true;
       // Retain every ready server, even if its lane list has never been visited.
@@ -135,7 +148,7 @@ class NotificationCoordinator {
           .transitions
           .listen((transition) => _onTransition(id, transition));
     }
-    if (added) {
+    if (added || becameReady) {
       unawaited(_onServerReady(requestKeeperPermission: true));
     } else {
       unawaited(_updateKeeper());
@@ -178,7 +191,8 @@ class NotificationCoordinator {
       for (final id
           in pending.map((action) => action.target.serverId).toSet()) {
         final connection = ref.read(connectionManagerProvider)[id];
-        if (connection?.status != ConnectionStatus.ready &&
+        if (!_manager.wasManuallyDisconnected(id) &&
+            connection?.status != ConnectionStatus.ready &&
             connection?.isBusy != true) {
           unawaited(_manager.connect(id));
         }
@@ -216,6 +230,7 @@ class NotificationCoordinator {
       ),
     );
     if (intent == null) return;
+    if (!_deduplicator.accept(intent, transition)) return;
     if (intent.throttled) _gentleTimes[target.threadIdentifier] = now;
     unawaited(_deliver(intent, transition));
   }

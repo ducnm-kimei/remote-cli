@@ -107,13 +107,21 @@ class OpencodeSessionStatus {
 
 // The lane list only needs the shared identity fields of permission/question requests.
 class PendingRequest {
-  const PendingRequest({required this.id, required this.sessionId});
+  const PendingRequest({
+    required this.id,
+    required this.sessionId,
+    this.data = const {},
+  });
 
   final String id;
   final String sessionId;
+  final Map<String, dynamic> data;
+
+  Map<String, dynamic> toJson() => {...data, 'id': id, 'sessionID': sessionId};
 
   factory PendingRequest.fromJson(Map<String, dynamic> json) => PendingRequest(
     id: jsonString(json['id']) ?? jsonString(json['requestID']) ?? '',
     sessionId: jsonString(json['sessionID']) ?? '',
+    data: Map.unmodifiable(json),
   );
 }

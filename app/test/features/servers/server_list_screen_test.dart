@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/connection/connection_status_widgets.dart';
+import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 
@@ -9,6 +12,7 @@ import '../../support/fake_secure_store.dart';
 import '../../support/fake_connection_manager.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
+import '../../support/fake_lanes.dart';
 
 void main() {
   late FakeSecureStore store;
@@ -98,6 +102,70 @@ void main() {
       );
     });
   }
+
+  testWidgets(
+    'reconnecting server blinks amber and counts lanes needing attention',
+    (tester) async {
+      await addServer();
+      final attentionContainer = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(store),
+          connectionManagerProvider.overrideWith(() => manager),
+          lanesControllerProvider(testServer().id).overrideWith(
+            () => FakeLanesController(
+              testServer().id,
+              LaneState(
+                lanes: {
+                  'a': Lane(
+                    id: 'a',
+                    title: 'a',
+                    directory: '/p',
+                    projectId: 'p',
+                    updatedAt: DateTime.utc(2026),
+                    pendingPermission: 2,
+                    pendingQuestion: 1,
+                  ),
+                  'b': Lane(
+                    id: 'b',
+                    title: 'b',
+                    directory: '/p',
+                    projectId: 'p',
+                    updatedAt: DateTime.utc(2026),
+                    pendingQuestion: 1,
+                  ),
+                },
+              ),
+            ),
+          ),
+        ],
+      );
+      addTearDown(attentionContainer.dispose);
+      await pumpTestApp(tester, attentionContainer);
+      manager.emit(
+        testServer().id,
+        const ServerConnection(
+          status: ConnectionStatus.reconnecting,
+          reconnectAttempt: 1,
+        ),
+      );
+      await tester.pump();
+      final icon = find.byKey(ValueKey('status-${testServer().id}'));
+      expect(tester.widget<Icon>(icon).color, Colors.amber);
+      expect(find.text('⚠️/❓ 2 lane cần chú ý'), findsOneWidget);
+      final fade = find.descendant(
+        of: find.byType(ConnectionStatusDot),
+        matching: find.byType(FadeTransition),
+      );
+      final before = tester.widget<FadeTransition>(fade).opacity.value;
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.widget<FadeTransition>(fade).opacity.value, isNot(before));
+      manager.emit(
+        testServer().id,
+        const ServerConnection(status: ConnectionStatus.ready),
+      );
+      await tester.pumpAndSettle();
+    },
+  );
 
   testWidgets('canceling swipe deletion retains the profile and credentials', (
     tester,

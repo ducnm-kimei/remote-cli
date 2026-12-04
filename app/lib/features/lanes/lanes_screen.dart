@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/semver.dart';
 import '../chat/chat_screen.dart';
@@ -169,7 +170,15 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                   ),
                 ],
               ),
-            if (state.reconnecting)
+            if (connection.status == ConnectionStatus.reconnecting)
+              ReconnectingBanner(
+                connection: connection,
+                onRetry: () => ref
+                    .read(connectionManagerProvider.notifier)
+                    .retryNow(widget.serverId),
+              ),
+            if (state.reconnecting &&
+                connection.status != ConnectionStatus.reconnecting)
               const _StatusBanner(
                 icon: Icons.sync,
                 message: 'Đang kết nối lại luồng cập nhật…',

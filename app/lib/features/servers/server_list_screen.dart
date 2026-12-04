@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/connection_status_widgets.dart';
+import '../lanes/lanes_controller.dart';
 import 'server_profile.dart';
 import 'server_repository.dart';
 
@@ -112,32 +114,57 @@ class ServerListScreen extends ConsumerWidget {
                           confirmDismiss: (_) =>
                               _confirmDelete(context, ref, profile),
                           child: ListTile(
-                            leading: Icon(
-                              Icons.circle,
-                              key: ValueKey('status-${profile.id}'),
-                              semanticLabel: switch (status) {
-                                ConnectionStatus.idle => 'Chưa kết nối',
-                                ConnectionStatus.ready => 'Sẵn sàng',
-                                ConnectionStatus.failed => 'Lỗi kết nối',
-                                _ => 'Đang kết nối',
-                              },
-                              size: 14,
-                              color: switch (status) {
-                                ConnectionStatus.idle => Colors.grey,
-                                ConnectionStatus.ready => Colors.green,
-                                ConnectionStatus.failed => Colors.red,
-                                _ => Colors.amber,
-                              },
-                            ),
+                            leading: status == ConnectionStatus.reconnecting
+                                ? ConnectionStatusDot(
+                                    key: ValueKey('status-dot-${profile.id}'),
+                                    iconKey: ValueKey('status-${profile.id}'),
+                                  )
+                                : Icon(
+                                    Icons.circle,
+                                    key: ValueKey('status-${profile.id}'),
+                                    semanticLabel: switch (status) {
+                                      ConnectionStatus.idle => 'Chưa kết nối',
+                                      ConnectionStatus.ready => 'Sẵn sàng',
+                                      ConnectionStatus.failed => 'Lỗi kết nối',
+                                      _ => 'Đang kết nối',
+                                    },
+                                    size: 14,
+                                    color: switch (status) {
+                                      ConnectionStatus.idle => Colors.grey,
+                                      ConnectionStatus.ready => Colors.green,
+                                      ConnectionStatus.failed => Colors.red,
+                                      _ => Colors.amber,
+                                    },
+                                  ),
                             title: Text(
                               profile.name,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            subtitle: Text(
-                              '${profile.username}@${profile.host}:${profile.port}',
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '${profile.username}@${profile.host}:${profile.port}',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                Consumer(
+                                  builder: (context, ref, _) {
+                                    final laneState = ref.watch(
+                                      lanesControllerProvider(profile.id),
+                                    );
+                                    final count = laneState.lanes.values
+                                        .where((lane) => lane.needsAttention)
+                                        .length;
+                                    if (count == 0) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    return Text('⚠️/❓ $count lane cần chú ý');
+                                  },
+                                ),
+                              ],
                             ),
                             trailing: PopupMenuButton<String>(
                               tooltip: 'Tuỳ chọn server',

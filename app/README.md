@@ -189,3 +189,66 @@ NOTIFY SMOKE: OK (created + idle)
 Đã kiểm tra tự động bằng unit/widget tests, SSH smoke thật và build iOS simulator.
 Khả năng nhận thông báo khi khoá máy lâu và action trên màn hình khoá cần kiểm tra
 trên iPhone thật. iOS vẫn có thể huỷ process (vuốt tắt/thiếu RAM); MVP không có APNs.
+
+## Reconnect và nhiều server (task 007)
+
+Mỗi server có SSH, tunnel, SSE và backoff riêng. SSH ping mỗi 15 giây, mỗi ping
+chờ tối đa 10 giây; hai lần thất bại liên tiếp sẽ đóng transport. SSE đóng/lỗi hoặc
+không có byte dữ liệu trong 45 giây sẽ chạy lại toàn bộ kết nối. Đổi mạng và trở
+lại foreground kiểm tra health ngay; mạng có lại đánh thức lần retry đang chờ.
+Backoff là 1/2/5/10/30 giây, jitter ±20%, chặn trần 30 giây và reset sau thành công.
+Host key thay đổi, lỗi xác thực hoặc server đã bị xoá sẽ dừng thử tự động và hiện lỗi.
+
+Reconnect dùng tunnel mới và health trước; chỉ bootstrap đầy đủ khi health thất
+bại. Client provider phát URL mới cho lanes/chat. Lane snapshot được giữ trong
+lúc offline và tải lại sau mỗi kết nối; snapshot diff đi qua `NotificationPolicy`
+và chống trùng theo request ID, session ID hoặc thời điểm bắt đầu lượt busy.
+Cây widget chat giữ nguyên khi reconnect để giữ vị trí cuộn và bản nháp. Tin gửi
+bị gián đoạn hiện **Chưa rõ đã gửi chưa**; chỉ gửi lại khi người dùng bấm **Gửi lại**,
+với message ID cũ. Nếu lịch sử mới đã có ID đó, tin được xác nhận thay vì gửi trùng.
+
+Trong Cài đặt, **Tự kết nối các server khi mở app** mặc định bật, chỉ áp dụng cho
+server đã từng ready thành công. **Ngắt kết nối** huỷ retry trong lần chạy app đó;
+mở app lần sau vẫn theo công tắc tự kết nối. Server list đếm số lane đang chờ
+quyền/câu trả lời, một lane có nhiều request chỉ được tính một lần.
+
+`connectivity_plus` được ghim ở **7.0.0** để build với Xcode hiện tại. Bản 7.3.1
+dùng `NWPath.isUltraConstrained`, không có trong Apple SDK trên máy này.
+
+### Smoke reconnect thật
+
+```sh
+RC_SSH_HOST=localhost RC_SSH_PORT=22 RC_SSH_USER="$USER" \
+  RC_SSH_KEY="$HOME/.ssh/remote_cli_test_ed25519" \
+  dart run tool/reconnect_smoke.dart --observe-heartbeat
+```
+
+Runner gọi `flutter test tool/reconnect_smoke_test.dart` để dùng chính
+`ConnectionManager`, `LanesController`, SSH/tunnel/SSE và notification policy của
+app; chỉ thay Keychain bằng bộ nhớ. Bỏ `--observe-heartbeat` nếu chỉ cần smoke 3 vòng.
+Vòng 1/3 đóng SSH phía client; vòng 2 đóng listener và socket tunnel phía client.
+Mỗi vòng tạo session riêng qua `curl` trực tiếp 127.0.0.1:4096 lúc đang reconnect,
+kiểm tra snapshot + intent `created` duy nhất, rồi xoá đúng session vừa tạo.
+
+Output thực tế ngày 2026-12-04:
+
+```text
+SSH + health + SSE ready: opencode 1.19.6
+Heartbeat: observed 65003ms, offsets=[9885, 19891, 29893, 39891, 49892, 59894] ms
+Heartbeat intervals: [10006, 10002, 9998, 10001, 10002] ms
+Round 1: client SSH closed; curl created smoke-reconnect-1796369119706892 (ses_dc00e8605ffenbahd1hlwwxaJF) while disconnected
+Round 1: OK 1164ms; port 63948 → 64335; snapshot contains ses_dc00e8605ffenbahd1hlwwxaJF; intent=created (once)
+Round 1: smoke session deleted
+Round 2: client tunnel closed; curl created smoke-reconnect-1796369121077442 (ses_dc00e80c0ffevVsoi2Tb47Wbtr) while disconnected
+Round 2: OK 1367ms; port 64335 → 64638; snapshot contains ses_dc00e80c0ffevVsoi2Tb47Wbtr; intent=created (once)
+Round 2: smoke session deleted
+Round 3: client SSH closed; curl created smoke-reconnect-1796369122673172 (ses_dc00e7a83ffeDDKCbjJkcsGicY) while disconnected
+Round 3: OK 1455ms; port 64638 → 64939; snapshot contains ses_dc00e7a83ffeDDKCbjJkcsGicY; intent=created (once)
+Round 3: smoke session deleted
+RECONNECT SMOKE: OK 3/3
+```
+
+Đo `/global/event` trong 65 giây cho thấy `server.heartbeat` khoảng 10 giây/lần
+(9,998–10,006 giây), phù hợp timeout 45 giây; không cần polling health mỗi 30 giây.
+Kiểm tra đổi Wi-Fi ↔ 4G và chạy nền lâu trên iPhone thật vẫn cần thiết cho hành vi
+của hệ điều hành; các nhánh mạng/foreground/retry đã có unit và widget test.

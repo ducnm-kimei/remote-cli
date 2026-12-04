@@ -227,17 +227,24 @@ void main() {
     expect(ssh.closed, isTrue);
   });
 
-  test('transport closure changes ready to failed and closes tunnel', () async {
-    await repository.save(testServer(hostKeyFingerprint: testFingerprint));
-    await manager.connect(id);
-    ssh.ended.complete();
-    await flushAsync();
-    expect(
-      container.read(connectionManagerProvider)[id]!.error!.code,
-      ConnectionErrorCode.connectionLost,
-    );
-    expect(tunnel.closed, isTrue);
-  });
+  test(
+    'transport closure changes ready to reconnecting and closes tunnel',
+    () async {
+      await repository.save(testServer(hostKeyFingerprint: testFingerprint));
+      await manager.connect(id);
+      ssh.ended.complete();
+      await flushAsync();
+      expect(
+        container.read(connectionManagerProvider)[id]!.status,
+        ConnectionStatus.reconnecting,
+      );
+      expect(
+        container.read(connectionManagerProvider)[id]!.error!.code,
+        ConnectionErrorCode.connectionLost,
+      );
+      expect(tunnel.closed, isTrue);
+    },
+  );
 
   test('multiple servers have independent resources and statuses', () async {
     await repository.save(testServer(hostKeyFingerprint: testFingerprint));

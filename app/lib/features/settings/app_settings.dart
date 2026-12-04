@@ -8,12 +8,16 @@ class AppSettings {
     this.serverDisabledKinds = const {},
     this.keepBackgroundConnection = false,
     this.notificationPermissionRequested = false,
+    this.autoConnectOnLaunch = true,
+    this.lastConnectedServerIds = const {},
   });
 
   final Set<NotificationKind> disabledKinds;
   final Map<String, Set<NotificationKind>> serverDisabledKinds;
   final bool keepBackgroundConnection;
   final bool notificationPermissionRequested;
+  final bool autoConnectOnLaunch;
+  final Set<String> lastConnectedServerIds;
 
   Set<NotificationKind> disabledFor(String serverId) =>
       serverDisabledKinds[serverId] ?? disabledKinds;
@@ -23,6 +27,8 @@ class AppSettings {
     Map<String, Set<NotificationKind>>? serverDisabledKinds,
     bool? keepBackgroundConnection,
     bool? notificationPermissionRequested,
+    bool? autoConnectOnLaunch,
+    Set<String>? lastConnectedServerIds,
   }) => AppSettings(
     disabledKinds: disabledKinds ?? this.disabledKinds,
     serverDisabledKinds: serverDisabledKinds ?? this.serverDisabledKinds,
@@ -30,6 +36,9 @@ class AppSettings {
         keepBackgroundConnection ?? this.keepBackgroundConnection,
     notificationPermissionRequested:
         notificationPermissionRequested ?? this.notificationPermissionRequested,
+    autoConnectOnLaunch: autoConnectOnLaunch ?? this.autoConnectOnLaunch,
+    lastConnectedServerIds:
+        lastConnectedServerIds ?? this.lastConnectedServerIds,
   );
 
   String encode() => jsonEncode({
@@ -39,6 +48,8 @@ class AppSettings {
     ),
     'keepBackgroundConnection': keepBackgroundConnection,
     'notificationPermissionRequested': notificationPermissionRequested,
+    'autoConnectOnLaunch': autoConnectOnLaunch,
+    'lastConnectedServerIds': lastConnectedServerIds.toList(),
   });
 
   factory AppSettings.decode(String encoded) {
@@ -59,6 +70,10 @@ class AppSettings {
       keepBackgroundConnection: json['keepBackgroundConnection'] == true,
       notificationPermissionRequested:
           json['notificationPermissionRequested'] == true,
+      autoConnectOnLaunch: json['autoConnectOnLaunch'] != false,
+      lastConnectedServerIds: json['lastConnectedServerIds'] is List
+          ? (json['lastConnectedServerIds'] as List).whereType<String>().toSet()
+          : const {},
     );
   }
 }

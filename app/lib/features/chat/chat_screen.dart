@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/semver.dart';
 import '../lanes/lane_state.dart';
@@ -255,6 +256,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       child: SelectableText(serverConnection.operationLog),
                     ),
                   ],
+                ),
+              if (serverConnection.status == ConnectionStatus.reconnecting)
+                ReconnectingBanner(
+                  connection: serverConnection,
+                  onRetry: () => ref
+                      .read(connectionManagerProvider.notifier)
+                      .retryNow(widget.serverId),
                 ),
               if (!state.connected)
                 const Padding(

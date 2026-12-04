@@ -79,6 +79,11 @@ LaneState laneSnapshot({
           .where((id) => id == session.id)
           .length,
       lastError: lastError,
+      busySince: old?.status == LaneStatus.busy
+          ? old?.busySince
+          : busy
+          ? session.updatedAt
+          : old?.busySince,
     );
   }
   return LaneState(
@@ -86,6 +91,12 @@ LaneState laneSnapshot({
     lanes: lanes,
     permissions: permissionMap,
     questions: questionMap,
+    permissionDetails: {
+      for (final request in permissions) request.id: request.toJson(),
+    },
+    questionDetails: {
+      for (final request in questions) request.id: request.toJson(),
+    },
     childSessionIds: {
       for (final session in sessions)
         if (session.parentId != null) session.id,
@@ -119,6 +130,10 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         ..removeWhere((_, sessionId) => sessionId == id),
       questions: {...state.questions}
         ..removeWhere((_, sessionId) => sessionId == id),
+      permissionDetails: {...state.permissionDetails}
+        ..removeWhere((requestId, _) => state.permissions[requestId] == id),
+      questionDetails: {...state.questionDetails}
+        ..removeWhere((requestId, _) => state.questions[requestId] == id),
     );
   }
   if (event.type == 'session.created' || event.type == 'session.updated') {
@@ -151,6 +166,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       projectId: project.id,
       status: old?.status ?? LaneStatus.idle,
       lastError: old?.lastError,
+      busySince: old?.busySince,
       updatedAt: _latest(
         old?.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         session.updatedAt ?? event.receivedAt,
@@ -179,17 +195,24 @@ LaneState apply(LaneState state, OpencodeEvent event) {
   ].contains(event.type)) {
     final isPermission = event.type.startsWith('permission.');
     final requests = {...(isPermission ? state.permissions : state.questions)};
+    final details = {
+      ...(isPermission ? state.permissionDetails : state.questionDetails),
+    };
     final asked = event.type.endsWith('.asked');
     final requestId = jsonString(properties[asked ? 'id' : 'requestID']);
     if (requestId == null) return state;
     if (asked) {
       requests[requestId] = id;
+      details[requestId] = Map.unmodifiable(properties);
     } else {
       requests.remove(requestId);
+      details.remove(requestId);
     }
     return state.copyWith(
       permissions: isPermission ? requests : null,
       questions: isPermission ? null : requests,
+      permissionDetails: isPermission ? details : null,
+      questionDetails: isPermission ? null : details,
       lanes: old == null
           ? null
           : {
@@ -218,7 +241,13 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         jsonObject(properties['status']),
       );
       if (status.isBusy) {
-        lane = old.copyWith(status: LaneStatus.busy, clearError: true);
+        lane = old.copyWith(
+          status: LaneStatus.busy,
+          clearError: true,
+          busySince: old.status == LaneStatus.busy
+              ? old.busySince
+              : event.receivedAt ?? old.updatedAt,
+        );
       } else if (status.type == 'idle') {
         lane = old.copyWith(
           status: old.lastError == null ? LaneStatus.idle : LaneStatus.error,

@@ -141,7 +141,7 @@ class ChatPart {
   });
 }
 
-enum MessageDelivery { confirmed, sending, accepted, failed }
+enum MessageDelivery { confirmed, sending, accepted, failed, uncertain }
 
 class ChatMessage {
   ChatMessage({
