@@ -7,6 +7,7 @@ import 'package:remote_cli/core/ssh/host_key_policy.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/connection_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
+import 'package:remote_cli/router.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 import '../../support/fake_connection_manager.dart';
@@ -38,7 +39,7 @@ void main() {
   Future<void> showScreen(WidgetTester tester) =>
       pumpTestApp(tester, container, location: '/servers/${server.id}');
 
-  testWidgets('starts on entry; ready shows lanes and exposes disconnect', (
+  testWidgets('starts on entry; ready moves to filtered Chat automatically', (
     tester,
   ) async {
     await showScreen(tester);
@@ -55,13 +56,13 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Chưa có lane nào'), findsOneWidget);
-    expect(find.text('Lane mới'), findsOneWidget);
+    expect(find.text('Chưa có session nào'), findsOneWidget);
+    expect(
+      container.read(routerProvider).routeInformationProvider.value.uri.path,
+      '/chat',
+    );
+    expect(find.byKey(ValueKey('filter-${server.id}')), findsOneWidget);
     expect(find.text('Thử lại'), findsNothing);
-    await tester.tap(find.byTooltip('Ngắt kết nối'));
-    await tester.pumpAndSettle();
-    expect(manager.disconnectCalls, [server.id]);
-    expect(find.text('Chưa kết nối server.'), findsOneWidget);
   });
 
   for (final status in [
@@ -140,7 +141,10 @@ void main() {
       await showScreen(tester);
       expect(find.text(failure.message), findsOneWidget);
       if (failure.details != null) {
+        await tester.tap(find.text('Chi tiết'));
+        await tester.pumpAndSettle();
         expect(find.text(failure.details!), findsOneWidget);
+        expect(find.text('Sao chép'), findsOneWidget);
       }
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
       if (failure.code == ConnectionErrorCode.opencodeMissing) {
@@ -271,8 +275,7 @@ void main() {
           localPort: 12345,
         ),
       );
-      await showScreen(tester);
-      await tester.tap(find.byTooltip('Về danh sách server'));
+      await pumpTestApp(tester, container);
       await tester.pumpAndSettle();
       expect(manager.disconnectCalls, isEmpty);
       final dot = tester.widget<Icon>(

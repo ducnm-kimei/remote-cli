@@ -201,7 +201,10 @@ class LanesController extends Notifier<LaneState> {
             snapshot = apply(snapshot, event);
           }
           final beforeSnapshot = state;
-          state = snapshot.copyWith(reconnecting: state.reconnecting);
+          state = snapshot.copyWith(
+            hasSnapshot: true,
+            reconnecting: state.reconnecting,
+          );
           if (_hasSnapshot) {
             for (final event in reconnectSnapshotDiff(beforeSnapshot, state)) {
               _transitions.add(
@@ -322,7 +325,7 @@ class LanesController extends Notifier<LaneState> {
         OpencodeEvent(
           type: 'session.created',
           directory: directory,
-          properties: {'info': session.toJson()},
+          properties: {'sessionID': session.id, 'info': session.toJson()},
           receivedAt: DateTime.now().toUtc(),
         ),
       );

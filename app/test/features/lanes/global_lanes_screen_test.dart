@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
@@ -7,6 +8,7 @@ import 'package:remote_cli/core/opencode/todo.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
+import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
 
@@ -22,7 +24,12 @@ void main() {
   late FakeChatClient mac;
   late FakeChatClient vps;
 
-  Future<void> show(WidgetTester tester, {String location = '/chat'}) async {
+  Future<void> show(
+    WidgetTester tester, {
+    String location = '/chat',
+    bool emptyMacSessions = false,
+    bool singleWaitingMac = false,
+  }) async {
     mac = FakeChatClient()
       ..projectList = [
         OpencodeProject(id: 'backend', worktree: '/workspace/backend'),
@@ -54,6 +61,29 @@ void main() {
       }
       ..questions = [const PendingRequest(id: 'que_1', sessionId: 'question')]
       ..statuses = {'running': const OpencodeSessionStatus(type: 'busy')};
+    if (emptyMacSessions) {
+      mac.sessionLists = {
+        for (final project in mac.projectList) project.worktree: [],
+      };
+      mac.questions = [];
+      mac.statuses = {};
+    } else if (singleWaitingMac) {
+      mac.sessionLists = {
+        '/workspace/backend': [
+          const OpencodeSession(
+            id: 'question',
+            projectId: 'backend',
+            directory: '/workspace/backend',
+            title: 'Cần trả lời',
+          ),
+        ],
+        '/workspace/web': [],
+      };
+      mac.questions = [
+        const PendingRequest(id: 'que_1', sessionId: 'question'),
+      ];
+      mac.statuses = {};
+    }
     vps = FakeChatClient()
       ..projectList = [OpencodeProject(id: 'api', worktree: '/srv/api')]
       ..sessionLists = {
@@ -150,6 +180,53 @@ void main() {
       expect(find.text('Không tìm thấy session.'), findsOneWidget);
     },
   );
+
+  testWidgets('empty server creates a blank default session and focuses chat', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac', emptyMacSessions: true);
+    await tester.pumpAndSettle();
+
+    expect(mac.sessionPostRequests, [
+      (
+        method: 'POST',
+        path: '/session',
+        directory: '/workspace/backend',
+        title: null,
+      ),
+    ]);
+    expect(mac.prompts, isEmpty);
+    expect(
+      container.read(visibleLanesProvider('mac')).lanes,
+      contains('ses_created'),
+    );
+    expect(
+      container.read(routerProvider).routeInformationProvider.value.uri.path,
+      '/servers/mac/lanes/ses_created',
+    );
+    expect(find.byType(ChatScreen), findsOneWidget);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('chat-input')))
+          .focusNode!
+          .hasFocus,
+      isTrue,
+    );
+  });
+
+  testWidgets('one session waiting for the user opens directly', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac', singleWaitingMac: true);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ChatScreen), findsOneWidget);
+    expect(
+      container.read(routerProvider).routeInformationProvider.value.uri.path,
+      '/servers/mac/lanes/question',
+    );
+    expect(mac.creations, isEmpty);
+  });
 
   testWidgets(
     'rename and archive use PATCH; unsupported archive is hidden locally',

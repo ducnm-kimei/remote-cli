@@ -16,10 +16,14 @@ Future<void> main() async {
   final host = env['RC_SSH_HOST'];
   final username = env['RC_SSH_USER'];
   final keyPath = env['RC_SSH_KEY'];
+  final password = env['RC_SSH_PASSWORD'];
   final port = int.tryParse(env['RC_SSH_PORT'] ?? '22');
-  if (host == null || username == null || keyPath == null || port == null) {
+  if (host == null ||
+      username == null ||
+      (keyPath == null && (password == null || password.isEmpty)) ||
+      port == null) {
     stderr.writeln(
-      'Cần đặt RC_SSH_HOST, RC_SSH_PORT, RC_SSH_USER và RC_SSH_KEY (đường dẫn key).',
+      'Cần RC_SSH_HOST, RC_SSH_USER, RC_SSH_PORT và RC_SSH_KEY hoặc RC_SSH_PASSWORD.',
     );
     exitCode = 64;
     return;
@@ -32,39 +36,46 @@ Future<void> main() async {
   String? createdId;
   String? createdDirectory;
   final cancellation = ConnectionCancellation();
+  final total = Stopwatch()..start();
+  void step(String label) =>
+      stdout.writeln('[+${total.elapsedMilliseconds}ms] $label');
   try {
-    final secret = ServerSecret(privateKey: await File(keyPath).readAsString());
+    final passwordAuth = password != null && password.isNotEmpty;
+    final secret = passwordAuth
+        ? ServerSecret(password: password)
+        : ServerSecret(privateKey: await File(keyPath!).readAsString());
     final profile = ServerProfile(
       id: 'smoke',
       name: 'SSH smoke test',
       host: host,
       port: port,
       username: username,
-      authType: ServerAuthType.privateKey,
+      authType: passwordAuth
+          ? ServerAuthType.password
+          : ServerAuthType.privateKey,
       createdAt: DateTime.now().toUtc(),
     );
-    stdout.writeln('SSH → $username@$host:$port');
+    step('Bắt đầu SSH $username@$host:$port');
     ssh = await const DartSshConnector().connect(
       profile: profile,
       secret: secret,
       cancellation: cancellation,
       onVerifyHostKey: (key) async {
-        stdout.writeln('Host key ${key.keyType}: ${key.fingerprint}');
-        stdout.writeln('Chấp nhận host key (chỉ trong smoke test).');
+        step('Host key ${key.keyType}: ${key.fingerprint}');
+        step('Chấp nhận host key trong smoke test.');
         return true;
       },
     );
-    stdout.writeln('SSH đã xác thực.');
+    step('SSH đã xác thực.');
     opencode = await OpencodeConnection.open(
       ssh,
-      onStage: (stage) => stdout.writeln(switch (stage) {
-        BootstrapStage.locatingOpencode =>
-          'Tìm opencode → kiểm tra health server.',
+      onStage: (stage) => step(switch (stage) {
+        BootstrapStage.locatingOpencode => 'Tìm opencode và kiểm tra health.',
         BootstrapStage.startingServer => 'Khởi động opencode serve.',
-        BootstrapStage.openingTunnel => 'Mở tunnel → GET /global/health.',
+        BootstrapStage.openingTunnel => 'Mở tunnel và kiểm tra /global/health.',
       }),
     );
-    stdout.writeln(
+    step(
       'opencode ${opencode.version} — sẵn sàng qua tunnel 127.0.0.1:${opencode.localPort}',
     );
     final client = opencode.client;
@@ -73,9 +84,7 @@ Future<void> main() async {
     for (final project in projects) {
       sessionCount += (await client.sessions(project.worktree)).length;
     }
-    stdout.writeln(
-      'Snapshot: ${projects.length} project, $sessionCount session.',
-    );
+    step('Snapshot: ${projects.length} project, $sessionCount session.');
     if (projects.isEmpty) throw StateError('Không có project để chạy smoke.');
     // Use an existing project; prefer the configured checkout when it is known.
     final directory =
@@ -103,20 +112,20 @@ Future<void> main() async {
       }
     });
     await connected.future.timeout(const Duration(seconds: 10));
-    stdout.writeln('SSE: server.connected.');
+    step('SSE: server.connected.');
     final title = 'smoke-${DateTime.now().millisecondsSinceEpoch}';
     final created = await client.createSession(directory, title: title);
     createdId = created.id;
-    stdout.writeln('Đã tạo $title (${created.id}).');
+    step('Đã tạo $title (${created.id}).');
     if (createdEvents.contains(created.id) && !matchingCreated.isCompleted) {
       matchingCreated.complete();
     }
     await matchingCreated.future.timeout(const Duration(seconds: 10));
-    stdout.writeln('SSE: session.created khớp ${created.id}.');
+    step('SSE: session.created khớp ${created.id}.');
     await client.deleteSession(created.id, directory: directory);
     createdId = null;
-    stdout.writeln('Đã xoá session smoke.');
-    stdout.writeln('LANES SMOKE: OK');
+    step('Đã xoá session smoke.');
+    step('LANES SMOKE: OK');
   } catch (error) {
     stderr.writeln(
       error is ConnectionFailure

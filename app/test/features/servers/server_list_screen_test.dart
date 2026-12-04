@@ -1,6 +1,7 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/connection/connection_failure.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 import 'package:remote_cli/ui/widgets/status_dot.dart';
@@ -8,6 +9,7 @@ import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
+import 'package:remote_cli/router.dart';
 
 import '../../support/fake_secure_store.dart';
 import '../../support/fake_connection_manager.dart';
@@ -71,11 +73,49 @@ void main() {
     await tester.tap(find.text('Server thử nghiệm'));
     await tester.pumpAndSettle();
 
-    expect(
-      find.text('Kết nối với một máy ở tab Connect để xem session.'),
-      findsOneWidget,
-    );
+    expect(find.text('Chưa kết nối server.'), findsOneWidget);
     expect(manager.connectCalls, [testServer().id]);
+    manager.emit(
+      testServer().id,
+      const ServerConnection(status: ConnectionStatus.ready),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      container.read(routerProvider).routeInformationProvider.value.uri.path,
+      '/chat',
+    );
+    expect(find.byKey(ValueKey('filter-${testServer().id}')), findsOneWidget);
+  });
+
+  testWidgets('failed server row shows red short error and opens failed step', (
+    tester,
+  ) async {
+    await addServer();
+    await pumpTestApp(tester, container);
+    manager.emit(
+      testServer().id,
+      const ServerConnection(
+        status: ConnectionStatus.failed,
+        failedAt: ConnectionStatus.connecting,
+        error: ConnectionFailure(
+          ConnectionErrorCode.authenticationFailed,
+          'Sai tên người dùng hoặc mật khẩu SSH.',
+          step: ConnectionStep.ssh,
+          detail: 'SSHAuthFailError: All authentication methods failed',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final error = find.byKey(ValueKey('connection-error-${testServer().id}'));
+    final errorColor = CupertinoDynamicColor.resolve(
+      tester.widget<Text>(error).style!.color!,
+      tester.element(error),
+    );
+    expect(errorColor, IosColors.destructive.color);
+    await tester.tap(error);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('step-connecting')), findsOneWidget);
+    expect(find.text('Sai tên người dùng hoặc mật khẩu SSH.'), findsOneWidget);
   });
 
   testWidgets('swiping right opens the edit form', (tester) async {

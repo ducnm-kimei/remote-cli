@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -65,10 +64,8 @@ class DartSshConnector implements SshConnector {
             ? () => secret.password
             : null,
         onUserInfoRequest: profile.authType == ServerAuthType.password
-            ? (request) => passwordResponsesForUserInfo(
-                request,
-                secret.password,
-              )
+            ? (request) =>
+                  passwordResponsesForUserInfo(request, secret.password)
             : null,
         // The library's keepalive has no response deadline or failure threshold.
         keepAliveInterval: null,
@@ -133,6 +130,11 @@ class DartSshConnector implements SshConnector {
               error,
               step: ConnectionStep.ssh,
               address: '${profile.host}:${profile.port}',
+              knownSecrets: [
+                ?secret.password,
+                ?secret.privateKey,
+                ?secret.passphrase,
+              ],
             );
       final detail = failure.detail;
       final safeDetail = detail == null
@@ -147,7 +149,10 @@ class DartSshConnector implements SshConnector {
             ).text;
       throw ConnectionFailure(
         failure.code,
-        failure.message,
+        failure.code == ConnectionErrorCode.authenticationFailed &&
+                profile.authType == ServerAuthType.privateKey
+            ? 'SSH từ chối private key. Kiểm tra tên người dùng và public key trên server.'
+            : failure.message,
         step: failure.step ?? ConnectionStep.ssh,
         detail: safeDetail,
       );

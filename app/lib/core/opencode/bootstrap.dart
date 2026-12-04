@@ -243,27 +243,32 @@ exit 1
         ConnectionErrorCode.serverStartFailed,
         'Không khởi động được server opencode.',
         step: ConnectionStep.startServer,
-        detail: _lastLines('$commandDetail\n${logTail ?? ''}', 20),
+        detail: _lastLines('$commandDetail\n$logTail', 20),
       );
     }
     throw ConnectionFailure(
       ConnectionErrorCode.opencodeUnhealthy,
       'opencode không phản hồi.',
       step: ConnectionStep.health,
-      detail: _lastLines('$commandDetail\n$healthDetail\n${logTail ?? ''}', 20),
+      detail: _lastLines('$commandDetail\n$healthDetail\n$logTail', 20),
     );
   }
 
   Future<String> locateBinary() async {
     final diagnostics = <String>[];
     final login = await executor.exec(loginLookup);
-    diagnostics.add(_commandDiagnostic('command -v opencode (login shell)', login));
+    diagnostics.add(
+      _commandDiagnostic('command -v opencode (login shell)', login),
+    );
     final loginPath = _absolutePath(login.stdout);
     if (loginPath != null && await _isExecutable(loginPath)) return loginPath;
 
     final interactive = await executor.exec(interactiveLookup);
     diagnostics.add(
-      _commandDiagnostic('command -v opencode (interactive shell)', interactive),
+      _commandDiagnostic(
+        'command -v opencode (interactive shell)',
+        interactive,
+      ),
     );
     final marked = RegExp(
       r'__RC_BEGIN__(.*?)__RC_END__',

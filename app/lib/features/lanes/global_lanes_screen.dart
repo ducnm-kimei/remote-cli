@@ -70,6 +70,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   bool _editing = false;
   bool _showArchived = false;
   final Set<String> _selected = {};
+  final Set<String> _autoOpenedServers = {};
 
   @override
   void initState() {
@@ -130,6 +131,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final selectedFilter = servers.any((server) => server.profile.id == _filter)
         ? _filter
         : null;
+    if (selectedFilter != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_autoOpenServer(selectedFilter));
+      });
+    }
     final query = _search.text.trim().toLowerCase();
     final entries =
         <_SessionEntry>[
@@ -674,7 +680,98 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   );
 
   Future<void> _open(_SessionEntry entry) async {
+    unawaited(
+      ref
+          .read(recentProjectProvider.notifier)
+          .remember(entry.server.profile.id, entry.lane.directory)
+          .catchError((Object _) {}),
+    );
     openSession(context, ref, entry.key);
+  }
+
+  Future<void> _autoOpenServer(String serverId) async {
+    if (!mounted || _autoOpenedServers.contains(serverId)) return;
+    final connection = ref.read(connectionManagerProvider)[serverId];
+    final laneState = ref.read(visibleLanesProvider(serverId));
+    if (connection?.status != ConnectionStatus.ready ||
+        !laneState.hasSnapshot ||
+        laneState.isLoading) {
+      return;
+    }
+    _autoOpenedServers.add(serverId);
+    try {
+      final preferences = await ref.read(sessionPreferencesProvider.future);
+      if (!mounted) return;
+      final sessions = laneState.lanes.values
+          .where(
+            (lane) =>
+                !laneState.childSessionIds.contains(lane.id) &&
+                lane.archivedAt == null &&
+                !preferences.flags((
+                  serverId: serverId,
+                  sessionId: lane.id,
+                )).archived,
+          )
+          .toList();
+      if (sessions.isEmpty) {
+        final recent = await ref.read(recentProjectProvider.future);
+        var directory =
+            recent[serverId] ?? laneState.projects.firstOrNull?.worktree;
+        if (directory == null || directory.isEmpty) {
+          final ssh = ref
+              .read(connectionManagerProvider.notifier)
+              .sshFor(serverId);
+          if (ssh != null) {
+            final home = await ssh.exec(r'printf %s "$HOME"');
+            if (home.exitCode == 0 && home.stdout.trim().startsWith('/')) {
+              directory = home.stdout.trim();
+            }
+          }
+        }
+        if (directory == null || directory.isEmpty) {
+          _showAutoOpenError('Không xác định được thư mục để tạo session.');
+          return;
+        }
+        final session = await ref
+            .read(lanesControllerProvider(serverId).notifier)
+            .createLane(directory);
+        await ref
+            .read(recentProjectProvider.notifier)
+            .remember(serverId, directory);
+        if (mounted) {
+          openSession(context, ref, (
+            serverId: serverId,
+            sessionId: session.id,
+          ), focusInput: true);
+        }
+        return;
+      }
+      final waitingOrRunning = sessions
+          .where(
+            (lane) => lane.status == LaneStatus.busy || lane.needsAttention,
+          )
+          .toList();
+      if (waitingOrRunning.length == 1 && mounted) {
+        unawaited(
+          ref
+              .read(recentProjectProvider.notifier)
+              .remember(serverId, waitingOrRunning.single.directory)
+              .catchError((Object _) {}),
+        );
+        openSession(context, ref, (
+          serverId: serverId,
+          sessionId: waitingOrRunning.single.id,
+        ));
+      }
+    } catch (_) {
+      _showAutoOpenError('Không thể mở session tự động. Hãy thử lại từ Chat.');
+    }
+  }
+
+  void _showAutoOpenError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _actions(_SessionEntry entry) async {
@@ -873,6 +970,17 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               _NewSessionSheet(serverProfiles: ready, initialServerId: _filter),
         );
     if (created == null || !mounted) return;
+    final lane = ref
+        .read(visibleLanesProvider(created.serverId))
+        .lanes[created.sessionId];
+    if (lane != null) {
+      unawaited(
+        ref
+            .read(recentProjectProvider.notifier)
+            .remember(created.serverId, lane.directory)
+            .catchError((Object _) {}),
+      );
+    }
     openSession(context, ref, created);
   }
 

@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
+
+import '../../features/onboarding/onboarding_logic.dart';
 
 enum ConnectionErrorCode {
   authenticationFailed,
@@ -20,7 +23,14 @@ enum ConnectionErrorCode {
   unknown,
 }
 
-enum ConnectionStep { ssh, hostKey, locateOpencode, startServer, tunnel, health }
+enum ConnectionStep {
+  ssh,
+  hostKey,
+  locateOpencode,
+  startServer,
+  tunnel,
+  health,
+}
 
 class ConnectionFailure implements Exception {
   const ConnectionFailure(
@@ -46,8 +56,20 @@ ConnectionFailure classifyConnectionError(
   Object error, {
   required ConnectionStep step,
   String? address,
+  Iterable<String> knownSecrets = const [],
 }) {
-  final detail = '${error.runtimeType}: $error';
+  String? redact(String? value) => value == null
+      ? null
+      : SecretMasker.mask(value, knownSecrets: knownSecrets).text;
+  if (error is ConnectionFailure) {
+    return ConnectionFailure(
+      error.code,
+      error.message,
+      step: error.step ?? step,
+      detail: redact(error.detail),
+    );
+  }
+  final detail = redact('${error.runtimeType}: $error')!;
   if (error is SSHAuthFailError) {
     return ConnectionFailure(
       ConnectionErrorCode.authenticationFailed,
@@ -66,7 +88,8 @@ ConnectionFailure classifyConnectionError(
   }
   if (error is SocketException) {
     final message = error.message.toLowerCase();
-    final dnsFailure = message.contains('failed host lookup') ||
+    final dnsFailure =
+        message.contains('failed host lookup') ||
         message.contains('nodename nor servname') ||
         message.contains('no address associated with hostname');
     return ConnectionFailure(

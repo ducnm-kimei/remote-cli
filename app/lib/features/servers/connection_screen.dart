@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -8,7 +9,6 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/connection/connection_failure.dart';
 import '../../core/ssh/host_key_policy.dart';
-import '../lanes/lanes_screen.dart';
 import 'server_repository.dart';
 
 class ConnectionScreen extends ConsumerStatefulWidget {
@@ -16,10 +16,14 @@ class ConnectionScreen extends ConsumerStatefulWidget {
     super.key,
     required this.serverId,
     this.selectedSessionId,
+    this.autoLeaveOnReady = true,
+    this.autoFocusInput = false,
   });
 
   final String serverId;
   final String? selectedSessionId;
+  final bool autoLeaveOnReady;
+  final bool autoFocusInput;
 
   @override
   ConsumerState<ConnectionScreen> createState() => _ConnectionScreenState();
@@ -38,12 +42,27 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
         unawaited(
           ref.read(connectionManagerProvider.notifier).connect(widget.serverId),
         );
+      } else if (connection.status == ConnectionStatus.ready &&
+          widget.autoLeaveOnReady) {
+        _leaveForChat();
       }
     });
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(
+      connectionManagerProvider.select(
+        (connections) => connections[widget.serverId]?.status,
+      ),
+      (_, status) {
+        if (status == ConnectionStatus.ready && widget.autoLeaveOnReady) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _leaveForChat();
+          });
+        }
+      },
+    );
     final connection = ref.watch(
       connectionManagerProvider.select(
         (connections) =>
@@ -62,12 +81,9 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
       });
     }
 
-    if (connection.status == ConnectionStatus.ready ||
-        connection.status == ConnectionStatus.reconnecting) {
-      return LanesScreen(
-        serverId: widget.serverId,
-        selectedSessionId: widget.selectedSessionId,
-      );
+    if (connection.status == ConnectionStatus.ready &&
+        widget.autoLeaveOnReady) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
     return Scaffold(
@@ -125,10 +141,40 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                       color: Theme.of(context).colorScheme.error,
                     ),
                   ),
-                  if (error.details?.isNotEmpty == true) ...[
-                    const SizedBox(height: 12),
-                    SelectableText(error.details!),
-                  ],
+                  const SizedBox(height: 8),
+                  ExpansionTile(
+                    key: const ValueKey('connection-error-details'),
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('Chi tiết'),
+                    children: [
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: SelectableText(
+                          error.detail?.isNotEmpty == true
+                              ? error.detail!
+                              : '${error.code.name}: ${error.message}',
+                          key: const ValueKey('connection-error-detail-text'),
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(fontFamily: 'monospace'),
+                        ),
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          key: const ValueKey('copy-connection-error-detail'),
+                          onPressed: () => Clipboard.setData(
+                            ClipboardData(
+                              text: error.detail?.isNotEmpty == true
+                                  ? error.detail!
+                                  : '${error.code.name}: ${error.message}',
+                            ),
+                          ),
+                          icon: const Icon(Icons.copy),
+                          label: const Text('Sao chép'),
+                        ),
+                      ),
+                    ],
+                  ),
                 ],
                 if (connection.error?.code ==
                         ConnectionErrorCode.opencodeMissing ||
@@ -227,6 +273,20 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
         ),
       ),
     );
+  }
+
+  void _leaveForChat() {
+    if (!mounted) return;
+    final server = Uri.encodeComponent(widget.serverId);
+    final selected = widget.selectedSessionId;
+    if (selected == null) {
+      context.go('/chat?serverId=$server');
+    } else {
+      context.go(
+        '/chat/session/$server/${Uri.encodeComponent(selected)}'
+        '${widget.autoFocusInput ? '?focus=1' : ''}',
+      );
+    }
   }
 
   Future<void> _installOpencode() async {

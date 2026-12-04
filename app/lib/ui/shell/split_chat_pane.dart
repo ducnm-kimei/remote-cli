@@ -48,6 +48,7 @@ class SplitChatPane extends ConsumerWidget {
       key: ValueKey('split-chat-${selected.serverId}/${selected.sessionId}'),
       serverId: selected.serverId,
       lane: lane,
+      autoFocusInput: ref.watch(autoFocusSessionProvider) == selected,
       onBack: () => ref.read(selectedSessionProvider.notifier).select(null),
     );
   }

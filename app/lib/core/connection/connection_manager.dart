@@ -296,13 +296,13 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     } on ConnectionCancelled {
       await attempt.close();
     } catch (error) {
-        final failure = error is ConnectionFailure
-            ? error
-            : classifyConnectionError(
-                error,
-                step: _stepForStatus(state[serverId]?.status) ??
-                    ConnectionStep.ssh,
-              );
+      final failure = error is ConnectionFailure
+          ? error
+          : classifyConnectionError(
+              error,
+              step:
+                  _stepForStatus(state[serverId]?.status) ?? ConnectionStep.ssh,
+            );
       if (_isCurrent(serverId, attempt)) {
         final safeFailure = _safeFailure(
           failure,
@@ -803,14 +803,36 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     );
   }
 
-  String _redact(String value, ServerSecret? secret) => SecretMasker.mask(
-    value,
-    knownSecrets: [
+  String _redact(String value, ServerSecret? secret) {
+    final fingerprints = <String>[];
+    final knownSecrets = [
       ?secret?.password,
       ?secret?.privateKey,
       ?secret?.passphrase,
-    ],
-  ).text;
+    ];
+    final protected = value.replaceAllMapped(
+      RegExp(r'SHA256:[A-Za-z0-9+/]{43}=?'),
+      (match) {
+        final fingerprint = match.group(0)!;
+        if (knownSecrets.contains(fingerprint)) return fingerprint;
+        var slot = fingerprints.indexOf(fingerprint);
+        if (slot < 0) {
+          slot = fingerprints.length;
+          fingerprints.add(fingerprint);
+        }
+        return '~PUB$slot~';
+      },
+    );
+    final masked = SecretMasker.mask(protected, knownSecrets: knownSecrets);
+    var result = masked.text;
+    for (final placeholder in masked.secrets.keys) {
+      result = result.replaceAll(placeholder, '[đã ẩn]');
+    }
+    for (var index = 0; index < fingerprints.length; index++) {
+      result = result.replaceAll('~PUB$index~', fingerprints[index]);
+    }
+    return result;
+  }
 
   void _recordStepChange(
     String serverId,
@@ -841,7 +863,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     final step = attempt.activeStep;
     if (step == null) return;
     final elapsed = attempt.stepWatch?.elapsedMilliseconds ?? 0;
-    final safeDetail = detail == null ? '' : ' detail="${_redact(detail, attempt.secret)}"';
+    final safeDetail = detail == null
+        ? ''
+        : ' detail="${_redact(detail, attempt.secret).replaceAll('\n', r'\n').replaceAll('"', r'\"')}"';
     developer.log(
       'event=$outcome step=${step.name} server=$serverId elapsedMs=$elapsed$safeDetail',
       name: 'rc.connect',
@@ -851,25 +875,30 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     attempt.stepWatch = null;
   }
 
-  static ConnectionStep? _stepForStatus(ConnectionStatus? status) => switch (status) {
-    ConnectionStatus.connecting || ConnectionStatus.reconnecting =>
-      ConnectionStep.ssh,
-    ConnectionStatus.verifyingHostKey => ConnectionStep.hostKey,
-    ConnectionStatus.locatingOpencode => ConnectionStep.locateOpencode,
-    ConnectionStatus.startingServer => ConnectionStep.startServer,
-    ConnectionStatus.openingTunnel => ConnectionStep.tunnel,
-    ConnectionStatus.idle || ConnectionStatus.ready || ConnectionStatus.failed || null =>
-      null,
-  };
+  static ConnectionStep? _stepForStatus(ConnectionStatus? status) =>
+      switch (status) {
+        ConnectionStatus.connecting ||
+        ConnectionStatus.reconnecting => ConnectionStep.ssh,
+        ConnectionStatus.verifyingHostKey => ConnectionStep.hostKey,
+        ConnectionStatus.locatingOpencode => ConnectionStep.locateOpencode,
+        ConnectionStatus.startingServer => ConnectionStep.startServer,
+        ConnectionStatus.openingTunnel => ConnectionStep.tunnel,
+        ConnectionStatus.idle ||
+        ConnectionStatus.ready ||
+        ConnectionStatus.failed ||
+        null => null,
+      };
 
-  static ConnectionStatus? _statusForStep(ConnectionStep? step) => switch (step) {
-    ConnectionStep.ssh => ConnectionStatus.connecting,
-    ConnectionStep.hostKey => ConnectionStatus.verifyingHostKey,
-    ConnectionStep.locateOpencode => ConnectionStatus.locatingOpencode,
-    ConnectionStep.startServer => ConnectionStatus.startingServer,
-    ConnectionStep.tunnel || ConnectionStep.health => ConnectionStatus.openingTunnel,
-    null => null,
-  };
+  static ConnectionStatus? _statusForStep(ConnectionStep? step) =>
+      switch (step) {
+        ConnectionStep.ssh => ConnectionStatus.connecting,
+        ConnectionStep.hostKey => ConnectionStatus.verifyingHostKey,
+        ConnectionStep.locateOpencode => ConnectionStatus.locatingOpencode,
+        ConnectionStep.startServer => ConnectionStatus.startingServer,
+        ConnectionStep.tunnel ||
+        ConnectionStep.health => ConnectionStatus.openingTunnel,
+        null => null,
+      };
 }
 
 class _ConnectionAttempt {

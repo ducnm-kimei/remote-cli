@@ -9,6 +9,8 @@ import 'features/settings/settings_screen.dart';
 import 'features/servers/provider_profiles_screen.dart';
 import 'features/onboarding/model_provider_screen.dart';
 import 'features/lanes/global_lanes_screen.dart';
+import 'features/lanes/lanes_screen.dart';
+import 'core/connection/connection_manager.dart';
 import 'features/usage/usage_screen.dart';
 import 'ui/shell/app_shell.dart';
 import 'ui/shell/session_selection.dart';
@@ -45,6 +47,9 @@ final routerProvider = Provider<GoRouter>((ref) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (ref.mounted) {
               ref.read(selectedSessionProvider.notifier).select(selection);
+              if (uri.queryParameters['focus'] == '1') {
+                ref.read(autoFocusSessionProvider.notifier).request(selection);
+              }
             }
           });
           return '/chat';
@@ -132,6 +137,8 @@ final routerProvider = Provider<GoRouter>((ref) {
                         ),
                         serverId: state.pathParameters['serverId']!,
                         selectedSessionId: state.pathParameters['sessionId'],
+                        autoFocusInput:
+                            state.uri.queryParameters['focus'] == '1',
                       ),
                     ),
                   ),
@@ -148,6 +155,8 @@ final routerProvider = Provider<GoRouter>((ref) {
                       : ConnectionScreen(
                           key: ValueKey(state.pathParameters['id']),
                           serverId: state.pathParameters['id']!,
+                          autoLeaveOnReady:
+                              state.uri.queryParameters['details'] != '1',
                         ),
                 ),
                 routes: [
@@ -162,6 +171,8 @@ final routerProvider = Provider<GoRouter>((ref) {
                         ),
                         serverId: state.pathParameters['id']!,
                         selectedSessionId: state.pathParameters['sessionId'],
+                        autoFocusInput:
+                            state.uri.queryParameters['focus'] == '1',
                       ),
                     ),
                   ),
@@ -203,9 +214,11 @@ class _SessionRoute extends ConsumerWidget {
     super.key,
     required this.serverId,
     this.selectedSessionId,
+    this.autoFocusInput = false,
   });
   final String serverId;
   final String? selectedSessionId;
+  final bool autoFocusInput;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -220,9 +233,23 @@ class _SessionRoute extends ConsumerWidget {
       });
       return const SizedBox.shrink();
     }
+    final status = ref.watch(
+      connectionManagerProvider.select(
+        (connections) => connections[serverId]?.status,
+      ),
+    );
+    if (status == ConnectionStatus.ready ||
+        status == ConnectionStatus.reconnecting) {
+      return LanesScreen(
+        serverId: serverId,
+        selectedSessionId: selectedSessionId,
+        autoFocusInput: autoFocusInput,
+      );
+    }
     return ConnectionScreen(
       serverId: serverId,
       selectedSessionId: selectedSessionId,
+      autoFocusInput: autoFocusInput,
     );
   }
 }
