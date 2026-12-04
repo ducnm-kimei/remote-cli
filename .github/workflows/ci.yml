@@ -15,6 +15,8 @@ jobs:
         if: steps.app.outputs.flutter == 'true'
         with:
           channel: stable
+          # Keep in sync with the local toolchain (`flutter --version`).
+          flutter-version: 3.47.5
           cache: true
       - name: Verify
         run: scripts/verify.sh .
