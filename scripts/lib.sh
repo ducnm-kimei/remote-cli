@@ -81,6 +81,11 @@ run_opencode() {
   done
   grep -m1 -o '"sessionID":"[^"]*"' "$out" | cut -d'"' -f4 | head -n1 >"$rd/session.tmp" || true
   if [[ -s "$rd/session.tmp" ]]; then mv "$rd/session.tmp" "$rd/session"; else rm -f "$rd/session.tmp"; fi
+  # Attached runs keep going on the shared server after the client is killed: abort them.
+  if [[ " ${args[*]} " == *" --attach "* ]] && grep -q "^timeout sau" "$rd/run-$n.stderr" 2>/dev/null && [[ -s "$rd/session" ]]; then
+    curl -fsS -m 10 -X POST "$OC_ATTACH/session/$(cat "$rd/session")/abort" >/dev/null 2>&1 \
+      && log "đã dừng session trên server chung sau timeout" || true
+  fi
   # The provider caps one conversation at 100 model turns: continue in a fresh session.
   # Only an error event counts: the phrase may also appear in code the agent read.
   local cap_hit=0
