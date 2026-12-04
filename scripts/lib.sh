@@ -75,7 +75,7 @@ run_opencode() {
   # The provider caps one conversation at 100 model turns: continue in a fresh session.
   if grep -q 'model turns' "$out" && [[ "${OC_CONTINUATION:-0}" -lt 3 ]]; then
     log "session chạm giới hạn 100 lượt của provider — tóm tắt rồi mở session mới để làm tiếp"
-    local old_session; old_session="$(grep -m1 -o '"sessionID":"[^"]*"' "$out" | cut -d'"' -f4)"
+    local old_session; old_session="$(grep -m1 -o '"sessionID":"[^"]*"' "$out" | cut -d'"' -f4 | head -n1)"
     local handoff="$rd/handoff-$n.md"
     if [[ -n "$old_session" ]] && python3 "$ROOT/scripts/oc-handoff.py" "$old_session" "$wt" "$handoff" "$OC_MODEL"; then
       log "đã tóm tắt session $old_session (${handoff#"$ROOT"/})"
@@ -91,13 +91,15 @@ run_opencode() {
       echo '```'; git -C "$wt" log --oneline origin/main..HEAD; git -C "$wt" status --short | head -60; echo '```'
       echo
       echo "### Yêu cầu đang làm"
-      cat "$msg"
-      if [[ "$msg" != "$rd/prompt.md" && -f "$rd/prompt.md" ]]; then
+      # A continuation's request is the original one, not the previous continuation file
+      # (otherwise each hand-off nests the last one and the prompt keeps growing).
+      cat "${OC_ORIG_MSG:-$msg}"
+      if [[ "${OC_ORIG_MSG:-$msg}" != "$rd/prompt.md" && -f "$rd/prompt.md" ]]; then
         echo; echo "### Đặc tả gốc của task"; cat "$rd/prompt.md"
       fi
     } >"$rd/continue-$n.md"
     rm -f "$rd/session"
-    OC_CONTINUATION=$(( ${OC_CONTINUATION:-0} + 1 )) run_opencode "$id" "$rd/continue-$n.md"
+    OC_ORIG_MSG="${OC_ORIG_MSG:-$msg}" OC_CONTINUATION=$(( ${OC_CONTINUATION:-0} + 1 )) run_opencode "$id" "$rd/continue-$n.md"
     return $?
   fi
   # Transient provider failures (upstream 5xx, overload, rate limit): resume the
