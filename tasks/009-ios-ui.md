@@ -56,6 +56,20 @@ Làm lại giao diện toàn app theo bản thiết kế iOS người dùng đã
 - Biểu đồ cột token theo ngày (tự vẽ bằng widget, không thêm thư viện), cột lớn nhất tô màu nhấn; có `Semantics` mô tả.
 - Danh sách **Theo máy** và **Theo model**. Chi phí: dùng `cost` của opencode; model có `cost = 0` mà không phải model miễn phí (vd. provider custom như xingchi) → hiện "—" kèm nút "Nhập giá" (giá input/output/cache theo 1M token, lưu theo provider/model trong app) rồi ước tính từ token.
 
+### 1e. Agent tự cập nhật tiến độ từng bước (yêu cầu người dùng 2026-12-04)
+Người dùng không phải hỏi "tới đâu rồi": khi agent chuyển sang bước mới, app tự hiện và báo.
+- **Nguồn dữ liệu** (đã kiểm trên opencode 1.19.6): SSE `todo.updated` `{sessionID, todos:[{content, status: pending|in_progress|completed|cancelled, priority}]}`; trạng thái ban đầu `GET /session/{id}/todo`. Bước hiện tại = todo `in_progress` đầu tiên; tiến độ = completed / (tổng − cancelled).
+- **Nhắc agent lập danh sách bước**: Cài đặt "Agent báo tiến độ từng bước" (mặc định bật) → mỗi tin gửi qua `prompt_async` kèm `system`: "Với yêu cầu có từ 2 bước trở lên: dùng todowrite lập danh sách bước ngắn gọn bằng tiếng Việt ngay từ đầu, đánh dấu in_progress trước khi bắt đầu mỗi bước và completed ngay khi xong." Xác minh trường `system` hoạt động với `prompt_async` (đã dùng được với `POST /session/{id}/message`).
+- **Trong chat**: thẻ "Tiến độ" ghim dưới thanh tiêu đề: `Bước 3/7 · Viết test` + thanh tiến độ mảnh; chạm → mở checklist đầy đủ (✓ xong, ● đang làm, ○ chờ, gạch ngang = huỷ). Mỗi lần đổi bước chèn một dòng hệ thống gọn vào dòng thời gian: "✓ Xong: Viết model · ▶ Bước 3/7: Viết test" (không phải bong bóng chat). Khi agent không dùng todo: thẻ hiện hoạt động hiện tại từ tool đang chạy ("Đang chạy: npm test", "Đang sửa: src/auth.ts"), không chèn dòng.
+- **Danh sách lane / tab Chat**: lane đang chạy hiện `3/7 · Viết test` thay cho "Đang chạy".
+- **Thông báo** — kiểu mới `progress`, mặc định bật, tắt được trong Cài đặt (cùng nhóm, theo server):
+  - Chỉ khi app nền / không mở lane đó. Phát khi có bước mới `in_progress` hoặc khi hoàn thành bước.
+  - **Một thông báo cập nhật tại chỗ cho mỗi lane** (cùng identifier/thread, thay nội dung, **không âm thanh**) — không chồng nhiều thông báo: "▶ <lane> · Bước 3/7: Viết test" + dòng phụ "✓ Xong: Viết model".
+  - Gộp: nhiều thay đổi trong 5 giây → một lần cập nhật. Bước cuối xong → thông báo này được thay bằng thông báo ✅ "xong" thường (có âm thanh) — không báo trùng.
+  - Không áp dụng cho session tạm (task 011) và session con.
+- **Test**: unit tính bước/tiến độ (có huỷ, rỗng, nhiều in_progress), gộp 5s, thay thế thông báo cùng lane, xong cuối → chỉ 1 thông báo ✅; widget thẻ tiến độ + checklist + dòng hệ thống; smoke thật: gửi yêu cầu 3 bước nhỏ không sửa file → in chuỗi `todo.updated` nhận được và các dòng tiến độ tương ứng.
+- Ảnh chụp: thêm `13-progress.png` (chat có thẻ tiến độ mở checklist).
+
 ### 2. Từng màn hình — theo đúng bản thiết kế
 - **Servers**: nhóm "Đang kết nối" / "Chưa kết nối"; mỗi dòng icon server, chấm trạng thái, `user@host · opencode <ver>`, nhãn "N cần bạn" (từ task 007); dòng đang kết nối lại hiện chữ cam "Đang kết nối lại… lần N · thử lại sau Xs"; ô tìm kiếm lọc server/lane; thẻ gợi ý "Nhận thông báo khi khoá máy" khi công tắc chạy nền đang tắt (ẩn được, nhớ lựa chọn); nhóm "Model & provider". Vuốt dòng để Sửa/Xoá (thay cho nút ⋯).
 - **Tab Chat**: như mục 1c và `Lanes.dc.html`; lane đang chạy hiện việc đang làm + nhãn `ctx N%` (task 011); lane đã chuyển hiện "tiếp nối từ lane trước"; thẻ "Đang dùng model miễn phí" (task 010) hiện ở đầu tab khi máy đang chọn chỉ có model miễn phí.
