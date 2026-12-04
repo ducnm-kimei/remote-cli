@@ -114,9 +114,23 @@ PY
 }
 
 # verify_and_commit <id> <message>
+# opencode sometimes writes to the main checkout by absolute path instead of
+# its worktree. Parallel tasks make the owner ambiguous, so stop and report.
+main_checkout_dirty() {
+  local dirty
+  dirty="$(git -C "$ROOT" status --porcelain --untracked-files=all -- app server tools)"
+  [[ -z "$dirty" ]] && return 1
+  log "LỖI: checkout chính bị sửa (opencode ghi nhầm ngoài worktree):"
+  printf '%s\n' "$dirty" >&2
+  return 0
+}
+
 verify_and_commit() {
   local id="$1" msg="$2" wt rd vrc=0
   wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"
+  if main_checkout_dirty; then
+    echo fail >"$rd/verify.status"; echo "main checkout dirty" >"$rd/verify.log"; return 1
+  fi
   log "verify task $id"
   "$ROOT/scripts/verify.sh" "$wt" >"$rd/verify.log" 2>&1 || vrc=$?
   if [[ $vrc -eq 0 ]]; then echo ok >"$rd/verify.status"; else echo fail >"$rd/verify.status"; fi

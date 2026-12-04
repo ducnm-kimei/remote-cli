@@ -6,7 +6,7 @@ Bối cảnh đầy đủ: `PLAN.md`. Quy trình: `WORKFLOW.md`.
 ## Luật bắt buộc
 
 1. Chỉ làm đúng task được giao trong prompt. Chỉ sửa file thuộc "Phạm vi" của task.
-2. Bạn đang ở trong một git worktree riêng. **Không** chạy `git push`, `git checkout` sang nhánh khác, `git reset --hard`, `gh pr …`, hay sửa file ngoài thư mục hiện tại.
+2. Bạn đang ở trong một git worktree riêng. **Không** chạy `git push`, `git checkout` sang nhánh khác, `git reset --hard`, `gh pr …`, hay đọc/sửa file ngoài thư mục hiện tại (kể cả bằng đường dẫn tuyệt đối tới checkout chính của repo).
 3. **Không commit** — script điều phối sẽ commit.
 4. Trước khi kết thúc, chạy `scripts/verify.sh` và sửa cho đến khi xanh. Nếu không thể xanh, ghi rõ lý do.
 5. Không đưa secret (API key, private key, mật khẩu) vào code, test hay log.

@@ -25,6 +25,7 @@ fi
 cat >"$rd/prompt.md" <<MSG
 Bạn là agent thực thi. Đọc AGENTS.md và PLAN.md trong thư mục hiện tại trước, rồi thực hiện task dưới đây.
 Làm hết task trong một lượt, không hỏi lại; nếu có điểm chưa rõ, chọn phương án hợp lý nhất và ghi vào báo cáo.
+**Thư mục làm việc DUY NHẤT: \`$wt\`.** Mọi đường dẫn file (đọc/sửa/tạo, lệnh bash) phải nằm trong thư mục này — dùng đường dẫn tương đối hoặc tuyệt đối bắt đầu bằng \`$wt/\`. **Tuyệt đối không** đọc/sửa \`$ROOT/app\` hay bất kỳ checkout nào khác: đó là nhánh main, sửa ở đó sẽ bị huỷ.
 
 $(cat "$spec")
 MSG
