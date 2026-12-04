@@ -53,20 +53,27 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
 final chatControllerProvider = NotifierProvider.autoDispose
     .family<ChatController, ChatState, ChatKey>(ChatController.new);
 
+class _HistoryOperation {
+  final completion = Completer<void>();
+  final events = <OpencodeEvent>[];
+  Future<void> get done => completion.future;
+}
+
 class ChatController extends Notifier<ChatState> {
   ChatController(this.key);
   final ChatKey key;
   OpencodeClient? _client;
   String _directory = '';
   int _generation = 0;
-  Future<void>? _refreshing;
-  List<OpencodeEvent>? _buffer;
+  _HistoryOperation? _refreshing;
+  Completer<void>? _olderPending;
   bool _refreshAgain = false;
   bool _preparingSend = false;
   bool _historyInitialized = false;
   int _historyLimit = 100;
   final _seenCursors = <String>{};
   final _failures = <String, OpencodeRequestFailure>{};
+  final _unanchoredMessages = <String>{};
   Future<void>? _optionsLoading;
   bool _optionsReady = false;
 
@@ -85,11 +92,12 @@ class ChatController extends Notifier<ChatState> {
         _directory = directory;
         _generation++;
         _refreshing = null;
-        _buffer = null;
+        _olderPending = null;
         _historyInitialized = false;
         _historyLimit = 100;
         _seenCursors.clear();
         _failures.clear();
+        _unanchoredMessages.clear();
         _optionsReady = false;
         _optionsLoading = null;
         scheduleMicrotask(() {
@@ -117,7 +125,7 @@ class ChatController extends Notifier<ChatState> {
     _client = client;
     _generation++;
     _refreshing = null;
-    _buffer = null;
+    _olderPending = null;
     _refreshAgain = false;
     _optionsReady = false;
     _optionsLoading = null;
@@ -177,14 +185,13 @@ class ChatController extends Notifier<ChatState> {
       }
     } else if (event.sessionID == key.sessionId) {
       final wasBusy = state.busy;
-      _buffer?.add(event);
+      _refreshing?.events.add(event);
       state = apply(state, event);
       if (event.type == 'message.updated') {
         final info = MessageInfo.fromJson(jsonObject(event.properties['info']));
         _trace('message.confirmed', messageId: info.id, model: info.model);
       } else if (event.type == 'session.error') {
-        final data = jsonObject(jsonObject(event.properties['error'])['data']);
-        final status = data['statusCode'];
+        final status = opencodeErrorStatus(event.properties['error']);
         _trace(
           providerUnauthorized(event.properties['error'])
               ? 'model.unauthorized'
@@ -195,7 +202,7 @@ class ChatController extends Notifier<ChatState> {
             endpoint: 'SSE session.error',
             kind: 'model',
             attempts: 1,
-            statusCode: status is int ? status : null,
+            statusCode: status,
           ),
         );
       }
@@ -214,85 +221,177 @@ class ChatController extends Notifier<ChatState> {
   }
 
   Future<void> refresh() {
-    if (_refreshing != null) return _refreshing!;
+    if (_refreshing case final operation?) return operation.done;
     final client = _client;
     if (client == null || _directory.isEmpty) return Future.value();
     final generation = _generation;
     final before = state;
-    final buffer = <OpencodeEvent>[];
-    _buffer = buffer;
     final directory = _directory;
-    state = state.copyWith(loading: true);
-    final operation = (() async {
-      try {
-        // Commit each endpoint independently, even while others are retrying.
-        // A failure retains that endpoint's previous state and all live events.
-        await Future.wait([
-          _readPart(
-            client,
-            generation,
-            _messageEndpoint,
-            () => client.messagePage(key.sessionId, directory: directory),
-            (page) => _applyPage(page, before, buffer, older: false),
-            onFailure: () => state = state.copyWith(loading: false),
-          ),
-          _readPart(
-            client,
-            generation,
-            'GET /permission',
-            () => client.permissionRequests(directory: directory),
-            (requests) => _applyRequests<PermissionRequest>(requests, buffer),
-          ),
-          _readPart(
-            client,
-            generation,
-            'GET /question',
-            () => client.questionRequests(directory: directory),
-            (requests) => _applyRequests<QuestionRequest>(requests, buffer),
-          ),
-          _readPart(
-            client,
-            generation,
-            'GET /session/status',
-            () => client.sessionStatus(directory: directory),
-            (statuses) {
-              final status = statuses[key.sessionId];
-              var snapshot = state.copyWith(
-                status: status?.type ?? 'idle',
-                statusMessage: status?.message,
-                clearStatusMessage: status?.message == null,
-              );
-              for (final event in buffer.where(
-                (event) => event.type.startsWith('session.'),
-              )) {
-                snapshot = apply(snapshot, event);
-              }
-              state = snapshot;
-            },
-          ),
-          _readPart(
-            client,
-            generation,
-            'GET /session/{id}/todo',
-            () => client.todos(key.sessionId, directory: directory),
-            (todos) {
-              state = state.copyWith(
-                todos: buffer.any((event) => event.todos != null)
-                    ? state.todos
-                    : todos.map((todo) => todo.toJson()).toList(),
-              );
-            },
-          ),
-        ]);
-      } finally {
-        _finishRefresh(generation);
-      }
-    })();
-    _refreshing = operation;
-    return operation;
+    return _runHistoryOperation(generation, older: false, (buffer) async {
+      // Commit each endpoint independently, even while others are retrying.
+      // A failure retains that endpoint's previous state and all live events.
+      await Future.wait([
+        _readPage(client, generation, directory, before, buffer, older: false),
+        _readPart(
+          client,
+          generation,
+          'GET /permission',
+          () => client.permissionRequests(directory: directory),
+          (requests) => _applyRequests<PermissionRequest>(requests, buffer),
+        ),
+        _readPart(
+          client,
+          generation,
+          'GET /question',
+          () => client.questionRequests(directory: directory),
+          (requests) => _applyRequests<QuestionRequest>(requests, buffer),
+        ),
+        _readPart(
+          client,
+          generation,
+          'GET /session/status',
+          () => client.sessionStatus(directory: directory),
+          (statuses) {
+            final status = statuses[key.sessionId];
+            var snapshot = state.copyWith(
+              status: status?.type ?? 'idle',
+              statusMessage: status?.message,
+              clearStatusMessage: status?.message == null,
+            );
+            for (final event in buffer.where(
+              (event) => event.type.startsWith('session.'),
+            )) {
+              snapshot = apply(snapshot, event);
+            }
+            state = snapshot;
+          },
+        ),
+        _readPart(
+          client,
+          generation,
+          'GET /session/{id}/todo',
+          () => client.todos(key.sessionId, directory: directory),
+          (todos) {
+            state = state.copyWith(
+              todos: buffer.any((event) => event.todos != null)
+                  ? state.todos
+                  : todos.map((todo) => todo.toJson()).toList(),
+            );
+          },
+        ),
+      ]);
+    });
   }
 
   String get _messageEndpoint => 'GET /session/{id}/message';
+
+  Future<void> _readPage(
+    OpencodeClient client,
+    int generation,
+    String directory,
+    ChatState before,
+    List<OpencodeEvent> buffer, {
+    required bool older,
+    String? cursor,
+    int limit = 100,
+  }) async {
+    final unanchored = {..._unanchoredMessages};
+    await _readPart(
+      client,
+      generation,
+      _messageEndpoint,
+      () => client.messagePage(
+        key.sessionId,
+        directory: directory,
+        before: cursor,
+        limit: limit,
+      ),
+      (page) {
+        if (older) {
+          if (cursor != null) _seenCursors.add(cursor);
+          _historyLimit = limit;
+        }
+        _applyPage(
+          page,
+          before,
+          buffer,
+          older: older,
+          onUnanchoredDelta: (id) {
+            unanchored.add(id);
+            _unanchoredMessages.add(id);
+          },
+        );
+      },
+      onFailure: () => state = older
+          ? state.copyWith(loadingOlder: false)
+          : state.copyWith(loading: false),
+    );
+    // Keep repairs in the same slot/buffer. Without offsets, deltas arriving
+    // during a repair may still overlap GET. Allow one further confirmation,
+    // then retain the ID for reload/reconnect instead of recursively refreshing.
+    if (!_current(generation)) return;
+    for (final id in unanchored) {
+      final endpoint = 'GET /session/{id}/message/$id';
+      for (var confirmation = 1; confirmation <= 2; confirmation++) {
+        if (!_current(generation)) return;
+        if (!state.messages.any((message) => message.info.id == id)) {
+          _unanchoredMessages.remove(id);
+          break;
+        }
+        final beforeRepair = state.copyWith(
+          messages: [
+            for (final message in state.messages)
+              if (message.info.id == id)
+                message.copyWith(
+                  parts: [
+                    for (final part in message.parts)
+                      ChatPart(
+                        part.data,
+                        partialFields: {
+                          for (final entry in part.data.entries)
+                            if (entry.value is String) entry.key,
+                        },
+                      ),
+                  ],
+                )
+              else
+                message,
+          ],
+        );
+        final eventOffset = buffer.length;
+        var needsConfirmation = false;
+        await _readPart(
+          client,
+          generation,
+          endpoint,
+          () => client.message(key.sessionId, id, directory: directory),
+          (message) {
+            state = _reconcileMessages(
+              [message],
+              beforeRepair,
+              buffer.sublist(eventOffset),
+              onUnanchoredDelta: (messageId) {
+                _unanchoredMessages.add(messageId);
+                if (messageId == id) needsConfirmation = true;
+              },
+            );
+            if (!needsConfirmation) _unanchoredMessages.remove(id);
+          },
+        );
+        if (!_current(generation) || !needsConfirmation) break;
+        if (confirmation == 2) {
+          final failure = OpencodeRequestFailure(
+            endpoint: endpoint,
+            kind: 'snapshot_overlap',
+            attempts: confirmation,
+          );
+          _failures[endpoint] = failure;
+          _trace('request.failed', endpoint: endpoint, failure: failure);
+          _showReadFailures();
+        }
+      }
+    }
+  }
 
   Future<void> _readPart<T>(
     OpencodeClient client,
@@ -322,6 +421,10 @@ class ChatController extends Notifier<ChatState> {
       _trace('request.failed', endpoint: failure.endpoint, failure: failure);
     }
     if (!_current(generation)) return;
+    _showReadFailures();
+  }
+
+  void _showReadFailures() {
     state = state.copyWith(
       error: _failures.isEmpty
           ? null
@@ -368,6 +471,7 @@ class ChatController extends Notifier<ChatState> {
     ChatState before,
     List<OpencodeEvent> buffer, {
     required bool older,
+    void Function(String messageId)? onUnanchoredDelta,
   }) {
     final previousIds = before.messages.map((m) => m.info.id).toSet();
     // Reconnect can miss more than one page. Retain the oldest cursor when the
@@ -390,13 +494,13 @@ class ChatController extends Notifier<ChatState> {
         page.nextCursor == null &&
         state.olderCursor == null &&
         !page.messages.any((m) => !previousIds.contains(m.info.id));
-    var snapshot = state.copyWith(
-      // A page cannot prove deletion. Use the pre-request prefix so replay does
-      // not append buffered deltas twice to a message missing from this page.
-      messages: mergeChatMessages([
-        ...before.messages,
-        ...state.messages.where((m) => m.delivery != MessageDelivery.confirmed),
-      ], page.messages),
+    final snapshot = _reconcileMessages(
+      page.messages,
+      before,
+      buffer,
+      onUnanchoredDelta: onUnanchoredDelta,
+    );
+    state = snapshot.copyWith(
       loading: older ? state.loading : false,
       loadingOlder: false,
       hasOlderMessages: updateCursor
@@ -404,14 +508,7 @@ class ChatController extends Notifier<ChatState> {
           : state.hasOlderMessages,
       olderCursor: updateCursor ? page.nextCursor : null,
       clearOlderCursor: updateCursor && page.nextCursor == null,
-      revision: state.revision + 1,
     );
-    snapshot = replaySnapshot(
-      snapshot,
-      before.copyWith(progressEntries: state.progressEntries),
-      buffer.where((event) => event.type.startsWith('message.')).toList(),
-    );
-    state = snapshot;
     _historyInitialized = true;
     _trace(
       older ? 'history.older' : 'history.latest',
@@ -421,10 +518,54 @@ class ChatController extends Notifier<ChatState> {
     );
   }
 
-  Future<void> loadOlder() async {
-    final generation = _generation;
-    if (state.loadingOlder) return;
-    if (_refreshing case final operation?) await operation;
+  ChatState _reconcileMessages(
+    List<ChatMessage> messages,
+    ChatState before,
+    List<OpencodeEvent> buffer, {
+    void Function(String messageId)? onUnanchoredDelta,
+  }) {
+    // A page cannot prove deletion. Use the pre-request prefix so replay does
+    // not append buffered deltas twice to a message missing from this page.
+    final snapshot = state.copyWith(
+      messages: mergeChatMessages([
+        ...before.messages,
+        ...state.messages.where((m) => m.delivery != MessageDelivery.confirmed),
+      ], messages),
+      revision: state.revision + 1,
+    );
+    return replaySnapshot(
+      snapshot,
+      before.copyWith(progressEntries: state.progressEntries),
+      buffer.where((event) => event.type.startsWith('message.')).toList(),
+      onUnanchoredDelta: onUnanchoredDelta,
+    );
+  }
+
+  Future<void> loadOlder() {
+    if (_olderPending case final pending?) return pending.future;
+    final pending = Completer<void>();
+    _olderPending = pending;
+    unawaited(() async {
+      try {
+        await _loadOlder(_generation);
+        pending.complete();
+      } catch (error, stack) {
+        pending.completeError(error, stack);
+      } finally {
+        if (identical(_olderPending, pending)) _olderPending = null;
+      }
+    }());
+    return pending.future;
+  }
+
+  Future<void> _loadOlder(int generation) async {
+    // A queued reconnect refresh can acquire the slot in its predecessor's
+    // finally. Recheck after EVERY await before reserving our own operation.
+    while (_current(generation)) {
+      final operation = _refreshing;
+      if (operation == null) break;
+      await operation.done;
+    }
     if (!_current(generation) ||
         state.loadingOlder ||
         !state.hasOlderMessages) {
@@ -436,39 +577,45 @@ class ChatController extends Notifier<ChatState> {
     final cursor = state.olderCursor;
     final limit = cursor == null ? _historyLimit + 100 : 100;
     final directory = _directory;
-    final buffer = <OpencodeEvent>[];
-    _buffer = buffer;
-    state = state.copyWith(loadingOlder: true);
-    final operation = (() async {
-      try {
-        await _readPart(
-          client,
-          generation,
-          _messageEndpoint,
-          () => client.messagePage(
-            key.sessionId,
-            directory: directory,
-            before: cursor,
-            limit: limit,
-          ),
-          (page) {
-            if (cursor != null) _seenCursors.add(cursor);
-            _historyLimit = limit;
-            _applyPage(page, before, buffer, older: true);
-          },
-          onFailure: () => state = state.copyWith(loadingOlder: false),
-        );
-      } finally {
-        _finishRefresh(generation);
-      }
-    })();
-    _refreshing = operation;
-    await operation;
+    await _runHistoryOperation(generation, older: true, (buffer) async {
+      await _readPage(
+        client,
+        generation,
+        directory,
+        before,
+        buffer,
+        older: true,
+        cursor: cursor,
+        limit: limit,
+      );
+    });
   }
 
-  void _finishRefresh(int generation) {
-    if (!_current(generation)) return;
-    _buffer = null;
+  Future<void> _runHistoryOperation(
+    int generation,
+    Future<void> Function(List<OpencodeEvent>) read, {
+    required bool older,
+  }) {
+    assert(_refreshing == null);
+    final operation = _HistoryOperation();
+    // Reserve the slot before notifying listeners or starting any request.
+    _refreshing = operation;
+    state = state.copyWith(loading: !older, loadingOlder: older);
+    unawaited(() async {
+      try {
+        await read(operation.events);
+        operation.completion.complete();
+      } catch (error, stack) {
+        operation.completion.completeError(error, stack);
+      } finally {
+        _finishRefresh(generation, operation);
+      }
+    }());
+    return operation.done;
+  }
+
+  void _finishRefresh(int generation, _HistoryOperation operation) {
+    if (!_current(generation) || !identical(_refreshing, operation)) return;
     _refreshing = null;
     if (_refreshAgain) {
       _refreshAgain = false;

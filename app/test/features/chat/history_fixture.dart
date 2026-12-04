@@ -15,6 +15,52 @@ class HistoryClient extends FakeChatClient {
   final gates = <String, Completer<void>>{};
   Future<MessagePage> Function(int? limit, String? before)? page;
   Completer<ChatOptions>? optionsGate;
+  Future<ChatMessage> Function(String messageId)? messageSnapshot;
+  final messageCalls =
+      <({String sessionId, String messageId, String directory})>[];
+
+  @override
+  Future<void> promptAsync(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) async {
+    await _check('prompt');
+    await super.promptAsync(
+      sessionId,
+      directory: directory,
+      text: text,
+      messageId: messageId,
+      model: model,
+      agent: agent,
+      system: system,
+      tools: tools,
+      noReply: noReply,
+    );
+  }
+
+  @override
+  Future<ChatMessage> message(
+    String sessionId,
+    String messageId, {
+    required String directory,
+  }) async {
+    messageCalls.add((
+      sessionId: sessionId,
+      messageId: messageId,
+      directory: directory,
+    ));
+    await _check('messageSnapshot');
+    final snapshot = messageSnapshot;
+    if (snapshot == null) throw StateError('Missing message snapshot fixture');
+    return snapshot(messageId);
+  }
 
   Future<void> _check(String endpoint) async {
     counts.update(endpoint, (count) => count + 1, ifAbsent: () => 1);

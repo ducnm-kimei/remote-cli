@@ -266,6 +266,73 @@ void main() {
     );
   });
 
+  for (final missing in ['message', 'part', 'field', 'partial']) {
+    for (final snapshotText in ['pong', 'po']) {
+      test(
+        'unanchored delta keeps the absolute snapshot and requests repair ($missing, $snapshotText)',
+        () {
+          final empty = ChatState(sessionId: chatKey.sessionId);
+          final message = textMessage('msg_a', '');
+          final before = switch (missing) {
+            'message' => empty,
+            'part' => empty.copyWith(messages: [message.copyWith(parts: [])]),
+            'field' => empty.copyWith(
+              messages: [
+                message.copyWith(
+                  parts: [
+                    ChatPart({...message.parts.single.data}..remove('text')),
+                  ],
+                ),
+              ],
+            ),
+            _ => apply(empty, delta('prt_msg_a', 'n')),
+          };
+          final snapshot = empty.copyWith(
+            messages: [textMessage('msg_a', snapshotText)],
+          );
+          final repairs = <String>{};
+          final result = replaySnapshot(snapshot, before, [
+            delta('prt_msg_a', missing == 'partial' ? 'g' : 'ng'),
+          ], onUnanchoredDelta: repairs.add);
+          expect(result.messages.single.text, snapshotText);
+          expect(result.messages.single.parts, hasLength(1));
+          expect(result.messages.single.parts.single.partialFields, isEmpty);
+          expect(repairs, {'msg_a'});
+          expect(
+            before.messages.firstOrNull?.parts.firstOrNull?.data.containsKey(
+              'partialFields',
+            ),
+            isNot(true),
+          );
+        },
+      );
+    }
+  }
+
+  test('absolute part updates anchor subsequent deltas while missing snapshots retain partial text', () {
+    final before = ChatState(sessionId: chatKey.sessionId);
+    final partial = replaySnapshot(before, before, [delta('prt_msg_a', 'ng')]);
+    expect(partial.messages.single.text, 'ng');
+    expect(partial.messages.single.parts.single.partialFields, {'text'});
+    final anchored = apply(
+      partial,
+      part('prt_msg_a', 'text', {'text': 'pong'}),
+    );
+    expect(anchored.messages.single.parts.single.partialFields, isEmpty);
+    final repairs = <String>{};
+    final result = replaySnapshot(
+      ChatState(
+        sessionId: chatKey.sessionId,
+        messages: [textMessage('msg_a', 'pong!')],
+      ),
+      anchored,
+      [delta('prt_msg_a', '!')],
+      onUnanchoredDelta: repairs.add,
+    );
+    expect(result.messages.single.text, 'pong!');
+    expect(repairs, isEmpty);
+  });
+
   test('unknown JSON fields and new part types are tolerated, including sync envelopes', () {
     final message = ChatMessage.fromJson({
       'info': {

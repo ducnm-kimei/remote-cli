@@ -308,6 +308,26 @@ class OpencodeClient {
     );
   }
 
+  Future<ChatMessage> message(
+    String sessionId,
+    String messageId, {
+    required String directory,
+  }) async {
+    final message = ChatMessage.fromJson(
+      jsonObject(
+        await _request(
+          'GET',
+          '/session/${Uri.encodeComponent(sessionId)}/message/${Uri.encodeComponent(messageId)}',
+          query: {'directory': directory},
+        ),
+      ),
+    );
+    if (message.info.id != messageId || message.info.sessionId != sessionId) {
+      throw const FormatException('Phản hồi tin nhắn không khớp yêu cầu.');
+    }
+    return message;
+  }
+
   Future<List<OpencodeTodo>> todos(
     String sessionId, {
     required String directory,

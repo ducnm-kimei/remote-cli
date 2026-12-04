@@ -300,6 +300,354 @@ void main() {
     expect(logged, isNot(contains('nội dung')));
   }, timeout: const Timeout(Duration(seconds: 8)));
 
+  for (final olderReadyFirst in [true, false]) {
+    test(
+      'queued refresh owns its buffer before two waiting older calls (olderReadyFirst=$olderReadyFirst)',
+      () async {
+        final history = longHistory();
+        overlappingPages(client, history);
+        await start();
+        final a = Completer<MessagePage>();
+        final b = Completer<MessagePage>();
+        final older = Completer<MessagePage>();
+        final latest = MessagePage(
+          messages: history.sublist(135),
+          nextCursor: 'opaque+one/==',
+        );
+        final oldPage = MessagePage(
+          messages: history.sublist(40, 140),
+          nextCursor: 'opaque=two',
+        );
+        addTearDown(() {
+          for (final gate in [a, b, older]) {
+            if (!gate.isCompleted) gate.complete(latest);
+          }
+        });
+        var active = 0;
+        var maxActive = 0;
+        var requests = 0;
+        client.calls.clear();
+        client.page = (_, cursor) async {
+          active++;
+          if (active > maxActive) maxActive = active;
+          final index = requests++;
+          try {
+            expect(cursor, index < 2 ? null : 'opaque+one/==');
+            return await [a, b, older][index].future;
+          } finally {
+            active--;
+          }
+        };
+        final refreshing = controller().refresh();
+        final firstOlder = controller().loadOlder();
+        final secondOlder = controller().loadOlder();
+        expect(secondOlder, same(firstOlder));
+        lanes.emitEvent(chatEvent('reconnected'));
+        await _flush();
+        expect(requests, 1);
+        a.complete(latest);
+        await refreshing.timeout(const Duration(seconds: 3));
+        await _flush();
+        expect(requests, 2, reason: 'Older must wait for queued refresh B.');
+        expect(state().loadingOlder, isFalse);
+        final live = textMessage('msg_live', 'po', created: 1000);
+        lanes.emitEvent(
+          chatEvent('message.updated', {
+            'info': {
+              'id': live.info.id,
+              'sessionID': chatKey.sessionId,
+              'role': 'assistant',
+              'time': {'created': 1000},
+            },
+          }),
+        );
+        lanes.emitEvent(
+          chatEvent('message.part.updated', {'part': live.parts.single.data}),
+        );
+        lanes.emitEvent(
+          chatEvent('message.part.delta', {
+            'messageID': live.info.id,
+            'partID': live.parts.single.id,
+            'field': 'text',
+            'delta': 'ng',
+          }),
+        );
+        if (olderReadyFirst) {
+          // An older response prepared before B resolves must still be consumed
+          // only after B releases its slot; there can be no reverse commit race.
+          older.complete(oldPage);
+          await _flush();
+          expect(requests, 2);
+        }
+        b.complete(latest);
+        await _flush();
+        if (!olderReadyFirst) {
+          expect(state().loadingOlder, isTrue);
+          expect(requests, 3);
+          lanes.emitEvent(
+            chatEvent('message.part.delta', {
+              'messageID': live.info.id,
+              'partID': live.parts.single.id,
+              'field': 'text',
+              'delta': '!',
+            }),
+          );
+          lanes.emitEvent(
+            chatEvent('message.updated', {
+              'info': {
+                'id': 'msg_confirmed',
+                'sessionID': chatKey.sessionId,
+                'role': 'user',
+                'time': {'created': 1001},
+              },
+            }),
+          );
+          older.complete(oldPage);
+        }
+        await Future.wait([firstOlder, secondOlder])
+            .timeout(const Duration(seconds: 3));
+        expect(requests, 3);
+        expect(maxActive, 1);
+        expect(state().loadingOlder, isFalse);
+        expect(state().error, isNull);
+        final liveMessage = state().messages.singleWhere(
+          (message) => message.info.id == live.info.id,
+        );
+        expect(liveMessage.delivery, MessageDelivery.confirmed);
+        expect(liveMessage.parts, hasLength(1));
+        expect(liveMessage.text, olderReadyFirst ? 'pong' : 'pong!');
+        if (!olderReadyFirst) {
+          expect(state().messages.last.info.id, 'msg_confirmed');
+          expect(state().messages.last.delivery, MessageDelivery.confirmed);
+        }
+        expect(
+          state().messages.map((message) => message.info.id).toSet().length,
+          state().messages.length,
+        );
+        expect(
+          state().messages.map((message) => message.info.id),
+          (state().messages.toList()..sort(compareChatMessages)).map(
+            (message) => message.info.id,
+          ),
+        );
+      },
+      timeout: const Timeout(Duration(seconds: 8)),
+    );
+  }
+
+  for (final existingMessage in [true, false]) {
+    for (final snapshotText in ['pong', 'po']) {
+      test(
+        'unanchored delta repairs one message without duplication (existing=$existingMessage, snapshot=$snapshotText)',
+        () async {
+          if (existingMessage) {
+            client.history = [textMessage('msg_a', '').copyWith(parts: [])];
+          }
+          await start();
+          final gate = Completer<MessagePage>();
+          final repair = Completer<ChatMessage>();
+          final page = MessagePage(
+            messages: [textMessage('msg_a', snapshotText)],
+          );
+          addTearDown(() {
+            if (!gate.isCompleted) gate.complete(page);
+            if (!repair.isCompleted) {
+              repair.complete(textMessage('msg_a', 'pong'));
+            }
+          });
+          client.page = (_, _) => gate.future;
+          client.messageSnapshot = (_) => repair.future;
+          final refreshing = controller().refresh();
+          lanes.emitEvent(
+            chatEvent('message.part.delta', {
+              'messageID': 'msg_a',
+              'partID': 'prt_msg_a',
+              'field': 'text',
+              'delta': 'ng',
+            }),
+          );
+          gate.complete(page);
+          await _flush();
+          expect(state().messages.single.text, snapshotText);
+          expect(client.messageCalls.single, (
+            sessionId: chatKey.sessionId,
+            messageId: 'msg_a',
+            directory: '/project',
+          ));
+          lanes.emitEvent(
+            chatEvent('message.updated', {
+              'info': {
+                'id': 'msg_a',
+                'sessionID': chatKey.sessionId,
+                'role': 'assistant',
+              },
+            }),
+          );
+          lanes.emitEvent(
+            chatEvent('message.part.delta', {
+              'messageID': 'msg_a',
+              'partID': 'prt_msg_a',
+              'field': 'text',
+              'delta': '!',
+            }),
+          );
+          repair.complete(textMessage('msg_a', 'pong!'));
+          await refreshing.timeout(const Duration(seconds: 3));
+          expect(state().messages.single.text, 'pong!');
+          expect(state().messages.single.parts, hasLength(1));
+          expect(state().messages.single.delivery, MessageDelivery.confirmed);
+          expect(state().error, isNull);
+          expect(client.messageCalls, hasLength(2));
+          expect(jsonEncode(diagnostics), isNot(contains('pong')));
+        },
+        timeout: const Timeout(Duration(seconds: 8)),
+      );
+    }
+  }
+
+  test('repair response missing an in-flight suffix is followed by one authoritative confirmation', () async {
+    await start();
+    final gate = Completer<MessagePage>();
+    final repair = Completer<ChatMessage>();
+    client.page = (_, _) => gate.future;
+    client.messageSnapshot = (_) => client.messageCalls.length == 1
+        ? repair.future
+        : Future.value(textMessage('msg_a', 'pong!'));
+    final refreshing = controller().refresh();
+    lanes.emitEvent(
+      chatEvent('message.part.delta', {
+        'messageID': 'msg_a',
+        'partID': 'prt_msg_a',
+        'field': 'text',
+        'delta': 'ng',
+      }),
+    );
+    gate.complete(MessagePage(messages: [textMessage('msg_a', 'po')]));
+    await _flush();
+    lanes.emitEvent(
+      chatEvent('message.part.delta', {
+        'messageID': 'msg_a',
+        'partID': 'prt_msg_a',
+        'field': 'text',
+        'delta': '!',
+      }),
+    );
+    repair.complete(textMessage('msg_a', 'pong'));
+    await refreshing.timeout(const Duration(seconds: 3));
+    expect(state().messages.single.text, 'pong!');
+    expect(state().messages.single.parts, hasLength(1));
+    expect(state().error, isNull);
+    expect(client.messageCalls, hasLength(2));
+  }, timeout: const Timeout(Duration(seconds: 8)));
+
+  test('an unanchored suffix already present before refresh is repaired from the server', () async {
+    await start();
+    lanes.emitEvent(
+      chatEvent('message.part.delta', {
+        'messageID': 'msg_a',
+        'partID': 'prt_msg_a',
+        'field': 'text',
+        'delta': 'n',
+      }),
+    );
+    final gate = Completer<MessagePage>();
+    client.page = (_, _) => gate.future;
+    client.messageSnapshot = (_) async => textMessage('msg_a', 'pong');
+    final refreshing = controller().refresh();
+    lanes.emitEvent(
+      chatEvent('message.part.delta', {
+        'messageID': 'msg_a',
+        'partID': 'prt_msg_a',
+        'field': 'text',
+        'delta': 'g',
+      }),
+    );
+    gate.complete(MessagePage(messages: [textMessage('msg_a', 'pong')]));
+    await refreshing.timeout(const Duration(seconds: 3));
+    expect(state().messages.single.text, 'pong');
+    expect(client.messageCalls, hasLength(1));
+  });
+
+  test('failed repair retries finitely, reports the endpoint and recovers on reload', () async {
+    await start();
+    final gate = Completer<MessagePage>();
+    final repair = Completer<ChatMessage>();
+    addTearDown(() {
+      if (!repair.isCompleted) repair.complete(textMessage('msg_a', 'pong'));
+    });
+    client.page = (_, _) => gate.future;
+    client.messageSnapshot = (_) => repair.future;
+    final refreshing = controller().refresh();
+    lanes.emitEvent(
+      chatEvent('message.part.delta', {
+        'messageID': 'msg_a',
+        'partID': 'prt_msg_a',
+        'field': 'text',
+        'delta': 'ng',
+      }),
+    );
+    final page = MessagePage(messages: [textMessage('msg_a', 'po')]);
+    gate.complete(page);
+    await refreshing.timeout(const Duration(seconds: 3));
+    expect(client.messageCalls, hasLength(3));
+    expect(state().messages.single.text, 'po');
+    expect(
+      state().error,
+      contains('GET /session/{id}/message/msg_a: hết thời gian chờ (3 lần)'),
+    );
+    repair.complete(textMessage('msg_a', 'pong'));
+    client.page = (_, _) async => page;
+    await controller().reload().timeout(const Duration(seconds: 3));
+    expect(state().messages.single.text, 'pong');
+    expect(state().messages.single.parts, hasLength(1));
+    expect(state().error, isNull);
+    expect(client.messageCalls, hasLength(4));
+  }, timeout: const Timeout(Duration(seconds: 8)));
+
+  test('continuous deltas during repair stop after two confirmations and recover on reload', () async {
+    await start();
+    final gate = Completer<MessagePage>();
+    final page = MessagePage(messages: [textMessage('msg_a', 'po')]);
+    client.page = (_, _) => gate.future;
+    var confirmations = 0;
+    client.messageSnapshot = (_) async {
+      confirmations++;
+      lanes.emitEvent(
+        chatEvent('message.part.delta', {
+          'messageID': 'msg_a',
+          'partID': 'prt_msg_a',
+          'field': 'text',
+          'delta': '!',
+        }),
+      );
+      return textMessage('msg_a', 'pong${'!' * confirmations}');
+    };
+    final refreshing = controller().refresh();
+    lanes.emitEvent(
+      chatEvent('message.part.delta', {
+        'messageID': 'msg_a',
+        'partID': 'prt_msg_a',
+        'field': 'text',
+        'delta': 'ng',
+      }),
+    );
+    gate.complete(page);
+    await refreshing.timeout(const Duration(seconds: 3));
+    expect(confirmations, 2);
+    expect(state().messages.single.text, 'pong!!');
+    expect(
+      state().error,
+      contains('tin nhắn đang thay đổi, cần đồng bộ lại (2 lần)'),
+    );
+    client.page = (_, _) async =>
+        MessagePage(messages: [textMessage('msg_a', 'pong!!')]);
+    client.messageSnapshot = (_) async => textMessage('msg_a', 'pong!!');
+    await controller().reload().timeout(const Duration(seconds: 3));
+    expect(state().messages.single.text, 'pong!!');
+    expect(state().error, isNull);
+    expect(client.messageCalls, hasLength(3));
+  }, timeout: const Timeout(Duration(seconds: 8)));
+
   test('older-page SSE replay does not duplicate deltas or resurrect removed messages', () async {
     final history = longHistory();
     overlappingPages(client, history);
@@ -515,6 +863,130 @@ void main() {
       expect(jsonEncode(diagnostics), isNot(contains('Câu hỏi đầu tiên')));
     },
   );
+
+  for (final location in ['root', 'data']) {
+    for (final status in [401, 403]) {
+      test(
+        'provider unauthorized retains $location HTTP $status after prompt acceptance',
+        () async {
+          await start();
+          expect(
+            await controller()
+                .send('Câu hỏi')
+                .timeout(const Duration(seconds: 3)),
+            isTrue,
+          );
+          final details = {
+            'statusCode': status,
+            'message': 'unauthorized private-response-marker',
+            'responseBody': 'private-response-marker',
+            'headers': {'Authorization': 'private-response-marker'},
+          };
+          lanes.emitEvent(
+            chatEvent('session.error', {
+              'error': {
+                'name': 'APIError',
+                if (location == 'root') ...details else 'data': details,
+              },
+            }),
+          );
+          expect(state().sessionError, contains('HTTP $status'));
+          expect(
+            state().sessionError,
+            isNot(contains('private-response-marker')),
+          );
+          final event = diagnostics.singleWhere(
+            (event) => event['event'] == 'model.unauthorized',
+          );
+          expect(event, {
+            'event': 'model.unauthorized',
+            'serverId': chatKey.serverId,
+            'sessionId': chatKey.sessionId,
+            'directory': '/project',
+            'endpoint': 'SSE session.error',
+            'kind': 'model',
+            'attempts': 1,
+            'statusCode': status,
+            'providerId': chatModel.providerId,
+            'modelId': chatModel.modelId,
+          });
+          expect(
+            diagnostics.any((event) => event['event'] == 'prompt.accepted'),
+            isTrue,
+          );
+          expect(
+            jsonEncode(diagnostics),
+            isNot(contains('private-response-marker')),
+          );
+        },
+      );
+    }
+  }
+
+  for (final error in <Object>[
+    'unauthorized private-response-marker',
+    {'message': 'unauthorized private-response-marker'},
+    {
+      'data': {'message': 'unauthorized private-response-marker'},
+    },
+  ]) {
+    test(
+      'provider unauthorized without a status does not invent an HTTP code (${error.runtimeType})',
+      () async {
+        await start();
+        lanes.emitEvent(chatEvent('session.error', {'error': error}));
+        expect(state().sessionError, contains('Model bị từ chối xác thực'));
+        expect(state().sessionError, isNot(contains('HTTP')));
+        expect(
+          state().sessionError,
+          isNot(contains('private-response-marker')),
+        );
+        final event = diagnostics.singleWhere(
+          (event) => event['event'] == 'model.unauthorized',
+        );
+        expect(event.containsKey('statusCode'), isFalse);
+        expect(
+          jsonEncode(diagnostics),
+          isNot(contains('private-response-marker')),
+        );
+      },
+    );
+  }
+
+  for (final status in [401, 403]) {
+    test(
+      'app HTTP $status keeps the HTTP stage separate from model unauthorized',
+      () async {
+        await start();
+        client.failures['prompt'] = [
+          OpencodeHttpException(
+            status,
+            'POST',
+            '/session/ses_chat/prompt_async',
+          ),
+        ];
+        expect(
+          await controller()
+              .send('Câu hỏi')
+              .timeout(const Duration(seconds: 3)),
+          isFalse,
+        );
+        final event = diagnostics.singleWhere(
+          (event) => event['event'] == 'prompt.failed',
+        );
+        expect(event['endpoint'], 'POST /session/ses_chat/prompt_async');
+        expect(event['statusCode'], status);
+        expect(event['kind'], 'http');
+        expect(event['attempts'], 1);
+        expect(state().error, contains('HTTP $status'));
+        expect(state().sessionError, isNull);
+        expect(
+          diagnostics.any((event) => event['event'] == 'model.unauthorized'),
+          isFalse,
+        );
+      },
+    );
+  }
 
   test('provider unauthorized arrives after prompt acceptance and is safely distinguished from app HTTP', () async {
     await start();

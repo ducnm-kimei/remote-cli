@@ -48,6 +48,7 @@ class OpencodeRequestFailure implements Exception {
     'socket' => 'lỗi socket',
     'transport' => 'mất kết nối HTTP',
     'invalid_response' => 'phản hồi không hợp lệ',
+    'snapshot_overlap' => 'tin nhắn đang thay đổi, cần đồng bộ lại',
     _ => 'lỗi không xác định',
   };
 

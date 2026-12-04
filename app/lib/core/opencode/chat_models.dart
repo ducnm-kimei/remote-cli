@@ -8,9 +8,8 @@ List<String> jsonStrings(Object? value) =>
 
 String? opencodeError(Object? value) {
   final error = jsonObject(value);
-  final data = jsonObject(error['data']);
   if (providerUnauthorized(value)) {
-    final status = data['statusCode'] ?? error['statusCode'];
+    final status = opencodeErrorStatus(value);
     final httpStatus = status == 401 || status == 403 ? ' (HTTP $status)' : '';
     return 'Model bị từ chối xác thực$httpStatus. '
         'Hãy kiểm tra model/provider đã chọn và môi trường runner trên server.';
@@ -23,10 +22,16 @@ String? opencodeError(Object? value) {
       'Agent gặp lỗi.';
 }
 
+int? opencodeErrorStatus(Object? value) {
+  final error = jsonObject(value);
+  final status = jsonObject(error['data'])['statusCode'] ?? error['statusCode'];
+  return status is int ? status : null;
+}
+
 bool providerUnauthorized(Object? value) {
   final error = jsonObject(value);
   final data = jsonObject(error['data']);
-  final status = data['statusCode'] ?? error['statusCode'];
+  final status = opencodeErrorStatus(value);
   if (status == 401 || status == 403) return true;
   final message = value is String
       ? value
@@ -150,9 +155,14 @@ class MessageInfo {
 }
 
 class ChatPart {
-  ChatPart(Map<String, dynamic> data) : data = Map.unmodifiable(data);
+  ChatPart(Map<String, dynamic> data, {Set<String> partialFields = const {}})
+    : data = Map.unmodifiable(data),
+      partialFields = Set.unmodifiable(partialFields);
   factory ChatPart.fromJson(Map<String, dynamic> json) => ChatPart(json);
   final Map<String, dynamic> data;
+  // A delta without an absolute prefix is only a suffix. Keep that provenance
+  // outside wire data until a full part update or GET supplies the prefix.
+  final Set<String> partialFields;
   String get id => jsonString(data['id']) ?? '';
   String get messageId => jsonString(data['messageID']) ?? '';
   String get type => jsonString(data['type']) ?? '';
@@ -166,10 +176,10 @@ class ChatPart {
     ...jsonObject(toolState['metadata']),
   };
 
-  ChatPart append(String field, String delta) => ChatPart({
-    ...data,
-    field: '${data[field] is String ? data[field] : ''}$delta',
-  });
+  ChatPart append(String field, String delta) => ChatPart(
+    {...data, field: '${data[field] is String ? data[field] : ''}$delta'},
+    partialFields: {...partialFields, if (data[field] is! String) field},
+  );
 }
 
 enum MessageDelivery { confirmed, sending, accepted, failed, uncertain }

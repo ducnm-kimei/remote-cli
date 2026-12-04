@@ -172,8 +172,9 @@ ChatState _request(ChatState state, ChatRequest request) {
 ChatState replaySnapshot(
   ChatState snapshot,
   ChatState before,
-  List<OpencodeEvent> events,
-) {
+  List<OpencodeEvent> events, {
+  void Function(String messageId)? onUnanchoredDelta,
+}) {
   var live = before;
   for (final event in events) {
     live = apply(live, event);
@@ -210,6 +211,19 @@ ChatState replaySnapshot(
           ?.parts
           .where((p) => p.id == partId)
           .firstOrNull;
+      if (event.type == 'message.part.delta' &&
+          incoming?.partialFields.contains(field) == true) {
+        // There is no sequence/offset in a delta. A suffix alone cannot tell
+        // whether GET already includes it, even if the strings happen to match.
+        // Keep the absolute snapshot and request one bounded message read.
+        if (messageId != null) onUnanchoredDelta?.call(messageId);
+        if (existing?.data[field] is String &&
+            !existing!.partialFields.contains(field)) {
+          continue;
+        }
+        snapshot = apply(snapshot, event);
+        continue;
+      }
       if (incoming?.type == 'tool' &&
           existing?.type == 'tool' &&
           {'completed', 'error'}.contains(existing!.toolStatus) &&
