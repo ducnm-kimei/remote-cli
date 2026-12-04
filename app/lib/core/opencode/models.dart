@@ -1,0 +1,119 @@
+Map<String, dynamic> jsonObject(Object? value) => value is Map
+    ? {
+        for (final entry in value.entries)
+          if (entry.key is String) entry.key as String: entry.value,
+      }
+    : const {};
+
+String? jsonString(Object? value) =>
+    value is String && value.isNotEmpty ? value : null;
+
+DateTime? jsonTime(Object? value) {
+  if (value is! num || !value.isFinite || value.abs() > 8640000000000000) {
+    return null;
+  }
+  return DateTime.fromMillisecondsSinceEpoch(value.toInt(), isUtc: true);
+}
+
+class OpencodeProject {
+  OpencodeProject({
+    required this.id,
+    required this.worktree,
+    List<String> sandboxes = const [],
+  }) : sandboxes = List.unmodifiable(sandboxes);
+
+  final String id;
+  final String worktree;
+  final List<String> sandboxes;
+
+  String get name {
+    final parts = worktree
+        .split(RegExp(r'[/\\]'))
+        .where((part) => part.isNotEmpty);
+    return parts.lastOrNull ??
+        (worktree.isEmpty ? 'Project chưa rõ' : worktree);
+  }
+
+  factory OpencodeProject.fromJson(Map<String, dynamic> json) {
+    final directory =
+        jsonString(json['worktree']) ?? jsonString(json['directory']) ?? '';
+    return OpencodeProject(
+      id: jsonString(json['id']) ?? directory,
+      worktree: directory,
+      sandboxes: json['sandboxes'] is List
+          ? (json['sandboxes'] as List)
+                .whereType<String>()
+                .where((path) => path.isNotEmpty)
+                .toList()
+          : const [],
+    );
+  }
+}
+
+class OpencodeSession {
+  const OpencodeSession({
+    required this.id,
+    this.projectId = '',
+    this.directory = '',
+    this.parentId,
+    this.title = 'Lane chưa có tiêu đề',
+    this.updatedAt,
+  });
+
+  final String id;
+  final String projectId;
+  final String directory;
+  final String? parentId;
+  final String title;
+  final DateTime? updatedAt;
+
+  factory OpencodeSession.fromJson(Map<String, dynamic> json) {
+    final time = jsonObject(json['time']);
+    return OpencodeSession(
+      id: jsonString(json['id']) ?? '',
+      projectId: jsonString(json['projectID']) ?? '',
+      directory: jsonString(json['directory']) ?? '',
+      parentId: jsonString(json['parentID']),
+      title: jsonString(json['title']) ?? 'Lane chưa có tiêu đề',
+      updatedAt: jsonTime(time['updated']) ?? jsonTime(time['created']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'projectID': projectId,
+    'directory': directory,
+    'title': title,
+    if (parentId != null) 'parentID': parentId,
+    if (updatedAt != null)
+      'time': {'updated': updatedAt!.millisecondsSinceEpoch},
+  };
+}
+
+class OpencodeSessionStatus {
+  const OpencodeSessionStatus({this.type = 'idle', this.message});
+
+  final String type;
+  final String? message;
+
+  bool get isBusy => type == 'busy' || type == 'retry';
+
+  factory OpencodeSessionStatus.fromJson(Map<String, dynamic> json) =>
+      OpencodeSessionStatus(
+        type: jsonString(json['type']) ?? 'idle',
+        message: jsonString(json['message']),
+      );
+}
+
+// The lane list only needs the shared identity fields of permission/question requests.
+class PendingRequest {
+  const PendingRequest({required this.id, required this.sessionId});
+
+  final String id;
+  final String sessionId;
+
+  factory PendingRequest.fromJson(Map<String, dynamic> json) => PendingRequest(
+    id: jsonString(json['id']) ?? jsonString(json['requestID']) ?? '',
+    sessionId: jsonString(json['sessionID']) ?? '',
+  );
+}

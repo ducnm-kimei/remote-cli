@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -52,4 +53,93 @@ void main() {
     );
     await expectLater(client.health(), throwsA(isA<TimeoutException>()));
   });
+
+  test('lane endpoints encode directory, project scope, optional title and request IDs', () async {
+    const directory = '/workspace/project có dấu & branch';
+    final seen = <String>[];
+    final client = await serve((request) async {
+      final path = request.uri.path;
+      seen.add('${request.method} $path');
+      if (path != '/project') {
+        expect(request.uri.queryParameters['directory'], directory);
+      }
+      switch (path) {
+        case '/project':
+          request.response.write(
+            '[{"id":"p","worktree":"/workspace/project","future":true},null,{}]',
+          );
+        case '/session':
+          if (request.method == 'POST') {
+            final body = jsonDecode(await utf8.decoder.bind(request).join());
+            expect(
+              body,
+              seen.where((entry) => entry == 'POST /session').length == 1
+                  ? {'title': 'Test lane'}
+                  : {},
+            );
+            request.response.write(
+              '{"id":"ses_1","title":"Test lane","future":[]}',
+            );
+          } else {
+            expect(request.uri.queryParameters['scope'], 'project');
+            request.response.write(
+              '[{"id":"ses_1","directory":"/workspace/project"},{}]',
+            );
+          }
+        case '/session/status':
+          request.response.write(
+            '{"ses_1":{"type":"retry","attempt":2,"future":true}}',
+          );
+        case '/permission':
+          request.response.write(
+            '[{"id":"per_1","sessionID":"ses_1","new":42},{}]',
+          );
+        case '/question':
+          request.response.write(
+            '[{"id":"que_1","sessionID":"ses_1","questions":[]}]',
+          );
+        case '/session/ses_1':
+          expect(request.method, 'DELETE');
+          request.response.write('true');
+      }
+      await request.response.close();
+    });
+    expect((await client.projects()).single.id, 'p');
+    expect((await client.sessions(directory)).single.id, 'ses_1');
+    expect(
+      (await client.createSession(directory, title: ' Test lane ')).id,
+      'ses_1',
+    );
+    await client.createSession(directory, title: ' ');
+    expect(
+      (await client.sessionStatus(directory: directory))['ses_1']!.isBusy,
+      isTrue,
+    );
+    expect(
+      (await client.pendingPermissions(directory: directory)).single.id,
+      'per_1',
+    );
+    expect(
+      (await client.pendingQuestions(directory: directory)).single.id,
+      'que_1',
+    );
+    await client.deleteSession('ses_1', directory: directory);
+    expect(seen, hasLength(8));
+  });
+
+  test(
+    'status and pending requests also support the default directory',
+    () async {
+      final client = await serve((request) {
+        expect(request.uri.queryParameters, isEmpty);
+        request.response.write(
+          request.uri.path == '/session/status' ? '{}' : '[]',
+        );
+        unawaited(request.response.close());
+      });
+      expect(await client.sessionStatus(), isEmpty);
+      expect(await client.pendingPermissions(), isEmpty);
+      expect(await client.pendingQuestions(), isEmpty);
+    },
+  );
 }

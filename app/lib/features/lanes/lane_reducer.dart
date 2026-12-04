@@ -1,0 +1,258 @@
+import '../../core/opencode/models.dart';
+import '../../core/opencode/opencode_event.dart';
+import 'lane_state.dart';
+
+DateTime _latest(DateTime a, DateTime? b) => b != null && b.isAfter(a) ? b : a;
+
+OpencodeProject projectForSession(
+  List<OpencodeProject> projects,
+  OpencodeSession session,
+) {
+  final byId = projects
+      .where((project) => project.id == session.projectId)
+      .firstOrNull;
+  if (byId != null) return byId;
+  final byPath =
+      projects
+          .where(
+            (project) => [project.worktree, ...project.sandboxes].any(
+              (path) =>
+                  path == session.directory ||
+                  (path != '/' && session.directory.startsWith('$path/')),
+            ),
+          )
+          .toList()
+        ..sort((a, b) => b.worktree.length.compareTo(a.worktree.length));
+  return byPath.firstOrNull ??
+      OpencodeProject(
+        id: session.projectId.isNotEmpty
+            ? session.projectId
+            : session.directory,
+        worktree: session.directory,
+      );
+}
+
+LaneState laneSnapshot({
+  required List<OpencodeProject> projects,
+  required List<OpencodeSession> sessions,
+  required Map<String, OpencodeSessionStatus> statuses,
+  required List<PendingRequest> permissions,
+  required List<PendingRequest> questions,
+  required LaneState previous,
+}) {
+  final permissionMap = {
+    for (final request in permissions) request.id: request.sessionId,
+  };
+  final questionMap = {
+    for (final request in questions) request.id: request.sessionId,
+  };
+  final allProjects = {for (final project in projects) project.id: project};
+  final lanes = <String, Lane>{};
+  for (final session in sessions) {
+    if (session.parentId != null || session.id.isEmpty) continue;
+    final project = projectForSession(allProjects.values.toList(), session);
+    allProjects[project.id] = project;
+    final old = previous.lanes[session.id];
+    final busy = statuses[session.id]?.isBusy ?? false;
+    final lastError = busy ? null : old?.lastError;
+    lanes[session.id] = Lane(
+      id: session.id,
+      title: session.title,
+      directory: session.directory.isEmpty
+          ? project.worktree
+          : session.directory,
+      projectId: project.id,
+      updatedAt: _latest(
+        session.updatedAt ??
+            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        old?.updatedAt,
+      ),
+      status: busy
+          ? LaneStatus.busy
+          : lastError != null
+          ? LaneStatus.error
+          : LaneStatus.idle,
+      pendingPermission: permissionMap.values
+          .where((id) => id == session.id)
+          .length,
+      pendingQuestion: questionMap.values
+          .where((id) => id == session.id)
+          .length,
+      lastError: lastError,
+    );
+  }
+  return LaneState(
+    projects: allProjects.values.toList(),
+    lanes: lanes,
+    permissions: permissionMap,
+    questions: questionMap,
+    childSessionIds: {
+      for (final session in sessions)
+        if (session.parentId != null) session.id,
+    },
+    reconnecting: previous.reconnecting,
+  );
+}
+
+// No clock or I/O here: timestamps arrive with the event at the SSE boundary.
+LaneState apply(LaneState state, OpencodeEvent event) {
+  final properties = event.properties;
+  final id = event.sessionID;
+  if (event.type == 'project.updated') {
+    final project = OpencodeProject.fromJson(properties);
+    if (project.id.isEmpty || project.worktree.isEmpty) return state;
+    return state.copyWith(
+      projects: [
+        for (final old in state.projects)
+          if (old.id != project.id) old,
+        project,
+      ],
+    );
+  }
+  if (id == null || id.isEmpty) return state;
+  final old = state.lanes[id];
+  if (event.type == 'session.deleted') {
+    return state.copyWith(
+      lanes: {...state.lanes}..remove(id),
+      childSessionIds: {...state.childSessionIds}..remove(id),
+      permissions: {...state.permissions}
+        ..removeWhere((_, sessionId) => sessionId == id),
+      questions: {...state.questions}
+        ..removeWhere((_, sessionId) => sessionId == id),
+    );
+  }
+  if (event.type == 'session.created' || event.type == 'session.updated') {
+    final info = jsonObject(properties['info']);
+    if (info.isEmpty) return state;
+    final session = OpencodeSession.fromJson({
+      ...info,
+      'id': id,
+      'directory':
+          jsonString(info['directory']) ??
+          old?.directory ??
+          event.directory ??
+          '',
+      'projectID': jsonString(info['projectID']) ?? old?.projectId ?? '',
+    });
+    if (session.parentId != null ||
+        (state.childSessionIds.contains(id) && !info.containsKey('parentID'))) {
+      return state.copyWith(
+        lanes: {...state.lanes}..remove(id),
+        childSessionIds: {...state.childSessionIds, id},
+      );
+    }
+    final project = projectForSession(state.projects, session);
+    final lane = Lane(
+      id: id,
+      title: jsonString(info['title']) ?? old?.title ?? session.title,
+      directory: session.directory.isEmpty
+          ? project.worktree
+          : session.directory,
+      projectId: project.id,
+      status: old?.status ?? LaneStatus.idle,
+      lastError: old?.lastError,
+      updatedAt: _latest(
+        old?.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        session.updatedAt ?? event.receivedAt,
+      ),
+      pendingPermission: state.permissions.values
+          .where((sessionId) => sessionId == id)
+          .length,
+      pendingQuestion: state.questions.values
+          .where((sessionId) => sessionId == id)
+          .length,
+    );
+    return state.copyWith(
+      projects: state.projects.any((item) => item.id == project.id)
+          ? state.projects
+          : [...state.projects, project],
+      lanes: {...state.lanes, id: lane},
+      childSessionIds: {...state.childSessionIds}..remove(id),
+    );
+  }
+  if (const [
+    'permission.asked',
+    'permission.replied',
+    'question.asked',
+    'question.replied',
+    'question.rejected',
+  ].contains(event.type)) {
+    final isPermission = event.type.startsWith('permission.');
+    final requests = {...(isPermission ? state.permissions : state.questions)};
+    final asked = event.type.endsWith('.asked');
+    final requestId = jsonString(properties[asked ? 'id' : 'requestID']);
+    if (requestId == null) return state;
+    if (asked) {
+      requests[requestId] = id;
+    } else {
+      requests.remove(requestId);
+    }
+    return state.copyWith(
+      permissions: isPermission ? requests : null,
+      questions: isPermission ? null : requests,
+      lanes: old == null
+          ? null
+          : {
+              ...state.lanes,
+              id: old.copyWith(
+                pendingPermission: isPermission
+                    ? requests.values
+                          .where((sessionId) => sessionId == id)
+                          .length
+                    : null,
+                pendingQuestion: isPermission
+                    ? null
+                    : requests.values
+                          .where((sessionId) => sessionId == id)
+                          .length,
+                updatedAt: _latest(old.updatedAt, event.receivedAt),
+              ),
+            },
+    );
+  }
+  if (old == null) return state;
+  Lane? lane;
+  switch (event.type) {
+    case 'session.status':
+      final status = OpencodeSessionStatus.fromJson(
+        jsonObject(properties['status']),
+      );
+      if (status.isBusy) {
+        lane = old.copyWith(status: LaneStatus.busy, clearError: true);
+      } else if (status.type == 'idle') {
+        lane = old.copyWith(
+          status: old.lastError == null ? LaneStatus.idle : LaneStatus.error,
+        );
+      }
+    case 'session.idle':
+      lane = old.copyWith(
+        status: old.lastError == null ? LaneStatus.idle : LaneStatus.error,
+      );
+    case 'session.error':
+      final error = jsonObject(properties['error']);
+      lane = old.copyWith(
+        status: LaneStatus.error,
+        lastError:
+            jsonString(jsonObject(error['data'])['message']) ??
+            jsonString(error['message']) ??
+            jsonString(error['name']) ??
+            'Đã xảy ra lỗi.',
+      );
+    case 'message.updated':
+      final time = jsonObject(jsonObject(properties['info'])['time']);
+      lane = old.copyWith(
+        updatedAt: _latest(
+          old.updatedAt,
+          jsonTime(time['completed']) ??
+              jsonTime(time['created']) ??
+              event.receivedAt,
+        ),
+      );
+  }
+  if (lane == null) return state;
+  // Message updates affect activity time only, never the lane's title or status.
+  if (event.type != 'message.updated') {
+    lane = lane.copyWith(updatedAt: _latest(lane.updatedAt, event.receivedAt));
+  }
+  return state.copyWith(lanes: {...state.lanes, id: lane});
+}

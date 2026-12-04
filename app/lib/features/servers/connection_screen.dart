@@ -6,12 +6,18 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/ssh/host_key_policy.dart';
+import '../lanes/lanes_screen.dart';
 import 'server_repository.dart';
 
 class ConnectionScreen extends ConsumerStatefulWidget {
-  const ConnectionScreen({super.key, required this.serverId});
+  const ConnectionScreen({
+    super.key,
+    required this.serverId,
+    this.selectedSessionId,
+  });
 
   final String serverId;
+  final String? selectedSessionId;
 
   @override
   ConsumerState<ConnectionScreen> createState() => _ConnectionScreenState();
@@ -54,6 +60,13 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
       });
     }
 
+    if (connection.status == ConnectionStatus.ready) {
+      return LanesScreen(
+        serverId: widget.serverId,
+        selectedSessionId: widget.selectedSessionId,
+      );
+    }
+
     return Scaffold(
       appBar: AppBar(
         title: Text(profile?.name ?? 'Kết nối server'),
@@ -91,18 +104,6 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     connection: connection,
                   ),
                 const SizedBox(height: 16),
-                if (connection.status == ConnectionStatus.ready) ...[
-                  Text(
-                    'opencode ${connection.version} — sẵn sàng',
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
-                  const SizedBox(height: 8),
-                  SelectableText(
-                    'Cổng local: ${connection.localPort} (127.0.0.1)',
-                  ),
-                  const SizedBox(height: 16),
-                  const Text('Danh sách lane sẽ xuất hiện tại đây.'),
-                ],
                 if (connection.status == ConnectionStatus.idle)
                   const Text('Chưa kết nối server.'),
                 if (connection.error case final error?) ...[

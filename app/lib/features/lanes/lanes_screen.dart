@@ -1,0 +1,431 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../core/connection/connection_manager.dart';
+import '../../core/opencode/models.dart';
+import '../servers/server_repository.dart';
+import 'lane_state.dart';
+import 'lanes_controller.dart';
+
+String relativeUpdatedAt(DateTime updatedAt, DateTime now) {
+  final elapsed = now.difference(updatedAt);
+  if (updatedAt.millisecondsSinceEpoch == 0) return 'Chưa rõ thời gian';
+  if (elapsed.inMinutes < 1) return 'Vừa xong';
+  if (elapsed.inHours < 1) return '${elapsed.inMinutes} phút trước';
+  if (elapsed.inDays < 1) return '${elapsed.inHours} giờ trước';
+  return '${elapsed.inDays} ngày trước';
+}
+
+class LanesScreen extends ConsumerStatefulWidget {
+  const LanesScreen({
+    super.key,
+    required this.serverId,
+    this.selectedSessionId,
+  });
+
+  final String serverId;
+  final String? selectedSessionId;
+
+  @override
+  ConsumerState<LanesScreen> createState() => _LanesScreenState();
+}
+
+class _LanesScreenState extends ConsumerState<LanesScreen> {
+  Timer? _clock;
+
+  @override
+  void initState() {
+    super.initState();
+    _clock = Timer.periodic(const Duration(minutes: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _clock?.cancel();
+    super.dispose();
+  }
+
+  String get _serverPath => '/servers/${Uri.encodeComponent(widget.serverId)}';
+
+  @override
+  Widget build(BuildContext context) {
+    final state = ref.watch(lanesControllerProvider(widget.serverId));
+    final profiles = ref.watch(serverRepositoryProvider).asData?.value;
+    final profile = profiles
+        ?.where((profile) => profile.id == widget.serverId)
+        .firstOrNull;
+    final selected = state.lanes[widget.selectedSessionId];
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    final chatOnly = !wide && widget.selectedSessionId != null;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          chatOnly
+              ? selected?.title ?? 'Lane'
+              : profile?.name ?? 'Danh sách lane',
+        ),
+        leading: IconButton(
+          tooltip: widget.selectedSessionId == null
+              ? 'Về danh sách server'
+              : 'Về danh sách lane',
+          onPressed: () =>
+              context.go(widget.selectedSessionId == null ? '/' : _serverPath),
+          icon: const Icon(Icons.arrow_back),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Sửa server',
+            onPressed: () => context.push('$_serverPath/edit'),
+            icon: const Icon(Icons.edit_outlined),
+          ),
+          IconButton(
+            tooltip: 'Ngắt kết nối',
+            onPressed: () => ref
+                .read(connectionManagerProvider.notifier)
+                .disconnect(widget.serverId),
+            icon: const Icon(Icons.link_off),
+          ),
+        ],
+      ),
+      floatingActionButton: chatOnly
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: state.projects.isEmpty
+                  ? null
+                  : () => _newLane(state.projects),
+              icon: const Icon(Icons.add),
+              label: const Text('Lane mới'),
+            ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            if (state.reconnecting)
+              const _StatusBanner(
+                icon: Icons.sync,
+                message: 'Đang kết nối lại luồng cập nhật…',
+              ),
+            if (state.error case final error?)
+              _StatusBanner(
+                icon: Icons.error_outline,
+                message: error,
+                onRetry: () => ref
+                    .read(lanesControllerProvider(widget.serverId).notifier)
+                    .refresh(),
+              ),
+            if (state.isLoading) const LinearProgressIndicator(),
+            Expanded(
+              child: wide
+                  ? Row(
+                      children: [
+                        SizedBox(width: 360, child: _laneList(state)),
+                        const VerticalDivider(width: 1),
+                        Expanded(child: _chat(selected)),
+                      ],
+                    )
+                  : chatOnly
+                  ? _chat(selected)
+                  : _laneList(state),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _chat(Lane? lane) => ChatPlaceholder(
+    title: lane?.title,
+    selected: widget.selectedSessionId != null,
+  );
+
+  Widget _laneList(LaneState state) => RefreshIndicator(
+    onRefresh: () =>
+        ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
+    child: CustomScrollView(
+      key: const ValueKey('lane-list'),
+      physics: const AlwaysScrollableScrollPhysics(),
+      slivers: [
+        if (state.lanes.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.forum_outlined, size: 48),
+                    const SizedBox(height: 12),
+                    Text(
+                      state.isLoading ? 'Đang tải lane…' : 'Chưa có lane nào',
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      state.projects.isEmpty
+                          ? 'Kéo xuống để tải lại danh sách project.'
+                          : 'Bấm ＋ Lane mới để bắt đầu.',
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        for (final group in state.groups) ...[
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
+              child: Text(
+                group.project.name,
+                key: ValueKey('project-${group.project.id}'),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+          ),
+          SliverList.builder(
+            itemCount: group.lanes.length,
+            itemBuilder: (context, index) {
+              final lane = group.lanes[index];
+              return ListTile(
+                key: ValueKey('lane-${lane.id}'),
+                selected: lane.id == widget.selectedSessionId,
+                title: Text(
+                  lane.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Padding(
+                  padding: const EdgeInsets.only(top: 4, bottom: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        relativeUpdatedAt(
+                          lane.updatedAt,
+                          DateTime.now().toUtc(),
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      LaneBadges(lane: lane),
+                      if (lane.lastError case final error?)
+                        Text(
+                          error,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                    ],
+                  ),
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => context.go(
+                  '$_serverPath/lanes/${Uri.encodeComponent(lane.id)}',
+                ),
+              );
+            },
+          ),
+        ],
+        const SliverToBoxAdapter(child: SizedBox(height: 96)),
+      ],
+    ),
+  );
+
+  Future<void> _newLane(List<OpencodeProject> projects) => showDialog<void>(
+    context: context,
+    builder: (context) => _NewLaneDialog(
+      projects: projects,
+      onCreate: (directory, title) => ref
+          .read(lanesControllerProvider(widget.serverId).notifier)
+          .createLane(directory, title: title),
+    ),
+  );
+}
+
+class LaneBadges extends StatelessWidget {
+  const LaneBadges({super.key, required this.lane});
+
+  final Lane lane;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    spacing: 8,
+    runSpacing: 4,
+    children: [
+      if (lane.pendingPermission > 0)
+        Text('⚠️ Chờ duyệt (${lane.pendingPermission})'),
+      if (lane.pendingQuestion > 0)
+        Text('❓ Chờ trả lời (${lane.pendingQuestion})'),
+      if (!lane.needsAttention)
+        Text(switch (lane.status) {
+          LaneStatus.busy => '⏳ Đang chạy',
+          LaneStatus.idle => '✅ Rảnh',
+          LaneStatus.error => '❌ Lỗi',
+        }),
+    ],
+  );
+}
+
+class ChatPlaceholder extends StatelessWidget {
+  const ChatPlaceholder({super.key, this.title, this.selected = false});
+
+  final String? title;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (title != null)
+            Text(
+              title!,
+              style: Theme.of(context).textTheme.titleLarge,
+              textAlign: TextAlign.center,
+            ),
+          const SizedBox(height: 12),
+          const Text('Chat — task sau'),
+          if (!selected)
+            const Text(
+              'Chọn một lane để xem cuộc trò chuyện.',
+              textAlign: TextAlign.center,
+            ),
+          if (selected && title == null)
+            const Text('Lane đang tải hoặc không còn tồn tại.'),
+        ],
+      ),
+    ),
+  );
+}
+
+class _StatusBanner extends StatelessWidget {
+  const _StatusBanner({
+    required this.icon,
+    required this.message,
+    this.onRetry,
+  });
+
+  final IconData icon;
+  final String message;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Theme.of(context).colorScheme.secondaryContainer,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: Row(
+        children: [
+          Icon(icon, size: 18),
+          const SizedBox(width: 8),
+          Expanded(child: Text(message)),
+          if (onRetry != null)
+            TextButton(onPressed: onRetry, child: const Text('Thử lại')),
+        ],
+      ),
+    ),
+  );
+}
+
+class _NewLaneDialog extends StatefulWidget {
+  const _NewLaneDialog({required this.projects, required this.onCreate});
+
+  final List<OpencodeProject> projects;
+  final Future<OpencodeSession> Function(String directory, String? title)
+  onCreate;
+
+  @override
+  State<_NewLaneDialog> createState() => _NewLaneDialogState();
+}
+
+class _NewLaneDialogState extends State<_NewLaneDialog> {
+  final _title = TextEditingController();
+  late String _directory = widget.projects.first.worktree;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _title.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_saving,
+    child: AlertDialog(
+      title: const Text('Lane mới'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DropdownButtonFormField<String>(
+              key: const ValueKey('new-lane-project'),
+              initialValue: _directory,
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Project'),
+              items: [
+                for (final project in widget.projects)
+                  DropdownMenuItem(
+                    value: project.worktree,
+                    child: Text(project.name),
+                  ),
+              ],
+              onChanged: _saving
+                  ? null
+                  : (value) => setState(() => _directory = value!),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              key: const ValueKey('new-lane-title'),
+              controller: _title,
+              enabled: !_saving,
+              decoration: const InputDecoration(
+                labelText: 'Tiêu đề (tuỳ chọn)',
+              ),
+              textCapitalization: TextCapitalization.sentences,
+            ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(_error!),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context),
+          child: const Text('Huỷ'),
+        ),
+        FilledButton(
+          onPressed: _saving ? null : _create,
+          child: Text(_saving ? 'Đang tạo…' : 'Tạo lane'),
+        ),
+      ],
+    ),
+  );
+
+  Future<void> _create() async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.onCreate(
+        _directory,
+        _title.text.trim().isEmpty ? null : _title.text.trim(),
+      );
+      if (mounted) Navigator.pop(context);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = 'Không tạo được lane. Vui lòng thử lại.';
+        });
+      }
+    }
+  }
+}
