@@ -69,7 +69,7 @@ depends: []
 | `scripts/oc-fix.sh NNN <file-review>` | Gửi review cho opencode sửa tiếp trong cùng session |
 | `scripts/oc-diff.sh NNN` | In tóm tắt + diff của task so với main (để review) |
 | `scripts/verify.sh [thư mục]` | Kiểm tra: shellcheck, flutter analyze/test nếu có app |
-| `scripts/ship.sh NNN` | rebase + verify → PR → squash merge → dọn dẹp |
+| `scripts/ship.sh NNN` | rebase + verify → PR → squash merge → lưu trữ session opencode của task (`oc-archive.py`) → dọn dẹp |
 | `scripts/status.sh` | Liệt kê task, worktree, PR đang mở |
 
 Biến môi trường: `OC_MODEL` (mặc định `xingchi/gpt-6.1-sol`), `OC_ATTACH` (URL `opencode serve` để phiên hiện trên app), `OC_TIMEOUT` (giây, mặc định 3600).

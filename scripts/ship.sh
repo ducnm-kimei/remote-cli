@@ -36,6 +36,8 @@ pr="$(gh pr view "$br" --json url -q .url)"; log "PR: $pr"
 # No CI by design: local verify (before and after rebase) is the merge gate.
 gh pr merge "$br" --squash --subject "$title" --delete-branch=false >/dev/null
 log "đã merge $pr"
+# Hide this task's opencode sessions from session lists (archive; temp ones deleted).
+python3 "$ROOT/scripts/oc-archive.py" "$wt" || true
 git -C "$ROOT" worktree remove --force "$wt"
 git -C "$ROOT" branch -D "$br" >/dev/null 2>&1 || true
 git -C "$ROOT" push -q origin --delete "$br" 2>/dev/null || true
