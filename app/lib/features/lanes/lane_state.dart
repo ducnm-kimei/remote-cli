@@ -75,6 +75,8 @@ class LaneState {
     Map<String, Lane> lanes = const {},
     Map<String, String> permissions = const {},
     Map<String, String> questions = const {},
+    Map<String, Map<String, dynamic>> permissionDetails = const {},
+    Map<String, Map<String, dynamic>> questionDetails = const {},
     Set<String> childSessionIds = const {},
     this.isLoading = false,
     this.reconnecting = false,
@@ -83,12 +85,16 @@ class LaneState {
        lanes = Map.unmodifiable(lanes),
        permissions = Map.unmodifiable(permissions),
        questions = Map.unmodifiable(questions),
+       permissionDetails = Map.unmodifiable(permissionDetails),
+       questionDetails = Map.unmodifiable(questionDetails),
        childSessionIds = Set.unmodifiable(childSessionIds);
 
   final List<OpencodeProject> projects;
   final Map<String, Lane> lanes;
   final Map<String, String> permissions;
   final Map<String, String> questions;
+  final Map<String, Map<String, dynamic>> permissionDetails;
+  final Map<String, Map<String, dynamic>> questionDetails;
   final Set<String> childSessionIds;
   final bool isLoading;
   final bool reconnecting;
@@ -119,6 +125,8 @@ class LaneState {
     Map<String, Lane>? lanes,
     Map<String, String>? permissions,
     Map<String, String>? questions,
+    Map<String, Map<String, dynamic>>? permissionDetails,
+    Map<String, Map<String, dynamic>>? questionDetails,
     Set<String>? childSessionIds,
     bool? isLoading,
     bool? reconnecting,
@@ -129,6 +137,8 @@ class LaneState {
     lanes: lanes ?? this.lanes,
     permissions: permissions ?? this.permissions,
     questions: questions ?? this.questions,
+    permissionDetails: permissionDetails ?? this.permissionDetails,
+    questionDetails: questionDetails ?? this.questionDetails,
     childSessionIds: childSessionIds ?? this.childSessionIds,
     isLoading: isLoading ?? this.isLoading,
     reconnecting: reconnecting ?? this.reconnecting,

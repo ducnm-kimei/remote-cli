@@ -9,19 +9,35 @@ class OpencodeConnection {
     required this.tunnel,
     required this.client,
     required this.version,
+    this.binaryPath,
   });
 
   final PortForwarder tunnel;
   final OpencodeClient client;
   final String version;
+  final String? binaryPath;
 
   int get localPort => tunnel.localPort;
 
   static Future<OpencodeConnection> open(
     SshConnection ssh, {
     void Function(BootstrapStage)? onStage,
+  }) => _open(ssh, onStage: onStage);
+
+  static Future<OpencodeConnection> reopen(
+    SshConnection ssh, {
+    String? knownBinary,
+    void Function(BootstrapStage)? onStage,
+  }) => _open(ssh, knownBinary: knownBinary, onStage: onStage);
+
+  static Future<OpencodeConnection> _open(
+    SshConnection ssh, {
+    String? knownBinary,
+    void Function(BootstrapStage)? onStage,
   }) async {
-    await OpencodeBootstrap(ssh).ensureServer(onStage: onStage);
+    final binaryPath = await OpencodeBootstrap(
+      ssh,
+    ).ensureServer(onStage: onStage, knownBinary: knownBinary);
     onStage?.call(BootstrapStage.openingTunnel);
     final tunnel = LocalForwarder(ssh);
     try {
@@ -35,8 +51,9 @@ class OpencodeConnection {
       }
       return OpencodeConnection(
         tunnel: tunnel,
-        client: client,
-        version: health.version,
+          client: client,
+          version: health.version,
+          binaryPath: binaryPath,
       );
     } catch (_) {
       await tunnel.close();

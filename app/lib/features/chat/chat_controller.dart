@@ -108,7 +108,7 @@ class ChatController extends Notifier<ChatState> {
       messages: [
         for (final message in state.messages)
           if (message.delivery == MessageDelivery.sending)
-            message.copyWith(delivery: MessageDelivery.failed)
+            message.copyWith(delivery: MessageDelivery.uncertain)
           else
             message,
       ],
@@ -307,7 +307,9 @@ class ChatController extends Notifier<ChatState> {
 
   Future<bool> retry(String id) async {
     final message = state.messages.where((m) => m.info.id == id).firstOrNull;
-    if (message == null || message.delivery != MessageDelivery.failed) {
+    if (message == null ||
+        (message.delivery != MessageDelivery.failed &&
+            message.delivery != MessageDelivery.uncertain)) {
       return false;
     }
     return _send(message);

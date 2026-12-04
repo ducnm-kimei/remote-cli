@@ -64,7 +64,8 @@ class MessageView extends StatelessWidget {
         if (user && message.delivery != MessageDelivery.confirmed)
           Padding(
             padding: const EdgeInsets.only(top: 6),
-            child: message.delivery == MessageDelivery.failed
+            child: message.delivery == MessageDelivery.failed ||
+                    message.delivery == MessageDelivery.uncertain
                 ? TextButton.icon(
                     onPressed: onRetry,
                     icon: const Icon(Icons.refresh),
@@ -76,6 +77,11 @@ class MessageView extends StatelessWidget {
                         : 'Đã gửi',
                     style: Theme.of(context).textTheme.labelSmall,
                   ),
+          ),
+        if (user && message.delivery == MessageDelivery.uncertain)
+          Text(
+            'Chưa rõ đã gửi chưa',
+            style: Theme.of(context).textTheme.labelSmall,
           ),
       ],
     );

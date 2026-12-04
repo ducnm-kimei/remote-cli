@@ -51,6 +51,7 @@ class SseClient {
   Completer<void>? _retryWake;
   Future<void>? _running;
   bool _closed = false;
+  void Function()? onTransportFailure;
 
   Stream<OpencodeEvent> get events => _controller.stream;
 
@@ -85,8 +86,10 @@ class SseClient {
             final event = OpencodeEvent.fromJson(json);
             if (event.type.isNotEmpty) _emit(event);
           }
+          if (!_closed) _notifyTransportFailure();
         } catch (_) {
           // The owning connection manager reports SSH failures; SSE retries locally.
+          if (!_closed) _notifyTransportFailure();
         } finally {
           http.close(force: true);
           _http = null;
@@ -108,6 +111,14 @@ class SseClient {
 
   void _emit(OpencodeEvent event) {
     if (!_closed) _controller.add(event);
+  }
+
+  void _notifyTransportFailure() {
+    try {
+      onTransportFailure?.call();
+    } catch (_) {
+      // A monitoring callback must not stop the stream from being closed.
+    }
   }
 
   void _stop() {

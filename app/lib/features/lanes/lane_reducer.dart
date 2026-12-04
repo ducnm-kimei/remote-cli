@@ -86,6 +86,12 @@ LaneState laneSnapshot({
     lanes: lanes,
     permissions: permissionMap,
     questions: questionMap,
+    permissionDetails: {
+      for (final request in permissions) request.id: request.toJson(),
+    },
+    questionDetails: {
+      for (final request in questions) request.id: request.toJson(),
+    },
     childSessionIds: {
       for (final session in sessions)
         if (session.parentId != null) session.id,
@@ -179,17 +185,24 @@ LaneState apply(LaneState state, OpencodeEvent event) {
   ].contains(event.type)) {
     final isPermission = event.type.startsWith('permission.');
     final requests = {...(isPermission ? state.permissions : state.questions)};
+    final details = {
+      ...(isPermission ? state.permissionDetails : state.questionDetails),
+    };
     final asked = event.type.endsWith('.asked');
     final requestId = jsonString(properties[asked ? 'id' : 'requestID']);
     if (requestId == null) return state;
     if (asked) {
       requests[requestId] = id;
+      details[requestId] = Map.unmodifiable(properties);
     } else {
       requests.remove(requestId);
+      details.remove(requestId);
     }
     return state.copyWith(
       permissions: isPermission ? requests : null,
       questions: isPermission ? null : requests,
+      permissionDetails: isPermission ? details : null,
+      questionDetails: isPermission ? null : details,
       lanes: old == null
           ? null
           : {

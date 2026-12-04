@@ -32,6 +32,7 @@ class NotificationCoordinator {
   final Ref ref;
   final _subscriptions = <String, StreamSubscription<LaneTransition>>{};
   final _gentleTimes = <String, DateTime>{};
+  final _reportedTransitionKeys = <String>{};
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
   ProviderSubscription<AsyncValue<AppSettings>>? _settingsSubscription;
   ReceivePort? _actionPort;
@@ -216,8 +217,24 @@ class NotificationCoordinator {
       ),
     );
     if (intent == null) return;
+    final key = _transitionKey(intent, transition);
+    if (!_reportedTransitionKeys.add(key)) return;
     if (intent.throttled) _gentleTimes[target.threadIdentifier] = now;
     unawaited(_deliver(intent, transition));
+  }
+
+  String _transitionKey(
+    NotificationIntent intent,
+    LaneTransition transition,
+  ) {
+    if (intent.requestId case final requestId?) {
+      return '${intent.kind.name}:${intent.serverId}:${intent.sessionId}:$requestId';
+    }
+    final lane = transition.after.lanes[intent.sessionId];
+    final activity = lane?.updatedAt.millisecondsSinceEpoch ??
+        transition.event.receivedAt?.millisecondsSinceEpoch ??
+        0;
+    return '${intent.kind.name}:${intent.serverId}:${intent.sessionId}:$activity';
   }
 
   Future<void> _deliver(

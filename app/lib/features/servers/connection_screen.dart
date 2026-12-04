@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/connection_status_widgets.dart';
 import '../../core/connection/connection_failure.dart';
 import '../../core/ssh/host_key_policy.dart';
 import '../lanes/lanes_screen.dart';
@@ -107,6 +108,15 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                 const SizedBox(height: 16),
                 if (connection.status == ConnectionStatus.idle)
                   const Text('Chưa kết nối server.'),
+                if (connection.status == ConnectionStatus.reconnecting) ...[
+                  ReconnectingBanner(
+                    connection: connection,
+                    onRetry: () => ref
+                        .read(connectionManagerProvider.notifier)
+                        .retryNow(widget.serverId),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 if (connection.error case final error?) ...[
                   Text(
                     error.message,
@@ -312,7 +322,9 @@ class _ConnectionStep extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    var active = connection.status == ConnectionStatus.failed
+    var active = connection.status == ConnectionStatus.reconnecting
+        ? ConnectionStatus.openingTunnel
+        : connection.status == ConnectionStatus.failed
         ? connection.failedAt ?? ConnectionStatus.connecting
         : connection.status;
     if (connection.status == ConnectionStatus.failed &&

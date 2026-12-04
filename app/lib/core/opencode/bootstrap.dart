@@ -189,9 +189,12 @@ exit 1
     }
   }
 
-  Future<String> ensureServer({void Function(BootstrapStage)? onStage}) async {
+  Future<String> ensureServer({
+    void Function(BootstrapStage)? onStage,
+    String? knownBinary,
+  }) async {
     onStage?.call(BootstrapStage.locatingOpencode);
-    final binary = await locateBinary();
+    final binary = knownBinary ?? await locateBinary();
     if (await _isHealthy()) return binary;
 
     onStage?.call(BootstrapStage.startingServer);
