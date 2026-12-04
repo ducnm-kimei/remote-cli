@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_screen.dart';
@@ -146,9 +147,7 @@ void main() {
     },
   );
 
-  testWidgets('tapping a lane opens its placeholder route and title', (
-    tester,
-  ) async {
+  testWidgets('tapping a lane opens its chat route and title', (tester) async {
     await showScreen(tester, example());
     await tester.tap(find.byKey(const ValueKey('lane-question')));
     await tester.pumpAndSettle();
@@ -156,8 +155,8 @@ void main() {
       container.read(routerProvider).routeInformationProvider.value.uri.path,
       '/servers/${server.id}/lanes/question',
     );
-    expect(find.text('Chat — task sau'), findsOneWidget);
-    expect(find.text('Cần trả lời'), findsNWidgets(2));
+    expect(find.byType(ChatScreen), findsOneWidget);
+    expect(find.text('Cần trả lời'), findsOneWidget);
     expect(find.byKey(const ValueKey('lane-list')), findsNothing);
     await tester.tap(find.byTooltip('Về danh sách lane'));
     await tester.pumpAndSettle();
@@ -169,7 +168,10 @@ void main() {
     (tester) async {
       await showScreen(tester, example(), size: const Size(900, 1000));
       expect(find.byKey(const ValueKey('lane-list')), findsOneWidget);
-      expect(find.text('Chat — task sau'), findsOneWidget);
+      expect(
+        find.text('Chọn một lane để xem cuộc trò chuyện.'),
+        findsOneWidget,
+      );
       expect(
         tester.getTopLeft(find.byType(ChatPlaceholder)).dx,
         greaterThan(350),
@@ -178,7 +180,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('lane-list')), findsOneWidget);
       expect(find.text('Cần trả lời'), findsNWidgets(2));
-      expect(find.text('Chat — task sau'), findsOneWidget);
+      expect(find.byType(ChatScreen), findsOneWidget);
     },
   );
 

@@ -1,0 +1,83 @@
+import '../../core/opencode/chat_models.dart';
+
+typedef ChatKey = ({String serverId, String sessionId});
+
+class ChatState {
+  ChatState({
+    required this.sessionId,
+    List<ChatMessage> messages = const [],
+    List<ChatRequest> requests = const [],
+    Map<String, String> replying = const {},
+    List<Map<String, dynamic>> todos = const [],
+    this.status = 'idle',
+    this.statusMessage,
+    this.loading = false,
+    this.connected = false,
+    this.stopping = false,
+    this.error,
+    this.sessionError,
+    this.options = const ChatOptions(),
+    this.revision = 0,
+  }) : messages = List.unmodifiable(messages),
+       requests = List.unmodifiable(requests),
+       replying = Map.unmodifiable(replying),
+       todos = List.unmodifiable(todos);
+
+  final String sessionId;
+  final List<ChatMessage> messages;
+  // Arrival order. The UI reverses this so the oldest request is nearest the composer.
+  final List<ChatRequest> requests;
+  final Map<String, String> replying;
+  final List<Map<String, dynamic>> todos;
+  final String status;
+  final String? statusMessage;
+  final bool loading;
+  final bool connected;
+  final bool stopping;
+  final String? error;
+  final String? sessionError;
+  final ChatOptions options;
+  final int revision;
+  bool get busy => status == 'busy' || status == 'retry';
+
+  MessageInfo? get lastAssistant => messages
+      .where((message) => message.info.role == 'assistant')
+      .lastOrNull
+      ?.info;
+
+  ChatState copyWith({
+    List<ChatMessage>? messages,
+    List<ChatRequest>? requests,
+    Map<String, String>? replying,
+    List<Map<String, dynamic>>? todos,
+    String? status,
+    String? statusMessage,
+    bool? loading,
+    bool? connected,
+    bool? stopping,
+    String? error,
+    String? sessionError,
+    ChatOptions? options,
+    int? revision,
+    bool clearError = false,
+    bool clearSessionError = false,
+    bool clearStatusMessage = false,
+  }) => ChatState(
+    sessionId: sessionId,
+    messages: messages ?? this.messages,
+    requests: requests ?? this.requests,
+    replying: replying ?? this.replying,
+    todos: todos ?? this.todos,
+    status: status ?? this.status,
+    statusMessage: clearStatusMessage
+        ? null
+        : statusMessage ?? this.statusMessage,
+    loading: loading ?? this.loading,
+    connected: connected ?? this.connected,
+    stopping: stopping ?? this.stopping,
+    error: clearError ? null : error ?? this.error,
+    sessionError: clearSessionError ? null : sessionError ?? this.sessionError,
+    options: options ?? this.options,
+    revision: revision ?? this.revision,
+  );
+}

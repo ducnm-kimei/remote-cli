@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'models.dart';
+import 'chat_models.dart';
 
 export 'models.dart';
+export 'chat_models.dart';
 
 class OpencodeHealth {
   const OpencodeHealth({required this.healthy, required this.version});
@@ -103,6 +105,152 @@ class OpencodeClient {
 
   Future<List<PendingRequest>> pendingQuestions({String? directory}) =>
       _pending('/question', directory);
+
+  Future<List<ChatMessage>> messages(
+    String sessionId, {
+    required String directory,
+  }) async =>
+      _objects(
+            await _request(
+              'GET',
+              '/session/${Uri.encodeComponent(sessionId)}/message',
+              query: {'directory': directory, 'limit': '100'},
+            ),
+          )
+          .map(ChatMessage.fromJson)
+          .where((message) => message.info.id.isNotEmpty)
+          .toList();
+
+  Future<void> promptAsync(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+  }) async {
+    await _request(
+      'POST',
+      '/session/${Uri.encodeComponent(sessionId)}/prompt_async',
+      query: {'directory': directory},
+      body: {
+        'messageID': ?messageId,
+        'parts': [
+          {'type': 'text', 'text': text},
+        ],
+        if (model != null) 'model': model.toJson(),
+        'agent': ?agent,
+      },
+    );
+  }
+
+  Future<void> abort(String sessionId, {required String directory}) async {
+    await _request(
+      'POST',
+      '/session/${Uri.encodeComponent(sessionId)}/abort',
+      query: {'directory': directory},
+    );
+  }
+
+  Future<List<PermissionRequest>> permissionRequests({
+    required String directory,
+  }) async => _objects(
+    await _request('GET', '/permission', query: {'directory': directory}),
+  ).map(PermissionRequest.fromJson).toList();
+
+  Future<List<QuestionRequest>> questionRequests({
+    required String directory,
+  }) async => _objects(
+    await _request('GET', '/question', query: {'directory': directory}),
+  ).map(QuestionRequest.fromJson).toList();
+
+  Future<void> replyPermission(
+    String requestId,
+    PermissionReply reply, {
+    required String directory,
+    String? message,
+  }) async {
+    await _request(
+      'POST',
+      '/permission/${Uri.encodeComponent(requestId)}/reply',
+      query: {'directory': directory},
+      body: {'reply': reply.name, 'message': ?message},
+    );
+  }
+
+  Future<void> replyQuestion(
+    String requestId,
+    List<List<String>> answers, {
+    required String directory,
+  }) async {
+    await _request(
+      'POST',
+      '/question/${Uri.encodeComponent(requestId)}/reply',
+      query: {'directory': directory},
+      body: {'answers': answers},
+    );
+  }
+
+  Future<void> rejectQuestion(
+    String requestId, {
+    required String directory,
+  }) async {
+    await _request(
+      'POST',
+      '/question/${Uri.encodeComponent(requestId)}/reject',
+      query: {'directory': directory},
+    );
+  }
+
+  Future<ChatOptions> chatOptions({required String directory}) async {
+    final responses = await Future.wait([
+      _request('GET', '/config/providers', query: {'directory': directory}),
+      _request('GET', '/agent', query: {'directory': directory}),
+      _request('GET', '/config', query: {'directory': directory}),
+    ]);
+    final providers = jsonObject(responses[0]);
+    final config = jsonObject(responses[2]);
+    final models = <ChatModel>[];
+    for (final provider in _objects(providers['providers'])) {
+      for (final entry in jsonObject(provider['models']).entries) {
+        models.add(
+          ChatModel.fromJson({
+            ...jsonObject(entry.value),
+            'providerID': provider['id'],
+            'modelID': entry.key,
+          }),
+        );
+      }
+    }
+    final agents = _objects(responses[1])
+        .where((json) => json['hidden'] != true)
+        .map(ChatAgent.fromJson)
+        .where(
+          (agent) =>
+              agent.name.isNotEmpty &&
+              (agent.mode == 'primary' || agent.mode == 'all'),
+        )
+        .toList();
+    final configured = jsonString(config['model']);
+    final defaults = jsonObject(providers['default']);
+    final fallback = defaults.entries.firstOrNull;
+    return ChatOptions(
+      models: models,
+      agents: agents,
+      defaultModel:
+          models.where((model) => model.id == configured).firstOrNull ??
+          (fallback == null
+              ? models.firstOrNull
+              : ChatModel(
+                  providerId: fallback.key,
+                  modelId: '${fallback.value}',
+                )),
+      defaultAgent:
+          jsonString(config['default_agent']) ??
+          agents.where((agent) => agent.name == 'build').firstOrNull?.name ??
+          agents.firstOrNull?.name,
+    );
+  }
 
   Future<List<PendingRequest>> _pending(String path, String? directory) async =>
       _objects(await _request('GET', path, query: _directory(directory)))

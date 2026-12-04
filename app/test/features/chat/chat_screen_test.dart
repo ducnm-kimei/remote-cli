@@ -1,0 +1,518 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/features/chat/chat_controller.dart';
+import 'package:remote_cli/features/chat/chat_screen.dart';
+import 'package:remote_cli/features/chat/message_view.dart';
+import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+
+import '../../support/fake_chat.dart';
+import '../../support/fake_lanes.dart';
+
+void main() {
+  late ProviderContainer container;
+  late FakeChatClient client;
+  late FakeLanesController lanes;
+
+  setUp(() {
+    client = FakeChatClient();
+    lanes = FakeLanesController(
+      'server',
+      LaneState(lanes: {chatLane.id: chatLane}),
+    );
+    container = ProviderContainer(
+      overrides: [
+        laneClientProvider('server').overrideWithValue(client),
+        lanesControllerProvider('server').overrideWith(() => lanes),
+      ],
+    );
+    addTearDown(container.dispose);
+  });
+
+  Future<void> showChat(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          home: ChatScreen(serverId: 'server', lane: chatLane),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'renders user text, markdown and horizontally scrolling code with copy',
+    (tester) async {
+      client.history = [
+        textMessage('msg_u', 'Xin chào', role: 'user'),
+        textMessage(
+          'msg_a',
+          '**Nội dung**\n\n```dart\nprint("pong");\n```',
+          created: 2,
+        ),
+      ];
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      await showChat(tester);
+      expect(find.text('Xin chào'), findsOneWidget);
+      expect(find.byType(ChatMarkdown), findsOneWidget);
+      expect(find.byType(CodeBlock), findsOneWidget);
+      expect(
+        tester
+            .widgetList<SingleChildScrollView>(
+              find.byType(SingleChildScrollView),
+            )
+            .any((view) => view.scrollDirection == Axis.horizontal),
+        isTrue,
+      );
+      await tester.tap(find.byTooltip('Sao chép mã'));
+      await tester.pump();
+      expect(copied, contains('print("pong");'));
+    },
+  );
+
+  testWidgets(
+    'tool expands input/output and diff, truncating output to 200 lines',
+    (tester) async {
+      final part = ChatPart({
+        'id': 'prt_tool',
+        'type': 'tool',
+        'tool': 'edit',
+        'state': {
+          'status': 'completed',
+          'title': 'lib/main.dart',
+          'input': {'filePath': 'lib/main.dart'},
+          'output': List.generate(205, (index) => 'output-$index').join('\n'),
+          'metadata': {'diff': '-old\n+new'},
+        },
+      });
+      client.history = [
+        textMessage('msg_a', '').copyWith(parts: [part]),
+      ];
+      await showChat(tester);
+      expect(find.text('Đầu vào'), findsNothing);
+      await tester.tap(find.text('edit  lib/main.dart'));
+      await tester.pumpAndSettle();
+      expect(find.text('Đầu vào'), findsOneWidget);
+      expect(find.text('Xem thêm'), findsOneWidget);
+      final codes = tester
+          .widgetList<CodeBlock>(find.byType(CodeBlock))
+          .toList();
+      expect(
+        codes.any(
+          (code) =>
+              code.text.contains('output-199') &&
+              !code.text.contains('output-200'),
+        ),
+        isTrue,
+      );
+      expect(codes.singleWhere((code) => code.diff).text, '-old\n+new');
+    },
+  );
+
+  for (final reply in PermissionReply.values) {
+    testWidgets(
+      'one tap permission ${reply.name} calls API and waits for acknowledgement',
+      (tester) async {
+        client.permissionList = [chatPermission()];
+        client.replyGate = Completer<void>();
+        await showChat(tester);
+        await tester.tap(find.byKey(ValueKey('per_1-${reply.name}')));
+        await tester.pump();
+        expect(client.replies, [
+          {'id': 'per_1', 'directory': '/project', 'reply': reply.name},
+        ]);
+        expect(find.byType(AlertDialog), findsNothing);
+        for (final choice in PermissionReply.values) {
+          expect(
+            tester
+                .widget<FilledButton>(
+                  find.byKey(ValueKey('per_1-${choice.name}')),
+                )
+                .onPressed,
+            isNull,
+          );
+        }
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        client.replyGate!.complete();
+        await tester.pump();
+        expect(find.text('⚠️ Agent xin quyền'), findsOneWidget);
+        lanes.emitEvent(
+          chatEvent('permission.replied', {'requestID': 'per_1'}),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('⚠️ Agent xin quyền'), findsNothing);
+      },
+    );
+  }
+
+  testWidgets(
+    'permission failure shows snackbar and lets another choice retry',
+    (tester) async {
+      client.permissionList = [chatPermission()];
+      client.failReply = true;
+      await showChat(tester);
+      await tester.tap(find.byKey(const ValueKey('per_1-once')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Không gửi được yêu cầu. Vui lòng thử lại.'),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const ValueKey('per_1-always')))
+            .onPressed,
+        isNotNull,
+      );
+      client.failReply = false;
+      await tester.tap(find.byKey(const ValueKey('per_1-reject')));
+      await tester.pump();
+      expect(client.replies.last['reply'], 'reject');
+    },
+  );
+
+  testWidgets('single choice sends immediately; skip calls reject', (
+    tester,
+  ) async {
+    client.questionList = [chatQuestion()];
+    await showChat(tester);
+    await tester.tap(find.byKey(const ValueKey('que_1-0-A')));
+    await tester.pump();
+    expect(client.replies.single['answers'], [
+      ['A'],
+    ]);
+    lanes.emitEvent(chatEvent('question.replied', {'requestID': 'que_1'}));
+    await tester.pumpAndSettle();
+    expect(find.text('❓ Agent hỏi'), findsNothing);
+    lanes.emitEvent(
+      chatEvent('question.asked', {
+        'id': 'que_2',
+        'questions': [
+          {'question': '?', 'options': []},
+        ],
+      }),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Bỏ qua'));
+    await tester.pump();
+    expect(client.replies.last, {
+      'id': 'que_2',
+      'directory': '/project',
+      'reject': true,
+    });
+  });
+
+  testWidgets('multiple choices toggle locally and only send on Gửi', (
+    tester,
+  ) async {
+    client.questionList = [chatQuestion(multiple: true)];
+    await showChat(tester);
+    final send = find.byKey(const ValueKey('que_1-send'));
+    expect(tester.widget<FilledButton>(send).onPressed, isNull);
+    await tester.tap(find.byKey(const ValueKey('que_1-0-A')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('que_1-0-B')));
+    await tester.pump();
+    expect(client.replies, isEmpty);
+    await tester.tap(send);
+    await tester.pump();
+    expect(client.replies.single['answers'], [
+      ['A', 'B'],
+    ]);
+  });
+
+  testWidgets('multiple questions require an answer to every question', (
+    tester,
+  ) async {
+    client.questionList = [chatQuestion(count: 2)];
+    await showChat(tester);
+    final first = find.byKey(const ValueKey('que_1-0-A'));
+    await tester.ensureVisible(first);
+    await tester.tap(first);
+    await tester.pump();
+    final send = find.byKey(const ValueKey('que_1-send'));
+    expect(tester.widget<FilledButton>(send).onPressed, isNull);
+    final second = find.byKey(const ValueKey('que_1-1-B'));
+    await tester.ensureVisible(second);
+    await tester.tap(second);
+    await tester.pump();
+    expect(client.replies, isEmpty);
+    await tester.ensureVisible(send);
+    await tester.tap(send);
+    await tester.pump();
+    expect(client.replies.single['answers'], [
+      ['A'],
+      ['B'],
+    ]);
+  });
+
+  testWidgets('Khác… sends the custom text as a label', (tester) async {
+    client.questionList = [chatQuestion(custom: true)];
+    await showChat(tester);
+    await tester.tap(find.text('Khác…'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Câu trả lời khác'),
+      'Tự nhập',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('Gửi câu trả lời khác'));
+    await tester.pump();
+    expect(client.replies.single['answers'], [
+      ['Tự nhập'],
+    ]);
+  });
+
+  testWidgets(
+    'composer changes Gửi ↔ Dừng, preserves lane draft and can send during a pending request',
+    (tester) async {
+      await showChat(tester);
+      await tester.enterText(
+        find.byKey(const ValueKey('chat-input')),
+        'Bản nháp',
+      );
+      expect(
+        container.read(chatPreferencesProvider(chatKey)).draft,
+        'Bản nháp',
+      );
+      lanes.emitEvent(
+        chatEvent('session.status', {
+          'status': {'type': 'busy'},
+        }),
+      );
+      lanes.emitEvent(
+        chatEvent('permission.asked', {
+          'id': 'per_1',
+          'permission': 'bash',
+          'patterns': ['npm test'],
+        }),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('chat-stop')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('chat-send-busy')));
+      await tester.pumpAndSettle();
+      expect(client.prompts.single['text'], 'Bản nháp');
+      expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
+      await tester.tap(find.byKey(const ValueKey('chat-stop')));
+      await tester.pumpAndSettle();
+      expect(client.aborts, 1);
+      lanes.emitEvent(
+        chatEvent('session.status', {
+          'status': {'type': 'idle'},
+        }),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
+    },
+  );
+
+  testWidgets('new content respects scroll position and shows ↓ Tin mới', (
+    tester,
+  ) async {
+    client.history = List.generate(
+      30,
+      (index) => textMessage(
+        'msg_$index',
+        'Tin $index\n${'nội dung\n' * 4}',
+        created: index,
+      ),
+    );
+    await showChat(tester);
+    final list = find.byKey(const ValueKey('chat-messages'));
+    final scroll = tester.widget<ListView>(list).controller!;
+    expect(scroll.position.maxScrollExtent - scroll.offset, lessThan(2));
+    await tester.drag(list, const Offset(0, 600));
+    await tester.pumpAndSettle();
+    final before = scroll.offset;
+    lanes.emitEvent(
+      chatEvent('message.updated', {
+        'info': {
+          'id': 'msg_new',
+          'sessionID': chatKey.sessionId,
+          'role': 'assistant',
+          'time': {'created': 100},
+        },
+      }),
+    );
+    lanes.emitEvent(
+      chatEvent('message.part.updated', {
+        'part': {
+          'id': 'prt_new',
+          'messageID': 'msg_new',
+          'sessionID': chatKey.sessionId,
+          'type': 'text',
+          'text': 'Tin cuối',
+        },
+      }),
+    );
+    await tester.pumpAndSettle();
+    expect(scroll.offset, closeTo(before, 2));
+    expect(find.text('↓ Tin mới'), findsOneWidget);
+    await tester.tap(find.text('↓ Tin mới'));
+    await tester.pumpAndSettle();
+    expect(find.text('↓ Tin mới'), findsNothing);
+    expect(scroll.position.maxScrollExtent - scroll.offset, lessThan(2));
+    expect(find.text('Tin cuối'), findsOneWidget);
+  });
+
+  testWidgets(
+    'custom multiple choice can be toggled and requires explicit send',
+    (tester) async {
+      client.questionList = [chatQuestion(multiple: true, custom: true)];
+      await showChat(tester);
+      await tester.tap(find.text('Khác…'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Câu trả lời khác'),
+        'Tự nhập',
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('Gửi câu trả lời khác'));
+      await tester.pumpAndSettle();
+      expect(client.replies, isEmpty);
+      final send = find.byKey(const ValueKey('que_1-send'));
+      expect(tester.widget<FilledButton>(send).onPressed, isNotNull);
+      await tester.tap(find.text('Khác: Tự nhập'));
+      await tester.pump();
+      expect(tester.widget<FilledButton>(send).onPressed, isNull);
+      await tester.tap(find.text('Khác: Tự nhập'));
+      await tester.pump();
+      await tester.tap(send);
+      await tester.pump();
+      expect(client.replies.single['answers'], [
+        ['Tự nhập'],
+      ]);
+    },
+  );
+
+  testWidgets('oldest pending request is closest to the editable composer', (
+    tester,
+  ) async {
+    client.permissionList = [
+      chatPermission('per_old'),
+      chatPermission('per_new'),
+    ];
+    await showChat(tester);
+    final old = find.byKey(const ValueKey('per_old-once'));
+    final recent = find.byKey(const ValueKey('per_new-once'));
+    expect(
+      tester.getTopLeft(old).dy,
+      greaterThan(tester.getTopLeft(recent).dy),
+    );
+    expect(
+      tester.getBottomLeft(old).dy,
+      lessThan(tester.getTopLeft(find.byKey(const ValueKey('chat-input'))).dy),
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('chat-input')),
+      'Vẫn nhập được',
+    );
+    expect(
+      container.read(chatPreferencesProvider(chatKey)).draft,
+      'Vẫn nhập được',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('chat-send')));
+    await tester.pumpAndSettle();
+    expect(client.prompts.single['text'], 'Vẫn nhập được');
+  });
+
+  testWidgets(
+    'draft survives leaving chat and model/agent menus control next prompt',
+    (tester) async {
+      await showChat(tester);
+      await tester.enterText(
+        find.byKey(const ValueKey('chat-input')),
+        'Bản nháp giữ lại',
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      await showChat(tester);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('chat-input')))
+            .controller!
+            .text,
+        'Bản nháp giữ lại',
+      );
+      await tester.tap(find.byTooltip('Chọn model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('✓ xingchi/gpt-6.1-sol'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Chọn agent'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('plan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('chat-send')));
+      await tester.pumpAndSettle();
+      expect(client.prompts.single['text'], 'Bản nháp giữ lại');
+      expect(client.prompts.single['model'], chatModel.toJson());
+      expect(client.prompts.single['agent'], 'plan');
+    },
+  );
+
+  testWidgets(
+    'reasoning starts collapsed; assistant errors and usage stay visible',
+    (tester) async {
+      client.history = [
+        ChatMessage.fromJson({
+          'info': {
+            'id': 'msg_a',
+            'sessionID': chatKey.sessionId,
+            'role': 'assistant',
+            'tokens': {'total': 12},
+            'cost': .01,
+            'error': {
+              'name': 'APIError',
+              'data': {'message': 'Lỗi thử nghiệm'},
+            },
+          },
+          'parts': [
+            {
+              'id': 'prt_reason',
+              'type': 'reasoning',
+              'text': 'Nội dung suy nghĩ',
+            },
+            {'id': 'prt_finish', 'type': 'step-finish', 'reason': 'stop'},
+          ],
+        }),
+      ];
+      client.statuses = {
+        chatKey.sessionId: const OpencodeSessionStatus(type: 'busy'),
+      };
+      await showChat(tester);
+      expect(find.text('Đang suy nghĩ…'), findsOneWidget);
+      expect(find.text('Nội dung suy nghĩ'), findsNothing);
+      expect(find.text('Lỗi thử nghiệm'), findsOneWidget);
+      expect(find.text('12 token · \$0.01000'), findsOneWidget);
+      expect(find.text('step-finish'), findsNothing);
+      await tester.tap(find.text('Đang suy nghĩ…'));
+      await tester.pumpAndSettle();
+      expect(find.text('Nội dung suy nghĩ'), findsOneWidget);
+    },
+  );
+}

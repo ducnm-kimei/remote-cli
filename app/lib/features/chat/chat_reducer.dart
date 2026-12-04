@@ -1,0 +1,228 @@
+import '../../core/opencode/chat_models.dart';
+import '../../core/opencode/models.dart';
+import '../../core/opencode/opencode_event.dart';
+import 'chat_state.dart';
+
+ChatState apply(ChatState state, OpencodeEvent event) {
+  if (event.sessionID != state.sessionId) return state;
+  final properties = event.properties;
+  switch (event.type) {
+    case 'message.updated':
+      final info = MessageInfo.fromJson(jsonObject(properties['info']));
+      if (info.id.isEmpty) return state;
+      final previous = state.messages
+          .where((m) => m.info.id == info.id)
+          .firstOrNull;
+      return _upsert(
+        state,
+        ChatMessage(info: info, parts: previous?.parts ?? []),
+      );
+    case 'message.part.updated':
+      final part = ChatPart(jsonObject(properties['part']));
+      if (part.id.isEmpty || part.messageId.isEmpty) return state;
+      final message = _message(state, part.messageId);
+      final parts = message.parts
+          .where((item) => item.data['_optimistic'] != true)
+          .toList();
+      final index = parts.indexWhere((item) => item.id == part.id);
+      if (index < 0) {
+        parts.add(part);
+      } else {
+        parts[index] = part;
+      }
+      return _upsert(state, message.copyWith(parts: parts));
+    case 'message.part.delta':
+      final id = jsonString(properties['messageID']);
+      final partId = jsonString(properties['partID']);
+      final field = jsonString(properties['field']);
+      final delta = properties['delta'];
+      if (id == null || partId == null || field == null || delta is! String) {
+        return state;
+      }
+      final message = _message(state, id);
+      final parts = [...message.parts];
+      var index = parts.indexWhere((item) => item.id == partId);
+      if (index < 0) {
+        parts.add(
+          ChatPart({
+            'id': partId,
+            'messageID': id,
+            'sessionID': state.sessionId,
+            'type': 'text',
+          }),
+        );
+        index = parts.length - 1;
+      }
+      parts[index] = parts[index].append(field, delta);
+      return _upsert(state, message.copyWith(parts: parts));
+    case 'message.removed':
+      return state.copyWith(
+        messages: state.messages
+            .where((m) => m.info.id != properties['messageID'])
+            .toList(),
+        revision: state.revision + 1,
+      );
+    case 'message.part.removed':
+      final id = jsonString(properties['messageID']);
+      if (id == null) return state;
+      final message = _message(state, id);
+      return _upsert(
+        state,
+        message.copyWith(
+          parts: message.parts
+              .where((p) => p.id != properties['partID'])
+              .toList(),
+        ),
+      );
+    case 'permission.asked':
+      return _request(state, PermissionRequest.fromJson(properties));
+    case 'question.asked':
+      return _request(state, QuestionRequest.fromJson(properties));
+    case 'permission.replied':
+    case 'question.replied':
+    case 'question.rejected':
+      final id =
+          jsonString(properties['requestID']) ?? jsonString(properties['id']);
+      return state.copyWith(
+        requests: state.requests.where((r) => r.id != id).toList(),
+        replying: {...state.replying}..remove(id),
+      );
+    case 'session.status':
+      final status = jsonObject(properties['status']);
+      return state.copyWith(
+        status: jsonString(status['type']) ?? 'idle',
+        statusMessage: jsonString(status['message']),
+        clearStatusMessage: status['message'] == null,
+        clearSessionError: true,
+      );
+    case 'session.idle':
+      return state.copyWith(status: 'idle', clearStatusMessage: true);
+    case 'session.error':
+      return state.copyWith(
+        status: 'error',
+        sessionError: opencodeError(properties['error']) ?? 'Agent gặp lỗi.',
+      );
+    case 'todo.updated':
+      return state.copyWith(todos: jsonObjects(properties['todos']));
+    default:
+      return state;
+  }
+}
+
+ChatMessage _message(ChatState state, String id) =>
+    state.messages.where((message) => message.info.id == id).firstOrNull ??
+    ChatMessage(
+      info: MessageInfo(id: id, sessionId: state.sessionId, role: 'assistant'),
+    );
+
+ChatState _upsert(ChatState state, ChatMessage message) {
+  final messages = [...state.messages];
+  final index = messages.indexWhere((item) => item.info.id == message.info.id);
+  if (index < 0) {
+    messages.add(message);
+  } else {
+    messages[index] = message;
+  }
+  messages.sort((a, b) {
+    final created =
+        (a.info.createdAt?.millisecondsSinceEpoch ?? 8640000000000000)
+            .compareTo(
+              b.info.createdAt?.millisecondsSinceEpoch ?? 8640000000000000,
+            );
+    return created != 0 ? created : a.info.id.compareTo(b.info.id);
+  });
+  return state.copyWith(
+    messages: messages.length > 100
+        ? messages.sublist(messages.length - 100)
+        : messages,
+    revision: state.revision + 1,
+  );
+}
+
+ChatState _request(ChatState state, ChatRequest request) {
+  if (request.id.isEmpty) return state;
+  final requests = [...state.requests];
+  final index = requests.indexWhere((r) => r.id == request.id);
+  if (index < 0) {
+    requests.add(request);
+  } else {
+    requests[index] = request;
+  }
+  return state.copyWith(requests: requests);
+}
+
+// A GET response may already contain deltas received during that request. Replay
+// against the known prefix instead of appending the same suffix a second time.
+ChatState replaySnapshot(
+  ChatState snapshot,
+  ChatState before,
+  List<OpencodeEvent> events,
+) {
+  var live = before;
+  for (final event in events) {
+    live = apply(live, event);
+    if (event.type == 'message.updated') {
+      final info = MessageInfo.fromJson(jsonObject(event.properties['info']));
+      final existing = snapshot.messages
+          .where((m) => m.info.id == info.id)
+          .firstOrNull
+          ?.info;
+      if (existing?.completedAt != null &&
+          (info.completedAt == null ||
+              existing!.completedAt!.isAfter(info.completedAt!))) {
+        continue;
+      }
+    }
+    if (event.type == 'message.part.delta' ||
+        event.type == 'message.part.updated') {
+      final data = event.properties;
+      final full = jsonObject(data['part']);
+      final messageId =
+          jsonString(data['messageID']) ?? jsonString(full['messageID']);
+      final partId = jsonString(data['partID']) ?? jsonString(full['id']);
+      final field = jsonString(data['field']) ?? 'text';
+      final incoming = live.messages
+          .where((m) => m.info.id == messageId)
+          .firstOrNull
+          ?.parts
+          .where((p) => p.id == partId)
+          .firstOrNull;
+      final existing = snapshot.messages
+          .where((m) => m.info.id == messageId)
+          .firstOrNull
+          ?.parts
+          .where((p) => p.id == partId)
+          .firstOrNull;
+      if (incoming?.type == 'tool' &&
+          existing?.type == 'tool' &&
+          {'completed', 'error'}.contains(existing!.toolStatus) &&
+          {'pending', 'running'}.contains(incoming!.toolStatus)) {
+        continue;
+      }
+      if (incoming != null &&
+          existing != null &&
+          incoming.data[field] is String &&
+          existing.data[field] is String) {
+        final current = existing.data[field] as String;
+        final next = incoming.data[field] as String;
+        if (current.startsWith(next) &&
+            (current.length > next.length ||
+                event.type == 'message.part.delta')) {
+          continue;
+        }
+        if (next.startsWith(current)) {
+          snapshot = apply(
+            snapshot,
+            OpencodeEvent(
+              type: 'message.part.updated',
+              properties: {'part': incoming.data},
+            ),
+          );
+          continue;
+        }
+      }
+    }
+    snapshot = apply(snapshot, event);
+  }
+  return snapshot;
+}

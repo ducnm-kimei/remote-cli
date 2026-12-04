@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/models.dart';
+import '../chat/chat_screen.dart';
 import '../servers/server_repository.dart';
 import 'lane_state.dart';
 import 'lanes_controller.dart';
@@ -60,6 +61,14 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
     final selected = state.lanes[widget.selectedSessionId];
     final wide = MediaQuery.sizeOf(context).width >= 900;
     final chatOnly = !wide && widget.selectedSessionId != null;
+    if (chatOnly && selected != null) {
+      return ChatScreen(
+        key: ValueKey('${widget.serverId}/${selected.id}'),
+        serverId: widget.serverId,
+        lane: selected,
+        onBack: () => context.go(_serverPath),
+      );
+    }
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -99,6 +108,9 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
               icon: const Icon(Icons.add),
               label: const Text('Lane mới'),
             ),
+      floatingActionButtonLocation: wide
+          ? FloatingActionButtonLocation.startFloat
+          : FloatingActionButtonLocation.endFloat,
       body: SafeArea(
         child: Column(
           children: [
@@ -135,10 +147,13 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
     );
   }
 
-  Widget _chat(Lane? lane) => ChatPlaceholder(
-    title: lane?.title,
-    selected: widget.selectedSessionId != null,
-  );
+  Widget _chat(Lane? lane) => lane == null
+      ? ChatPlaceholder(selected: widget.selectedSessionId != null)
+      : ChatScreen(
+          key: ValueKey('${widget.serverId}/${lane.id}'),
+          serverId: widget.serverId,
+          lane: lane,
+        );
 
   Widget _laneList(LaneState state) => RefreshIndicator(
     onRefresh: () =>
@@ -286,7 +301,6 @@ class ChatPlaceholder extends StatelessWidget {
               textAlign: TextAlign.center,
             ),
           const SizedBox(height: 12),
-          const Text('Chat — task sau'),
           if (!selected)
             const Text(
               'Chọn một lane để xem cuộc trò chuyện.',
