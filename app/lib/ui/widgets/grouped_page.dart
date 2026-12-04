@@ -25,6 +25,7 @@ class GroupedPage extends StatelessWidget {
       style: CupertinoTheme.of(context).textTheme.textStyle,
       child: CustomScrollView(
         key: scrollKey,
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         slivers: [
           CupertinoSliverNavigationBar(
             automaticallyImplyLeading: false,

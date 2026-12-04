@@ -39,11 +39,9 @@ void openSession(
   SessionKey key, {
   bool focusInput = false,
 }) {
+  if (focusInput) ref.read(autoFocusSessionProvider.notifier).request(key);
   if (usesSplitLayout(context)) {
     ref.read(selectedSessionProvider.notifier).select(key);
-    if (focusInput) {
-      ref.read(autoFocusSessionProvider.notifier).request(key);
-    }
   } else {
     context.go(
       '/chat/session/${Uri.encodeComponent(key.serverId)}/${Uri.encodeComponent(key.sessionId)}'

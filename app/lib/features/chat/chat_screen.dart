@@ -595,6 +595,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     },
                                     child: ListView.builder(
                                       key: const ValueKey('chat-messages'),
+                                      keyboardDismissBehavior:
+                                          ScrollViewKeyboardDismissBehavior
+                                              .onDrag,
                                       padding: const EdgeInsets.symmetric(
                                         vertical: 9,
                                       ),

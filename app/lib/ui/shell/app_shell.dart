@@ -48,6 +48,7 @@ class _ShellLayout extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final count = ref.watch(waitingSessionCountProvider);
     void switchTab(int index) {
+      FocusManager.instance.primaryFocus?.unfocus();
       navigationShell.goBranch(index);
       if (index == 2) {
         ref.read(usageRepositoryProvider.notifier).refresh();

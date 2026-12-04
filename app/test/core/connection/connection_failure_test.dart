@@ -52,6 +52,35 @@ void main() {
       expect(failure.step, ConnectionStep.ssh);
     });
 
+    test('a socket close before host-key verification is unreachable', () {
+      final failure = classifyConnectionError(
+        const SocketException('Connection reset'),
+        step: ConnectionStep.ssh,
+        address: '100.127.166.37:22',
+      );
+      expect(failure.code, ConnectionErrorCode.hostUnreachable);
+      expect(failure.message, contains('Không tới được'));
+      expect(failure.step, ConnectionStep.ssh);
+    });
+
+    test(
+      'a socket close after host-key verification is an SSH login error',
+      () {
+        final failure = classifyConnectionError(
+          const SocketException('Connection reset'),
+          step: ConnectionStep.ssh,
+          address: '100.127.166.37:22',
+          hostKeyVerified: true,
+        );
+        expect(failure.code, ConnectionErrorCode.authenticationFailed);
+        expect(
+          failure.message,
+          'Server đóng kết nối khi đăng nhập — kiểm tra tên người dùng hoặc quyền SSH.',
+        );
+        expect(failure.step, ConnectionStep.ssh);
+      },
+    );
+
     test('timeout and DNS failures have distinct short messages', () {
       final timeout = classifyConnectionError(
         TimeoutException('Connection timed out'),

@@ -277,6 +277,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
           ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
       child: CustomScrollView(
         key: const ValueKey('lane-list'),
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
           if (groups.isEmpty)

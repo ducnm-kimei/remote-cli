@@ -47,6 +47,7 @@ class DartSshConnector implements SshConnector {
     SSHSocket? socket;
     SSHClient? client;
     Object? verificationError;
+    var hostKeyVerified = false;
     Timer? handshakeTimer;
     try {
       cancellation.check();
@@ -86,6 +87,7 @@ class DartSshConnector implements SshConnector {
               ),
             );
             cancellation.check();
+            hostKeyVerified = accepted;
             handshakeTimer = Timer(connectTimeout, () => socket?.destroy());
             return accepted;
           } catch (error) {
@@ -130,6 +132,7 @@ class DartSshConnector implements SshConnector {
               error,
               step: ConnectionStep.ssh,
               address: '${profile.host}:${profile.port}',
+              hostKeyVerified: hostKeyVerified,
               knownSecrets: [
                 ?secret.password,
                 ?secret.privateKey,
