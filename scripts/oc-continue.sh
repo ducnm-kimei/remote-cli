@@ -3,6 +3,7 @@
 # hand-off summary, the worktree's git state and the original task prompt.
 # Usage: scripts/oc-continue.sh <id> [handoff.md]
 set -euo pipefail
+# shellcheck source=scripts/lib.sh
 source "$(dirname "$0")/lib.sh"
 
 id="${1:?usage: oc-continue.sh <id> [handoff.md]}"
@@ -29,5 +30,6 @@ rm -f "$rd/session"
 rc=0; OC_ORIG_MSG="$rd/prompt.md" run_opencode "$id" "$msg" || rc=$?
 verify_and_commit "$id" "task $id: continue" || true
 echo "---- báo cáo opencode ----"
-cat "$(ls -t "$rd"/report-*.md | head -1)"
+latest="$(find "$rd" -maxdepth 1 -name 'report-*.md' -print0 | xargs -0 ls -t | head -n1)"
+cat "$latest"
 exit "$rc"
