@@ -100,6 +100,18 @@ run_opencode() {
     OC_CONTINUATION=$(( ${OC_CONTINUATION:-0} + 1 )) run_opencode "$id" "$rd/continue-$n.md"
     return $?
   fi
+  # Transient provider failures (upstream 5xx, overload, rate limit): resume the
+  # same session after a pause instead of burning a review round.
+  local upstream_re='upstream_error|Upstream request failed|overloaded|rate.?limit|"statusCode":5[0-9][0-9]|ECONNRESET|socket hang up'
+  if [[ $rc -ne 0 ]] && grep -Eq "$upstream_re" "$out" "$rd/run-$n.stderr" 2>/dev/null \
+     && [[ "${OC_UPSTREAM_RETRY:-0}" -lt 4 && -s "$rd/session" ]]; then
+    local k=$(( ${OC_UPSTREAM_RETRY:-0} + 1 ))
+    log "provider lỗi tạm thời (lần $k) — chờ $(( k * 30 ))s rồi tiếp tục cùng session"
+    sleep $(( k * 30 ))
+    printf '%s\n' "Lượt trước bị ngắt do lỗi tạm thời của provider. Tiếp tục đúng công việc đang dở (xem git status/git diff trong worktree), không làm lại từ đầu, rồi hoàn thành mọi tiêu chí nghiệm thu và viết báo cáo." >"$rd/resume-$n.md"
+    OC_UPSTREAM_RETRY=$k run_opencode "$id" "$rd/resume-$n.md" "$(cat "$rd/session")"
+    return $?
+  fi
   python3 - "$out" >"$rd/report-$n.md" <<'PY' || true
 import json, sys
 texts = []
