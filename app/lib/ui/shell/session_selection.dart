@@ -46,7 +46,7 @@ void openSession(
     }
   } else {
     context.go(
-      '/servers/${Uri.encodeComponent(key.serverId)}/lanes/${Uri.encodeComponent(key.sessionId)}'
+      '/chat/session/${Uri.encodeComponent(key.serverId)}/${Uri.encodeComponent(key.sessionId)}'
       '${focusInput ? '?focus=1' : ''}',
     );
   }

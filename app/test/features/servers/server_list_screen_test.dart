@@ -10,6 +10,8 @@ import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
+import 'package:remote_cli/features/servers/connection_screen.dart';
+import 'package:remote_cli/features/lanes/global_lanes_screen.dart';
 
 import '../../support/fake_secure_store.dart';
 import '../../support/fake_connection_manager.dart';
@@ -65,27 +67,60 @@ void main() {
     expect(find.byKey(const ValueKey('server-name')), findsOneWidget);
   });
 
-  testWidgets('tapping a server opens its filtered Chat list and connects', (
-    tester,
-  ) async {
-    await addServer();
-    await pumpTestApp(tester, container);
-    await tester.tap(find.text('Server thử nghiệm'));
-    await tester.pumpAndSettle();
+  testWidgets(
+    'idle server opens ConnectionScreen and only ready enters filtered Chat',
+    (tester) async {
+      await addServer();
+      await pumpTestApp(tester, container);
+      await tester.tap(find.text('Server thử nghiệm'));
+      await tester.pumpAndSettle();
 
-    expect(find.text('Chưa kết nối server.'), findsOneWidget);
-    expect(manager.connectCalls, [testServer().id]);
-    manager.emit(
-      testServer().id,
-      const ServerConnection(status: ConnectionStatus.ready),
-    );
-    await tester.pumpAndSettle();
-    expect(
-      container.read(routerProvider).routeInformationProvider.value.uri.path,
-      '/chat',
-    );
-    expect(find.byKey(ValueKey('filter-${testServer().id}')), findsOneWidget);
-  });
+      expect(find.text('Chưa kết nối server.'), findsOneWidget);
+      expect(find.byType(ConnectionScreen), findsOneWidget);
+      expect(find.byType(GlobalLanesScreen), findsNothing);
+      expect(manager.connectCalls, [testServer().id]);
+      manager.emit(
+        testServer().id,
+        const ServerConnection(status: ConnectionStatus.ready),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri.path,
+        '/chat',
+      );
+      expect(find.byKey(ValueKey('filter-${testServer().id}')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'iPad also shows connection progress before the filtered Chat list',
+    (tester) async {
+      await addServer();
+      await pumpTestApp(tester, container, size: const Size(1024, 1366));
+      await tester.tap(find.text('Server thử nghiệm'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(ConnectionScreen), findsOneWidget);
+      expect(manager.connectCalls, [testServer().id]);
+      manager.emit(
+        testServer().id,
+        const ServerConnection(status: ConnectionStatus.ready),
+      );
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.byType(GlobalLanesScreen), findsOneWidget);
+      expect(
+        container
+            .read(routerProvider)
+            .routeInformationProvider
+            .value
+            .uri
+            .queryParameters['serverId'],
+        testServer().id,
+      );
+    },
+  );
 
   testWidgets('failed server row shows red short error and opens failed step', (
     tester,
@@ -111,7 +146,7 @@ void main() {
       tester.widget<Text>(error).style!.color!,
       tester.element(error),
     );
-    expect(errorColor, IosColors.destructive.color);
+    expect(errorColor.toARGB32(), IosColors.destructive.color.toARGB32());
     await tester.tap(error);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('step-connecting')), findsOneWidget);

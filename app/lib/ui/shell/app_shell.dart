@@ -4,13 +4,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
-import '../../features/lanes/lanes_controller.dart';
+import '../../features/lanes/session_preferences.dart';
 import '../../features/servers/server_repository.dart';
 import '../../features/usage/usage_repository.dart';
 import '../theme/ios_theme.dart';
 import '../widgets/grouped_page.dart';
 import 'session_selection.dart';
 import 'split_chat_pane.dart';
+import 'host_key_prompt.dart';
 
 /// Count sessions, rather than individual questions or permission requests.
 final waitingSessionCountProvider = Provider<int>((ref) {
@@ -22,9 +23,7 @@ final waitingSessionCountProvider = Provider<int>((ref) {
     (count, id) =>
         count +
         ref
-            .watch(visibleLanesProvider(id))
-            .lanes
-            .values
+            .watch(activeSessionsProvider(id))
             .where((lane) => lane.needsAttention)
             .length,
   );
@@ -32,6 +31,16 @@ final waitingSessionCountProvider = Provider<int>((ref) {
 
 class AppShell extends ConsumerWidget {
   const AppShell({super.key, required this.navigationShell});
+
+  final StatefulNavigationShell navigationShell;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) =>
+      HostKeyPrompt(child: _ShellLayout(navigationShell: navigationShell));
+}
+
+class _ShellLayout extends ConsumerWidget {
+  const _ShellLayout({required this.navigationShell});
 
   final StatefulNavigationShell navigationShell;
 

@@ -243,14 +243,14 @@ exit 1
         ConnectionErrorCode.serverStartFailed,
         'Không khởi động được server opencode.',
         step: ConnectionStep.startServer,
-        detail: _lastLines('$commandDetail\n$logTail', 20),
+        detail: '$commandDetail\n$logTail',
       );
     }
     throw ConnectionFailure(
       ConnectionErrorCode.opencodeUnhealthy,
       'opencode không phản hồi.',
       step: ConnectionStep.health,
-      detail: _lastLines('$commandDetail\n$healthDetail\n$logTail', 20),
+      detail: '$commandDetail\n$healthDetail\n$logTail',
     );
   }
 

@@ -83,7 +83,11 @@ class LanesController extends Notifier<LaneState> {
     final connectionSubscription = ref.container.listen(
       laneClientProvider(serverId),
       (_, client) {
-        if (ref.mounted) _setClient(client);
+        // A connection change can be flushed while a badge/list provider is
+        // rebuilding. Defer lane writes until that dependency read finishes.
+        scheduleMicrotask(() {
+          if (ref.mounted) _setClient(ref.read(laneClientProvider(serverId)));
+        });
       },
     );
     ref.onDispose(() {

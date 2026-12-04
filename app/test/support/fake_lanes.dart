@@ -97,7 +97,7 @@ class FakeLaneClient extends OpencodeClient {
     ));
     return OpencodeSession(
       id: 'ses_created',
-      projectId: projectList.first.id,
+      projectId: projectList.firstOrNull?.id ?? 'global',
       directory: directory,
       title: title ?? 'Default title',
     );

@@ -54,9 +54,6 @@ final routerProvider = Provider<GoRouter>((ref) {
           });
           return '/chat';
         }
-        if (path.length == 2 && path[0] == 'servers' && path[1] != 'new') {
-          return '/chat?serverId=${Uri.encodeComponent(path[1])}';
-        }
       }
       return null;
     },
@@ -148,7 +145,7 @@ final routerProvider = Provider<GoRouter>((ref) {
                 path: '/servers/:id',
                 pageBuilder: (context, state) => _page(
                   state,
-                  state.extra == true
+                  state.uri.pathSegments.length > 2
                       ? GlobalLanesScreen(
                           initialServerId: state.pathParameters['id'],
                         )

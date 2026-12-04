@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_failure.dart';
@@ -11,6 +12,11 @@ import 'package:remote_cli/router.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 import '../../support/fake_connection_manager.dart';
+import '../../support/fake_chat.dart';
+import '../../support/fake_lanes.dart';
+
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+
 import '../../support/fake_secure_store.dart';
 import '../../support/fake_ssh.dart';
 import '../../support/server_fixtures.dart';
@@ -27,6 +33,7 @@ void main() {
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
+        sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
       ],
     );
     addTearDown(container.dispose);
@@ -197,11 +204,59 @@ void main() {
     },
   );
 
+  testWidgets(
+    'details copies the displayed diagnostic and retry starts a new attempt',
+    (tester) async {
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.failed,
+          failedAt: ConnectionStatus.connecting,
+          error: ConnectionFailure(
+            ConnectionErrorCode.authenticationFailed,
+            'Sai mật khẩu',
+            step: ConnectionStep.ssh,
+            detail: 'SSHAuthFailError: All authentication methods failed',
+          ),
+        ),
+      );
+      await showScreen(tester);
+      await tester.tap(find.text('Chi tiết'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.ensureVisible(find.text('Sao chép'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Sao chép'));
+      await tester.pump();
+      expect(copied, 'SSHAuthFailError: All authentication methods failed');
+      await tester.ensureVisible(find.text('Thử lại'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Thử lại'));
+      expect(manager.connectCalls, [server.id]);
+    },
+  );
+
   for (final accepted in [true, false]) {
     testWidgets(
       'TOFU dialog displays host, key type and fingerprint; consent=$accepted',
       (tester) async {
-        await showScreen(tester);
+        await pumpTestApp(tester, container, location: '/chat');
         manager.emit(
           server.id,
           const ServerConnection(
@@ -223,6 +278,8 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         expect(manager.answers, [accepted]);
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.byType(AlertDialog), findsNothing);
       },
     );
   }
@@ -261,6 +318,49 @@ void main() {
       expect(find.byType(AlertDialog), findsNothing);
       expect(find.text('Mất kết nối SSH.'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'fast ready while host-key dialog closes still reaches filtered Chat',
+    (tester) async {
+      manager.readyAfterHostKey = true;
+      manager.clients[server.id] = FakeChatClient();
+      await showScreen(tester);
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.verifyingHostKey,
+          hostKey: HostKeyInfo(
+            host: 'test.example.com',
+            port: 22,
+            keyType: 'ssh-ed25519',
+            fingerprint: testFingerprint,
+          ),
+        ),
+      );
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.tap(find.text('Tin cậy & kết nối'));
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(manager.answers, [true]);
+      expect(
+        container
+            .read(routerProvider)
+            .routeInformationProvider
+            .value
+            .uri
+            .toString(),
+        '/chat?serverId=${server.id}',
+      );
+      expect(
+        find.byKey(ValueKey('session-row-${server.id}/ses_chat')),
+        findsOneWidget,
+      );
+      expect(find.byType(ConnectionScreen), findsNothing);
     },
   );
 

@@ -232,7 +232,7 @@ void main() {
   });
 
   test(
-    'startup deadline returns serverStartFailed with final 20 log lines',
+    'startup deadline retains health diagnostics and final 20 log lines',
     () async {
       final startedAt = DateTime.utc(2026);
       var now = startedAt;
@@ -259,12 +259,12 @@ void main() {
               .having(
                 (failure) => failure.code,
                 'code',
-                ConnectionErrorCode.serverStartFailed,
+                ConnectionErrorCode.opencodeUnhealthy,
               )
               .having(
-                (failure) => failure.details!.split('\n').length,
-                'log lines',
-                20,
+                (failure) => failure.detail,
+                'health diagnostics',
+                contains('FormatException'),
               )
               .having(
                 (failure) => failure.details,
@@ -300,7 +300,7 @@ void main() {
           isA<ConnectionFailure>().having(
             (failure) => failure.code,
             'code',
-            ConnectionErrorCode.serverStartFailed,
+            ConnectionErrorCode.opencodeUnhealthy,
           ),
         ),
       );

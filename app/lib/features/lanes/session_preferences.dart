@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/storage/secure_store.dart';
 import 'lanes_controller.dart';
+import 'lane_state.dart';
 
 typedef SessionKey = ({String serverId, String sessionId});
 
@@ -103,6 +104,21 @@ final sessionArchiveSupportProvider = FutureProvider.family<bool, String>((
 ) async {
   final client = ref.watch(laneClientProvider(serverId));
   return client == null ? false : client.supportsSessionArchive();
+});
+
+/// The same live set backs counts and badges, independent of search text.
+final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
+  final state = ref.watch(visibleLanesProvider(id));
+  final preferences = ref.watch(sessionPreferencesProvider).asData?.value;
+  return state.lanes.values
+      .where(
+        (lane) =>
+            !state.childSessionIds.contains(lane.id) &&
+            lane.archivedAt == null &&
+            preferences?.flags((serverId: id, sessionId: lane.id)).archived !=
+                true,
+      )
+      .toList();
 });
 
 final recentProjectProvider =
