@@ -1,9 +1,7 @@
----
-id: "009"
-title: Giao diện mang dáng iOS theo bản thiết kế đã duyệt (iPhone + iPad)
-phase: 5
-depends: ["011"]
----
+# Đặc tả giao diện iOS (tham chiếu chung cho task 009a–009e)
+
+Tài liệu gốc của task 009, đã được chia thành 009a–009e. Mỗi task chỉ làm các mục được chỉ định.
+
 ## Mục tiêu
 Làm lại giao diện toàn app theo bản thiết kế iOS người dùng đã duyệt (2026-12-04). Không đổi logic/luồng dữ liệu — chỉ lớp trình bày, cộng vài chỉnh sửa UX đã ghi nhận khi review.
 
