@@ -6,7 +6,7 @@
 |---|---|---|
 | **Claude Code** (phiên điều phối) | Phân tích, brainstorm, lập kế hoạch, chia task, viết đặc tả task, review diff, quyết định sửa / merge, báo người dùng | Không tự viết code ứng dụng |
 | **opencode** (`xingchi/gpt-6.1-sol`) | Thực thi task: viết code, test, sửa theo review | Không push, không tạo PR, không merge, không sửa file ngoài worktree của task |
-| **Script** (`scripts/`) | Tạo worktree, gọi opencode, chạy kiểm tra, commit, PR, chờ CI, merge, dọn dẹp | — |
+| **Script** (`scripts/`) | Tạo worktree, gọi opencode, chạy kiểm tra, commit, PR, merge, dọn dẹp | — |
 | **Người dùng** | Trả lời khi được hỏi, test trên máy thật | — |
 
 ## Vòng đời một task
@@ -25,13 +25,14 @@
    │            (tiếp tục đúng session opencode cũ) → verify → commit → review lại
    │            tối đa 3 vòng; quá 3 vòng → báo người dùng
    │
-   └─ đạt → scripts/ship.sh NNN  → push, mở PR (body = đặc tả + tóm tắt review)
-                                  → chờ CI → squash merge vào main → xoá nhánh, worktree
+   └─ đạt → scripts/ship.sh NNN  → rebase lên main + verify lại → push, mở PR (body = đặc tả + tóm tắt review)
+                                  → squash merge vào main → xoá nhánh, worktree
 ```
 
 - Task độc lập chạy **song song**, mỗi task một worktree riêng.
 - Task phụ thuộc nhau (`depends:` trong đặc tả) chỉ bắt đầu khi task trước đã merge.
-- Merge **tự động hoàn toàn** khi: verify xanh + Claude review đạt + CI xanh.
+- Merge **tự động hoàn toàn** khi: verify xanh (chạy local, trước và sau rebase) + Claude review đạt.
+- **Không dùng CI** (GitHub Actions): `scripts/verify.sh` chạy trên máy này là cổng kiểm tra duy nhất.
 
 ## Khi nào Claude dừng lại hỏi người dùng
 
@@ -39,7 +40,7 @@ Claude gửi thông báo đẩy (PushNotification → điện thoại qua Remote
 - Cần quyết định sản phẩm/thiết kế mà đặc tả và PLAN.md không trả lời được.
 - Cần thao tác trên máy thật (cắm iPhone, ký app, cấp quyền, test chạy nền).
 - Cần secret / tài khoản mới (Apple, Firebase…).
-- Một task thất bại review 3 vòng hoặc CI đỏ không tự sửa được.
+- Một task thất bại review 3 vòng hoặc verify đỏ không tự sửa được.
 - Sắp làm việc khó hoàn tác ngoài repo (xoá dữ liệu, đổi cấu hình server).
 
 Không báo cho tiến độ thông thường. Mỗi thông báo một dòng, nói rõ cần người dùng làm gì.
@@ -68,7 +69,7 @@ depends: []
 | `scripts/oc-fix.sh NNN <file-review>` | Gửi review cho opencode sửa tiếp trong cùng session |
 | `scripts/oc-diff.sh NNN` | In tóm tắt + diff của task so với main (để review) |
 | `scripts/verify.sh [thư mục]` | Kiểm tra: shellcheck, flutter analyze/test nếu có app |
-| `scripts/ship.sh NNN` | PR → CI → squash merge → dọn dẹp |
+| `scripts/ship.sh NNN` | rebase + verify → PR → squash merge → dọn dẹp |
 | `scripts/status.sh` | Liệt kê task, worktree, PR đang mở |
 
 Biến môi trường: `OC_MODEL` (mặc định `xingchi/gpt-6.1-sol`), `OC_ATTACH` (URL `opencode serve` để phiên hiện trên app), `OC_TIMEOUT` (giây, mặc định 3600).

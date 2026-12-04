@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: scripts/ship.sh <task-id> [review-summary-file]
-# Push the task branch, open a PR, wait for CI, squash-merge, clean up.
+# Rebase + verify, push the task branch, open a PR, squash-merge, clean up.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -33,17 +33,7 @@ if ! gh pr view "$br" --json number >/dev/null 2>&1; then
 fi
 pr="$(gh pr view "$br" --json url -q .url)"; log "PR: $pr"
 
-# Wait for CI. If no checks appear within 60s, treat as no CI configured.
-for _ in $(seq 1 12); do
-  [[ -n "$(gh pr checks "$br" 2>/dev/null)" ]] && break; sleep 5
-done
-if [[ -n "$(gh pr checks "$br" 2>/dev/null)" ]]; then
-  log "chờ CI…"
-  gh pr checks "$br" --watch --fail-fast --interval 15 >/dev/null 2>&1 || die "CI đỏ: $pr"
-else
-  log "không có CI check nào, bỏ qua"
-fi
-
+# No CI by design: local verify (before and after rebase) is the merge gate.
 gh pr merge "$br" --squash --subject "$title" --delete-branch=false >/dev/null
 log "đã merge $pr"
 git -C "$ROOT" worktree remove --force "$wt"
