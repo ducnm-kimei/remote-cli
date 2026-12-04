@@ -146,7 +146,7 @@ void main() {
       );
       await tester.tap(find.text('Usage'));
       await tester.pumpAndSettle();
-      expect(find.text('Đang làm'), findsOneWidget);
+      expect(find.byKey(const ValueKey('usage-summary')), findsOneWidget);
       await tester.tap(find.text('Chat'));
       await tester.pumpAndSettle();
       expect(

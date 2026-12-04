@@ -11,11 +11,11 @@ import 'package:flutter/material.dart'
         ScaffoldMessenger,
         SnackBar;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/opencode_client.dart';
+import '../../ui/shell/session_selection.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/grouped_page.dart';
 import '../../ui/widgets/grouped_section.dart';
@@ -213,6 +213,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             key: const ValueKey('session-search'),
             controller: _search,
             placeholder: 'Tìm session',
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: const Icon(Icons.cancel),
             onChanged: (_) => setState(() {}),
           ),
         ),
@@ -438,6 +440,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   Widget _sessionRow(_SessionEntry entry) {
     final lane = entry.lane;
     final key = '${entry.server.profile.id}/${lane.id}';
+    final selected =
+        usesSplitLayout(context) &&
+        ref.watch(selectedSessionProvider) == entry.key;
     final request = lane.pendingQuestion > 0
         ? 'Trả lời'
         : lane.pendingPermission > 0
@@ -494,145 +499,162 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         }
         return false;
       },
-      child: GestureDetector(
-        onLongPress: _editing ? null : () => _actions(entry),
-        child: CupertinoButton(
-          key: ValueKey('session-row-$key'),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-          onPressed: () => _editing ? _toggleSelection(key) : _open(entry),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              if (_editing)
-                CupertinoCheckbox(
-                  value: _selected.contains(key),
-                  onChanged: (_) => _toggleSelection(key),
+      child: ColoredBox(
+        color: selected
+            ? IosColors.resolve(
+                const CupertinoDynamicColor.withBrightness(
+                  color: Color(0xFFDCE8FB),
+                  darkColor: Color(0xFF17345C),
                 ),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
+                context,
+              )
+            : IosColors.resolve(IosColors.cell, context),
+        child: Semantics(
+          selected: selected,
+          child: GestureDetector(
+            onLongPress: _editing ? null : () => _actions(entry),
+            child: CupertinoButton(
+              key: ValueKey('session-row-$key'),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              onPressed: () => _editing ? _toggleSelection(key) : _open(entry),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  if (_editing)
+                    CupertinoCheckbox(
+                      value: _selected.contains(key),
+                      onChanged: (_) => _toggleSelection(key),
+                    ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (entry.flags.pinned)
-                          Padding(
-                            padding: const EdgeInsets.only(right: 5),
-                            child: Icon(
-                              Icons.push_pin,
-                              size: 13,
-                              color: IosColors.resolve(
-                                IosColors.accent,
-                                context,
+                        Row(
+                          children: [
+                            if (entry.flags.pinned)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 5),
+                                child: Icon(
+                                  Icons.push_pin,
+                                  size: 13,
+                                  color: IosColors.resolve(
+                                    IosColors.accent,
+                                    context,
+                                  ),
+                                ),
+                              ),
+                            Expanded(
+                              child: Text(
+                                lane.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: IosTypography.body.copyWith(
+                                  color: IosColors.resolve(
+                                    IosColors.label,
+                                    context,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
-                        Expanded(
-                          child: Text(
-                            lane.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: IosTypography.body.copyWith(
-                              color: IosColors.resolve(
-                                IosColors.label,
-                                context,
-                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          sub.join(' · '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: IosTypography.caption.copyWith(
+                            color: IosColors.resolve(
+                              IosColors.secondaryLabel,
+                              context,
                             ),
                           ),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      sub.join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: IosTypography.caption.copyWith(
-                        color: IosColors.resolve(
-                          IosColors.secondaryLabel,
-                          context,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Icon(
-                          lane.needsAttention
-                              ? Icons.help_outline
-                              : lane.status == LaneStatus.busy
-                              ? Icons.autorenew
-                              : lane.status == LaneStatus.error
-                              ? Icons.error_outline
-                              : Icons.check_circle_outline,
-                          size: 15,
-                          color: IosColors.resolve(
-                            lane.needsAttention
-                                ? IosColors.warningLabel
-                                : lane.status == LaneStatus.busy
-                                ? IosColors.accent
-                                : lane.status == LaneStatus.error
-                                ? IosColors.destructive
-                                : IosColors.success,
-                            context,
-                          ),
-                        ),
-                        const SizedBox(width: 5),
-                        Expanded(
-                          child: Text(
-                            activity,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: IosTypography.caption.copyWith(
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Icon(
+                              lane.needsAttention
+                                  ? Icons.help_outline
+                                  : lane.status == LaneStatus.busy
+                                  ? Icons.autorenew
+                                  : lane.status == LaneStatus.error
+                                  ? Icons.error_outline
+                                  : Icons.check_circle_outline,
+                              size: 15,
                               color: IosColors.resolve(
                                 lane.needsAttention
                                     ? IosColors.warningLabel
                                     : lane.status == LaneStatus.busy
                                     ? IosColors.accent
-                                    : IosColors.secondaryLabel,
+                                    : lane.status == LaneStatus.error
+                                    ? IosColors.destructive
+                                    : IosColors.success,
                                 context,
                               ),
                             ),
-                          ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                activity,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: IosTypography.caption.copyWith(
+                                  color: IosColors.resolve(
+                                    lane.needsAttention
+                                        ? IosColors.warningLabel
+                                        : lane.status == LaneStatus.busy
+                                        ? IosColors.accent
+                                        : IosColors.secondaryLabel,
+                                    context,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),
-                  ],
-                ),
-              ),
-              if (request != null && !_editing)
-                Padding(
-                  padding: const EdgeInsets.only(left: 8),
-                  child: CupertinoButton.filled(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 7,
-                    ),
-                    borderRadius: BorderRadius.circular(18),
-                    onPressed: () => _open(entry),
-                    child: Text(
-                      request,
-                      style: const TextStyle(
-                        color: CupertinoColors.black,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
+                  ),
+                  if (request != null && !_editing)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 8),
+                      child: CupertinoButton.filled(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
+                        borderRadius: BorderRadius.circular(18),
+                        onPressed: () => _open(entry),
+                        child: Text(
+                          request,
+                          style: const TextStyle(
+                            color: CupertinoColors.black,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (lane.status == LaneStatus.busy && !_editing)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 8),
+                      child: Pill(
+                        label: lane.activity?.split(' · ').first ?? 'Đang chạy',
+                      ),
+                    )
+                  else if (!_editing)
+                    Icon(
+                      Icons.chevron_right,
+                      size: 18,
+                      color: IosColors.resolve(
+                        IosColors.secondaryLabel,
+                        context,
                       ),
                     ),
-                  ),
-                )
-              else if (lane.status == LaneStatus.busy && !_editing)
-                Padding(
-                  padding: const EdgeInsets.only(left: 8),
-                  child: Pill(
-                    label: lane.activity?.split(' · ').first ?? 'Đang chạy',
-                  ),
-                )
-              else if (!_editing)
-                Icon(
-                  Icons.chevron_right,
-                  size: 18,
-                  color: IosColors.resolve(IosColors.secondaryLabel, context),
-                ),
-            ],
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -652,9 +674,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   );
 
   Future<void> _open(_SessionEntry entry) async {
-    context.go(
-      '/servers/${Uri.encodeComponent(entry.server.profile.id)}/lanes/${Uri.encodeComponent(entry.lane.id)}',
-    );
+    openSession(context, ref, entry.key);
   }
 
   Future<void> _actions(_SessionEntry entry) async {
@@ -853,9 +873,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               _NewSessionSheet(serverProfiles: ready, initialServerId: _filter),
         );
     if (created == null || !mounted) return;
-    context.go(
-      '/servers/${Uri.encodeComponent(created.serverId)}/lanes/${Uri.encodeComponent(created.sessionId)}',
-    );
+    openSession(context, ref, created);
   }
 
   void _connectFilteredServer() {

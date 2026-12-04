@@ -6,8 +6,11 @@ import 'package:go_router/go_router.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../features/lanes/lanes_controller.dart';
 import '../../features/servers/server_repository.dart';
+import '../../features/usage/usage_repository.dart';
 import '../theme/ios_theme.dart';
 import '../widgets/grouped_page.dart';
+import 'session_selection.dart';
+import 'split_chat_pane.dart';
 
 /// Count sessions, rather than individual questions or permission requests.
 final waitingSessionCountProvider = Provider<int>((ref) {
@@ -35,6 +38,76 @@ class AppShell extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final count = ref.watch(waitingSessionCountProvider);
+    void switchTab(int index) {
+      navigationShell.goBranch(index);
+      if (index == 2) {
+        ref.read(usageRepositoryProvider.notifier).refresh();
+      }
+    }
+
+    if (usesSplitLayout(context)) {
+      return Row(
+        key: const ValueKey('ipad-split-view'),
+        children: [
+          SizedBox(
+            key: const ValueKey('ipad-sidebar'),
+            width: 380,
+            child: ColoredBox(
+              color: IosColors.resolve(IosColors.groupedBackground, context),
+              child: Column(
+                children: [
+                  SafeArea(
+                    bottom: false,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: CupertinoSlidingSegmentedControl<int>(
+                          key: const ValueKey('ipad-tabs'),
+                          groupValue: navigationShell.currentIndex,
+                          children: {
+                            0: const Text(
+                              'Connect',
+                              style: TextStyle(fontSize: 13),
+                            ),
+                            1: Semantics(
+                              label: 'Chat, $count session đang chờ bạn',
+                              child: Text(
+                                count > 0 ? 'Chat · $count' : 'Chat',
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                            ),
+                            2: const Text(
+                              'Usage',
+                              style: TextStyle(fontSize: 13),
+                            ),
+                          },
+                          onValueChanged: (index) {
+                            if (index != null) switchTab(index);
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: MediaQuery.removePadding(
+                      context: context,
+                      removeTop: true,
+                      child: navigationShell,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Container(
+            width: 1 / MediaQuery.devicePixelRatioOf(context),
+            color: IosColors.resolve(IosColors.separator, context),
+          ),
+          const Expanded(child: SplitChatPane(key: ValueKey('ipad-chat-pane'))),
+        ],
+      );
+    }
     return Column(
       children: [
         Expanded(child: navigationShell),
@@ -43,7 +116,7 @@ class AppShell extends ConsumerWidget {
           currentIndex: navigationShell.currentIndex,
           activeColor: IosColors.resolve(IosColors.accent, context),
           inactiveColor: IosColors.resolve(IosColors.secondaryLabel, context),
-          onTap: (index) => navigationShell.goBranch(index),
+          onTap: switchTab,
           items: [
             const BottomNavigationBarItem(
               icon: Icon(Icons.desktop_windows_outlined),
@@ -110,15 +183,5 @@ class ChatTabPlaceholder extends StatelessWidget {
         child: Text('Chọn một server ở tab Connect để xem các lane.'),
       ),
     ],
-  );
-}
-
-class UsagePlaceholder extends StatelessWidget {
-  const UsagePlaceholder({super.key});
-
-  @override
-  Widget build(BuildContext context) => const GroupedPage(
-    title: 'Usage',
-    children: [Padding(padding: EdgeInsets.all(32), child: Text('Đang làm'))],
   );
 }

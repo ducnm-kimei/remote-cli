@@ -9,7 +9,9 @@ import 'features/settings/settings_screen.dart';
 import 'features/servers/provider_profiles_screen.dart';
 import 'features/onboarding/model_provider_screen.dart';
 import 'features/lanes/global_lanes_screen.dart';
+import 'features/usage/usage_screen.dart';
 import 'ui/shell/app_shell.dart';
+import 'ui/shell/session_selection.dart';
 
 Page<void> _page(GoRouterState state, Widget child) =>
     CupertinoPage<void>(key: state.pageKey, child: child);
@@ -30,6 +32,26 @@ final routerProvider = Provider<GoRouter>((ref) {
           segments[0] == 'server' &&
           segments[2] == 'session') {
         return '/servers/${Uri.encodeComponent(segments[1])}/lanes/${Uri.encodeComponent(segments[3])}';
+      }
+      if (usesSplitLayout(context)) {
+        final path = uri.pathSegments;
+        if (path.length == 4 &&
+            ((path[0] == 'servers' && path[2] == 'lanes') ||
+                (path[0] == 'chat' && path[1] == 'session'))) {
+          final selection = (
+            serverId: path[0] == 'servers' ? path[1] : path[2],
+            sessionId: path[3],
+          );
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (ref.mounted) {
+              ref.read(selectedSessionProvider.notifier).select(selection);
+            }
+          });
+          return '/chat';
+        }
+        if (path.length == 2 && path[0] == 'servers' && path[1] != 'new') {
+          return '/chat?serverId=${Uri.encodeComponent(path[1])}';
+        }
       }
       return null;
     },
@@ -104,7 +126,7 @@ final routerProvider = Provider<GoRouter>((ref) {
                     parentNavigatorKey: root,
                     pageBuilder: (context, state) => _page(
                       state,
-                      ConnectionScreen(
+                      _SessionRoute(
                         key: ValueKey(
                           '${state.pathParameters['serverId']}/${state.pathParameters['sessionId']}',
                         ),
@@ -134,7 +156,7 @@ final routerProvider = Provider<GoRouter>((ref) {
                     parentNavigatorKey: root,
                     pageBuilder: (context, state) => _page(
                       state,
-                      ConnectionScreen(
+                      _SessionRoute(
                         key: ValueKey(
                           '${state.pathParameters['id']}/${state.pathParameters['sessionId']}',
                         ),
@@ -152,7 +174,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/usage',
                 pageBuilder: (context, state) =>
-                    _page(state, const UsagePlaceholder()),
+                    _page(state, const UsageScreen()),
               ),
             ],
           ),
@@ -174,3 +196,33 @@ final routerProvider = Provider<GoRouter>((ref) {
   ref.onDispose(router.dispose);
   return router;
 });
+
+// Re-evaluate the layout when rotating a phone session into a wide viewport.
+class _SessionRoute extends ConsumerWidget {
+  const _SessionRoute({
+    super.key,
+    required this.serverId,
+    this.selectedSessionId,
+  });
+  final String serverId;
+  final String? selectedSessionId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (usesSplitLayout(context) && selectedSessionId != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!context.mounted) return;
+        ref.read(selectedSessionProvider.notifier).select((
+          serverId: serverId,
+          sessionId: selectedSessionId!,
+        ));
+        GoRouter.of(context).go('/chat');
+      });
+      return const SizedBox.shrink();
+    }
+    return ConnectionScreen(
+      serverId: serverId,
+      selectedSessionId: selectedSessionId,
+    );
+  }
+}
