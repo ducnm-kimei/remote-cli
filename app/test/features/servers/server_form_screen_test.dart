@@ -363,7 +363,10 @@ void main() {
       );
       final formRect = tester.getRect(find.byType(Form));
       expect(formRect.width, lessThanOrEqualTo(560));
-      expect(formRect.center.dx, closeTo(size.width / 2, 1));
+      expect(
+        formRect.center.dx,
+        closeTo(size.width >= 768 ? 190 : size.width / 2, 1),
+      );
       expect(tester.takeException(), isNull);
     });
   }

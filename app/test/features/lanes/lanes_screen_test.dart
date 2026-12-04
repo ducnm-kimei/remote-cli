@@ -279,23 +279,33 @@ void main() {
   });
 
   testWidgets(
-    'iPad keeps list on the left and selected chat on the right at 900pt',
+    'iPad app shell keeps the global session list and selected chat side by side',
     (tester) async {
       await showScreen(tester, example(), size: const Size(900, 1000));
-      expect(find.byKey(const ValueKey('lane-list')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ipad-sidebar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ipad-chat-pane')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ipad-tabs')), findsOneWidget);
       expect(
-        find.text('Chọn một lane để xem cuộc trò chuyện.'),
+        find.text('Chọn một session ở cột trái để trò chuyện.'),
         findsOneWidget,
       );
-      expect(
-        tester.getTopLeft(find.byType(ChatPlaceholder)).dx,
-        greaterThan(350),
+      final location = container
+          .read(routerProvider)
+          .routeInformationProvider
+          .value
+          .uri;
+      await tester.tap(
+        find.byKey(ValueKey('session-row-${server.id}/question')),
       );
-      await tester.tap(find.byKey(const ValueKey('lane-question')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('lane-list')), findsOneWidget);
-      expect(find.text('Cần trả lời'), findsNWidgets(2));
+      expect(find.byKey(const ValueKey('ipad-sidebar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ipad-chat-pane')), findsOneWidget);
+      expect(find.text('Cần trả lời'), findsWidgets);
       expect(find.byType(ChatScreen), findsOneWidget);
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri,
+        location,
+      );
     },
   );
 
