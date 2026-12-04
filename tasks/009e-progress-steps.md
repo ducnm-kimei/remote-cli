@@ -8,7 +8,7 @@ depends: ["009b", "009c"]
 Toàn bộ **mục 1e** của `docs/design/ios-ui-spec.md`: `todo.updated` + `GET /session/{id}/todo`, lời dặn `system` cho agent (công tắc Cài đặt), thẻ tiến độ + checklist + dòng hệ thống trong chat, `3/7 · <bước>` trong danh sách session, thông báo `progress` cập nhật tại chỗ, không âm thanh, gộp 5s, thay bằng ✅ khi xong.
 
 ## Lưu ý
-- Danh sách session (009c) đã có chỗ hiển thị `3/7 · <bước>` với dữ liệu giả — nối với dữ liệu thật từ `todo.updated`.
+- Danh sách session (009c) đã hiển thị trường `activity` của lane (preview dùng dữ liệu giả `3/7 · Viết test`) — điền trường này từ `todo.updated` thật.
 - Chụp ảnh trên **iOS Simulator** theo cách 009b/009c (preview dữ liệu giả); **không** viết test ghi file hay đường dẫn tuyệt đối.
 
 ## Phạm vi file
