@@ -26,10 +26,15 @@ class FakeExecutor implements RemoteExecutor {
   }
 }
 
-class FakeSshConnection implements SshConnection {
+class FakeSshConnection
+    implements SshConnection, RemoteStreamExecutor, RemoteSftpConnection {
   final ended = Completer<void>();
   bool closed = false;
   Future<SshForwardChannel> Function(String host, int port)? forward;
+  FutureOr<ExecResult> Function(String command)? execHandler;
+  FakeRemoteSftp? sftp;
+  String? streamedCommand;
+  List<int>? streamedInput;
 
   @override
   Future<void> get done => ended.future;
@@ -44,11 +49,83 @@ class FakeSshConnection implements SshConnection {
   Future<ExecResult> exec(
     String command, {
     Duration timeout = const Duration(seconds: 10),
-  }) => throw UnimplementedError();
+  }) async => await execHandler?.call(command) ?? execOutput('');
+
+  @override
+  Future<ExecResult> execStreaming(
+    String command, {
+    Duration timeout = const Duration(seconds: 10),
+    List<int>? stdin,
+    required void Function(String chunk) onOutput,
+  }) async {
+    streamedCommand = command;
+    streamedInput = stdin;
+    final result = await execHandler?.call(command) ?? execOutput('');
+    if (result.stdout.isNotEmpty) onOutput(result.stdout);
+    if (result.stderr.isNotEmpty) onOutput(result.stderr);
+    return result;
+  }
+
+  @override
+  Future<RemoteSftp> openSftp() async => sftp ??= FakeRemoteSftp();
 
   @override
   Future<SshForwardChannel> forwardLocal(String host, int port) =>
       forward!(host, port);
+}
+
+class FakeRemoteSftp implements RemoteSftp {
+  final files = <String, String>{};
+  final modes = <String, int>{};
+  final directories = <String>{};
+  bool closed = false;
+
+  @override
+  Future<bool> exists(String path) async =>
+      files.containsKey(path) || directories.contains(path);
+
+  @override
+  Future<String> readText(String path) async {
+    final value = files[path];
+    if (value == null) throw StateError('Missing fake file.');
+    return value;
+  }
+
+  @override
+  Future<void> writeText(String path, String value, {int mode = 0x180}) async {
+    files[path] = value;
+    modes[path] = mode;
+  }
+
+  @override
+  Future<void> createDirectory(String path, {bool recursive = true}) async {
+    directories.add(path);
+  }
+
+  @override
+  Future<void> rename(String oldPath, String newPath) async {
+    final value = files.remove(oldPath);
+    if (value == null) throw StateError('Missing fake rename source.');
+    files[newPath] = value;
+    final mode = modes.remove(oldPath);
+    if (mode != null) modes[newPath] = mode;
+  }
+
+  @override
+  Future<void> delete(String path) async {
+    files.remove(path);
+    modes.remove(path);
+  }
+
+  @override
+  Future<List<String>> listDirectory(String path) async => files.keys
+      .where((file) => file.startsWith('$path/'))
+      .map((file) => file.substring(path.length + 1))
+      .where((name) => !name.contains('/'))
+      .toList();
+
+  @override
+  Future<void> close() async => closed = true;
 }
 
 class FakeSshConnector implements SshConnector {

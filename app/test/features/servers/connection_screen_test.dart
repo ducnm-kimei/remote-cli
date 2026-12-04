@@ -142,10 +142,50 @@ void main() {
         expect(find.text(failure.details!), findsOneWidget);
       }
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
+      if (failure.code == ConnectionErrorCode.opencodeMissing) {
+        await tester.scrollUntilVisible(
+          find.text('Thử lại'),
+          300,
+          scrollable: find.byType(Scrollable).first,
+        );
+      }
       expect(find.text('Thử lại'), findsOneWidget);
       expect(manager.connectCalls, isEmpty);
     });
   }
+
+  testWidgets(
+    'missing opencode offers install and shows a collapsed stream log',
+    (tester) async {
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.failed,
+          failedAt: ConnectionStatus.locatingOpencode,
+          error: ConnectionFailure(
+            ConnectionErrorCode.opencodeMissing,
+            'Server chưa cài opencode.',
+          ),
+          operationLog: 'Downloading installer\nInstalling opencode',
+        ),
+      );
+      await showScreen(tester);
+      expect(find.text('Server chưa cài opencode'), findsOneWidget);
+      expect(find.text('Cài opencode'), findsOneWidget);
+      expect(find.text('Log cài đặt'), findsOneWidget);
+      expect(find.text('Installing opencode'), findsNothing);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('opencode-install-log')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('opencode-install-log')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Downloading installer\nInstalling opencode'),
+        findsOneWidget,
+      );
+    },
+  );
 
   for (final accepted in [true, false]) {
     testWidgets(

@@ -30,6 +30,8 @@ void main() {
     WidgetTester tester,
     LaneState state, {
     Size size = const Size(390, 1000),
+    String? version,
+    String operationLog = '',
   }) async {
     lanes = FakeLanesController(server.id, state);
     container = ProviderContainer(
@@ -37,7 +39,11 @@ void main() {
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(
           () => FakeConnectionManager({
-            server.id: const ServerConnection(status: ConnectionStatus.ready),
+            server.id: ServerConnection(
+              status: ConnectionStatus.ready,
+              version: version,
+              operationLog: operationLog,
+            ),
           }),
         ),
         lanesControllerProvider(server.id).overrideWith(() => lanes),
@@ -115,6 +121,23 @@ void main() {
       expect(find.text('2 phút trước'), findsOneWidget);
     },
   );
+
+  testWidgets('shows the minimum-version update card with the operation log', (
+    tester,
+  ) async {
+    await showScreen(
+      tester,
+      example(),
+      version: '1.18.9',
+      operationLog: 'Fetching opencode update',
+    );
+    expect(find.text('opencode 1.18.9 cũ, cần ≥ 1.19.0'), findsOneWidget);
+    expect(find.text('Cập nhật'), findsOneWidget);
+    expect(find.text('Log thao tác'), findsOneWidget);
+    await tester.tap(find.text('Log thao tác'));
+    await tester.pumpAndSettle();
+    expect(find.text('Fetching opencode update'), findsOneWidget);
+  });
 
   testWidgets('empty state and pull-to-refresh work without any lane', (
     tester,

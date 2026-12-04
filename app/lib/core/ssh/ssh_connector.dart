@@ -23,6 +23,66 @@ abstract interface class RemoteExecutor {
   });
 }
 
+abstract interface class RemoteStreamExecutor {
+  Future<ExecResult> execStreaming(
+    String command, {
+    Duration timeout = const Duration(seconds: 10),
+    List<int>? stdin,
+    required void Function(String chunk) onOutput,
+  });
+}
+
+extension RemoteExecutorStreaming on RemoteExecutor {
+  Future<ExecResult> execStreaming(
+    String command, {
+    Duration timeout = const Duration(seconds: 10),
+    List<int>? stdin,
+    required void Function(String chunk) onOutput,
+  }) async {
+    final executor = this;
+    if (executor is RemoteStreamExecutor) {
+      return (executor as RemoteStreamExecutor).execStreaming(
+        command,
+        timeout: timeout,
+        stdin: stdin,
+        onOutput: onOutput,
+      );
+    }
+    if (stdin != null && stdin.isNotEmpty) {
+      throw UnsupportedError('SSH executor không hỗ trợ gửi stdin.');
+    }
+    final result = await exec(command, timeout: timeout);
+    if (result.stdout.isNotEmpty) onOutput(result.stdout);
+    if (result.stderr.isNotEmpty) onOutput(result.stderr);
+    return result;
+  }
+}
+
+abstract interface class RemoteSftp {
+  Future<bool> exists(String path);
+  Future<String> readText(String path);
+  Future<void> writeText(String path, String value, {int mode = 0x180});
+  Future<void> createDirectory(String path, {bool recursive = true});
+  Future<void> rename(String oldPath, String newPath);
+  Future<void> delete(String path);
+  Future<List<String>> listDirectory(String path);
+  Future<void> close();
+}
+
+abstract interface class RemoteSftpConnection {
+  Future<RemoteSftp> openSftp();
+}
+
+extension RemoteSftpAccess on SshConnection {
+  Future<RemoteSftp> openRemoteSftp() {
+    final connection = this;
+    if (connection is RemoteSftpConnection) {
+      return (connection as RemoteSftpConnection).openSftp();
+    }
+    throw UnsupportedError('SSH connection không hỗ trợ SFTP.');
+  }
+}
+
 abstract interface class SshForwardChannel {
   Stream<List<int>> get stream;
   StreamSink<List<int>> get sink;

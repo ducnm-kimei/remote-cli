@@ -5,6 +5,8 @@ enum ConnectionErrorCode {
   hostKeyChanged,
   hostKeyRejected,
   opencodeMissing,
+  opencodeInstallFailed,
+  opencodeUpgradeFailed,
   serverStartFailed,
   tunnelFailed,
   storageFailed,

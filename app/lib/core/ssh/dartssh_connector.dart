@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
@@ -149,7 +150,8 @@ class DartSshConnector implements SshConnector {
   }
 }
 
-class _DartSshConnection implements SshConnection {
+class _DartSshConnection
+    implements SshConnection, RemoteStreamExecutor, RemoteSftpConnection {
   _DartSshConnection(this._client);
 
   final SSHClient _client;
@@ -191,11 +193,162 @@ class _DartSshConnection implements SshConnection {
   }
 
   @override
+  Future<ExecResult> execStreaming(
+    String command, {
+    Duration timeout = const Duration(seconds: 10),
+    List<int>? stdin,
+    required void Function(String chunk) onOutput,
+  }) async {
+    SSHSession? session;
+    var expired = false;
+    try {
+      return await (() async {
+        final opened = await _client.execute(command);
+        session = opened;
+        if (expired) {
+          opened.close();
+          throw TimeoutException('Lệnh SSH hết thời gian chờ.');
+        }
+
+        final stdout = StringBuffer();
+        final stderr = StringBuffer();
+        Future<void> drain(
+          Stream<Uint8List> source,
+          StringBuffer target,
+        ) async {
+          await for (final bytes in source) {
+            final chunk = utf8.decode(bytes, allowMalformed: true);
+            target.write(chunk);
+            onOutput(chunk);
+          }
+        }
+
+        final output = Future.wait([
+          drain(opened.stdout, stdout),
+          drain(opened.stderr, stderr),
+        ]);
+        if (stdin != null && stdin.isNotEmpty) {
+          opened.stdin.add(Uint8List.fromList(stdin));
+        }
+        await opened.stdin.close();
+        await output;
+        await opened.done;
+        return ExecResult(
+          stdout: stdout.toString(),
+          stderr: stderr.toString(),
+          exitCode: opened.exitCode ?? -1,
+        );
+      })().timeout(timeout);
+    } finally {
+      expired = true;
+      session?.close();
+    }
+  }
+
+  @override
+  Future<RemoteSftp> openSftp() async => _DartRemoteSftp(await _client.sftp());
+
+  @override
   Future<SshForwardChannel> forwardLocal(String host, int port) async =>
       _DartForwardChannel(await _client.forwardLocal(host, port));
 
   @override
   Future<void> close() => _client.close();
+}
+
+class _DartRemoteSftp implements RemoteSftp {
+  _DartRemoteSftp(this._client);
+
+  final SftpClient _client;
+  bool _closed = false;
+
+  @override
+  Future<bool> exists(String path) async {
+    try {
+      await _client.stat(path);
+      return true;
+    } on SftpStatusError catch (error) {
+      if (error.code == SftpStatusCode.noSuchFile) return false;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<String> readText(String path) async {
+    final file = await _client.open(path);
+    try {
+      final bytes = await file.readBytes();
+      return utf8.decode(bytes);
+    } finally {
+      await file.close();
+    }
+  }
+
+  @override
+  Future<void> writeText(String path, String value, {int mode = 0x180}) async {
+    final file = await _client.open(
+      path,
+      mode:
+          SftpFileOpenMode.write |
+          SftpFileOpenMode.create |
+          SftpFileOpenMode.truncate,
+    );
+    try {
+      await file.setStat(SftpFileAttrs(mode: SftpFileMode.value(mode)));
+      await file.writeBytes(Uint8List.fromList(utf8.encode(value)));
+    } finally {
+      await file.close();
+    }
+  }
+
+  @override
+  Future<void> createDirectory(String path, {bool recursive = true}) async {
+    final parts = path.split('/').where((part) => part.isNotEmpty).toList();
+    if (!recursive) {
+      await _mkdir(path);
+      return;
+    }
+    var current = path.startsWith('/') ? '' : '.';
+    for (final part in parts) {
+      current = current.isEmpty || current == '.'
+          ? '$current/$part'.replaceFirst('./', '')
+          : '$current/$part';
+      if (await exists(current)) continue;
+      await _mkdir(current);
+    }
+  }
+
+  Future<void> _mkdir(String path) async {
+    try {
+      await _client.mkdir(path, SftpFileAttrs(mode: SftpFileMode.value(0x1c0)));
+    } on SftpStatusError catch (error) {
+      // Another writer may have created the same directory after stat().
+      if (error.code != 11 || !await exists(path)) {
+        rethrow;
+      }
+    }
+  }
+
+  @override
+  Future<void> rename(String oldPath, String newPath) =>
+      _client.rename(oldPath, newPath);
+
+  @override
+  Future<void> delete(String path) => _client.remove(path);
+
+  @override
+  Future<List<String>> listDirectory(String path) async =>
+      (await _client.listdir(path))
+          .map((entry) => entry.filename)
+          .where((name) => name != '.' && name != '..')
+          .toList();
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _client.close();
+  }
 }
 
 class _DartForwardChannel implements SshForwardChannel {

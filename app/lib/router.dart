@@ -6,6 +6,7 @@ import 'features/servers/server_form_screen.dart';
 import 'features/servers/server_list_screen.dart';
 import 'features/servers/connection_screen.dart';
 import 'features/settings/settings_screen.dart';
+import 'features/servers/provider_profiles_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final router = GoRouter(
@@ -21,6 +22,13 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: 'servers/new',
             builder: (context, state) => const ServerFormScreen(),
+          ),
+          GoRoute(
+            path: 'providers',
+            builder: (context, state) => ProviderProfilesScreen(
+              serverId: state.uri.queryParameters['serverId'],
+              action: state.uri.queryParameters['action'],
+            ),
           ),
           GoRoute(
             path: 'servers/:id/edit',

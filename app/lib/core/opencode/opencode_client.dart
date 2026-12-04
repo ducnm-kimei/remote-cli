@@ -259,6 +259,66 @@ class OpencodeClient {
     );
   }
 
+  Future<void> disposeProviders() async {
+    try {
+      await _request('POST', '/global/dispose');
+    } on HttpException {
+      await _request('POST', '/instance/dispose');
+    }
+  }
+
+  Future<Map<String, Set<String>>> configuredProviders() async {
+    Object? response;
+    try {
+      response = await _request('GET', '/config/providers');
+    } on HttpException {
+      response = await _request('GET', '/provider');
+    }
+    final root = response is List
+        ? {'providers': response}
+        : jsonObject(response);
+    final providerValue = root['providers'] ?? response;
+    final rows = <Map<String, dynamic>>[];
+    if (providerValue is List) {
+      rows.addAll(providerValue.whereType<Map>().map(jsonObject));
+    } else if (providerValue is Map) {
+      for (final entry in providerValue.entries) {
+        if (entry.value is Map) {
+          rows.add({'id': entry.key, ...jsonObject(entry.value)});
+        }
+      }
+    }
+    final result = <String, Set<String>>{};
+    for (final provider in rows) {
+      final id =
+          jsonString(provider['id']) ??
+          jsonString(provider['providerID']) ??
+          jsonString(provider['name']);
+      if (id == null || id.isEmpty) continue;
+      final modelValue = provider['models'];
+      final models = modelValue is Map
+          ? modelValue.keys.map((key) => '$key').toSet()
+          : modelValue is List
+          ? modelValue
+                .whereType<Map>()
+                .map((model) => jsonString(model['id']))
+                .whereType<String>()
+                .toSet()
+          : <String>{};
+      result[id] = models;
+    }
+    return result;
+  }
+
+  Future<bool> hasProvider(
+    String providerKey, {
+    Set<String> modelIds = const {},
+  }) async {
+    final providers = await configuredProviders();
+    final models = providers[providerKey];
+    return models != null && modelIds.every(models.contains);
+  }
+
   Future<List<PendingRequest>> _pending(String path, String? directory) async =>
       _objects(await _request('GET', path, query: _directory(directory)))
           .map(PendingRequest.fromJson)

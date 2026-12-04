@@ -28,6 +28,11 @@ class ServerListScreen extends ConsumerWidget {
             onPressed: () => context.push('/servers/new'),
             icon: const Icon(Icons.add),
           ),
+          IconButton(
+            tooltip: 'Hồ sơ provider',
+            onPressed: () => context.push('/providers'),
+            icon: const Icon(Icons.hub_outlined),
+          ),
         ],
       ),
       body: SafeArea(
@@ -142,10 +147,38 @@ class ServerListScreen extends ConsumerWidget {
                                   value: 'edit',
                                   child: Text('Sửa server'),
                                 ),
+                                PopupMenuItem(
+                                  value: 'profiles',
+                                  child: Text('Hồ sơ provider'),
+                                ),
+                                PopupMenuItem(
+                                  value: 'install',
+                                  child: Text('Cài provider…'),
+                                ),
+                                PopupMenuItem(
+                                  value: 'remove',
+                                  child: Text('Gỡ provider…'),
+                                ),
                               ],
-                              onSelected: (_) => context.push(
-                                '/servers/${Uri.encodeComponent(profile.id)}/edit',
-                              ),
+                              onSelected: (action) {
+                                if (action == 'edit') {
+                                  context.push(
+                                    '/servers/${Uri.encodeComponent(profile.id)}/edit',
+                                  );
+                                  return;
+                                }
+                                final query = <String, String>{
+                                  'serverId': profile.id,
+                                  if (action == 'install' || action == 'remove')
+                                    'action': action,
+                                };
+                                context.push(
+                                  Uri(
+                                    path: '/providers',
+                                    queryParameters: query,
+                                  ).toString(),
+                                );
+                              },
                             ),
                             onTap: () => context.push(
                               '/servers/${Uri.encodeComponent(profile.id)}',

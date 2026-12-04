@@ -2,8 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
+import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/chat_models.dart';
+import '../../core/opencode/semver.dart';
 import '../lanes/lane_state.dart';
 import 'chat_controller.dart';
 import 'chat_state.dart';
@@ -101,10 +104,35 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  bool _needsUpgrade(String? version) {
+    if (version == null) return false;
+    try {
+      return compareSemver(version, minSupportedOpencode) < 0;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  Future<void> _updateOpencode() async {
+    try {
+      await ref
+          .read(connectionManagerProvider.notifier)
+          .updateOpencode(widget.serverId);
+    } catch (_) {
+      // Shared connection state displays the error and final log lines.
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
     final preferences = ref.watch(chatPreferencesProvider(_key));
+    final serverConnection = ref.watch(
+      connectionManagerProvider.select(
+        (connections) =>
+            connections[widget.serverId] ?? const ServerConnection(),
+      ),
+    );
     final model =
         preferences.model ??
         state.lastAssistant?.model ??
@@ -182,6 +210,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             onPressed: state.loading ? null : () => _controller.reload(),
             icon: const Icon(Icons.refresh),
           ),
+          PopupMenuButton<String>(
+            tooltip: 'Provider server',
+            onSelected: (action) {
+              final query = <String, String>{
+                'serverId': widget.serverId,
+                if (action == 'install' || action == 'remove') 'action': action,
+              };
+              context.push(
+                Uri(path: '/providers', queryParameters: query).toString(),
+              );
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem(value: 'install', child: Text('Cài provider…')),
+              PopupMenuItem(value: 'remove', child: Text('Gỡ provider…')),
+              PopupMenuItem(value: 'profiles', child: Text('Hồ sơ provider')),
+            ],
+          ),
         ],
       ),
       body: SafeArea(
@@ -189,6 +234,28 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         child: LayoutBuilder(
           builder: (context, constraints) => Column(
             children: [
+              if (_needsUpgrade(serverConnection.version))
+                _ChatUpgradeBanner(
+                  version: serverConnection.version!,
+                  busy: serverConnection.operationBusy,
+                  onUpdate: _updateOpencode,
+                ),
+              if (serverConnection.operationError case final error?)
+                Padding(padding: const EdgeInsets.all(8), child: Text(error)),
+              if (serverConnection.operationLog.isNotEmpty)
+                ExpansionTile(
+                  title: Text(
+                    serverConnection.operationBusy
+                        ? 'Log đang chạy'
+                        : 'Log thao tác',
+                  ),
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: SelectableText(serverConnection.operationLog),
+                    ),
+                  ],
+                ),
               if (!state.connected)
                 const Padding(
                   padding: EdgeInsets.all(6),
@@ -411,4 +478,35 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ),
     );
   }
+}
+
+class _ChatUpgradeBanner extends StatelessWidget {
+  const _ChatUpgradeBanner({
+    required this.version,
+    required this.busy,
+    required this.onUpdate,
+  });
+
+  final String version;
+  final bool busy;
+  final VoidCallback onUpdate;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Theme.of(context).colorScheme.errorContainer,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text('opencode $version cũ, cần ≥ $minSupportedOpencode'),
+          ),
+          TextButton(
+            onPressed: busy ? null : onUpdate,
+            child: Text(busy ? 'Đang cập nhật…' : 'Cập nhật'),
+          ),
+        ],
+      ),
+    ),
+  );
 }

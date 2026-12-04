@@ -30,6 +30,9 @@ class ServerConnection {
     this.hostKey,
     this.version,
     this.localPort,
+    this.operationBusy = false,
+    this.operationLog = '',
+    this.operationError,
   });
 
   final ConnectionStatus status;
@@ -38,6 +41,9 @@ class ServerConnection {
   final HostKeyInfo? hostKey;
   final String? version;
   final int? localPort;
+  final bool operationBusy;
+  final String operationLog;
+  final String? operationError;
 
   bool get isBusy =>
       status != ConnectionStatus.idle &&
@@ -82,6 +88,8 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
 
   OpencodeClient? clientFor(String serverId) =>
       _attempts[serverId]?.opencode?.client;
+
+  SshConnection? sshFor(String serverId) => _attempts[serverId]?.ssh;
 
   Future<void> connect(String serverId) async {
     if (_attempts.containsKey(serverId)) return;
@@ -201,46 +209,17 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         ),
       );
 
-      final opened = await ref.read(openOpencodeProvider)(
-        ssh,
-        onStage: (stage) {
-          attempt.cancellation.check();
-          _set(
-            serverId,
-            attempt,
-            ServerConnection(
-              status: switch (stage) {
-                BootstrapStage.locatingOpencode =>
-                  ConnectionStatus.locatingOpencode,
-                BootstrapStage.startingServer =>
-                  ConnectionStatus.startingServer,
-                BootstrapStage.openingTunnel => ConnectionStatus.openingTunnel,
-              },
-            ),
-          );
-        },
-      );
-      attempt.opencode = opened;
-      attempt.cancellation.check();
-      _set(
-        serverId,
-        attempt,
-        ServerConnection(
-          status: ConnectionStatus.ready,
-          version: opened.version,
-          localPort: opened.localPort,
-        ),
-      );
+      await _openAttempt(serverId, attempt, ssh);
     } on ConnectionCancelled {
       await attempt.close();
     } catch (error) {
+      final failure = error is ConnectionFailure
+          ? error
+          : const ConnectionFailure(
+              ConnectionErrorCode.unknown,
+              'Không thể kết nối server. Vui lòng thử lại.',
+            );
       if (_isCurrent(serverId, attempt)) {
-        final failure = error is ConnectionFailure
-            ? error
-            : const ConnectionFailure(
-                ConnectionErrorCode.unknown,
-                'Không thể kết nối server. Vui lòng thử lại.',
-              );
         var details = failure.details;
         for (final value in [
           secret?.password,
@@ -265,7 +244,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           ),
         );
       }
-      await attempt.close();
+      if (failure.code != ConnectionErrorCode.opencodeMissing) {
+        await attempt.close();
+      }
     } finally {
       if (attempt.cancellation.isCancelled &&
           identical(_attempts[serverId], attempt)) {
@@ -273,6 +254,210 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       }
     }
   }
+
+  Future<void> installOpencode(
+    String serverId, {
+    void Function(String chunk)? onOutput,
+  }) async {
+    final attempt = _attempts[serverId];
+    final ssh = attempt?.ssh;
+    if (attempt == null || ssh == null || !_isCurrent(serverId, attempt)) {
+      throw StateError('SSH chưa sẵn sàng để cài opencode.');
+    }
+    _beginOperation(serverId, attempt);
+    try {
+      final bootstrap = OpencodeBootstrap(ssh);
+      await bootstrap.install(
+        onOutput: (chunk) {
+          _appendOperationLog(serverId, attempt, chunk);
+          onOutput?.call(chunk);
+        },
+      );
+      await _openAttempt(serverId, attempt, ssh);
+    } catch (error) {
+      _operationFailed(
+        serverId,
+        attempt,
+        error,
+        fallbackCode: ConnectionErrorCode.opencodeInstallFailed,
+        fallbackMessage: 'Cài opencode thất bại. Kiểm tra log cuối và thử lại.',
+      );
+      rethrow;
+    }
+  }
+
+  Future<void> updateOpencode(
+    String serverId, {
+    void Function(String chunk)? onOutput,
+  }) async {
+    final attempt = _attempts[serverId];
+    final ssh = attempt?.ssh;
+    if (attempt == null || ssh == null || !_isCurrent(serverId, attempt)) {
+      throw StateError('SSH chưa sẵn sàng để cập nhật opencode.');
+    }
+    _beginOperation(serverId, attempt);
+    try {
+      final bootstrap = OpencodeBootstrap(ssh);
+      await bootstrap.upgrade(
+        onOutput: (chunk) {
+          _appendOperationLog(serverId, attempt, chunk);
+          onOutput?.call(chunk);
+        },
+      );
+      final previous = attempt.opencode;
+      attempt.opencode = null;
+      await previous?.close();
+      await _openAttempt(serverId, attempt, ssh);
+    } catch (error) {
+      final reconnectRequired =
+          state[serverId]?.status != ConnectionStatus.ready;
+      _operationFailed(
+        serverId,
+        attempt,
+        error,
+        fallbackCode: ConnectionErrorCode.opencodeUpgradeFailed,
+        fallbackMessage: 'Cập nhật opencode thất bại. Kiểm tra log cuối.',
+        preserveReady: true,
+      );
+      if (reconnectRequired && identical(_attempts[serverId], attempt)) {
+        _attempts.remove(serverId);
+        await attempt.close();
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _openAttempt(
+    String serverId,
+    _ConnectionAttempt attempt,
+    SshConnection ssh,
+  ) async {
+    final opened = await ref.read(openOpencodeProvider)(
+      ssh,
+      onStage: (stage) {
+        attempt.cancellation.check();
+        final current = state[serverId];
+        _set(
+          serverId,
+          attempt,
+          ServerConnection(
+            status: switch (stage) {
+              BootstrapStage.locatingOpencode =>
+                ConnectionStatus.locatingOpencode,
+              BootstrapStage.startingServer => ConnectionStatus.startingServer,
+              BootstrapStage.openingTunnel => ConnectionStatus.openingTunnel,
+            },
+            operationBusy: current?.operationBusy ?? false,
+            operationLog: current?.operationLog ?? '',
+          ),
+        );
+      },
+    );
+    if (attempt.cancellation.isCancelled) {
+      await opened.close();
+      attempt.cancellation.check();
+    }
+    attempt.opencode = opened;
+    _set(
+      serverId,
+      attempt,
+      ServerConnection(
+        status: ConnectionStatus.ready,
+        version: opened.version,
+        localPort: opened.localPort,
+        operationLog: state[serverId]?.operationLog ?? '',
+      ),
+    );
+  }
+
+  void _beginOperation(String id, _ConnectionAttempt attempt) {
+    final current = state[id] ?? const ServerConnection();
+    _set(
+      id,
+      attempt,
+      ServerConnection(
+        status: current.status,
+        failedAt: current.failedAt,
+        error: current.error,
+        hostKey: current.hostKey,
+        version: current.version,
+        localPort: current.localPort,
+        operationBusy: true,
+        operationLog: '',
+      ),
+    );
+  }
+
+  void _appendOperationLog(
+    String id,
+    _ConnectionAttempt attempt,
+    String chunk,
+  ) {
+    final current = state[id];
+    if (current == null) return;
+    final lines = '${current.operationLog}$chunk'.split('\n');
+    if (lines.length > 500) lines.removeRange(0, lines.length - 500);
+    _set(
+      id,
+      attempt,
+      ServerConnection(
+        status: current.status,
+        failedAt: current.failedAt,
+        error: current.error,
+        hostKey: current.hostKey,
+        version: current.version,
+        localPort: current.localPort,
+        operationBusy: true,
+        operationLog: lines.join('\n'),
+      ),
+    );
+  }
+
+  void _operationFailed(
+    String id,
+    _ConnectionAttempt attempt,
+    Object error, {
+    required ConnectionErrorCode fallbackCode,
+    required String fallbackMessage,
+    bool preserveReady = false,
+  }) {
+    final current = state[id];
+    if (current == null) return;
+    final failure = error is ConnectionFailure
+        ? error
+        : ConnectionFailure(fallbackCode, fallbackMessage);
+    final details = failure.details ?? _lastLines(current.operationLog, 20);
+    final displayFailure = ConnectionFailure(
+      failure.code,
+      failure.message,
+      details: details.isEmpty ? null : details,
+    );
+    _set(
+      id,
+      attempt,
+      ServerConnection(
+        status: preserveReady && current.status == ConnectionStatus.ready
+            ? ConnectionStatus.ready
+            : ConnectionStatus.failed,
+        failedAt: current.failedAt,
+        error: displayFailure,
+        version: current.version,
+        localPort: current.localPort,
+        operationLog: current.operationLog,
+        operationError: displayFailure.message,
+      ),
+    );
+  }
+
+  static String _lastLines(String text, int count) => text
+      .split('\n')
+      .where((line) => line.isNotEmpty)
+      .toList()
+      .reversed
+      .take(count)
+      .toList()
+      .reversed
+      .join('\n');
 
   void answerHostKey(String serverId, HostKeyInfo key, bool accepted) {
     final attempt = _attempts[serverId];
