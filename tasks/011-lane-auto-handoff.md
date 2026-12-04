@@ -51,6 +51,12 @@ Xem `scripts/oc-handoff.py` (đã kiểm chứng trên session 101 lượt: 3,4 
 - Thông báo (task 006): khi chuyển lane lúc app ở nền → một thông báo "🔁 <tiêu đề>: đã tóm tắt và tiếp tục ở lane mới" (mở lane mới); intent `idle`/`permission`… của lane mới hoạt động bình thường.
 - Chống lặp: mỗi lane chỉ chuyển một lần (khoá theo id); đang chuyển → hiện tiến trình "Đang tóm tắt context…" trên lane, chặn gửi trùng.
 
+### 2b. Thông báo khi chuyển lane — không báo trùng / báo rác
+- **Session tạm** (tóm tắt, trợ lý cấu hình provider của task 010, kiểm tra model): đăng ký id vào một `EphemeralSessionRegistry` dùng chung **ngay khi** `POST /session` trả về (trước khi SSE `session.created` kịp tới — nếu sự kiện tới trước, giữ chờ tối đa 2s theo tiêu đề tạm/prefix đã biết rồi mới quyết định). `NotificationPolicy` bỏ qua mọi sự kiện của session tạm; danh sách lane ẩn chúng.
+- **Lane mới do tóm tắt tạo ra**: không phát 🆕 `created`; chỉ phát **một** thông báo kiểu mới `handoff` ("🔁 <tiêu đề cũ>: đã tóm tắt và tiếp tục ở lane mới", mở lane mới; bật/tắt được trong Cài đặt cùng nhóm "Agent xong việc"). `idle`/`permission`/`question`/`error` của lane mới vẫn báo bình thường.
+- Lane cũ: tin `noReply` không được làm phát `idle`.
+- Test: chuỗi sự kiện thật của một lần chuyển lane → đúng 1 thông báo `handoff`, 0 thông báo cho session tạm, kể cả khi `session.created` tới trước khi `POST /session` trả về.
+
 ### 3. Danh sách lane
 - Lane đã được chuyển đi: hiển thị mờ + nhãn "Đã chuyển ›", xếp xuống dưới; có thể ẩn bằng tuỳ chọn "Ẩn lane đã chuyển" (mặc định bật).
 
