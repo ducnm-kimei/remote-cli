@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Shared helpers for the orchestration scripts. Source, don't execute.
+set -euo pipefail
+
+ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
+# When called from inside a worktree, ROOT must still be the main checkout.
+ROOT="$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")"
+export ROOT
+OC_MODEL="${OC_MODEL:-xingchi/gpt-6.1-sol}"
+OC_TIMEOUT="${OC_TIMEOUT:-3600}"
+MAX_FIX_ROUNDS="${MAX_FIX_ROUNDS:-3}"
+
+log() { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+die() { printf '\033[1;31m[lỗi]\033[0m %s\n' "$*" >&2; exit 1; }
+
+# task_spec <id> -> path of tasks/<id>-*.md
+task_spec() {
+  local f
+  f="$(find "$ROOT/tasks" -maxdepth 1 -name "$1-*.md" | head -1)"
+  [[ -n "$f" ]] || die "không tìm thấy tasks/$1-*.md"
+  printf '%s\n' "$f"
+}
+
+# task_field <spec> <key> -> value from YAML front matter
+task_field() {
+  awk -v k="$2" 'NR==1&&/^---$/{fm=1;next} fm&&/^---$/{exit} fm{
+    split($0,a,":"); if(a[1]==k){sub(/^[^:]*:[ \t]*/,""); gsub(/^"|"$/,""); print; exit}}' "$1"
+}
+
+wt_dir()  { printf '%s/.worktrees/%s\n' "$ROOT" "$1"; }
+run_dir() { printf '%s/.runs/%s\n' "$ROOT" "$1"; }
+branch()  { printf 'task/%s\n' "$1"; }
+
+# next_run <id> -> next run number (1, 2, ...)
+next_run() {
+  local d n; d="$(run_dir "$1")"; mkdir -p "$d"
+  n="$(find "$d" -maxdepth 1 -name 'run-*.jsonl' | wc -l | tr -d ' ')"
+  echo $((n + 1))
+}
+
+# with_timeout <seconds> <cmd...> : macOS has no coreutils `timeout`.
+with_timeout() {
+  local secs="$1"; shift
+  "$@" & local pid=$!
+  ( sleep "$secs" && kill -TERM "$pid" 2>/dev/null && echo "timeout sau ${secs}s" >&2 ) & local watchdog=$!
+  local rc=0; wait "$pid" || rc=$?
+  kill "$watchdog" 2>/dev/null || true; wait "$watchdog" 2>/dev/null || true
+  return "$rc"
+}
+
+# run_opencode <id> <message-file> [session-id]
+# Runs opencode in the task worktree, logs JSON events, stores the session id
+# and the final report. Returns opencode's exit code.
+run_opencode() {
+  local id="$1" msg="$2" session="${3:-}" wt rd n out title
+  wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"; n="$(next_run "$id")"
+  out="$rd/run-$n.jsonl"
+  title="task $id: $(task_field "$(task_spec "$id")" title)"
+  local args=(run --format json --model "$OC_MODEL" --auto)
+  [[ -n "${OC_ATTACH:-}" ]] && args+=(--attach "$OC_ATTACH" --dir "$wt")
+  if [[ -n "$session" ]]; then args+=(--session "$session"); else args+=(--title "$title"); fi
+  log "opencode run #$n cho task $id (log: ${out#"$ROOT"/})"
+  local rc=0
+  (cd "$wt" && with_timeout "$OC_TIMEOUT" opencode "${args[@]}" "$(cat "$msg")") >"$out" 2>"$rd/run-$n.stderr" || rc=$?
+  grep -m1 -o '"sessionID":"[^"]*"' "$out" | cut -d'"' -f4 >"$rd/session.tmp" || true
+  if [[ -s "$rd/session.tmp" ]]; then mv "$rd/session.tmp" "$rd/session"; else rm -f "$rd/session.tmp"; fi
+  python3 - "$out" >"$rd/report-$n.md" <<'PY' || true
+import json, sys
+texts = []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try: ev = json.loads(line)
+    except ValueError: continue
+    if ev.get("type") == "text":
+        texts.append(ev["part"].get("text", ""))
+print(texts[-1] if texts else "(opencode không trả về văn bản)")
+PY
+  return "$rc"
+}
+
+# verify_and_commit <id> <message>
+verify_and_commit() {
+  local id="$1" msg="$2" wt rd vrc=0
+  wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"
+  log "verify task $id"
+  "$ROOT/scripts/verify.sh" "$wt" >"$rd/verify.log" 2>&1 || vrc=$?
+  if [[ $vrc -eq 0 ]]; then echo ok >"$rd/verify.status"; else echo fail >"$rd/verify.status"; fi
+  git -C "$wt" add -A
+  if ! git -C "$wt" diff --cached --quiet; then
+    git -C "$wt" commit -qm "$msg" && log "đã commit: $msg"
+  else
+    log "không có thay đổi để commit"
+  fi
+  log "verify: $(cat "$rd/verify.status") (chi tiết: .runs/$id/verify.log)"
+  return "$vrc"
+}
