@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Servers</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0;font-family:-apple-system,"SF Pro Text","Inter",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:#0060DF;text-decoration:none}a:hover{color:#004BB0}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; background: #F2F2F7; display: flex; flex-direction: column; overflow: hidden; color: #000">
+  <div style="display: flex; justify-content: flex-end; gap: 4px; padding: 14px 12px 0">
+    <button aria-label="Cài đặt" style="width: 44px; height: 44px; border: 0; background: transparent; display: flex; align-items: center; justify-content: center">
+      <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0060DF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg>
+    </button>
+    <button aria-label="Thêm server" style="width: 44px; height: 44px; border: 0; background: transparent; display: flex; align-items: center; justify-content: center">
+      <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0060DF" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
+    </button>
+  </div>
+  <h1 style="margin: 0; padding: 2px 20px 10px; font-size: 34px; font-weight: 700; letter-spacing: 0.4px">Servers</h1>
+
+  <div style="margin: 0 16px; background: rgba(118,118,128,0.12); border-radius: 10px; height: 36px; display: flex; align-items: center; gap: 6px; padding: 0 8px">
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6C6C70" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+    <span style="font-size: 17px; color: #6C6C70">Tìm server hoặc lane</span>
+  </div>
+
+  <div style="padding: 22px 32px 6px; font-size: 13px; color: #6C6C70; text-transform: uppercase; letter-spacing: 0.2px">Đang kết nối</div>
+  <div style="margin: 0 16px; background: #FFFFFF; border-radius: 10px; overflow: hidden">
+    <a href="Lanes.dc.html" style="display: flex; align-items: center; gap: 12px; padding: 11px 16px; color: #000">
+      <div style="width: 36px; height: 36px; border-radius: 8px; background: #0060DF; display: flex; align-items: center; justify-content: center; flex-shrink: 0">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>
+      </div>
+      <div style="flex: 1; min-width: 0">
+        <div style="display: flex; align-items: center; gap: 6px"><span style="width: 8px; height: 8px; border-radius: 4px; background: #34C759"></span><span style="font-size: 17px; font-weight: 600">Mac mini (máy này)</span></div>
+        <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">nguyenduc@127.0.0.1 · opencode 1.19.6</div>
+      </div>
+      <span style="background: #FFF1E0; color: #A84300; font-size: 13px; font-weight: 600; padding: 3px 8px; border-radius: 10px">2 cần bạn</span>
+      <svg aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="#C4C4C7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"></path></svg>
+    </a>
+    <div style="height: 1px; background: #E5E5EA; margin-left: 64px"></div>
+    <div style="display: flex; align-items: center; gap: 12px; padding: 11px 16px">
+      <div style="width: 36px; height: 36px; border-radius: 8px; background: #5856D6; display: flex; align-items: center; justify-content: center; flex-shrink: 0">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="1.5"></rect><rect x="3" y="13" width="18" height="7" rx="1.5"></rect><path d="M7 7.5h.01M7 16.5h.01"></path></svg>
+      </div>
+      <div style="flex: 1; min-width: 0">
+        <div style="display: flex; align-items: center; gap: 6px"><span style="width: 8px; height: 8px; border-radius: 4px; background: #FFCC00; box-shadow: 0 0 0 3px rgba(255,204,0,0.25)"></span><span style="font-size: 17px; font-weight: 600">vps-prod</span></div>
+        <div style="font-size: 13px; color: #A84300; margin-top: 2px">Đang kết nối lại… lần 2 · thử lại sau 5 giây</div>
+      </div>
+      <svg aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="#C4C4C7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"></path></svg>
+    </div>
+  </div>
+
+  <div style="padding: 22px 32px 6px; font-size: 13px; color: #6C6C70; text-transform: uppercase; letter-spacing: 0.2px">Chưa kết nối</div>
+  <div style="margin: 0 16px; background: #FFFFFF; border-radius: 10px; overflow: hidden">
+    <div style="display: flex; align-items: center; gap: 12px; padding: 11px 16px">
+      <div style="width: 36px; height: 36px; border-radius: 8px; background: #8E8E93; display: flex; align-items: center; justify-content: center; flex-shrink: 0">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="1.5"></rect><rect x="3" y="13" width="18" height="7" rx="1.5"></rect></svg>
+      </div>
+      <div style="flex: 1; min-width: 0">
+        <div style="font-size: 17px; font-weight: 600">staging</div>
+        <div style="font-size: 13px; color: #6C6C70; margin-top: 2px">deploy@10.0.0.12</div>
+      </div>
+      <span style="font-size: 15px; color: #0060DF">Kết nối</span>
+    </div>
+  </div>
+
+  <div style="margin: 24px 16px 0; background: #FFFFFF; border-radius: 12px; padding: 14px 16px; display: flex; gap: 12px; align-items: flex-start">
+    <div style="width: 32px; height: 32px; border-radius: 8px; background: #FF9500; display: flex; align-items: center; justify-content: center; flex-shrink: 0">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.7 21a2 2 0 0 1-3.4 0"></path></svg>
+    </div>
+    <div style="flex: 1">
+      <div style="font-size: 15px; font-weight: 600">Nhận thông báo khi khoá máy</div>
+      <div style="font-size: 13px; color: #6C6C70; margin-top: 3px; line-height: 18px">Bật "Giữ kết nối khi chạy nền" để biết ngay khi agent xong, xin quyền hay hỏi bạn.</div>
+      <a href="Settings.dc.html" style="display: inline-block; margin-top: 8px; font-size: 15px; font-weight: 600">Bật ngay</a>
+    </div>
+    <button aria-label="Ẩn gợi ý" style="width: 44px; height: 44px; margin: -12px -12px 0 0; border: 0; background: transparent; display: flex; align-items: center; justify-content: center">
+      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="#6C6C70" stroke-width="2" stroke-linecap="round"><path d="M2 2l10 10M12 2L2 12"></path></svg>
+    </button>
+  </div>
+
+  <div style="padding: 22px 32px 6px; font-size: 13px; color: #6C6C70; text-transform: uppercase; letter-spacing: 0.2px">Model &amp; provider</div>
+  <div style="margin: 0 16px; background: #FFFFFF; border-radius: 10px; overflow: hidden">
+    <a href="Models.dc.html" style="display: flex; align-items: center; gap: 12px; padding: 12px 16px; color: #000">
+      <span style="flex: 1; font-size: 17px">Hồ sơ provider</span>
+      <span style="font-size: 17px; color: #6C6C70">2</span>
+      <svg aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="#C4C4C7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"></path></svg>
+    </a>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
