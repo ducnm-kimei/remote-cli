@@ -1,0 +1,294 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/connection/connection_failure.dart';
+import 'package:remote_cli/core/opencode/bootstrap.dart';
+
+import '../../support/fake_ssh.dart';
+
+void main() {
+  const binary = '/home/user/.opencode/bin/opencode';
+  const healthy = '{"healthy":true,"version":"1.19.6"}\n200';
+
+  test('locates an executable absolute path via -lc and stops', () async {
+    final exec = FakeExecutor(
+      (command) =>
+          command.contains('-lc') ? execOutput('$binary\n') : execOutput(''),
+    );
+    expect(await OpencodeBootstrap(exec).locateBinary(), binary);
+    expect(exec.commands, hasLength(2));
+    expect(exec.commands.any((command) => command.contains('-lic')), isFalse);
+  });
+
+  test(
+    'interactive lookup extracts ONLY the markers despite iTerm escapes',
+    () async {
+      const nvmBinary = '/Users/test/.nvm/versions/node/v20.19.0/bin/opencode';
+      final exec = FakeExecutor((command) {
+        if (command.contains('-lc')) return execOutput('');
+        if (command.contains('-lic')) {
+          return execOutput(
+            '\x1b]1337;CurrentDir=/wrong/path\x07\r\n'
+            '__RC_BEGIN__$nvmBinary\n__RC_END__\x1b]133;D;0\x07',
+          );
+        }
+        expect(command, contains(shellQuote(nvmBinary)));
+        expect(command, isNot(contains('1337')));
+        return execOutput('');
+      });
+      expect(await OpencodeBootstrap(exec).locateBinary(), nvmBinary);
+    },
+  );
+
+  test('rejects relative, missing and non-executable lookup results', () async {
+    final exec = FakeExecutor((command) {
+      if (command.contains('-lc')) return execOutput('/missing/opencode');
+      if (command.contains('-lic')) {
+        return execOutput('__RC_BEGIN__opencode__RC_END__');
+      }
+      if (command == OpencodeBootstrap.probeCommand) {
+        return execOutput('/usr/local/bin/opencode\n');
+      }
+      return execOutput('', exitCode: command.contains('/missing/') ? 1 : 0);
+    });
+    expect(
+      await OpencodeBootstrap(exec).locateBinary(),
+      '/usr/local/bin/opencode',
+    );
+  });
+
+  test('probes paths and chooses newest numeric nvm version', () async {
+    final exec = FakeExecutor((command) {
+      if (command.contains('-lc') || command.contains('-lic')) {
+        return execOutput('');
+      }
+      if (command == OpencodeBootstrap.probeCommand) {
+        return execOutput(
+          '/home/test/.nvm/versions/node/v9.9.9/bin/opencode\n'
+          '/home/test/.nvm/versions/node/v20.9.0/bin/opencode\n'
+          '/home/test/.nvm/versions/node/v20.19.0/bin/opencode\n'
+          '/opt/homebrew/bin/opencode\n',
+        );
+      }
+      return execOutput('');
+    });
+    expect(
+      await OpencodeBootstrap(exec).locateBinary(),
+      '/home/test/.nvm/versions/node/v20.19.0/bin/opencode',
+    );
+  });
+
+  test('interactive output without markers is not treated as a path', () async {
+    final exec = FakeExecutor(
+      (command) =>
+          execOutput(command.contains('-lic') ? '/do/not/trust/opencode' : ''),
+    );
+    await expectLater(
+      OpencodeBootstrap(exec).locateBinary(),
+      throwsA(
+        isA<ConnectionFailure>().having(
+          (failure) => failure.code,
+          'code',
+          ConnectionErrorCode.opencodeMissing,
+        ),
+      ),
+    );
+    expect(
+      exec.commands.any((command) => command.contains('test -f')),
+      isFalse,
+    );
+  });
+
+  test(
+    'missing opencode reports opencodeMissing and never installs it',
+    () async {
+      final exec = FakeExecutor((_) => execOutput('', exitCode: 1));
+      await expectLater(
+        OpencodeBootstrap(exec).ensureServer(),
+        throwsA(
+          isA<ConnectionFailure>().having(
+            (failure) => failure.code,
+            'code',
+            ConnectionErrorCode.opencodeMissing,
+          ),
+        ),
+      );
+      expect(exec.commands, hasLength(3));
+    },
+  );
+
+  test(
+    'existing healthy server is reused without starting a process',
+    () async {
+      final exec = FakeExecutor((command) {
+        if (command.contains('-lc')) return execOutput(binary);
+        if (command == OpencodeBootstrap.healthCommand) {
+          return execOutput(healthy);
+        }
+        return execOutput('');
+      });
+      final stages = <BootstrapStage>[];
+      await OpencodeBootstrap(exec).ensureServer(onStage: stages.add);
+      expect(stages, [BootstrapStage.locatingOpencode]);
+      expect(
+        exec.commands.any((command) => command.contains('nohup')),
+        isFalse,
+      );
+    },
+  );
+
+  test('starts a server and polls until HTTP 200 with healthy true', () async {
+    var healthCalls = 0;
+    var now = DateTime.utc(2026);
+    final exec = FakeExecutor((command) {
+      if (command.contains('-lc')) return execOutput(binary);
+      if (command == OpencodeBootstrap.healthCommand) {
+        healthCalls++;
+        return execOutput(switch (healthCalls) {
+          1 => '{"healthy":true}\n503',
+          2 => '{"healthy":false}\n200',
+          _ => healthy,
+        });
+      }
+      return execOutput('');
+    });
+    final stages = <BootstrapStage>[];
+    await OpencodeBootstrap(
+      exec,
+      now: () => now,
+      delay: (duration) async {
+        now = now.add(duration);
+      },
+    ).ensureServer(onStage: stages.add);
+    expect(healthCalls, 3);
+    expect(stages, [
+      BootstrapStage.locatingOpencode,
+      BootstrapStage.startingServer,
+    ]);
+    final command = exec.commands.singleWhere(
+      (command) => command.contains('nohup'),
+    );
+    expect(
+      command,
+      contains('serve --hostname 127.0.0.1 --port $opencodeRemotePort'),
+    );
+    expect(command, contains('opencode.log 2>&1 < /dev/null &'));
+  });
+
+  test(
+    'startup deadline returns serverStartFailed with final 20 log lines',
+    () async {
+      final startedAt = DateTime.utc(2026);
+      var now = startedAt;
+      final exec = FakeExecutor((command) {
+        if (command.contains('-lc')) return execOutput(binary);
+        if (command == OpencodeBootstrap.logCommand) {
+          return execOutput(List.generate(30, (i) => 'log $i').join('\n'));
+        }
+        if (command == OpencodeBootstrap.healthCommand) {
+          return execOutput('not JSON\n200');
+        }
+        return execOutput('');
+      });
+      await expectLater(
+        OpencodeBootstrap(
+          exec,
+          now: () => now,
+          delay: (duration) async {
+            now = now.add(duration);
+          },
+        ).ensureServer(),
+        throwsA(
+          isA<ConnectionFailure>()
+              .having(
+                (failure) => failure.code,
+                'code',
+                ConnectionErrorCode.serverStartFailed,
+              )
+              .having(
+                (failure) => failure.details!.split('\n').length,
+                'log lines',
+                20,
+              )
+              .having(
+                (failure) => failure.details,
+                'last log',
+                endsWith('log 29'),
+              ),
+        ),
+      );
+      expect(now.difference(startedAt), const Duration(seconds: 15));
+    },
+  );
+
+  test(
+    'health exec timeouts are retried within the startup deadline',
+    () async {
+      var now = DateTime.utc(2026);
+      final exec = FakeExecutor((command) {
+        if (command.contains('-lc')) return execOutput(binary);
+        if (command == OpencodeBootstrap.healthCommand) {
+          throw TimeoutException('test');
+        }
+        return execOutput('');
+      });
+      await expectLater(
+        OpencodeBootstrap(
+          exec,
+          now: () => now,
+          delay: (duration) async {
+            now = now.add(duration);
+          },
+        ).ensureServer(),
+        throwsA(
+          isA<ConnectionFailure>().having(
+            (failure) => failure.code,
+            'code',
+            ConnectionErrorCode.serverStartFailed,
+          ),
+        ),
+      );
+      expect(
+        exec.timeouts,
+        everyElement(lessThanOrEqualTo(const Duration(seconds: 10))),
+      );
+    },
+  );
+
+  test(
+    'probe and detached startup commands are valid POSIX shell scripts',
+    () async {
+      for (final command in [
+        OpencodeBootstrap.probeCommand,
+        OpencodeBootstrap.startCommand(r"/home/a b/o'c/$(literal)/opencode"),
+      ]) {
+        // Validate the inner script too: sh -n alone does not parse -c strings
+        // nested inside the outer /bin/sh invocation.
+        final arguments = await Process.run('/bin/sh', [
+          '-c',
+          'set -- ${command.substring('/bin/sh '.length)}; printf \'%s\' "\$2"',
+        ]);
+        final syntax = await Process.run('/bin/sh', [
+          '-n',
+          '-c',
+          arguments.stdout as String,
+        ]);
+        expect(syntax.exitCode, 0, reason: syntax.stderr as String);
+      }
+    },
+  );
+
+  test(
+    'shell quoting keeps spaces, quotes and shell expansions literal',
+    () async {
+      const value = r"/home/a b/o'c/$(command)/opencode";
+      final result = await Process.run('/bin/sh', [
+        '-c',
+        "printf '%s' ${shellQuote(value)}",
+      ]);
+      expect(result.exitCode, 0);
+      expect(result.stdout, value);
+    },
+  );
+}

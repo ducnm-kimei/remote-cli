@@ -291,6 +291,67 @@ void main() {
     expect(repository.saves, isEmpty);
   });
 
+  testWidgets(
+    'forget host key persists immediately while keeping credentials and unsaved form fields',
+    (tester) async {
+      final original = testServer(
+        hostKeyFingerprint: 'SHA256:test-fingerprint',
+      );
+      await container
+          .read(serverRepositoryProvider.notifier)
+          .save(original, secret: testPasswordSecret);
+      repository.saves.clear();
+      await pumpTestApp(
+        tester,
+        container,
+        location: '/servers/${original.id}/edit',
+      );
+      await enterField(tester, 'server-name', 'Tên chưa lưu');
+      final forget = find.text('Quên host key');
+      await tester.ensureVisible(forget);
+      await tester.tap(forget);
+      await tester.pumpAndSettle();
+      expect((await repository.get(original.id))!.hostKeyFingerprint, isNull);
+      expect(
+        (await repository.readSecret(original.id))!.password,
+        testPasswordSecret.password,
+      );
+      expect(fieldText(tester, 'server-name'), 'Tên chưa lưu');
+      expect(find.text('Quên host key'), findsNothing);
+      await tapSave(tester);
+      expect((await repository.get(original.id))!.hostKeyFingerprint, isNull);
+      expect((await repository.get(original.id))!.name, 'Tên chưa lưu');
+    },
+  );
+
+  testWidgets('forget host key failure retains the pin for retry', (
+    tester,
+  ) async {
+    final original = testServer(hostKeyFingerprint: 'SHA256:test-fingerprint');
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(original, secret: testPasswordSecret);
+    await pumpTestApp(
+      tester,
+      container,
+      location: '/servers/${original.id}/edit',
+    );
+    store.failNextWriteForKey = ServerRepository.profilesKey;
+    final forget = find.text('Quên host key');
+    await tester.ensureVisible(forget);
+    await tester.tap(forget);
+    await tester.pumpAndSettle();
+    expect(
+      (await repository.get(original.id))!.hostKeyFingerprint,
+      original.hostKeyFingerprint,
+    );
+    expect(
+      find.text('Không thể quên host key. Vui lòng thử lại.'),
+      findsOneWidget,
+    );
+    expect(forget, findsOneWidget);
+  });
+
   for (final size in [const Size(390, 844), const Size(1024, 1366)]) {
     testWidgets('form fits and is centered at ${size.width}pt', (tester) async {
       await pumpTestApp(

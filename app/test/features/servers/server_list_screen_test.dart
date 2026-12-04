@@ -1,21 +1,28 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 
 import '../../support/fake_secure_store.dart';
+import '../../support/fake_connection_manager.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
 
 void main() {
   late FakeSecureStore store;
   late ProviderContainer container;
+  late FakeConnectionManager manager;
 
   setUp(() {
     store = FakeSecureStore();
+    manager = FakeConnectionManager();
     container = ProviderContainer(
-      overrides: [secureStoreProvider.overrideWithValue(store)],
+      overrides: [
+        secureStoreProvider.overrideWithValue(store),
+        connectionManagerProvider.overrideWith(() => manager),
+      ],
     );
     addTearDown(container.dispose);
   });
@@ -51,15 +58,46 @@ void main() {
     expect(find.byKey(const ValueKey('server-name')), findsOneWidget);
   });
 
-  testWidgets('tapping a server opens its edit form', (tester) async {
+  testWidgets('tapping a server opens its connection screen', (tester) async {
     await addServer();
     await pumpTestApp(tester, container);
     await tester.tap(find.text('Server thử nghiệm'));
     await tester.pumpAndSettle();
 
+    expect(find.text('Chưa kết nối server.'), findsOneWidget);
+    expect(manager.connectCalls, [testServer().id]);
+  });
+
+  testWidgets('overflow menu opens the edit form', (tester) async {
+    await addServer();
+    await pumpTestApp(tester, container);
+    await tester.tap(find.byTooltip('Tuỳ chọn server'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sửa server'));
+    await tester.pumpAndSettle();
     expect(find.text('Sửa server'), findsOneWidget);
     expect(fieldText(tester, 'server-name'), 'Server thử nghiệm');
   });
+
+  for (final entry in {
+    ConnectionStatus.idle: Colors.grey,
+    ConnectionStatus.connecting: Colors.amber,
+    ConnectionStatus.ready: Colors.green,
+    ConnectionStatus.failed: Colors.red,
+  }.entries) {
+    testWidgets('list dot reflects ${entry.key.name}', (tester) async {
+      await addServer();
+      await pumpTestApp(tester, container);
+      manager.emit(testServer().id, ServerConnection(status: entry.key));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<Icon>(find.byKey(ValueKey('status-${testServer().id}')))
+            .color,
+        entry.value,
+      );
+    });
+  }
 
   testWidgets('canceling swipe deletion retains the profile and credentials', (
     tester,
@@ -99,6 +137,7 @@ void main() {
       isFalse,
     );
     expect(tester.takeException(), isNull);
+    expect(manager.disconnectCalls, [testServer().id]);
   });
 
   testWidgets('delete failure leaves the item and displays an error', (

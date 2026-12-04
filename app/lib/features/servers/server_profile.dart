@@ -21,6 +21,17 @@ class ServerProfile {
   final String? hostKeyFingerprint;
   final DateTime createdAt;
 
+  ServerProfile withHostKeyFingerprint(String? fingerprint) => ServerProfile(
+    id: id,
+    name: name,
+    host: host,
+    port: port,
+    username: username,
+    authType: authType,
+    hostKeyFingerprint: fingerprint,
+    createdAt: createdAt,
+  );
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,

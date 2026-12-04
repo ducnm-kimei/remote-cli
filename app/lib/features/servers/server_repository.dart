@@ -4,36 +4,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/storage/secure_store.dart';
 import 'server_profile.dart';
+import 'server_secret.dart';
 
-class ServerSecret {
-  const ServerSecret({this.password, this.privateKey, this.passphrase});
-
-  final String? password;
-  final String? privateKey;
-  final String? passphrase;
-
-  Map<String, dynamic> toJson() => {
-    if (password != null) 'password': password,
-    if (privateKey != null) 'privateKey': privateKey,
-    if (passphrase != null) 'passphrase': passphrase,
-  };
-
-  factory ServerSecret.fromJson(Map<String, dynamic> json) => ServerSecret(
-    password: json['password'] as String?,
-    privateKey: json['privateKey'] as String?,
-    passphrase: json['passphrase'] as String?,
-  );
-
-  bool _matches(ServerAuthType type) => switch (type) {
-    ServerAuthType.password =>
-      password != null &&
-          password!.isNotEmpty &&
-          privateKey == null &&
-          passphrase == null,
-    ServerAuthType.privateKey =>
-      privateKey?.trim().startsWith('-----BEGIN') == true && password == null,
-  };
-}
+export 'server_secret.dart';
 
 final serverRepositoryProvider =
     AsyncNotifierProvider<ServerRepository, List<ServerProfile>>(
@@ -80,7 +53,7 @@ class ServerRepository extends AsyncNotifier<List<ServerProfile>> {
         if (secret == null && needsSecret) {
           throw StateError('Cần nhập thông tin xác thực.');
         }
-        if (secret != null && !secret._matches(profile.authType)) {
+        if (secret != null && !secret.matches(profile.authType)) {
           throw ArgumentError('Thông tin xác thực không phù hợp.');
         }
 
