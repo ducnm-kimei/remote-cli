@@ -284,21 +284,6 @@ class ChatController extends Notifier<ChatState> {
         preferences.agent ??
         state.lastAssistant?.agent ??
         state.options.defaultAgent;
-    _preparingSend = true;
-    try {
-      final moved = await ref
-          .read(handoffControllerProvider(key.serverId).notifier)
-          .beforeSend(key.sessionId, text, model: model, agent: agent);
-      if (moved) {
-        ref.read(chatPreferencesProvider(key).notifier).draft('');
-        return true;
-      }
-    } catch (_) {
-      return false;
-    } finally {
-      _preparingSend = false;
-    }
-    if (!_current(generation) || !state.connected) return false;
     final now = DateTime.now().toUtc();
     final id = newMessageId();
     final message = ChatMessage(
@@ -327,6 +312,22 @@ class ChatController extends Notifier<ChatState> {
       messages: [...state.messages, message],
       revision: state.revision + 1,
     );
+    _preparingSend = true;
+    try {
+      final moved = await ref
+          .read(handoffControllerProvider(key.serverId).notifier)
+          .beforeSend(key.sessionId, text, model: model, agent: agent);
+      if (moved) {
+        _removeMessage(id);
+        return true;
+      }
+    } catch (_) {
+      _delivery(id, MessageDelivery.failed);
+      return false;
+    } finally {
+      _preparingSend = false;
+    }
+    if (!_current(generation) || !state.connected) return false;
     return _send(message);
   }
 
@@ -340,6 +341,7 @@ class ChatController extends Notifier<ChatState> {
     }
     _preparingSend = true;
     final generation = _generation;
+    _delivery(id, MessageDelivery.sending);
     try {
       if (await ref
           .read(handoffControllerProvider(key.serverId).notifier)
@@ -349,9 +351,11 @@ class ChatController extends Notifier<ChatState> {
             model: message.info.model,
             agent: message.info.agent,
           )) {
+        _removeMessage(id);
         return true;
       }
     } catch (_) {
+      _delivery(id, MessageDelivery.failed);
       return false;
     } finally {
       _preparingSend = false;
@@ -410,6 +414,11 @@ class ChatController extends Notifier<ChatState> {
         else
           message,
     ],
+  );
+
+  void _removeMessage(String id) => state = state.copyWith(
+    messages: state.messages.where((message) => message.info.id != id).toList(),
+    revision: state.revision + 1,
   );
 
   Future<void> stop() async {

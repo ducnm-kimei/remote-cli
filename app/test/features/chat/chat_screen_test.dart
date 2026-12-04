@@ -352,7 +352,7 @@ void main() {
     tester,
   ) async {
     client.history = List.generate(
-      30,
+      70,
       (index) => textMessage(
         'msg_$index',
         'Tin $index\n${'nội dung\n' * 4}',
@@ -362,10 +362,11 @@ void main() {
     await showChat(tester);
     final list = find.byKey(const ValueKey('chat-messages'));
     final scroll = tester.widget<ListView>(list).controller!;
-    expect(scroll.position.maxScrollExtent - scroll.offset, lessThan(2));
+    expect(scroll.offset, lessThan(2));
     await tester.drag(list, const Offset(0, 600));
     await tester.pumpAndSettle();
     final before = scroll.offset;
+    expect(before, greaterThan(48));
     lanes.emitEvent(
       chatEvent('message.updated', {
         'info': {
@@ -393,8 +394,44 @@ void main() {
     await tester.tap(find.text('↓ Tin mới'));
     await tester.pumpAndSettle();
     expect(find.text('↓ Tin mới'), findsNothing);
-    expect(scroll.position.maxScrollExtent - scroll.offset, lessThan(2));
+    expect(scroll.offset, lessThan(2));
     expect(find.text('Tin cuối'), findsOneWidget);
+
+    lanes.emitEvent(
+      chatEvent('message.updated', {
+        'info': {
+          'id': 'msg_latest',
+          'sessionID': chatKey.sessionId,
+          'role': 'assistant',
+          'time': {'created': 101},
+        },
+      }),
+    );
+    lanes.emitEvent(
+      chatEvent('message.part.delta', {
+        'messageID': 'msg_latest',
+        'partID': 'prt_latest',
+        'field': 'text',
+        'delta': 'Tin mới nhất',
+      }),
+    );
+    await tester.pumpAndSettle();
+    expect(scroll.offset, lessThan(2));
+    expect(find.text('↓ Tin mới'), findsNothing);
+    expect(find.text('Tin mới nhất'), findsOneWidget);
+
+    await tester.drag(list, const Offset(0, 600));
+    await tester.pumpAndSettle();
+    expect(scroll.offset, greaterThan(48));
+    await tester.enterText(
+      find.byKey(const ValueKey('chat-input')),
+      'Gửi khi đang đọc lịch sử',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('chat-send')));
+    await tester.pumpAndSettle();
+    expect(client.prompts.last['text'], 'Gửi khi đang đọc lịch sử');
+    expect(scroll.offset, lessThan(2));
   });
 
   testWidgets(

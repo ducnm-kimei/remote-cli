@@ -56,6 +56,7 @@ ConnectionFailure classifyConnectionError(
   Object error, {
   required ConnectionStep step,
   String? address,
+  bool hostKeyVerified = false,
   Iterable<String> knownSecrets = const [],
 }) {
   String? redact(String? value) => value == null
@@ -83,6 +84,19 @@ ConnectionFailure classifyConnectionError(
       ConnectionErrorCode.hostKeyRejected,
       'Host key bị từ chối. Kiểm tra fingerprint rồi thử lại.',
       step: ConnectionStep.hostKey,
+      detail: detail,
+    );
+  }
+  if (hostKeyVerified &&
+      (error is SocketException ||
+          error is SSHSocketError ||
+          error is SSHAuthAbortError ||
+          error is SSHHandshakeError ||
+          error is TimeoutException)) {
+    return ConnectionFailure(
+      ConnectionErrorCode.authenticationFailed,
+      'Server đóng kết nối khi đăng nhập — kiểm tra tên người dùng hoặc quyền SSH.',
+      step: ConnectionStep.ssh,
       detail: detail,
     );
   }

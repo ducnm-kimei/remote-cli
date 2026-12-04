@@ -176,6 +176,61 @@ void main() {
     },
   );
 
+  testWidgets('tapping outside a search field removes its focus', (
+    tester,
+  ) async {
+    final container = containerFor(FakeSecureStore());
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(testServer(), secret: testPasswordSecret);
+    await pumpTestApp(tester, container);
+
+    final search = find.byType(CupertinoSearchTextField);
+    await tester.tap(search);
+    await tester.pump();
+    final input = tester.widget<EditableText>(find.byType(EditableText));
+    expect(input.focusNode.hasFocus, isTrue);
+
+    await tester.tapAt(const Offset(300, 500));
+    await tester.pump();
+    expect(input.focusNode.hasFocus, isFalse);
+  });
+
+  testWidgets('changing tabs removes focus from the active search field', (
+    tester,
+  ) async {
+    final container = containerFor(FakeSecureStore());
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(testServer(), secret: testPasswordSecret);
+    await pumpTestApp(tester, container);
+
+    await tester.tap(find.byType(CupertinoSearchTextField));
+    await tester.pump();
+    final input = tester.widget<EditableText>(find.byType(EditableText));
+    expect(input.focusNode.hasFocus, isTrue);
+
+    await tester.tap(find.text('Usage'));
+    await tester.pumpAndSettle();
+    expect(input.focusNode.hasFocus, isFalse);
+  });
+
+  testWidgets('pushing a screen removes focus from the previous field', (
+    tester,
+  ) async {
+    final container = containerFor(FakeSecureStore());
+    await pumpTestApp(tester, container);
+
+    await tester.tap(find.byType(CupertinoSearchTextField));
+    await tester.pump();
+    final input = tester.widget<EditableText>(find.byType(EditableText));
+    expect(input.focusNode.hasFocus, isTrue);
+
+    await tester.tap(find.byTooltip('Thêm server'));
+    await tester.pumpAndSettle();
+    expect(input.focusNode.hasFocus, isFalse);
+  });
+
   testWidgets('badge counts waiting sessions across servers and updates live', (
     tester,
   ) async {

@@ -25,7 +25,7 @@ abstract final class IosColors {
   );
   static const accent = CupertinoDynamicColor.withBrightness(
     color: Color(0xFF0060DF),
-    darkColor: Color(0xFF4D8DFF),
+    darkColor: Color(0xFF2F70D0),
   );
   static const warning = Color(0xFFFF9500);
   static const warningLabel = CupertinoDynamicColor.withBrightness(

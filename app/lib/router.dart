@@ -18,10 +18,43 @@ import 'ui/shell/session_selection.dart';
 Page<void> _page(GoRouterState state, Widget child) =>
     CupertinoPage<void>(key: state.pageKey, child: child);
 
+class _UnfocusOnNavigationObserver extends NavigatorObserver {
+  _UnfocusOnNavigationObserver(this.shouldKeepFocus);
+
+  final bool Function() shouldKeepFocus;
+
+  void _unfocus() {
+    if (!shouldKeepFocus()) FocusManager.instance.primaryFocus?.unfocus();
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didPop(route, previousRoute);
+    _unfocus();
+  }
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didRemove(route, previousRoute);
+    _unfocus();
+  }
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    super.didReplace(newRoute: newRoute, oldRoute: oldRoute);
+    _unfocus();
+  }
+}
+
 final routerProvider = Provider<GoRouter>((ref) {
   final root = GlobalKey<NavigatorState>(debugLabel: 'root');
+  _UnfocusOnNavigationObserver unfocusObserver() =>
+      _UnfocusOnNavigationObserver(
+        () => ref.read(autoFocusSessionProvider) != null,
+      );
   final router = GoRouter(
     navigatorKey: root,
+    observers: [unfocusObserver()],
     redirect: (context, state) {
       final uri = state.uri;
       // Also accept the public notification URL described in PLAN.md.
@@ -62,6 +95,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state, shell) => AppShell(navigationShell: shell),
         branches: [
           StatefulShellBranch(
+            observers: [unfocusObserver()],
             routes: [
               GoRoute(
                 path: '/',
@@ -113,6 +147,7 @@ final routerProvider = Provider<GoRouter>((ref) {
             ],
           ),
           StatefulShellBranch(
+            observers: [unfocusObserver()],
             routes: [
               GoRoute(
                 path: '/chat',
@@ -178,6 +213,7 @@ final routerProvider = Provider<GoRouter>((ref) {
             ],
           ),
           StatefulShellBranch(
+            observers: [unfocusObserver()],
             routes: [
               GoRoute(
                 path: '/usage',

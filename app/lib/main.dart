@@ -24,8 +24,11 @@ class RemoteCliApp extends ConsumerWidget {
       darkTheme: IosTheme.material(Brightness.dark),
       themeMode: ThemeMode.system,
       routerConfig: ref.watch(routerProvider),
-      builder: (context, child) =>
-          NotificationHost(child: child ?? const SizedBox.shrink()),
+      builder: (context, child) => GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTapDown: (_) => FocusManager.instance.primaryFocus?.unfocus(),
+        child: NotificationHost(child: child ?? const SizedBox.shrink()),
+      ),
     );
   }
 }
