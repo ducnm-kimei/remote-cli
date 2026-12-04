@@ -27,6 +27,21 @@ run() {
   fi
 }
 
+wait_for_launchagent_unload() {
+  local target=$1 deadline=$((SECONDS + 10))
+  if ((dry_run)); then
+    printf '[dry-run] Chờ tối đa 10s để launchctl print %q thất bại.\n' "$target"
+    return 0
+  fi
+  while launchctl print "$target" >/dev/null 2>&1; do
+    if ((SECONDS >= deadline)); then
+      printf 'Lỗi: LaunchAgent %s chưa gỡ sau 10s.\n' "$target" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
+
 strip_alias() {
   local path=$1 line in_block=0
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -60,7 +75,10 @@ platform=$(uname -s)
 case "$platform" in
   Darwin)
     target="gui/$(id -u)/dev.remotecli.opencode"
-    if launchctl print "$target" >/dev/null 2>&1; then run launchctl bootout "$target"; fi
+    if launchctl print "$target" >/dev/null 2>&1; then
+      run launchctl bootout "$target"
+      wait_for_launchagent_unload "$target"
+    fi
     service_file="$HOME/Library/LaunchAgents/dev.remotecli.opencode.plist"
     if [[ -f "$service_file" ]]; then run rm -f "$service_file"; fi
     ;;

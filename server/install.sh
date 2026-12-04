@@ -56,6 +56,36 @@ run() {
   fi
 }
 
+wait_for_launchagent_unload() {
+  local target=$1 deadline=$((SECONDS + 10))
+  if ((dry_run)); then
+    printf '[dry-run] Chờ tối đa 10s để launchctl print %q thất bại.\n' "$target"
+    return 0
+  fi
+  while launchctl print "$target" >/dev/null 2>&1; do
+    if ((SECONDS >= deadline)); then
+      printf 'Lỗi: LaunchAgent %s chưa gỡ sau 10s.\n' "$target" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+bootstrap_launchagent() {
+  local domain=$1 service_file=$2 attempt
+  if ((dry_run)); then
+    run launchctl bootstrap "$domain" "$service_file"
+    printf '[dry-run] Bootstrap tối đa 5 lần, cách nhau 1s nếu lỗi.\n'
+    return 0
+  fi
+  for ((attempt = 1; attempt <= 5; attempt++)); do
+    if launchctl bootstrap "$domain" "$service_file"; then return 0; fi
+    if ((attempt < 5)); then sleep 1; fi
+  done
+  printf 'Lỗi: Không bootstrap được LaunchAgent %s sau 5 lần.\n' "$service_file" >&2
+  return 1
+}
+
 write_file() {
   local path=$1 content=$2
   run mkdir -p "$(dirname -- "$path")"
@@ -192,10 +222,13 @@ case "$platform" in
     content=${content//"@HOME@"/"$(xml_escape "$HOME")"}
     content=${content//"@PATH@"/"$(xml_escape "$service_path")"}
     content=${content//"@LOG@"/"$(xml_escape "$HOME/Library/Logs/remotecli-opencode.log")"}
-    if ((service_loaded)); then run launchctl bootout "$domain/$label"; fi
+    if ((service_loaded)); then
+      run launchctl bootout "$domain/$label"
+      wait_for_launchagent_unload "$domain/$label"
+    fi
     write_file "$service_file" "$content"
     run mkdir -p "$HOME/Library/Logs"
-    run launchctl bootstrap "$domain" "$service_file"
+    bootstrap_launchagent "$domain" "$service_file"
     ;;
   Linux)
     stop_fallback
@@ -204,7 +237,6 @@ case "$platform" in
     exec_path=${exec_path//\$/\$\$}
     content=${content//"@OPENCODE@"/"$exec_path"}
     content=${content//"@PORT@"/"$port"}
-    content=${content//"@HOME@"/"$(systemd_escape "$HOME")"}
     content=${content//"@PATH@"/"$(systemd_escape "$service_path")"}
     write_file "$service_file" "$content"
     run systemctl --user daemon-reload
