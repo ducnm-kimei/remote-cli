@@ -74,9 +74,17 @@ run_opencode() {
   if [[ -s "$rd/session.tmp" ]]; then mv "$rd/session.tmp" "$rd/session"; else rm -f "$rd/session.tmp"; fi
   # The provider caps one conversation at 100 model turns: continue in a fresh session.
   if grep -q 'model turns' "$out" && [[ "${OC_CONTINUATION:-0}" -lt 3 ]]; then
-    log "session chạm giới hạn 100 lượt của provider — mở session mới để làm tiếp"
+    log "session chạm giới hạn 100 lượt của provider — tóm tắt rồi mở session mới để làm tiếp"
+    local old_session; old_session="$(grep -m1 -o '"sessionID":"[^"]*"' "$out" | cut -d'"' -f4)"
+    local handoff="$rd/handoff-$n.md"
+    if [[ -n "$old_session" ]] && python3 "$ROOT/scripts/oc-handoff.py" "$old_session" "$wt" "$handoff" "$OC_MODEL"; then
+      log "đã tóm tắt session $old_session (${handoff#"$ROOT"/})"
+    else
+      log "không tóm tắt được, chỉ dùng trạng thái git"; : >"$handoff"
+    fi
     {
       echo "Bạn đang tiếp tục một task đã làm dở (phiên trước bị cắt vì giới hạn 100 lượt của provider)."
+      if [[ -s "$handoff" ]]; then echo; echo "### Bản bàn giao từ phiên trước"; cat "$handoff"; fi
       echo "Đọc AGENTS.md. Code hiện có trong worktree này là kết quả phiên trước — xem bằng git status / git diff, KHÔNG làm lại từ đầu."
       echo
       echo "### Trạng thái hiện tại"
