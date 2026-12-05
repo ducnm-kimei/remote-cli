@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 Map<String, dynamic> bridgeObject(Object? value) {
   if (value is Map<String, dynamic>) return value;
   throw const FormatException('Phản hồi rc-bridge không hợp lệ.');
@@ -16,6 +18,21 @@ enum BridgePartType { text, reasoning, tool }
 
 enum BridgePermissionDecision { once, always, reject }
 
+// Keep map access for the app's BackendCapabilities adapter and future wire keys.
+class BridgeCapabilities extends UnmodifiableMapView<String, dynamic> {
+  BridgeCapabilities.fromJson(super.json);
+
+  bool get sessions => this['sessions'] == true;
+  bool get prompt => this['prompt'] == true;
+  bool get interrupt => this['interrupt'] == true;
+  bool get models => this['models'] == true;
+  bool get stream => this['stream'] == true;
+  bool get resume => this['resume'] == true;
+  bool get permissions => this['permissions'] == true;
+  bool get history => this['history'] == true;
+  String? get permissionMode => this['permissionMode'] as String?;
+}
+
 class BridgeBackendInfo {
   BridgeBackendInfo.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
@@ -24,7 +41,7 @@ class BridgeBackendInfo {
       loggedIn = json['loggedIn'] as bool?,
       binary = json['binary'] as String?,
       capabilities = json['capabilities'] is Map<String, dynamic>
-          ? bridgeObject(json['capabilities'])
+          ? BridgeCapabilities.fromJson(bridgeObject(json['capabilities']))
           : null;
 
   final String id;
@@ -32,7 +49,7 @@ class BridgeBackendInfo {
   final String? version;
   final bool? loggedIn;
   final String? binary;
-  final Map<String, dynamic>? capabilities;
+  final BridgeCapabilities? capabilities;
 }
 
 class BridgeInfo {

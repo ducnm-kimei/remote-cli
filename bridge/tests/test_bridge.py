@@ -42,7 +42,7 @@ class BridgeTest(unittest.TestCase):
         fake.chmod(0o700)
         self.password = secrets.token_urlsafe(32)
         self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=str(fake),
-                                heartbeat_seconds=0.05)
+                                heartbeat_seconds=0.05, agy_binary=False)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -88,6 +88,8 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["backends"][0]["version"], "2.1.337")
         self.assertTrue(body["backends"][0]["loggedIn"])
+        self.assertEqual(body["backends"][0]["capabilities"], {
+            "stream": True, "resume": True, "permissions": True, "history": True, "permissionMode": "interactive"})
         self.assertEqual(self.request("GET", "/missing")[0], 404)
         self.assertEqual(self.request("POST", "/sessions", {"backend": "other"})[0], 400)
         self.assertEqual(self.request("POST", "/sessions", {"backend": "claude", "directory": "relative"})[0], 400)
@@ -155,7 +157,7 @@ class BridgeTest(unittest.TestCase):
         self.thread.join()
         self.server.server_close()
         self.bridge.close()
-        self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=str(self.work / "claude"))
+        self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=str(self.work / "claude"), agy_binary=False)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -272,7 +274,8 @@ class HistoryTest(unittest.TestCase):
             self.assertFalse(rc.is_bridge_command(command, script, 4097))
 
     def test_fixture_contains_no_personal_paths_or_credentials(self):
-        for path in (ROOT / "bridge/tests/fixtures").glob("*.jsonl"):
+        paths = list((ROOT / "bridge/tests/fixtures").glob("*.jsonl")) + list((ROOT / "bridge/tests/fixtures").glob("*.json"))
+        for path in paths:
             text = path.read_text()
             self.assertNotIn("/Users/", text)
             self.assertNotIn("nguyenduc", text)

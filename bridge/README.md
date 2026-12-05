@@ -80,3 +80,50 @@ reads and history pages read backwards. External terminal activity appears when
 sessions/history are refreshed; SSE describes turns managed by this daemon. There
 is no SSE replay buffer: after reconnect the client reloads sessions, permissions
 and visible history.
+
+Antigravity is discovered as `agy` on PATH, `~/.local/bin/agy`, or in the login
+shell. `/info` reports both backends, with separate `stream`, `resume`,
+`permissions`, and `history` capabilities. The Dart capabilities model treats
+missing flags as false so an older bridge can still be decoded.
+
+The agy 1.5.25 adapter keeps a stream-json process per active session, uses the
+CLI's conversation ID for continuation after idle/restart/model changes, and
+stores that mapping and normalized messages in the private bridge database.
+It falls back to a single JSON response when stream input is absent from help.
+Native sessions and their history are read through short-lived ACP clients
+(`session/list` and `session/load`), without inspecting credentials or decoding
+internal conversation databases. Taking over a native conversation snapshots
+its prior history; later terminal edits to that same conversation are not merged
+into the bridge snapshot. ACP history replay currently reads the full transcript
+before applying the requested page limit.
+
+Sign in once with interactive `agy` or `agy acp --login`. The bridge checks auth
+via ACP `session/list`, without a model turn. An explicit auth-required error
+reports `loggedIn: false`; an unavailable/failed probe leaves it unknown.
+
+Headless agy does not accept interactive permission replies. Configure scoped
+rules in `~/.gemini/antigravity-cli/settings.json`, for example:
+
+```json
+{"permissions":{"allow":["command(git status)"],"ask":[],"deny":["write_file(.env)"]}}
+```
+
+The adapter pins `agentMode: ""` and `toolPermission: "request-review"` for its
+process while preserving configured rules. It reports `permissions: false` and
+`permissionMode: "configured-rules"`; agy soft-denies unapproved actions, which
+can still end in SUCCESS. No agy permission cards are emitted. Reopen a session's
+process (interrupt or wait for idle reaping) to load changed permission settings.
+Stream reasoning and interactive questions are not exposed by this adapter.
+
+Real agy integration, only when already logged in, is opt-in and spends one or
+two model turns:
+
+```sh
+RC_BRIDGE_AGY_SMOKE=1 python3 -m unittest discover bridge/tests -p test_agy_smoke.py -v
+```
+
+Optional `RC_BRIDGE_AGY_BINARY`, `RC_BRIDGE_AGY_HOME`, and `RC_BRIDGE_AGY_MODEL`
+select an isolated installation/account/model for that smoke. A missing CLI or
+unknown/logged-out account skips the smoke without starting interactive login.
+The survey in `docs/multi-cli/DESIGN.md` records what was actually run and what
+remains unverified with an authenticated account.

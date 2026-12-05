@@ -19,7 +19,7 @@ App ──SSH tunnel──► opencode serve :4096        (giữ nguyên: v1/v2 
 Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |
 |---|---|---|
-| GET | `/info` | `{"version","pid","backends":[{"id":"claude","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?}]}` |
+| GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"capabilities":{"stream":bool,"resume":bool,"permissions":bool,"history":bool,"permissionMode":str?}}]}` |
 | GET | `/sessions?backend=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error","model"?}]` |
 | POST | `/sessions` | `{"backend","directory","model"?,"title"?}` → session |
 | GET | `/sessions/{id}/messages?limit=&before=` | lịch sử chuẩn hoá: `[{"id","role":"user|assistant","createdAt","parts":[{"id","type":"text|reasoning|tool","text"?,"tool"?,"input"?,"output"?,"status"?}]}]` |
@@ -76,8 +76,82 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
   có boolean `loggedIn`; cờ `--permission-prompt-tool` được hỗ trợ nhưng ẩn khỏi
   help thông thường. Fixture và smoke dùng `--model haiku`, không bypass quyền.
 
-Ánh xạ Antigravity (`agy`, cài: `curl -fsSL https://antigravity.google/cli/install.sh | bash`, binary `~/.local/bin/agy`):
-- Có chế độ headless `agy -p "<prompt>" --output-format json`; cần đăng nhập tương tác **một lần** trước (credential được cache); headless cần luật quyền tường minh. Task 030 khảo sát CLI thật (session lưu ở đâu, resume, stream) và ghi bổ sung vào file này trước khi code; tính năng không có thì ẩn trên UI.
+### Antigravity — khảo sát task 030, 2026-12-05
+
+- Đã chạy installer chính thức trong HOME tạm `bridge/.agy-survey/home` của
+  worktree, tải bản **1.5.25 darwin_arm64**, xác minh SHA-512 theo manifest. Đã chạy
+  `--version`, `--help`, help của `conversations list`/`acp`, liệt kê conversation,
+  thử headless chưa đăng nhập và trao đổi ACP thật. Không dùng tài khoản/Keychain
+  của người dùng, không hoàn tất OAuth, không có lượt model hay transcript thật.
+  Fixture thành công dựa trên ví dụ định dạng của tài liệu chính thức, không được
+  coi là capture từ tài khoản đã đăng nhập.
+- Nguồn đối chiếu: [headless](https://antigravity.google/docs/cli/headless.md),
+  [reference](https://antigravity.google/docs/cli/reference.md),
+  [conversations](https://antigravity.google/docs/cli/conversations.md),
+  [settings](https://antigravity.google/docs/settings.md?tab=cli),
+  [auth](https://antigravity.google/docs/install.md?tab=cli),
+  [ACP](https://antigravity.google/docs/cli/acp.md).
+- **Lưu trữ:** CLI đã tạo `~/.gemini/antigravity-cli/`, có
+  `conversation_summaries.db` (SQLite), `implicit/*.pb`, `log/`, `cache/`,
+  `jetski_state.pbtxt`; cấu hình project trong `~/.gemini/config/projects/`.
+  Schema summary đã kiểm tra bằng SQLite thật: `conversation_id`, `title`,
+  `preview`, `workspace_uris`, `last_modified_time`, `parent_conversation_id`,
+  `raw_summary` (blob), v.v. Tài liệu cho biết conversation đầy đủ dùng SQLite và
+  backup trong `conversations_precompact/`; chưa có database conversation đầy đủ
+  trong HOME chưa đăng nhập nên không suy đoán schema transcript/protobuf.
+  `agy conversations list --limit 0` là bảng text, không có cờ JSON trong help.
+  Bridge đọc danh sách/lịch sử native qua **ACP `session/list`, `session/load`**
+  (history replay `session/update`), không parse database nội bộ.
+- **Đăng nhập:** tương tác `agy` hoặc `agy acp --login`; qua SSH là URL + mã dán
+  lại. Token được chia sẻ giữa các ứng dụng qua keyring hệ điều hành; không có
+  `auth status` trong help. ACP `initialize` thật trả `loadSession:true`,
+  `sessionCapabilities.list/resume`, và các phương thức OAuth/API key/ADC.
+  `session/list` và `session/load` thật trong HOME trắng trả JSON-RPC
+  **`-32000 Authentication required`**. Bridge dùng initialize rồi session/list
+  để kiểm tra đăng nhập, không gửi prompt, không đọc token; timeout/lỗi khác là
+  `loggedIn` không xác định, không kết luận đã đăng xuất. Thử `-p` chưa đăng nhập
+  vẫn chờ OAuth quá 10 giây dù có `--print-timeout 3s`; không dùng cách đó làm
+  health check. Không ghi URL OAuth hay output auth vào log/fixture.
+- **Gửi/stream:** 1.5.25 hỗ trợ `--input-format stream-json --output-format
+  stream-json`; stdin nhận `{"event":"user","message":{"content":"..."}}`.
+  Giữ một tiến trình/session; từng lượt kết thúc bằng `result`. Không thêm `-p`
+  khi dùng stream stdin (CLI bỏ qua prompt truyền bằng cờ trong chế độ này).
+  stdout là NDJSON `{"event":"init","conversation_id", "init":{...}}`,
+  `{"event":"step_update","step_update":{"conversation_id","step_index",
+  "state":"ACTIVE|DONE","step_type":"user_input|agent_response|tool|checkpoint",
+  "text_delta"?,"tool_name"?,"tool_info"?:{"name","parameters","output","error"?}}}`,
+  và `{"event":"result","result":{"conversation_id","status","response",...}}`.
+  `text_delta` là phần tăng thêm, kể cả sự kiện DONE. `result.response` lặp lại
+  câu trả lời, không được append lần hai. Stream không công bố trường reasoning
+  riêng; bridge không tự tạo reasoning từ text hay tool output.
+- **Resume/dừng:** `--conversation <id>` (alias `--resume`, `-r`), ID native lấy
+  từ init/result; `--continue` phụ thuộc cwd nên bridge không dùng. ID app dùng
+  namespace `agy:` và ánh xạ bền sang conversation ID do CLI cấp. Idle reaper,
+  restart hoặc đổi model mở lại bằng conversation ID. SIGINT dừng nhóm tiến trình,
+  sau thời gian chờ có SIGKILL; lượt chưa có conversation ID không thể resume khi
+  tiến trình đã mất, bridge báo lỗi thay vì âm thầm tạo conversation khác.
+- **Quyền:** headless không có vòng hỏi/đáp quyền. `control_request`/
+  `control_response` trên stdin bị từ chối và đóng session. Các tool cần Ask được
+  soft-deny, có thể vẫn kết thúc SUCCESS/exit 0; không đồng nghĩa mọi tool đã chạy.
+  Luật đặt trong `~/.gemini/antigravity-cli/settings.json`, ví dụ
+  `{"permissions":{"allow":["command(git status)"],"ask":[],"deny":["write_file(.env)"]}}`.
+  Bridge pin `agentMode:""`, `toolPermission:"request-review"` bằng `--settings`
+  chỉ cho tiến trình đó, giữ các luật đã cấu hình; không tự cho phép toàn bộ tool.
+  `/permissions` không sinh yêu cầu agy; `capabilities.permissions:false`,
+  `permissionMode:"configured-rules"`. Cấu hình quyền thay đổi có hiệu lực khi
+  tiến trình session được mở lại.
+- **Capabilities v1:** Claude có cả bốn khả năng; agy 1.5.25 có
+  `stream:true,resume:true,permissions:false,history:true`. `history` bao gồm lịch
+  sử bền của bridge và replay native qua ACP; session native được tiếp quản sẽ
+  chụp lịch sử trước lượt đầu của bridge để giữ ID/phân trang ổn định. Hoạt động
+  terminal đồng thời sau tiếp quản không được đồng bộ vào snapshot này. Replay ACP
+  tải cả transcript trước khi cắt trang; chunk không có timestamp dùng mốc thời
+  gian của summary làm giá trị thay thế. Backend
+  agy cũ không quảng bá stream trong help dùng `-p ... --output-format json`,
+  phát một khối text khi xong; không có resume thì từ chối lượt tiếp theo khi
+  context đã mất. App giải mã capability thiếu thành false và bỏ qua cờ mới.
+  Tính năng chưa hỗ trợ: duyệt quyền/câu hỏi tương tác trong headless, reasoning
+  riêng, SSE cho thao tác terminal ngoài bridge; không giải mã DB native trực tiếp.
 
 ## Cài đặt CLI (chạy qua SSH, có tiến trình hiển thị)
 | CLI | Kiểm tra | Cài |
