@@ -192,7 +192,8 @@ void main() {
         await tester.tap(find.text('Mở model'));
         await tester.pumpAndSettle();
         expect(find.byType(BottomSheet), findsOneWidget);
-        expect(find.text('ĐÃ KẾT NỐI'), findsOneWidget);
+        expect(find.text('xingchi'), findsOneWidget);
+        expect(find.text('opencode'), findsOneWidget);
         expect(find.text('THÊM MODEL'), findsOneWidget);
         expect(find.text('Miễn phí'), findsOneWidget);
         expect(find.byIcon(Icons.check_rounded), findsOneWidget);

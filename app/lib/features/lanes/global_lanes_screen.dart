@@ -7,7 +7,6 @@ import 'package:flutter/material.dart'
         Dismissible,
         DismissDirection,
         LinearProgressIndicator,
-        Material,
         ScaffoldMessenger,
         SnackBar;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,6 +20,7 @@ import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/grouped_page.dart';
 import '../../ui/widgets/grouped_section.dart';
 import '../../ui/widgets/pill.dart';
+import '../../ui/widgets/picker_sheet.dart';
 import '../../ui/widgets/status_dot.dart';
 import '../handoff/handoff_controller.dart';
 import '../chat/chat_controller.dart';
@@ -1020,9 +1020,13 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final created =
         await showCupertinoModalPopup<({String serverId, String sessionId})>(
           context: context,
-          barrierDismissible: true,
-          builder: (context) =>
-              _NewSessionSheet(serverProfiles: ready, initialServerId: _filter),
+          builder: (context) => SafeArea(
+            bottom: false,
+            child: _NewSessionSheet(
+              serverProfiles: ready,
+              initialServerId: _filter,
+            ),
+          ),
         );
     if (created == null || !mounted) return;
     final lane = ref
@@ -1049,7 +1053,8 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
   ConsumerState<_NewSessionSheet> createState() => _NewSessionSheetState();
 }
 
-class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
+class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
+    with WidgetsBindingObserver {
   late String _serverId =
       widget.serverProfiles.any((item) => item.id == widget.initialServerId)
       ? widget.initialServerId!
@@ -1059,6 +1064,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   ChatModel? _model;
   String? _agent;
   final _message = TextEditingController();
+  final _messageFocus = FocusNode();
+  final _messageTarget = GlobalKey();
   final _directoryInput = TextEditingController();
   bool _loading = true;
   bool _optionsReady = false;
@@ -1070,6 +1077,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _messageFocus.addListener(_revealMessage);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_load());
     });
@@ -1077,9 +1086,30 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _messageFocus.dispose();
     _message.dispose();
     _directoryInput.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() => _revealMessage();
+
+  void _revealMessage() {
+    if (!_messageFocus.hasFocus) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final target = _messageTarget.currentContext;
+      if (!mounted || !_messageFocus.hasFocus || target == null) return;
+      unawaited(
+        Scrollable.ensureVisible(
+          target,
+          alignment: 1,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+        ),
+      );
+    });
   }
 
   Future<void> _load() async {
@@ -1143,230 +1173,151 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     final profile = widget.serverProfiles.firstWhere(
       (item) => item.id == _serverId,
     );
-    final height = MediaQuery.sizeOf(context).height * .94;
     return RepaintBoundary(
       key: const ValueKey('new-session-capture'),
-      child: Material(
-        color: CupertinoColors.black,
-        child: SafeArea(
-          top: false,
-          child: Padding(
-            padding: EdgeInsets.only(
-              top: MediaQuery.paddingOf(context).top + 10,
-            ),
-            child: Container(
-              height: height,
-              decoration: BoxDecoration(
-                color: IosColors.resolve(IosColors.groupedBackground, context),
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(12),
-                ),
-              ),
-              child: Column(
-                children: [
-                  const SizedBox(height: 6),
-                  Container(
-                    width: 36,
-                    height: 5,
-                    decoration: BoxDecoration(
-                      color: IosColors.resolve(
-                        CupertinoColors.systemGrey3,
-                        context,
-                      ),
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
-                  SizedBox(
-                    height: 48,
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 80,
-                          child: CupertinoButton(
-                            padding: EdgeInsets.zero,
-                            onPressed: _creating
-                                ? null
-                                : () => Navigator.pop(context),
-                            child: const Text('Huỷ'),
-                          ),
-                        ),
-                        const Expanded(
-                          child: Center(
-                            child: Text(
-                              'Session mới',
-                              style: TextStyle(fontWeight: FontWeight.w600),
-                            ),
-                          ),
-                        ),
-                        SizedBox(
-                          width: 80,
-                          child: CupertinoButton(
-                            padding: EdgeInsets.zero,
-                            onPressed:
-                                _loading ||
-                                    _creating ||
-                                    _directory == null ||
-                                    !_optionsReady
-                                ? null
-                                : _create,
-                            child: Text(
-                              _creating
-                                  ? 'Đang tạo…'
-                                  : _createdSession != null
-                                  ? 'Mở chat'
-                                  : 'Tạo',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (_loading) const LinearProgressIndicator(minHeight: 2),
-                  Expanded(
-                    child: ListView(
-                      padding: const EdgeInsets.only(bottom: 24),
-                      children: [
-                        _label('Máy'),
-                        GroupedSection(
-                          children: [
-                            for (
-                              var i = 0;
-                              i < widget.serverProfiles.length;
-                              i++
-                            ) ...[
-                              if (i > 0) const SizedBox.shrink(),
-                              _selectionRow(
-                                widget.serverProfiles[i].name,
-                                selected:
-                                    widget.serverProfiles[i].id == _serverId,
-                                subtitle:
-                                    widget.serverProfiles[i].id == _serverId
-                                    ? 'Sẵn sàng'
-                                    : null,
-                                enabled: true,
-                                onTap: () {
-                                  setState(() {
-                                    _serverId = widget.serverProfiles[i].id;
-                                    _directory = null;
-                                  });
-                                  unawaited(_load());
-                                },
-                              ),
-                            ],
-                          ],
-                        ),
-                        _label('Project'),
-                        GroupedSection(
-                          children: [
-                            if (_directory != null &&
-                                !state.projects.any(
-                                  (project) => project.worktree == _directory,
-                                ))
-                              _selectionRow(
-                                _directory!,
-                                selected: true,
-                                onTap: () {},
-                              ),
-                            for (final project in state.projects)
-                              _selectionRow(
-                                project.name,
-                                subtitle: project.worktree,
-                                selected: _directory == project.worktree,
-                                onTap: () {
-                                  setState(() => _directory = project.worktree);
-                                  unawaited(_load());
-                                },
-                              ),
-                            _selectionRow(
-                              'Chọn thư mục khác…',
-                              selected: false,
-                              accent: true,
-                              onTap: _chooseDirectory,
-                            ),
-                          ],
-                        ),
-                        _label('Bắt đầu với'),
-                        GroupedSection(
-                          children: [
-                            _choiceRow(
-                              'Model',
-                              _model?.name ?? _model?.modelId ?? 'Chưa chọn',
-                              onTap: () => _chooseModel(),
-                            ),
-                            _choiceRow(
-                              'Agent',
-                              _agent ?? 'Mặc định',
-                              onTap: () => _chooseAgent(),
-                            ),
-                          ],
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 20, 16, 6),
-                          child: Text(
-                            'TIN NHẮN ĐẦU TIÊN',
-                            style: IosTypography.groupLabel.copyWith(
-                              color: IosColors.resolve(
-                                IosColors.secondaryLabel,
-                                context,
-                              ),
-                            ),
-                          ),
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          child: CupertinoTextField(
-                            key: const ValueKey('first-session-message'),
-                            controller: _message,
-                            placeholder: 'Bạn muốn opencode làm gì?',
-                            minLines: 4,
-                            maxLines: 4,
-                            padding: const EdgeInsets.all(14),
-                            textCapitalization: TextCapitalization.sentences,
-                          ),
-                        ),
-                        if (_error != null)
-                          Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Text(
-                              _error!,
-                              style: TextStyle(
-                                color: IosColors.resolve(
-                                  IosColors.destructive,
-                                  context,
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (state.projects.isEmpty && !_loading)
-                          const Padding(
-                            padding: EdgeInsets.all(24),
-                            child: Text(
-                              'Máy chưa có project. Chọn một thư mục để tiếp tục.',
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(32, 14, 32, 0),
-                          child: Text(
-                            'Tạo session trên ${profile.name}. Bạn có thể đổi model hoặc agent trong cuộc trò chuyện.',
-                            style: IosTypography.caption.copyWith(
-                              color: IosColors.resolve(
-                                IosColors.secondaryLabel,
-                                context,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
+      child: AppSheet(
+        title: 'Session mới',
+        heightFactor: .94,
+        canCancel: !_creating,
+        trailing: CupertinoButton(
+          key: const ValueKey('create-session'),
+          padding: EdgeInsets.zero,
+          onPressed:
+              _loading || _creating || _directory == null || !_optionsReady
+              ? null
+              : _create,
+          child: Text(
+            _creating
+                ? 'Đang tạo…'
+                : _createdSession != null
+                ? 'Mở chat'
+                : 'Tạo',
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+        ),
+        headerBottom: _loading
+            ? const LinearProgressIndicator(minHeight: 2)
+            : null,
+        child: ListView(
+          key: const ValueKey('new-session-scroll'),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: const EdgeInsets.only(bottom: 24),
+          children: [
+            _label('Máy'),
+            GroupedSection(
+              children: [
+                for (var i = 0; i < widget.serverProfiles.length; i++) ...[
+                  if (i > 0) const SizedBox.shrink(),
+                  _selectionRow(
+                    widget.serverProfiles[i].name,
+                    selected: widget.serverProfiles[i].id == _serverId,
+                    subtitle: widget.serverProfiles[i].id == _serverId
+                        ? 'Sẵn sàng'
+                        : null,
+                    enabled: true,
+                    onTap: () {
+                      setState(() {
+                        _serverId = widget.serverProfiles[i].id;
+                        _directory = null;
+                      });
+                      unawaited(_load());
+                    },
                   ),
                 ],
+              ],
+            ),
+            _label('Project'),
+            GroupedSection(
+              children: [
+                if (_directory != null &&
+                    !state.projects.any(
+                      (project) => project.worktree == _directory,
+                    ))
+                  _selectionRow(_directory!, selected: true, onTap: () {}),
+                for (final project in state.projects)
+                  _selectionRow(
+                    project.name,
+                    subtitle: project.worktree,
+                    selected: _directory == project.worktree,
+                    onTap: () {
+                      setState(() => _directory = project.worktree);
+                      unawaited(_load());
+                    },
+                  ),
+                _selectionRow(
+                  'Chọn thư mục khác…',
+                  selected: false,
+                  accent: true,
+                  onTap: _chooseDirectory,
+                ),
+              ],
+            ),
+            _label('Bắt đầu với'),
+            GroupedSection(
+              children: [
+                _choiceRow(
+                  'Model',
+                  _model?.name ?? _model?.modelId ?? 'Chưa chọn',
+                  onTap: () => _chooseModel(),
+                ),
+                _choiceRow(
+                  'Agent',
+                  _agent ?? 'Mặc định',
+                  onTap: () => _chooseAgent(),
+                ),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 20, 16, 6),
+              child: Text(
+                'TIN NHẮN ĐẦU TIÊN',
+                style: IosTypography.groupLabel.copyWith(
+                  color: IosColors.resolve(IosColors.secondaryLabel, context),
+                ),
               ),
             ),
-          ),
+            Padding(
+              key: _messageTarget,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: CupertinoTextField(
+                key: const ValueKey('first-session-message'),
+                controller: _message,
+                focusNode: _messageFocus,
+                placeholder: 'Bạn muốn opencode làm gì?',
+                minLines: 4,
+                maxLines: 4,
+                padding: const EdgeInsets.all(14),
+                textCapitalization: TextCapitalization.sentences,
+              ),
+            ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  _error!,
+                  style: TextStyle(
+                    color: IosColors.resolve(IosColors.destructive, context),
+                  ),
+                ),
+              ),
+            if (state.projects.isEmpty && !_loading)
+              const Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'Máy chưa có project. Chọn một thư mục để tiếp tục.',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(32, 14, 32, 0),
+              child: Text(
+                'Tạo session trên ${profile.name}. Bạn có thể đổi model hoặc agent trong cuộc trò chuyện.',
+                style: IosTypography.caption.copyWith(
+                  color: IosColors.resolve(IosColors.secondaryLabel, context),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -1500,101 +1451,36 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   }
 
   Future<void> _chooseModel() async {
-    final model = await showCupertinoModalPopup<ChatModel>(
+    final model = await showPickerSheet<ChatModel>(
       context: context,
-      builder: (context) => _pickerSheet('Chọn model', [
+      title: 'Chọn model',
+      selectedId: _model?.id,
+      items: [
         for (final model in _options.models)
-          _pickerRow(
-            model.name ?? model.modelId,
-            model.id,
-            () => Navigator.pop(context, model),
+          PickerSheetItem(
+            id: model.id,
+            title: model.name ?? model.modelId,
+            subtitle: model.id,
+            group: model.providerId,
+            value: model,
           ),
-      ]),
+      ],
     );
     if (model != null && mounted) setState(() => _model = model);
   }
 
   Future<void> _chooseAgent() async {
-    final agent = await showCupertinoModalPopup<String>(
+    final agent = await showPickerSheet<String>(
       context: context,
-      builder: (context) => _pickerSheet('Chọn agent', [
+      title: 'Chọn agent',
+      selectedId: _agent,
+      items: [
         for (final agent in _options.agents)
-          _pickerRow(
-            agent.name,
-            null,
-            () => Navigator.pop(context, agent.name),
-          ),
-      ]),
+          PickerSheetItem(id: agent.name, title: agent.name, value: agent.name),
+      ],
     );
     if (agent != null && mounted) setState(() => _agent = agent);
   }
-
-  Widget _pickerSheet(String title, List<Widget> choices) => Material(
-    color: CupertinoColors.black.withValues(alpha: .25),
-    child: Align(
-      alignment: Alignment.bottomCenter,
-      child: SafeArea(
-        top: false,
-        child: Container(
-          decoration: BoxDecoration(
-            color: IosColors.resolve(IosColors.groupedBackground, context),
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const SizedBox(height: 7),
-              Container(
-                width: 36,
-                height: 5,
-                decoration: BoxDecoration(
-                  color: IosColors.resolve(
-                    CupertinoColors.systemGrey3,
-                    context,
-                  ),
-                  borderRadius: BorderRadius.circular(3),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Text(
-                  title,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ),
-              ...choices,
-              const SizedBox(height: 12),
-            ],
-          ),
-        ),
-      ),
-    ),
-  );
-
-  Widget _pickerRow(String title, String? subtitle, VoidCallback onTap) =>
-      CupertinoButton(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-        onPressed: onTap,
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                title,
-                style: TextStyle(
-                  color: IosColors.resolve(IosColors.label, context),
-                ),
-              ),
-            ),
-            if (subtitle != null)
-              Text(
-                subtitle,
-                style: IosTypography.caption.copyWith(
-                  color: IosColors.resolve(IosColors.secondaryLabel, context),
-                ),
-              ),
-          ],
-        ),
-      );
 
   Future<void> _create() async {
     if (_creating) return;

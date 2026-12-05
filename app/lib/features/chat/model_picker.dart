@@ -1,12 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/onboarding_models.dart';
-import '../../ui/theme/ios_theme.dart';
+import '../../ui/widgets/picker_sheet.dart';
 import '../lanes/lanes_controller.dart';
 import '../onboarding/model_picker_content.dart';
 import '../onboarding/model_provider_screen.dart';
@@ -16,23 +15,10 @@ Future<ChatModel?> showChatModelPicker({
   required String serverId,
   required List<ChatModel> models,
   required ChatModel? selected,
-}) => showModalBottomSheet<ChatModel>(
+}) => showAppSheet<ChatModel>(
   context: context,
-  isScrollControlled: true,
-  useSafeArea: true,
-  backgroundColor: IosColors.resolve(IosColors.groupedBackground, context),
-  shape: const RoundedRectangleBorder(
-    borderRadius: BorderRadius.vertical(top: Radius.circular(12)),
-  ),
-  clipBehavior: Clip.antiAlias,
-  builder: (_) => FractionallySizedBox(
-    heightFactor: .96,
-    child: _ChatModelPicker(
-      serverId: serverId,
-      models: models,
-      selected: selected,
-    ),
-  ),
+  builder: (_) =>
+      _ChatModelPicker(serverId: serverId, models: models, selected: selected),
 );
 
 class _ChatModelPicker extends ConsumerStatefulWidget {
@@ -106,50 +92,19 @@ class _ChatModelPickerState extends ConsumerState<_ChatModelPicker> {
         );
       }
     }
-    return Column(
-      children: [
-        Center(
-          child: Container(
-            margin: const EdgeInsets.only(top: 6),
-            width: 36,
-            height: 5,
-            decoration: BoxDecoration(
-              color: IosColors.resolve(IosColors.secondaryLabel, context),
-              borderRadius: BorderRadius.circular(3),
-            ),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 6, 8, 0),
-          child: Row(
-            children: [
-              const Expanded(
-                child: Text(
-                  'Chọn model',
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
-                ),
-              ),
-              CupertinoButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('Xong'),
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: ModelPickerContent(
-            providerLogin:
-                ref
-                    .watch(laneClientProvider(widget.serverId))
-                    ?.supportsProviderLogin ??
-                true,
-            models: models.values.toList(),
-            selectedId: widget.selected?.id,
-            onSelect: (model) => Navigator.pop(context, model),
-            onSetup: _setup,
-          ),
-        ),
-      ],
+    return AppSheet(
+      title: 'Chọn model',
+      child: ModelPickerContent(
+        providerLogin:
+            ref
+                .watch(laneClientProvider(widget.serverId))
+                ?.supportsProviderLogin ??
+            true,
+        models: models.values.toList(),
+        selectedId: widget.selected?.id,
+        onSelect: (model) => Navigator.pop(context, model),
+        onSetup: _setup,
+      ),
     );
   }
 }
