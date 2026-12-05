@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
 
-import '../../features/onboarding/onboarding_logic.dart';
+import '../util/redact.dart';
 
 enum ConnectionErrorCode {
   authenticationFailed,
@@ -13,6 +13,8 @@ enum ConnectionErrorCode {
   hostKeyRejected,
   opencodeMissing,
   opencodeUnhealthy,
+  opencodeUnresponsive,
+  opencodePortOccupied,
   opencodeInstallFailed,
   opencodeUpgradeFailed,
   serverStartFailed,

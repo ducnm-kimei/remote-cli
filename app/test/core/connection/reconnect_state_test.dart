@@ -129,8 +129,15 @@ void main() {
           retries.add(attempt);
           return const Duration(hours: 1);
         }),
-        openOpencodeProvider.overrideWithValue((ssh, {onStage}) => open()),
-        reopenOpencodeProvider.overrideWithValue((ssh, {knownBinary, onStage}) {
+        openOpencodeProvider.overrideWithValue(
+          (ssh, {onStage, options}) => open(),
+        ),
+        reopenOpencodeProvider.overrideWithValue((
+          ssh, {
+          knownBinary,
+          onStage,
+          options,
+        }) {
           binaries.add(knownBinary);
           return open();
         }),

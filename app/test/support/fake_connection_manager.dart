@@ -10,6 +10,7 @@ class FakeConnectionManager extends ConnectionManager {
   final connectCalls = <String>[];
   final disconnectCalls = <String>[];
   final retryCalls = <String>[];
+  final restartCalls = <String>[];
   int healthChecks = 0;
   bool readyAfterHostKey = false;
   final answers = <bool>[];
@@ -30,6 +31,10 @@ class FakeConnectionManager extends ConnectionManager {
 
   @override
   Future<void> connect(String serverId) async => connectCalls.add(serverId);
+
+  @override
+  Future<void> restartOpencode(String serverId) async =>
+      restartCalls.add(serverId);
 
   @override
   void retryNow(String serverId) => retryCalls.add(serverId);

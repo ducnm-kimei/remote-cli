@@ -6,6 +6,7 @@ import 'models.dart';
 import 'chat_models.dart';
 import 'onboarding_models.dart';
 import 'todo.dart';
+import 'tunnel_http.dart';
 
 export 'models.dart';
 export 'chat_models.dart';
@@ -51,6 +52,12 @@ class OpencodeClient {
   // Keep the transport's const construction and identity stable when settings
   // change. The resolver also covers deferred delivery after a lane handoff.
   static final _systemPrompts = Expando<Future<String?> Function()>();
+  static final _scopes = Expando<TunnelHttpScope>();
+
+  TunnelHttpScope get _scope =>
+      _scopes[this] ??= TunnelHttpScope.forUrl(baseUrl);
+
+  void close() => _scope.close();
 
   void setDefaultSystemPrompt(Future<String?> Function() resolver) {
     _systemPrompts[this] = resolver;
@@ -573,40 +580,42 @@ class OpencodeClient {
     void Function(HttpHeaders)? onResponse,
   }) async {
     final effectiveTimeout = requestTimeout ?? timeout;
-    final http = HttpClient()
-      ..connectionTimeout = effectiveTimeout
-      ..findProxy = (_) => 'DIRECT';
-    var cancelled = false;
+    final operation = _scope.open(
+      exclusive: path == '/global/health' ? 'health' : null,
+    );
+    operation.http.connectionTimeout = effectiveTimeout;
     final cancellation = cancelWhen?.asStream().listen((_) {
-      cancelled = true;
-      http.close(force: true);
+      operation.close();
     });
     try {
-      return await (() async {
-        if (cancelled) throw const HttpException('Đã huỷ yêu cầu.');
-        final request = await http.openUrl(
-          method,
-          baseUrl
-              .resolve(path)
-              .replace(queryParameters: query.isEmpty ? null : query),
-        );
-        request.followRedirects = false;
-        request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-        if (body != null) {
-          request.headers.contentType = ContentType.json;
-          request.write(jsonEncode(body));
-        }
-        final response = await request.close();
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw OpencodeHttpException(response.statusCode, method, path);
-        }
-        onResponse?.call(response.headers);
-        final responseBody = await utf8.decoder.bind(response).join();
-        return responseBody.isEmpty ? null : jsonDecode(responseBody);
-      })().timeout(effectiveTimeout);
+      return await operation
+          .bind(
+            (() async {
+              final request = await operation.open(
+                method,
+                baseUrl
+                    .resolve(path)
+                    .replace(queryParameters: query.isEmpty ? null : query),
+              );
+              request.followRedirects = false;
+              request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+              if (body != null) {
+                request.headers.contentType = ContentType.json;
+                request.write(jsonEncode(body));
+              }
+              final response = await request.close();
+              if (response.statusCode < 200 || response.statusCode >= 300) {
+                throw OpencodeHttpException(response.statusCode, method, path);
+              }
+              onResponse?.call(response.headers);
+              final responseBody = await utf8.decoder.bind(response).join();
+              return responseBody.isEmpty ? null : jsonDecode(responseBody);
+            })(),
+          )
+          .timeout(effectiveTimeout);
     } finally {
+      operation.close();
       await cancellation?.cancel();
-      http.close(force: true);
     }
   }
 }

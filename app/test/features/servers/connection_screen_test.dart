@@ -46,6 +46,60 @@ void main() {
   Future<void> showScreen(WidgetTester tester) =>
       pumpTestApp(tester, container, location: '/servers/${server.id}');
 
+  testWidgets('shows the restart substep while health recovery is running', (
+    tester,
+  ) async {
+    manager.emit(
+      server.id,
+      const ServerConnection(
+        status: ConnectionStatus.openingTunnel,
+        restartStatus: OpencodeRestartStatus.running,
+      ),
+    );
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(home: ConnectionScreen(serverId: server.id)),
+      ),
+    );
+    await tester.pump();
+    expect(
+      find.text('opencode không phản hồi — đang khởi động lại…'),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('restart-opencode')), findsNothing);
+  });
+
+  testWidgets(
+    'failed health recovery shows details and a working manual restart button',
+    (tester) async {
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.failed,
+          failedAt: ConnectionStatus.openingTunnel,
+          restartStatus: OpencodeRestartStatus.failed,
+          error: ConnectionFailure(
+            ConnectionErrorCode.opencodeUnresponsive,
+            'opencode trên server không phản hồi',
+            step: ConnectionStep.health,
+            detail: 'Thời gian chờ: 20s\nPID=42 command=opencode serve --port 4096\nstderr: [đã ẩn]',
+          ),
+        ),
+      );
+      await showScreen(tester);
+      expect(find.text('opencode trên server không phản hồi'), findsOneWidget);
+      expect(find.byIcon(Icons.error_outline), findsNWidgets(2));
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('restart-opencode')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('restart-opencode')));
+      expect(manager.restartCalls, [server.id]);
+      expect(find.text('Chi tiết'), findsOneWidget);
+    },
+  );
+
   testWidgets('starts on entry; ready moves to filtered Chat automatically', (
     tester,
   ) async {
@@ -154,7 +208,8 @@ void main() {
         expect(find.text('Sao chép'), findsOneWidget);
       }
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
-      if (failure.code == ConnectionErrorCode.opencodeMissing) {
+      if (failure.code == ConnectionErrorCode.opencodeMissing ||
+          failure.code == ConnectionErrorCode.serverStartFailed) {
         await tester.scrollUntilVisible(
           find.text('Thử lại'),
           300,

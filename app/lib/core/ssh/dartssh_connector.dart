@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
-import '../../features/onboarding/onboarding_logic.dart';
+import '../util/redact.dart';
 import '../../features/servers/server_profile.dart';
 import '../../features/servers/server_secret.dart';
 import '../connection/connection_failure.dart';

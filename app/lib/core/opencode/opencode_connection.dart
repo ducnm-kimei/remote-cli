@@ -1,10 +1,32 @@
+import 'dart:async';
 import 'dart:developer' as developer;
 
 import '../connection/connection_failure.dart';
+import '../connection/connection_forwarder.dart';
 import '../ssh/local_forwarder.dart';
 import '../ssh/ssh_connector.dart';
 import 'bootstrap.dart';
 import 'opencode_client.dart';
+
+class OpencodeConnectionOptions {
+  const OpencodeConnectionOptions({
+    this.cancellation,
+    this.recovery,
+    this.forceRestart = false,
+    this.onRestart,
+    this.healthTimeout = const Duration(seconds: 5),
+    this.recoveryTimeout = const Duration(seconds: 20),
+    this.pollInterval = const Duration(milliseconds: 500),
+  });
+
+  final ConnectionCancellation? cancellation;
+  final OpencodeRecoveryBudget? recovery;
+  final bool forceRestart;
+  final void Function()? onRestart;
+  final Duration healthTimeout;
+  final Duration recoveryTimeout;
+  final Duration pollInterval;
+}
 
 class OpencodeConnection {
   const OpencodeConnection({
@@ -24,17 +46,20 @@ class OpencodeConnection {
   static Future<OpencodeConnection> open(
     SshConnection ssh, {
     void Function(BootstrapStage)? onStage,
-  }) => _open(ssh, onStage: onStage, reconnecting: false);
+    OpencodeConnectionOptions? options,
+  }) => _open(ssh, onStage: onStage, reconnecting: false, options: options);
 
   static Future<OpencodeConnection> reopen(
     SshConnection ssh, {
     String? knownBinary,
     void Function(BootstrapStage)? onStage,
+    OpencodeConnectionOptions? options,
   }) => _open(
     ssh,
     knownBinary: knownBinary,
     onStage: onStage,
     reconnecting: true,
+    options: options,
   );
 
   static Future<OpencodeConnection> _open(
@@ -42,57 +67,113 @@ class OpencodeConnection {
     String? knownBinary,
     void Function(BootstrapStage)? onStage,
     required bool reconnecting,
+    OpencodeConnectionOptions? options,
   }) async {
-    final bootstrap = OpencodeBootstrap(ssh);
+    final settings = options ?? const OpencodeConnectionOptions();
+    final recovery = settings.recovery ?? OpencodeRecoveryBudget();
+    final cancellation = settings.cancellation ?? ConnectionCancellation();
+    final bootstrap = OpencodeBootstrap(
+      ssh,
+      recoveryTimeout: settings.recoveryTimeout,
+      pollInterval: settings.pollInterval,
+      cancellation: cancellation,
+    );
     var binaryPath = knownBinary;
-    if (!reconnecting) {
-      binaryPath = await bootstrap.ensureServer(onStage: onStage);
+    ConnectionForwarder? tunnel;
+    OpencodeClient? client;
+    Future<void> closeTransport() async {
+      client?.close();
+      await tunnel?.close();
+      client = null;
+      tunnel = null;
     }
-    onStage?.call(BootstrapStage.openingTunnel);
-    final tunnel = LocalForwarder(ssh);
-    try {
-      final localPort = await tunnel.start(opencodeRemotePort);
-      final client = OpencodeClient(
-        baseUrl: Uri.parse('http://127.0.0.1:$localPort'),
+
+    final cancelled = cancellation.whenCancelled.asStream().listen((_) {
+      client?.close();
+      unawaited(tunnel?.close());
+    });
+    Future<void> ensure({bool forceRestart = false}) async {
+      binaryPath = await cancellation.bind(
+        bootstrap.ensureServer(
+          onStage: onStage,
+          knownBinary: binaryPath,
+          recovery: recovery,
+          forceRestart: forceRestart,
+          onRestart: settings.onRestart,
+        ),
       );
+      cancellation.check();
+    }
+
+    Future<OpencodeHealth> openTunnel() async {
+      cancellation.check();
+      onStage?.call(BootstrapStage.openingTunnel);
+      final forwarder = ConnectionForwarder(ssh);
+      tunnel = forwarder;
+      final localPort = await cancellation.bind(
+        forwarder.start(opencodeRemotePort),
+      );
+      cancellation.check();
+      client = OpencodeClient(
+        baseUrl: Uri.parse('http://127.0.0.1:$localPort'),
+        timeout: recovery.used
+            ? settings.recoveryTimeout
+            : settings.healthTimeout,
+      );
+      return cancellation.bind(_checkHealth(client!));
+    }
+
+    try {
+      if (!reconnecting || settings.forceRestart) {
+        await ensure(forceRestart: settings.forceRestart);
+      }
       OpencodeHealth health;
       try {
-        health = await _checkHealth(client);
+        health = await openTunnel();
       } catch (error) {
-        if (error is ConnectionFailure &&
-            (!reconnecting ||
-                error.code != ConnectionErrorCode.opencodeUnhealthy)) {
+        await closeTransport();
+        cancellation.check();
+        if (error is TimeoutException) {
+          await ensure(forceRestart: true);
+        } else if (reconnecting) {
+          await ensure();
+        } else {
           rethrow;
         }
-        if (!reconnecting) rethrow;
-        // The common reconnect path only checks health through the new tunnel.
-        // Bootstrap/discovery is needed again only after that health check fails.
-        binaryPath = await bootstrap.ensureServer(onStage: onStage);
-        health = await _checkHealth(client);
-      }
-      if (!health.healthy) {
-        throw const ConnectionFailure(
-          ConnectionErrorCode.opencodeUnhealthy,
-          'opencode không phản hồi.',
-          step: ConnectionStep.health,
-          detail: 'GET /global/health returned healthy=false.',
-        );
+        health = await openTunnel();
       }
       return OpencodeConnection(
-        tunnel: tunnel,
-        client: client,
+        tunnel: tunnel!,
+        client: client!,
         version: health.version,
         binaryPath: binaryPath,
       );
     } catch (error) {
-      await tunnel.close();
+      await closeTransport();
+      if (error is ConnectionCancelled) rethrow;
+      if (error is ConnectionFailure &&
+          error.code == ConnectionErrorCode.opencodeUnhealthy &&
+          recovery.used) {
+        throw ConnectionFailure(
+          ConnectionErrorCode.opencodeUnresponsive,
+          'opencode trên server không phản hồi',
+          step: ConnectionStep.health,
+          detail:
+              'Thời gian chờ: ${settings.recoveryTimeout.inMilliseconds}ms\n${recovery.diagnostics}\n${error.detail}',
+        );
+      }
       if (error is ConnectionFailure) rethrow;
       throw ConnectionFailure(
-        ConnectionErrorCode.tunnelFailed,
-        'Không gọi được opencode qua tunnel SSH.',
-        step: ConnectionStep.tunnel,
-        detail: '${error.runtimeType}: $error',
+        error is TimeoutException && recovery.used
+            ? ConnectionErrorCode.opencodeUnresponsive
+            : ConnectionErrorCode.opencodeUnhealthy,
+        'opencode trên server không phản hồi',
+        step: ConnectionStep.health,
+        detail:
+            'Thời gian chờ: ${(recovery.used ? settings.recoveryTimeout : settings.healthTimeout).inMilliseconds}ms\n${recovery.diagnostics}\n${error.runtimeType}: $error',
       );
+    } finally {
+      await cancelled.cancel();
     }
   }
 
@@ -120,15 +201,12 @@ class OpencodeConnection {
         name: 'rc.connect',
         level: 1000,
       );
-      if (error is ConnectionFailure) rethrow;
-      throw ConnectionFailure(
-        ConnectionErrorCode.opencodeUnhealthy,
-        'opencode không phản hồi.',
-        step: ConnectionStep.health,
-        detail: '${error.runtimeType}: $error',
-      );
+      rethrow;
     }
   }
 
-  Future<void> close() => tunnel.close();
+  Future<void> close() async {
+    client.close();
+    await tunnel.close();
+  }
 }
