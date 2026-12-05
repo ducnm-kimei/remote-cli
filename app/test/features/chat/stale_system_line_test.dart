@@ -7,14 +7,12 @@ import 'package:remote_cli/features/progress/progress_state.dart';
 void main() {
   test('automatic stop adds a chat system line for its lane', () {
     final at = DateTime.utc(2026, 12, 5, 1);
-    final state = apply(
-      ChatState(sessionId: 'lane'),
-      OpencodeEvent(
-        type: 'session.stale',
-        receivedAt: at,
-        properties: {'sessionID': 'lane', 'thresholdMinutes': 60},
-      ),
+    final event = OpencodeEvent(
+      type: 'session.stale',
+      receivedAt: at,
+      properties: {'sessionID': 'lane', 'thresholdMinutes': 60},
     );
+    final state = apply(apply(ChatState(sessionId: 'lane'), event), event);
 
     expect(state.timeline, hasLength(1));
     expect(state.timeline.single, isA<ProgressEntry>());

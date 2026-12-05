@@ -41,12 +41,21 @@ class _DormantTimer implements Timer {
   int get tick => 0;
 }
 
+class _ServerChatClient extends FakeChatClient {
+  _ServerChatClient(this.port);
+  final int port;
+
+  @override
+  Uri get baseUrl => Uri.parse('http://127.0.0.1:$port');
+}
+
 void main() {
   late ProviderContainer container;
   late FakeChatClient mac;
   late FakeChatClient vps;
   late FakeConnectionManager manager;
   late Map<String, FakeSseClient> streams;
+  late DateTime now;
 
   Future<void> show(
     WidgetTester tester, {
@@ -54,7 +63,8 @@ void main() {
     bool emptyMacSessions = false,
     bool singleWaitingMac = false,
   }) async {
-    mac = FakeChatClient()
+    now = DateTime.utc(2026, 12, 5, 1);
+    mac = _ServerChatClient(11001)
       ..projectList = [
         OpencodeProject(id: 'backend', worktree: '/workspace/backend'),
         OpencodeProject(id: 'web', worktree: '/workspace/web'),
@@ -108,7 +118,7 @@ void main() {
       ];
       mac.statuses = {};
     }
-    vps = FakeChatClient()
+    vps = _ServerChatClient(11002)
       ..projectList = [OpencodeProject(id: 'api', worktree: '/srv/api')]
       ..sessionLists = {
         '/srv/api': [
@@ -135,12 +145,13 @@ void main() {
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
         sseClientFactoryProvider.overrideWithValue((uri) {
-          final id = streams.containsKey('mac') ? 'vps' : 'mac';
+          final id = uri.port == 11001 ? 'mac' : 'vps';
           return streams[id] = FakeSseClient(uri);
         }),
         staleLaneTimerFactoryProvider.overrideWithValue(
           (_, _) => _DormantTimer(),
         ),
+        staleLaneClockProvider.overrideWithValue(() => now),
       ],
     );
     addTearDown(container.dispose);
@@ -230,6 +241,128 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('2/2 · Viết test'), findsOneWidget);
   });
+
+  testWidgets('warning updates by minute in the list and chat title', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    now = now.add(const Duration(minutes: 14));
+    streams['mac']!.emit(
+      OpencodeEvent(
+        type: 'message.part.delta',
+        properties: {'sessionID': 'running', 'delta': 'Working'},
+        receivedAt: now.subtract(const Duration(minutes: 14)),
+      ),
+    );
+    await tester.pump();
+    expect(find.textContaining('Không phản hồi'), findsNothing);
+    now = now.add(const Duration(minutes: 1));
+    await tester.pump(const Duration(minutes: 1));
+    expect(
+      staleLaneLabel(
+        container.read(lanesControllerProvider('mac')).lanes['running']!,
+        now,
+      ),
+      'Không phản hồi 15 phút',
+    );
+    expect(find.text('Không phản hồi 15 phút'), findsOneWidget);
+    expect(find.text('Dừng các lane không phản hồi (1)'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('session-row-mac/running')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(ChatScreen), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(ChatScreen),
+        matching: find.text('Không phản hồi 15 phút'),
+      ),
+      findsOneWidget,
+    );
+    now = now.add(const Duration(minutes: 1));
+    await tester.pump(const Duration(minutes: 1));
+    expect(
+      find.descendant(
+        of: find.byType(ChatScreen),
+        matching: find.text('Không phản hồi 16 phút'),
+      ),
+      findsOneWidget,
+    );
+    expect(mac.aborts, 0);
+  });
+
+  testWidgets(
+    'bulk stop confirms once and aborts labelled lanes across servers',
+    (tester) async {
+      await show(tester);
+      now = now.add(const Duration(minutes: 23));
+      for (final entry in {'mac': 'running', 'vps': 'deploy'}.entries) {
+        streams[entry.key]!.emit(
+          OpencodeEvent(
+            type: 'session.status',
+            properties: {
+              'sessionID': entry.value,
+              'status': {'type': 'busy'},
+            },
+            receivedAt: now.subtract(const Duration(minutes: 23)),
+          ),
+        );
+      }
+      await tester.pump();
+      final stop = find.byKey(const ValueKey('stop-unresponsive-lanes'));
+      expect(find.text('Dừng các lane không phản hồi (2)'), findsOneWidget);
+      await tester.tap(stop);
+      await tester.pumpAndSettle();
+      expect(find.byType(CupertinoAlertDialog), findsOneWidget);
+      await tester.tap(find.text('Huỷ'));
+      await tester.pumpAndSettle();
+      expect(mac.aborts + vps.aborts, 0);
+      await tester.tap(stop);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Dừng các lane'));
+      await tester.pumpAndSettle();
+      expect(mac.aborts, 1);
+      expect(vps.aborts, 1);
+      expect(mac.deletions, isEmpty);
+      expect(vps.deletions, isEmpty);
+      expect(mac.updates, isEmpty);
+      expect(vps.updates, isEmpty);
+      expect(find.text('Đã gửi yêu cầu dừng 2 lane.'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'bulk stop rechecks lanes that resume while confirmation is open',
+    (tester) async {
+      await show(tester, location: '/chat?serverId=mac');
+      now = now.add(const Duration(minutes: 23));
+      streams['mac']!.emit(
+        OpencodeEvent(
+          type: 'message.part.delta',
+          properties: {'sessionID': 'running', 'delta': 'Working'},
+          receivedAt: now.subtract(const Duration(minutes: 23)),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('stop-unresponsive-lanes')));
+      await tester.pumpAndSettle();
+      streams['mac']!.emit(
+        OpencodeEvent(
+          type: 'message.part.delta',
+          properties: {'sessionID': 'running', 'delta': 'Resumed'},
+          receivedAt: now,
+        ),
+      );
+      await tester.tap(find.text('Dừng các lane'));
+      await tester.pumpAndSettle();
+      expect(mac.aborts, 0);
+      expect(
+        find.byKey(const ValueKey('stop-unresponsive-lanes')),
+        findsNothing,
+      );
+    },
+  );
 
   testWidgets(
     'groups sessions by machine, prioritizes questions, filters and searches',

@@ -15,6 +15,11 @@ ChatState apply(ChatState state, OpencodeEvent event) {
             '⏹ Đã tự dừng vì không phản hồi ${threshold is int ? threshold : 60} phút.',
         at: event.receivedAt ?? DateTime.now().toUtc(),
       );
+      if (state.progressEntries.any(
+        (previous) => previous.at == entry.at && previous.text == entry.text,
+      )) {
+        return state;
+      }
       return state.copyWith(
         progressEntries: [...state.progressEntries, entry],
         revision: state.revision + 1,

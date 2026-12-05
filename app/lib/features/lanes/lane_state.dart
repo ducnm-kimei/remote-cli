@@ -78,10 +78,11 @@ class Lane {
 }
 
 class StaleLaneNotice {
-  const StaleLaneNotice({required this.text, required this.at});
+  const StaleLaneNotice({required this.text, required this.at, this.runId});
 
   final String text;
   final DateTime at;
+  final String? runId;
 }
 
 int compareLanes(Lane a, Lane b) {

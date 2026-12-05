@@ -17,13 +17,15 @@ final staleLaneTimerFactoryProvider = Provider<StaleLaneTimerFactory>(
   (ref) => _periodicStaleLaneTimer,
 );
 
-final staleLaneClockProvider = Provider<DateTime Function>(
-  (ref) => () => DateTime.now().toUtc(),
+final staleLaneClockProvider = Provider<DateTime Function()>(
+  (ref) =>
+      () => DateTime.now().toUtc(),
 );
 
 Duration? staleLaneAge(Lane lane, DateTime now) {
   if (lane.status != LaneStatus.busy ||
       lane.needsAttention ||
+      lane.archivedAt != null ||
       lane.lastActivityAt == null) {
     return null;
   }
@@ -90,7 +92,13 @@ class StaleLaneMonitor {
     try {
       final current = lanes();
       final activeIds = <String>{};
-      for (final lane in current) {
+      for (final candidate in current) {
+        if (generation != _generation || !enabled()) return;
+        // Earlier aborts can await I/O while another lane resumes streaming.
+        final lane = lanes()
+            .where((lane) => lane.id == candidate.id)
+            .firstOrNull;
+        if (lane == null) continue;
         if (lane.status != LaneStatus.busy) {
           final run = _runs.remove(lane.id);
           if (run != null) _attempted.remove('${lane.id}/$run');

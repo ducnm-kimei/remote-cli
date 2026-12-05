@@ -361,6 +361,8 @@ void main() {
         findsOneWidget,
       );
       expect(find.byType(ConnectionScreen), findsNothing);
+      await manager.disconnect(server.id);
+      await tester.pump();
     },
   );
 

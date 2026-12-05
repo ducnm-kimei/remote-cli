@@ -101,10 +101,10 @@ LaneState laneSnapshot({
           ? old?.lastActivityAt
           : _latest(activityAt[session.id]!, old?.lastActivityAt),
       staleNotices: old?.staleNotices ?? const [],
-      busySince: old?.status == LaneStatus.busy
-          ? old?.busySince
-          : busy
-          ? session.updatedAt
+      busySince: busy
+          ? (old?.status == LaneStatus.busy ? old?.busySince : null) ??
+                session.updatedAt ??
+                activityAt[session.id]
           : old?.busySince,
     );
   }
@@ -217,12 +217,23 @@ LaneState apply(LaneState state, OpencodeEvent event) {
   }
   if (event.type == 'session.stale') {
     if (old == null) return state;
+    final runId = jsonString(properties['runID']);
+    if (runId != null &&
+        old.staleNotices.any((notice) => notice.runId == runId)) {
+      return state;
+    }
     final threshold = properties['thresholdMinutes'];
     final notice = StaleLaneNotice(
       text:
           '⏹ Đã tự dừng vì không phản hồi ${threshold is int ? threshold : 60} phút.',
       at: event.receivedAt ?? DateTime.now().toUtc(),
+      runId: runId,
     );
+    if (old.staleNotices.any(
+      (previous) => previous.at == notice.at && previous.text == notice.text,
+    )) {
+      return state;
+    }
     return state.copyWith(
       lanes: {
         ...state.lanes,

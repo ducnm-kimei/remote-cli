@@ -3,8 +3,13 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/notify/notification_deduplicator.dart';
+import 'package:remote_cli/core/notify/notification_intent.dart';
+import 'package:remote_cli/core/notify/notification_policy.dart';
 import 'package:remote_cli/core/opencode/models.dart';
+import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/settings/settings_controller.dart';
@@ -93,14 +98,33 @@ void main() {
         lanesControllerProvider('server').notifier,
       );
       final transitions = <String>[];
-      final subscription = controller.transitions.listen(
-        (transition) => transitions.add(transition.event.type),
-      );
+      final notifications = <NotificationIntent>[];
+      final deduplicator = NotificationDeduplicator();
+      final subscription = controller.transitions.listen((transition) {
+        transitions.add(transition.event.type);
+        final intent = const NotificationPolicy().evaluate(
+          event: transition.event,
+          before: transition.before,
+          after: transition.after,
+          context: NotificationContext(
+            serverId: 'server',
+            foreground: false,
+            now: now,
+          ),
+        );
+        if (intent != null && deduplicator.accept(intent, transition)) {
+          notifications.add(intent);
+        }
+      });
       addTearDown(subscription.cancel);
       manager.emit(
         'server',
         const ServerConnection(status: ConnectionStatus.ready),
       );
+      await flushAsync();
+
+      final chat = container.listen(chatControllerProvider(chatKey), (_, _) {});
+      addTearDown(chat.close);
       await flushAsync();
 
       expect(streams, hasLength(1));
@@ -112,9 +136,24 @@ void main() {
             .lastActivityAt,
         started,
       );
+      now = started.add(const Duration(minutes: 59));
+      timer!.fire();
+      await flushAsync();
+      expect(client.aborts, 0);
+      expect(chat.read().progressEntries, isEmpty);
+      expect(notifications, isEmpty);
+
+      // A stop arriving during a chat refresh must survive its buffered replay.
+      final history = Completer<List<ChatMessage>>();
+      client.historyGate = history;
+      final refreshing = container
+          .read(chatControllerProvider(chatKey).notifier)
+          .refresh();
       now = started.add(const Duration(minutes: 61));
       timer!.fire();
       await flushAsync();
+      history.complete(client.history);
+      await refreshing;
       timer!.fire();
       await flushAsync();
 
@@ -127,10 +166,19 @@ void main() {
         hasLength(1),
       );
       expect(lane.staleNotices, hasLength(1));
+      expect(chat.read().progressEntries, hasLength(1));
+      expect(chat.read().progressEntries.single.at, now);
+      expect(
+        notifications.where((intent) => intent.kind == NotificationKind.stale),
+        hasLength(1),
+      );
       expect(
         lane.staleNotices.single.text,
         '⏹ Đã tự dừng vì không phản hồi 60 phút.',
       );
+      container.invalidate(chatControllerProvider(chatKey));
+      await flushAsync();
+      expect(chat.read().progressEntries, hasLength(1));
     },
   );
 }

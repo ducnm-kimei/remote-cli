@@ -242,7 +242,8 @@ class NotificationPolicy {
     if (context.foreground &&
         kind != NotificationKind.question &&
         kind != NotificationKind.permission &&
-        kind != NotificationKind.error) {
+        kind != NotificationKind.error &&
+        kind != NotificationKind.stale) {
       return null;
     }
     return NotificationIntent(

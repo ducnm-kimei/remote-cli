@@ -350,7 +350,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             .where((part) => part.isNotEmpty)
             .lastOrNull ??
         widget.lane.projectId;
-    final unresponsive = staleLaneLabel(widget.lane, DateTime.now().toUtc());
+    final unresponsive = staleLaneLabel(
+      widget.lane,
+      ref.read(staleLaneClockProvider)(),
+    );
     ref.listen(chatControllerProvider(_key), (before, next) {
       if (before?.revision == next.revision) return;
       if (!_atBottom && !_newMessages) {
@@ -403,24 +406,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 overflow: TextOverflow.ellipsis,
                 style: IosTypography.navigationTitle,
               ),
-              if (unresponsive != null)
-                Text(
-                  unresponsive,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: CupertinoColors.systemYellow,
-                  ),
-                ),
               Text(
-                '$projectName · $serverName',
+                unresponsive ?? '$projectName · $serverName',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 12,
-                  color: IosColors.resolve(IosColors.secondaryLabel, context),
+                  color: IosColors.resolve(
+                    unresponsive == null
+                        ? IosColors.secondaryLabel
+                        : IosColors.warningLabel,
+                    context,
+                  ),
                 ),
               ),
             ],

@@ -27,25 +27,30 @@ class ManualTimer implements Timer {
   int get tick => ticks;
 }
 
-Lane busyLane(DateTime activity, {int questions = 0, DateTime? busySince}) =>
-    Lane(
-      id: 'lane',
-      title: 'API',
-      directory: '/repo',
-      projectId: 'project',
-      status: LaneStatus.busy,
-      updatedAt: activity,
-      lastActivityAt: activity,
-      busySince: busySince ?? activity,
-      pendingQuestion: questions,
-    );
+Lane busyLane(
+  DateTime activity, {
+  int questions = 0,
+  int permissions = 0,
+  DateTime? busySince,
+}) => Lane(
+  id: 'lane',
+  title: 'API',
+  directory: '/repo',
+  projectId: 'project',
+  status: LaneStatus.busy,
+  updatedAt: activity,
+  lastActivityAt: activity,
+  busySince: busySince ?? activity,
+  pendingQuestion: questions,
+  pendingPermission: permissions,
+);
 
 void main() {
   test(
     'busy lane idle for 61 minutes is auto-stopped once for its run',
     () async {
       final started = DateTime.utc(2026, 12, 5);
-      var now = started.add(const Duration(minutes: 61));
+      var now = started.add(const Duration(minutes: 59));
       var lane = busyLane(started);
       var aborted = 0;
       final monitor = StaleLaneMonitor(
@@ -61,6 +66,9 @@ void main() {
         },
       );
 
+      await monitor.check();
+      expect(aborted, 0);
+      now = started.add(const Duration(minutes: 61));
       await monitor.check();
       await monitor.check();
       now = now.add(const Duration(minutes: 10));
@@ -126,6 +134,81 @@ void main() {
 
     expect(aborted, 0);
     expect(staleLaneLabel(lane, started.add(const Duration(hours: 5))), isNull);
+  });
+
+  test('pending permission protects a lane after five hours', () async {
+    final started = DateTime.utc(2026, 12, 5);
+    final lane = busyLane(started, permissions: 1);
+    var aborted = 0;
+    final monitor = StaleLaneMonitor(
+      lanes: () => [lane],
+      enabled: () => true,
+      thresholdMinutes: () => 60,
+      isExcluded: (_) => false,
+      now: () => started.add(const Duration(hours: 5)),
+      onStale: (_, _) async => aborted++,
+    );
+    await monitor.check();
+    expect(aborted, 0);
+    expect(staleLaneLabel(lane, started.add(const Duration(hours: 5))), isNull);
+  });
+
+  for (final threshold in [15, 30, 60, 120]) {
+    test('stops at the configured $threshold-minute boundary', () async {
+      final started = DateTime.utc(2026, 12, 5);
+      var now = started.add(Duration(minutes: threshold - 1));
+      var aborted = 0;
+      final monitor = StaleLaneMonitor(
+        lanes: () => [busyLane(started)],
+        enabled: () => true,
+        thresholdMinutes: () => threshold,
+        isExcluded: (_) => false,
+        now: () => now,
+        onStale: (_, minutes) async {
+          expect(minutes, threshold);
+          aborted++;
+        },
+      );
+      await monitor.check();
+      expect(aborted, 0);
+      now = started.add(Duration(minutes: threshold));
+      await monitor.check();
+      await monitor.check();
+      expect(aborted, 1);
+    });
+  }
+
+  test('rechecks other lanes after awaiting an abort', () async {
+    final started = DateTime.utc(2026, 12, 5);
+    final now = started.add(const Duration(minutes: 61));
+    var second = Lane(
+      id: 'second',
+      title: 'Second',
+      directory: '/repo',
+      projectId: 'project',
+      status: LaneStatus.busy,
+      updatedAt: started,
+      lastActivityAt: started,
+      busySince: started,
+    );
+    final gate = Completer<void>();
+    final aborted = <String>[];
+    final monitor = StaleLaneMonitor(
+      lanes: () => [busyLane(started), second],
+      enabled: () => true,
+      thresholdMinutes: () => 60,
+      isExcluded: (_) => false,
+      now: () => now,
+      onStale: (lane, _) async {
+        aborted.add(lane.id);
+        await gate.future;
+      },
+    );
+    final checking = monitor.check();
+    second = second.copyWith(lastActivityAt: now);
+    gate.complete();
+    await checking;
+    expect(aborted, ['lane']);
   });
 
   test('disconnect cancels the minute timer and reconnect uses fresh snapshot time', () async {

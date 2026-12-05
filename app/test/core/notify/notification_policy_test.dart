@@ -401,12 +401,13 @@ void main() {
 
   for (final kind in NotificationKind.values) {
     test(
-      '${kind.name}: only requests and errors banner outside the exact open lane',
+      '${kind.name}: attention events banner outside the exact open lane',
       () {
         final banners = {
           NotificationKind.question,
           NotificationKind.permission,
           NotificationKind.error,
+          NotificationKind.stale,
         }.contains(kind);
         expect(decide(kind)!.delivery, NotificationDelivery.system);
         expect(

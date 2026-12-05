@@ -437,13 +437,13 @@ class _UpgradeBanner extends StatelessWidget {
   );
 }
 
-class LaneBadges extends StatelessWidget {
+class LaneBadges extends ConsumerWidget {
   const LaneBadges({super.key, required this.lane});
 
   final Lane lane;
 
   @override
-  Widget build(BuildContext context) => Wrap(
+  Widget build(BuildContext context, WidgetRef ref) => Wrap(
     spacing: 8,
     runSpacing: 4,
     children: [
@@ -451,7 +451,8 @@ class LaneBadges extends StatelessWidget {
         Text('⚠️ Chờ duyệt (${lane.pendingPermission})'),
       if (lane.pendingQuestion > 0)
         Text('❓ Chờ trả lời (${lane.pendingQuestion})'),
-      if (staleLaneLabel(lane, DateTime.now().toUtc()) case final label?)
+      if (staleLaneLabel(lane, ref.read(staleLaneClockProvider)())
+          case final label?)
         Text(
           label,
           style: TextStyle(

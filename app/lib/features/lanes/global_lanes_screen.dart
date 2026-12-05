@@ -31,6 +31,7 @@ import 'lanes_controller.dart';
 import 'session_actions.dart';
 import 'session_preferences.dart';
 import 'stale_lane_monitor.dart';
+import '../../core/notify/notification_banner.dart';
 
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -178,7 +179,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         .where((entry) => entry.lane.archivedAt != null || entry.flags.archived)
         .toList();
     final visible = active;
-    final now = DateTime.now().toUtc();
+    final now = ref.read(staleLaneClockProvider)();
     final staleEntries = active
         .where(
           (entry) =>
@@ -508,7 +509,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   Widget _sessionRow(_SessionEntry entry) {
     final lane = entry.lane;
     final key = '${entry.server.profile.id}/${lane.id}';
-    final unresponsive = staleLaneLabel(lane, DateTime.now().toUtc());
+    final unresponsive = staleLaneLabel(
+      lane,
+      ref.read(staleLaneClockProvider)(),
+    );
     final selected =
         usesSplitLayout(context) &&
         ref.watch(selectedSessionProvider) == entry.key;
@@ -775,7 +779,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     );
     if (confirmed != true || !mounted) return;
 
-    final now = DateTime.now().toUtc();
+    final now = ref.read(staleLaneClockProvider)();
     final current = <({String serverId, Lane lane})>[];
     final connections = ref.read(connectionManagerProvider);
     for (final entry in candidates) {
@@ -805,11 +809,15 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     );
     if (!mounted) return;
     final failed = results.where((success) => !success).length;
-    _message(
-      failed == 0
-          ? 'Đã gửi yêu cầu dừng ${results.length} lane.'
-          : 'Đã dừng ${results.length - failed}/${results.length} lane. Hãy thử lại các lane còn lại.',
-    );
+    ref
+        .read(notificationBannerProvider.notifier)
+        .show(
+          InAppNotice(
+            title: failed == 0
+                ? 'Đã gửi yêu cầu dừng ${results.length} lane.'
+                : 'Đã dừng ${results.length - failed}/${results.length} lane. Hãy thử lại các lane còn lại.',
+          ),
+        );
   }
 
   Future<void> _open(_SessionEntry entry) async {

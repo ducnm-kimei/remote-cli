@@ -126,6 +126,7 @@ class LanesController extends Notifier<LaneState> {
     _refreshAgain = false;
     state = state.copyWith(
       isLoading: false,
+      hasSnapshot: false,
       reconnecting: false,
       clearError: true,
     );
@@ -141,6 +142,7 @@ class LanesController extends Notifier<LaneState> {
     final sse = ref.read(sseClientFactoryProvider)(client.baseUrl);
     sse.onTransportFailure = () {
       if (!_current(generation)) return;
+      _staleMonitor?.stop();
       ref.read(connectionManagerProvider.notifier).reportSseFailure(serverId);
     };
     _sse = sse;
@@ -150,6 +152,7 @@ class LanesController extends Notifier<LaneState> {
         _events.add(event);
         switch (event.type) {
           case 'reconnecting':
+            _staleMonitor?.stop();
             state = state.copyWith(reconnecting: true);
           case 'reconnected':
           case 'server.connected':
@@ -160,6 +163,7 @@ class LanesController extends Notifier<LaneState> {
             } else {
               unawaited(refresh());
             }
+            _staleMonitor?.start();
           default:
             _onEvent(event);
         }
@@ -177,7 +181,7 @@ class LanesController extends Notifier<LaneState> {
         ref.read(settingsControllerProvider).asData?.value;
     return StaleLaneMonitor(
       lanes: () => state.lanes.values.toList(),
-      enabled: () => settings()?.autoStopStaleLanes ?? false,
+      enabled: () => _canAutoStopStaleLanes,
       thresholdMinutes: () => settings()?.staleLaneThresholdMinutes ?? 60,
       isExcluded: (lane) =>
           state.childSessionIds.contains(lane.id) ||
@@ -192,7 +196,7 @@ class LanesController extends Notifier<LaneState> {
   Future<void> _autoStopStaleLane(Lane lane, int thresholdMinutes) async {
     final client = _client;
     final generation = _generation;
-    if (client == null || !settingsControllerEnabled) return;
+    if (client == null || !_canAutoStopStaleLanes) return;
     try {
       await client.abort(lane.id, directory: lane.directory);
     } catch (_) {
@@ -202,23 +206,28 @@ class LanesController extends Notifier<LaneState> {
     final runId = (lane.busySince ?? lane.lastActivityAt ?? lane.updatedAt)
         .microsecondsSinceEpoch
         .toString();
-    _onEvent(
-      OpencodeEvent(
-        type: 'session.stale',
-        directory: lane.directory,
-        properties: {
-          'sessionID': lane.id,
-          'thresholdMinutes': thresholdMinutes,
-          'runID': runId,
-        },
-        receivedAt: DateTime.now().toUtc(),
-      ),
+    final event = OpencodeEvent(
+      type: 'session.stale',
+      directory: lane.directory,
+      properties: {
+        'sessionID': lane.id,
+        'thresholdMinutes': thresholdMinutes,
+        'runID': runId,
+      },
+      receivedAt: ref.read(staleLaneClockProvider)(),
     );
+    _onEvent(event);
+    _events.add(event);
   }
 
-  bool get settingsControllerEnabled =>
-      ref.read(settingsControllerProvider).asData?.value.autoStopStaleLanes ??
-      false;
+  bool get _canAutoStopStaleLanes =>
+      _client != null &&
+      state.hasSnapshot &&
+      !state.isLoading &&
+      !state.reconnecting &&
+      state.error == null &&
+      (ref.read(settingsControllerProvider).asData?.value.autoStopStaleLanes ??
+          false);
 
   void _onEvent(OpencodeEvent event) {
     _buffer?.add(event);
@@ -341,39 +350,58 @@ class LanesController extends Notifier<LaneState> {
     );
     final activityAt = <String, DateTime>{};
     await Future.wait(
-      sessions.where((session) => statuses[session.id]?.isBusy == true).map((
-        session,
-      ) async {
-        try {
-          final directory = session.directory.isEmpty
-              ? projectForSession(projects, session).worktree
-              : session.directory;
-          final page = await client.messagePage(
-            session.id,
-            directory: directory,
-            limit: 1,
-          );
-          DateTime? latest;
-          void include(DateTime? value) {
-            if (value != null && (latest == null || value.isAfter(latest!))) {
-              latest = value;
-            }
-          }
+      sessions
+          .where(
+            (session) =>
+                statuses[session.id]?.isBusy == true &&
+                session.parentId == null,
+          )
+          .map((session) async {
+            try {
+              final directory = session.directory.isEmpty
+                  ? projectForSession(projects, session).worktree
+                  : session.directory;
+              final page = await client.messagePage(
+                session.id,
+                directory: directory,
+                limit: 1,
+              );
+              DateTime? latest;
+              void include(DateTime? value) {
+                if (value != null &&
+                    (latest == null || value.isAfter(latest!))) {
+                  latest = value;
+                }
+              }
 
-          for (final message in page.messages) {
-            include(message.info.createdAt);
-            include(message.info.completedAt);
-            for (final part in message.parts) {
-              final time = jsonObject(part.data['time']);
-              include(jsonTime(time['created']));
-              include(jsonTime(time['updated']));
+              for (final message in page.messages) {
+                include(message.info.createdAt);
+                include(message.info.completedAt);
+                for (final part in message.parts) {
+                  final time = jsonObject(part.data['time']);
+                  include(jsonTime(time['created']));
+                  include(jsonTime(time['updated']));
+                  include(jsonTime(time['start']));
+                  include(jsonTime(time['end']));
+                  include(jsonTime(time['completed']));
+                  final toolTime = jsonObject(part.toolState['time']);
+                  include(jsonTime(toolTime['start']));
+                  include(jsonTime(toolTime['end']));
+                }
+              }
+              if (latest != null) activityAt[session.id] = latest!;
+            } catch (_) {
+              // Preserve known activity; a session title timestamp is not activity.
             }
-          }
-          if (latest != null) activityAt[session.id] = latest!;
-        } catch (_) {
-          // Keep the session timestamp as a fallback if history is unavailable.
-        }
-      }),
+            // Allow a full observation window when history has no timestamp. A
+            // session's updated time can reflect only a rename.
+            activityAt.putIfAbsent(
+              session.id,
+              () =>
+                  state.lanes[session.id]?.lastActivityAt ??
+                  ref.read(staleLaneClockProvider)(),
+            );
+          }),
     );
     var snapshot = laneSnapshot(
       projects: projects,
