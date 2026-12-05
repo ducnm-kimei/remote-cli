@@ -1,0 +1,24 @@
+{
+  "data": [
+    {
+      "id": "msg_fixture_interrupt",
+      "time": {
+        "created": 1796454596167
+      },
+      "text": "Use the shell tool to run sleep 30.",
+      "type": "user"
+    },
+    {
+      "id": "msg_24509be4f001zsRmxqq2swHFfk",
+      "time": {
+        "created": 1796454596175
+      },
+      "type": "idle",
+      "outcome": "interrupted"
+    }
+  ],
+  "cursor": {
+    "previous": "eyJpZCI6Im1zZ19maXh0dXJlX2ludGVycnVwdCIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ",
+    "next": "eyJpZCI6Im1zZ18yNDUwOWJlNGYwMDF6c1JteHFxMnN3SEZmayIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"
+  }
+}

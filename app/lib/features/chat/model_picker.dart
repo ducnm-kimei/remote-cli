@@ -138,6 +138,11 @@ class _ChatModelPickerState extends ConsumerState<_ChatModelPicker> {
         ),
         Expanded(
           child: ModelPickerContent(
+            providerLogin:
+                ref
+                    .watch(laneClientProvider(widget.serverId))
+                    ?.supportsProviderLogin ??
+                true,
             models: models.values.toList(),
             selectedId: widget.selected?.id,
             onSelect: (model) => Navigator.pop(context, model),

@@ -32,7 +32,7 @@ class OpencodeProtocolMismatchException implements Exception {
 class UnsupportedOnV2 implements Exception {
   const UnsupportedOnV2();
 
-  static const message = 'Chưa hỗ trợ trên opencode v2 (đang làm)';
+  static const message = 'Tính năng này không có trên opencode v2.';
 
   @override
   String toString() => message;
@@ -69,6 +69,9 @@ class OpencodeClient {
   OpencodeProtocol get protocol => OpencodeProtocol.v1;
   Map<String, String> get requestHeaders => const {};
   String get eventPath => '/global/event';
+  bool get supportsTodos => true;
+  bool get supportsProviderLogin => true;
+  bool get supportsDefaultModelUpdate => true;
 
   // Keep the transport's const construction and identity stable when settings
   // change. The resolver also covers deferred delivery after a lane handoff.
@@ -83,6 +86,8 @@ class OpencodeClient {
   void setDefaultSystemPrompt(Future<String?> Function() resolver) {
     _systemPrompts[this] = resolver;
   }
+
+  Future<String?> defaultSystemPrompt() async => _systemPrompts[this]?.call();
 
   Future<OpencodeHealth> health() async => OpencodeHealth.fromJson(
     jsonObject(await _request('GET', '/global/health')),

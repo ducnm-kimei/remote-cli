@@ -1,0 +1,14 @@
+{
+  "data": {
+    "id": "msg_fixture_run",
+    "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+    "time": {
+      "created": 1796454589828
+    },
+    "type": "user",
+    "payload": {
+      "text": "Run pwd using the bash tool, then reply pong."
+    },
+    "delivery": "steer"
+  }
+}

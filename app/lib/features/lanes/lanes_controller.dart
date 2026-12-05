@@ -325,28 +325,22 @@ class LanesController extends Notifier<LaneState> {
   Future<LaneState> _loadSnapshot(OpencodeClient client) async {
     final projects = await client.projects();
     final sessionLists = await Future.wait(
-      projects.map((project) => client.sessions(project.worktree)),
+      client.protocol == OpencodeProtocol.v2
+          ? [client.sessions('')]
+          : projects.map((project) => client.sessions(project.worktree)),
     );
     final sessions = {
       for (final session in sessionLists.expand((list) => list))
         session.id: session,
     }.values.toList();
-    if (client.protocol == OpencodeProtocol.v2) {
-      return laneSnapshot(
-        projects: projects,
-        sessions: sessions,
-        statuses: const {},
-        permissions: const [],
-        questions: const [],
-        previous: ref.mounted ? state : LaneState(),
-      );
-    }
-    final directories = {
-      for (final project in projects) project.worktree,
-      for (final project in projects) ...project.sandboxes,
-      for (final session in sessions)
-        if (session.directory.isNotEmpty) session.directory,
-    };
+    final directories = client.protocol == OpencodeProtocol.v2
+        ? {''}
+        : {
+            for (final project in projects) project.worktree,
+            for (final project in projects) ...project.sandboxes,
+            for (final session in sessions)
+              if (session.directory.isNotEmpty) session.directory,
+          };
     final statuses = <String, OpencodeSessionStatus>{};
     final permissions = <PendingRequest>[];
     final questions = <PendingRequest>[];
@@ -427,7 +421,9 @@ class LanesController extends Notifier<LaneState> {
     await Future.wait(
       snapshot.lanes.values
           .where(
-            (lane) => lane.status == LaneStatus.busy || lane.todos.isNotEmpty,
+            (lane) =>
+                client.supportsTodos &&
+                (lane.status == LaneStatus.busy || lane.todos.isNotEmpty),
           )
           .map((lane) async {
             try {

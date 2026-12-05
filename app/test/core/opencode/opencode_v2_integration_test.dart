@@ -16,7 +16,9 @@ void main() {
     'isolated v2 server supports info, session creation, SSE and list',
     skip: binary == null ? 'Set OC_V2_BIN to a v2 opencode binary.' : false,
     () async {
-      final home = await Directory.systemTemp.createTemp('remote-cli-v2-');
+      final runtime = await Directory('tool/.v2-runtime')
+          .create(recursive: true);
+      final home = (await runtime.createTemp('integration-')).absolute;
       final password = base64UrlEncode(
         List<int>.generate(32, (_) => Random.secure().nextInt(256)),
       ).replaceAll('=', '');
@@ -33,13 +35,12 @@ void main() {
         ..['XDG_STATE_HOME'] = '${home.path}/.local/state'
         ..['XDG_CACHE_HOME'] = '${home.path}/.cache'
         ..['OPENCODE_SERVER_PASSWORD'] = password;
-      final process = await Process.start(binary!, [
-        'serve',
-        '--hostname',
-        '127.0.0.1',
-        '--port',
-        '$port',
-      ], environment: environment);
+      final process = await Process.start(
+        File(binary!).absolute.path,
+        ['serve', '--hostname', '127.0.0.1', '--port', '$port'],
+        environment: environment,
+        workingDirectory: home.absolute.path,
+      );
       final stdoutDrain = process.stdout.listen((_) {});
       final stderrDrain = process.stderr.listen((_) {});
       final client = OpencodeV2Client(

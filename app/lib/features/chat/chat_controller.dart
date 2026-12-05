@@ -7,6 +7,7 @@ import '../../core/opencode/message_id.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
+import '../../core/opencode/opencode_v2_client.dart';
 import '../../core/opencode/request_failure.dart';
 import '../lanes/lanes_controller.dart';
 import '../handoff/handoff_controller.dart';
@@ -193,7 +194,30 @@ class ChatController extends Notifier<ChatState> {
       } else {
         unawaited(refresh());
       }
+    } else if (event.type == 'options.updated' && _client != null) {
+      _optionsLoading = _loadOptions(_client!, _generation);
     } else if (event.sessionID == key.sessionId) {
+      if (event.type == 'session.updated' && _client is OpencodeV2Client) {
+        final info = jsonObject(event.properties['info']);
+        if (info['model'] is Map) {
+          ref
+              .read(chatPreferencesProvider(key).notifier)
+              .model(ChatModel.fromJson(jsonObject(info['model'])));
+        }
+        if (info['agent'] is String) {
+          ref
+              .read(chatPreferencesProvider(key).notifier)
+              .agent(info['agent'] as String);
+        }
+      }
+      if (event.type == 'message.refresh') {
+        if (_refreshing != null) {
+          _refreshAgain = true;
+        } else {
+          unawaited(refresh());
+        }
+        return;
+      }
       final wasBusy = state.busy;
       _refreshing?.events.add(event);
       state = apply(state, event);
@@ -246,14 +270,18 @@ class ChatController extends Notifier<ChatState> {
           client,
           generation,
           'GET /permission',
-          () => client.permissionRequests(directory: directory),
+          () => client is OpencodeV2Client
+              ? client.sessionPermissions(key.sessionId)
+              : client.permissionRequests(directory: directory),
           (requests) => _applyRequests<PermissionRequest>(requests, buffer),
         ),
         _readPart(
           client,
           generation,
           'GET /question',
-          () => client.questionRequests(directory: directory),
+          () => client is OpencodeV2Client
+              ? client.sessionForms(key.sessionId)
+              : client.questionRequests(directory: directory),
           (requests) => _applyRequests<QuestionRequest>(requests, buffer),
         ),
         _readPart(
@@ -276,19 +304,20 @@ class ChatController extends Notifier<ChatState> {
             state = snapshot;
           },
         ),
-        _readPart(
-          client,
-          generation,
-          'GET /session/{id}/todo',
-          () => client.todos(key.sessionId, directory: directory),
-          (todos) {
-            state = state.copyWith(
-              todos: buffer.any((event) => event.todos != null)
-                  ? state.todos
-                  : todos.map((todo) => todo.toJson()).toList(),
-            );
-          },
-        ),
+        if (client.supportsTodos)
+          _readPart(
+            client,
+            generation,
+            'GET /session/{id}/todo',
+            () => client.todos(key.sessionId, directory: directory),
+            (todos) {
+              state = state.copyWith(
+                todos: buffer.any((event) => event.todos != null)
+                    ? state.todos
+                    : todos.map((todo) => todo.toJson()).toList(),
+              );
+            },
+          ),
       ]);
     });
   }
@@ -864,6 +893,26 @@ class ChatController extends Notifier<ChatState> {
       await _requireClient().abort(key.sessionId, directory: _directory);
     } finally {
       if (_current(generation)) state = state.copyWith(stopping: false);
+    }
+  }
+
+  Future<void> selectModel(ChatModel model) async {
+    final client = _client;
+    if (client is OpencodeV2Client) {
+      await client.switchModel(key.sessionId, model);
+    }
+    if (ref.mounted) {
+      ref.read(chatPreferencesProvider(key).notifier).model(model);
+    }
+  }
+
+  Future<void> selectAgent(String agent) async {
+    final client = _client;
+    if (client is OpencodeV2Client) {
+      await client.switchAgent(key.sessionId, agent);
+    }
+    if (ref.mounted) {
+      ref.read(chatPreferencesProvider(key).notifier).agent(agent);
     }
   }
 

@@ -1,0 +1,1539 @@
+[
+  {
+    "id": "evt_24509a44e001qbuLH5YJNXXC34",
+    "type": "server.connected",
+    "data": {
+      "stream": "780d0b35-99df-482c-bc31-bd4f74cff3bc"
+    }
+  },
+  {
+    "id": "evt_24509a46f001yO0a0qKfIzkMOw",
+    "created": 1796454589551,
+    "type": "worktree.resolved",
+    "data": {
+      "projectID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+      "directory": "/home/user/Workspace/remote-cli",
+      "previous": "28f826d3bd385cf723548b8e8bf7c10d6342393e"
+    },
+    "durable": {
+      "aggregateID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+      "seq": 0,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a470001nFxYNL6gmPEyas",
+    "created": 1796454589552,
+    "type": "worktree.resolved",
+    "data": {
+      "projectID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+      "directory": "/home/user/workspace",
+      "previous": "28f826d3bd385cf723548b8e8bf7c10d6342393e"
+    },
+    "durable": {
+      "aggregateID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+      "seq": 1,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a470002musLsg9nMpkSS4",
+    "created": 1796454589552,
+    "type": "session.created",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "slug": "mighty-cabin",
+      "version": "2.4.4",
+      "projectID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+      "location": {
+        "directory": "/home/user"
+      },
+      "subpath": "app/tool/.v2-runtime/capture-uwkom0me",
+      "title": "v2-wire-fixture",
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ]
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 0,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a48500125OD1VQc53WZbz",
+    "created": 1796454589574,
+    "type": "project.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "id": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+      "canonical": "/home/user/Workspace/remote-cli",
+      "vcs": "git",
+      "time": {
+        "created": 1796454589550,
+        "updated": 1796454589550,
+        "active": 1796454589573
+      },
+      "sandboxes": []
+    }
+  },
+  {
+    "id": "evt_24509a49b002hFPdO0lZ9r2POr",
+    "created": 1796454589595,
+    "type": "permission.asked",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "id": "per_24509a49b001SQXP2ObrkTmacp",
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "action": "bash",
+      "resources": [
+        "pwd"
+      ],
+      "save": [
+        "pwd"
+      ],
+      "metadata": {
+        "command": "pwd"
+      }
+    }
+  },
+  {
+    "id": "evt_24509a49e001bBTJdAw2T7ZJGp",
+    "created": 1796454589598,
+    "type": "permission.replied",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "requestID": "per_24509a49b001SQXP2ObrkTmacp",
+      "reply": "once"
+    }
+  },
+  {
+    "id": "evt_24509a49f002fFlk9ehoseo5xh",
+    "created": 1796454589599,
+    "type": "form.created",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "form": {
+        "id": "frm_24509a49f00160hTA679beYZwr",
+        "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+        "title": "Câu hỏi thử nghiệm",
+        "fields": [
+          {
+            "key": "choice",
+            "title": "Chọn cách chạy",
+            "required": true,
+            "type": "string",
+            "options": [
+              {
+                "value": "safe",
+                "label": "An toàn"
+              }
+            ]
+          },
+          {
+            "key": "tags",
+            "title": "Nhãn",
+            "type": "multiselect",
+            "options": [
+              {
+                "value": "unit",
+                "label": "Unit"
+              }
+            ],
+            "custom": true
+          },
+          {
+            "key": "confirmed",
+            "title": "Xác nhận",
+            "type": "boolean"
+          },
+          {
+            "key": "count",
+            "title": "Số lượt",
+            "type": "integer",
+            "minimum": 1
+          },
+          {
+            "key": "ratio",
+            "title": "Tỷ lệ",
+            "type": "number"
+          },
+          {
+            "key": "note",
+            "title": "Ghi chú",
+            "type": "string"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "evt_24509a507001s1hWjp0nx568wo",
+    "created": 1796454589703,
+    "type": "form.replied",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "id": "frm_24509a49f00160hTA679beYZwr",
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "answer": {
+        "choice": "safe",
+        "tags": [
+          "unit"
+        ],
+        "confirmed": true,
+        "count": 2,
+        "ratio": 0.5,
+        "note": "ok"
+      }
+    }
+  },
+  {
+    "id": "evt_24509a512002dc6dsmo90clYkl",
+    "created": 1796454589714,
+    "type": "form.created",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "form": {
+        "id": "frm_24509a5120017ouhbKeVkEVXfQ",
+        "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+        "title": "Huỷ",
+        "fields": [
+          {
+            "key": "text",
+            "type": "string"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "evt_24509a513001YoANP6tnV2AmRE",
+    "created": 1796454589715,
+    "type": "form.cancelled",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "id": "frm_24509a5120017ouhbKeVkEVXfQ",
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE"
+    }
+  },
+  {
+    "id": "evt_24509a516002ahGRTXtp4Kqv3P",
+    "created": 1796454589718,
+    "type": "form.created",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "form": {
+        "id": "frm_24509a516001oPCY3ke5JHLL53",
+        "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+        "title": "Điều kiện",
+        "fields": [
+          {
+            "key": "enabled",
+            "required": true,
+            "type": "boolean"
+          },
+          {
+            "key": "details",
+            "required": true,
+            "when": [
+              {
+                "key": "enabled",
+                "op": "eq",
+                "value": true
+              }
+            ],
+            "type": "string"
+          },
+          {
+            "key": "hidden",
+            "hidden": true,
+            "type": "integer",
+            "default": 3
+          },
+          {
+            "key": "external",
+            "type": "external",
+            "url": "https://example.com/verify"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "evt_24509a51b001UspzCrCTVqAVPz",
+    "created": 1796454589723,
+    "type": "form.cancelled",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "id": "frm_24509a516001oPCY3ke5JHLL53",
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE"
+    }
+  },
+  {
+    "id": "evt_24509a51f001jZr4Vn1bvbAhX6",
+    "created": 1796454589727,
+    "type": "session.model.selected",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "model": {
+        "id": "big-pickle",
+        "providerID": "opencode"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 1,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a522001965oL1a7eGPWlj",
+    "created": 1796454589730,
+    "type": "session.agent.selected",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "agent": "build"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 2,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a537001W7clWNjRsooE0i",
+    "created": 1796454589751,
+    "type": "integration.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a539001KXF0SuJGuaLKoL",
+    "created": 1796454589753,
+    "type": "provider.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a53c0014ECWbpIwF6M3t6",
+    "created": 1796454589756,
+    "type": "model.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a558001pRouum5SnwDFDT",
+    "created": 1796454589784,
+    "type": "vcs.branch.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "branch": "task/023"
+    }
+  },
+  {
+    "id": "evt_24509a5580027fPwwM2igJZvDr",
+    "created": 1796454589784,
+    "type": "agent.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a559001bSinTr31gadW9e",
+    "created": 1796454589785,
+    "type": "command.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a559002L7c78vpRsevMhJ",
+    "created": 1796454589785,
+    "type": "skill.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a565001p8K6ZJ3RR5h4P5",
+    "created": 1796454589797,
+    "type": "artifact.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a566001mJGBDOyN2YjhaQ",
+    "created": 1796454589798,
+    "type": "websearch.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a5660034WmKK1Rl5ZADiF",
+    "created": 1796454589798,
+    "type": "reference.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a573001Pu5swMUaGRmDeK",
+    "created": 1796454589811,
+    "type": "plugin.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a5740017HRxhF1LwmoJkt",
+    "created": 1796454589812,
+    "type": "session.inbox.enqueued",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "inboxID": "msg_fixture_queued",
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "item": {
+        "type": "user",
+        "payload": {
+          "text": "Chỉ trả lời pong."
+        },
+        "delivery": "steer"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 3,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a584001JeXPFZHSEzhM21",
+    "created": 1796454589828,
+    "type": "session.inbox.enqueued",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "inboxID": "msg_fixture_run",
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "item": {
+        "type": "user",
+        "payload": {
+          "text": "Run pwd using the bash tool, then reply pong."
+        },
+        "delivery": "steer"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 4,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a584002edN7tf9YxUFLM3",
+    "created": 1796454589828,
+    "type": "session.execution.started",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 5,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a58b0014yOnRn6iZFf2Zn",
+    "created": 1796454589835,
+    "metadata": {
+      "instructions": {
+        "initial": true
+      }
+    },
+    "type": "session.instructions.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "delta": {
+        "core/codemode": "396bdac39fe5a6a02c9f05e36ac3557c9cd95db38c2ceae786f18688ceb9c429",
+        "core/skill-guidance": "4005dfae3e3b4a2d473f1afa64a44498c3fd32f02dd129e60bc6fb18d6b08e74",
+        "core/date": "044674498ac5a56d63c038a749b82faa0c6997b02e3d0d1e0777c19d0c235989",
+        "core/environment": "34763890c338599da937bc1bd165d95207521c97508367c9a17684c17f96a8d4",
+        "api/remote-cli-system": "f9a7d41e5a16b580a140ec0531bf75153bceaeb71d9aaa3578cc2700b61c9fcd"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 6,
+      "version": 2
+    }
+  },
+  {
+    "id": "evt_24509a58c001EOYQsOAeFE51Ak",
+    "created": 1796454589836,
+    "type": "session.inbox.delivered",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "inboxID": "msg_fixture_queued"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 7,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a58c002he2vycuQlDLsDn",
+    "created": 1796454589836,
+    "type": "session.inbox.delivered",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "inboxID": "msg_fixture_run"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 8,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509a6e80010bMmjoe4XoDxMu",
+    "created": 1796454590184,
+    "type": "models-dev.refreshed",
+    "data": {}
+  },
+  {
+    "id": "evt_24509a752001NhsL3Y5Tv9bBuB",
+    "created": 1796454590290,
+    "type": "integration.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a770001I43kW9hqhHe54d",
+    "created": 1796454590320,
+    "type": "provider.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509a7730012e3Kp4tjxfyANw",
+    "created": 1796454590323,
+    "type": "model.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {}
+  },
+  {
+    "id": "evt_24509b1e9001aMT4wN53aNs6x3",
+    "created": 1796454593001,
+    "type": "session.step.started",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "agent": "build",
+      "model": {
+        "id": "big-pickle",
+        "providerID": "opencode",
+        "variant": "default"
+      },
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "snapshot": "7d94cba759d571751a6bb900b74aa9941ef586cd",
+      "started": 1796454589841
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 9,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b1f0001VWyhFG4FnXiK92",
+    "created": 1796454593008,
+    "type": "session.step.first-token",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 10,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b1f3001sAj2xYlqJJjlf0",
+    "created": 1796454593011,
+    "type": "session.tool.input.started",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "id": "b06a16c6-44dc-4ee3-9330-d8d7edd4b111",
+      "name": "shell"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 11,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b1f8001GzhPnmMOImg5JG",
+    "created": 1796454593016,
+    "type": "session.reasoning.started",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "ordinal": 0
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 12,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b1fc001sUto86xjiqBmXb",
+    "created": 1796454593020,
+    "type": "session.reasoning.ended",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "ordinal": 0,
+      "text": ""
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 13,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b1ff001hrD4LVveG8OPbl",
+    "created": 1796454593023,
+    "type": "session.tool.input.ended",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "id": "b06a16c6-44dc-4ee3-9330-d8d7edd4b111",
+      "text": "{\"command\": \"pwd\"}"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 14,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b200001T1xCUX9YFdkWXd",
+    "created": 1796454593024,
+    "type": "session.tool.called",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "id": "b06a16c6-44dc-4ee3-9330-d8d7edd4b111",
+      "input": {
+        "command": "pwd"
+      },
+      "executed": false
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 15,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b202001Lphm57rHPzwDuc",
+    "created": 1796454593026,
+    "type": "session.step.streamed",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 16,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b207001lk7EyCMkbgJEYU",
+    "created": 1796454593031,
+    "type": "permission.asked",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "id": "per_24509b206001X0uWBMFmTzUWZ1",
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "action": "shell",
+      "resources": [
+        "pwd"
+      ],
+      "save": [
+        "pwd *"
+      ],
+      "source": {
+        "type": "tool",
+        "messageID": "msg_24509a5900019Wr8KcjhKC1qST",
+        "id": "b06a16c6-44dc-4ee3-9330-d8d7edd4b111"
+      }
+    }
+  },
+  {
+    "id": "evt_24509b235001u4CxQ2Ftb9YZ4p",
+    "created": 1796454593077,
+    "type": "permission.replied",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "requestID": "per_24509b206001X0uWBMFmTzUWZ1",
+      "reply": "once"
+    }
+  },
+  {
+    "id": "evt_24509b323001r6jgj160KHVstB",
+    "created": 1796454593315,
+    "type": "shell.created",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "info": {
+        "id": "sh_24509b236001wDk9rljkcg6ue8",
+        "status": "running",
+        "command": "pwd",
+        "cwd": "/home/user",
+        "shell": "/bin/zsh",
+        "file": "/home/user/.local/share/opencode/shell/28f826d3bd385cf723548b8e8bf7c10d6342393e/sh_24509b236001wDk9rljkcg6ue8.out",
+        "metadata": {
+          "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+          "callID": "b06a16c6-44dc-4ee3-9330-d8d7edd4b111"
+        },
+        "time": {
+          "started": 1796454593313
+        },
+        "pid": 35838
+      }
+    }
+  },
+  {
+    "id": "evt_24509b323002huuj3ycRZ2H6Eg",
+    "created": 1796454593316,
+    "type": "session.tool.progress",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "id": "b06a16c6-44dc-4ee3-9330-d8d7edd4b111",
+      "metadata": {
+        "shellID": "sh_24509b236001wDk9rljkcg6ue8"
+      }
+    }
+  },
+  {
+    "id": "evt_24509b329001iew723fr3uvVNN",
+    "created": 1796454593321,
+    "type": "shell.exited",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "id": "sh_24509b236001wDk9rljkcg6ue8",
+      "exit": 0,
+      "status": "exited"
+    }
+  },
+  {
+    "id": "evt_24509b32b00117CplHaGVcFZhS",
+    "created": 1796454593323,
+    "type": "session.tool.success",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "id": "b06a16c6-44dc-4ee3-9330-d8d7edd4b111",
+      "content": [
+        {
+          "type": "text",
+          "text": "/home/user\n"
+        }
+      ],
+      "metadata": {
+        "status": "completed",
+        "truncated": false,
+        "exit": 0
+      },
+      "executed": false
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 17,
+      "version": 2
+    }
+  },
+  {
+    "id": "evt_24509b32e001Nq9y1AzG6NFLxc",
+    "created": 1796454593326,
+    "type": "experimental.job.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "info": {
+        "kind": "shell",
+        "id": "sh_24509b236001wDk9rljkcg6ue8",
+        "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+        "status": "completed",
+        "title": "pwd",
+        "time": {
+          "started": 1796454593316,
+          "completed": 1796454593322
+        },
+        "shellID": "sh_24509b236001wDk9rljkcg6ue8",
+        "command": "pwd"
+      }
+    }
+  },
+  {
+    "id": "evt_24509b344001bf2pilnXz5njVS",
+    "created": 1796454593348,
+    "type": "session.step.ended",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509a5900019Wr8KcjhKC1qST",
+      "finish": "tool-calls",
+      "rawFinish": "tool_calls",
+      "tokens": {
+        "input": 4069,
+        "output": 16,
+        "reasoning": 118,
+        "cache": {
+          "read": 4096,
+          "write": 0
+        }
+      },
+      "cost": 0,
+      "snapshot": "7d94cba759d571751a6bb900b74aa9941ef586cd",
+      "files": []
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 18,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b345001dTsp2PKZdbyr7i",
+    "created": 1796454593349,
+    "type": "session.usage.updated",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "cost": 0,
+      "tokens": {
+        "input": 4069,
+        "output": 16,
+        "reasoning": 118,
+        "cache": {
+          "read": 4096,
+          "write": 0
+        }
+      }
+    }
+  },
+  {
+    "id": "evt_24509b9890018EReHjMb6xQ0aM",
+    "created": 1796454594953,
+    "type": "session.step.started",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "agent": "build",
+      "model": {
+        "id": "big-pickle",
+        "providerID": "opencode",
+        "variant": "default"
+      },
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "snapshot": "7d94cba759d571751a6bb900b74aa9941ef586cd",
+      "started": 1796454593360
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 19,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b98d0010OVQ4JRAxmP5LX",
+    "created": 1796454594957,
+    "type": "session.step.first-token",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 20,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b98f001tC0Mtqe7i1OGjC",
+    "created": 1796454594959,
+    "type": "session.reasoning.started",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 21,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509b9f8001ONd0q1ba3H6F39",
+    "created": 1796454595064,
+    "type": "session.reasoning.delta",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0,
+      "delta": "**Respond"
+    }
+  },
+  {
+    "id": "evt_24509ba96001LAf17KIkF5WiaE",
+    "created": 1796454595222,
+    "type": "session.reasoning.delta",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0,
+      "delta": "ing to user request**"
+    }
+  },
+  {
+    "id": "evt_24509bafb001vx6rpEeF2s0RLj",
+    "created": 1796454595323,
+    "type": "session.reasoning.delta",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0,
+      "delta": "\n\nOkay, the user asked me to run `pwd` and then reply with \"pong.\" I did the `"
+    }
+  },
+  {
+    "id": "evt_24509bb7a001D3AIakv0adOOar",
+    "created": 1796454595450,
+    "type": "session.reasoning.delta",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0,
+      "delta": "pwd` command"
+    }
+  },
+  {
+    "id": "evt_24509bbf50017GuSXdg2cVFiJb",
+    "created": 1796454595573,
+    "type": "session.reasoning.delta",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0,
+      "delta": ", so now I’ll just respond with \"pong\" as requested. Simple enough! I’ll make sure to keep it clear and straightforward."
+    }
+  },
+  {
+    "id": "evt_24509bc7e0012svcAxxrOyuMNh",
+    "created": 1796454595710,
+    "type": "session.text.started",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 22,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bc84001rnLWRd2u2JT9gE",
+    "created": 1796454595717,
+    "type": "session.reasoning.ended",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0,
+      "text": "**Responding to user request**\n\nOkay, the user asked me to run `pwd` and then reply with \"pong.\" I did the `pwd` command, so now I’ll just respond with \"pong\" as requested. Simple enough! I’ll make sure to keep it clear and straightforward."
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 23,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bc890017uuL8K1ke5coBc",
+    "created": 1796454595721,
+    "type": "session.text.delta",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0,
+      "delta": "pong"
+    }
+  },
+  {
+    "id": "evt_24509bc89002AZBTM30nUyJ7XM",
+    "created": 1796454595721,
+    "type": "session.text.ended",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "ordinal": 0,
+      "text": "pong"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 24,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bc8c0011v5vAScdKkL4TN",
+    "created": 1796454595724,
+    "type": "session.step.streamed",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 25,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bca5001JDPsUsjqBg74r2",
+    "created": 1796454595749,
+    "type": "session.step.ended",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "assistantMessageID": "msg_24509b34d001tNaw1UPzaTs53V",
+      "finish": "stop",
+      "rawFinish": "stop",
+      "tokens": {
+        "input": 539,
+        "output": 12,
+        "reasoning": 17,
+        "cache": {
+          "read": 7680,
+          "write": 0
+        }
+      },
+      "cost": 0,
+      "snapshot": "7d94cba759d571751a6bb900b74aa9941ef586cd",
+      "files": []
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 26,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bca7001G8hEFo646yJNEP",
+    "created": 1796454595751,
+    "type": "session.usage.updated",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "cost": 0,
+      "tokens": {
+        "input": 4608,
+        "output": 28,
+        "reasoning": 135,
+        "cache": {
+          "read": 11776,
+          "write": 0
+        }
+      }
+    }
+  },
+  {
+    "id": "evt_24509bcaa001x61V5ZX150iOld",
+    "created": 1796454595754,
+    "type": "session.execution.succeeded",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 27,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bdaf001U4JmfAiRayIb2z",
+    "created": 1796454596015,
+    "type": "session.created",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "slug": "jolly-cactus",
+      "version": "2.4.4",
+      "projectID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+      "location": {
+        "directory": "/home/user"
+      },
+      "subpath": "app/tool/.v2-runtime/capture-uwkom0me",
+      "title": "failed-fixture",
+      "model": {
+        "id": "missing-fixture-model",
+        "providerID": "opencode"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "seq": 0,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bdb2001H5OPkbvN90Zx2l",
+    "created": 1796454596018,
+    "type": "session.inbox.enqueued",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "inboxID": "msg_fixture_failed",
+      "sessionID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "item": {
+        "type": "user",
+        "payload": {
+          "text": "ping"
+        },
+        "delivery": "steer"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "seq": 1,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bdb4001UPNRy26wmr1sSY",
+    "created": 1796454596020,
+    "type": "session.execution.started",
+    "data": {
+      "sessionID": "ses_dbaf64253ffe7MLyXjFqgQvYXO"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "seq": 2,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bdba001CFOaa8pTMnlaPN",
+    "created": 1796454596026,
+    "metadata": {
+      "instructions": {
+        "initial": true
+      }
+    },
+    "type": "session.instructions.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "delta": {
+        "core/codemode": "16f5908742f291740137db31af2fae51c7cc57352763b4b0086a8677a0f2ac5e",
+        "core/skill-guidance": "6e46dabefe6e86d22d04b8d051c5b391bef8983426fa325e1e49bbd0c92bc03a",
+        "core/date": "044674498ac5a56d63c038a749b82faa0c6997b02e3d0d1e0777c19d0c235989",
+        "core/environment": "34763890c338599da937bc1bd165d95207521c97508367c9a17684c17f96a8d4"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "seq": 3,
+      "version": 2
+    }
+  },
+  {
+    "id": "evt_24509bdbb001JIOB2MEb1dl5cQ",
+    "created": 1796454596027,
+    "type": "session.inbox.delivered",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "inboxID": "msg_fixture_failed"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "seq": 4,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509bdbd001UcrmKqMSvYQuwp",
+    "created": 1796454596029,
+    "type": "session.execution.failed",
+    "data": {
+      "sessionID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "error": {
+        "type": "provider.no-route",
+        "message": "Model unavailable: opencode/missing-fixture-model"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "seq": 5,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be30001NNf5qghGKThdB8",
+    "created": 1796454596144,
+    "type": "session.deleted",
+    "data": {
+      "sessionID": "ses_dbaf64253ffe7MLyXjFqgQvYXO"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf64253ffe7MLyXjFqgQvYXO",
+      "seq": 6,
+      "version": 2
+    }
+  },
+  {
+    "id": "evt_24509be3a001lCQUzz5Pwyp1DG",
+    "created": 1796454596154,
+    "type": "session.created",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "slug": "misty-lagoon",
+      "version": "2.4.4",
+      "projectID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+      "location": {
+        "directory": "/home/user"
+      },
+      "subpath": "app/tool/.v2-runtime/capture-uwkom0me",
+      "title": "interrupt-fixture"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "seq": 0,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be3f0017RfCH9a3LaAmow",
+    "created": 1796454596159,
+    "type": "session.inbox.enqueued",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "inboxID": "msg_fixture_interrupt",
+      "sessionID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "item": {
+        "type": "user",
+        "payload": {
+          "text": "Use the shell tool to run sleep 30."
+        },
+        "delivery": "steer"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "seq": 1,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be40001kx9fh8s6o7dArv",
+    "created": 1796454596160,
+    "type": "session.execution.started",
+    "data": {
+      "sessionID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "seq": 2,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be46001ennSEIqUWx6DKc",
+    "created": 1796454596166,
+    "metadata": {
+      "instructions": {
+        "initial": true
+      }
+    },
+    "type": "session.instructions.updated",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "delta": {
+        "core/codemode": "16f5908742f291740137db31af2fae51c7cc57352763b4b0086a8677a0f2ac5e",
+        "core/skill-guidance": "6e46dabefe6e86d22d04b8d051c5b391bef8983426fa325e1e49bbd0c92bc03a",
+        "core/date": "044674498ac5a56d63c038a749b82faa0c6997b02e3d0d1e0777c19d0c235989",
+        "core/environment": "34763890c338599da937bc1bd165d95207521c97508367c9a17684c17f96a8d4"
+      }
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "seq": 3,
+      "version": 2
+    }
+  },
+  {
+    "id": "evt_24509be47001rVsJPPJvz7tZyW",
+    "created": 1796454596167,
+    "type": "session.inbox.delivered",
+    "location": {
+      "directory": "/home/user"
+    },
+    "data": {
+      "sessionID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "inboxID": "msg_fixture_interrupt"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "seq": 4,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be4f001zsRmxqq2swHFfk",
+    "created": 1796454596175,
+    "type": "session.execution.interrupted",
+    "data": {
+      "sessionID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "reason": "user"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "seq": 5,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be53001ftUoJyvmxPD7Wz",
+    "created": 1796454596179,
+    "type": "session.deleted",
+    "data": {
+      "sessionID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf641c8ffe3pu2V6hnJTZxxx",
+      "seq": 6,
+      "version": 2
+    }
+  },
+  {
+    "id": "evt_24509be560016SrgWJylX0O2io",
+    "created": 1796454596182,
+    "type": "session.renamed",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "title": "Renamed"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 28,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be56002a1FQx63jqctymT",
+    "created": 1796454596182,
+    "type": "session.archived",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 29,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be59001LqJWq7nl2GQz2C",
+    "created": 1796454596185,
+    "type": "session.unarchived",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 30,
+      "version": 1
+    }
+  },
+  {
+    "id": "evt_24509be65001I2Qih9ue4k4IJp",
+    "created": 1796454596197,
+    "type": "session.deleted",
+    "data": {
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE"
+    },
+    "durable": {
+      "aggregateID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "seq": 31,
+      "version": 2
+    }
+  }
+]

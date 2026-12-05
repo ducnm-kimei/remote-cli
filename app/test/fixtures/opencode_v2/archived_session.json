@@ -1,0 +1,42 @@
+{
+  "data": {
+    "id": "ses_dbaf65bafffekc6GWNAScLRPcE",
+    "projectID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+    "agent": "build",
+    "model": {
+      "id": "big-pickle",
+      "providerID": "opencode",
+      "variant": "default"
+    },
+    "cost": 0,
+    "tokens": {
+      "input": 4608,
+      "output": 28,
+      "reasoning": 135,
+      "cache": {
+        "read": 11776,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1796454589552,
+      "updated": 1796454596182,
+      "busy": 1796454589828,
+      "idle": 1796454595754,
+      "archived": 1796454596182
+    },
+    "title": "Renamed",
+    "subpath": "app/tool/.v2-runtime/capture-uwkom0me",
+    "permissions": [
+      {
+        "action": "*",
+        "resource": "*",
+        "effect": "ask"
+      }
+    ],
+    "location": {
+      "directory": "/home/user"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "id": "per_24509b206001X0uWBMFmTzUWZ1",
+  "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+  "action": "shell",
+  "resources": [
+    "pwd"
+  ],
+  "save": [
+    "pwd *"
+  ],
+  "source": {
+    "type": "tool",
+    "messageID": "msg_24509a5900019Wr8KcjhKC1qST",
+    "id": "b06a16c6-44dc-4ee3-9330-d8d7edd4b111"
+  }
+}

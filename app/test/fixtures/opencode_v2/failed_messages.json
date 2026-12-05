@@ -1,0 +1,28 @@
+{
+  "data": [
+    {
+      "id": "msg_fixture_failed",
+      "time": {
+        "created": 1796454596027
+      },
+      "text": "ping",
+      "type": "user"
+    },
+    {
+      "id": "msg_24509bdbd001UcrmKqMSvYQuwp",
+      "time": {
+        "created": 1796454596029
+      },
+      "type": "idle",
+      "outcome": "failed",
+      "error": {
+        "type": "provider.no-route",
+        "message": "Model unavailable: opencode/missing-fixture-model"
+      }
+    }
+  ],
+  "cursor": {
+    "previous": "eyJpZCI6Im1zZ19maXh0dXJlX2ZhaWxlZCIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ",
+    "next": "eyJpZCI6Im1zZ18yNDUwOWJkYmQwMDFVY3JtS3FNU3ZZUXV3cCIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"
+  }
+}

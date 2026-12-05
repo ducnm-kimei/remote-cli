@@ -1,0 +1,17 @@
+{
+  "location": {
+    "directory": "/home/user"
+  },
+  "data": [
+    {
+      "id": "opencode",
+      "integrationID": "opencode",
+      "name": "OpenCode",
+      "activation": "enabled",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://opencode.ai/inference/openai/v1"
+      }
+    }
+  ]
+}

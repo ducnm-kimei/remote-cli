@@ -62,7 +62,10 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
     super.initState();
     unawaited(
       _refresh().then((_) {
-        if (mounted && _catalog != null && widget.initialAction != null) {
+        if (mounted &&
+            _catalog != null &&
+            widget.initialAction != null &&
+            (_client?.supportsProviderLogin ?? true)) {
           _setup(widget.initialAction!);
         }
       }),
@@ -147,6 +150,7 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
                     ),
                   )
                 : ModelPickerContent(
+                    providerLogin: _client?.supportsProviderLogin ?? true,
                     models: [
                       for (final provider in _catalog!.connectedProviders)
                         for (final model in provider.models.values)
@@ -162,11 +166,20 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
                     ],
                     selectedId: _defaultModel,
                     enabled: !_busy,
-                    onSelect: (model) => _setDefaultModel(model.id),
+                    onSelect: (model) {
+                      if (_client?.supportsDefaultModelUpdate ?? true) {
+                        unawaited(_setDefaultModel(model.id));
+                      } else {
+                        _message(
+                          'Chọn model cho từng lane trong màn hình chat.',
+                        );
+                      }
+                    },
                     onSetup: _setup,
                     footer: Column(
                       children: [
-                        if (_defaultModel != null &&
+                        if ((_client?.supportsDefaultModelUpdate ?? true) &&
+                            _defaultModel != null &&
                             !_catalog!.connectedIds.contains(
                               _defaultModel!.split('/').first,
                             ))
@@ -192,34 +205,36 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
                               ),
                             ],
                           ),
-                        GroupedSection(
-                          title: 'Quản lý provider',
-                          children: [
-                            for (final provider in _catalog!.connectedProviders)
-                              GroupedRow(
-                                title: Text(provider.name),
-                                trailing: const Text(
-                                  'Đăng xuất',
-                                  style: TextStyle(fontSize: 15),
-                                ),
-                                onTap: _busy
-                                    ? null
-                                    : () => _disconnectProvider(
-                                        provider,
-                                        isCustom: _customProviderIds.contains(
-                                          provider.id,
+                        if (_client?.supportsProviderLogin ?? true)
+                          GroupedSection(
+                            title: 'Quản lý provider',
+                            children: [
+                              for (final provider
+                                  in _catalog!.connectedProviders)
+                                GroupedRow(
+                                  title: Text(provider.name),
+                                  trailing: const Text(
+                                    'Đăng xuất',
+                                    style: TextStyle(fontSize: 15),
+                                  ),
+                                  onTap: _busy
+                                      ? null
+                                      : () => _disconnectProvider(
+                                          provider,
+                                          isCustom: _customProviderIds.contains(
+                                            provider.id,
+                                          ),
                                         ),
-                                      ),
+                                ),
+                              GroupedRow(
+                                title: const Text(
+                                  'Quản lý hồ sơ provider đã lưu',
+                                ),
+                                chevron: true,
+                                onTap: _busy ? null : _openProfiles,
                               ),
-                            GroupedRow(
-                              title: const Text(
-                                'Quản lý hồ sơ provider đã lưu',
-                              ),
-                              chevron: true,
-                              onTap: _busy ? null : _openProfiles,
-                            ),
-                          ],
-                        ),
+                            ],
+                          ),
                         if (_busy)
                           const Padding(
                             padding: EdgeInsets.all(12),
@@ -235,6 +250,7 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
   );
 
   void _setup(ModelSetupAction action) {
+    if (!(_client?.supportsProviderLogin ?? true)) return;
     switch (action) {
       case ModelSetupAction.chatgpt:
         unawaited(_chooseOAuthProvider('openai'));
@@ -688,6 +704,10 @@ class _FreeModelBannerState extends ConsumerState<FreeModelBanner> {
         .read(connectionManagerProvider.notifier)
         .clientFor(widget.serverId);
     if (client == null) return;
+    if (!client.supportsProviderLogin) {
+      if (mounted) setState(() => _checked = true);
+      return;
+    }
     try {
       final results = await Future.wait([
         client.providerCatalog(),

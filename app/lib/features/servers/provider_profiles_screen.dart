@@ -35,6 +35,13 @@ class _ProviderProfilesScreenState
     final connections = ref.watch(connectionManagerProvider);
     final serverList = servers.asData?.value ?? const [];
     _selectedServerId ??= widget.serverId ?? serverList.firstOrNull?.id;
+    final cliOnly =
+        _selectedServerId != null &&
+        !(ref
+                .read(connectionManagerProvider.notifier)
+                .clientFor(_selectedServerId!)
+                ?.supportsProviderLogin ??
+            true);
     final currentKey = _selectedServerId == null
         ? null
         : connections[_selectedServerId!]?.hostKey;
@@ -50,7 +57,7 @@ class _ProviderProfilesScreenState
         serverList.isNotEmpty) {
       _didRunInitialAction = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _runAction(widget.action!);
+        if (mounted && !cliOnly) _runAction(widget.action!);
       });
     }
 
@@ -63,14 +70,15 @@ class _ProviderProfilesScreenState
           icon: const Icon(Icons.arrow_back),
         ),
         actions: [
-          PopupMenuButton<String>(
-            tooltip: 'Thao tác provider trên server',
-            onSelected: _runAction,
-            itemBuilder: (context) => const [
-              PopupMenuItem(value: 'install', child: Text('Cài provider…')),
-              PopupMenuItem(value: 'remove', child: Text('Gỡ provider…')),
-            ],
-          ),
+          if (!cliOnly)
+            PopupMenuButton<String>(
+              tooltip: 'Thao tác provider trên server',
+              onSelected: _runAction,
+              itemBuilder: (context) => const [
+                PopupMenuItem(value: 'install', child: Text('Cài provider…')),
+                PopupMenuItem(value: 'remove', child: Text('Gỡ provider…')),
+              ],
+            ),
           IconButton(
             tooltip: 'Thêm hồ sơ provider',
             onPressed: _busy ? null : () => _editProfile(),
@@ -85,6 +93,13 @@ class _ProviderProfilesScreenState
             constraints: const BoxConstraints(maxWidth: 760),
             child: Column(
               children: [
+                if (cliOnly)
+                  const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text(
+                      'Cấu hình provider bằng CLI trên server: `opencode auth`',
+                    ),
+                  ),
                 if (serverList.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
@@ -168,15 +183,16 @@ class _ProviderProfilesScreenState
                                           _deleteProfile(profile);
                                       }
                                     },
-                                    itemBuilder: (context) => const [
+                                    itemBuilder: (context) => [
                                       PopupMenuItem(
                                         value: 'edit',
                                         child: Text('Sửa'),
                                       ),
-                                      PopupMenuItem(
-                                        value: 'install',
-                                        child: Text('Cài provider…'),
-                                      ),
+                                      if (!cliOnly)
+                                        const PopupMenuItem(
+                                          value: 'install',
+                                          child: Text('Cài provider…'),
+                                        ),
                                       PopupMenuItem(
                                         value: 'delete',
                                         child: Text('Xoá hồ sơ'),
@@ -376,6 +392,10 @@ class _ProviderProfilesScreenState
       _message('opencode chưa sẵn sàng. Cài hoặc khởi động server trước.');
       return;
     }
+    if (!client.supportsProviderLogin) {
+      _message('Cấu hình provider bằng CLI trên server: `opencode auth`');
+      return;
+    }
     setState(() => _busy = true);
     try {
       final secret = await ref
@@ -415,6 +435,10 @@ class _ProviderProfilesScreenState
     final client = manager.clientFor(serverId);
     if (client == null) {
       _message('opencode chưa sẵn sàng. Cài hoặc khởi động server trước.');
+      return;
+    }
+    if (!client.supportsProviderLogin) {
+      _message('Cấu hình provider bằng CLI trên server: `opencode auth`');
       return;
     }
     try {
