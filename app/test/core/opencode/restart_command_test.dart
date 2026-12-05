@@ -4,6 +4,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/opencode/bootstrap.dart';
 
 void main() {
+  const opencodeCommand = '/bin/opencode serve --port 4096';
+  const stubbornProcess = r'''
+rc_test_term=0
+rc_test_kill=0
+rc_test_waits=0
+kill() {
+  case "$1" in
+    -0) [ "$rc_test_kill" -eq 0 ] ;;
+    -9) printf 'KILL %s\n' "$*"; rc_test_kill=1 ;;
+    *) printf 'KILL %s\n' "$*"; rc_test_term=1 ;;
+  esac
+}
+sleep() { rc_test_waits=$((rc_test_waits + 1)); printf 'WAIT %s\n' "$1"; }
+''';
+
   Future<ProcessResult> runScript(
     String command, {
     String pids = '42',
@@ -31,8 +46,96 @@ ${OpencodeBootstrap.restartScript}
       expect(result.exitCode, 0, reason: '${result.stderr}');
       expect(result.stdout, contains('PID=42'));
       expect(result.stdout, contains('KILL 42'));
+      expect(result.stdout, isNot(contains('KILL -9')));
     });
   }
+
+  test(
+    'allows a process to finish during the three-second SIGTERM grace period',
+    () async {
+      final result = await runScript(
+        opencodeCommand,
+        services: r'''
+rc_test_waits=0
+kill() {
+  case "$1" in
+    -0) [ "$rc_test_waits" -lt 7 ] ;;
+    *) printf 'KILL %s\n' "$*" ;;
+  esac
+}
+sleep() { rc_test_waits=$((rc_test_waits + 1)); printf 'WAIT %s\n' "$1"; }
+''',
+      );
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      expect(result.stdout, contains('KILL 42'));
+      expect(result.stdout, isNot(contains('KILL -9')));
+      expect('WAIT 0.1'.allMatches(result.stdout as String), hasLength(7));
+    },
+  );
+
+  test(
+    'escalates to SIGKILL after three seconds when SIGTERM is ignored',
+    () async {
+      final result = await runScript(
+        opencodeCommand,
+        services: stubbornProcess,
+      );
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      expect(result.stdout, contains('KILL 42'));
+      expect(result.stdout, contains('KILL -9 42'));
+      expect('WAIT 0.1'.allMatches(result.stdout as String), hasLength(30));
+    },
+  );
+
+  for (final commandAfterTerm in ['python server.py --port 4096', '']) {
+    test(
+      'never sends SIGKILL if the PID command becomes $commandAfterTerm',
+      () async {
+        final result = await runScript(
+          opencodeCommand,
+          services:
+              '''
+$stubbornProcess
+ps() {
+  if [ "\$rc_test_term" -eq 0 ]; then
+    printf '%s\\n' ${shellQuote(opencodeCommand)}
+  else
+    printf '%s\\n' ${shellQuote(commandAfterTerm)}
+  fi
+}
+''',
+        );
+        expect(result.exitCode, 73);
+        expect(result.stdout, contains('KILL 42'));
+        expect(result.stdout, isNot(contains('KILL -9')));
+        expect(result.stderr, contains('Không gửi SIGKILL'));
+        expect(result.stderr, contains('PID=42'));
+      },
+    );
+  }
+
+  test(
+    'bounds the SIGKILL wait to two seconds and reports exit 74 if still alive',
+    () async {
+      final result = await runScript(
+        opencodeCommand,
+        services: r'''
+kill() {
+  case "$1" in
+    -0) return 0 ;;
+    *) printf 'KILL %s\n' "$*" ;;
+  esac
+}
+sleep() { printf 'WAIT %s\n' "$1"; }
+''',
+      );
+      expect(result.exitCode, 74);
+      expect(result.stdout, contains('KILL -9 42'));
+      expect('WAIT 0.1'.allMatches(result.stdout as String), hasLength(50));
+      expect(result.stderr, contains('Không dừng được opencode PID=42'));
+      expect(result.stderr, contains('SIGTERM (3s) và SIGKILL (2s)'));
+    },
+  );
 
   for (final command in [
     'python server.py --port 4096',

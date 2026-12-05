@@ -5,7 +5,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/servers/server_repository.dart';
-import '../../features/onboarding/onboarding_logic.dart';
+import '../util/redact.dart';
 import '../../features/settings/settings_controller.dart';
 import '../opencode/bootstrap.dart';
 import '../opencode/opencode_client.dart';

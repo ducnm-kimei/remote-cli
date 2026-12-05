@@ -4,7 +4,7 @@ import 'dart:developer' as developer;
 
 import '../connection/connection_failure.dart';
 import '../ssh/ssh_connector.dart';
-import '../../features/onboarding/onboarding_logic.dart';
+import '../util/redact.dart';
 
 const opencodeRemotePort = 4096;
 const opencodeInstallTimeout = Duration(minutes: 5);
@@ -159,15 +159,34 @@ if command -v systemctl >/dev/null 2>&1; then
     done
   done
 fi
+rc_wait_for_exit() {
+  rc_wait_pid=$1
+  rc_wait_remaining=$2
+  while [ "$rc_wait_remaining" -gt 0 ]; do
+    if ! kill -0 "$rc_wait_pid" 2>/dev/null; then return 0; fi
+    sleep 0.1
+    rc_wait_remaining=$((rc_wait_remaining - 1))
+  done
+  ! kill -0 "$rc_wait_pid" 2>/dev/null
+}
 for rc_pid in $rc_pids; do
   # Recheck after consulting the service managers before signalling a PID.
   rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
   if [ -n "$rc_command" ] && rc_is_opencode "$rc_command"; then
-    kill "$rc_pid"
-    for rc_wait in 1 2 3 4 5 6 7 8 9 10; do
-      if ! kill -0 "$rc_pid" 2>/dev/null; then break; fi
-      sleep 0.1
-    done
+    kill "$rc_pid" 2>/dev/null || true
+    if rc_wait_for_exit "$rc_pid" 30; then continue; fi
+    # The PID may have been reused during the SIGTERM grace period.
+    rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
+    if ! kill -0 "$rc_pid" 2>/dev/null; then continue; fi
+    if ! rc_is_opencode "$rc_command"; then
+      printf 'Không gửi SIGKILL cho tiến trình lạ hoặc chưa xác minh được: PID=%s command=%s\n' "$rc_pid" "$rc_command" >&2
+      exit 73
+    fi
+    kill -9 "$rc_pid" 2>/dev/null || true
+    if ! rc_wait_for_exit "$rc_pid" 20; then
+      printf 'Không dừng được opencode PID=%s sau SIGTERM (3s) và SIGKILL (2s).\n' "$rc_pid" >&2
+      exit 74
+    fi
   fi
 done
 ''';
