@@ -21,9 +21,9 @@ import '../handoff/handoff_policy.dart';
 import '../handoff/handoff_repository.dart';
 import '../handoff/handoff_transcript.dart';
 import '../handoff/handoff_widgets.dart';
-import '../progress/progress_state.dart';
 import '../progress/progress_widgets.dart';
 import 'chat_controller.dart';
+import 'agent_timeline.dart';
 import 'chat_controls.dart';
 import 'chat_state.dart';
 import 'message_view.dart';
@@ -302,10 +302,84 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ref.read(chatPreferencesProvider(_key).notifier).draft(value);
   }
 
+  Widget _timelineItem(
+    AgentTimelineItem item,
+    ChatState state,
+    bool canRetry,
+  ) => switch (item) {
+    UserTimelineItem(:final message) =>
+      isHandoffMessage(message)
+          ? HandoffContextCard(text: message.text)
+          : MessageView(
+              message: message,
+              busy: state.busy,
+              onRetry: canRetry
+                  ? () async {
+                      final sent = await _controller.retry(message.info.id);
+                      if (!sent && mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Gửi lại thất bại. Vui lòng thử lại.',
+                            ),
+                          ),
+                        );
+                      }
+                    }
+                  : null,
+            ),
+    SpeechBlock() => SpeechBlockView(block: item),
+    ActivityBlock() => ActivityBlockView(
+      key: PageStorageKey(item.id),
+      block: item,
+      active:
+          state.thinking &&
+          state.agentTimeline.activeBlockIndex ==
+              state.agentTimeline.indices[item.id],
+    ),
+    ErrorTimelineItem() => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: ErrorBox(message: item.error),
+    ),
+    SystemTimelineItem() => ProgressSystemLine(entry: item.entry),
+    TurnFooter() => TurnFooterView(
+      footer: item,
+      busy: state.busy && identical(item, state.agentTimeline.items.lastOrNull),
+      thinking:
+          state.thinking &&
+          identical(item, state.agentTimeline.items.lastOrNull) &&
+          state.agentTimeline.activeBlockIndex == null,
+    ),
+    RequestTimelineItem(:final request) => RequestTimelineView(
+      child: switch (request) {
+        PermissionRequest() => PermissionCard(
+          key: ValueKey(request.id),
+          request: request,
+          replying: state.replying[request.id],
+          onReply: (reply) => unawaited(
+            _perform(() => _controller.replyPermission(request, reply)),
+          ),
+        ),
+        QuestionRequest() => QuestionCard(
+          key: ValueKey(request.id),
+          request: request,
+          replying: state.replying[request.id],
+          onReply: (answers) => unawaited(
+            _perform(() => _controller.replyQuestion(request, answers)),
+          ),
+          onReject: () =>
+              unawaited(_perform(() => _controller.rejectQuestion(request))),
+        ),
+      },
+    ),
+  };
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
-    final timeline = state.timeline;
+    final timeline = state.agentTimeline.items;
+    final pendingIndicator =
+        state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
     final handoff = ref.watch(
       handoffControllerProvider(widget.serverId),
@@ -522,11 +596,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   ],
                 ),
               ),
-              ProgressCard(
-                progress: state.progress,
-                busy: state.busy,
-                activity: runningToolActivity(state.messages),
-              ),
+              if (state.todos.isNotEmpty)
+                ProgressCard(progress: state.progress, busy: state.busy),
               Expanded(
                 child: LayoutBuilder(
                   builder: (context, constraints) => Column(
@@ -644,6 +715,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       controller: _scroll,
                                       itemCount:
                                           timeline.length +
+                                          pendingIndicator +
                                           (state.hasOlderMessages ||
                                                   state.loadingOlder
                                               ? 1
@@ -652,19 +724,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         if (key is! ValueKey<String>) {
                                           return null;
                                         }
-                                        final timelineIndex = timeline
-                                            .indexWhere(
-                                              (item) =>
-                                                  item is ChatMessage &&
-                                                  item.info.id == key.value,
-                                            );
-                                        return timelineIndex < 0
+                                        final timelineIndex = state
+                                            .agentTimeline
+                                            .indices[key.value];
+                                        return timelineIndex == null
                                             ? null
                                             : timeline.length -
                                                   timelineIndex -
-                                                  1;
+                                                  1 +
+                                                  pendingIndicator;
                                       },
                                       itemBuilder: (context, index) {
+                                        if (pendingIndicator == 1 &&
+                                            index == 0) {
+                                          return const ActivityIndicatorRow(
+                                            key: ValueKey('pending-activity'),
+                                          );
+                                        }
+                                        index -= pendingIndicator;
                                         if (index == timeline.length) {
                                           return SizedBox(
                                             key: const ValueKey('chat-older'),
@@ -687,43 +764,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             timeline[timeline.length -
                                                 index -
                                                 1];
-                                        if (item is ProgressEntry) {
-                                          return ProgressSystemLine(
-                                            entry: item,
-                                          );
-                                        }
-                                        final message = item as ChatMessage;
-                                        if (isHandoffMessage(message)) {
-                                          return HandoffContextCard(
-                                            key: ValueKey(message.info.id),
-                                            text: message.text,
-                                          );
-                                        }
-                                        return MessageView(
-                                          key: ValueKey(message.info.id),
-                                          message: message,
-                                          busy: state.busy,
-                                          onRetry:
-                                              state.connected &&
-                                                  !transferring &&
-                                                  outgoing == null
-                                              ? () async {
-                                                  final sent = await _controller
-                                                      .retry(message.info.id);
-                                                  if (!sent &&
-                                                      context.mounted) {
-                                                    ScaffoldMessenger.of(
-                                                      context,
-                                                    ).showSnackBar(
-                                                      const SnackBar(
-                                                        content: Text(
-                                                          'Gửi lại thất bại. Vui lòng thử lại.',
-                                                        ),
-                                                      ),
-                                                    );
-                                                  }
-                                                }
-                                              : null,
+                                        return KeyedSubtree(
+                                          key: ValueKey(item.id),
+                                          child: _timelineItem(
+                                            item,
+                                            state,
+                                            state.connected &&
+                                                !transferring &&
+                                                outgoing == null,
+                                          ),
                                         );
                                       },
                                     ),
@@ -748,77 +797,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           ],
                         ),
                       ),
-                      if (state.thinking)
-                        Semantics(
-                          key: const ValueKey('chat-thinking'),
-                          liveRegion: true,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: Text(
-                                'Đang suy nghĩ…',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  color: IosColors.resolve(
-                                    IosColors.secondaryLabel,
-                                    context,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      if (state.requests.isNotEmpty)
-                        ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxHeight: constraints.maxHeight * .66,
-                          ),
-                          child: SingleChildScrollView(
-                            reverse: true,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                for (final request in state.requests.reversed)
-                                  switch (request) {
-                                    PermissionRequest() => PermissionCard(
-                                      key: ValueKey(request.id),
-                                      request: request,
-                                      replying: state.replying[request.id],
-                                      onReply: (reply) => unawaited(
-                                        _perform(
-                                          () => _controller.replyPermission(
-                                            request,
-                                            reply,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    QuestionRequest() => QuestionCard(
-                                      key: ValueKey(request.id),
-                                      request: request,
-                                      replying: state.replying[request.id],
-                                      onReply: (answers) => unawaited(
-                                        _perform(
-                                          () => _controller.replyQuestion(
-                                            request,
-                                            answers,
-                                          ),
-                                        ),
-                                      ),
-                                      onReject: () => unawaited(
-                                        _perform(
-                                          () => _controller.rejectQuestion(
-                                            request,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  },
-                              ],
-                            ),
-                          ),
-                        ),
                       Container(
                         padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
                         decoration: BoxDecoration(

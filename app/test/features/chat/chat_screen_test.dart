@@ -17,6 +17,7 @@ import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import '../../support/fake_chat.dart';
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
+import 'activity_fixture.dart';
 
 void main() {
   late ProviderContainer container;
@@ -57,7 +58,8 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
   }
 
   testWidgets(
@@ -125,6 +127,9 @@ void main() {
       ];
       await showChat(tester);
       expect(find.text('Đầu vào'), findsNothing);
+      expect(find.text('Sửa  lib/main.dart'), findsNothing);
+      await tester.tap(find.text('Đã sửa 1 file'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Sửa  lib/main.dart'));
       await tester.pumpAndSettle();
       expect(find.text('Đầu vào'), findsOneWidget);
@@ -263,6 +268,33 @@ void main() {
     ]);
   });
 
+  testWidgets(
+    'inline question retains selections after scrolling through history',
+    (tester) async {
+      client.history = List.generate(
+        70,
+        (index) =>
+            textMessage('m$index', 'Nội dung $index\n' * 5, created: index),
+      );
+      client.questionList = [chatQuestion(multiple: true)];
+      await showChat(tester);
+      await tester.tap(find.byKey(const ValueKey('que_1-0-A')));
+      await tester.pump();
+      final scroll = tester
+          .widget<ListView>(find.byKey(const ValueKey('chat-messages')))
+          .controller!;
+      scroll.jumpTo(4000);
+      await tester.pumpAndSettle();
+      scroll.jumpTo(0);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('que_1-send')));
+      await tester.pump();
+      expect(client.replies.single['answers'], [
+        ['A'],
+      ]);
+    },
+  );
+
   testWidgets('multiple questions require an answer to every question', (
     tester,
   ) async {
@@ -329,14 +361,17 @@ void main() {
           'patterns': ['npm test'],
         }),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
       expect(find.byKey(const ValueKey('chat-stop')), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('chat-send-busy')));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
       expect(client.prompts.single['text'], 'Bản nháp');
       expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
       await tester.tap(find.byKey(const ValueKey('chat-stop')));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
       expect(client.aborts, 1);
       lanes.emitEvent(
         chatEvent('session.status', {
@@ -542,7 +577,7 @@ void main() {
   );
 
   testWidgets(
-    'reasoning never renders; assistant errors end thinking and busy usage is hidden',
+    'reasoning stays collapsed; assistant errors end thinking and busy usage is hidden',
     (tester) async {
       client.history = [
         ChatMessage.fromJson({
@@ -588,7 +623,7 @@ void main() {
       ];
       client.permissionList = [chatPermission()];
       client.questionList = [chatQuestion()];
-      await showChat(tester, size: const Size(1180, 1000));
+      await showChat(tester, size: const Size(1180, 1600));
       lanes.emitEvent(
         chatEvent('session.status', {
           'status': {'type': 'busy'},
@@ -711,7 +746,7 @@ void main() {
       expect(find.byKey(const ValueKey('chat-thinking')), findsNothing);
       expect(find.text('Đã kiểm tra xong.'), findsOneWidget);
       expect(find.text('Kiểm tra ứng dụng'), findsOneWidget);
-      expect(find.text('Đọc  lib/main.dart'), findsOneWidget);
+      expect(find.text('Đã đọc 1 file'), findsOneWidget);
       expect(find.text('▶ Bước 1/1: Kiểm tra ứng dụng'), findsOneWidget);
       expect(find.text('AGENT XIN QUYỀN'), findsOneWidget);
       expect(find.text('AGENT HỎI'), findsOneWidget);
@@ -727,12 +762,12 @@ void main() {
         lessThan(finalY),
       );
       expect(
-        tester.getTopLeft(find.text('Đọc  lib/main.dart')).dy,
+        tester.getTopLeft(find.text('Đã đọc 1 file')).dy,
         lessThan(finalY),
       );
       expect(
         tester.getTopLeft(find.text('▶ Bước 1/1: Kiểm tra ứng dụng')).dy,
-        greaterThan(finalY),
+        lessThan(finalY),
       );
 
       client.history = container.read(chatControllerProvider(chatKey)).messages;
@@ -741,6 +776,48 @@ void main() {
       expect(find.text('Đang suy nghĩ…'), findsNothing);
       expect(find.text('Đã kiểm tra xong.'), findsOneWidget);
       expect(find.byType(ChatMarkdown), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'only the trailing activity is live and idle restores one turn summary',
+    (tester) async {
+      client.history = [
+        textMessage('user', 'Kiểm tra', role: 'user'),
+        timelineMessage('a', [
+          speechPart('intro', 'Tôi sẽ kiểm tra.'),
+          activityPart('test', 'bash'),
+        ]),
+        timelineMessage('b', [
+          speechPart('comment', 'Tiếp theo tôi sẽ đọc file.', messageId: 'b'),
+          activityPart(
+            'read',
+            'read',
+            messageId: 'b',
+            status: 'running',
+            input: {'filePath': 'lane_state.dart'},
+          ),
+        ], created: 4),
+      ];
+      client.statuses = {
+        chatKey.sessionId: const OpencodeSessionStatus(type: 'busy'),
+      };
+      await showChat(tester);
+      expect(find.text('Đã chạy 1 lệnh'), findsOneWidget);
+      expect(find.text('Đang đọc lane_state.dart…'), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-thinking')), findsOneWidget);
+      expect(find.byType(CupertinoActivityIndicator), findsOneWidget);
+      expect(find.text('Đang suy nghĩ…'), findsNothing);
+      expect(find.byType(ActivityStep), findsNothing);
+      client.statuses = {};
+      lanes.emitEvent(chatEvent('session.idle'));
+      await tester.pumpAndSettle();
+      expect(find.text('Đã đọc 1 file'), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-thinking')), findsNothing);
+      expect(find.byType(CupertinoActivityIndicator), findsNothing);
+      expect(find.byKey(const ValueKey('usage-a')), findsNothing);
+      expect(find.text('240 token · \$0.00400'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

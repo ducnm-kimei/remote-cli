@@ -20,6 +20,28 @@ const permissionNames = <String, String>{
 
 String permissionName(String id) => permissionNames[id] ?? id;
 
+/// Inline requests can scroll out of the transcript while still awaiting a
+/// reply. Retain selections and custom answers until the request is resolved.
+class RequestTimelineView extends StatefulWidget {
+  const RequestTimelineView({super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<RequestTimelineView> createState() => _RequestTimelineViewState();
+}
+
+class _RequestTimelineViewState extends State<RequestTimelineView>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
+  }
+}
+
 class RequestFrame extends StatelessWidget {
   const RequestFrame({super.key, required this.child, required this.hint});
   final Widget child;

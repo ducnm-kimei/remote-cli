@@ -2,6 +2,7 @@ import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../progress/progress_state.dart';
+import 'agent_timeline.dart';
 import 'chat_state.dart';
 
 ChatState apply(ChatState state, OpencodeEvent event) {
@@ -22,6 +23,7 @@ ChatState apply(ChatState state, OpencodeEvent event) {
       }
       return state.copyWith(
         progressEntries: [...state.progressEntries, entry],
+        progressAnchors: {...state.progressAnchors, entry: _tailAnchor(state)},
         revision: state.revision + 1,
       );
     case 'message.updated':
@@ -42,12 +44,18 @@ ChatState apply(ChatState state, OpencodeEvent event) {
           .where((item) => item.data['_optimistic'] != true)
           .toList();
       final index = parts.indexWhere((item) => item.id == part.id);
+      final previousPart = index < 0 ? null : parts[index];
       if (index < 0) {
         parts.add(part);
       } else {
         parts[index] = part;
       }
-      return _upsert(state, message.copyWith(parts: parts));
+      return _upsert(
+        state,
+        message.copyWith(parts: parts),
+        before: previousPart,
+        part: part,
+      );
     case 'message.part.delta':
       final id = jsonString(properties['messageID']);
       final partId = jsonString(properties['partID']);
@@ -70,8 +78,14 @@ ChatState apply(ChatState state, OpencodeEvent event) {
         );
         index = parts.length - 1;
       }
-      parts[index] = parts[index].append(field, delta);
-      return _upsert(state, message.copyWith(parts: parts));
+      final previousPart = parts[index];
+      parts[index] = previousPart.append(field, delta);
+      return _upsert(
+        state,
+        message.copyWith(parts: parts),
+        before: previousPart,
+        part: parts[index],
+      );
     case 'message.removed':
       return state.copyWith(
         messages: state.messages
@@ -92,9 +106,13 @@ ChatState apply(ChatState state, OpencodeEvent event) {
         ),
       );
     case 'permission.asked':
-      return _request(state, PermissionRequest.fromJson(properties));
+      return _request(
+        state,
+        PermissionRequest.fromJson(properties),
+        properties,
+      );
     case 'question.asked':
-      return _request(state, QuestionRequest.fromJson(properties));
+      return _request(state, QuestionRequest.fromJson(properties), properties);
     case 'permission.replied':
     case 'question.replied':
     case 'question.rejected':
@@ -103,6 +121,7 @@ ChatState apply(ChatState state, OpencodeEvent event) {
       return state.copyWith(
         requests: state.requests.where((r) => r.id != id).toList(),
         replying: {...state.replying}..remove(id),
+        requestAnchors: {...state.requestAnchors}..remove(id),
       );
     case 'session.status':
       final status = jsonObject(properties['status']);
@@ -146,6 +165,12 @@ ChatState apply(ChatState state, OpencodeEvent event) {
         progressEntries: entries.length > 100
             ? entries.sublist(entries.length - 100)
             : entries,
+        progressAnchors: {
+          for (final entry in entries.skip(
+            entries.length > 100 ? entries.length - 100 : 0,
+          ))
+            entry: state.progressAnchors[entry] ?? _tailAnchor(state),
+        },
         revision: state.revision + (change.reportable ? 1 : 0),
       );
     default:
@@ -159,7 +184,12 @@ ChatMessage _message(ChatState state, String id) =>
       info: MessageInfo(id: id, sessionId: state.sessionId, role: 'assistant'),
     );
 
-ChatState _upsert(ChatState state, ChatMessage message) {
+ChatState _upsert(
+  ChatState state,
+  ChatMessage message, {
+  ChatPart? before,
+  ChatPart? part,
+}) {
   final messages = [...state.messages];
   final index = messages.indexWhere((item) => item.info.id == message.info.id);
   if (index < 0) {
@@ -168,10 +198,37 @@ ChatState _upsert(ChatState state, ChatMessage message) {
     messages[index] = message;
   }
   messages.sort(compareChatMessages);
-  return state.copyWith(messages: messages, revision: state.revision + 1);
+  return state.copyWith(
+    messages: messages,
+    revision: state.revision + 1,
+    agentTimeline: part == null
+        ? null
+        : state.agentTimeline.updatePart(
+            message.info.id,
+            before,
+            part,
+            appendToLast:
+                index >= 0 &&
+                index == state.messages.length - 1 &&
+                message.info.role == 'assistant' &&
+                message.info.error == null,
+          ),
+  );
 }
 
-ChatState _request(ChatState state, ChatRequest request) {
+PartAddress _tailAnchor(ChatState state) {
+  final message = state.messages.lastOrNull;
+  return (
+    messageId: message?.info.id ?? '',
+    partId: message?.parts.lastOrNull?.id ?? '',
+  );
+}
+
+ChatState _request(
+  ChatState state,
+  ChatRequest request,
+  Map<String, dynamic> data,
+) {
   if (request.id.isEmpty) return state;
   final requests = [...state.requests];
   final index = requests.indexWhere((r) => r.id == request.id);
@@ -180,7 +237,26 @@ ChatState _request(ChatState state, ChatRequest request) {
   } else {
     requests[index] = request;
   }
-  return state.copyWith(requests: requests);
+  final tool = jsonObject(data['tool']);
+  final messageId = jsonString(tool['messageID']);
+  final callId = jsonString(tool['callID']);
+  PartAddress? anchor;
+  if (messageId != null && callId != null) {
+    final message = _message(state, messageId);
+    final part = message.parts
+        .where((part) => part.data['callID'] == callId)
+        .firstOrNull;
+    if (part != null) anchor = partAddress(messageId, part);
+  }
+  return state.copyWith(
+    requests: requests,
+    revision: state.revision + 1,
+    requestAnchors: {
+      ...state.requestAnchors,
+      request.id:
+          state.requestAnchors[request.id] ?? anchor ?? _tailAnchor(state),
+    },
+  );
 }
 
 // A GET response may already contain deltas received during that request. Replay

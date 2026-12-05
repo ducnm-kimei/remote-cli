@@ -122,11 +122,11 @@ void main() {
     });
 
     testWidgets(
-      'usage appears only on completed paid replies while idle in $brightness',
+      'usage appears once on completed replies while idle in $brightness',
       (tester) async {
         for (final scenario in [
           (busy: true, completed: true, cost: .01, visible: false),
-          (busy: false, completed: true, cost: 0.0, visible: false),
+          (busy: false, completed: true, cost: 0.0, visible: true),
           (busy: false, completed: false, cost: .01, visible: false),
           (busy: false, completed: true, cost: .01, visible: true),
         ]) {
@@ -242,7 +242,7 @@ void main() {
     }
   });
 
-  testWidgets('reasoning-only messages occupy no transcript space', (
+  testWidgets('reasoning-only messages show a closed activity row', (
     tester,
   ) async {
     for (final busy in [true, false]) {
@@ -269,10 +269,12 @@ void main() {
       );
       expect(
         tester.getSize(find.byKey(const ValueKey('reasoning-only'))).height,
-        0,
+        greaterThan(0),
       );
       expect(find.byType(ExpansionTile), findsNothing);
       expect(find.byType(ChatMarkdown), findsNothing);
+      expect(find.text('Đã suy nghĩ'), findsOneWidget);
+      expect(find.textContaining('Private reasoning'), findsNothing);
       expect(find.text('Đang suy nghĩ…'), findsNothing);
       expect(find.text('Suy nghĩ của agent'), findsNothing);
     }

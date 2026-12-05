@@ -1,5 +1,6 @@
 import '../../core/opencode/chat_models.dart';
 import '../progress/progress_state.dart';
+import 'agent_timeline.dart';
 
 typedef ChatKey = ({String serverId, String sessionId});
 
@@ -23,11 +24,25 @@ class ChatState {
     this.sessionError,
     this.options = const ChatOptions(),
     this.revision = 0,
+    Map<String, PartAddress> requestAnchors = const {},
+    Map<ProgressEntry, PartAddress> progressAnchors = const {},
+    AgentTimeline? agentTimeline,
   }) : messages = List.unmodifiable(messages),
        requests = List.unmodifiable(requests),
        replying = Map.unmodifiable(replying),
        todos = List.unmodifiable(todos),
-       progressEntries = List.unmodifiable(progressEntries);
+       progressEntries = List.unmodifiable(progressEntries),
+       requestAnchors = Map.unmodifiable(requestAnchors),
+       progressAnchors = Map.unmodifiable(progressAnchors),
+       agentTimeline =
+           agentTimeline ??
+           AgentTimeline.build(
+             messages,
+             requests: requests,
+             progressEntries: progressEntries,
+             requestAnchors: requestAnchors,
+             progressAnchors: progressAnchors,
+           );
 
   final String sessionId;
   final List<ChatMessage> messages;
@@ -38,6 +53,9 @@ class ChatState {
   final List<ProgressEntry> progressEntries;
   ProgressSnapshot get progress => ProgressSnapshot.fromJson(todos);
   List<Object> get timeline => progressTimeline(messages, progressEntries);
+  final AgentTimeline agentTimeline;
+  final Map<String, PartAddress> requestAnchors;
+  final Map<ProgressEntry, PartAddress> progressAnchors;
   final String status;
   final String? statusMessage;
   final bool loading;
@@ -125,6 +143,9 @@ class ChatState {
     bool clearError = false,
     bool clearSessionError = false,
     bool clearStatusMessage = false,
+    Map<String, PartAddress>? requestAnchors,
+    Map<ProgressEntry, PartAddress>? progressAnchors,
+    AgentTimeline? agentTimeline,
   }) => ChatState(
     sessionId: sessionId,
     messages: messages ?? this.messages,
@@ -146,5 +167,16 @@ class ChatState {
     sessionError: clearSessionError ? null : sessionError ?? this.sessionError,
     options: options ?? this.options,
     revision: revision ?? this.revision,
+    requestAnchors: requestAnchors ?? this.requestAnchors,
+    progressAnchors: progressAnchors ?? this.progressAnchors,
+    agentTimeline:
+        agentTimeline ??
+        (messages == null &&
+                requests == null &&
+                progressEntries == null &&
+                requestAnchors == null &&
+                progressAnchors == null
+            ? this.agentTimeline
+            : null),
   );
 }
