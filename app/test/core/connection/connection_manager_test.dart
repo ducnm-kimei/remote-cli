@@ -56,7 +56,7 @@ void main() {
       overrides: [
         secureStoreProvider.overrideWithValue(store),
         sshConnectorProvider.overrideWithValue(connector),
-        openOpencodeProvider.overrideWithValue((ssh, {onStage}) async {
+        openOpencodeProvider.overrideWithValue((ssh, {onStage, options}) async {
           onStage?.call(BootstrapStage.locatingOpencode);
           onStage?.call(BootstrapStage.openingTunnel);
           return open();

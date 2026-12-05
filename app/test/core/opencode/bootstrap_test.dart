@@ -277,39 +277,42 @@ void main() {
     },
   );
 
-  test(
-    'health exec timeouts are retried within the startup deadline',
-    () async {
-      var now = DateTime.utc(2026);
-      final exec = FakeExecutor((command) {
-        if (command.contains('-lc')) return execOutput(binary);
-        if (command == OpencodeBootstrap.healthCommand) {
-          throw TimeoutException('test');
-        }
-        return execOutput('');
-      });
-      await expectLater(
-        OpencodeBootstrap(
-          exec,
-          now: () => now,
-          delay: (duration) async {
-            now = now.add(duration);
-          },
-        ).ensureServer(),
-        throwsA(
-          isA<ConnectionFailure>().having(
-            (failure) => failure.code,
-            'code',
-            ConnectionErrorCode.opencodeUnhealthy,
-          ),
+  test('health exec timeouts trigger only one restart within the recovery deadline', () async {
+    var now = DateTime.utc(2026);
+    final exec = FakeExecutor((command) {
+      if (command.contains('-lc')) return execOutput(binary);
+      if (command == OpencodeBootstrap.healthCommand) {
+        throw TimeoutException('test');
+      }
+      return execOutput('');
+    });
+    await expectLater(
+      OpencodeBootstrap(
+        exec,
+        now: () => now,
+        delay: (duration) async {
+          now = now.add(duration);
+        },
+      ).ensureServer(),
+      throwsA(
+        isA<ConnectionFailure>().having(
+          (failure) => failure.code,
+          'code',
+          ConnectionErrorCode.opencodeUnresponsive,
         ),
-      );
-      expect(
-        exec.timeouts,
-        everyElement(lessThanOrEqualTo(const Duration(seconds: 10))),
-      );
-    },
-  );
+      ),
+    );
+    expect(
+      exec.timeouts,
+      everyElement(lessThanOrEqualTo(const Duration(seconds: 30))),
+    );
+    expect(
+      exec.commands.where(
+        (command) => command == OpencodeBootstrap.restartCommand,
+      ),
+      hasLength(1),
+    );
+  });
 
   test(
     'probe and detached startup commands are valid POSIX shell scripts',

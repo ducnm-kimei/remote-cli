@@ -13,6 +13,8 @@ enum ConnectionErrorCode {
   hostKeyRejected,
   opencodeMissing,
   opencodeUnhealthy,
+  opencodeUnresponsive,
+  opencodePortOccupied,
   opencodeInstallFailed,
   opencodeUpgradeFailed,
   serverStartFailed,

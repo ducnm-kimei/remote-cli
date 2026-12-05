@@ -29,8 +29,8 @@ void main() {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
     server.listen((request) async {
-      expect(request.uri.path, '/global/health');
-      request.response.write('{"healthy":true,"version":"1.19.6"}');
+      expect(request.uri.path, '/project');
+      request.response.write('[{"id":"p","worktree":"/project"}]');
       await request.response.close();
     });
     final channels = <SocketChannel>[];
@@ -47,9 +47,9 @@ void main() {
     final port = await tunnel.start(4096);
     final client = OpencodeClient(baseUrl: Uri.parse('http://127.0.0.1:$port'));
     final responses = await Future.wait(
-      List.generate(3, (_) => client.health()),
+      List.generate(3, (_) => client.projects()),
     );
-    expect(responses.map((health) => health.version), everyElement('1.19.6'));
+    expect(responses.map((projects) => projects.single.id), everyElement('p'));
     expect(channels, hasLength(3));
     await tunnel.close();
     expect(channels.every((channel) => channel.destroyed), isTrue);

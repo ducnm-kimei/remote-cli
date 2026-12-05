@@ -117,6 +117,32 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     label: step.value,
                     connection: connection,
                   ),
+                if (connection.restartStatus != OpencodeRestartStatus.none)
+                  ListTile(
+                    key: const ValueKey('restart-opencode-step'),
+                    contentPadding: const EdgeInsets.only(left: 32),
+                    leading:
+                        connection.restartStatus ==
+                            OpencodeRestartStatus.running
+                        ? const SizedBox.square(
+                            dimension: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Icon(
+                            connection.restartStatus ==
+                                    OpencodeRestartStatus.succeeded
+                                ? Icons.check_circle
+                                : Icons.error_outline,
+                          ),
+                    title: Text(
+                      connection.restartStatus == OpencodeRestartStatus.running
+                          ? 'opencode không phản hồi — đang khởi động lại…'
+                          : connection.restartStatus ==
+                                OpencodeRestartStatus.succeeded
+                          ? 'Đã khởi động lại opencode'
+                          : 'Khởi động lại opencode chưa thành công',
+                    ),
+                  ),
                 const SizedBox(height: 16),
                 if (connection.status == ConnectionStatus.idle)
                   const Text('Chưa kết nối server.'),
@@ -171,6 +197,23 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     ],
                   ),
                 ],
+                if (connection.status == ConnectionStatus.failed &&
+                    (connection.error?.code ==
+                            ConnectionErrorCode.opencodeUnresponsive ||
+                        connection.error?.code ==
+                            ConnectionErrorCode.opencodePortOccupied ||
+                        connection.error?.code ==
+                            ConnectionErrorCode.opencodeUnhealthy ||
+                        connection.error?.code ==
+                            ConnectionErrorCode.serverStartFailed))
+                  FilledButton.icon(
+                    key: const ValueKey('restart-opencode'),
+                    onPressed: () => ref
+                        .read(connectionManagerProvider.notifier)
+                        .restartOpencode(widget.serverId),
+                    icon: const Icon(Icons.restart_alt),
+                    label: const Text('Khởi động lại opencode'),
+                  ),
                 if (connection.error?.code ==
                         ConnectionErrorCode.opencodeMissing ||
                     connection.error?.code ==

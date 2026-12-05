@@ -173,7 +173,7 @@ void main() {
     );
     expect(failure.code, ConnectionErrorCode.opencodeUnhealthy);
     expect(failure.step, ConnectionStep.health);
-    expect(failure.message, 'opencode không phản hồi.');
+    expect(failure.message, 'opencode trên server không phản hồi');
     expect(failure.detail, contains('healthy=false'));
   });
 }

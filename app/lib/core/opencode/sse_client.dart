@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'opencode_event.dart';
+import 'tunnel_http.dart';
 
 // LineSplitter and the streaming UTF-8 decoder retain partial lines/code points.
 Stream<Map<String, dynamic>> parseSse(Stream<List<int>> bytes) async* {
@@ -36,19 +37,20 @@ class SseClient {
     this.idleTimeout = const Duration(seconds: 45),
     this.retryDelay = backoffFor,
     this.reconnectAutomatically = true,
-  });
+  }) : _scope = TunnelHttpScope.forUrl(baseUrl);
 
   final Uri baseUrl;
   final Duration connectTimeout;
   final Duration idleTimeout;
   final Duration Function(int attempt) retryDelay;
   final bool reconnectAutomatically;
+  final TunnelHttpScope _scope;
 
   late final _controller = StreamController<OpencodeEvent>(
     onListen: () => _running = _run(),
     onCancel: _stop,
   );
-  HttpClient? _http;
+  TunnelHttpOperation? _operation;
   Timer? _retryTimer;
   Completer<void>? _retryWake;
   Future<void>? _running;
@@ -65,17 +67,26 @@ class SseClient {
     var reconnecting = false;
     try {
       while (!_closed) {
-        final http = HttpClient()
-          ..connectionTimeout = connectTimeout
-          ..findProxy = (_) => 'DIRECT';
-        _http = http;
+        TunnelHttpOperation? operation;
         try {
-          final request = await http
-              .getUrl(baseUrl.resolve('/global/event'))
+          operation = _scope.open(exclusive: 'sse');
+          _operation = operation;
+          operation.http.connectionTimeout = connectTimeout;
+          final response = await operation
+              .bind(
+                (() async {
+                  final request = await operation!.open(
+                    'GET',
+                    baseUrl.resolve('/global/event'),
+                  );
+                  request.headers.set(
+                    HttpHeaders.acceptHeader,
+                    'text/event-stream',
+                  );
+                  return request.close();
+                })(),
+              )
               .timeout(connectTimeout);
-          request.followRedirects = false;
-          request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
-          final response = await request.close().timeout(connectTimeout);
           if (response.statusCode != HttpStatus.ok) {
             throw const HttpException('Không mở được SSE.');
           }
@@ -88,15 +99,26 @@ class SseClient {
             final event = OpencodeEvent.fromJson(json);
             if (event.type.isNotEmpty) _emit(event);
           }
-          if (!_closed) _notifyTransportFailure();
+          operation.close();
+          if (!_closed && !_scope.closed && !operation.superseded) {
+            _notifyTransportFailure();
+          }
         } catch (_) {
+          operation?.close();
           // The app delegates to ConnectionManager; standalone clients may retry.
-          if (!_closed) _notifyTransportFailure();
+          if (!_closed && !_scope.closed && operation?.superseded != true) {
+            _notifyTransportFailure();
+          }
         } finally {
-          http.close(force: true);
-          _http = null;
+          operation?.close();
+          _operation = null;
         }
-        if (_closed || !reconnectAutomatically) break;
+        if (_closed ||
+            !reconnectAutomatically ||
+            _scope.closed ||
+            operation?.superseded == true) {
+          break;
+        }
         reconnecting = true;
         _emit(const OpencodeEvent(type: 'reconnecting'));
         final wake = Completer<void>();
@@ -125,7 +147,7 @@ class SseClient {
 
   void _stop() {
     _closed = true;
-    _http?.close(force: true);
+    _operation?.close();
     _retryTimer?.cancel();
     final wake = _retryWake;
     if (wake != null && !wake.isCompleted) wake.complete();

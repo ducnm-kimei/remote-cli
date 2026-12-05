@@ -1,13 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 
 import '../connection/connection_failure.dart';
 import '../ssh/ssh_connector.dart';
+import '../../features/onboarding/onboarding_logic.dart';
 
 const opencodeRemotePort = 4096;
 const opencodeInstallTimeout = Duration(minutes: 5);
 
 enum BootstrapStage { locatingOpencode, startingServer, openingTunnel }
+
+class OpencodeRecoveryBudget {
+  bool used = false;
+  String diagnostics = '';
+
+  bool claim() {
+    if (used) return false;
+    used = true;
+    return true;
+  }
+}
 
 String shellQuote(String value) => "'${value.replaceAll("'", "'\"'\"'")}'";
 
@@ -16,6 +29,8 @@ class OpencodeBootstrap {
     this.executor, {
     this.startTimeout = const Duration(seconds: 15),
     this.pollInterval = const Duration(milliseconds: 500),
+    this.recoveryTimeout = const Duration(seconds: 20),
+    this.cancellation,
     DateTime Function()? now,
     Future<void> Function(Duration)? delay,
   }) : _now = now ?? DateTime.now,
@@ -24,6 +39,11 @@ class OpencodeBootstrap {
   final RemoteExecutor executor;
   final Duration startTimeout;
   final Duration pollInterval;
+  final Duration recoveryTimeout;
+  final ConnectionCancellation? cancellation;
+
+  Future<T> _bind<T>(Future<T> operation) =>
+      cancellation?.bind(operation) ?? operation;
   final DateTime Function() _now;
   final Future<void> Function(Duration) _delay;
 
@@ -41,7 +61,7 @@ if [ -n "$rc_npm_prefix" ] && [ -f "$rc_npm_prefix/bin/opencode" ] && [ -x "$rc_
 
   static String get probeCommand => '/bin/sh -c ${shellQuote(_probeScript)}';
   static String get healthCommand =>
-      "curl -s -m 2 -w '\\n%{http_code}' "
+      "curl -sS --connect-timeout 2 -m 2 -w '\\n%{http_code}' "
       'http://127.0.0.1:$opencodeRemotePort/global/health';
   static const logCommand = 'tail -n 20 ~/.local/state/remote-cli/opencode.log';
 
@@ -73,32 +93,84 @@ if [ -n "$rc_npm_prefix" ] && [ -f "$rc_npm_prefix/bin/opencode" ] && [ -x "$rc_
   static String upgradeCommand(String binary) =>
       loginShellCommand('${shellQuote(binary)} upgrade');
 
-  static String get restartCommand => loginShellCommand(r'''
+  static String get restartCommand => loginShellCommand(restartScript);
+
+  static const restartScript = r'''
 set -eu
+# Validate every listener before touching a process or a service manager.
+rc_pids=''
+if command -v lsof >/dev/null 2>&1; then
+  rc_pids=$(lsof -nP -tiTCP:4096 -sTCP:LISTEN 2>/dev/null || true)
+elif command -v ss >/dev/null 2>&1; then
+  rc_listeners=$(ss -H -ltnp 'sport = :4096')
+  rc_pids=$(printf '%s\n' "$rc_listeners" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true)
+  if [ -n "$rc_listeners" ] && [ -z "$rc_pids" ]; then
+    printf 'Không xác minh được tiến trình đang nghe cổng 4096. Không dừng tiến trình.\n' >&2
+    exit 73
+  fi
+else
+  printf 'Cần lsof hoặc ss để xác minh tiến trình trên cổng 4096.\n' >&2
+  exit 73
+fi
+rc_is_opencode() (
+  set -f
+  set -- $1
+  [ "$#" -ge 2 ] || exit 1
+  case "${1##*/}" in
+    opencode) shift ;;
+    node|nodejs|bun)
+      shift
+      case "${1##*/}" in opencode|opencode.js) shift ;; *) exit 1 ;; esac ;;
+    *) exit 1 ;;
+  esac
+  [ "${1:-}" = serve ] || exit 1
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --port) [ "${2:-}" != 4096 ] || exit 0 ;;
+      --port=4096) exit 0 ;;
+    esac
+    shift
+  done
+  exit 1
+)
+for rc_pid in $rc_pids; do
+  rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
+  printf 'PID=%s command=%s\n' "$rc_pid" "$rc_command"
+  if ! rc_is_opencode "$rc_command"; then
+    printf 'Không dừng tiến trình lạ đang nghe cổng 4096.\n' >&2
+    exit 73
+  fi
+done
+[ -n "$rc_pids" ] || exit 0
 rc_label=dev.remotecli.opencode
 rc_domain="gui/$(id -u)/$rc_label"
 if command -v launchctl >/dev/null 2>&1 && launchctl print "$rc_domain" >/dev/null 2>&1; then
-  launchctl kickstart -k "$rc_domain"
-  exit $?
-fi
-if command -v systemctl >/dev/null 2>&1 && systemctl --user cat remotecli-opencode >/dev/null 2>&1; then
-  systemctl --user restart remotecli-opencode
-  exit $?
-fi
-if command -v lsof >/dev/null 2>&1; then
-  rc_pids=$(lsof -tiTCP:4096 -sTCP:LISTEN 2>/dev/null || true)
+  rc_service_pid=$(launchctl print "$rc_domain" | sed -n 's/^[[:space:]]*pid = \([0-9]*\).*/\1/p')
   for rc_pid in $rc_pids; do
-    rc_command=$(ps -p "$rc_pid" -o command= 2>/dev/null || true)
-    case "$rc_command" in
-      *opencode*serve*4096*) kill "$rc_pid" ;;
-      *) printf 'Không dừng tiến trình lạ đang nghe cổng 4096.\n' >&2; exit 1 ;;
-    esac
+    if [ "$rc_service_pid" = "$rc_pid" ]; then launchctl kickstart -k "$rc_domain"; exit $?; fi
   done
-  exit 0
 fi
-printf 'Không tìm được dịch vụ hoặc tiến trình opencode để khởi động lại.\n' >&2
-exit 1
-''');
+if command -v systemctl >/dev/null 2>&1; then
+  for rc_service in remotecli-opencode opencode-remote.service; do
+    rc_service_pid=$(systemctl --user show "$rc_service" -p MainPID --value 2>/dev/null || true)
+    for rc_pid in $rc_pids; do
+      if [ "$rc_service_pid" = "$rc_pid" ]; then systemctl --user restart "$rc_service"; exit $?; fi
+    done
+  done
+fi
+for rc_pid in $rc_pids; do
+  # Recheck after consulting the service managers before signalling a PID.
+  rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
+  if [ -n "$rc_command" ] && rc_is_opencode "$rc_command"; then
+    kill "$rc_pid"
+    for rc_wait in 1 2 3 4 5 6 7 8 9 10; do
+      if ! kill -0 "$rc_pid" 2>/dev/null; then break; fi
+      sleep 0.1
+    done
+  fi
+done
+''';
 
   Future<String> install({required void Function(String) onOutput}) async {
     final tool = await executor.exec(
@@ -175,7 +247,7 @@ exit 1
     }
   }
 
-  Future<void> restartServer({void Function(String)? onOutput}) async {
+  Future<String> restartServer({void Function(String)? onOutput}) async {
     final result = await executor.execStreaming(
       restartCommand,
       timeout: const Duration(seconds: 30),
@@ -183,32 +255,107 @@ exit 1
     );
     if (result.exitCode != 0) {
       throw ConnectionFailure(
-        ConnectionErrorCode.serverStartFailed,
-        'Không khởi động lại được server opencode.',
-        details: _lastLines('${result.stdout}${result.stderr}', 20),
+        result.exitCode == 73
+            ? ConnectionErrorCode.opencodePortOccupied
+            : ConnectionErrorCode.serverStartFailed,
+        result.exitCode == 73
+            ? 'Không dừng tiến trình lạ hoặc chưa xác minh được trên cổng 4096.'
+            : 'Không khởi động lại được server opencode.',
+        step: ConnectionStep.health,
+        details: _safeDetail('${result.stdout}\nstderr: ${result.stderr}'),
       );
     }
+    return _safeDetail(result.stdout);
   }
 
   Future<String> ensureServer({
     void Function(BootstrapStage)? onStage,
     String? knownBinary,
+    OpencodeRecoveryBudget? recovery,
+    bool forceRestart = false,
+    void Function()? onRestart,
   }) async {
+    cancellation?.check();
     onStage?.call(BootstrapStage.locatingOpencode);
     final binary = knownBinary ?? await locateBinary();
-    var healthDetail = (await _healthCheck()).$2;
-    if (healthDetail == null) return binary;
+    cancellation?.check();
+    final budget = recovery ?? OpencodeRecoveryBudget();
+    final initial = forceRestart ? null : await _healthCheck();
+    cancellation?.check();
+    var healthDetail = initial?.$2;
+    var healthTimedOut = initial?.$3 ?? false;
+    if (!forceRestart && healthDetail == null) return binary;
+    final restarting = forceRestart || initial?.$3 == true;
+    var restartDetail = '';
+    DateTime? recoveryDeadline;
+    if (restarting) {
+      if (!budget.claim()) {
+        throw ConnectionFailure(
+          ConnectionErrorCode.opencodeUnresponsive,
+          'opencode trên server không phản hồi',
+          step: ConnectionStep.health,
+          detail: _safeDetail(
+            'Đã thử khởi động lại tự động một lần.\n${budget.diagnostics}\n$healthDetail',
+          ),
+        );
+      }
+      onRestart?.call();
+      final watch = Stopwatch()..start();
+      developer.log('event=start step=restartOpencode', name: 'rc.connect');
+      try {
+        restartDetail = await _bind(restartServer());
+        budget.diagnostics = restartDetail;
+        developer.log(
+          'event=ok step=restartOpencode elapsedMs=${watch.elapsedMilliseconds}',
+          name: 'rc.connect',
+        );
+        recoveryDeadline = _now().add(recoveryTimeout);
+      } catch (error) {
+        developer.log(
+          'event=error step=restartOpencode elapsedMs=${watch.elapsedMilliseconds} errorType=${error.runtimeType}',
+          name: 'rc.connect',
+          level: 1000,
+        );
+        if (error is ConnectionFailure &&
+            error.code == ConnectionErrorCode.serverStartFailed) {
+          throw ConnectionFailure(
+            ConnectionErrorCode.opencodeUnresponsive,
+            'opencode trên server không phản hồi',
+            step: ConnectionStep.health,
+            detail: _safeDetail(
+              'Thời gian chờ health: 2000ms\n$healthDetail\n${error.detail}',
+            ),
+          );
+        }
+        rethrow;
+      }
+      final restartGrace = _now().add(const Duration(seconds: 2));
+      while (_now().isBefore(restartGrace) &&
+          _now().isBefore(recoveryDeadline)) {
+        final remaining = restartGrace.difference(_now());
+        final health = await _healthCheck(
+          timeout: _min(remaining, const Duration(seconds: 2)),
+        );
+        healthDetail = health.$2;
+        if (health.$1) return binary;
+        final wait = restartGrace.difference(_now());
+        if (wait <= Duration.zero) break;
+        await _delay(_min(pollInterval, wait));
+      }
+    }
 
     onStage?.call(BootstrapStage.startingServer);
-    final started = await executor.exec(startCommand(binary));
+    cancellation?.check();
+    final started = await _bind(executor.exec(startCommand(binary)));
     if (started.exitCode == 0) {
-      final deadline = _now().add(startTimeout);
+      final deadline = recoveryDeadline ?? _now().add(startTimeout);
       while (_now().isBefore(deadline)) {
         final remaining = deadline.difference(_now());
         final health = await _healthCheck(
           timeout: _min(remaining, const Duration(seconds: 3)),
         );
         healthDetail = health.$2;
+        healthTimedOut = health.$3;
         if (healthDetail == null) {
           return binary;
         }
@@ -216,6 +363,15 @@ exit 1
         if (wait <= Duration.zero) break;
         await _delay(_min(pollInterval, wait));
       }
+    }
+    if (!restarting && healthTimedOut && started.exitCode == 0) {
+      return ensureServer(
+        knownBinary: binary,
+        onStage: onStage,
+        recovery: budget,
+        forceRestart: true,
+        onRestart: onRestart,
+      );
     }
     String? logTail;
     try {
@@ -243,27 +399,32 @@ exit 1
         ConnectionErrorCode.serverStartFailed,
         'Không khởi động được server opencode.',
         step: ConnectionStep.startServer,
-        detail: '$commandDetail\n$logTail',
+        detail: _safeDetail('$commandDetail\n$logTail'),
       );
     }
     throw ConnectionFailure(
-      ConnectionErrorCode.opencodeUnhealthy,
-      'opencode không phản hồi.',
+      restarting
+          ? ConnectionErrorCode.opencodeUnresponsive
+          : ConnectionErrorCode.opencodeUnhealthy,
+      'opencode trên server không phản hồi',
       step: ConnectionStep.health,
-      detail: '$commandDetail\n$healthDetail\n$logTail',
+      detail: _safeDetail(
+        'Thời gian chờ: ${(restarting ? recoveryTimeout : startTimeout).inSeconds}s\n$restartDetail\n$commandDetail\n$healthDetail\n$logTail',
+      ),
     );
   }
 
   Future<String> locateBinary() async {
+    cancellation?.check();
     final diagnostics = <String>[];
-    final login = await executor.exec(loginLookup);
+    final login = await _bind(executor.exec(loginLookup));
     diagnostics.add(
       _commandDiagnostic('command -v opencode (login shell)', login),
     );
     final loginPath = _absolutePath(login.stdout);
     if (loginPath != null && await _isExecutable(loginPath)) return loginPath;
 
-    final interactive = await executor.exec(interactiveLookup);
+    final interactive = await _bind(executor.exec(interactiveLookup));
     diagnostics.add(
       _commandDiagnostic(
         'command -v opencode (interactive shell)',
@@ -279,7 +440,7 @@ exit 1
       return interactivePath;
     }
 
-    final probe = await executor.exec(probeCommand);
+    final probe = await _bind(executor.exec(probeCommand));
     diagnostics.add(_commandDiagnostic('opencode path probe', probe));
     final candidates = probe.stdout
         .split('\n')
@@ -322,24 +483,30 @@ exit 1
   }
 
   Future<bool> _isExecutable(String path) async =>
-      (await executor.exec(
-        'test -f ${shellQuote(path)} && test -x ${shellQuote(path)}',
+      (await _bind(
+        executor.exec(
+          'test -f ${shellQuote(path)} && test -x ${shellQuote(path)}',
+        ),
       )).exitCode ==
       0;
 
-  Future<(bool, String?)> _healthCheck({
+  Future<(bool, String?, bool)> _healthCheck({
     Duration timeout = const Duration(seconds: 3),
   }) async {
-    if (timeout <= Duration.zero) return (false, 'Health probe timed out.');
+    if (timeout <= Duration.zero) {
+      return (false, 'Health probe timed out.', true);
+    }
     try {
-      final result = await executor
-          .exec(healthCommand, timeout: timeout)
-          .timeout(timeout);
+      cancellation?.check();
+      final result = await _bind(
+        executor.exec(healthCommand, timeout: timeout).timeout(timeout),
+      );
       if (result.exitCode != 0) {
         return (
           false,
           'GET /global/health: exit code ${result.exitCode}'
               '${result.stderr.trim().isEmpty ? '' : '\nstderr: ${_lastLines(result.stderr, 5)}'}',
+          result.exitCode == 28,
         );
       }
       final separator = result.stdout.lastIndexOf('\n');
@@ -349,17 +516,24 @@ exit 1
           false,
           'GET /global/health: HTTP status '
               '${separator == -1 ? 'unknown' : result.stdout.substring(separator + 1).trim()}',
+          false,
         );
       }
       final json = jsonDecode(result.stdout.substring(0, separator));
-      if (json is Map && json['healthy'] == true) return (true, null);
-      return (false, 'GET /global/health: HTTP 200, healthy=false.');
+      if (json is Map && json['healthy'] == true) return (true, null, false);
+      return (false, 'GET /global/health: HTTP 200, healthy=false.', false);
+    } on ConnectionCancelled {
+      rethrow;
     } on TimeoutException catch (error) {
-      return (false, '${error.runtimeType}: $error');
+      return (
+        false,
+        'Thời gian chờ health: ${timeout.inMilliseconds}ms\n${error.runtimeType}: $error',
+        true,
+      );
     } on FormatException catch (error) {
-      return (false, '${error.runtimeType}: $error');
+      return (false, '${error.runtimeType}: $error', false);
     } catch (error) {
-      return (false, '${error.runtimeType}: $error');
+      return (false, '${error.runtimeType}: $error', false);
     }
   }
 
@@ -385,6 +559,16 @@ exit 1
   }
 
   static Duration _min(Duration a, Duration b) => a < b ? a : b;
+
+  static String _safeDetail(String value) {
+    final masked = SecretMasker.mask(value);
+    var text = masked.text;
+    for (final placeholder in masked.secrets.keys) {
+      text = text.replaceAll(placeholder, '[đã ẩn]');
+    }
+    text = _lastLines(text, 40);
+    return text.length > 4000 ? text.substring(text.length - 4000) : text;
+  }
 
   static String _lastLines(String text, int count) => text
       .split('\n')
