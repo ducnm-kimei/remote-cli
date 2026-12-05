@@ -95,6 +95,28 @@ abstract interface class SshConnection implements RemoteExecutor {
   Future<void> close();
 }
 
+/// Interactive channels never accumulate output in ExecResult or operation logs.
+abstract interface class SshPtySession {
+  Stream<List<int>> get output;
+  Future<int> get exitCode;
+  Future<void> write(List<int> bytes);
+  Future<void> close();
+}
+
+abstract interface class SshPtyConnection {
+  Future<SshPtySession> openPty(String command);
+}
+
+extension SshPtyAccess on SshConnection {
+  Future<SshPtySession> openInteractive(String command) {
+    final connection = this;
+    if (connection is SshPtyConnection) {
+      return (connection as SshPtyConnection).openPty(command);
+    }
+    throw UnsupportedError('Kết nối SSH không hỗ trợ đăng nhập tương tác.');
+  }
+}
+
 typedef HostKeyVerifier = Future<bool> Function(HostKeyInfo key);
 
 abstract interface class SshConnector {

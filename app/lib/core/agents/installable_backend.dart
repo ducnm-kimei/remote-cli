@@ -4,6 +4,7 @@ import '../opencode/bootstrap.dart';
 import '../opencode/opencode_connection.dart';
 import '../ssh/ssh_connector.dart';
 import 'agent_backend.dart';
+import 'cli_login.dart';
 
 const cliInstallTimeout = Duration(minutes: 5);
 
@@ -13,8 +14,8 @@ class AgentInstallFailure implements Exception {
   final String detail;
 }
 
-// Detection/installation works now; control and interactive login arrive with
-// the bridge. Installed CLIs must never be presented as a connection failure.
+// Installed CLIs must never be presented as a connection failure. Interactive
+// login is independent of whether a session-control adapter is available yet.
 class InstallableBackend implements AgentBackend {
   const InstallableBackend(this.id) : assert(id != AgentBackendId.opencode);
 
@@ -104,8 +105,16 @@ class InstallableBackend implements AgentBackend {
   }
 
   @override
-  Future<AgentLoginStatus> loginStatus(RemoteExecutor ssh) async =>
-      AgentLoginStatus.unknown;
+  Future<AgentLoginStatus> loginStatus(RemoteExecutor ssh) async {
+    if (ssh is! SshConnection) return AgentLoginStatus.unknown;
+    try {
+      final detected = await detect(ssh);
+      if (detected.binary == null) return AgentLoginStatus.loggedOut;
+      return (await CliLoginService(ssh).status(id, detected.binary!)).$1;
+    } catch (_) {
+      return AgentLoginStatus.unknown;
+    }
+  }
 
   @override
   Future<AgentBackendConnection?> open(

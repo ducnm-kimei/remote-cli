@@ -1,0 +1,324 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+import '../../core/agents/agent_backend.dart';
+import '../../core/agents/cli_auth_controller.dart';
+import '../../core/agents/cli_login.dart';
+import '../../core/agents/ios_browser.dart';
+
+typedef CliBrowserOpener = Future<void> Function(BuildContext context, Uri uri);
+final cliBrowserOpenerProvider = Provider<CliBrowserOpener>(
+  (ref) => _openBrowser,
+);
+
+class CliLoginSteps extends ConsumerWidget {
+  const CliLoginSteps({super.key, required this.serverId});
+  final String serverId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final states = ref.watch(cliAuthProvider(serverId));
+    final controller = ref.read(cliAuthProvider(serverId).notifier);
+    return Column(
+      children: [
+        for (final id in states.keys)
+          if (controller.flowFor(id) case final flow?)
+            CliLoginCard(
+              flow: flow,
+              openBrowser: ref.watch(cliBrowserOpenerProvider),
+            ),
+      ],
+    );
+  }
+}
+
+class CliLoginCard extends StatefulWidget {
+  const CliLoginCard({
+    super.key,
+    required this.flow,
+    required this.openBrowser,
+  });
+  final CliLoginFlow flow;
+  final CliBrowserOpener openBrowser;
+  @override
+  State<CliLoginCard> createState() => _CliLoginCardState();
+}
+
+class _CliLoginCardState extends State<CliLoginCard> {
+  final _code = TextEditingController();
+  final _key = TextEditingController();
+  bool _apiKey = false;
+  String? _browserError;
+
+  @override
+  void didUpdateWidget(CliLoginCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.flow, widget.flow)) {
+      _code.clear();
+      _key.clear();
+      _apiKey = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _code.clear();
+    _key.clear();
+    _code.dispose();
+    _key.dispose();
+    super.dispose();
+  }
+
+  void _sendCode() {
+    final value = _code.text;
+    _code.clear();
+    unawaited(widget.flow.submitCode(value));
+  }
+
+  void _saveKey() {
+    final value = _key.text;
+    _key.clear();
+    unawaited(widget.flow.saveKey(value));
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.flow,
+    builder: (context, _) {
+      final flow = widget.flow;
+      final state = flow.state;
+      final id = flow.id;
+      final running = state.phase == CliLoginPhase.running;
+      return Card(
+        key: ValueKey('cli-login-${id.name}'),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Đăng nhập ${id.label}',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              Text(state.label),
+              if (state.busy) ...[
+                const SizedBox(height: 12),
+                const LinearProgressIndicator(),
+              ],
+              if (state.phase == CliLoginPhase.verifying)
+                const Text('Đang kiểm tra lại đăng nhập trên server…'),
+              if (state.error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  state.error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+                if (state.detail != null)
+                  ExpansionTile(
+                    title: const Text('Chi tiết lỗi'),
+                    children: [Text(state.detail!)],
+                  ),
+              ],
+              if (running) ...[
+                if (state.output.isNotEmpty)
+                  Container(
+                    constraints: const BoxConstraints(maxHeight: 180),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: SingleChildScrollView(
+                      child: Text(
+                        state.output,
+                        key: ValueKey('login-output-${id.name}'),
+                      ),
+                    ),
+                  ),
+                if (state.url case final url?)
+                  OutlinedButton.icon(
+                    key: ValueKey('login-browser-${id.name}'),
+                    onPressed: () async {
+                      setState(() => _browserError = null);
+                      try {
+                        await widget.openBrowser(context, url);
+                      } catch (_) {
+                        if (mounted) {
+                          setState(
+                            () => _browserError = 'Không mở được trình duyệt. Hãy sao chép liên kết để mở trong Safari.',
+                          );
+                        }
+                      }
+                    },
+                    icon: const Icon(Icons.open_in_browser),
+                    label: Text('Mở trình duyệt · ${url.host}'),
+                  ),
+                if (_browserError != null) Text(_browserError!),
+                if (state.url != null)
+                  TextButton(
+                    onPressed: () => Clipboard.setData(
+                      ClipboardData(text: state.url.toString()),
+                    ),
+                    child: const Text('Sao chép liên kết để mở trong Safari'),
+                  ),
+                TextField(
+                  key: ValueKey('login-code-${id.name}'),
+                  controller: _code,
+                  obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: InputDecoration(
+                    labelText: 'Dán mã',
+                    helperText: state.awaitingCode
+                        ? 'CLI đang chờ mã xác nhận'
+                        : 'Dán mã hoặc URL chuyển hướng khi CLI yêu cầu',
+                  ),
+                  onSubmitted: (_) => _sendCode(),
+                ),
+                FilledButton(onPressed: _sendCode, child: const Text('Gửi mã')),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    IconButton(
+                      tooltip: 'Lựa chọn trước',
+                      onPressed: () => flow.sendControl('\x1b[A'),
+                      icon: const Icon(Icons.arrow_upward),
+                    ),
+                    IconButton(
+                      tooltip: 'Lựa chọn tiếp',
+                      onPressed: () => flow.sendControl('\x1b[B'),
+                      icon: const Icon(Icons.arrow_downward),
+                    ),
+                    TextButton(
+                      onPressed: () => flow.sendControl('\r'),
+                      child: const Text('Enter'),
+                    ),
+                    TextButton(
+                      onPressed: flow.verify,
+                      child: const Text('Tôi đã đăng nhập'),
+                    ),
+                  ],
+                ),
+              ],
+              if (!state.busy) ...[
+                if (state.phase == CliLoginPhase.loggedIn)
+                  const Text(
+                    'Thông tin xác thực chỉ lưu trên server. API key chưa được kiểm tra bằng yêu cầu tính phí.',
+                  ),
+                TextButton.icon(
+                  key: ValueKey('login-account-${id.name}'),
+                  onPressed: () {
+                    _key.clear();
+                    _code.clear();
+                    setState(() => _apiKey = false);
+                    unawaited(flow.start());
+                  },
+                  icon: const Icon(Icons.person_outline),
+                  label: Text(
+                    state.canContinue
+                        ? 'Đăng nhập lại bằng tài khoản'
+                        : 'Tài khoản (khuyến nghị)',
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => setState(() => _apiKey = !_apiKey),
+                  child: const Text('Dùng API key'),
+                ),
+                if (_apiKey) ...[
+                  TextField(
+                    key: ValueKey('login-key-${id.name}'),
+                    controller: _key,
+                    obscureText: true,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    decoration: InputDecoration(
+                      labelText: id == AgentBackendId.claude
+                          ? 'ANTHROPIC_API_KEY'
+                          : 'GEMINI_API_KEY',
+                    ),
+                    onSubmitted: (_) => _saveKey(),
+                  ),
+                  if (id == AgentBackendId.antigravity)
+                    const Text('Cấu hình modelProvider = gemini trên server.'),
+                  FilledButton(
+                    onPressed: _saveKey,
+                    child: const Text('Lưu key trên server'),
+                  ),
+                ],
+                if (state.phase == CliLoginPhase.failed)
+                  TextButton(
+                    onPressed: flow.check,
+                    child: const Text('Kiểm tra lại'),
+                  ),
+              ],
+              if (state.phase != CliLoginPhase.loggedIn &&
+                  state.phase != CliLoginPhase.skipped)
+                TextButton(
+                  key: ValueKey('login-skip-${id.name}'),
+                  onPressed: () {
+                    _code.clear();
+                    _key.clear();
+                    flow.skip();
+                  },
+                  child: const Text('Để sau'),
+                ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+}
+
+Future<void> _openBrowser(BuildContext context, Uri uri) async {
+  if (Platform.isIOS) {
+    IosBrowser.open(uri);
+    return;
+  }
+  final controller = WebViewController()
+    ..setJavaScriptMode(JavaScriptMode.unrestricted)
+    ..setNavigationDelegate(
+      NavigationDelegate(
+        onNavigationRequest: (request) {
+          final target = Uri.tryParse(request.url);
+          return target?.scheme == 'https'
+              ? NavigationDecision.navigate
+              : NavigationDecision.prevent;
+        },
+      ),
+    );
+  await controller.loadRequest(uri);
+  if (!context.mounted) return;
+  await Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (context) => Scaffold(
+        appBar: AppBar(
+          title: const Text('Trình duyệt đăng nhập'),
+          actions: [
+            IconButton(
+              tooltip: 'Sao chép liên kết cho Safari',
+              onPressed: () =>
+                  Clipboard.setData(ClipboardData(text: uri.toString())),
+              icon: const Icon(Icons.copy),
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: Column(
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(12),
+                child: Text(
+                  'Nếu nhà cung cấp yêu cầu Safari, sao chép liên kết ở trên và mở trong Safari. Quay lại app để dán mã.',
+                ),
+              ),
+              Expanded(child: WebViewWidget(controller: controller)),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}

@@ -16,6 +16,48 @@ private SQLite database for session metadata, message overlays and durable promp
 IDs, and temporary private MCP sockets/configuration. Logs contain lifecycle/error
 codes only. Prompt text, CLI stdout/stderr and auth output never enter logs.
 
+## Connection-screen login (task 029)
+
+The SSH-only `--auth-action status|login|save --auth-backend claude|antigravity
+--auth-binary /absolute/path` helpers do not expose an HTTP credential endpoint.
+`save` accepts a key through stdin only. Files are atomically replaced with mode
+600 under `~/.config/remote-cli/credentials/<backend>.json` (directory 700).
+Neither command lines nor responses contain keys. The app retains input only in
+memory and clears its fields after submission; PTY output is never logged.
+
+Claude account login uses `claude auth login` in a no-echo SSH PTY with
+`BROWSER=false`, followed by `claude auth status --json`. `setup-token` is not
+used: it prints a long-lived token without saving the normal CLI login.
+Reference: https://code.claude.com/docs/en/cli-reference
+
+Antigravity uses the first-run interactive `agy` session. Because its documented
+CLI has no machine-readable auth-status command, the helper reopens it without a
+prompt and only accepts an explicit authenticated identity banner. An unknown
+renderer remains unverified and offers retry/API key. This check never submits a
+model prompt. Reference: https://antigravity.google/docs/cli/reference/
+
+Antigravity API key login writes `GEMINI_API_KEY` into the private credential file
+and merges `modelProvider: "gemini"` into the native
+`~/.gemini/antigravity-cli/settings.json`, preserving other settings. Switching
+to account login clears that provider override and the saved API key. The future
+Antigravity adapter must use `BackendCredentials.environment("antigravity")`;
+the existing Claude adapter already loads `ANTHROPIC_API_KEY` this way and
+restarts idle children after credentials change. Configured API keys are not
+validated using a billable model call.
+
+The connection screen detects trusted HTTPS OAuth URLs across SSH packets,
+strips terminal control sequences, masks token/code-shaped strings, sends pasted
+codes with a carriage return, and checks server status before showing success.
+On iOS it opens the system browser (Safari with the default iOS browser setting)
+using public Foundation/UIKit APIs on the main thread, without a new dependency.
+Skipping lasts until SSH reconnect; server CLI settings offer login again.
+OpenCode retains its existing provider OAuth/API-key onboarding; no second
+`opencode auth` PTY flow is added.
+
+The task environment did not have `claude` or `agy` in either PATH or the login
+shell PATH. Command selection was checked against the official references above;
+OAuth with real accounts must still be smoke-tested on a server with those CLIs.
+
 Run `python3 -m unittest discover bridge/tests`. Real integration is opt-in:
 
 ```sh
