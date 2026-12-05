@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/backend_capabilities.dart';
+import '../../core/agents/multi_agent_client.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/opencode_client.dart';
@@ -21,6 +24,7 @@ import 'lane_state.dart';
 import 'lane_transition.dart';
 import 'reconnect_snapshot_diff.dart';
 import 'stale_lane_monitor.dart';
+import 'bridge_connection_provider.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -36,7 +40,9 @@ final laneClientProvider = Provider.family<OpencodeClient?, String>((
   client?.setDefaultSystemPrompt(
     () async => ref.mounted ? ref.read(progressPromptProvider.future) : null,
   );
-  return client;
+  final bridge = ref.watch(bridgeBackendsProvider(serverId)).asData?.value;
+  if (bridge == null || bridge.clients.isEmpty) return client;
+  return MultiAgentClient(opencode: client, backends: bridge.clients, bridge: bridge.connection.client);
 });
 
 final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
@@ -91,6 +97,7 @@ class LanesController extends Notifier<LaneState> {
   OpencodeClient? _client;
   SseClient? _sse;
   StreamSubscription<OpencodeEvent>? _subscription;
+  StreamSubscription<OpencodeEvent>? _bridgeSubscription;
   Future<void>? _refreshing;
   List<OpencodeEvent>? _buffer;
   bool _refreshAgain = false;
@@ -122,6 +129,7 @@ class LanesController extends Notifier<LaneState> {
       _generation++;
       _staleMonitor?.stop();
       unawaited(_subscription?.cancel());
+      unawaited(_bridgeSubscription?.cancel());
       unawaited(_sse?.close());
       unawaited(_events.close());
       unawaited(_transitions.close());
@@ -141,6 +149,8 @@ class LanesController extends Notifier<LaneState> {
     final generation = ++_generation;
     _staleMonitor?.stop();
     unawaited(_subscription?.cancel());
+    unawaited(_bridgeSubscription?.cancel());
+    _bridgeSubscription = null;
     unawaited(_sse?.close());
     _subscription = null;
     _sse = null;
@@ -161,11 +171,37 @@ class LanesController extends Notifier<LaneState> {
   bool _current(int generation) => ref.mounted && generation == _generation;
 
   Future<void> _start(OpencodeClient client, int generation) async {
+    if (client is MultiAgentClient) {
+      void disconnected() {
+        if (!_current(generation)) return;
+        _staleMonitor?.stop();
+        _events.add(OpencodeEvent(type: 'reconnecting', properties: const {}));
+        ref.read(connectionManagerProvider.notifier).reportSseFailure(serverId);
+      }
+      client.bridge.onTransportFailure = disconnected;
+      client.bridge.onReconnect = () {
+        if (!_current(generation)) return;
+        _events.add(OpencodeEvent(type: 'reconnected', properties: const {}));
+        if (_refreshing != null) { _refreshAgain = true; } else { unawaited(refresh()); }
+      };
+      client.bridge.onConnected = client.bridge.onReconnect;
+      _bridgeSubscription = client.events.listen((event) {
+        if (!_current(generation)) return;
+        _events.add(event);
+        _onEvent(event);
+      }, onError: (Object _) => disconnected());
+    }
     await refresh();
     if (!_current(generation)) return;
-    final sse = ref.read(sseClientFactoryProvider)(client.baseUrl)
-      ..headers.addAll(client.requestHeaders);
-    sse.endpoint = client.eventPath;
+    final opencode = client is MultiAgentClient ? client.opencode : client;
+    if (opencode == null) {
+      _staleMonitor ??= _createStaleMonitor();
+      _staleMonitor!.start();
+      return;
+    }
+    final sse = ref.read(sseClientFactoryProvider)(opencode.baseUrl)
+      ..headers.addAll(opencode.requestHeaders);
+    sse.endpoint = opencode.eventPath;
     sse.onTransportFailure = () {
       if (!_current(generation)) return;
       _staleMonitor?.stop();
@@ -210,6 +246,7 @@ class LanesController extends Notifier<LaneState> {
       enabled: () => _canAutoStopStaleLanes,
       thresholdMinutes: () => settings()?.staleLaneThresholdMinutes ?? 60,
       isExcluded: (lane) =>
+          !capabilitiesFor(_client, lane.id).interrupt ||
           state.childSessionIds.contains(lane.id) ||
           lane.archivedAt != null ||
           ephemeral.isEphemeral(lane.id, title: lane.title),
@@ -262,7 +299,9 @@ class LanesController extends Notifier<LaneState> {
     _transitions.add(
       LaneTransition(event: event, before: before, after: state),
     );
-    ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
+    if (backendForSession(event.sessionID ?? '') == AgentBackendId.opencode) {
+      ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
+    }
   }
 
   void handoffCompleted(LaneLink link) {
@@ -472,13 +511,17 @@ class LanesController extends Notifier<LaneState> {
     return snapshot;
   }
 
-  Future<OpencodeSession> createLane(String directory, {String? title}) async {
+  Future<OpencodeSession> createLane(String directory, {String? title, AgentBackendId backend = AgentBackendId.opencode}) async {
     final client = _client;
     final generation = _generation;
     if (client == null) throw StateError('Server chưa sẵn sàng.');
     OpencodeSession session;
     try {
-      session = await client.createSession(directory, title: title);
+      final selected = client is MultiAgentClient ? client.forBackend(backend) : client;
+      if (backend != AgentBackendId.opencode && client is! MultiAgentClient) {
+        throw StateError('CLI chưa sẵn sàng.');
+      }
+      session = await selected.createSession(directory, title: title);
     } catch (error) {
       ref.read(opencodeDiagnosticsProvider)(
         OpencodeDiagnostic(

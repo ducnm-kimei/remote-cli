@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
 
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
@@ -206,7 +207,7 @@ class FakeLanesController extends LanesController {
   Future<void> refresh() async => refreshCalls++;
 
   @override
-  Future<OpencodeSession> createLane(String directory, {String? title}) async {
+  Future<OpencodeSession> createLane(String directory, {String? title, AgentBackendId backend = AgentBackendId.opencode}) async {
     if (failCreate) throw StateError('Offline');
     creations.add((directory: directory, title: title));
     final session = OpencodeSession(

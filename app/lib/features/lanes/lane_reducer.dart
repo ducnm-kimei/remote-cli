@@ -124,7 +124,7 @@ LaneState laneSnapshot({
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         old?.updatedAt,
       ),
-      status: busy
+      status: statuses[session.id]?.type == 'error' ? LaneStatus.error : busy
           ? LaneStatus.busy
           : lastError != null
           ? LaneStatus.error

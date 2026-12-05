@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/outbox/outbox_controller.dart';
+import '../../core/agents/multi_agent_client.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
@@ -169,6 +170,7 @@ class ChatController extends Notifier<ChatState> {
   }
 
   void _setClient(OpencodeClient? client) {
+    client = sessionClient(client, key.sessionId);
     if (identical(_client, client)) return;
     _client = client;
     _generation++;

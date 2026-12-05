@@ -8,6 +8,9 @@ Future<SessionAction?> showSessionActions(
   required String detail,
   required bool pinned,
   required bool archived,
+  bool canRename = true,
+  bool canSummarize = true,
+  bool canDelete = true,
 }) => showCupertinoModalPopup<SessionAction>(
   context: context,
   builder: (context) => CupertinoActionSheet(
@@ -15,11 +18,11 @@ Future<SessionAction?> showSessionActions(
     message: Text(detail),
     actions: [
       for (final entry in <SessionAction, String>{
-        SessionAction.rename: 'Đổi tên',
+        if (canRename) SessionAction.rename: 'Đổi tên',
         SessionAction.pin: pinned ? 'Bỏ ghim' : 'Ghim lên đầu',
-        SessionAction.summarize: 'Tóm tắt & tiếp tục ở session mới',
+        if (canSummarize) SessionAction.summarize: 'Tóm tắt & tiếp tục ở session mới',
         SessionAction.archive: archived ? 'Bỏ lưu trữ' : 'Lưu trữ',
-        SessionAction.delete: 'Xoá session',
+        if (canDelete) SessionAction.delete: 'Xoá session',
       }.entries)
         CupertinoActionSheetAction(
           isDestructiveAction: entry.key == SessionAction.delete,
