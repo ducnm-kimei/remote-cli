@@ -267,7 +267,8 @@ def agy_login_status(binary, environment):
                 return True
             if re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)", plain, re.I):
                 return True
-            if auth_required(plain, "antigravity") or re.search(r"\bsign[ -]in\b|select.*auth.*method", plain, re.I):
+            if auth_required(plain, "antigravity") or re.search(
+                    r"\bsign[ -]in to continue\b|\b(?:select|choose) (?:an? |your )?auth(?:entication)? method\b", plain, re.I):
                 return False
         return None
     finally:
@@ -893,8 +894,10 @@ class AntigravityAdapter:
         return result
 
     def sessions(self):
-        links = dict((conversation, sid) for sid, conversation in self.bridge.db.execute(
-            "SELECT session,conversation FROM agy_sessions"))
+        with self.bridge.lock:
+            self.bridge.check_open()
+            links = dict((conversation, sid) for sid, conversation in self.bridge.db.execute(
+                "SELECT session,conversation FROM agy_sessions"))
         result = {}
         for row in self.list_native():
             native_id, directory = row.get("sessionId"), row.get("cwd")
@@ -908,7 +911,9 @@ class AntigravityAdapter:
         return result
 
     def conversation(self, sid):
-        row = self.bridge.db.execute("SELECT conversation FROM agy_sessions WHERE session=?", (sid,)).fetchone()
+        with self.bridge.lock:
+            self.bridge.check_open()
+            row = self.bridge.db.execute("SELECT conversation FROM agy_sessions WHERE session=?", (sid,)).fetchone()
         if row:
             return row[0]
         return sid[4:] if sid.startswith("agy:") and not sid.startswith("agy:bridge:") else None
@@ -916,11 +921,13 @@ class AntigravityAdapter:
     def link(self, sid, conversation):
         if not isinstance(conversation, str) or not conversation:
             return
-        existing = self.conversation(sid)
-        if existing and existing != conversation:
-            raise ValueError("Conversation changed")
-        self.bridge.db.execute("INSERT OR REPLACE INTO agy_sessions VALUES (?,?)", (sid, conversation))
-        self.bridge.db.commit()
+        with self.bridge.lock:
+            self.bridge.check_open()
+            existing = self.conversation(sid)
+            if existing and existing != conversation:
+                raise ValueError("Conversation changed")
+            self.bridge.db.execute("INSERT OR REPLACE INTO agy_sessions VALUES (?,?)", (sid, conversation))
+            self.bridge.db.commit()
 
     def history(self, session):
         self.profile()
@@ -939,7 +946,9 @@ class AntigravityAdapter:
             client.close()
 
     def managed(self, sid):
-        return self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is not None
+        with self.bridge.lock:
+            self.bridge.check_open()
+            return self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is not None
 
     def prepare(self, session):
         if not self.managed(session["id"]):
@@ -954,12 +963,14 @@ class AntigravityAdapter:
                 index = next((i for i, row in enumerate(rows) if row["id"] == before), 0)
                 rows = rows[:index]
             return rows[-limit:]
-        cursor = self.bridge.db.execute("SELECT rowid FROM messages WHERE session=? AND id=?", (sid, before)).fetchone() if before else None
-        if before and cursor is None:
-            return []
-        rows = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND rowid<? ORDER BY rowid DESC LIMIT ?",
-                                      (sid, cursor[0] if cursor else 9223372036854775807, limit))
-        return list(reversed([json.loads(row[0]) for row in rows]))
+        with self.bridge.lock:
+            self.bridge.check_open()
+            cursor = self.bridge.db.execute("SELECT rowid FROM messages WHERE session=? AND id=?", (sid, before)).fetchone() if before else None
+            if before and cursor is None:
+                return []
+            rows = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND rowid<? ORDER BY rowid DESC LIMIT ?",
+                                          (sid, cursor[0] if cursor else 9223372036854775807, limit))
+            return list(reversed([json.loads(row[0]) for row in rows]))
 
 
 class Bridge:
@@ -969,19 +980,26 @@ class Bridge:
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), check_same_thread=False)
+        self.closed = threading.Event()
+        # HTTP, CLI readers and the reaper share this connection. The same RLock
+        # guards execute, cursor consumption, commit and close, including callers
+        # outside HTTP. SQLite's timeout also bounds contention with other processes.
+        self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), timeout=10, check_same_thread=False)
         os.chmod(str(self.state / "bridge.sqlite3"), 0o600)
-        self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS prompts (session TEXT, id TEXT, digest TEXT, uuid TEXT,
-                PRIMARY KEY(session,id));
-            CREATE TABLE IF NOT EXISTS messages (session TEXT, id TEXT, value TEXT,
-                PRIMARY KEY(session,id));
-            CREATE TABLE IF NOT EXISTS auth_rejections (session TEXT, id TEXT, uuid TEXT,
-                PRIMARY KEY(session,uuid));
-            CREATE TABLE IF NOT EXISTS agy_sessions (session TEXT PRIMARY KEY, conversation TEXT NOT NULL);
-        """)
-        self.db.commit()
+        with self.lock:
+            self.db.execute("PRAGMA busy_timeout=10000")
+            self.db.execute("PRAGMA journal_mode=WAL").fetchone()
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS prompts (session TEXT, id TEXT, digest TEXT, uuid TEXT,
+                    PRIMARY KEY(session,id));
+                CREATE TABLE IF NOT EXISTS messages (session TEXT, id TEXT, value TEXT,
+                    PRIMARY KEY(session,id));
+                CREATE TABLE IF NOT EXISTS auth_rejections (session TEXT, id TEXT, uuid TEXT,
+                    PRIMARY KEY(session,uuid));
+                CREATE TABLE IF NOT EXISTS agy_sessions (session TEXT PRIMARY KEY, conversation TEXT NOT NULL);
+            """)
+            self.db.commit()
         self.files = ClaudeFiles(projects or Path.home() / ".claude/projects")
         self.credentials = BackendCredentials(self.state / "credentials" if state is not None else None)
         self.auth_signature = None
@@ -996,7 +1014,6 @@ class Bridge:
         self.always = set()
         self.idle_seconds, self.permission_seconds = idle_seconds, permission_seconds
         self.heartbeat_seconds = heartbeat_seconds
-        self.closed = threading.Event()
         self.runtime_dir = Path(tempfile.mkdtemp(prefix="m-", dir=str(self.state)))
         self.socket_path = str(self.runtime_dir / "s")
         self.mcp = PermissionServer(self.socket_path, self)
@@ -1006,6 +1023,11 @@ class Bridge:
         self.reaper = threading.Thread(target=self._reap, daemon=True)
         self.reaper.start()
         self.log.info("bridge.started version=%s", VERSION)
+
+    def check_open(self):
+        # Called under self.lock before touching the shared SQLite connection.
+        if self.closed.is_set():
+            raise ApiError(503, "bridge_closed", "Bridge đang đóng; hãy kết nối lại.")
 
     def info(self, check_auth=True):
         with self.lock:
@@ -1047,6 +1069,7 @@ class Bridge:
         if backend not in (None, "claude", "antigravity"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         with self.lock:
+            self.check_open()
             sessions = {sid: value[0] for sid, value in self.files.sessions().items()} if backend != "antigravity" else {}
             if backend != "claude":
                 sessions.update(self.agy.sessions())
@@ -1088,14 +1111,17 @@ class Bridge:
         if "model" in body:
             session["model"] = body["model"]
         with self.lock:
+            self.check_open()
             self.db.execute("INSERT INTO sessions VALUES (?,?)", (session["id"], encode(session)))
             self.db.commit()
             self.bus.emit("session.created", session["id"], session, backend)
         return session
 
     def store_message(self, sid, message):
-        self.db.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?)", (sid, message["id"], encode(message)))
-        self.db.commit()
+        with self.lock:
+            self.check_open()
+            self.db.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?)", (sid, message["id"], encode(message)))
+            self.db.commit()
 
     def messages(self, sid, limit, before):
         with self.lock:
@@ -1328,10 +1354,10 @@ class Bridge:
                 runtime.stop()
 
     def close(self):
-        if self.closed.is_set():
-            return
-        self.closed.set()
         with self.lock:
+            if self.closed.is_set():
+                return
+            self.closed.set()
             for pending in list(self.pending.values()):
                 self._resolve(pending, "reject", "Bridge đang đóng.", cancelled=True)
             runtimes = list(self.runtimes.values())
@@ -1534,10 +1560,12 @@ class ClaudeProcess:
                 data["promptId"] = pending["id"]
                 # A rejected prompt never executed. Its existing outbox ID can
                 # safely be retried after login, including after daemon restart.
-                native = self.bridge.db.execute("SELECT uuid FROM prompts WHERE session=? AND id=?", (self.sid, pending["id"])).fetchone()
-                self.bridge.db.execute("INSERT OR REPLACE INTO auth_rejections VALUES (?,?,?)", (self.sid, pending["id"], native[0]))
-                self.bridge.db.execute("DELETE FROM messages WHERE session=? AND id=?", (self.sid, pending["id"]))
-                self.bridge.db.commit()
+                with self.bridge.lock:
+                    self.bridge.check_open()
+                    native = self.bridge.db.execute("SELECT uuid FROM prompts WHERE session=? AND id=?", (self.sid, pending["id"])).fetchone()
+                    self.bridge.db.execute("INSERT OR REPLACE INTO auth_rejections VALUES (?,?,?)", (self.sid, pending["id"], native[0]))
+                    self.bridge.db.execute("DELETE FROM messages WHERE session=? AND id=?", (self.sid, pending["id"]))
+                    self.bridge.db.commit()
                 self.pending_user = None
             self.bridge.info_cache = None
             self.bridge.agy.auth_at = None
@@ -1627,7 +1655,9 @@ class AntigravityACPProcess(ClaudeProcess):
         self.turn_done = threading.Event()
         self.turn_done.set()
         self.native = bridge.agy.conversation(self.sid)
-        prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
+        with bridge.lock:
+            bridge.check_open()
+            prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
         if prior and not self.native:
             raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
         self.client = AgyACP(bridge.agy, session["directory"], interactive=True)
@@ -1777,7 +1807,9 @@ class AntigravityProcess(ClaudeProcess):
         self.directory = session["directory"]
         self.reusable = bridge.agy.capabilities["stream"]
         conversation = bridge.agy.conversation(self.sid)
-        prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
+        with bridge.lock:
+            bridge.check_open()
+            prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
         if prior and not conversation:
             raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
         if conversation and not bridge.agy.capabilities["resume"]:

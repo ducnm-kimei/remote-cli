@@ -60,7 +60,14 @@ class LoginStatusTest(unittest.TestCase):
         self.assertIsNone(self.probe_output("Unfamiliar renderer"))
         self.assertFalse(self.probe_output("https://accounts.google.com/o/oauth2/auth?state=fixture"))
         self.assertFalse(self.probe_output("Sign in to continue"))
+        self.assertFalse(self.probe_output("Select authentication method"))
+        self.assertFalse(self.probe_output("Choose an auth method"))
         self.assertTrue(self.probe_output("Signed in as fixture"))
+
+    def test_account_switch_menu_is_not_evidence_of_logged_out(self):
+        self.assertIsNone(self.probe_output("Sign in with another account"))
+        self.assertIsNone(self.probe_output("Sign-in settings"))
+        self.assertTrue(self.probe_output("Signed in as fixture\nSign in with another account"))
 
     def test_claude_status_uses_twenty_seconds_and_accepts_configured_providers(self):
         for value, expected in (

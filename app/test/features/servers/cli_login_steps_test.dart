@@ -22,6 +22,80 @@ import '../../core/agents/cli_login_test.dart'
 import '../../core/agents/cli_login_test.dart' as login_test;
 
 void main() {
+  testWidgets(
+    'backendId filters unknown status and retry to the selected CLI after rebase',
+    (tester) async {
+      final ssh = LoginSsh()..loggedIn = null;
+      final manager = FakeConnectionManager({
+        'server': const ServerConnection(
+          status: ConnectionStatus.ready,
+          enabledBackends: {AgentBackendId.claude, AgentBackendId.antigravity},
+          backends: {
+            AgentBackendId.claude: AgentBackendState(
+              availability: AgentAvailability.ready,
+              binary: '/remote/claude',
+            ),
+            AgentBackendId.antigravity: AgentBackendState(
+              availability: AgentAvailability.ready,
+              binary: '/remote/agy',
+            ),
+          },
+        ),
+      })..sshConnections['server'] = ssh;
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(FakeSecureStore()),
+          connectionManagerProvider.overrideWith(() => manager),
+          cliLoginServiceProvider.overrideWithValue(
+            (connection) => CliLoginService(
+              connection,
+              loadScript: () async => '# fixture',
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: CliLoginSteps(
+                serverId: 'server',
+                backendId: AgentBackendId.claude,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(container.read(cliAuthProvider('server')), hasLength(2));
+      expect(
+        find.byKey(const ValueKey('cli-login-status-claude')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('login-flow-antigravity')),
+        findsNothing,
+      );
+      expect(find.text('Kiểm tra lại'), findsOneWidget);
+      ssh.loggedIn = false;
+      await tester.tap(find.text('Kiểm tra lại'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('cli-login-claude')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('login-flow-antigravity')),
+        findsNothing,
+      );
+      expect(
+        container
+            .read(cliAuthProvider('server'))[AgentBackendId.antigravity]!
+            .phase,
+        CliLoginPhase.unknown,
+      );
+    },
+  );
+
   for (final statusError in [false, true]) {
     testWidgets(
       'unknown Claude status leaves Open Chat enabled; exception=$statusError',

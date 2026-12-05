@@ -262,17 +262,27 @@ class AntigravityTest(unittest.TestCase):
 
     def test_interrupt_busy_and_resume_after_process_dies(self):
         sid = self.create()
-        self.prompt(sid, "wait")
-        wait_for(lambda: (self.work / "agy-prompts.jsonl").exists())
+        self.assertEqual(self.prompt(sid, "wait")[0], 202)
+
+        def waiting_for_cancel():
+            with self.bridge.lock:
+                runtime = self.bridge.runtimes.get(sid)
+                return runtime if (runtime and runtime.status == "busy" and
+                                   runtime.current is not None and runtime.tools) else None
+
+        runtime = wait_for(waiting_for_cancel, timeout=15)
         native = self.bridge.agy.conversation(sid)
         self.assertIsNotNone(native)
         self.assertEqual(self.prompt(sid)[0], 409)
         self.assertEqual(self.request("POST", "/sessions/" + sid + "/interrupt")[0], 200)
+        wait_for(lambda: runtime.process.poll() is not None and
+                 not runtime.worker.is_alive() and not runtime.reader.is_alive(), timeout=15)
         self.assertEqual((self.work / "agy-cancelled").read_text(), native)
         self.assertFalse((self.work / "agy-interrupted").exists())
         self.assertEqual(self.request("GET", "/sessions?backend=antigravity")[1][0]["status"], "idle")
-        self.prompt(sid)
+        self.assertEqual(self.prompt(sid)[0], 202)
         self.idle(sid)
+        self.assertIsNot(self.bridge.runtimes[sid].process, runtime.process)
         self.assertEqual(self.rows("agy-prompts.jsonl")[-1]["conversation_id"], native)
 
     def test_soft_denied_tools_do_not_offer_interactive_permissions(self):

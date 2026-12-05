@@ -203,6 +203,17 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 
 ### Trạng thái đăng nhập và phục hồi auth (task 034, 2026-12-05)
 
+- SQLite của bridge dùng WAL, `connect(timeout=10)` và `busy_timeout=10000`.
+  Kết nối chia sẻ giữa HTTP/CLI/reaper dùng `check_same_thread=False`; cùng một
+  `RLock` bao quanh execute, đọc hết cursor, commit và close, kể cả helper được
+  gọi trực tiếp ngoài HTTP. Lời gọi đến sau khi bridge đóng bị từ chối trước khi
+  chạm SQLite. Test hồi quy gồm HTTP và worker đồng thời, writer bên ngoài giữ
+  transaction, và shutdown; test interrupt chờ tool đã chạy và các thread đã dừng.
+- Banner/menu “Sign in with another account” tự nó giữ kết quả `unknown`.
+  Chỉ URL OAuth hoặc yêu cầu xác thực rõ ràng (“Sign in to continue”, chọn
+  phương thức xác thực) mới xác nhận `loggedOut`. `backendId` của luồng tạo
+  session 033 tiếp tục lọc đúng CLI cùng các hành động Kiểm tra lại/Đăng nhập.
+
 | Kết quả kiểm tra | Màn kết nối | Chat / session |
 |---|---|---|
 | `loggedIn` | Dấu ✓, không mở card đăng nhập | Dùng bình thường |
