@@ -82,6 +82,6 @@ class ServerProfile {
                 .whereType<AgentBackendId>(),
           )
         : const {AgentBackendId.opencode},
-    hasSelectedBackends: json['hasSelectedBackends'] as bool? ?? true,
+    hasSelectedBackends: json['hasSelectedBackends'] as bool? ?? false,
   );
 }

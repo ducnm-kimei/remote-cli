@@ -52,6 +52,20 @@ void main() {
     expect(restored.toJson(), profile.toJson());
   });
 
+  test('legacy profiles ask for CLI selection and retain enabled backends', () {
+    final json = testServer().toJson()..remove('hasSelectedBackends');
+    final restored = ServerProfile.fromJson(json);
+
+    expect(restored.hasSelectedBackends, isFalse);
+    expect(restored.enabledBackends, {AgentBackendId.opencode});
+  });
+
+  test('explicit CLI selection state is preserved', () {
+    final json = testServer().toJson()..['hasSelectedBackends'] = true;
+
+    expect(ServerProfile.fromJson(json).hasSelectedBackends, isTrue);
+  });
+
   test('CLI choice survives JSON, TOFU and unknown future backend IDs', () {
     final selected = testServer().withBackends({
       AgentBackendId.claude,
