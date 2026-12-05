@@ -16,3 +16,7 @@ app/android/local.properties
 .idea/
 # node
 node_modules/
+
+# bridge test temp dirs (tests create them inside bridge/)
+/bridge/*/
+!/bridge/tests/
