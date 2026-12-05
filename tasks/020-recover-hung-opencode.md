@@ -24,3 +24,12 @@ App báo lỗi ở bước "Mở tunnel và kiểm tra health" với server HP (
 
 ## Tiêu chí nghiệm thu
 1. `scripts/verify.sh` xanh. 2. `flutter build ios --simulator --debug` thành công. 3. Smoke thật `tool/ssh_smoke.dart` vẫn OK.
+
+## 4. không để kết nối treo chồng chất (BẮT BUỘC)
+Khi opencode HP bị treo có **42 kết nối xếp hàng** trên 127.0.0.1:4096 (`ss` Recv-Q=42). Nhiều khả năng một phần do app: mỗi lượt kết nối/reconnect mở thêm request (health, SSE /global/event, snapshot) qua tunnel mà không đóng request cũ khi thất bại/timeout. Yêu cầu:
+1. **Mọi HTTP request qua tunnel có timeout** (connect + toàn bộ; SSE: timeout kết nối ban đầu và watchdog không có dữ liệu/heartbeat) và **luôn đóng** (HttpClientRequest.abort / client.close(force: true)) khi timeout, lỗi, hủy, hay khi lượt kết nối bị thay thế.
+2. **Một server = tối đa một SSE stream đang mở** và tối đa **một** health check đang bay; health/reconnect mới phải hủy cái cũ trước.
+3. Khi reconnect hoặc ngắt kết nối: đóng toàn bộ request đang mở, đóng local forwarder (tunnel) cũ và các SSH channel `direct-tcpip` của nó trước khi mở tunnel mới; không để channel mồ côi.
+4. Backoff reconnect (task 007) không mở request mới khi request trước còn chờ.
+5. Test (fake server không bao giờ trả lời): sau N lần reconnect/health timeout, số kết nối/channel đang mở tới fake = **≤ 1 SSE + ≤ 1 health**, không tăng theo N. Test tunnel: đóng forwarder → mọi channel đã đóng.
+6. Smoke thật vẫn OK; thêm vào báo cáo số channel mở tối đa quan sát được trong một lượt kết nối.
