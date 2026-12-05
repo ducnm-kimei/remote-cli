@@ -1,7 +1,7 @@
 import 'models.dart';
 
 const maxChatImageCount = 5;
-const maxChatImageBytes = 10 * 1024 * 1024;
+const maxChatImageBytes = 20 * 1024 * 1024;
 const maxChatImageTotalBytes = 30 * 1024 * 1024;
 
 class ChatImageAttachment {
@@ -240,7 +240,14 @@ class ChatPart {
   );
 }
 
-enum MessageDelivery { confirmed, sending, uploading, accepted, failed, uncertain }
+enum MessageDelivery {
+  confirmed,
+  sending,
+  uploading,
+  accepted,
+  failed,
+  uncertain,
+}
 
 class ChatMessage {
   ChatMessage({

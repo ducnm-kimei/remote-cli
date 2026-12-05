@@ -1,17 +1,22 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/core/storage/chat_image_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_controls.dart';
 import 'package:remote_cli/features/chat/chat_image_picker.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
+import 'package:remote_cli/features/chat/message_view.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
@@ -39,13 +44,63 @@ class _Picker implements ChatImagePicker {
   }
 }
 
+class _MemoryXFile extends XFile {
+  _MemoryXFile(
+    List<int> bytes, {
+    required String name,
+    required String mimeType,
+  }) : _bytes = Uint8List.fromList(bytes),
+       super.fromData(
+         Uint8List.fromList(bytes),
+         name: name,
+         length: bytes.length,
+         mimeType: mimeType,
+       );
+
+  final Uint8List _bytes;
+
+  @override
+  Future<int> length() async => _bytes.length;
+
+  @override
+  Future<Uint8List> readAsBytes() async => Uint8List.fromList(_bytes);
+}
+
+class _TestChatImageStore extends ChatImageStore {
+  _TestChatImageStore(this.supportDirectory)
+    : super(applicationSupportDirectory: () async => supportDirectory);
+
+  final Directory supportDirectory;
+  int nextFile = 0;
+
+  @override
+  Future<String> persist(List<int> bytes, {required String filename}) async {
+    final directory = Directory('${supportDirectory.path}/chat-images')
+      ..createSync(recursive: true);
+    final extension = filename.contains('.')
+        ? '.${filename.split('.').last}'
+        : '';
+    final file = File('${directory.path}/test-${nextFile++}$extension')
+      ..writeAsBytesSync(bytes);
+    return file.path;
+  }
+
+  @override
+  Future<void> delete(String path) async {
+    final file = File(path);
+    if (file.existsSync()) file.deleteSync();
+  }
+}
+
 void main() {
   late ProviderContainer container;
   late FakeChatClient client;
   late FakeLanesController lanes;
   late _Picker picker;
+  late Directory imageSupport;
 
-  setUp(() {
+  setUp(() async {
+    imageSupport = Directory.systemTemp.createTempSync('remote-cli-images-');
     client = FakeChatClient();
     lanes = FakeLanesController(
       'server',
@@ -59,9 +114,15 @@ void main() {
         laneClientProvider('server').overrideWithValue(client),
         lanesControllerProvider('server').overrideWith(() => lanes),
         chatImagePickerProvider.overrideWithValue(picker),
+        chatImageStoreProvider.overrideWithValue(
+          _TestChatImageStore(imageSupport),
+        ),
       ],
     );
-    addTearDown(container.dispose);
+    addTearDown(() async {
+      container.dispose();
+      await imageSupport.delete(recursive: true);
+    });
   });
 
   Future<void> showChat(WidgetTester tester, {Lane? lane}) async {
@@ -87,9 +148,29 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('cancelling the image picker preserves the draft', (tester) async {
+  Future<void> finishPick(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 500));
+  }
+
+  Future<void> chooseAction(WidgetTester tester, String label) async {
+    final action = tester.widget<CupertinoActionSheetAction>(
+      find.ancestor(
+        of: find.text(label),
+        matching: find.byType(CupertinoActionSheetAction),
+      ),
+    );
+    action.onPressed();
+    await finishPick(tester);
+  }
+
+  testWidgets('cancelling the image picker preserves the draft', (
+    tester,
+  ) async {
     await showChat(tester);
-    await tester.enterText(find.byKey(const ValueKey('chat-input')), 'Bản nháp');
+    await tester.enterText(
+      find.byKey(const ValueKey('chat-input')),
+      'Bản nháp',
+    );
     await tester.pump();
     await openPicker(tester);
     await tester.tap(find.text('Huỷ'));
@@ -97,12 +178,12 @@ void main() {
 
     expect(picker.galleryCalls, 0);
     expect(picker.cameraCalls, 0);
+    expect(container.read(chatPreferencesProvider(chatKey)).draft, 'Bản nháp');
     expect(
-      container.read(chatPreferencesProvider(chatKey)).draft,
-      'Bản nháp',
-    );
-    expect(
-      tester.widget<TextField>(find.byKey(const ValueKey('chat-input'))).controller!.text,
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('chat-input')))
+          .controller!
+          .text,
       'Bản nháp',
     );
   });
@@ -111,23 +192,16 @@ void main() {
     tester,
   ) async {
     picker.gallery = [
-      XFile.fromData(
-        Uint8List.fromList([137, 80, 78, 71]),
+      _MemoryXFile(
+        [137, 80, 78, 71],
         name: 'screenshot.png',
-        length: 4,
         mimeType: 'image/png',
       ),
-      XFile.fromData(
-        Uint8List.fromList([255, 216, 255]),
-        name: 'camera.jpg',
-        length: 3,
-        mimeType: 'image/jpeg',
-      ),
+      _MemoryXFile([255, 216, 255], name: 'camera.jpg', mimeType: 'image/jpeg'),
     ];
     await showChat(tester);
     await openPicker(tester);
-    await tester.tap(find.text('Chọn từ thư viện ảnh'));
-    await tester.pumpAndSettle();
+    await chooseAction(tester, 'Chọn từ thư viện ảnh');
 
     expect(picker.galleryCalls, 1);
     expect(
@@ -144,6 +218,13 @@ void main() {
       container.read(chatPreferencesProvider(chatKey)).attachments,
       hasLength(2),
     );
+    final durablePath = container
+        .read(chatPreferencesProvider(chatKey))
+        .attachments
+        .first
+        .localPath;
+    expect(durablePath, startsWith('${imageSupport.path}/chat-images/'));
+    expect(File(durablePath).readAsBytesSync(), [137, 80, 78, 71]);
     await tester.tap(find.byKey(const ValueKey('remove-image-0')));
     await tester.pump();
     expect(
@@ -157,50 +238,81 @@ void main() {
     expect(find.byKey(const ValueKey('remove-image-0')), findsOneWidget);
   });
 
-  testWidgets('camera capture adds a preview and non-image backends explain the disabled control', (
+  testWidgets(
+    'camera capture adds a preview and non-image backends explain the disabled control',
+    (tester) async {
+      picker.camera = _MemoryXFile(
+        [255, 216, 255],
+        name: 'capture.jpg',
+        mimeType: 'image/jpeg',
+      );
+      await showChat(tester);
+      await openPicker(tester);
+      await chooseAction(tester, 'Chụp ảnh');
+      expect(picker.cameraCalls, 1);
+      expect(
+        container
+            .read(chatPreferencesProvider(chatKey))
+            .attachments
+            .single
+            .filename,
+        endsWith('.jpg'),
+      );
+
+      final claudeLane = Lane(
+        id: 'claude:session',
+        backend: AgentBackendId.claude,
+        title: 'Claude',
+        directory: '/project',
+        projectId: 'p',
+        updatedAt: chatLane.updatedAt,
+      );
+      lanes = FakeLanesController(
+        'server',
+        LaneState(lanes: {claudeLane.id: claudeLane}),
+      );
+      await showChat(tester, lane: claudeLane);
+      final attach = tester.widget<ChatComposerButton>(
+        find.byKey(const ValueKey('chat-attach-image')),
+      );
+      expect(attach.onPressed, isNull);
+      expect(
+        find.byTooltip('Backend này chưa hỗ trợ nhận ảnh'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets('chat history labels image attachments and upload status', (
     tester,
   ) async {
-    picker.camera = XFile.fromData(
-      Uint8List.fromList([255, 216, 255]),
-      name: 'capture.jpg',
-      length: 3,
-      mimeType: 'image/jpeg',
+    final message = ChatMessage(
+      info: MessageInfo(
+        id: 'image-message',
+        sessionId: chatKey.sessionId,
+        role: 'user',
+      ),
+      parts: [
+        ChatPart({
+          'id': 'image-part',
+          'type': 'file',
+          'filename': 'screenshot.png',
+          'mime': 'image/png',
+        }),
+      ],
+      delivery: MessageDelivery.uploading,
     );
-    await showChat(tester);
-    await openPicker(tester);
-    await tester.tap(find.text('Chụp ảnh'));
-    await tester.pumpAndSettle();
-    expect(picker.cameraCalls, 1);
-    expect(
-      container
-          .read(chatPreferencesProvider(chatKey))
-          .attachments
-          .single
-          .filename,
-      endsWith('.jpg'),
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CupertinoTheme(
+          data: const CupertinoThemeData(),
+          child: Scaffold(body: MessageView(message: message, busy: false)),
+        ),
+      ),
     );
 
-    final claudeLane = Lane(
-      id: 'claude:session',
-      backend: AgentBackendId.claude,
-      title: 'Claude',
-      directory: '/project',
-      projectId: 'p',
-      updatedAt: chatLane.updatedAt,
-    );
-    lanes = FakeLanesController(
-      'server',
-      LaneState(lanes: {claudeLane.id: claudeLane}),
-    );
-    await showChat(tester, lane: claudeLane);
-    final attach = tester.widget<ChatComposerButton>(
-      find.byKey(const ValueKey('chat-attach-image')),
-    );
-    expect(attach.onPressed, isNull);
-    expect(
-      find.byTooltip('Backend này chưa hỗ trợ nhận ảnh'),
-      findsOneWidget,
-    );
+    expect(find.text('screenshot.png'), findsOneWidget);
+    expect(find.text('Đang tải ảnh lên…'), findsOneWidget);
   });
 }
 

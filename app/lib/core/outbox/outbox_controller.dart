@@ -15,6 +15,7 @@ import '../opencode/opencode_diagnostics.dart';
 import '../opencode/opencode_event.dart';
 import '../opencode/request_failure.dart';
 import '../ssh/ssh_connector.dart';
+import '../storage/chat_image_store.dart';
 import '../storage/outbox_store.dart';
 import 'outbox_item.dart';
 
@@ -140,9 +141,11 @@ class OutboxController extends Notifier<OutboxState> {
       throw ArgumentError('Tin nhắn trống.');
     }
     if (attachments.length > maxChatImageCount ||
-        attachments.any((attachment) =>
-            attachment.sizeBytes <= 0 ||
-            attachment.sizeBytes > maxChatImageBytes) ||
+        attachments.any(
+          (attachment) =>
+              attachment.sizeBytes <= 0 ||
+              attachment.sizeBytes > maxChatImageBytes,
+        ) ||
         attachments.fold<int>(0, (size, image) => size + image.sizeBytes) >
             maxChatImageTotalBytes) {
       throw ArgumentError('Ảnh vượt quá giới hạn gửi.');
@@ -319,6 +322,7 @@ class OutboxController extends Notifier<OutboxState> {
         continue;
       }
       confirmed.add(message.copyWith(delivery: MessageDelivery.confirmed));
+      unawaited(_deleteLocalAttachments(pending.attachments));
       _log(pending, 'confirmed', from: pending.status);
       _durable.remove(pending.messageId);
       _reconcile.remove(pending.messageId);
@@ -517,7 +521,9 @@ class OutboxController extends Notifier<OutboxState> {
         return false;
       }
       final current = item(id)!;
-      _put(current.copyWith(status: OutboxStatus.failed, lastError: error.message));
+      _put(
+        current.copyWith(status: OutboxStatus.failed, lastError: error.message),
+      );
       await _persist();
       return false;
     } catch (error) {
@@ -540,9 +546,7 @@ class OutboxController extends Notifier<OutboxState> {
   }
 
   Future<OutboxItem> _uploadAttachments(OutboxItem pending) async {
-    final ssh = ref
-        .read(connectionManagerProvider.notifier)
-        .sshFor(serverId);
+    final ssh = ref.read(connectionManagerProvider.notifier).sshFor(serverId);
     if (ssh == null) {
       throw const _ImageUploadFailure(
         'Chưa có kết nối SSH để tải ảnh lên. Hãy kết nối lại rồi thử gửi.',
@@ -557,11 +561,11 @@ class OutboxController extends Notifier<OutboxState> {
       for (final (index, image) in pending.attachments.indexed) {
         var remotePath = image.remotePath;
         final safeName = _safeFileName(image.filename);
-        remotePath ??= '$root/${_safeComponent(pending.messageId)}_${index}_$safeName';
+        remotePath ??=
+            '$root/${_safeComponent(pending.messageId)}_${index}_$safeName';
         if (!remotePath.startsWith('$root/')) {
           throw const _ImageUploadFailure('Đường dẫn ảnh không hợp lệ.');
         }
-        if (await sftp.exists(remotePath)) continue;
         if (!await sftp.exists(remotePath)) {
           final localFile = File(image.localPath);
           if (!await localFile.exists()) {
@@ -572,7 +576,7 @@ class OutboxController extends Notifier<OutboxState> {
           final bytes = await localFile.readAsBytes();
           if (bytes.isEmpty || bytes.length > maxChatImageBytes) {
             throw const _ImageUploadFailure(
-              'Ảnh phải có dung lượng tối đa 10 MB.',
+              'Ảnh phải có dung lượng tối đa 20 MB.',
             );
           }
           final temporary = '$remotePath.uploading';
@@ -580,10 +584,14 @@ class OutboxController extends Notifier<OutboxState> {
           await sftp.rename(temporary, remotePath);
         }
         final attachments = [...current.attachments];
-        attachments[index] = image.copyWith(remotePath: remotePath);
+        attachments[index] = image.remotePath == remotePath
+            ? image
+            : image.copyWith(remotePath: remotePath);
         current = current.copyWith(attachments: attachments);
-        _put(current);
-        await _persist();
+        if (image.remotePath != remotePath) {
+          _put(current);
+          await _persist();
+        }
       }
       return current;
     } on _ImageUploadFailure {
@@ -682,6 +690,7 @@ class OutboxController extends Notifier<OutboxState> {
     );
     try {
       await _persist();
+      await _deleteLocalAttachments(pending.attachments);
       _durable.remove(id);
       _reconcile.remove(id);
       _log(pending, event, from: pending.status);
@@ -690,6 +699,19 @@ class OutboxController extends Notifier<OutboxState> {
         state = state.copyWith(items: [...state.items, pending]);
       }
       rethrow;
+    }
+  }
+
+  Future<void> _deleteLocalAttachments(
+    List<ChatImageAttachment> attachments,
+  ) async {
+    final store = ref.read(chatImageStoreProvider);
+    for (final attachment in attachments) {
+      try {
+        await store.delete(attachment.localPath);
+      } catch (_) {
+        // Local cleanup must not change message delivery state.
+      }
     }
   }
 
@@ -736,7 +758,7 @@ class OutboxController extends Notifier<OutboxState> {
       event: event,
       serverId: serverId,
       sessionId: item.sessionId,
-      directory: item.directory,
+      directory: item.attachments.isEmpty ? item.directory : '',
       endpoint: failure?.endpoint ?? _endpoint,
       messageId: item.messageId,
       model: item.model,

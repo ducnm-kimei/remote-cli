@@ -95,6 +95,7 @@ class ChatController extends Notifier<ChatState> {
   Completer<void>? _olderPending;
   bool _refreshAgain = false;
   bool _historyInitialized = false;
+  bool _containsImagePrompt = false;
   int _historyLimit = 100;
   final _seenCursors = <String>{};
   final _failures = <String, OpencodeRequestFailure>{};
@@ -148,15 +149,24 @@ class ChatController extends Notifier<ChatState> {
         .read(lanesControllerProvider(key.serverId))
         .lanes[key.sessionId];
     final backend = AgentBackendId.parse(key.sessionId.split(':').first);
+    final outbox = ref.read(outboxControllerProvider(key.serverId));
+    _containsImagePrompt =
+        outbox.items.any(
+          (item) =>
+              item.sessionId == key.sessionId && item.attachments.isNotEmpty,
+        ) ||
+        outbox.confirmed.any(
+          (message) =>
+              message.info.sessionId == key.sessionId &&
+              message.parts.any((part) => part.type == 'file'),
+        );
     return ChatState(
       sessionId: key.sessionId,
       authRequired:
           backend != null &&
           backend != AgentBackendId.opencode &&
           ref.read(cliAuthProvider(key.serverId).notifier).needsLogin(backend),
-      messages: _outboxMessages(
-        ref.read(outboxControllerProvider(key.serverId)),
-      ),
+      messages: _outboxMessages(outbox),
       progressEntries: [
         for (final notice in lane?.staleNotices ?? const [])
           ProgressEntry(text: notice.text, at: notice.at),
@@ -174,6 +184,17 @@ class ChatController extends Notifier<ChatState> {
 
   void _mergeOutbox(OutboxState outbox) {
     if (!ref.mounted) return;
+    if (outbox.items.any(
+          (item) =>
+              item.sessionId == key.sessionId && item.attachments.isNotEmpty,
+        ) ||
+        outbox.confirmed.any(
+          (message) =>
+              message.info.sessionId == key.sessionId &&
+              message.parts.any((part) => part.type == 'file'),
+        )) {
+      _containsImagePrompt = true;
+    }
     final failure = outbox.items
         .where(
           (item) => item.sessionId == key.sessionId && item.lastError != null,
@@ -663,6 +684,11 @@ class ChatController extends Notifier<ChatState> {
       olderCursor: updateCursor ? page.nextCursor : null,
       clearOlderCursor: updateCursor && page.nextCursor == null,
     );
+    if (page.messages.any(
+      (message) => message.parts.any((part) => part.type == 'file'),
+    )) {
+      _containsImagePrompt = true;
+    }
     _historyInitialized = true;
     ref
         .read(outboxControllerProvider(key.serverId).notifier)
@@ -793,7 +819,7 @@ class ChatController extends Notifier<ChatState> {
       event: event,
       serverId: key.serverId,
       sessionId: key.sessionId,
-      directory: _directory,
+      directory: _containsImagePrompt ? '' : _directory,
       endpoint: endpoint,
       messageId: messageId,
       messageIds: messageIds,
@@ -820,6 +846,7 @@ class ChatController extends Notifier<ChatState> {
     if ((text.trim().isEmpty && attachments.isEmpty) || _directory.isEmpty) {
       return Future.value(false);
     }
+    if (attachments.isNotEmpty) _containsImagePrompt = true;
     final preferences = ref.read(chatPreferencesProvider(key));
     final drafts = ref.read(chatPreferencesProvider(key).notifier);
     final outbox = ref.read(outboxControllerProvider(key.serverId).notifier);

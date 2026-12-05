@@ -18,6 +18,7 @@ import '../../core/agents/cli_login.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
+import '../../core/storage/chat_image_store.dart';
 import '../../core/opencode/semver.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/shell/session_selection.dart';
@@ -220,39 +221,62 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         _showImageError('Có thể gửi tối đa $maxChatImageCount ảnh mỗi tin.');
         return;
       }
-      final additions = <ChatImageAttachment>[];
+      final additions =
+          <({XFile file, String filename, String mime, int size})>[];
       for (final image in picked) {
         final size = await image.length();
         final filename = imageFileName(image);
         final mime = imageMimeType(filename);
         if (mime == null) {
-          _showImageError('Định dạng ảnh chưa hỗ trợ. Hãy chọn JPEG, PNG, WebP hoặc GIF.');
+          _showImageError(
+            'Định dạng ảnh chưa hỗ trợ. Hãy chọn JPEG, PNG, WebP hoặc GIF.',
+          );
           return;
         }
         if (size <= 0 || size > maxChatImageBytes) {
-          _showImageError('Mỗi ảnh phải có dung lượng tối đa 10 MB.');
+          _showImageError('Mỗi ảnh phải có dung lượng tối đa 20 MB.');
           return;
         }
-        additions.add(
-          ChatImageAttachment(
-            localPath: image.path,
-            filename: filename,
-            mimeType: mime,
-            sizeBytes: size,
-          ),
-        );
+        additions.add((
+          file: image,
+          filename: filename,
+          mime: mime,
+          size: size,
+        ));
       }
       final total = [
         ...existing.map((image) => image.sizeBytes),
-        ...additions.map((image) => image.sizeBytes),
+        ...additions.map((image) => image.size),
       ].fold<int>(0, (sum, size) => sum + size);
       if (total > maxChatImageTotalBytes) {
         _showImageError('Tổng dung lượng ảnh trong một tin tối đa 30 MB.');
         return;
       }
+      final store = ref.read(chatImageStoreProvider);
+      final durable = <ChatImageAttachment>[];
+      try {
+        for (final image in additions) {
+          durable.add(
+            ChatImageAttachment(
+              localPath: await store.persist(
+                await image.file.readAsBytes(),
+                filename: image.filename,
+              ),
+              filename: image.filename,
+              mimeType: image.mime,
+              sizeBytes: image.size,
+            ),
+          );
+        }
+      } catch (_) {
+        for (final image in durable) {
+          await store.delete(image.localPath);
+        }
+        rethrow;
+      }
       ref.read(chatPreferencesProvider(_key).notifier).attachments([
         ...existing,
-        ...additions,
+        ...durable,
       ]);
       setState(() {});
     } catch (_) {
@@ -277,6 +301,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       for (final image in preferences.attachments)
         if (!identical(image, attachment)) image,
     ]);
+    unawaited(
+      ref
+          .read(chatImageStoreProvider)
+          .delete(attachment.localPath)
+          .catchError((Object _) {}),
+    );
     setState(() {});
   }
 
@@ -1081,24 +1111,28 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   separatorBuilder: (_, _) =>
                                       const SizedBox(width: 8),
                                   itemBuilder: (context, index) {
-                                    final image = preferences.attachments[index];
+                                    final image =
+                                        preferences.attachments[index];
                                     return SizedBox(
                                       width: 68,
                                       child: Stack(
                                         children: [
                                           Positioned.fill(
                                             child: ClipRRect(
-                                              borderRadius: BorderRadius.circular(9),
+                                              borderRadius:
+                                                  BorderRadius.circular(9),
                                               child: Image.file(
                                                 File(image.localPath),
                                                 fit: BoxFit.cover,
                                                 errorBuilder: (_, _, _) =>
                                                     Container(
                                                       color: IosColors.resolve(
-                                                        IosColors.groupedBackground,
+                                                        IosColors
+                                                            .groupedBackground,
                                                         context,
                                                       ),
-                                                      alignment: Alignment.center,
+                                                      alignment:
+                                                          Alignment.center,
                                                       child: const Icon(
                                                         Icons.image_outlined,
                                                       ),
@@ -1110,10 +1144,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             top: 0,
                                             right: 0,
                                             child: CupertinoButton(
-                                              key: ValueKey('remove-image-$index'),
+                                              key: ValueKey(
+                                                'remove-image-$index',
+                                              ),
                                               padding: EdgeInsets.zero,
                                               minimumSize: const Size(30, 30),
-                                              onPressed: () => _removeImage(image),
+                                              onPressed: () =>
+                                                  _removeImage(image),
                                               child: const Icon(
                                                 Icons.cancel,
                                                 size: 21,
@@ -1144,7 +1181,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       : 'Backend này chưa hỗ trợ nhận ảnh',
                                   icon: Icons.image_outlined,
                                   busy: _pickingImage,
-                                  onPressed: !capabilities.imageInput ||
+                                  onPressed:
+                                      !capabilities.imageInput ||
                                           transferring ||
                                           outgoing != null ||
                                           _pickingImage
@@ -1153,62 +1191,66 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 ),
                                 Expanded(
                                   child: TextField(
-                                key: const ValueKey('chat-input'),
-                                focusNode: _inputFocus,
-                                controller: _text,
-                                enabled:
-                                    capabilities.prompt &&
-                                    !transferring &&
-                                    outgoing == null,
-                                minLines: 1,
-                                maxLines: constraints.maxHeight < 400 ? 2 : 6,
-                                style: const TextStyle(fontSize: 16),
-                                decoration: InputDecoration(
-                                  hintText:
-                                      'Nhắn ${widget.lane.backend.label}…',
-                                  hintStyle: TextStyle(
-                                    color: IosColors.resolve(
-                                      IosColors.secondaryLabel,
-                                      context,
-                                    ),
-                                  ),
-                                  isDense: true,
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                    vertical: 11,
-                                  ),
-                                  filled: true,
-                                  fillColor: IosColors.resolve(
-                                    IosColors.cell,
-                                    context,
-                                  ),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(22),
-                                    borderSide: BorderSide(
-                                      color: IosColors.resolve(
-                                        IosColors.separator,
+                                    key: const ValueKey('chat-input'),
+                                    focusNode: _inputFocus,
+                                    controller: _text,
+                                    enabled:
+                                        capabilities.prompt &&
+                                        !transferring &&
+                                        outgoing == null,
+                                    minLines: 1,
+                                    maxLines: constraints.maxHeight < 400
+                                        ? 2
+                                        : 6,
+                                    style: const TextStyle(fontSize: 16),
+                                    decoration: InputDecoration(
+                                      hintText:
+                                          'Nhắn ${widget.lane.backend.label}…',
+                                      hintStyle: TextStyle(
+                                        color: IosColors.resolve(
+                                          IosColors.secondaryLabel,
+                                          context,
+                                        ),
+                                      ),
+                                      isDense: true,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                            horizontal: 14,
+                                            vertical: 11,
+                                          ),
+                                      filled: true,
+                                      fillColor: IosColors.resolve(
+                                        IosColors.cell,
                                         context,
                                       ),
-                                    ),
-                                  ),
-                                  enabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(22),
-                                    borderSide: BorderSide(
-                                      color: IosColors.resolve(
-                                        IosColors.separator,
-                                        context,
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(22),
+                                        borderSide: BorderSide(
+                                          color: IosColors.resolve(
+                                            IosColors.separator,
+                                            context,
+                                          ),
+                                        ),
+                                      ),
+                                      enabledBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(22),
+                                        borderSide: BorderSide(
+                                          color: IosColors.resolve(
+                                            IosColors.separator,
+                                            context,
+                                          ),
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                ),
-                                onChanged: (value) {
-                                  ref
-                                      .read(
-                                        chatPreferencesProvider(_key).notifier,
-                                      )
-                                      .draft(value);
-                                  setState(() {});
-                                },
+                                    onChanged: (value) {
+                                      ref
+                                          .read(
+                                            chatPreferencesProvider(_key)
+                                                .notifier,
+                                          )
+                                          .draft(value);
+                                      setState(() {});
+                                    },
                                   ),
                                 ),
                                 const SizedBox(width: 4),
@@ -1217,40 +1259,44 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     (_text.text.trim().isNotEmpty ||
                                         preferences.attachments.isNotEmpty))
                                   ChatComposerButton(
-                                key: const ValueKey('chat-send-busy'),
-                                label: 'Gửi tin nhắn',
-                                primary: true,
-                                onPressed: !transferring && outgoing == null
-                                    ? _send
-                                    : null,
-                                icon: Icons.arrow_upward_rounded,
+                                    key: const ValueKey('chat-send-busy'),
+                                    label: 'Gửi tin nhắn',
+                                    primary: true,
+                                    onPressed: !transferring && outgoing == null
+                                        ? _send
+                                        : null,
+                                    icon: Icons.arrow_upward_rounded,
                                   ),
                                 if (state.busy && capabilities.interrupt)
                                   ChatComposerButton(
-                                key: const ValueKey('chat-stop'),
-                                onPressed: !state.connected || state.stopping
-                                    ? null
-                                    : () =>
-                                          unawaited(_perform(_controller.stop)),
-                                busy: state.stopping,
-                                icon: Icons.stop_rounded,
-                                label: 'Dừng agent',
+                                    key: const ValueKey('chat-stop'),
+                                    onPressed:
+                                        !state.connected || state.stopping
+                                        ? null
+                                        : () => unawaited(
+                                            _perform(_controller.stop),
+                                          ),
+                                    busy: state.stopping,
+                                    icon: Icons.stop_rounded,
+                                    label: 'Dừng agent',
                                   )
                                 else
                                   ChatComposerButton(
-                                key: const ValueKey('chat-send'),
-                                onPressed:
-                                    capabilities.prompt &&
-                                        !state.busy &&
-                                        !transferring &&
-                                        outgoing == null &&
-                                        (_text.text.trim().isNotEmpty ||
-                                            preferences.attachments.isNotEmpty)
-                                    ? _send
-                                    : null,
-                                primary: true,
-                                icon: Icons.arrow_upward_rounded,
-                                label: 'Gửi tin nhắn',
+                                    key: const ValueKey('chat-send'),
+                                    onPressed:
+                                        capabilities.prompt &&
+                                            !state.busy &&
+                                            !transferring &&
+                                            outgoing == null &&
+                                            (_text.text.trim().isNotEmpty ||
+                                                preferences
+                                                    .attachments
+                                                    .isNotEmpty)
+                                        ? _send
+                                        : null,
+                                    primary: true,
+                                    icon: Icons.arrow_upward_rounded,
+                                    label: 'Gửi tin nhắn',
                                   ),
                               ],
                             ),

@@ -26,7 +26,7 @@ class OpencodeV2Client extends OpencodeClient {
   @override
   bool get supportsDefaultModelUpdate => false;
   @override
-  bool get supportsImageInput => false;
+  bool get supportsImageInput => true;
 
   @override
   OpencodeProtocol get protocol => OpencodeProtocol.v2;
@@ -285,8 +285,16 @@ class OpencodeV2Client extends OpencodeClient {
     bool noReply = false,
     List<ChatImageAttachment> attachments = const [],
   }) async {
-    if (attachments.isNotEmpty) {
-      throw UnsupportedError('opencode v2 chưa hỗ trợ nhận ảnh.');
+    if (attachments.length > maxChatImageCount ||
+        attachments.any(
+          (attachment) =>
+              !attachment.uploaded ||
+              attachment.sizeBytes <= 0 ||
+              attachment.sizeBytes > maxChatImageBytes,
+        ) ||
+        attachments.fold<int>(0, (size, image) => size + image.sizeBytes) >
+            maxChatImageTotalBytes) {
+      throw ArgumentError('Ảnh vượt quá giới hạn gửi cho opencode v2.');
     }
     // Allocate once, before any request, so every prompt has an app-owned ID.
     final id = messageId ?? newMessageId();
@@ -323,11 +331,30 @@ class OpencodeV2Client extends OpencodeClient {
         },
       );
     }
-    await request(
-      'POST',
-      '${_sessionPath(sessionId)}/prompt',
-      body: {'id': id, 'text': text, if (noReply) 'resume': false},
-    );
+    final Map<String, dynamic> body = {
+      'id': id,
+      'text': text,
+      if (attachments.isNotEmpty)
+        'files': [
+          for (final attachment in attachments)
+            {
+              'uri': Uri.file(attachment.remotePath!).toString(),
+              'name': _safeFileName(attachment.filename),
+            },
+        ],
+      if (noReply) 'resume': false,
+    };
+    if (utf8.encode(jsonEncode(body)).length > maxChatImageTotalBytes) {
+      throw ArgumentError('Nội dung gửi vượt quá giới hạn API opencode v2.');
+    }
+    await request('POST', '${_sessionPath(sessionId)}/prompt', body: body);
+  }
+
+  String _safeFileName(String filename) {
+    final leaf = filename.split(RegExp(r'[/\\]')).last;
+    final cleaned = leaf.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final safe = cleaned.replaceAll(RegExp(r'^\.+'), '');
+    return safe.isEmpty ? 'image' : safe;
   }
 
   @override

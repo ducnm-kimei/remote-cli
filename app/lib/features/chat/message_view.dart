@@ -126,14 +126,11 @@ class MessageView extends StatelessWidget {
                       ],
                     ],
                   )
-                : Text(
-                    switch (message.delivery) {
-                      MessageDelivery.sending => 'Đang gửi…',
-                      MessageDelivery.uploading => 'Đang tải ảnh lên…',
-                      _ => 'Đã gửi',
-                    },
-                    style: TextStyle(fontSize: 12, color: bubbleText),
-                  ),
+                : Text(switch (message.delivery) {
+                    MessageDelivery.sending => 'Đang gửi…',
+                    MessageDelivery.uploading => 'Đang tải ảnh lên…',
+                    _ => 'Đã gửi',
+                  }, style: TextStyle(fontSize: 12, color: bubbleText)),
           ),
         if (user && message.delivery == MessageDelivery.uncertain)
           Text(

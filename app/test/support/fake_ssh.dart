@@ -135,7 +135,11 @@ class FakeRemoteSftp implements RemoteSftp {
   }
 
   @override
-  Future<void> writeBytes(String path, List<int> value, {int mode = 0x180}) async {
+  Future<void> writeBytes(
+    String path,
+    List<int> value, {
+    int mode = 0x180,
+  }) async {
     byteWrites.add(path);
     binaryFiles[path] = List.of(value);
     modes[path] = mode;

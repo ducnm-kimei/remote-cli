@@ -72,12 +72,12 @@ class OutboxItem {
     parts: [
       if (text.isNotEmpty)
         ChatPart({
-        'id': 'prt_$messageId',
-        'messageID': messageId,
-        'sessionID': sessionId,
-        'type': 'text',
-        'text': text,
-        '_optimistic': true,
+          'id': 'prt_$messageId',
+          'messageID': messageId,
+          'sessionID': sessionId,
+          'type': 'text',
+          'text': text,
+          '_optimistic': true,
         }),
       for (final (index, attachment) in attachments.indexed)
         ChatPart({

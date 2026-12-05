@@ -81,7 +81,8 @@ void main() {
         {
           'type': 'file',
           'mime': 'image/png',
-          'url': 'file:///project/.remotecli-attachments/session/image%20one.png',
+          'url':
+              'file:///project/.remotecli-attachments/session/image%20one.png',
           'filename': 'image.png',
         },
       ],

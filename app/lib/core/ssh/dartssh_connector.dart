@@ -406,7 +406,11 @@ class _DartRemoteSftp implements RemoteSftp {
   }
 
   @override
-  Future<void> writeBytes(String path, List<int> value, {int mode = 0x180}) async {
+  Future<void> writeBytes(
+    String path,
+    List<int> value, {
+    int mode = 0x180,
+  }) async {
     final file = await _client.open(
       path,
       mode:

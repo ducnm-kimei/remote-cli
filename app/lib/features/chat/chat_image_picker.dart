@@ -11,16 +11,14 @@ final chatImagePickerProvider = Provider<ChatImagePicker>(
 );
 
 class PlatformChatImagePicker implements ChatImagePicker {
-  PlatformChatImagePicker([ImagePicker? picker]) : _picker = picker ?? ImagePicker();
+  PlatformChatImagePicker([ImagePicker? picker])
+    : _picker = picker ?? ImagePicker();
 
   final ImagePicker _picker;
 
   @override
-  Future<List<XFile>> pickGallery() => _picker.pickMultiImage(
-    imageQuality: 85,
-    maxWidth: 2048,
-    maxHeight: 2048,
-  );
+  Future<List<XFile>> pickGallery() =>
+      _picker.pickMultiImage(imageQuality: 85, maxWidth: 2048, maxHeight: 2048);
 
   @override
   Future<XFile?> pickCamera() => _picker.pickImage(
