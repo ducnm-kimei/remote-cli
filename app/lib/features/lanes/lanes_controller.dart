@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/outbox/outbox_controller.dart';
 import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
@@ -56,10 +57,29 @@ final visibleLanesProvider = Provider.family<LaneState, String>((
 ) {
   final state = ref.watch(lanesControllerProvider(serverId));
   final registry = ref.watch(ephemeralSessionRegistryProvider(serverId));
+  final outbox = ref.watch(outboxControllerProvider(serverId));
+  Lane withOutbox(Lane lane) {
+    final label = outbox.label(lane.id);
+    return label == null
+        ? lane
+        : lane.copyWith(
+            // These rows prioritize permission/stale activity over `activity`.
+            title:
+                lane.needsAttention ||
+                    staleLaneLabel(lane, ref.read(staleLaneClockProvider)()) !=
+                        null
+                ? '${lane.title} · $label'
+                : null,
+            activity:
+                '$label${lane.activity == null ? '' : ' · ${lane.activity}'}',
+          );
+  }
+
   return state.copyWith(
     lanes: {
       for (final lane in state.lanes.values)
-        if (!registry.isEphemeral(lane.id, title: lane.title)) lane.id: lane,
+        if (!registry.isEphemeral(lane.id, title: lane.title))
+          lane.id: withOutbox(lane),
     },
   );
 });
@@ -108,7 +128,10 @@ class LanesController extends Notifier<LaneState> {
     });
     // Defer writes until the provider has finished building.
     scheduleMicrotask(() {
-      if (ref.mounted) _setClient(ref.read(laneClientProvider(serverId)));
+      if (ref.mounted) {
+        ref.read(outboxControllerProvider(serverId));
+        _setClient(ref.read(laneClientProvider(serverId)));
+      }
     });
     return LaneState();
   }
@@ -492,6 +515,23 @@ class LanesController extends Notifier<LaneState> {
       );
     }
     return session;
+  }
+
+  Future<void> queueFirstMessage(
+    OpencodeSession session,
+    String text, {
+    ChatModel? model,
+    String? agent,
+  }) async {
+    await ref
+        .read(outboxControllerProvider(serverId).notifier)
+        .enqueue(
+          sessionId: session.id,
+          directory: session.directory,
+          text: text,
+          model: model,
+          agent: agent,
+        );
   }
 
   Future<void> renameLane(Lane lane, String title) =>

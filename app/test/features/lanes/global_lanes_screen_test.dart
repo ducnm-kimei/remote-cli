@@ -11,6 +11,7 @@ import 'package:remote_cli/core/opencode/todo.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
@@ -142,6 +143,7 @@ void main() {
     streams = {};
     container = ProviderContainer(
       overrides: [
+        outboxTimerProvider.overrideWithValue((_, _) => _DormantTimer()),
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
         sseClientFactoryProvider.overrideWithValue((uri) {
@@ -764,10 +766,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(vps.creations, hasLength(1));
       expect(vps.prompts, hasLength(1));
-      expect(find.textContaining('Session đã tạo.'), findsOneWidget);
-      expect(find.text('Mở chat'), findsOneWidget);
-      await tester.tap(find.text('Mở chat'));
-      await tester.pumpAndSettle();
+      expect(find.byType(ChatScreen), findsOneWidget);
+      expect(
+        container.read(routerProvider).routeInformationProvider.value.uri.path,
+        '/chat/session/vps/ses_created',
+      );
       final key = (serverId: 'vps', sessionId: 'ses_created');
       final message = container
           .read(chatControllerProvider(key))
@@ -787,6 +790,39 @@ void main() {
         message.info.id,
         message.info.id,
       ]);
+    },
+  );
+
+  testWidgets(
+    'first prompt continues after leaving chat and shows its outbox label',
+    (tester) async {
+      await show(tester, location: '/chat?serverId=vps');
+      vps.promptGate = Completer<void>();
+      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('first-session-message')),
+        'Tiếp tục khi rời chat',
+      );
+      await tester.tap(find.text('Tạo'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatScreen), findsOneWidget);
+      final pending = container
+          .read(outboxControllerProvider('vps'))
+          .items
+          .single;
+      expect(pending.status, OutboxStatus.sending);
+      expect(vps.prompts.single['messageID'], pending.messageId);
+      container.read(routerProvider).go('/chat?serverId=vps');
+      await tester.pumpAndSettle();
+      expect(find.text('Đang gửi'), findsOneWidget);
+      vps.promptGate!.complete();
+      await tester.pumpAndSettle();
+      expect(
+        container.read(outboxControllerProvider('vps')).items.single.status,
+        OutboxStatus.accepted,
+      );
+      expect(vps.prompts, hasLength(1));
     },
   );
 

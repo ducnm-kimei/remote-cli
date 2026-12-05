@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_status_widgets.dart';
+import '../../core/outbox/outbox_controller.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/semver.dart';
 import '../chat/chat_screen.dart';
@@ -348,7 +349,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                             ),
                           ),
                           const SizedBox(height: 4),
-                          LaneBadges(lane: lane),
+                          LaneBadges(lane: lane, serverId: widget.serverId),
                           if (transferred(lane)) const Text('Đã chuyển ›'),
                           if (lane.lastError case final error?)
                             Text(
@@ -438,15 +439,26 @@ class _UpgradeBanner extends StatelessWidget {
 }
 
 class LaneBadges extends ConsumerWidget {
-  const LaneBadges({super.key, required this.lane});
+  const LaneBadges({super.key, required this.lane, this.serverId});
 
   final Lane lane;
+  final String? serverId;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) => Wrap(
     spacing: 8,
     runSpacing: 4,
     children: [
+      if (serverId != null)
+        if (ref.watch(outboxControllerProvider(serverId!)).label(lane.id)
+            case final label?)
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              color: label == 'Gửi lỗi' ? Colors.red : Colors.blue,
+            ),
+          ),
       if (lane.pendingPermission > 0)
         Text('⚠️ Chờ duyệt (${lane.pendingPermission})'),
       if (lane.pendingQuestion > 0)

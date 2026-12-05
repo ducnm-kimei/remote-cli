@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
@@ -18,6 +19,16 @@ import '../../support/fake_chat.dart';
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 import 'activity_fixture.dart';
+
+class _DormantTimer implements Timer {
+  bool _active = true;
+  @override
+  void cancel() => _active = false;
+  @override
+  bool get isActive => _active;
+  @override
+  int get tick => 0;
+}
 
 void main() {
   late ProviderContainer container;
@@ -33,6 +44,7 @@ void main() {
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        outboxTimerProvider.overrideWithValue((_, _) => _DormantTimer()),
         laneClientProvider('server').overrideWithValue(client),
         lanesControllerProvider('server').overrideWith(() => lanes),
       ],
@@ -478,6 +490,64 @@ void main() {
     await tester.pumpAndSettle();
     expect(client.prompts.last['text'], 'Gửi khi đang đọc lịch sử');
     expect(scroll.offset, lessThan(2));
+  });
+
+  testWidgets(
+    'failed prompt can be edited into the composer or deleted with confirmation',
+    (tester) async {
+      client.failPrompt = true;
+      await showChat(tester);
+      final input = find.byKey(const ValueKey('chat-input'));
+      await tester.enterText(input, 'Nội dung cần sửa');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('chat-send')));
+      await tester.pumpAndSettle();
+      expect(find.text('Gửi lại'), findsOneWidget);
+      await tester.tap(find.text('Sửa'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(input).controller!.text,
+        'Nội dung cần sửa',
+      );
+      expect(container.read(chatControllerProvider(chatKey)).messages, isEmpty);
+      await tester.tap(find.byKey(const ValueKey('chat-send')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Xoá'));
+      await tester.pumpAndSettle();
+      expect(find.text('Xoá tin nhắn chưa gửi?'), findsOneWidget);
+      await tester.tap(find.text('Huỷ'));
+      await tester.pumpAndSettle();
+      expect(
+        container.read(chatControllerProvider(chatKey)).messages.single.text,
+        'Nội dung cần sửa',
+      );
+      await tester.tap(find.text('Xoá'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(CupertinoDialogAction, 'Xoá'));
+      await tester.pumpAndSettle();
+      expect(container.read(chatControllerProvider(chatKey)).messages, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('composer queues a prompt while disconnected', (tester) async {
+    await showChat(tester);
+    lanes.emitEvent(chatEvent('reconnecting'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('chat-input')),
+      'Đợi kết nối',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('chat-send')));
+    await tester.pumpAndSettle();
+    expect(client.prompts, isEmpty);
+    expect(
+      container.read(chatControllerProvider(chatKey)).messages.single.text,
+      'Đợi kết nối',
+    );
+    expect(find.text('Đang gửi…'), findsOneWidget);
+    expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
   });
 
   testWidgets(

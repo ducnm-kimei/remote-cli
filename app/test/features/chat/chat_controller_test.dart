@@ -176,6 +176,9 @@ void main() {
     final sending = controller().send('hello');
     expect(state().messages.single.delivery, MessageDelivery.sending);
     expect(state().messages.single.text, 'hello');
+    // The draft is cleared only after the optimistic message is persisted.
+    expect(container.read(chatPreferencesProvider(chatKey)).draft, 'hello');
+    await flush();
     expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
     expect(client.prompts, isEmpty);
 
@@ -394,7 +397,7 @@ void main() {
     );
   });
 
-  test('transport replacement unlocks replies and makes interrupted prompts retryable', () async {
+  test('transport replacement unlocks replies and safely resends interrupted prompts', () async {
     final manager = FakeConnectionManager({
       'server': const ServerConnection(status: ConnectionStatus.ready),
     });
@@ -441,9 +444,12 @@ void main() {
     expect(current.connected, isTrue);
     expect(current.requests.single.id, 'per_1');
     expect(current.replying, isEmpty);
-    expect(current.messages.single.delivery, MessageDelivery.uncertain);
-    expect(replacement.prompts, isEmpty);
-    expect(await notifier.retry(current.messages.single.info.id), isTrue);
+    expect(current.messages.single.delivery, MessageDelivery.accepted);
+    expect(
+      replacement.prompts.single['messageID'],
+      current.messages.single.info.id,
+    );
+    expect(replacement.prompts, hasLength(1));
     await notifier.replyPermission(chatPermission(), PermissionReply.reject);
     expect(replacement.replies.single['reply'], 'reject');
   });

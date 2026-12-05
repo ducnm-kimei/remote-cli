@@ -159,7 +159,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 message.info.role == 'user' &&
                 message.text == text.trim(),
           );
-      if (!retained) {
+      if (!retained || ref.read(chatPreferencesProvider(_key)).draft == text) {
         _text.text = text;
         ref.read(chatPreferencesProvider(_key).notifier).draft(text);
         setState(() {});
@@ -180,6 +180,36 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       return compareSemver(version, minSupportedOpencode) < 0;
     } on FormatException {
       return false;
+    }
+  }
+
+  Future<void> _editFailed(String id) async {
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    await _perform(() => _controller.editFailed(id));
+    if (mounted) _inputFocus.requestFocus();
+  }
+
+  Future<void> _discardFailed(String id) async {
+    final confirmed = await showCupertinoDialog<bool>(
+      context: context,
+      builder: (context) => CupertinoAlertDialog(
+        title: const Text('Xoá tin nhắn chưa gửi?'),
+        content: const Text('Nội dung tin nhắn này sẽ bị xoá khỏi hàng đợi.'),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Huỷ'),
+          ),
+          CupertinoDialogAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Xoá'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await _perform(() => _controller.discardFailed(id));
     }
   }
 
@@ -322,6 +352,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           : MessageView(
               message: message,
               busy: state.busy,
+              onEdit: () => unawaited(_editFailed(message.info.id)),
+              onDiscard: () => unawaited(_discardFailed(message.info.id)),
               onRetry: canRetry
                   ? () async {
                       final sent = await _controller.retry(message.info.id);
@@ -390,6 +422,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final pendingIndicator =
         state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
+    ref.listen(chatPreferencesProvider(_key), (before, next) {
+      if (before?.draft == next.draft || _text.text == next.draft) return;
+      _text.value = TextEditingValue(
+        text: next.draft,
+        selection: TextSelection.collapsed(offset: next.draft.length),
+      );
+      setState(() {});
+    });
     final handoff = ref.watch(
       handoffControllerProvider(widget.serverId),
     )[widget.lane.id];
@@ -892,10 +932,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 key: const ValueKey('chat-send-busy'),
                                 label: 'Gửi tin nhắn',
                                 primary: true,
-                                onPressed:
-                                    state.connected &&
-                                        !transferring &&
-                                        outgoing == null
+                                onPressed: !transferring && outgoing == null
                                     ? _send
                                     : null,
                                 icon: Icons.arrow_upward_rounded,
@@ -915,8 +952,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               ChatComposerButton(
                                 key: const ValueKey('chat-send'),
                                 onPressed:
-                                    state.connected &&
-                                        !transferring &&
+                                    !transferring &&
                                         outgoing == null &&
                                         _text.text.trim().isNotEmpty
                                     ? _send
