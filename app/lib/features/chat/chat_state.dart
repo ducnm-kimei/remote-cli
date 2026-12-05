@@ -54,12 +54,36 @@ class ChatState {
 
   bool get thinking {
     if (!busy) return false;
-    final latest = messages.lastOrNull?.info;
-    // A new user message starts a turn even if an older assistant is complete.
-    // Earlier reasoning/tool messages must not keep a finished reply thinking.
-    return latest == null ||
-        latest.role != 'assistant' ||
-        (latest.completedAt == null && latest.error == null);
+    final latest = messages.lastOrNull;
+    if (latest == null || latest.info.role != 'assistant') return true;
+    if (latest.info.error != null) return false;
+    if (latest.info.completedAt == null) return true;
+
+    // Completion closes a model message, not necessarily the whole turn. A
+    // tool-calls step remains busy while tools run and the next message starts.
+    final finishReason = latest.parts
+        .where((part) => part.type == 'step-finish')
+        .lastOrNull
+        ?.data['reason'];
+    if (finishReason != null) {
+      return !const {
+        'stop',
+        'length',
+        'content-filter',
+        'error',
+        'other',
+      }.contains(finishReason);
+    }
+
+    // Without a finish reason, only a completed text reply without tools is
+    // evidence of a final answer. Reasoning/tool-only steps wait for idle/error.
+    return latest.parts.any((part) => part.type == 'tool') ||
+        !latest.parts.any(
+          (part) =>
+              part.type == 'text' &&
+              part.text.trim().isNotEmpty &&
+              !part.partialFields.contains('text'),
+        );
   }
 
   MessageInfo? get lastAssistant => messages

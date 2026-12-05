@@ -680,6 +680,17 @@ void main() {
       await tester.pump();
       expect(find.text('Đã kiểm tra xong.'), findsOneWidget);
       expect(find.text('Đang suy nghĩ…'), findsOneWidget);
+      lanes.emitEvent(
+        chatEvent('message.part.updated', {
+          'part': {
+            'id': 'final-finish',
+            'messageID': 'msg_a2',
+            'sessionID': chatKey.sessionId,
+            'type': 'step-finish',
+            'reason': 'stop',
+          },
+        }),
+      );
       final completed = chatEvent('message.updated', {
         'info': {
           'id': 'msg_a2',
