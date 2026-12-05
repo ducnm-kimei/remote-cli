@@ -178,7 +178,11 @@ List<String>? passwordResponsesForUserInfo(
 }
 
 class _DartSshConnection
-    implements SshConnection, RemoteStreamExecutor, RemoteSftpConnection {
+    implements
+        SshConnection,
+        RemoteStreamExecutor,
+        RemoteSftpConnection,
+        SshPtyConnection {
   _DartSshConnection(this._client) {
     _keepalive = SshKeepalive(
       ping: _client.ping,
@@ -289,6 +293,14 @@ class _DartSshConnection
   Future<RemoteSftp> openSftp() async => _DartRemoteSftp(await _client.sftp());
 
   @override
+  Future<SshPtySession> openPty(String command) async => _DartSshPtySession(
+    await _client.execute(
+      command,
+      pty: const SSHPtyConfig(width: 120, height: 40),
+    ),
+  );
+
+  @override
   Future<SshForwardChannel> forwardLocal(String host, int port) async =>
       _DartForwardChannel(await _client.forwardLocal(host, port));
 
@@ -296,6 +308,55 @@ class _DartSshConnection
   Future<void> close() {
     _keepalive.stop();
     return _client.close();
+  }
+}
+
+class _DartSshPtySession implements SshPtySession {
+  _DartSshPtySession(this._session) {
+    var remaining = 2;
+    void ended() {
+      if (--remaining == 0 && !_output.isClosed) unawaited(_output.close());
+    }
+
+    for (final stream in [_session.stdout, _session.stderr]) {
+      _subscriptions.add(
+        stream.listen(
+          _output.add,
+          onError: (Object _) =>
+              _output.addError(StateError('Mất luồng đăng nhập SSH.')),
+          onDone: ended,
+        ),
+      );
+    }
+    _exitCode = _session.done.then((_) => _session.exitCode ?? -1);
+    unawaited(_exitCode.then<void>((_) {}, onError: (Object _) {}));
+  }
+
+  final SSHSession _session;
+  final _output = StreamController<List<int>>();
+  final _subscriptions = <StreamSubscription<List<int>>>[];
+  late final Future<int> _exitCode;
+  bool _closed = false;
+
+  @override
+  Stream<List<int>> get output => _output.stream;
+  @override
+  Future<int> get exitCode => _exitCode;
+  @override
+  Future<void> write(List<int> bytes) async {
+    if (_closed) throw StateError('Phiên đăng nhập đã đóng.');
+    _session.stdin.add(Uint8List.fromList(bytes));
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _session.close();
+    for (final subscription in _subscriptions) {
+      await subscription.cancel();
+    }
+    unawaited(_output.close());
   }
 }
 

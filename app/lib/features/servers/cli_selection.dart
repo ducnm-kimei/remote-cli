@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_logo.dart';
+import '../../core/agents/cli_auth_controller.dart';
 import '../../core/connection/connection_manager.dart';
 import 'server_repository.dart';
 
@@ -43,6 +44,7 @@ class _CliSelectionState extends ConsumerState<CliSelection> {
     final connection =
         ref.watch(connectionManagerProvider)[widget.serverId] ??
         const ServerConnection();
+    final auth = ref.watch(cliAuthProvider(widget.serverId));
     final profile = ref
         .watch(serverRepositoryProvider)
         .asData
@@ -77,7 +79,12 @@ class _CliSelectionState extends ConsumerState<CliSelection> {
                 contentPadding: EdgeInsets.zero,
                 secondary: CliLogo(id, size: 32),
                 title: Text(id.label),
-                subtitle: Text(cliStatusLabel(id, connection.backends[id])),
+                subtitle: Text(
+                  [
+                    cliStatusLabel(id, connection.backends[id]),
+                    if (auth[id] case final login?) login.label,
+                  ].join('\n'),
+                ),
                 value: selected.contains(id),
                 onChanged: busy
                     ? null
@@ -141,33 +148,44 @@ String cliStatusLabel(AgentBackendId id, AgentBackendState? state) {
   return state.label;
 }
 
-class CliConnectionSummary extends StatelessWidget {
-  const CliConnectionSummary({super.key, required this.connection});
+class CliConnectionSummary extends ConsumerWidget {
+  const CliConnectionSummary({
+    super.key,
+    required this.connection,
+    this.serverId,
+  });
   final ServerConnection connection;
+  final String? serverId;
 
   @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      for (final id in connection.enabledBackends)
-        if (connection.backends[id] case final state?)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: CliLogo(id),
-            title: Text(id.label),
-            subtitle: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(cliStatusLabel(id, state)),
-                if (state.detail?.isNotEmpty == true)
-                  ExpansionTile(
-                    key: ValueKey('cli-details-${id.name}'),
-                    tilePadding: EdgeInsets.zero,
-                    title: const Text('Chi tiết'),
-                    children: [SelectableText(state.detail!)],
-                  ),
-              ],
+  Widget build(BuildContext context, WidgetRef ref) {
+    final auth = serverId == null
+        ? null
+        : ref.watch(cliAuthProvider(serverId!));
+    return Column(
+      children: [
+        for (final id in connection.enabledBackends)
+          if (connection.backends[id] case final state?)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: CliLogo(id),
+              title: Text(id.label),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(cliStatusLabel(id, state)),
+                  if (auth?[id] case final login?) Text(login.label),
+                  if (state.detail?.isNotEmpty == true)
+                    ExpansionTile(
+                      key: ValueKey('cli-details-${id.name}'),
+                      tilePadding: EdgeInsets.zero,
+                      title: const Text('Chi tiết'),
+                      children: [SelectableText(state.detail!)],
+                    ),
+                ],
+              ),
             ),
-          ),
-    ],
-  );
+      ],
+    );
+  }
 }

@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import socket
 import socketserver
 import sqlite3
@@ -61,6 +62,186 @@ def private_file(path, data):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+class BackendCredentials:
+    """Only this server owns keys. Never return them through HTTP or diagnostics."""
+    VARIABLES = {"claude": "ANTHROPIC_API_KEY", "antigravity": "GEMINI_API_KEY"}
+
+    def __init__(self, directory=None):
+        self.directory = Path(directory or Path.home() / ".config/remote-cli/credentials")
+        self.agy_settings = (self.directory.parent / "agy-settings.json" if directory is not None
+                             else Path.home() / ".gemini/antigravity-cli/settings.json")
+
+    def path(self, backend):
+        if backend not in self.VARIABLES:
+            raise ValueError("Backend không được hỗ trợ.")
+        return self.directory / (backend + ".json")
+
+    def signature(self, backend):
+        try:
+            value = self.path(backend).lstat()
+            return value.st_ino, value.st_mtime_ns, value.st_size
+        except FileNotFoundError:
+            return None
+
+    def read(self, backend):
+        path = self.path(backend)
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            mode = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.getuid()
+                    or stat.S_IMODE(mode.st_mode) != 0o600 or mode.st_size > 16384):
+                raise ValueError("File xác thực phải là file riêng quyền 600 của người dùng SSH.")
+            value = json.load(stream)
+        if not isinstance(value, dict) or value.get("method") not in ("account", "apiKey"):
+            raise ValueError("Cấu hình xác thực không hợp lệ.")
+        if value.get("method") == "apiKey":
+            environment = value.get("env")
+            key = environment.get(self.VARIABLES[backend]) if isinstance(environment, dict) else None
+            if (not isinstance(key, str) or not key or len(key) > 8192
+                    or any(ord(c) < 33 or ord(c) == 127 for c in key)):
+                raise ValueError("Cấu hình API key không hợp lệ.")
+        return value
+
+    def save(self, backend, key=None):
+        path = self.path(backend)
+        if key is not None and (not isinstance(key, str) or not key.strip() or len(key) > 8192
+                                or any(ord(c) < 33 or ord(c) == 127 for c in key)):
+            raise ValueError("API key không hợp lệ.")
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.directory.is_symlink() or self.directory.stat().st_uid != os.getuid():
+            raise ValueError("Thư mục xác thực không an toàn.")
+        os.chmod(str(self.directory), 0o700)
+        if backend == "antigravity":
+            self.set_agy_provider("gemini" if key is not None else "")
+        private_file(path, encode({"method": "account"} if key is None else {
+            "method": "apiKey", "env": {self.VARIABLES[backend]: key},
+            **({"modelProvider": "gemini"} if backend == "antigravity" else {})}))
+
+    def set_agy_provider(self, provider):
+        path = self.agy_settings
+        value = {}
+        if path.is_symlink():
+            raise ValueError("File cấu hình Antigravity không an toàn.")
+        if path.exists():
+            with path.open("r", encoding="utf-8") as stream:
+                value = json.loads(stream.read(1024 * 1024 + 1))
+            if not isinstance(value, dict):
+                raise ValueError("Cấu hình Antigravity không hợp lệ.")
+        value["modelProvider"] = provider
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_file(path, encode(value))
+
+    def environment(self, backend):
+        environment = dict(os.environ)
+        value = self.read(backend)
+        if value:
+            environment.pop(self.VARIABLES[backend], None)
+            if backend == "claude":
+                environment.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        if value.get("method") == "apiKey":
+            key = value.get("env", {}).get(self.VARIABLES[backend])
+            if not isinstance(key, str) or not key or len(key) > 8192:
+                raise ValueError("Cấu hình API key không hợp lệ.")
+            environment[self.VARIABLES[backend]] = key
+        return environment
+
+    def command(self, backend, binary, login=False):
+        if backend == "claude":
+            return [binary, "auth", "login"] if login else [binary, "auth", "status", "--json"]
+        return [binary]
+
+    def status(self, backend, binary):
+        environment = self.environment(backend)
+        if self.read(backend).get("method") == "apiKey":
+            # Configured is not a billable provider/API validation request.
+            return {"loggedIn": True, "method": "apiKey"}
+        if backend == "claude":
+            result = subprocess.run(self.command(backend, binary), env=environment,
+                                    capture_output=True, text=True, timeout=8)
+            value = json.loads(result.stdout)
+            return {"loggedIn": value.get("loggedIn") if isinstance(value.get("loggedIn"), bool) else None}
+        return {"loggedIn": agy_login_status(binary, environment)}
+
+
+def agy_login_status(binary, environment):
+    """Reopen the real interactive CLI without sending a prompt or billing tokens.
+
+    agy has no documented machine-readable auth status command. Only an explicit
+    authenticated banner is proof; an unfamiliar renderer returns unknown.
+    """
+    import pty
+    import select
+    master, slave = pty.openpty()
+    process = None
+    output = ""
+    try:
+        process = subprocess.Popen([binary], stdin=slave, stdout=slave, stderr=slave,
+                                   env={**environment, "BROWSER": "false", "NO_COLOR": "1"},
+                                   start_new_session=True)
+        os.close(slave)
+        slave = None
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and len(output) < 65536:
+            if not select.select([master], [], [], 0.2)[0]:
+                if process.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output += chunk.decode("utf-8", errors="replace")
+            plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+            if re.search(r"(?:logged|signed)\s+in\s+as\b|authenticated\s+as\b", plain, re.I):
+                return True
+            if re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)", plain, re.I):
+                return True
+            if re.search(r"https://\S*(?:oauth|accounts\.google)|sign in to continue|select.*auth.*method", plain, re.I):
+                return False
+        return None
+    finally:
+        os.close(master)
+        if slave is not None:
+            os.close(slave)
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=1)
+            except ProcessLookupError:
+                process.wait()
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+def auth_cli(args):
+    """SSH-only helper: status is a boolean; secrets travel exclusively via stdin."""
+    try:
+        credentials = BackendCredentials()
+        if args.auth_action == "save":
+            credentials.save(args.auth_backend, sys.stdin.read(8194).strip())
+            print('{"ok":true}')
+            return 0
+        binary = args.auth_binary or (find_claude() if args.auth_backend == "claude"
+                                      else shutil.which("agy") or str(Path.home() / ".local/bin/agy"))
+        if args.auth_action == "status":
+            print(encode(credentials.status(args.auth_backend, binary)))
+            return 0
+        credentials.save(args.auth_backend)  # Explicitly switch away from API key.
+        environment = credentials.environment(args.auth_backend)
+        environment.update(BROWSER="false", NO_COLOR="1", TERM="xterm-256color")
+        os.execvpe(binary, credentials.command(args.auth_backend, binary, login=True), environment)
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        # No exception text, auth stdout, key or OAuth code may reach a log.
+        print('{"error":"Không xác minh được đăng nhập. Hãy kiểm tra CLI hoặc thử lại."}')
+        return 1
 
 
 def make_logger(state):
@@ -339,6 +520,8 @@ class Bridge:
         self.db.commit()
         self.files = ClaudeFiles(projects or Path.home() / ".claude/projects")
         self.binary = binary or find_claude()
+        self.credentials = BackendCredentials(self.state / "credentials" if state is not None else None)
+        self.auth_signature = None
         self.info_cache = None
         self.info_at = 0
         self.bus = EventBus()
@@ -360,7 +543,9 @@ class Bridge:
 
     def info(self):
         with self.lock:
-            if self.info_cache is not None and time.monotonic() - self.info_at < 30:
+            signature = self.credentials.signature("claude")
+            if (self.info_cache is not None and time.monotonic() - self.info_at < 30
+                    and signature == self.auth_signature):
                 return self.info_cache
             self.binary = self.binary or find_claude()
             backend = {"id": "claude", "installed": self.binary is not None}
@@ -371,15 +556,14 @@ class Bridge:
                     match = re.search(r"\d+\.\d+\.\d+", version.stdout)
                     if match:
                         backend["version"] = match.group()
-                    auth = subprocess.run([self.binary, "auth", "status", "--json"],
-                                          capture_output=True, text=True, timeout=8)
-                    value = json.loads(auth.stdout)
+                    value = self.credentials.status("claude", self.binary)
                     if isinstance(value.get("loggedIn"), bool):
                         backend["loggedIn"] = value["loggedIn"]
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
                     pass  # Unknown is distinct from logged out; never log auth output.
             self.info_cache = {"version": VERSION, "pid": os.getpid(), "backends": [backend]}
             self.info_at = time.monotonic()
+            self.auth_signature = signature
             return self.info_cache
 
     def sessions(self, backend=None):
@@ -481,7 +665,8 @@ class Bridge:
             if not self.binary:
                 raise ApiError(503, "claude_missing", "Không tìm thấy Claude Code; hãy cài claude 2.x.")
             requested_model = model or session.get("model")
-            if runtime and (runtime.process.poll() is not None or runtime.model != requested_model):
+            if runtime and (runtime.process.poll() is not None or runtime.model != requested_model
+                            or runtime.auth_signature != self.credentials.signature("claude")):
                 runtime.stop()
                 runtime = None
             if runtime is None:
@@ -623,6 +808,7 @@ class Bridge:
 class ClaudeProcess:
     def __init__(self, bridge, session, model, resume):
         self.bridge, self.sid, self.model = bridge, session["id"], model
+        self.auth_signature = bridge.credentials.signature("claude")
         self.status, self.last_used = "idle", time.monotonic()
         self.interrupted, self.stopping = False, False
         self.current, self.blocks, self.tools = None, {}, {}
@@ -641,8 +827,9 @@ class ClaudeProcess:
         try:
             self.process = subprocess.Popen(command, cwd=session["directory"], stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                            text=True, encoding="utf-8", bufsize=1, start_new_session=True)
-        except OSError:
+                                            text=True, encoding="utf-8", bufsize=1, start_new_session=True,
+                                            env=bridge.credentials.environment("claude"))
+        except (OSError, ValueError):
             raise ApiError(503, "claude_start_failed", "Không khởi động được Claude Code trong thư mục session.")
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -1099,7 +1286,14 @@ def main():
     parser.add_argument("--mcp-stdio", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--socket", help=argparse.SUPPRESS)
     parser.add_argument("--session", help=argparse.SUPPRESS)
+    parser.add_argument("--auth-action", choices=("status", "save", "login"), help=argparse.SUPPRESS)
+    parser.add_argument("--auth-backend", choices=("claude", "antigravity"), help=argparse.SUPPRESS)
+    parser.add_argument("--auth-binary", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.auth_action:
+        if not args.auth_backend:
+            parser.error("Thiếu backend xác thực.")
+        sys.exit(auth_cli(args))
     if args.self_test:
         self_test()
         return

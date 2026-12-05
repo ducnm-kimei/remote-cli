@@ -9,6 +9,8 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/connection/connection_failure.dart';
 import '../../core/agents/agent_backend.dart';
+import '../../core/agents/cli_auth_controller.dart';
+import 'cli_login_steps.dart';
 import 'cli_selection.dart';
 import 'server_repository.dart';
 
@@ -52,6 +54,8 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Auth changes must rebuild this route even after SSH is already ready.
+    ref.watch(cliAuthProvider(widget.serverId));
     ref.listen(
       connectionManagerProvider.select(
         (connections) => connections[widget.serverId]?.status,
@@ -170,7 +174,12 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                             connection.backends.keys.any(
                               (id) => id != AgentBackendId.opencode,
                             ))))
-                  CliConnectionSummary(connection: connection),
+                  CliConnectionSummary(
+                    connection: connection,
+                    serverId: widget.serverId,
+                  ),
+                if (connection.status == ConnectionStatus.ready)
+                  CliLoginSteps(serverId: widget.serverId),
                 if (!widget.manageCli &&
                     connection.status == ConnectionStatus.ready &&
                     connection.backends.values.any(
@@ -408,10 +417,21 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
 
   bool _shouldLeave(ServerConnection connection) =>
       widget.autoLeaveOnReady &&
+      !widget.manageCli &&
       connection.status == ConnectionStatus.ready &&
       connection.readyBackends.isNotEmpty &&
+      connection.enabledBackends.every(
+        (id) =>
+            id == AgentBackendId.opencode ||
+            connection.backends[id]?.installed != true ||
+            ref.read(cliAuthProvider(widget.serverId))[id]?.canContinue == true,
+      ) &&
       !(connection.cliSetup == CliSetupPhase.complete &&
-          connection.backends.values.any((backend) => !backend.ready));
+          connection.enabledBackends.any(
+            (id) =>
+                connection.backends[id]?.availability ==
+                AgentAvailability.failed,
+          ));
 
   Future<void> _installOpencode() async {
     try {
