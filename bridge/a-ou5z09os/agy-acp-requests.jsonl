@@ -1,4 +1,0 @@
-{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "rc-bridge", "version": "1.0.0"}}}
-{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/Users/nguyenduc/Workspace/remote-cli/.worktrees/033/bridge/a-ou5z09os", "mcpServers": []}}
-{"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option", "params": {"sessionId": "0ab4abf1-27f2-4030-aea5-d051e146b74b", "configId": "model-selector", "value": "flash"}}
-{"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {"sessionId": "0ab4abf1-27f2-4030-aea5-d051e146b74b", "prompt": [{"type": "text", "text": "wait"}]}}

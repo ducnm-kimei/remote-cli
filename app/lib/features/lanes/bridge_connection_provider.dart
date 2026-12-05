@@ -25,6 +25,20 @@ class BridgeBackends {
   final Map<AgentBackendId, BridgeSessionClient> clients;
 }
 
+class BridgeInfoPolling {
+  const BridgeInfoPolling({
+    this.timeout = const Duration(seconds: 35),
+    this.interval = const Duration(seconds: 2),
+  });
+
+  final Duration timeout;
+  final Duration interval;
+}
+
+final bridgeInfoPollingProvider = Provider<BridgeInfoPolling>(
+  (ref) => const BridgeInfoPolling(),
+);
+
 // Adding a CLI refreshes adapters, but keeps the active tunnel and sessions.
 final bridgeTransportProvider =
     FutureProvider.family<RcBridgeConnection?, String>((ref, serverId) async {
@@ -84,18 +98,28 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   };
   final connection = await ref.watch(bridgeTransportProvider(serverId).future);
   if (connection == null || !ref.mounted) return null;
-  var info = await connection.client.info();
+  var info = connection.info;
+  final polling = ref.read(bridgeInfoPollingProvider);
   // The daemon caches discovery for 30 seconds. Newly installed CLIs can be
   // absent from its first response; refresh without restarting the daemon.
   final discovery = Stopwatch()..start();
   while (ref.mounted &&
-      discovery.elapsed < const Duration(seconds: 35) &&
+      discovery.elapsed < polling.timeout &&
       expected.any(
         (id) => !info.backends.any((item) => item.id == id && item.installed),
       )) {
-    await Future<void>.delayed(const Duration(seconds: 2));
+    final remaining = polling.timeout - discovery.elapsed;
+    await Future<void>.delayed(
+      polling.interval < remaining ? polling.interval : remaining,
+    );
     if (!ref.mounted) return null;
-    info = await connection.client.info();
+    final requestTimeout = polling.timeout - discovery.elapsed;
+    if (requestTimeout <= Duration.zero) break;
+    try {
+      info = await connection.client.info().timeout(requestTimeout);
+    } catch (_) {
+      // Keep the latest successful discovery and retry until the deadline.
+    }
   }
   if (!ref.mounted) return null;
   final clients = <AgentBackendId, BridgeSessionClient>{};

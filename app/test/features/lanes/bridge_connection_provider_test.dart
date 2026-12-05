@@ -53,6 +53,16 @@ class _MutableBridge extends FakeBridge {
   };
 }
 
+Map<String, dynamic> _infoWithoutAntigravity(_MutableBridge fake) {
+  final info = fake.info;
+  return {
+    ...info,
+    'backends': (info['backends'] as List)
+        .where((backend) => (backend as Map)['id'] != 'antigravity')
+        .toList(),
+  };
+}
+
 void main() {
   const ready = ServerConnection(
     status: ConnectionStatus.ready,
@@ -210,4 +220,113 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(tunnel.closed, isTrue);
   });
+
+  test(
+    'retries transient info errors and uses the successful discovery',
+    () async {
+      final fake = _MutableBridge()
+        ..antigravityInstalled = true
+        ..infoFailures = 1;
+      await fake.start();
+      final tunnel = _Tunnel();
+      final manager = FakeConnectionManager({
+        'server': const ServerConnection(
+          status: ConnectionStatus.ready,
+          enabledBackends: {AgentBackendId.claude, AgentBackendId.antigravity},
+          backends: {
+            AgentBackendId.antigravity: AgentBackendState(
+              availability: AgentAvailability.installed,
+              binary: '/remote/agy',
+            ),
+          },
+        ),
+      })..sshConnections['server'] = FakeSshConnection();
+      final container = ProviderContainer(
+        overrides: [
+          connectionManagerProvider.overrideWith(() => manager),
+          bridgeInfoPollingProvider.overrideWithValue(
+            const BridgeInfoPolling(
+              timeout: Duration(milliseconds: 300),
+              interval: Duration(milliseconds: 10),
+            ),
+          ),
+          openBridgeProvider.overrideWithValue((ssh, serverId) async {
+            return RcBridgeConnection(
+              fake.client,
+              tunnel,
+              BridgeInfo.fromJson(_infoWithoutAntigravity(fake)),
+            );
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(fake.close);
+
+      final result = await container.read(
+        bridgeBackendsProvider('server').future,
+      );
+
+      expect(result!.clients.keys, {
+        AgentBackendId.claude,
+        AgentBackendId.antigravity,
+      });
+      expect(fake.infoFailures, 0);
+      expect(
+        fake.requests.where((request) => request == 'GET /info').length,
+        2,
+      );
+      expect(tunnel.closed, isFalse);
+    },
+  );
+
+  test(
+    'uses the latest available bridge info when polling reaches its deadline',
+    () async {
+      final fake = _MutableBridge()
+        ..antigravityInstalled = true
+        ..infoFailures = 100;
+      await fake.start();
+      final tunnel = _Tunnel();
+      final manager = FakeConnectionManager({
+        'server': const ServerConnection(
+          status: ConnectionStatus.ready,
+          enabledBackends: {AgentBackendId.claude, AgentBackendId.antigravity},
+          backends: {
+            AgentBackendId.antigravity: AgentBackendState(
+              availability: AgentAvailability.installed,
+              binary: '/remote/agy',
+            ),
+          },
+        ),
+      })..sshConnections['server'] = FakeSshConnection();
+      final container = ProviderContainer(
+        overrides: [
+          connectionManagerProvider.overrideWith(() => manager),
+          bridgeInfoPollingProvider.overrideWithValue(
+            const BridgeInfoPolling(
+              timeout: Duration(milliseconds: 35),
+              interval: Duration(milliseconds: 5),
+            ),
+          ),
+          openBridgeProvider.overrideWithValue((ssh, serverId) async {
+            return RcBridgeConnection(
+              fake.client,
+              tunnel,
+              BridgeInfo.fromJson(_infoWithoutAntigravity(fake)),
+            );
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(fake.close);
+
+      final result = await container.read(
+        bridgeBackendsProvider('server').future,
+      );
+
+      expect(result!.clients.keys, {AgentBackendId.claude});
+      expect(fake.infoFailures, lessThan(100));
+      expect(tunnel.closed, isFalse);
+    },
+  );
 }
