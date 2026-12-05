@@ -81,6 +81,7 @@ class AntigravityTest(unittest.TestCase):
         self.bridge.info_cache = None
         self.bridge.agy.profile_at = None
         self.bridge.agy.native_at = None
+        self.bridge.agy.auth_at = None
 
     def test_info_auth_and_conservative_unknown_status_without_prompt(self):
         status, info = self.request("GET", "/info")
@@ -106,6 +107,52 @@ class AntigravityTest(unittest.TestCase):
                 self.assertEqual((status, error["error"]["code"]), (401, "agy_auth_required"))
         self.assertFalse((self.work / "agy-prompts.jsonl").exists())
         self.assertNotIn("private-auth-diagnostic", (self.state / "bridge.log").read_text())
+
+    def test_info_uses_task_029_status_even_when_acp_discovery_succeeds(self):
+        with mock.patch.object(rc, "agy_login_status", return_value=False) as status:
+            self.assertEqual(self.bridge.agy.list_native(), [])
+            self.assertFalse(self.request("GET", "/info")[1]["backends"][1]["loggedIn"])
+            self.assertEqual(status.call_count, 1)
+            self.assertEqual(status.call_args.args[0], str(self.work / "agy"))
+        self.refresh()
+        with mock.patch.object(rc, "agy_login_status", return_value=None):
+            self.assertNotIn("loggedIn", self.request("GET", "/info")[1]["backends"][1])
+
+    def test_credentials_reach_acp_and_headless_and_restart_idle_children(self):
+        inherited = secrets.token_urlsafe(32)
+        self.agy_env["GEMINI_API_KEY"] = inherited
+        for acp in (True, False):
+            if not acp:
+                (self.work / "agy-no-acp").touch()
+                self.refresh()
+            sid = self.create()
+            previous = None
+            for key in (secrets.token_urlsafe(32), secrets.token_urlsafe(32), None):
+                self.bridge.credentials.save("antigravity", key)
+                original_popen = rc.subprocess.Popen
+                with mock.patch.object(rc.subprocess, "Popen", wraps=original_popen) as launch:
+                    info = self.request("GET", "/info")[1]["backends"][1]
+                    self.assertTrue(info["loggedIn"])
+                    self.assertEqual(self.prompt(sid)[0], 202)
+                    self.idle(sid)
+                runtime = self.bridge.runtimes[sid]
+                if previous is not None:
+                    self.assertIsNot(previous, runtime.process)
+                    self.assertIsNotNone(previous.poll())
+                previous = runtime.process
+                calls = [call for call in launch.call_args_list if call.args[0][0] == str(self.work / "agy")]
+                self.assertTrue(calls)
+                for call in calls:
+                    environment = call.kwargs["env"]
+                    self.assertTrue(environment.get("RC_FAKE_AGY_ROOT") == str(self.work))
+                    if key is None:
+                        self.assertNotIn("GEMINI_API_KEY", environment)
+                    else:
+                        self.assertTrue(environment.get("GEMINI_API_KEY") == key)
+                self.assertEqual(runtime.auth_signature, self.bridge.credentials.signature("antigravity"))
+                if key is not None:
+                    self.assertNotIn(key, (self.state / "bridge.log").read_text())
+                    self.assertNotIn(key, (self.work / "agy-invocations.jsonl").read_text())
 
     def test_real_subprocess_stream_sse_routing_and_history(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)

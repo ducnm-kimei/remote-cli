@@ -39,10 +39,12 @@ model prompt. Reference: https://antigravity.google/docs/cli/reference/
 Antigravity API key login writes `GEMINI_API_KEY` into the private credential file
 and merges `modelProvider: "gemini"` into the native
 `~/.gemini/antigravity-cli/settings.json`, preserving other settings. Switching
-to account login clears that provider override and the saved API key. The future
-Antigravity adapter must use `BackendCredentials.environment("antigravity")`;
-the existing Claude adapter already loads `ANTHROPIC_API_KEY` this way and
-restarts idle children after credentials change. Configured API keys are not
+to account login clears that provider override and the saved API key. All
+Antigravity processes (ACP, headless, discovery and auth) and Claude processes
+use `BackendCredentials.environment(backend)`. Test/smoke environment overrides
+are applied as the base before the credential policy, so switching to account
+login also removes inherited keys. Both adapters restart idle children after
+credentials change; `/info` invalidates its cache for either backend. Configured API keys are not
 validated using a billable model call.
 
 The connection screen detects trusted HTTPS OAuth URLs across SSH packets,
@@ -102,9 +104,12 @@ its prior history; later terminal edits to that same conversation are not merged
 into the bridge snapshot. ACP history replay currently reads the full transcript
 before applying the requested page limit.
 
-Sign in once with interactive `agy` or `agy acp --login`. The bridge checks auth
-via ACP `session/list`, without a model turn. An explicit auth-required error
-reports `loggedIn: false`; an unavailable/failed probe leaves it unknown.
+Sign in once with interactive `agy` or `agy acp --login`. `/info.loggedIn` uses
+the same `BackendCredentials.status` path as the SSH `--auth-action status`
+helper: configured API keys report ready, account login is checked by
+`agy_login_status` in a PTY, without a model turn. An unknown banner/probe error
+leaves status unknown. ACP lists native sessions and loads history; its responses
+do not override the shared login status.
 
 ACP `session/request_permission` appears in bridge `/permissions` and SSE as
 `permission.requested`. Decisions select the original agy option ID by kind:

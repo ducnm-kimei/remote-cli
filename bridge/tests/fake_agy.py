@@ -20,6 +20,12 @@ def fixture(name):
     return json.loads((fixtures / name).read_text())
 
 
+if len(sys.argv) == 1:
+    auth = (root / "agy-auth").read_text() if (root / "agy-auth").exists() else "true"
+    print({"true": "Signed in as fixture-user", "false": "Sign in to continue"}.get(auth, "Unknown renderer"))
+    sys.exit(0)
+
+
 if "--version" in sys.argv:
     print("1.5.25")
     sys.exit(0)

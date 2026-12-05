@@ -68,7 +68,7 @@ class CredentialTest(unittest.TestCase):
         self.assertEqual(target.read_text(), "unchanged")
 
     def test_bridge_hot_reloads_key_without_logging_it(self):
-        bridge = rc.Bridge(secrets.token_urlsafe(32), state=self.work / "state", projects=self.work / "projects", binary="unused")
+        bridge = rc.Bridge(secrets.token_urlsafe(32), state=self.work / "state", projects=self.work / "projects", binary="unused", agy_binary=False)
         self.addCleanup(bridge.close)
         with mock.patch.object(rc.subprocess, "run") as run:
             run.return_value.stdout = '{"loggedIn":false}'

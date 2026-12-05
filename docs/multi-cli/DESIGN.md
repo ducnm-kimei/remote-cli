@@ -109,9 +109,14 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
   `auth status` trong help. ACP `initialize` thật trả `loadSession:true`,
   `sessionCapabilities.list/resume`, và các phương thức OAuth/API key/ADC.
   `session/list` và `session/load` thật trong HOME trắng trả JSON-RPC
-  **`-32000 Authentication required`**. Bridge dùng initialize rồi session/list
-  để kiểm tra đăng nhập, không gửi prompt, không đọc token; timeout/lỗi khác là
-  `loggedIn` không xác định, không kết luận đã đăng xuất. Thử `-p` chưa đăng nhập
+  **`-32000 Authentication required`**. Sau hợp nhất task 029, `/info.loggedIn`
+  dùng chung `BackendCredentials.status` với `--auth-action status`: API key đã
+  cấu hình báo true; account dùng `agy_login_status` mở PTY, chỉ nhận banner đăng
+  nhập rõ ràng. Renderer lạ/lỗi probe giữ trạng thái không xác định. ACP dùng cho
+  sessions/history và không ghi đè kết quả xác thực chung. Mọi tiến trình agy
+  (ACP/headless/probe) và Claude lấy env từ `credentials.environment(backend)`;
+  đổi credential làm mới cache `/info` và mở lại tiến trình rảnh cho đúng backend.
+  Thử `-p` chưa đăng nhập
   vẫn chờ OAuth quá 10 giây dù có `--print-timeout 3s`; không dùng cách đó làm
   health check. Không ghi URL OAuth hay output auth vào log/fixture.
 - **Gửi/stream qua ACP (review vòng 1):** khi help có ACP, giữ một tiến trình

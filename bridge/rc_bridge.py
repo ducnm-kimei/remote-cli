@@ -136,8 +136,8 @@ class BackendCredentials:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         private_file(path, encode(value))
 
-    def environment(self, backend):
-        environment = dict(os.environ)
+    def environment(self, backend, base=None):
+        environment = dict(os.environ if base is None else base)
         value = self.read(backend)
         if value:
             environment.pop(self.VARIABLES[backend], None)
@@ -155,8 +155,8 @@ class BackendCredentials:
             return [binary, "auth", "login"] if login else [binary, "auth", "status", "--json"]
         return [binary]
 
-    def status(self, backend, binary):
-        environment = self.environment(backend)
+    def status(self, backend, binary, base=None):
+        environment = self.environment(backend, base)
         if self.read(backend).get("method") == "apiKey":
             # Configured is not a billable provider/API validation request.
             return {"loggedIn": True, "method": "apiKey"}
@@ -694,15 +694,34 @@ class AgyHistory:
 
 class AntigravityAdapter:
     def __init__(self, bridge, binary, env):
-        self.bridge, self.env = bridge, env
+        self.bridge, self.base_env = bridge, env
         self.disabled = binary is False
         self.binary = None if self.disabled else binary
         self.version, self.logged_in = None, None
         self.profile_at, self.native_at = None, None
+        self.auth_at, self.auth_signature = None, None
         self.native = []
         self.acp, self.settings = False, False
         self.capabilities = {"stream": False, "resume": False, "permissions": False,
                              "history": True, "permissionMode": "configured-rules"}
+
+    @property
+    def env(self):
+        return self.bridge.credentials.environment("antigravity", self.base_env)
+
+    def login_status(self):
+        signature = self.bridge.credentials.signature("antigravity")
+        if self.auth_at is not None and signature == self.auth_signature and time.monotonic() - self.auth_at < 30:
+            return self.logged_in
+        self.auth_at, self.auth_signature = time.monotonic(), signature
+        self.logged_in = None
+        if self.binary:
+            try:
+                value = self.bridge.credentials.status("antigravity", self.binary, self.base_env)
+                self.logged_in = value.get("loggedIn")
+            except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                pass  # Shared with --auth-action status; never log auth output.
+        return self.logged_in
 
     def profile(self):
         if self.profile_at is not None and time.monotonic() - self.profile_at < 30:
@@ -760,21 +779,22 @@ class AntigravityAdapter:
                 rows.extend(row for row in page if isinstance(row, dict))
                 cursor = result.get("nextCursor")
                 if not cursor:
-                    self.native, self.logged_in = rows, True
+                    self.native = rows
                     break
                 if not isinstance(cursor, str) or cursor in cursors:
                     raise ApiError(502, "agy_invalid_output", "Con trỏ Antigravity không hợp lệ.")
                 cursors.add(cursor)
                 params = {"cursor": cursor}
-        except ApiError as error:
-            self.logged_in = False if error.code == "agy_auth_required" else None
+        except ApiError:
+            pass  # Session discovery must not override the shared credential status.
         finally:
             if client:
                 client.close()
         return self.native
 
     def info(self):
-        self.list_native()
+        self.profile()
+        self.login_status()
         result = {"id": "antigravity", "installed": self.binary is not None,
                   "capabilities": dict(self.capabilities)}
         if self.binary:
@@ -900,7 +920,7 @@ class Bridge:
 
     def info(self):
         with self.lock:
-            signature = self.credentials.signature("claude")
+            signature = tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity"))
             if (self.info_cache is not None and time.monotonic() - self.info_at < 30
                     and signature == self.auth_signature):
                 return self.info_cache
@@ -912,7 +932,8 @@ class Bridge:
             if self.binary:
                 backend["binary"] = self.binary
                 try:
-                    version = subprocess.run([self.binary, "--version"], capture_output=True, text=True, timeout=8)
+                    version = subprocess.run([self.binary, "--version"], env=self.credentials.environment("claude"),
+                                             capture_output=True, text=True, timeout=8)
                     match = re.search(r"\d+\.\d+\.\d+", version.stdout)
                     if match:
                         backend["version"] = match.group()
@@ -1039,7 +1060,7 @@ class Bridge:
                 if not self.agy.binary:
                     raise ApiError(503, "agy_missing", "Không tìm thấy Antigravity; hãy cài agy.")
                 self.agy.require_safe_permissions()
-                if self.agy.logged_in is False:
+                if self.agy.login_status() is False:
                     raise ApiError(401, "agy_auth_required", "Antigravity chưa đăng nhập; hãy chạy agy để đăng nhập.")
             requested_model = model or session.get("model")
             if runtime and (runtime.process is None or runtime.process.poll() is not None or
@@ -1450,6 +1471,7 @@ class AntigravityACPProcess(ClaudeProcess):
 
     def __init__(self, bridge, session, model):
         self.bridge, self.sid, self.model = bridge, session["id"], model
+        self.auth_signature = bridge.credentials.signature("antigravity")
         self.status, self.last_used = "idle", time.monotonic()
         self.interrupted, self.stopping = False, False
         self.current, self.blocks, self.tools = None, {}, {}
@@ -1598,6 +1620,7 @@ class AntigravityProcess(ClaudeProcess):
     def __init__(self, bridge, session, model):
         bridge.agy.require_safe_permissions()
         self.bridge, self.sid, self.model = bridge, session["id"], model
+        self.auth_signature = bridge.credentials.signature("antigravity")
         self.status, self.last_used = "idle", time.monotonic()
         self.interrupted, self.stopping = False, False
         self.current, self.blocks, self.tools = None, {}, {}

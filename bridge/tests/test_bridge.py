@@ -207,6 +207,33 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn(self.password, log.read_text())
         self.assertNotIn(text, log.read_text())
 
+    def test_credentials_reach_claude_and_restart_idle_children(self):
+        sid = self.create()
+        previous = None
+        for key in (secrets.token_urlsafe(32), secrets.token_urlsafe(32), None):
+            self.bridge.credentials.save("claude", key)
+            original_popen = rc.subprocess.Popen
+            with mock.patch.object(rc.subprocess, "Popen", wraps=original_popen) as launch:
+                self.request("GET", "/info")
+                self.assertEqual(self.prompt(sid)[0], 202)
+                self.idle(sid)
+            process = self.bridge.runtimes[sid].process
+            if previous is not None:
+                self.assertIsNot(previous, process)
+                self.assertIsNotNone(previous.poll())
+            previous = process
+            calls = [call for call in launch.call_args_list if call.args[0][0] == str(self.work / "claude")]
+            self.assertTrue(calls)
+            for call in calls:
+                environment = call.kwargs["env"]
+                if key is None:
+                    self.assertNotIn("ANTHROPIC_API_KEY", environment)
+                    self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", environment)
+                else:
+                    self.assertTrue(environment.get("ANTHROPIC_API_KEY") == key)
+            if key is not None:
+                self.assertNotIn(key, (self.state / "bridge.log").read_text())
+
     def test_real_stream_fixture_normalizes_like_history(self):
         sid = self.create()
         self.prompt(sid)
