@@ -1,0 +1,61 @@
+import 'agent_backend_id.dart';
+
+class BackendCapabilities {
+  const BackendCapabilities({
+    this.sessions = false,
+    this.history = false,
+    this.prompt = false,
+    this.interrupt = false,
+    this.permissions = false,
+    this.models = false,
+    this.agents = false,
+    this.handoff = false,
+    this.rename = false,
+    this.delete = false,
+  });
+
+  const BackendCapabilities.opencode()
+    : sessions = true,
+      history = true,
+      prompt = true,
+      interrupt = true,
+      permissions = true,
+      models = true,
+      agents = true,
+      handoff = true,
+      rename = true,
+      delete = true;
+
+  factory BackendCapabilities.bridge(
+    AgentBackendId backend,
+    Map<String, dynamic>? values,
+  ) {
+    final claude = backend == AgentBackendId.claude;
+    bool supported(String key) => values == null ? claude : values[key] == true;
+    return BackendCapabilities(
+      sessions: supported('sessions'),
+      history: supported('history'),
+      prompt: supported('prompt'),
+      interrupt: supported('interrupt'),
+      permissions: supported('permissions'),
+      models: supported('models'),
+    );
+  }
+
+  final bool sessions, history, prompt, interrupt, permissions, models;
+  final bool agents, handoff, rename, delete;
+}
+
+AgentBackendId backendForSession(String id) {
+  for (final backend in AgentBackendId.values) {
+    if (backend != AgentBackendId.opencode &&
+        id.startsWith('${backend.name}:')) {
+      return backend;
+    }
+  }
+  return AgentBackendId.opencode;
+}
+
+String bridgeLocalId(String id) => id.substring(id.indexOf(':') + 1);
+String backendSessionId(AgentBackendId backend, String id) =>
+    '${backend.name}:$id';

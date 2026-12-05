@@ -10,9 +10,12 @@ import '../../features/settings/app_settings.dart';
 import '../../features/settings/settings_controller.dart';
 import '../../features/progress/progress_state.dart';
 import '../../router.dart';
+import '../agents/backend_capabilities.dart';
+import '../agents/multi_agent_client.dart';
 import '../background/background_keeper.dart';
 import '../connection/connection_manager.dart';
 import '../opencode/ephemeral_session_provider.dart';
+import '../opencode/opencode_client.dart';
 import '../storage/secure_store.dart';
 import 'local_notifier.dart';
 import 'notification_action_dispatcher.dart';
@@ -35,6 +38,8 @@ class NotificationCoordinator {
   NotificationCoordinator(this.ref);
   final Ref ref;
   final _subscriptions = <String, StreamSubscription<LaneTransition>>{};
+  final _clientSubscriptions =
+      <String, ProviderSubscription<OpencodeClient?>>{};
   final _pendingCreated = <String, Timer>{};
   final _progressTimers = <String, Timer>{};
   final _progressTargets = <String, NotificationPayload>{};
@@ -61,11 +66,10 @@ class NotificationCoordinator {
       final queue = PendingActionQueue(ref.read(secureStoreProvider));
       _dispatcher = NotificationActionDispatcher(
         queue: queue,
-        clientFor: (id) =>
-            ref.read(connectionManagerProvider)[id]?.status ==
-                ConnectionStatus.ready
-            ? _manager.clientFor(id)
-            : null,
+        clientFor: (target) => sessionClient(
+          ref.read(laneClientProvider(target.serverId)),
+          target.laneId,
+        ),
         onSent: (action) => _gateway.cancelAction(action),
         onExpired: (action) async {
           await _gateway.cancelAction(action);
@@ -149,12 +153,23 @@ class NotificationCoordinator {
     final becameReady = ready.difference(_readyServers).isNotEmpty;
     _readyServers = ready;
     for (final id in _subscriptions.keys.toList()) {
-      if (!active.contains(id)) unawaited(_subscriptions.remove(id)!.cancel());
+      if (!active.contains(id)) {
+        unawaited(_subscriptions.remove(id)!.cancel());
+        _clientSubscriptions.remove(id)?.close();
+      }
     }
     var added = false;
     for (final id in active) {
       if (_subscriptions.containsKey(id)) continue;
       added = true;
+      // A bridge can finish bootstrapping after SSH/opencode becomes ready.
+      // Retry queued actions when its session client becomes available too.
+      _clientSubscriptions[id] = ref.container.listen(laneClientProvider(id), (
+        _,
+        client,
+      ) {
+        if (!_disposed && client != null) unawaited(_onServerReady());
+      });
       // Retain every ready server, even if its lane list has never been visited.
       _subscriptions[id] = ref
           .read(lanesControllerProvider(id).notifier)
@@ -235,6 +250,7 @@ class NotificationCoordinator {
       final key = NotificationPayload(
         serverId: serverId,
         sessionId: id,
+        backend: backendForSession(id),
       ).threadIdentifier;
       // SSE can beat POST /session. Give the creator time to register the ID,
       // while ordinary sessions with the same title still notify within 2s.
@@ -255,6 +271,7 @@ class NotificationCoordinator {
     final target = NotificationPayload(
       serverId: serverId,
       sessionId: transition.event.sessionID ?? '',
+      backend: backendForSession(transition.event.sessionID ?? ''),
     );
     final now = transition.event.receivedAt ?? DateTime.now().toUtc();
     final key = target.threadIdentifier;
@@ -331,12 +348,15 @@ class NotificationCoordinator {
   ) async {
     try {
       if (intent.kind == NotificationKind.idle) {
-        final lane = transition.after.lanes[intent.sessionId];
-        final client = _manager.clientFor(intent.serverId);
+        final lane = transition.after.lanes[intent.target.laneId];
+        final client = sessionClient(
+          ref.read(laneClientProvider(intent.serverId)),
+          intent.target.laneId,
+        );
         if (lane != null && client != null) {
           try {
             final messages = await client
-                .messages(intent.sessionId, directory: lane.directory)
+                .messages(intent.target.laneId, directory: lane.directory)
                 .timeout(const Duration(seconds: 5));
             final text = messages
                 .where(
@@ -388,7 +408,11 @@ class NotificationCoordinator {
         segments[2] != 'lanes') {
       return null;
     }
-    return NotificationPayload(serverId: segments[1], sessionId: segments[3]);
+    return NotificationPayload(
+      serverId: segments[1],
+      sessionId: segments[3],
+      backend: backendForSession(segments[3]),
+    );
   }
 
   void openLane(NotificationPayload target) {
@@ -452,6 +476,9 @@ class NotificationCoordinator {
     _progress.clear();
     for (final subscription in _subscriptions.values) {
       unawaited(subscription.cancel());
+    }
+    for (final subscription in _clientSubscriptions.values) {
+      subscription.close();
     }
     if (IsolateNameServer.lookupPortByName(notificationActionPortName) ==
         _actionPort?.sendPort) {

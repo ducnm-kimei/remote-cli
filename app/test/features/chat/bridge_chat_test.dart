@@ -1,0 +1,342 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
+import 'package:remote_cli/core/bridge/bridge_session_client.dart';
+import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
+import 'package:remote_cli/core/notify/notification_deduplicator.dart';
+import 'package:remote_cli/core/notify/notification_intent.dart';
+import 'package:remote_cli/core/notify/notification_policy.dart';
+import 'package:remote_cli/core/outbox/outbox_controller.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/chat/chat_controller.dart';
+import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
+import 'package:remote_cli/features/settings/settings_controller.dart';
+
+import '../../support/fake_bridge.dart';
+import '../../support/fake_chat.dart';
+import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
+import '../lanes/stale_lane_controller_test.dart' show ManualTimer;
+
+class _Transport extends Notifier<OpencodeClient?> {
+  @override
+  OpencodeClient? build() => null;
+  void use(OpencodeClient? client) => state = client;
+}
+
+final _transport = NotifierProvider<_Transport, OpencodeClient?>(
+  _Transport.new,
+);
+
+Future<void> until(bool Function() done) async {
+  final caller = StackTrace.current;
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  while (!done()) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw StateError('Timed out waiting for bridge state: $caller');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
+void main() {
+  late FakeBridge fake;
+  late ProviderContainer container;
+  late MultiAgentClient client;
+  late ProviderSubscription<ChatState> chat;
+  var now = DateTime.now().toUtc();
+  ManualTimer? timer;
+  const id = 'claude:${FakeBridge.sessionId}';
+  const key = (serverId: 'server', sessionId: id);
+
+  setUp(() async {
+    now = DateTime.now().toUtc();
+    fake = FakeBridge();
+    await fake.start();
+    final bridge = BridgeSessionClient(
+      fake.client,
+      AgentBackendId.claude,
+      BridgeBackendInfo.fromJson((fake.info['backends'] as List).first),
+    );
+    final oc = FakeChatClient()
+      ..projectList = [OpencodeProject(id: 'p', worktree: FakeBridge.directory)]
+      ..sessionLists = {
+        FakeBridge.directory: [
+          OpencodeSession(
+            id: FakeBridge.sessionId,
+            directory: FakeBridge.directory,
+            projectId: 'p',
+            title: 'Sửa API',
+          ),
+        ],
+      };
+    client = MultiAgentClient(
+      opencode: oc,
+      backends: {AgentBackendId.claude: bridge},
+      bridge: fake.client,
+    );
+    container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        laneClientProvider('server')
+            .overrideWith((ref) => ref.watch(_transport)),
+        sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
+        staleLaneClockProvider.overrideWithValue(() => now),
+        staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, callback) => timer = ManualTimer(callback),
+        ),
+      ],
+    );
+    container.read(_transport.notifier).use(client);
+    await container.read(settingsControllerProvider.future);
+    container.read(lanesControllerProvider('server'));
+    await fake.connected.future;
+    await until(
+      () => container.read(lanesControllerProvider('server')).hasSnapshot,
+    );
+    chat = container.listen(chatControllerProvider(key), (_, _) {});
+    await until(() => !chat.read().loading && chat.read().messages.isNotEmpty);
+  });
+  tearDown(() async {
+    chat.close();
+    container.dispose();
+    await fake.close();
+  });
+
+  test('HTTP/SSE merges colliding IDs, loads fixture, outbox sends model and streams completion', () async {
+    final lanes = container.read(lanesControllerProvider('server'));
+    expect(lanes.lanes.keys, containsAll([FakeBridge.sessionId, id]));
+    expect(lanes.lanes[id]!.backend, AgentBackendId.claude);
+    expect(
+      chat.read().messages.any(
+        (message) => message.parts.any((part) => part.type == 'reasoning'),
+      ),
+      isTrue,
+    );
+    expect(
+      chat.read().messages.any(
+        (message) => message.parts.any(
+          (part) => part.tool == 'Read' && part.toolStatus == 'completed',
+        ),
+      ),
+      isTrue,
+    );
+    final controller = container.read(chatControllerProvider(key).notifier);
+    await controller.selectModel(
+      const ChatModel(providerId: 'claude', modelId: 'haiku'),
+    );
+    expect(await controller.send('pong'), isTrue);
+    expect(fake.prompts, hasLength(1));
+    await until(
+      () => container.read(outboxControllerProvider('server')).items.isEmpty,
+    );
+    expect(fake.prompts.single['model'], 'haiku');
+    expect(fake.prompts.single['id'], isNotEmpty);
+    await fake.emit('session.status', {'status': 'busy'});
+    await fake.emit('message.created', {
+      'id': 'answer',
+      'role': 'assistant',
+      'createdAt': DateTime.now().toUtc().toIso8601String(),
+      'parts': [],
+    });
+    await fake.emit('part.delta', {
+      'messageId': 'answer',
+      'partId': 'think',
+      'type': 'reasoning',
+      'delta': 'Kiểm tra',
+    });
+    await fake.emit('part.delta', {
+      'messageId': 'answer',
+      'partId': 'text',
+      'type': 'text',
+      'delta': 'pong',
+    }, eventId: 'one-delta');
+    await fake.emit('part.delta', {
+      'messageId': 'answer',
+      'partId': 'text',
+      'type': 'text',
+      'delta': 'pong',
+    }, eventId: 'one-delta');
+    await fake.emit('message.completed', {
+      'messageId': 'answer',
+      'interrupted': false,
+    });
+    await until(
+      () => chat.read().messages.any(
+        (message) =>
+            message.info.id == 'answer' && message.info.completedAt != null,
+      ),
+    );
+    final answer = chat.read().messages.firstWhere(
+      (message) => message.info.id == 'answer',
+    );
+    expect(answer.text, 'pong');
+    expect(answer.parts.first.type, 'reasoning');
+    await fake.emit('session.status', {'status': 'idle'});
+    await until(() => !chat.read().busy);
+  });
+
+  test('once/always/reject replies use bridge IDs; stop interrupts; notifications deduplicate', () async {
+    final notices = <NotificationIntent>[];
+    final dedup = NotificationDeduplicator();
+    final subscription = container
+        .read(lanesControllerProvider('server').notifier)
+        .transitions
+        .listen((transition) {
+          final intent = const NotificationPolicy().evaluate(
+            event: transition.event,
+            before: transition.before,
+            after: transition.after,
+            context: NotificationContext(
+              serverId: 'server',
+              foreground: false,
+              now: transition.event.receivedAt ?? now,
+            ),
+          );
+          if (intent != null && dedup.accept(intent, transition)) {
+            notices.add(intent);
+          }
+        });
+    addTearDown(subscription.cancel);
+    final controller = container.read(chatControllerProvider(key).notifier);
+    for (final reply in PermissionReply.values) {
+      await fake.ask();
+      await until(() => chat.read().requests.isNotEmpty);
+      await controller.replyPermission(
+        chat.read().requests.single as PermissionRequest,
+        reply,
+      );
+      await until(() => chat.read().requests.isEmpty);
+    }
+    expect(fake.decisions, ['once', 'always', 'reject']);
+    await fake.emit('session.status', {'status': 'busy'});
+    await until(() => chat.read().busy);
+    await controller.stop();
+    await until(() => !chat.read().busy);
+    expect(fake.interrupts, 1);
+    await fake.emit('session.status', {'status': 'idle'});
+    await fake.emit('session.error', {
+      'code': 'runner_error',
+      'message': 'CLI gặp lỗi',
+    }, eventId: 'same-error');
+    await fake.emit('session.error', {
+      'code': 'runner_error',
+      'message': 'CLI gặp lỗi',
+    }, eventId: 'same-error');
+    await until(
+      () => notices.any((notice) => notice.kind == NotificationKind.error),
+    );
+    expect(
+      notices.where((notice) => notice.kind == NotificationKind.idle),
+      hasLength(1),
+    );
+    expect(
+      notices.where((notice) => notice.kind == NotificationKind.error),
+      hasLength(1),
+    );
+    expect(
+      notices.where((notice) => notice.kind == NotificationKind.permission),
+      isNotEmpty,
+    );
+    expect(
+      notices.every((notice) => notice.target.backend == AgentBackendId.claude),
+      isTrue,
+    );
+  });
+
+  test('uncertain delivery reconciles and retries the same durable ID after reconnect', () async {
+    fake.dropNextPrompt = true;
+    final controller = container.read(chatControllerProvider(key).notifier);
+    expect(await controller.send('giữ nguyên nội dung'), isFalse);
+    final pending = container
+        .read(outboxControllerProvider('server'))
+        .items
+        .single;
+    expect(pending.status, OutboxStatus.uncertain);
+    container.read(_transport.notifier).use(null);
+    await until(() => !chat.read().connected);
+    container.read(_transport.notifier).use(client);
+    await until(
+      () =>
+          fake.prompts.length == 2 &&
+          container.read(outboxControllerProvider('server')).items.isEmpty,
+    );
+    expect(fake.prompts.map((prompt) => prompt['id']).toSet(), {
+      pending.messageId,
+    });
+    expect(fake.executions, 1);
+    expect(
+      chat.read().messages.where(
+        (message) => message.info.id == pending.messageId,
+      ),
+      hasLength(1),
+    );
+  });
+
+  test(
+    'bridge stale lane uses the shared watchdog and interrupts only once',
+    () async {
+      await fake.emit('session.status', {'status': 'busy'});
+      // Initial SSE handshakes can still be refreshing the snapshot. The shared
+      // watchdog intentionally skips checks until that catch-up has completed.
+      await container
+          .read(lanesControllerProvider('server').notifier)
+          .refresh();
+      await until(() {
+        final lanes = container.read(lanesControllerProvider('server'));
+        return chat.read().busy &&
+            timer?.isActive == true &&
+            lanes.hasSnapshot &&
+            !lanes.isLoading &&
+            !lanes.reconnecting &&
+            lanes.lanes[id]?.lastActivityAt != null;
+      });
+      now = container
+          .read(lanesControllerProvider('server'))
+          .lanes[id]!
+          .lastActivityAt!
+          .add(const Duration(minutes: 61));
+      timer!.fire();
+      await until(() => fake.interrupts == 1);
+      await until(
+        () => container
+            .read(lanesControllerProvider('server'))
+            .lanes[id]!
+            .staleNotices
+            .isNotEmpty,
+      );
+      timer!.fire();
+      expect(fake.interrupts, 1);
+      expect(
+        chat.read().progressEntries.single.text,
+        contains('không phản hồi'),
+      );
+    },
+  );
+
+  test('Antigravity stays hidden without capabilities and respects advertised subset', () {
+    final absent = BridgeSessionClient(
+      fake.client,
+      AgentBackendId.antigravity,
+      BridgeBackendInfo.fromJson({'id': 'antigravity', 'installed': true}),
+    );
+    expect(absent.capabilities.prompt, isFalse);
+    final limited = BridgeSessionClient(
+      fake.client,
+      AgentBackendId.antigravity,
+      BridgeBackendInfo.fromJson({
+        'id': 'antigravity',
+        'installed': true,
+        'capabilities': {'sessions': true, 'history': true, 'prompt': true},
+      }),
+    );
+    expect(limited.capabilities.prompt, isTrue);
+    expect(limited.capabilities.permissions, isFalse);
+    expect(limited.capabilities.models, isFalse);
+    expect(limited.capabilities.interrupt, isFalse);
+  });
+}

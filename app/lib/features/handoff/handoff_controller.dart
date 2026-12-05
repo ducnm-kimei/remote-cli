@@ -3,6 +3,8 @@ import 'dart:developer' as developer;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/agents/multi_agent_client.dart';
+
 import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
@@ -84,6 +86,9 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
   }
 
   Future<HandoffDecision> inspect(String id, {ChatModel? selectedModel}) {
+    if (!capabilitiesFor(ref.read(laneClientProvider(serverId)), id).handoff) {
+      return Future.value(const HandoffDecision());
+    }
     if (_checking[id] case final operation?) return operation;
     final operation = _inspect(id, selectedModel: selectedModel);
     _checking[id] = operation;
@@ -216,6 +221,9 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     String? agent,
     bool manual = false,
   }) {
+    if (!capabilitiesFor(ref.read(laneClientProvider(serverId)), id).handoff) {
+      return Future.value(null);
+    }
     if (_transfers[id] case final operation?) return operation;
     final operation = _transfer(
       id,

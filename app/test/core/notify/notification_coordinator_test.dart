@@ -36,12 +36,19 @@ class TestGateway implements NotificationGateway, ProgressNotificationGateway {
   final cancelled = <PendingNotificationAction>[];
   final failed = <PendingNotificationAction>[];
   int permissionRequests = 0;
+  late void Function(NotificationPayload) open;
+  late void Function(PendingNotificationAction) action;
 
   @override
   Future<NotificationPayload?> initialize({
     required void Function(NotificationPayload) onOpen,
     required void Function(PendingNotificationAction) onAction,
-  }) async => launch;
+  }) async {
+    open = onOpen;
+    action = onAction;
+    return launch;
+  }
+
   @override
   Future<bool> requestPermission() async {
     permissionRequests++;

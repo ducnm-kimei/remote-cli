@@ -38,8 +38,11 @@ class RcBridgeClient {
 
   // After reconnecting, callers reload sessions, permissions and visible history.
   void Function()? onReconnect;
+  void Function()? onConnected;
   void Function()? onTransportFailure;
-  Stream<BridgeEvent> get events => _events.stream;
+  late final Stream<BridgeEvent> _sharedEvents = _events.stream
+      .asBroadcastStream();
+  Stream<BridgeEvent> get events => _sharedEvents;
 
   Future<BridgeInfo> info() async =>
       BridgeInfo.fromJson(bridgeObject(await request('GET', '/info')));
@@ -140,8 +143,11 @@ class RcBridgeClient {
             );
             request.headers.set(HttpHeaders.acceptHeader, 'application/json');
             if (body != null) {
+              final bytes = utf8.encode(jsonEncode(body));
               request.headers.contentType = ContentType.json;
-              request.add(utf8.encode(jsonEncode(body)));
+              // Python's HTTP handler reads a fixed byte count, not chunked JSON.
+              request.contentLength = bytes.length;
+              request.add(bytes);
             }
             final response = await request.close();
             final raw = await utf8.decoder.bind(response).join();
@@ -238,7 +244,11 @@ class _BridgeEvents {
               status: response.statusCode,
             );
           }
-          if (reconnecting) client.onReconnect?.call();
+          if (reconnecting) {
+            client.onReconnect?.call();
+          } else {
+            client.onConnected?.call();
+          }
           reconnecting = true;
           await for (final frame in parseSse(response.timeout(idleTimeout))) {
             if (_closed) break;

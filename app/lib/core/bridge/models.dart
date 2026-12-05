@@ -22,13 +22,17 @@ class BridgeBackendInfo {
       installed = json['installed'] as bool,
       version = json['version'] as String?,
       loggedIn = json['loggedIn'] as bool?,
-      binary = json['binary'] as String?;
+      binary = json['binary'] as String?,
+      capabilities = json['capabilities'] is Map<String, dynamic>
+          ? bridgeObject(json['capabilities'])
+          : null;
 
   final String id;
   final bool installed;
   final String? version;
   final bool? loggedIn;
   final String? binary;
+  final Map<String, dynamic>? capabilities;
 }
 
 class BridgeInfo {

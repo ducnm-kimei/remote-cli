@@ -4,6 +4,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/opencode/chat_models.dart';
+import '../../core/agents/multi_agent_client.dart';
 import '../../core/opencode/onboarding_models.dart';
 import '../../ui/widgets/picker_sheet.dart';
 import '../lanes/lanes_controller.dart';
@@ -15,10 +16,15 @@ Future<ChatModel?> showChatModelPicker({
   required String serverId,
   required List<ChatModel> models,
   required ChatModel? selected,
+  String? sessionId,
 }) => showAppSheet<ChatModel>(
   context: context,
-  builder: (_) =>
-      _ChatModelPicker(serverId: serverId, models: models, selected: selected),
+  builder: (_) => _ChatModelPicker(
+    serverId: serverId,
+    models: models,
+    selected: selected,
+    sessionId: sessionId,
+  ),
 );
 
 class _ChatModelPicker extends ConsumerStatefulWidget {
@@ -26,9 +32,11 @@ class _ChatModelPicker extends ConsumerStatefulWidget {
     required this.serverId,
     required this.models,
     required this.selected,
+    this.sessionId,
   });
 
   final String serverId;
+  final String? sessionId;
   final List<ChatModel> models;
   final ChatModel? selected;
 
@@ -47,9 +55,12 @@ class _ChatModelPickerState extends ConsumerState<_ChatModelPicker> {
 
   Future<void> _load() async {
     try {
-      final catalog = await ref
-          .read(laneClientProvider(widget.serverId))
-          ?.providerCatalog();
+      final client = sessionClient(
+        ref.read(laneClientProvider(widget.serverId)),
+        widget.sessionId ?? '',
+      );
+      if (client?.supportsProviderLogin != true) return;
+      final catalog = await client!.providerCatalog();
       if (mounted) setState(() => _catalog = catalog);
     } catch (_) {
       // Chat options remain usable if the provider catalog is unavailable.
@@ -96,9 +107,10 @@ class _ChatModelPickerState extends ConsumerState<_ChatModelPicker> {
       title: 'Chọn model',
       child: ModelPickerContent(
         providerLogin:
-            ref
-                .watch(laneClientProvider(widget.serverId))
-                ?.supportsProviderLogin ??
+            sessionClient(
+              ref.watch(laneClientProvider(widget.serverId)),
+              widget.sessionId ?? '',
+            )?.supportsProviderLogin ??
             true,
         models: models.values.toList(),
         selectedId: widget.selected?.id,

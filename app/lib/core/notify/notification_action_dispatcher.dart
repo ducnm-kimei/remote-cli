@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import '../bridge/rc_bridge_client.dart';
 import '../opencode/opencode_client.dart';
 import 'notification_intent.dart';
 import 'pending_action_queue.dart';
@@ -14,7 +15,7 @@ class NotificationActionDispatcher {
   });
 
   final PendingActionQueue queue;
-  final OpencodeClient? Function(String) clientFor;
+  final OpencodeClient? Function(NotificationPayload) clientFor;
   final Future<void> Function(PendingNotificationAction) onSent;
   final Future<void> Function(PendingNotificationAction) onExpired;
   final Future<void> Function(PendingNotificationAction) onFailure;
@@ -55,7 +56,7 @@ class NotificationActionDispatcher {
       await queue.remove(action);
       return;
     }
-    final client = clientFor(action.target.serverId);
+    final client = clientFor(action.target);
     if (client == null) {
       if (reportUnavailable) await onFailure(action);
       return;
@@ -75,6 +76,12 @@ class NotificationActionDispatcher {
       }
     } on OpencodeHttpException catch (error) {
       if (error.statusCode != 404) {
+        await onFailure(action);
+        return;
+      }
+      expired = true;
+    } on RcBridgeException catch (error) {
+      if (error.status != 404) {
         await onFailure(action);
         return;
       }
