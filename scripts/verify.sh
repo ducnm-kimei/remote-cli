@@ -22,6 +22,8 @@ if [[ -f app/pubspec.yaml ]]; then
     && flutter test --no-pub) || fail=1
 fi
 
+python3 -m unittest discover bridge/tests || fail=1
+
 for p in $(git ls-files --cached --others --exclude-standard '*/package.json' 'package.json'); do
   d="$(dirname "$p")"
   if grep -q '"test"' "$p"; then step "npm test ($d)"; (cd "$d" && npm ci --silent && npm test --silent) || fail=1; fi

@@ -1,0 +1,302 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
+
+void main() {
+  late HttpServer server;
+  late RcBridgeClient client;
+  late String password;
+  late List<String> calls;
+  late List<Map<String, dynamic>> bodies;
+  final session = {
+    'id': 's1',
+    'backend': 'claude',
+    'title': 'Test',
+    'directory': '/home/user/project',
+    'createdAt': '2026-12-05T00:00:00Z',
+    'updatedAt': '2026-12-05T00:00:00Z',
+    'status': 'idle',
+    'model': 'haiku',
+  };
+
+  setUp(() async {
+    password = DateTime.now().microsecondsSinceEpoch.toString();
+    calls = [];
+    bodies = [];
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    client = RcBridgeClient(
+      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+      password: password,
+      timeout: const Duration(milliseconds: 150),
+      connectTimeout: const Duration(milliseconds: 150),
+      idleTimeout: const Duration(milliseconds: 100),
+      reconnectAutomatically: false,
+    );
+  });
+
+  tearDown(() async {
+    await client.close();
+    await server.close(force: true);
+  });
+
+  void respond(HttpRequest request, Object body, {int status = 200}) {
+    request.response.statusCode = status;
+    request.response.headers.contentType = ContentType.json;
+    request.response.write(jsonEncode(body));
+    unawaited(request.response.close());
+  }
+
+  test(
+    'all v1 APIs authenticate and preserve normalized data and IDs',
+    () async {
+      server.listen((request) async {
+        expect(
+          request.headers.value(HttpHeaders.authorizationHeader),
+          'Basic ${base64Encode(utf8.encode('rc:$password'))}',
+        );
+        calls.add('${request.method} ${request.uri}');
+        final raw = await utf8.decoder.bind(request).join();
+        if (raw.isNotEmpty) bodies.add(jsonDecode(raw) as Map<String, dynamic>);
+        final path = request.uri.path;
+        if (path == '/info') {
+          respond(request, {
+            'version': '1.0.0',
+            'pid': 42,
+            'backends': [
+              {
+                'id': 'claude',
+                'installed': true,
+                'loggedIn': true,
+                'version': '2.1.337',
+              },
+            ],
+          });
+        } else if (path == '/sessions') {
+          respond(
+            request,
+            request.method == 'POST' ? session : [session],
+            status: request.method == 'POST' ? 201 : 200,
+          );
+        } else if (path.endsWith('/messages')) {
+          respond(request, [
+            {
+              'id': 'm1',
+              'role': 'assistant',
+              'createdAt': '2026-12-05T00:00:00Z',
+              'parts': [
+                {'id': 'p1', 'type': 'reasoning', 'text': 'Think'},
+                {'id': 'p2', 'type': 'text', 'text': 'pong'},
+                {
+                  'id': 't1',
+                  'type': 'tool',
+                  'tool': 'Read',
+                  'input': {'file_path': 'sample.txt'},
+                  'output': 'contents',
+                  'status': 'completed',
+                },
+              ],
+            },
+          ]);
+        } else if (path.endsWith('/prompt')) {
+          respond(request, {
+            'id': bodies.last['id'],
+            'accepted': true,
+            'duplicate': true,
+          }, status: 202);
+        } else if (path == '/permissions') {
+          respond(request, [
+            {
+              'id': 'r1',
+              'sessionId': 's1',
+              'backend': 'claude',
+              'tool': 'Bash',
+              'input': {'command': 'pwd'},
+              'createdAt': '2026-12-05T00:00:00Z',
+            },
+          ]);
+        } else {
+          respond(request, {'ok': true});
+        }
+      });
+      expect((await client.info()).backends.single.loggedIn, isTrue);
+      expect(
+        (await client.sessions(backend: 'claude')).single.status,
+        BridgeSessionStatus.idle,
+      );
+      expect(
+        (await client.createSession(
+          backend: 'claude',
+          directory: '/home/user/project',
+          model: 'haiku',
+          title: 'Test',
+        )).model,
+        'haiku',
+      );
+      final messages = await client.messages(
+        's1',
+        limit: 2,
+        before: 'cursor +/',
+      );
+      expect(messages.single.parts.map((p) => p.type), [
+        BridgePartType.reasoning,
+        BridgePartType.text,
+        BridgePartType.tool,
+      ]);
+      expect(messages.single.parts.last.output, 'contents');
+      expect(
+        (await client.prompt('s1', id: 'stable-id', text: 'pong')).duplicate,
+        isTrue,
+      );
+      await client.interrupt('s1');
+      expect((await client.permissions()).single.tool, 'Bash');
+      await client.replyPermission(
+        'r1',
+        BridgePermissionDecision.once,
+        message: 'OK',
+      );
+      expect(calls, contains('GET /sessions?backend=claude'));
+      expect(
+        calls.any((call) => call.contains('before=cursor+%2B%2F')),
+        isTrue,
+      );
+      expect(bodies[1], {'id': 'stable-id', 'text': 'pong'});
+      expect(bodies.last, {'decision': 'once', 'message': 'OK'});
+    },
+  );
+
+  test('structured errors include auth status and code', () async {
+    server.listen(
+      (request) => respond(request, {
+        'error': {'code': 'unauthorized', 'message': 'Cần xác thực bridge.'},
+      }, status: 401),
+    );
+    await expectLater(
+      client.info(),
+      throwsA(
+        isA<RcBridgeException>()
+            .having((e) => e.status, 'status', 401)
+            .having((e) => e.code, 'code', 'unauthorized'),
+      ),
+    );
+  });
+
+  test('SSE accepts fragmented UTF8, comments and malformed frames', () async {
+    server.listen((request) async {
+      expect(request.uri.path, '/events');
+      expect(request.headers.value(HttpHeaders.authorizationHeader), isNotNull);
+      request.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+      );
+      final frame = utf8.encode(
+        ': hb\n\ndata: invalid\n\ndata: {"id":"e1","type":"part.delta","backend":"claude","sessionId":"s1","at":"2026-12-05T00:00:00Z","data":{"delta":"Việt"}}\n\n',
+      );
+      for (final byte in frame) {
+        request.response.add([byte]);
+      }
+      await request.response.close();
+    });
+    final frames = await client.events.toList();
+    expect(frames.single.data['delta'], 'Việt');
+  });
+
+  test('SSE header timeout closes the pending connection', () async {
+    server.listen((request) {});
+    final errors = <Object>[];
+    final done = Completer<void>();
+    client.events.listen(
+      (_) {},
+      onError: (Object error) => errors.add(error),
+      onDone: done.complete,
+    );
+    await done.future.timeout(const Duration(seconds: 1));
+    expect(errors.single, isA<TimeoutException>());
+  });
+
+  test('SSE reconnects and close cancels its retry timer', () async {
+    await client.close();
+    client = RcBridgeClient(
+      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+      password: password,
+      retryDelay: (_) => const Duration(milliseconds: 5),
+    );
+    var opens = 0;
+    var reconnects = 0;
+    client.onReconnect = () => reconnects++;
+    server.listen((request) async {
+      opens++;
+      request.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+      );
+      request.response.write(
+        'data: {"id":"e$opens","type":"session.status","backend":"claude","sessionId":"s1","at":"2026-12-05T00:00:00Z","data":{"status":"idle"}}\n\n',
+      );
+      await request.response.close();
+    });
+    final seen = <BridgeEvent>[];
+    final twice = Completer<void>();
+    final subscription = client.events.listen((event) {
+      seen.add(event);
+      if (seen.length == 2) twice.complete();
+    });
+    await twice.future.timeout(const Duration(seconds: 1));
+    await client.close();
+    await subscription.cancel();
+    expect(reconnects, 1);
+    expect(opens, 2);
+    expect(seen.map((event) => event.id), ['e1', 'e2']);
+  });
+
+  test('REST timeout aborts requests that never send headers', () async {
+    final entered = Completer<void>();
+    server.listen((request) => entered.complete());
+    final result = client.info();
+    await entered.future;
+    await expectLater(result, throwsA(isA<TimeoutException>()));
+  });
+
+  test(
+    'closing client cancels REST and SSE while headers are pending',
+    () async {
+      var count = 0;
+      final entered = Completer<void>();
+      server.listen((request) {
+        if (++count == 2) entered.complete();
+      });
+      final pending = client.info();
+      final expected = expectLater(pending, throwsA(isA<HttpException>()));
+      final events = client.events.toList();
+      await entered.future;
+      await client.close().timeout(const Duration(seconds: 1));
+      await expected;
+      expect(await events, isEmpty);
+    },
+  );
+
+  test(
+    'SSE idle timer includes heartbeat bytes and releases stalled stream',
+    () async {
+      server.listen((request) async {
+        request.response.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+        );
+        request.response.write(': hb\n\n');
+        await request.response.flush();
+      });
+      final errors = <Object>[];
+      final done = Completer<void>();
+      client.events.listen(
+        (_) {},
+        onError: (Object error) => errors.add(error),
+        onDone: done.complete,
+      );
+      await done.future.timeout(const Duration(seconds: 1));
+      expect(errors.single, isA<TimeoutException>());
+    },
+  );
+}

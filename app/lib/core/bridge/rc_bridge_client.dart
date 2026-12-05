@@ -1,0 +1,298 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import '../opencode/sse_client.dart' show parseSse;
+import '../opencode/tunnel_http.dart';
+import 'models.dart';
+
+export 'models.dart';
+
+class RcBridgeClient {
+  RcBridgeClient({
+    required this.baseUrl,
+    required String password,
+    this.timeout = const Duration(seconds: 10),
+    Duration connectTimeout = const Duration(seconds: 5),
+    Duration idleTimeout = const Duration(seconds: 45),
+    bool reconnectAutomatically = true,
+    Duration Function(int)? retryDelay,
+  }) : _authorization = 'Basic ${base64Encode(utf8.encode('rc:$password'))}',
+       _scope = TunnelHttpScope.forUrl(baseUrl) {
+    _events = _BridgeEvents(
+      this,
+      connectTimeout,
+      idleTimeout,
+      reconnectAutomatically,
+      retryDelay ??
+          (attempt) =>
+              Duration(seconds: [1, 2, 5, 10, 30][attempt.clamp(0, 4)]),
+    );
+  }
+
+  final Uri baseUrl;
+  final Duration timeout;
+  final String _authorization;
+  final TunnelHttpScope _scope;
+  late final _BridgeEvents _events;
+
+  // After reconnecting, callers reload sessions, permissions and visible history.
+  void Function()? onReconnect;
+  void Function()? onTransportFailure;
+  Stream<BridgeEvent> get events => _events.stream;
+
+  Future<BridgeInfo> info() async =>
+      BridgeInfo.fromJson(bridgeObject(await request('GET', '/info')));
+
+  Future<List<BridgeSession>> sessions({String? backend}) async => bridgeList(
+    await request('GET', '/sessions', query: {'backend': ?backend}),
+    BridgeSession.fromJson,
+  );
+
+  Future<BridgeSession> createSession({
+    required String backend,
+    required String directory,
+    String? model,
+    String? title,
+  }) async => BridgeSession.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '/sessions',
+        body: {
+          'backend': backend,
+          'directory': directory,
+          'model': ?model,
+          'title': ?title,
+        },
+      ),
+    ),
+  );
+
+  String _sessionPath(String id) => '/sessions/${Uri.encodeComponent(id)}';
+
+  Future<List<BridgeMessage>> messages(
+    String sessionId, {
+    int limit = 100,
+    String? before,
+  }) async => bridgeList(
+    await request(
+      'GET',
+      '${_sessionPath(sessionId)}/messages',
+      query: {'limit': '$limit', 'before': ?before},
+    ),
+    BridgeMessage.fromJson,
+  );
+
+  Future<BridgePromptReceipt> prompt(
+    String sessionId, {
+    required String id,
+    required String text,
+    String? model,
+  }) async => BridgePromptReceipt.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '${_sessionPath(sessionId)}/prompt',
+        body: {'id': id, 'text': text, 'model': ?model},
+      ),
+    ),
+  );
+
+  Future<void> interrupt(String sessionId) async {
+    await request('POST', '${_sessionPath(sessionId)}/interrupt');
+  }
+
+  Future<List<BridgePermission>> permissions() async => bridgeList(
+    await request('GET', '/permissions'),
+    BridgePermission.fromJson,
+  );
+
+  Future<void> replyPermission(
+    String id,
+    BridgePermissionDecision decision, {
+    String? message,
+  }) async {
+    await request(
+      'POST',
+      '/permissions/${Uri.encodeComponent(id)}/reply',
+      body: {'decision': decision.name, 'message': ?message},
+    );
+  }
+
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+  }) async {
+    final operation = _scope.open();
+    try {
+      return await operation
+          .bind(() async {
+            final url = baseUrl
+                .resolve(path)
+                .replace(queryParameters: query.isEmpty ? null : query);
+            final request = await operation.open(method, url);
+            request.headers.set(
+              HttpHeaders.authorizationHeader,
+              _authorization,
+            );
+            request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+            if (body != null) {
+              request.headers.contentType = ContentType.json;
+              request.add(utf8.encode(jsonEncode(body)));
+            }
+            final response = await request.close();
+            final raw = await utf8.decoder.bind(response).join();
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+              String code = 'http_error';
+              String message = 'Yêu cầu rc-bridge thất bại.';
+              try {
+                final error = bridgeObject(
+                  bridgeObject(jsonDecode(raw))['error'],
+                );
+                code = error['code'] as String;
+                message = error['message'] as String;
+              } on FormatException {
+                // Never surface an unrelated HTML page or credentials from a proxy.
+              }
+              throw RcBridgeException(
+                code,
+                message,
+                status: response.statusCode,
+              );
+            }
+            return raw.isEmpty ? null : jsonDecode(raw);
+          }())
+          .timeout(timeout);
+    } finally {
+      operation.close();
+    }
+  }
+
+  Future<void> close() async {
+    final stopped = _events.close();
+    _scope.close();
+    await stopped;
+  }
+}
+
+class _BridgeEvents {
+  _BridgeEvents(
+    this.client,
+    this.connectTimeout,
+    this.idleTimeout,
+    this.reconnectAutomatically,
+    this.retryDelay,
+  );
+
+  final RcBridgeClient client;
+  final Duration connectTimeout;
+  final Duration idleTimeout;
+  final bool reconnectAutomatically;
+  final Duration Function(int) retryDelay;
+  late final _controller = StreamController<BridgeEvent>(
+    onListen: () => _running = _run(),
+    onCancel: _stop,
+  );
+  Stream<BridgeEvent> get stream => _controller.stream;
+  TunnelHttpOperation? _operation;
+  Future<void>? _running;
+  Timer? _retry;
+  Completer<void>? _wake;
+  bool _closed = false;
+
+  Future<void> _run() async {
+    var attempt = 0;
+    var reconnecting = false;
+    try {
+      while (!_closed && !client._scope.closed) {
+        TunnelHttpOperation? operation;
+        try {
+          operation = client._scope.open(exclusive: 'rc-bridge-sse');
+          _operation = operation;
+          operation.http.connectionTimeout = connectTimeout;
+          final response = await operation
+              .bind(() async {
+                final request = await operation!.open(
+                  'GET',
+                  client.baseUrl.resolve('/events'),
+                );
+                request.headers.set(
+                  HttpHeaders.authorizationHeader,
+                  client._authorization,
+                );
+                request.headers.set(
+                  HttpHeaders.acceptHeader,
+                  'text/event-stream',
+                );
+                return request.close();
+              }())
+              .timeout(connectTimeout);
+          if (response.statusCode != 200 ||
+              response.headers.contentType?.mimeType != 'text/event-stream') {
+            throw RcBridgeException(
+              'sse_failed',
+              'Không mở được luồng sự kiện rc-bridge.',
+              status: response.statusCode,
+            );
+          }
+          if (reconnecting) client.onReconnect?.call();
+          reconnecting = true;
+          await for (final frame in parseSse(response.timeout(idleTimeout))) {
+            if (_closed) break;
+            try {
+              final event = BridgeEvent.fromJson(frame);
+              attempt = 0;
+              _controller.add(event);
+            } on FormatException {
+              // A damaged frame must not discard the next complete event.
+            } on TypeError {
+              // Ignore frames missing required v1 envelope fields.
+            }
+          }
+          if (!_closed && !operation.superseded) {
+            client.onTransportFailure?.call();
+          }
+        } catch (error, stack) {
+          if (!_closed &&
+              !client._scope.closed &&
+              operation?.superseded != true) {
+            _controller.addError(error, stack);
+            client.onTransportFailure?.call();
+          }
+        } finally {
+          operation?.close();
+          _operation = null;
+        }
+        if (_closed ||
+            client._scope.closed ||
+            !reconnectAutomatically ||
+            operation?.superseded == true) {
+          break;
+        }
+        final wake = Completer<void>();
+        _wake = wake;
+        _retry = Timer(retryDelay(attempt++), wake.complete);
+        await wake.future;
+        _retry = null;
+        _wake = null;
+      }
+    } finally {
+      unawaited(_controller.close());
+    }
+  }
+
+  void _stop() {
+    _closed = true;
+    _operation?.close();
+    _retry?.cancel();
+    if (_wake?.isCompleted == false) _wake!.complete();
+  }
+
+  Future<void> close() async {
+    _stop();
+    await _running;
+  }
+}
