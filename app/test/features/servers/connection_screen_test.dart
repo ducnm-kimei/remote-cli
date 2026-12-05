@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend.dart';
 import 'package:remote_cli/core/connection/connection_failure.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/ssh/host_key_policy.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/servers/cli_selection.dart';
 import 'package:remote_cli/features/servers/connection_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
@@ -124,6 +126,138 @@ void main() {
     );
     expect(find.byKey(ValueKey('filter-${server.id}')), findsOneWidget);
     expect(find.text('Thử lại'), findsNothing);
+  });
+
+  testWidgets(
+    'CLI selection phase renders all choices with opencode selected',
+    (tester) async {
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.locatingOpencode,
+          cliSetup: CliSetupPhase.choosing,
+          backends: {
+            AgentBackendId.opencode: AgentBackendState(
+              availability: AgentAvailability.ready,
+              binary: '/usr/local/bin/opencode',
+              version: '1.19.6',
+            ),
+            AgentBackendId.claude: AgentBackendState(
+              availability: AgentAvailability.missing,
+            ),
+            AgentBackendId.antigravity: AgentBackendState(
+              availability: AgentAvailability.missing,
+            ),
+          },
+        ),
+      );
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: ConnectionScreen(
+              serverId: server.id,
+              autoLeaveOnReady: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byKey(const ValueKey('cli-selection')), findsOneWidget);
+      expect(find.byKey(const ValueKey('select-cli-opencode')), findsOneWidget);
+      expect(find.byKey(const ValueKey('select-cli-claude')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('select-cli-antigravity')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<CheckboxListTile>(
+              find.byKey(const ValueKey('select-cli-opencode')),
+            )
+            .value,
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'installed Claude label includes version without a future-control note',
+    () {
+      final label = cliStatusLabel(
+        AgentBackendId.claude,
+        const AgentBackendState(
+          availability: AgentAvailability.installed,
+          binary: '/home/test/.local/bin/claude',
+          version: '2.1.0',
+        ),
+      );
+
+      expect(label, contains('Đã cài'));
+      expect(label, contains('2.1.0'));
+      expect(label, isNot(contains('sắp hỗ trợ')));
+    },
+  );
+
+  testWidgets('ready connection opens CLI selection from its summary', (
+    tester,
+  ) async {
+    manager.sshConnections[server.id] = FakeSshConnection();
+    manager.emit(
+      server.id,
+      const ServerConnection(
+        status: ConnectionStatus.ready,
+        enabledBackends: {AgentBackendId.opencode},
+        backends: {
+          AgentBackendId.opencode: AgentBackendState(
+            availability: AgentAvailability.ready,
+            binary: '/usr/local/bin/opencode',
+            version: '1.19.6',
+          ),
+          AgentBackendId.claude: AgentBackendState(
+            availability: AgentAvailability.installed,
+            binary: '/home/test/.local/bin/claude',
+            version: '2.1.0',
+          ),
+          AgentBackendId.antigravity: AgentBackendState(
+            availability: AgentAvailability.missing,
+          ),
+        },
+      ),
+    );
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          home: ConnectionScreen(serverId: server.id, autoLeaveOnReady: false),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Thêm/đổi CLI'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('manage-cli')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('cli-selection')), findsOneWidget);
+    expect(find.text('CLI'), findsOneWidget);
+    expect(find.text('Lưu và chuẩn bị CLI'), findsOneWidget);
+    expect(find.byKey(const ValueKey('select-cli-opencode')), findsOneWidget);
+    expect(find.byKey(const ValueKey('select-cli-claude')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('select-cli-antigravity')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<CheckboxListTile>(
+            find.byKey(const ValueKey('select-cli-opencode')),
+          )
+          .value,
+      isTrue,
+    );
   });
 
   for (final status in [

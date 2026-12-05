@@ -380,7 +380,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         ),
       );
 
-      if (!profile.hasSelectedBackends) {
+      if (!profile.hasSelectedBackends || profile.cliChoiceVersion < 1) {
         attempt.cliSetup = CliSetupPhase.detecting;
         _set(
           serverId,

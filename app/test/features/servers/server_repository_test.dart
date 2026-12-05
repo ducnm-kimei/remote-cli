@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/server_profile.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
@@ -194,6 +195,27 @@ void main() {
     ]);
     expect(await repository.list(), hasLength(2));
   });
+
+  test(
+    'saving another server retains the existing CLI choice version',
+    () async {
+      final selected = testServer().withBackends({
+        AgentBackendId.opencode,
+        AgentBackendId.claude,
+      });
+      final another = testServer(id: '00000000-0000-4000-8000-000000000002');
+      await repository.save(selected, secret: testPasswordSecret);
+      await repository.save(another, secret: testPasswordSecret);
+
+      expect((await repository.get(selected.id))!.cliChoiceVersion, 1);
+      final savedProfiles =
+          jsonDecode(store.values[ServerRepository.profilesKey]!) as List;
+      final first = ServerProfile.fromJson(
+        savedProfiles.first as Map<String, dynamic>,
+      );
+      expect(first.cliChoiceVersion, 1);
+    },
+  );
 
   test('failed profile write restores old credentials and state', () async {
     final profile = testServer();

@@ -36,6 +36,7 @@ class ConnectionScreen extends ConsumerStatefulWidget {
 
 class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
   bool _leaving = false;
+  bool _manageCli = false;
   @override
   void initState() {
     super.initState();
@@ -81,6 +82,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
     final profile = profiles
         ?.where((profile) => profile.id == widget.serverId)
         .firstOrNull;
+    final manageCli = widget.manageCli || _manageCli;
     if (_shouldLeave(connection)) {
       // A root host-key dialog can pause this route's provider listener. A fast
       // handshake may reach ready before that dialog finishes closing.
@@ -153,23 +155,23 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                   ),
                 if (connection.cliSetup == CliSetupPhase.detecting ||
                     connection.cliSetup == CliSetupPhase.choosing ||
-                    (widget.manageCli &&
+                    (manageCli &&
                         !connection.isBusy &&
                         ref
                                 .read(connectionManagerProvider.notifier)
                                 .sshFor(widget.serverId) !=
                             null))
-                  CliSelection(
-                    serverId: widget.serverId,
-                    settings: widget.manageCli,
-                  ),
+                  CliSelection(serverId: widget.serverId, settings: manageCli),
                 if (connection.cliSetup == CliSetupPhase.preparing)
                   const ListTile(
                     leading: CircularProgressIndicator(),
                     title: Text('Đang chuẩn bị CLI…'),
                   ),
-                if (!widget.manageCli &&
-                    (connection.cliSetup == CliSetupPhase.complete ||
+                if (connection.status == ConnectionStatus.ready)
+                  CliLoginSteps(serverId: widget.serverId),
+                if (!manageCli &&
+                    (connection.status == ConnectionStatus.ready ||
+                        connection.cliSetup == CliSetupPhase.complete ||
                         (connection.cliSetup == CliSetupPhase.none &&
                             connection.backends.keys.any(
                               (id) => id != AgentBackendId.opencode,
@@ -178,9 +180,19 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     connection: connection,
                     serverId: widget.serverId,
                   ),
-                if (connection.status == ConnectionStatus.ready)
-                  CliLoginSteps(serverId: widget.serverId),
-                if (!widget.manageCli &&
+                if (!manageCli && connection.status == ConnectionStatus.ready)
+                  TextButton.icon(
+                    key: const ValueKey('manage-cli'),
+                    onPressed: () => setState(() => _manageCli = true),
+                    icon: const Icon(Icons.tune),
+                    label: const Text('Thêm/đổi CLI'),
+                  ),
+                if (_manageCli && !widget.manageCli)
+                  TextButton(
+                    onPressed: () => setState(() => _manageCli = false),
+                    child: const Text('Xong'),
+                  ),
+                if (!manageCli &&
                     connection.status == ConnectionStatus.ready &&
                     connection.backends.values.any(
                       (backend) =>
@@ -199,7 +211,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                   ),
                 if (connection.status == ConnectionStatus.ready &&
                     connection.readyBackends.isNotEmpty &&
-                    !widget.manageCli)
+                    !manageCli)
                   FilledButton(
                     onPressed: _leaveForChat,
                     child: const Text('Mở Chat'),
@@ -418,6 +430,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
   bool _shouldLeave(ServerConnection connection) =>
       widget.autoLeaveOnReady &&
       !widget.manageCli &&
+      !_manageCli &&
       connection.status == ConnectionStatus.ready &&
       connection.readyBackends.isNotEmpty &&
       connection.enabledBackends.every(

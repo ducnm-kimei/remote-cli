@@ -143,7 +143,7 @@ String cliStatusLabel(AgentBackendId id, AgentBackendState? state) {
   if (state == null) return 'Đang phát hiện…';
   if (state.availability == AgentAvailability.installed &&
       id != AgentBackendId.opencode) {
-    return 'Đã cài — sắp hỗ trợ điều khiển${state.version == null ? '' : '\nPhiên bản ${state.version}'}';
+    return 'Đã cài${state.version == null ? '' : '\nPhiên bản ${state.version}'}';
   }
   return state.label;
 }

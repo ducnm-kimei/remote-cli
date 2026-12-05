@@ -126,21 +126,82 @@ void main() {
   });
 
   test(
-    'legacy JSON defaults to opencode and never probes other CLIs',
+    'legacy profile selects another CLI once and reconnects without asking',
     () async {
       final json = profile.toJson()
-        ..remove('enabledBackends')
-        ..remove('hasSelectedBackends');
+        ..['hasSelectedBackends'] = true
+        ..remove('cliChoiceVersion');
       final legacy = ServerProfile.fromJson(json);
       expect(legacy.enabledBackends, {AgentBackendId.opencode});
       expect(legacy.hasSelectedBackends, isTrue);
+      expect(legacy.cliChoiceVersion, 0);
       await repository.save(legacy, secret: testPasswordSecret);
-      await manager.connect(profile.id);
-      expect(openCalls, 1);
-      expect(ssh.commands, isEmpty);
+
+      final connecting = manager.connect(profile.id);
+      await _flush();
+      final selection = container.read(connectionManagerProvider)[profile.id]!;
+      expect(selection.cliSetup, CliSetupPhase.choosing);
+      expect(selection.enabledBackends, {AgentBackendId.opencode});
+      expect(selection.backends.keys, containsAll(AgentBackendId.values));
+      expect(selection.backends[AgentBackendId.opencode]!.installed, isTrue);
+      expect(
+        selection.backends[AgentBackendId.claude]!.availability,
+        AgentAvailability.missing,
+      );
+      expect(
+        selection.backends[AgentBackendId.antigravity]!.availability,
+        AgentAvailability.missing,
+      );
+      expect(openCalls, 0);
+
+      await manager.selectBackends(profile.id, {
+        AgentBackendId.opencode,
+        AgentBackendId.claude,
+      });
+      await connecting;
+      expect((await repository.get(profile.id))!.hasSelectedBackends, isTrue);
+      expect((await repository.get(profile.id))!.cliChoiceVersion, 1);
+      expect((await repository.get(profile.id))!.enabledBackends, {
+        AgentBackendId.opencode,
+        AgentBackendId.claude,
+      });
       expect(
         container.read(connectionManagerProvider)[profile.id]!.status,
         ConnectionStatus.ready,
+      );
+
+      await manager.disconnect(profile.id);
+      final next = _InstallSsh()..claudeInstalled = true;
+      final restored = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(store),
+          sshConnectorProvider.overrideWithValue(FakeSshConnector(next)),
+          openOpencodeProvider.overrideWithValue(
+            (ssh, {onStage, options}) async => OpencodeConnection(
+              tunnel: _Tunnel(),
+              client: OpencodeClient(
+                baseUrl: Uri.parse('http://127.0.0.1:12345'),
+              ),
+              version: '1.19.6',
+            ),
+          ),
+        ],
+      );
+      addTearDown(restored.dispose);
+      await restored
+          .read(connectionManagerProvider.notifier)
+          .connect(profile.id);
+      expect(
+        restored.read(connectionManagerProvider)[profile.id]!.cliSetup,
+        CliSetupPhase.none,
+      );
+      expect(
+        restored.read(connectionManagerProvider)[profile.id]!.status,
+        ConnectionStatus.ready,
+      );
+      expect(
+        next.commands.any((command) => command.contains('install.sh')),
+        isFalse,
       );
     },
   );
@@ -150,6 +211,7 @@ void main() {
       ServerProfile.fromJson({
         ...profile.toJson(),
         'hasSelectedBackends': false,
+        'cliChoiceVersion': 0,
       }),
       secret: testPasswordSecret,
     );
@@ -196,6 +258,7 @@ void main() {
       AgentBackendId.opencode,
       AgentBackendId.claude,
     });
+    expect((await repository.get(profile.id))!.cliChoiceVersion, 1);
 
     await manager.disconnect(profile.id);
     // Model a fresh transport on reconnect, as the real connector does.
@@ -296,6 +359,7 @@ void main() {
       ServerProfile.fromJson({
         ...profile.toJson(),
         'hasSelectedBackends': false,
+        'cliChoiceVersion': 0,
       }),
       secret: testPasswordSecret,
     );
@@ -304,6 +368,7 @@ void main() {
     await manager.disconnect(profile.id);
     await connecting;
     expect((await repository.get(profile.id))!.hasSelectedBackends, isFalse);
+    expect((await repository.get(profile.id))!.cliChoiceVersion, 0);
     expect(
       container.read(connectionManagerProvider)[profile.id]!.status,
       ConnectionStatus.idle,

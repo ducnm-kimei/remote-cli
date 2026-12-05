@@ -230,11 +230,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Chat đã mở'), findsNothing);
       final skip = find.byKey(const ValueKey('login-skip-claude'));
-      await tester.scrollUntilVisible(
-        skip,
-        250,
-        scrollable: find.byType(Scrollable).first,
-      );
+      await tester.ensureVisible(skip);
+      await tester.pumpAndSettle();
       await tester.tap(skip);
       await tester.pumpAndSettle();
       expect(find.text('Chat đã mở'), findsOneWidget);

@@ -23,4 +23,5 @@ ServerProfile testServer({
   authType: authType,
   hostKeyFingerprint: hostKeyFingerprint,
   createdAt: DateTime.utc(2026, 12, 4, 10),
+  cliChoiceVersion: 1,
 );

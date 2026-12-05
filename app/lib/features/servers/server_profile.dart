@@ -14,6 +14,7 @@ class ServerProfile {
     required this.createdAt,
     this.enabledBackends = const {AgentBackendId.opencode},
     this.hasSelectedBackends = true,
+    this.cliChoiceVersion = 0,
   });
 
   final String id;
@@ -26,6 +27,7 @@ class ServerProfile {
   final DateTime createdAt;
   final Set<AgentBackendId> enabledBackends;
   final bool hasSelectedBackends;
+  final int cliChoiceVersion;
 
   ServerProfile withHostKeyFingerprint(String? fingerprint) => ServerProfile(
     id: id,
@@ -38,6 +40,7 @@ class ServerProfile {
     createdAt: createdAt,
     enabledBackends: enabledBackends,
     hasSelectedBackends: hasSelectedBackends,
+    cliChoiceVersion: cliChoiceVersion,
   );
 
   ServerProfile withBackends(Set<AgentBackendId> backends) => ServerProfile(
@@ -51,6 +54,7 @@ class ServerProfile {
     createdAt: createdAt,
     enabledBackends: Set.unmodifiable(backends),
     hasSelectedBackends: true,
+    cliChoiceVersion: 1,
   );
 
   Map<String, dynamic> toJson() => {
@@ -64,6 +68,7 @@ class ServerProfile {
     'createdAt': createdAt.toIso8601String(),
     'enabledBackends': enabledBackends.map((id) => id.name).toList()..sort(),
     'hasSelectedBackends': hasSelectedBackends,
+    'cliChoiceVersion': cliChoiceVersion,
   };
 
   factory ServerProfile.fromJson(Map<String, dynamic> json) => ServerProfile(
@@ -82,6 +87,7 @@ class ServerProfile {
                 .whereType<AgentBackendId>(),
           )
         : const {AgentBackendId.opencode},
-    hasSelectedBackends: json['hasSelectedBackends'] as bool? ?? true,
+    hasSelectedBackends: json['hasSelectedBackends'] as bool? ?? false,
+    cliChoiceVersion: json['cliChoiceVersion'] as int? ?? 0,
   );
 }

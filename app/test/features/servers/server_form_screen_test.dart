@@ -142,6 +142,7 @@ void main() {
         final saved = repository.saves.single;
         expect(saved.profile.authType, ServerAuthType.privateKey);
         expect(saved.profile.hasSelectedBackends, isFalse);
+        expect(saved.profile.cliChoiceVersion, 0);
         expect(saved.secret!.privateKey, testPrivateKey);
         expect(
           saved.secret!.passphrase,
