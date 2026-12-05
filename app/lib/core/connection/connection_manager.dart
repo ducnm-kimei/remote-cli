@@ -10,6 +10,7 @@ import '../../features/settings/settings_controller.dart';
 import '../opencode/bootstrap.dart';
 import '../opencode/opencode_client.dart';
 import '../opencode/opencode_connection.dart';
+import '../opencode/semver.dart';
 import '../ssh/dartssh_connector.dart';
 import '../ssh/host_key_policy.dart';
 import '../ssh/local_forwarder.dart';
@@ -38,6 +39,7 @@ class ServerConnection {
     this.error,
     this.hostKey,
     this.version,
+    this.protocol = OpencodeProtocol.v1,
     this.localPort,
     this.operationBusy = false,
     this.operationLog = '',
@@ -53,6 +55,7 @@ class ServerConnection {
   final ConnectionFailure? error;
   final HostKeyInfo? hostKey;
   final String? version;
+  final OpencodeProtocol protocol;
   final int? localPort;
   final bool operationBusy;
   final String operationLog;
@@ -199,6 +202,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
               nextRetryAt: prior?.nextRetryAt,
               lastError: prior?.lastError,
               version: prior?.version,
+              protocol: prior?.protocol ?? OpencodeProtocol.v1,
               localPort: prior?.localPort,
               restartStatus: prior?.restartStatus ?? OpencodeRestartStatus.none,
             )
@@ -488,6 +492,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           nextRetryAt: current?.nextRetryAt,
           lastError: current?.lastError,
           version: current?.version,
+          protocol: current?.protocol ?? OpencodeProtocol.v1,
           localPort: current?.localPort,
           operationBusy: current?.operationBusy ?? false,
           operationLog: current?.operationLog ?? '',
@@ -513,6 +518,13 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             restartStatus: OpencodeRestartStatus.running,
           ),
         );
+      },
+      ensureV2Password: () async {
+        final password = await ref
+            .read(serverRepositoryProvider.notifier)
+            .ensureOpencodePassword(serverId);
+        attempt.secret = attempt.secret?.withOpencodePassword(password);
+        return password;
       },
     );
     final opened = !attempt.reconnecting
@@ -543,6 +555,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       ServerConnection(
         status: ConnectionStatus.ready,
         version: opened.version,
+        protocol: opened.protocol,
         localPort: opened.localPort,
         operationLog: state[serverId]?.operationLog ?? '',
         restartStatus: attempt.recovery.used
@@ -566,6 +579,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         error: current.error,
         hostKey: current.hostKey,
         version: current.version,
+        protocol: current.protocol,
         localPort: current.localPort,
         operationBusy: true,
         operationLog: '',
@@ -592,6 +606,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         error: current.error,
         hostKey: current.hostKey,
         version: current.version,
+        protocol: current.protocol,
         localPort: current.localPort,
         operationBusy: true,
         operationLog: lines.join('\n'),
@@ -633,6 +648,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         failedAt: current.failedAt,
         error: displayFailure,
         version: current.version,
+        protocol: current.protocol,
         localPort: current.localPort,
         operationLog: current.operationLog,
         operationError: displayFailure.message,
@@ -709,6 +725,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         lastError: failure.message,
         error: failure,
         version: current?.version,
+        protocol: current?.protocol ?? OpencodeProtocol.v1,
         localPort: current?.localPort,
         restartStatus: current?.restartStatus ?? OpencodeRestartStatus.none,
       ),
@@ -840,7 +857,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     ConnectionErrorCode.serverMissing ||
     ConnectionErrorCode.storageFailed => false,
     ConnectionErrorCode.opencodeUnresponsive ||
-    ConnectionErrorCode.opencodePortOccupied => false,
+    ConnectionErrorCode.opencodePortOccupied ||
+    ConnectionErrorCode.opencodeProtocolMismatch ||
+    ConnectionErrorCode.opencodeV2PasswordMismatch => false,
     _ => true,
   };
 
@@ -890,6 +909,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       ?secret?.password,
       ?secret?.privateKey,
       ?secret?.passphrase,
+      ?secret?.opencodePassword,
     ];
     final protected = value.replaceAllMapped(
       RegExp(r'SHA256:[A-Za-z0-9+/]{43}=?'),

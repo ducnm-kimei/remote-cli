@@ -15,6 +15,8 @@ enum ConnectionErrorCode {
   opencodeUnhealthy,
   opencodeUnresponsive,
   opencodePortOccupied,
+  opencodeProtocolMismatch,
+  opencodeV2PasswordMismatch,
   opencodeInstallFailed,
   opencodeUpgradeFailed,
   serverStartFailed,

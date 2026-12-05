@@ -71,10 +71,14 @@ class OpencodeSession {
 
   factory OpencodeSession.fromJson(Map<String, dynamic> json) {
     final time = jsonObject(json['time']);
+    final location = jsonObject(json['location']);
     return OpencodeSession(
       id: jsonString(json['id']) ?? '',
       projectId: jsonString(json['projectID']) ?? '',
-      directory: jsonString(json['directory']) ?? '',
+      directory:
+          jsonString(json['directory']) ??
+          jsonString(location['directory']) ??
+          '',
       parentId: jsonString(json['parentID']),
       title: jsonString(json['title']) ?? 'Lane chưa có tiêu đề',
       updatedAt: jsonTime(time['updated']) ?? jsonTime(time['created']),

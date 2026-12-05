@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -64,14 +65,22 @@ class ServerRepository extends AsyncNotifier<List<ServerProfile>> {
         }
 
         final key = secretKey(profile.id);
-        final previousSecret = secret == null ? null : await _store.read(key);
-        if (secret != null) {
-          await _store.write(key, jsonEncode(secret.toJson()));
+        final previousRaw = secret == null ? null : await _store.read(key);
+        final previousSecret = previousRaw == null
+            ? null
+            : ServerSecret.fromJson(
+                jsonDecode(previousRaw) as Map<String, dynamic>,
+              );
+        final storedSecret = secret?.withOpencodePassword(
+          secret.opencodePassword ?? previousSecret?.opencodePassword,
+        );
+        if (storedSecret != null) {
+          await _store.write(key, jsonEncode(storedSecret.toJson()));
         }
         try {
           await _writeProfiles(profiles);
         } catch (_) {
-          if (secret != null) await _restoreSecret(key, previousSecret);
+          if (secret != null) await _restoreSecret(key, previousRaw);
           rethrow;
         }
         state = AsyncData(List.unmodifiable(profiles));
@@ -100,6 +109,23 @@ class ServerRepository extends AsyncNotifier<List<ServerProfile>> {
         : ServerSecret.fromJson(jsonDecode(raw) as Map<String, dynamic>);
   }
 
+  Future<String> ensureOpencodePassword(String id) => _enqueueWrite(() async {
+    final key = secretKey(id);
+    final raw = await _store.read(key);
+    if (raw == null) throw StateError('Thiếu thông tin xác thực server.');
+    final values = Map<String, dynamic>.from(
+      jsonDecode(raw) as Map<String, dynamic>,
+    );
+    final existing = values['opencodePassword'];
+    if (existing is String && existing.isNotEmpty) return existing;
+    final password = base64UrlEncode(
+      List<int>.generate(32, (_) => Random.secure().nextInt(256)),
+    ).replaceAll('=', '');
+    values['opencodePassword'] = password;
+    await _store.write(key, jsonEncode(values));
+    return password;
+  });
+
   Future<void> _writeProfiles(List<ServerProfile> profiles) => _store.write(
     profilesKey,
     jsonEncode(profiles.map((profile) => profile.toJson()).toList()),
@@ -111,7 +137,7 @@ class ServerRepository extends AsyncNotifier<List<ServerProfile>> {
       : _store.write(key, previousSecret);
 
   // Serialize read-modify-write operations so simultaneous edits cannot lose data.
-  Future<void> _enqueueWrite(Future<void> Function() action) {
+  Future<T> _enqueueWrite<T>(Future<T> Function() action) {
     final operation = _pendingWrite.then((_) => action());
     _pendingWrite = operation.then<void>(
       (_) {},

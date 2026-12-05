@@ -1,5 +1,31 @@
 const minSupportedOpencode = '1.19.0';
 
+enum OpencodeProtocol { v1, v2 }
+
+class OpencodeVersion {
+  OpencodeVersion(this.value, this.semanticVersion)
+    : protocol = semanticVersion.major >= 2
+          ? OpencodeProtocol.v2
+          : OpencodeProtocol.v1;
+
+  final String value;
+  final SemanticVersion semanticVersion;
+  final OpencodeProtocol protocol;
+
+  static final _outputPattern = RegExp(
+    r'(?<![0-9A-Za-z])v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+    r'(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?(?![0-9A-Za-z])',
+  );
+
+  static OpencodeVersion? parseOutput(String output) {
+    final match = _outputPattern.firstMatch(output.trim());
+    if (match == null) return null;
+    final rawVersion = match.group(0)!.replaceFirst(RegExp(r'^v'), '');
+    final semanticVersion = SemanticVersion.parse(rawVersion);
+    return OpencodeVersion(rawVersion, semanticVersion);
+  }
+}
+
 class SemanticVersion implements Comparable<SemanticVersion> {
   const SemanticVersion({
     required this.major,

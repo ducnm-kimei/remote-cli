@@ -34,6 +34,7 @@ class OpencodeRequestFailure implements Exception {
       SocketException() => 'socket',
       HttpException() => 'transport',
       FormatException() => 'invalid_response',
+      UnsupportedOnV2() => 'unsupported_on_v2',
       _ => 'unknown',
     },
   );
@@ -49,6 +50,7 @@ class OpencodeRequestFailure implements Exception {
     'transport' => 'mất kết nối HTTP',
     'invalid_response' => 'phản hồi không hợp lệ',
     'snapshot_overlap' => 'tin nhắn đang thay đổi, cần đồng bộ lại',
+    'unsupported_on_v2' => 'Chưa hỗ trợ trên opencode v2 (đang làm)',
     _ => 'lỗi không xác định',
   };
 
