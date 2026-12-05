@@ -711,6 +711,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('plan'));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('first-session-message')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('first-session-message')));
       await tester.enterText(
         find.byKey(const ValueKey('first-session-message')),

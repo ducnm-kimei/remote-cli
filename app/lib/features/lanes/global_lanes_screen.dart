@@ -16,7 +16,6 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/cli_logo.dart';
 import '../../core/agents/multi_agent_client.dart';
-import 'bridge_connection_provider.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../ui/shell/session_selection.dart';
@@ -35,6 +34,7 @@ import 'lanes_controller.dart';
 import 'backend_lanes.dart';
 import 'session_actions.dart';
 import 'session_preferences.dart';
+import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
 import '../../core/notify/notification_banner.dart';
 
@@ -139,12 +139,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ? _filter
         : null;
     final canCreate = servers.any(
-      (server) =>
-          (selectedFilter == null || selectedFilter == server.profile.id) &&
-          ref
-              .watch(controllableBackendsProvider(server.profile.id))
-              .intersection(server.profile.enabledBackends)
-              .isNotEmpty,
+      (server) => ref.watch(sessionSshConnectedProvider(server.profile.id)),
     );
     final query = _search.text.trim().toLowerCase();
     final entries =
@@ -603,7 +598,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       lane.backend.label,
       entry.server.profile.name,
       _projectName(entry.server.state, lane),
-      _relativeUpdatedAt(lane.updatedAt, DateTime.now().toUtc()),
+      _relativeUpdatedAt(lane.updatedAt, ref.read(staleLaneClockProvider)()),
     ];
     if (entry.flags.pinned) sub.add('Đã ghim');
     final activity =
@@ -1114,21 +1109,27 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final profiles =
         ref.read(serverRepositoryProvider).asData?.value ??
         const <ServerProfile>[];
-    final ready = profiles.where((profile) {
-      return ref
-          .read(controllableBackendsProvider(profile.id))
-          .intersection(profile.enabledBackends)
-          .isNotEmpty;
-    }).toList();
-    if (ready.isEmpty) return;
+    if (!profiles.any(
+      (profile) => ref.read(sessionSshConnectedProvider(profile.id)),
+    )) {
+      return;
+    }
+    final initial =
+        _filter ??
+        profiles
+            .where(
+              (profile) => ref.read(sessionSshConnectedProvider(profile.id)),
+            )
+            .first
+            .id;
     final created =
         await showCupertinoModalPopup<({String serverId, String sessionId})>(
           context: context,
           builder: (context) => SafeArea(
             bottom: false,
             child: _NewSessionSheet(
-              serverProfiles: ready,
-              initialServerId: _filter,
+              serverProfiles: profiles,
+              initialServerId: initial,
             ),
           ),
         );
@@ -1178,6 +1179,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   String? _error;
   int _loadGeneration = 0;
   OpencodeSession? _createdSession;
+  final _choices =
+      <(String, AgentBackendId), ({ChatModel? model, String? agent})>{};
 
   @override
   void initState() {
@@ -1185,7 +1188,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     WidgetsBinding.instance.addObserver(this);
     _messageFocus.addListener(_revealMessage);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_load());
+      if (!mounted) return;
+      final ready = _readyBackends;
+      if (!ready.contains(_backend) && ready.isNotEmpty) _backend = ready.first;
+      unawaited(_load());
     });
   }
 
@@ -1220,25 +1226,17 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   Future<void> _load() async {
     final generation = ++_loadGeneration;
     final serverId = _serverId;
-    final readyBackends = _readyBackends;
-    if (!readyBackends.contains(_backend) && readyBackends.isNotEmpty) {
-      _backend = readyBackends.first;
-    }
+    final backend = _backend;
+    final choice = _choices[(serverId, backend)];
     setState(() {
       _loading = true;
       _error = null;
-      _options = const ChatOptions();
       _optionsReady = false;
-      _model = null;
-      _agent = null;
     });
     try {
-      final shared = ref.read(laneClientProvider(serverId));
-      final client = shared is MultiAgentClient
-          ? shared.forBackend(_backend)
-          : shared;
-      if (client == null) throw StateError('Máy chưa sẵn sàng.');
-      await ref.read(lanesControllerProvider(serverId).notifier).refresh();
+      if (_readyBackends.contains(backend)) {
+        await ref.read(lanesControllerProvider(serverId).notifier).refresh();
+      }
       if (!mounted || generation != _loadGeneration) return;
       final state = ref.read(visibleLanesProvider(serverId));
       final recent = await ref.read(recentProjectProvider.future);
@@ -1256,17 +1254,38 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         }
       }
       if (!mounted || generation != _loadGeneration) return;
+      if (!_readyBackends.contains(backend)) {
+        setState(() {
+          _directory = directory;
+          _loading = false;
+        });
+        return;
+      }
       if (directory == null || directory.isEmpty) {
         throw StateError('Chưa xác định được thư mục project.');
       }
       _directory = directory;
+      final shared = ref.read(laneClientProvider(serverId));
+      final client = shared is MultiAgentClient
+          ? shared.forBackend(backend)
+          : shared;
+      if (client == null) throw StateError('Máy chưa sẵn sàng.');
       final options = await client.chatOptions(directory: directory);
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _options = options;
         _optionsReady = true;
-        _model = options.defaultModel;
-        _agent = options.defaultAgent;
+        _model =
+            options.models
+                .where((model) => model.id == (choice?.model ?? _model)?.id)
+                .firstOrNull ??
+            options.defaultModel;
+        _agent =
+            options.agents
+                .where((agent) => agent.name == (choice?.agent ?? _agent))
+                .firstOrNull
+                ?.name ??
+            options.defaultAgent;
         _loading = false;
       });
     } catch (_) {
@@ -1281,6 +1300,14 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
 
   @override
   Widget build(BuildContext context) {
+    final ready = ref.watch(sessionReadyBackendsProvider(_serverId));
+    ref.listen(sessionReadyBackendsProvider(_serverId), (previous, next) {
+      if (next.contains(_backend) && previous?.contains(_backend) != true) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_load());
+        });
+      }
+    });
     final state = ref.watch(visibleLanesProvider(_serverId));
     final profile = widget.serverProfiles.firstWhere(
       (item) => item.id == _serverId,
@@ -1295,7 +1322,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
           key: const ValueKey('create-session'),
           padding: EdgeInsets.zero,
           onPressed:
-              _loading || _creating || _directory == null || !_optionsReady
+              _loading ||
+                  _creating ||
+                  _directory == null ||
+                  !_optionsReady ||
+                  !ready.contains(_backend)
               ? null
               : _create,
           child: Text(
@@ -1323,14 +1354,24 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                   _selectionRow(
                     widget.serverProfiles[i].name,
                     selected: widget.serverProfiles[i].id == _serverId,
-                    subtitle: widget.serverProfiles[i].id == _serverId
-                        ? 'Sẵn sàng'
-                        : null,
+                    subtitle:
+                        ref.watch(
+                          sessionSshConnectedProvider(
+                            widget.serverProfiles[i].id,
+                          ),
+                        )
+                        ? 'Đã kết nối SSH'
+                        : 'Chưa kết nối',
                     enabled: true,
                     onTap: () {
+                      _rememberChoice();
                       setState(() {
                         _serverId = widget.serverProfiles[i].id;
                         _directory = null;
+                        final ready = _readyBackends;
+                        if (!ready.contains(_backend) && ready.isNotEmpty) {
+                          _backend = ready.first;
+                        }
                       });
                       unawaited(_load());
                     },
@@ -1339,19 +1380,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
               ],
             ),
             _label('CLI'),
-            GroupedSection(
-              children: [
-                for (final id in _readyBackends)
-                  _selectionRow(
-                    id.label,
-                    selected: id == _backend,
-                    logo: id,
-                    onTap: () {
-                      setState(() => _backend = id);
-                      unawaited(_load());
-                    },
-                  ),
-              ],
+            SessionCliPicker(
+              key: ValueKey('session-cli-picker-$_serverId'),
+              serverId: _serverId,
+              selected: _backend,
+              enabled: !_creating && _createdSession == null,
+              onSelected: (id) {
+                _rememberChoice();
+                setState(() => _backend = id);
+                unawaited(_load());
+              },
             ),
             _label('Project'),
             GroupedSection(
@@ -1469,13 +1507,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     required VoidCallback onTap,
     bool enabled = true,
     bool accent = false,
-    AgentBackendId? logo,
   }) => CupertinoButton(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
     onPressed: enabled && !_creating && _createdSession == null ? onTap : null,
     child: Row(
       children: [
-        if (logo != null) ...[CliLogo(logo), const SizedBox(width: 10)],
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1512,7 +1548,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     required VoidCallback onTap,
   }) => CupertinoButton(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-    onPressed: !_creating && !_loading && _createdSession == null
+    onPressed:
+        !_creating && !_loading && _optionsReady && _createdSession == null
         ? onTap
         : null,
     child: Row(
@@ -1597,7 +1634,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
           ),
       ],
     );
-    if (model != null && mounted) setState(() => _model = model);
+    if (model != null && mounted) {
+      setState(() => _model = model);
+      _rememberChoice();
+    }
   }
 
   Future<void> _chooseAgent() async {
@@ -1610,7 +1650,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
           PickerSheetItem(id: agent.name, title: agent.name, value: agent.name),
       ],
     );
-    if (agent != null && mounted) setState(() => _agent = agent);
+    if (agent != null && mounted) {
+      setState(() => _agent = agent);
+      _rememberChoice();
+    }
   }
 
   Future<void> _create() async {
@@ -1686,12 +1729,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     }
   }
 
-  Set<AgentBackendId> get _readyBackends {
-    final profile = widget.serverProfiles.firstWhere(
-      (profile) => profile.id == _serverId,
-    );
-    return ref
-        .read(controllableBackendsProvider(_serverId))
-        .intersection(profile.enabledBackends);
+  void _rememberChoice() {
+    if (_optionsReady) {
+      _choices[(_serverId, _backend)] = (model: _model, agent: _agent);
+    }
   }
+
+  Set<AgentBackendId> get _readyBackends =>
+      ref.read(sessionReadyBackendsProvider(_serverId));
 }

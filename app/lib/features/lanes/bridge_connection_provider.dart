@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/agent_backend.dart';
-import '../../core/agents/bridge_backend.dart';
 import '../../core/bridge/bootstrap.dart';
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/connection/connection_manager.dart';
@@ -26,8 +25,33 @@ class BridgeBackends {
   final Map<AgentBackendId, BridgeSessionClient> clients;
 }
 
-// Retained alongside the server, even with no chat route. SSH identity changes
-// replace both the tunnel and its stream; late bootstrap results are closed.
+// Adding a CLI refreshes adapters, but keeps the active tunnel and sessions.
+final bridgeTransportProvider =
+    FutureProvider.family<RcBridgeConnection?, String>((ref, serverId) async {
+      final manager = ref.read(connectionManagerProvider.notifier);
+      final ssh = ref.watch(
+        connectionManagerProvider.select((states) {
+          return states[serverId]?.status == ConnectionStatus.ready
+              ? manager.sshFor(serverId)
+              : null;
+        }),
+      );
+      if (ssh == null) return null;
+      var disposed = false;
+      RcBridgeConnection? opened;
+      ref.onDispose(() {
+        disposed = true;
+        unawaited(opened?.close());
+      });
+      final connection = await ref.read(openBridgeProvider)(ssh, serverId);
+      opened = connection;
+      if (disposed) {
+        await connection.close();
+        return null;
+      }
+      return connection;
+    });
+
 final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   ref,
   serverId,
@@ -35,40 +59,56 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   final config = ref.watch(
     connectionManagerProvider.select((states) {
       final state = states[serverId];
+      bool available(AgentBackendId id) =>
+          state?.enabledBackends.contains(id) == true &&
+          !const {
+            AgentAvailability.missing,
+            AgentAvailability.installing,
+            AgentAvailability.failed,
+          }.contains(state?.backends[id]?.availability);
       return (
         state?.status == ConnectionStatus.ready,
-        state?.enabledBackends.contains(AgentBackendId.claude) ?? false,
-        state?.enabledBackends.contains(AgentBackendId.antigravity) ?? false,
+        available(AgentBackendId.claude),
+        available(AgentBackendId.antigravity),
       );
     }),
   );
   if (!config.$1 || (!config.$2 && !config.$3)) return null;
-  final ssh = ref.read(connectionManagerProvider.notifier).sshFor(serverId);
-  if (ssh == null) return null;
-  var disposed = false;
-  RcBridgeConnection? opened;
-  ref.onDispose(() {
-    disposed = true;
-    unawaited(opened?.close());
-  });
-  final connection = await ref.read(openBridgeProvider)(ssh, serverId);
-  opened = connection;
-  if (disposed) {
-    await connection.close();
-    return null;
+  final backends = ref.read(connectionManagerProvider)[serverId]?.backends;
+  final expected = {
+    for (final id in [
+      if (config.$2) AgentBackendId.claude,
+      if (config.$3) AgentBackendId.antigravity,
+    ])
+      if (backends?[id]?.installed == true) id.name,
+  };
+  final connection = await ref.watch(bridgeTransportProvider(serverId).future);
+  if (connection == null || !ref.mounted) return null;
+  var info = await connection.client.info();
+  // The daemon caches discovery for 30 seconds. Newly installed CLIs can be
+  // absent from its first response; refresh without restarting the daemon.
+  final discovery = Stopwatch()..start();
+  while (ref.mounted &&
+      discovery.elapsed < const Duration(seconds: 35) &&
+      expected.any(
+        (id) => !info.backends.any((item) => item.id == id && item.installed),
+      )) {
+    await Future<void>.delayed(const Duration(seconds: 2));
+    if (!ref.mounted) return null;
+    info = await connection.client.info();
   }
+  if (!ref.mounted) return null;
   final clients = <AgentBackendId, BridgeSessionClient>{};
-  for (final backend in [
-    if (config.$2) ClaudeBackend(openBridge: (_) async => connection),
-    if (config.$3) AntigravityBackend(openBridge: (_) async => connection),
+  for (final id in [
+    if (config.$2) AgentBackendId.claude,
+    if (config.$3) AgentBackendId.antigravity,
   ]) {
-    if (!connection.info.backends.any(
-      (info) => info.id == backend.id.name && info.installed,
-    )) {
-      continue;
-    }
-    final client = (await backend.open(ssh)).sessionClient;
-    if (client.capabilities.sessions) clients[backend.id] = client;
+    final backendInfo = info.backends
+        .where((item) => item.id == id.name && item.installed)
+        .firstOrNull;
+    if (backendInfo == null) continue;
+    final client = BridgeSessionClient(connection.client, id, backendInfo);
+    if (client.capabilities.sessions) clients[id] = client;
   }
   return BridgeBackends(connection, clients);
 });

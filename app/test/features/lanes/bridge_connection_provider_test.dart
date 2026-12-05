@@ -25,6 +25,34 @@ class _Tunnel implements PortForwarder {
   }
 }
 
+class _MutableBridge extends FakeBridge {
+  bool antigravityInstalled = false;
+  int cachedReads = 0;
+
+  bool get _installed {
+    if (cachedReads > 0) {
+      cachedReads--;
+      return false;
+    }
+    return antigravityInstalled;
+  }
+
+  @override
+  Map<String, dynamic> get info => {
+    ...super.info,
+    'backends': [
+      ...(super.info['backends'] as List),
+      if (_installed)
+        {
+          'id': 'antigravity',
+          'installed': true,
+          'loggedIn': true,
+          'capabilities': {'sessions': true, 'prompt': true},
+        },
+    ],
+  };
+}
+
 void main() {
   const ready = ServerConnection(
     status: ConnectionStatus.ready,
@@ -106,6 +134,80 @@ void main() {
       RcBridgeConnection(fake.client, tunnel, BridgeInfo.fromJson(fake.info)),
     );
     await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(tunnel.closed, isTrue);
+  });
+
+  test('installing an additional backend refreshes info and keeps the active bridge tunnel', () async {
+    final fake = _MutableBridge();
+    await fake.start();
+    final tunnel = _Tunnel();
+    final manager = FakeConnectionManager({
+      'server': const ServerConnection(
+        status: ConnectionStatus.ready,
+        enabledBackends: {AgentBackendId.claude},
+      ),
+    })..sshConnections['server'] = FakeSshConnection();
+    var opens = 0;
+    final container = ProviderContainer(
+      overrides: [
+        connectionManagerProvider.overrideWith(() => manager),
+        openBridgeProvider.overrideWithValue((ssh, serverId) async {
+          opens++;
+          return RcBridgeConnection(
+            fake.client,
+            tunnel,
+            BridgeInfo.fromJson(fake.info),
+          );
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+    addTearDown(fake.close);
+    final first = await container.read(bridgeBackendsProvider('server').future);
+    expect(first!.clients.keys, {AgentBackendId.claude});
+    manager.emit(
+      'server',
+      const ServerConnection(
+        status: ConnectionStatus.ready,
+        enabledBackends: {AgentBackendId.claude, AgentBackendId.antigravity},
+        backends: {
+          AgentBackendId.antigravity: AgentBackendState(
+            availability: AgentAvailability.installing,
+          ),
+        },
+      ),
+    );
+    final installing = await container.read(
+      bridgeBackendsProvider('server').future,
+    );
+    expect(installing!.connection, same(first.connection));
+    expect(tunnel.closed, isFalse);
+    fake.antigravityInstalled = true;
+    fake.cachedReads = 1;
+    manager.emit(
+      'server',
+      const ServerConnection(
+        status: ConnectionStatus.ready,
+        enabledBackends: {AgentBackendId.claude, AgentBackendId.antigravity},
+        backends: {
+          AgentBackendId.antigravity: AgentBackendState(
+            availability: AgentAvailability.installed,
+            binary: '/remote/agy',
+          ),
+        },
+      ),
+    );
+    final added = await container.read(bridgeBackendsProvider('server').future);
+    expect(added!.clients.keys, {
+      AgentBackendId.claude,
+      AgentBackendId.antigravity,
+    });
+    expect(added.connection, same(first.connection));
+    expect(opens, 1);
+    expect(tunnel.closed, isFalse);
+    manager.emit('server', const ServerConnection());
+    await container.read(bridgeBackendsProvider('server').future);
+    await Future<void>.delayed(Duration.zero);
     expect(tunnel.closed, isTrue);
   });
 }

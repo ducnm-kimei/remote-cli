@@ -11,6 +11,7 @@ import 'package:remote_cli/features/lanes/backend_lanes.dart';
 import 'package:remote_cli/features/lanes/global_lanes_screen.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/servers/connection_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 
@@ -111,6 +112,9 @@ void main() {
     final agy = lane(AgentBackendId.antigravity, 'Dựng giao diện', 30);
     final container = ProviderContainer(
       overrides: [
+        staleLaneClockProvider.overrideWithValue(
+          () => DateTime.utc(2026, 12, 5, 12),
+        ),
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
         lanesControllerProvider('one').overrideWith(
@@ -228,7 +232,9 @@ void main() {
     },
   );
 
-  testWidgets('new session offers enabled, ready CLI only', (tester) async {
+  testWidgets('new session offers all three CLI with their status', (
+    tester,
+  ) async {
     final container = await setup(tester);
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -244,7 +250,7 @@ void main() {
     final sheet = find.byKey(const ValueKey('new-session-capture'));
     expect(
       find.descendant(of: sheet, matching: find.byType(CliLogo)),
-      findsOneWidget,
+      findsNWidgets(3),
     );
     expect(
       find.descendant(of: sheet, matching: find.text('opencode')),
@@ -252,7 +258,7 @@ void main() {
     );
     expect(
       find.descendant(of: sheet, matching: find.text('Claude Code')),
-      findsNothing,
+      findsOneWidget,
     );
   });
 

@@ -21,12 +21,13 @@ import '../../support/fake_ssh.dart';
 import '../../support/server_fixtures.dart';
 
 class _Tunnel implements PortForwarder {
+  bool closed = false;
   @override
   int get localPort => 12345;
   @override
   Future<int> start(int remotePort) async => localPort;
   @override
-  Future<void> close() async {}
+  Future<void> close() async => closed = true;
 }
 
 class _InstallSsh extends FakeSshConnection {
@@ -259,11 +260,21 @@ void main() {
     await repository.save(profile, secret: testPasswordSecret);
     await manager.connect(profile.id);
     final client = manager.clientFor(profile.id);
-    await manager.selectBackends(profile.id, {
+    final tunnel = manager.tunnelFor(profile.id) as _Tunnel;
+    ssh.installGate = Completer<void>();
+    final adding = manager.selectBackends(profile.id, {
       AgentBackendId.opencode,
       AgentBackendId.claude,
     });
+    await _flush();
     expect(manager.clientFor(profile.id), same(client));
+    expect(tunnel.closed, isFalse);
+    expect(ssh.closed, isFalse);
+    ssh.installGate!.complete();
+    await adding;
+    expect(manager.clientFor(profile.id), same(client));
+    expect(manager.tunnelFor(profile.id), same(tunnel));
+    expect(tunnel.closed, isFalse);
     expect(openCalls, 1);
     expect(
       container.read(connectionManagerProvider)[profile.id]!.readyBackends,
