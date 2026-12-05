@@ -52,6 +52,40 @@ class ChatState {
   final int revision;
   bool get busy => status == 'busy' || status == 'retry';
 
+  bool get thinking {
+    if (!busy) return false;
+    final latest = messages.lastOrNull;
+    if (latest == null || latest.info.role != 'assistant') return true;
+    if (latest.info.error != null) return false;
+    if (latest.info.completedAt == null) return true;
+
+    // Completion closes a model message, not necessarily the whole turn. A
+    // tool-calls step remains busy while tools run and the next message starts.
+    final finishReason = latest.parts
+        .where((part) => part.type == 'step-finish')
+        .lastOrNull
+        ?.data['reason'];
+    if (finishReason != null) {
+      return !const {
+        'stop',
+        'length',
+        'content-filter',
+        'error',
+        'other',
+      }.contains(finishReason);
+    }
+
+    // Without a finish reason, only a completed text reply without tools is
+    // evidence of a final answer. Reasoning/tool-only steps wait for idle/error.
+    return latest.parts.any((part) => part.type == 'tool') ||
+        !latest.parts.any(
+          (part) =>
+              part.type == 'text' &&
+              part.text.trim().isNotEmpty &&
+              !part.partialFields.contains('text'),
+        );
+  }
+
   MessageInfo? get lastAssistant => messages
       .where((message) => message.info.role == 'assistant')
       .lastOrNull

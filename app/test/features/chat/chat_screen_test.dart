@@ -408,6 +408,17 @@ void main() {
       }),
     );
     lanes.emitEvent(
+      chatEvent('message.part.updated', {
+        'part': {
+          'id': 'prt_latest',
+          'messageID': 'msg_latest',
+          'sessionID': chatKey.sessionId,
+          'type': 'text',
+          'text': '',
+        },
+      }),
+    );
+    lanes.emitEvent(
       chatEvent('message.part.delta', {
         'messageID': 'msg_latest',
         'partID': 'prt_latest',
@@ -531,7 +542,7 @@ void main() {
   );
 
   testWidgets(
-    'reasoning starts collapsed; errors stay visible and busy usage is hidden',
+    'reasoning never renders; assistant errors end thinking and busy usage is hidden',
     (tester) async {
       client.history = [
         ChatMessage.fromJson({
@@ -560,16 +571,221 @@ void main() {
         chatKey.sessionId: const OpencodeSessionStatus(type: 'busy'),
       };
       await showChat(tester);
-      expect(find.text('Đang suy nghĩ…'), findsOneWidget);
+      expect(find.text('Đang suy nghĩ…'), findsNothing);
       expect(find.text('Nội dung suy nghĩ'), findsNothing);
       expect(find.text('Lỗi thử nghiệm'), findsOneWidget);
       expect(find.text('12 token · \$0.01000'), findsNothing);
       expect(find.text('step-finish'), findsNothing);
-      await tester.tap(find.text('Đang suy nghĩ…'));
-      await tester.pumpAndSettle();
-      expect(find.text('Nội dung suy nghĩ'), findsOneWidget);
+      expect(find.byType(ExpansionTile), findsNothing);
     },
   );
+
+  testWidgets(
+    'multiple assistant messages and SSE parts share one temporary thinking status',
+    (tester) async {
+      client.history = [
+        textMessage('msg_u', 'Kiểm tra ứng dụng', role: 'user'),
+      ];
+      client.permissionList = [chatPermission()];
+      client.questionList = [chatQuestion()];
+      await showChat(tester, size: const Size(1180, 1000));
+      lanes.emitEvent(
+        chatEvent('session.status', {
+          'status': {'type': 'busy'},
+        }),
+      );
+      await tester.pump();
+      expect(find.text('Đang suy nghĩ…'), findsOneWidget);
+      for (var index = 0; index < 3; index++) {
+        final messageId = 'msg_a$index';
+        for (final event in [
+          chatEvent('message.updated', {
+            'info': {
+              'id': messageId,
+              'sessionID': chatKey.sessionId,
+              'role': 'assistant',
+              'time': {'created': index + 2},
+            },
+          }),
+          for (var part = 0; part < 2; part++) ...[
+            chatEvent('message.part.delta', {
+              'messageID': messageId,
+              'partID': 'reason-$index-$part',
+              'field': 'text',
+              'delta': 'Private reasoning',
+            }),
+            chatEvent('message.part.updated', {
+              'part': {
+                'id': 'reason-$index-$part',
+                'messageID': messageId,
+                'sessionID': chatKey.sessionId,
+                'type': 'reasoning',
+                'text': 'Private reasoning',
+              },
+            }),
+            chatEvent('message.part.delta', {
+              'messageID': messageId,
+              'partID': 'reason-$index-$part',
+              'field': 'text',
+              'delta': ' hidden suffix',
+            }),
+          ],
+        ]) {
+          lanes.emitEvent(event);
+          await tester.pump();
+          expect(find.text('Đang suy nghĩ…'), findsOneWidget);
+          expect(find.textContaining('Private reasoning'), findsNothing);
+        }
+      }
+      final tool = ChatPart({
+        'id': 'tool',
+        'messageID': 'msg_a2',
+        'sessionID': chatKey.sessionId,
+        'type': 'tool',
+        'tool': 'read',
+        'state': {
+          'status': 'completed',
+          'input': {'path': 'lib/main.dart'},
+          'output': 'ok',
+        },
+      });
+      lanes.emitEvent(chatEvent('message.part.updated', {'part': tool.data}));
+      lanes.emitEvent(
+        chatEvent('todo.updated', {
+          'todos': [
+            {'content': 'Kiểm tra ứng dụng', 'status': 'in_progress'},
+          ],
+        }),
+      );
+      final textPart = {
+        'id': 'final-text',
+        'messageID': 'msg_a2',
+        'sessionID': chatKey.sessionId,
+        'type': 'text',
+        'text': 'Đã kiểm tra',
+      };
+      for (var repeat = 0; repeat < 2; repeat++) {
+        lanes.emitEvent(chatEvent('message.part.updated', {'part': textPart}));
+      }
+      await tester.pump();
+      expect(find.text('Đã kiểm tra'), findsOneWidget);
+      lanes.emitEvent(
+        chatEvent('message.part.delta', {
+          'messageID': 'msg_a2',
+          'partID': 'final-text',
+          'field': 'text',
+          'delta': ' xong.',
+        }),
+      );
+      await tester.pump();
+      expect(find.text('Đã kiểm tra xong.'), findsOneWidget);
+      expect(find.text('Đang suy nghĩ…'), findsOneWidget);
+      lanes.emitEvent(
+        chatEvent('message.part.updated', {
+          'part': {
+            'id': 'final-finish',
+            'messageID': 'msg_a2',
+            'sessionID': chatKey.sessionId,
+            'type': 'step-finish',
+            'reason': 'stop',
+          },
+        }),
+      );
+      final completed = chatEvent('message.updated', {
+        'info': {
+          'id': 'msg_a2',
+          'sessionID': chatKey.sessionId,
+          'role': 'assistant',
+          'time': {'created': 4, 'completed': 10},
+        },
+      });
+      for (var repeat = 0; repeat < 2; repeat++) {
+        lanes.emitEvent(
+          chatEvent('message.part.updated', {
+            'part': {...textPart, 'text': 'Đã kiểm tra xong.'},
+          }),
+        );
+        lanes.emitEvent(completed);
+      }
+      await tester.pump();
+      expect(find.byKey(const ValueKey('chat-thinking')), findsNothing);
+      expect(find.text('Đã kiểm tra xong.'), findsOneWidget);
+      expect(find.text('Kiểm tra ứng dụng'), findsOneWidget);
+      expect(find.text('Đọc  lib/main.dart'), findsOneWidget);
+      expect(find.text('▶ Bước 1/1: Kiểm tra ứng dụng'), findsOneWidget);
+      expect(find.text('AGENT XIN QUYỀN'), findsOneWidget);
+      expect(find.text('AGENT HỎI'), findsOneWidget);
+      expect(find.text('Suy nghĩ của agent'), findsNothing);
+      expect(find.byType(ChatMarkdown), findsOneWidget);
+      final scroll = tester
+          .widget<ListView>(find.byKey(const ValueKey('chat-messages')))
+          .controller!;
+      expect(scroll.offset, lessThan(2));
+      final finalY = tester.getTopLeft(find.text('Đã kiểm tra xong.')).dy;
+      expect(
+        tester.getTopLeft(find.text('Kiểm tra ứng dụng')).dy,
+        lessThan(finalY),
+      );
+      expect(
+        tester.getTopLeft(find.text('Đọc  lib/main.dart')).dy,
+        lessThan(finalY),
+      );
+      expect(
+        tester.getTopLeft(find.text('▶ Bước 1/1: Kiểm tra ứng dụng')).dy,
+        greaterThan(finalY),
+      );
+
+      client.history = container.read(chatControllerProvider(chatKey)).messages;
+      lanes.emitEvent(chatEvent('session.idle'));
+      await tester.pumpAndSettle();
+      expect(find.text('Đang suy nghĩ…'), findsNothing);
+      expect(find.text('Đã kiểm tra xong.'), findsOneWidget);
+      expect(find.byType(ChatMarkdown), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final ending in ['session.idle', 'session.status', 'session.error']) {
+    testWidgets('$ending ends thinking even without assistant completion', (
+      tester,
+    ) async {
+      await showChat(tester);
+      lanes.emitEvent(
+        chatEvent('session.status', {
+          'status': {'type': 'busy'},
+        }),
+      );
+      lanes.emitEvent(
+        chatEvent('message.part.updated', {
+          'part': {
+            'id': 'reason',
+            'messageID': 'msg_a',
+            'sessionID': chatKey.sessionId,
+            'type': 'reasoning',
+            'text': 'Private reasoning',
+          },
+        }),
+      );
+      await tester.pump();
+      expect(find.text('Đang suy nghĩ…'), findsOneWidget);
+      client.history = container.read(chatControllerProvider(chatKey)).messages;
+      lanes.emitEvent(
+        chatEvent(ending, {
+          if (ending == 'session.status') 'status': {'type': 'idle'},
+          if (ending == 'session.error')
+            'error': {'message': 'Lượt chạy bị lỗi'},
+        }),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Đang suy nghĩ…'), findsNothing);
+      expect(find.textContaining('Private reasoning'), findsNothing);
+      expect(find.text('Suy nghĩ của agent'), findsNothing);
+      if (ending == 'session.error') {
+        expect(find.text('Lượt chạy bị lỗi'), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   for (final brightness in Brightness.values) {
     for (final size in [const Size(390, 844), const Size(1180, 820)]) {

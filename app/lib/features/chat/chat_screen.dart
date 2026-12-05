@@ -714,7 +714,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     ),
                                   ),
                             ),
-                            if (timeline.isEmpty && !state.loading)
+                            if (timeline.isEmpty &&
+                                !state.loading &&
+                                !state.thinking)
                               const Center(
                                 child: Text('Nhắn opencode để bắt đầu.'),
                               ),
@@ -731,6 +733,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           ],
                         ),
                       ),
+                      if (state.thinking)
+                        Semantics(
+                          key: const ValueKey('chat-thinking'),
+                          liveRegion: true,
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                'Đang suy nghĩ…',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  color: IosColors.resolve(
+                                    IosColors.secondaryLabel,
+                                    context,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       if (state.requests.isNotEmpty)
                         ConstrainedBox(
                           constraints: BoxConstraints(
