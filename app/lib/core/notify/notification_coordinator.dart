@@ -266,6 +266,7 @@ class NotificationCoordinator {
         event.type == 'session.idle' ||
         event.type == 'session.deleted' ||
         event.type == 'session.error' ||
+        event.type == 'session.stale' ||
         (event.type == 'session.status' &&
             event.properties['status'] is Map &&
             (event.properties['status'] as Map)['type'] == 'idle')) {

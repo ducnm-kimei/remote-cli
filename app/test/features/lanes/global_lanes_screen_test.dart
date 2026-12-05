@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,6 +12,7 @@ import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
@@ -24,6 +27,19 @@ import '../../support/fake_secure_store.dart';
 import '../../support/fake_ssh.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
+
+class _DormantTimer implements Timer {
+  bool _active = true;
+
+  @override
+  void cancel() => _active = false;
+
+  @override
+  bool get isActive => _active;
+
+  @override
+  int get tick => 0;
+}
 
 void main() {
   late ProviderContainer container;
@@ -122,6 +138,9 @@ void main() {
           final id = streams.containsKey('mac') ? 'vps' : 'mac';
           return streams[id] = FakeSseClient(uri);
         }),
+        staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, _) => _DormantTimer(),
+        ),
       ],
     );
     addTearDown(container.dispose);

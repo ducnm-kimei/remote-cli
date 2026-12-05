@@ -9,6 +9,8 @@ import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../core/opencode/sse_client.dart';
+import '../settings/app_settings.dart';
+import '../settings/settings_controller.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_service.dart';
 import '../progress/progress_prompt.dart';
@@ -16,6 +18,7 @@ import 'lane_reducer.dart';
 import 'lane_state.dart';
 import 'lane_transition.dart';
 import 'reconnect_snapshot_diff.dart';
+import 'stale_lane_monitor.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -72,6 +75,7 @@ class LanesController extends Notifier<LaneState> {
   bool _refreshAgain = false;
   bool _hasSnapshot = false;
   int _generation = 0;
+  StaleLaneMonitor? _staleMonitor;
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
 
@@ -95,6 +99,7 @@ class LanesController extends Notifier<LaneState> {
     ref.onDispose(() {
       connectionSubscription.close();
       _generation++;
+      _staleMonitor?.stop();
       unawaited(_subscription?.cancel());
       unawaited(_sse?.close());
       unawaited(_events.close());
@@ -110,6 +115,7 @@ class LanesController extends Notifier<LaneState> {
   void _setClient(OpencodeClient? client) {
     if (identical(_client, client)) return;
     final generation = ++_generation;
+    _staleMonitor?.stop();
     unawaited(_subscription?.cancel());
     unawaited(_sse?.close());
     _subscription = null;
@@ -161,7 +167,58 @@ class LanesController extends Notifier<LaneState> {
       onError: (Object _) => sse.onTransportFailure?.call(),
       onDone: () => sse.onTransportFailure?.call(),
     );
+    _staleMonitor ??= _createStaleMonitor();
+    _staleMonitor!.start();
   }
+
+  StaleLaneMonitor _createStaleMonitor() {
+    final ephemeral = ref.read(ephemeralSessionRegistryProvider(serverId));
+    AppSettings? settings() =>
+        ref.read(settingsControllerProvider).asData?.value;
+    return StaleLaneMonitor(
+      lanes: () => state.lanes.values.toList(),
+      enabled: () => settings()?.autoStopStaleLanes ?? false,
+      thresholdMinutes: () => settings()?.staleLaneThresholdMinutes ?? 60,
+      isExcluded: (lane) =>
+          state.childSessionIds.contains(lane.id) ||
+          lane.archivedAt != null ||
+          ephemeral.isEphemeral(lane.id, title: lane.title),
+      onStale: _autoStopStaleLane,
+      now: ref.read(staleLaneClockProvider),
+      timerFactory: ref.read(staleLaneTimerFactoryProvider),
+    );
+  }
+
+  Future<void> _autoStopStaleLane(Lane lane, int thresholdMinutes) async {
+    final client = _client;
+    final generation = _generation;
+    if (client == null || !settingsControllerEnabled) return;
+    try {
+      await client.abort(lane.id, directory: lane.directory);
+    } catch (_) {
+      return;
+    }
+    if (!_current(generation) || !identical(_client, client)) return;
+    final runId = (lane.busySince ?? lane.lastActivityAt ?? lane.updatedAt)
+        .microsecondsSinceEpoch
+        .toString();
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.stale',
+        directory: lane.directory,
+        properties: {
+          'sessionID': lane.id,
+          'thresholdMinutes': thresholdMinutes,
+          'runID': runId,
+        },
+        receivedAt: DateTime.now().toUtc(),
+      ),
+    );
+  }
+
+  bool get settingsControllerEnabled =>
+      ref.read(settingsControllerProvider).asData?.value.autoStopStaleLanes ??
+      false;
 
   void _onEvent(OpencodeEvent event) {
     _buffer?.add(event);
@@ -282,6 +339,42 @@ class LanesController extends Notifier<LaneState> {
         ]);
       }),
     );
+    final activityAt = <String, DateTime>{};
+    await Future.wait(
+      sessions.where((session) => statuses[session.id]?.isBusy == true).map((
+        session,
+      ) async {
+        try {
+          final directory = session.directory.isEmpty
+              ? projectForSession(projects, session).worktree
+              : session.directory;
+          final page = await client.messagePage(
+            session.id,
+            directory: directory,
+            limit: 1,
+          );
+          DateTime? latest;
+          void include(DateTime? value) {
+            if (value != null && (latest == null || value.isAfter(latest!))) {
+              latest = value;
+            }
+          }
+
+          for (final message in page.messages) {
+            include(message.info.createdAt);
+            include(message.info.completedAt);
+            for (final part in message.parts) {
+              final time = jsonObject(part.data['time']);
+              include(jsonTime(time['created']));
+              include(jsonTime(time['updated']));
+            }
+          }
+          if (latest != null) activityAt[session.id] = latest!;
+        } catch (_) {
+          // Keep the session timestamp as a fallback if history is unavailable.
+        }
+      }),
+    );
     var snapshot = laneSnapshot(
       projects: projects,
       sessions: sessions,
@@ -289,6 +382,7 @@ class LanesController extends Notifier<LaneState> {
       permissions: permissions,
       questions: questions,
       previous: ref.mounted ? state : LaneState(),
+      activityAt: activityAt,
     );
     // Restore progress for running lanes and those whose final todo may have
     // changed while disconnected, without requesting every archived session.
@@ -434,5 +528,13 @@ class LanesController extends Notifier<LaneState> {
         ),
       );
     }
+  }
+
+  Future<void> abortLane(Lane lane) async {
+    final client = _client;
+    final generation = _generation;
+    if (client == null) throw StateError('Máy chưa sẵn sàng.');
+    await client.abort(lane.id, directory: lane.directory);
+    if (!_current(generation)) return;
   }
 }

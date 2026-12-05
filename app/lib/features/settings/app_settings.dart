@@ -14,6 +14,8 @@ class AppSettings {
     this.autoConnectOnLaunch = true,
     this.lastConnectedServerIds = const {},
     this.agentStepProgress = true,
+    this.autoStopStaleLanes = true,
+    this.staleLaneThresholdMinutes = 60,
     this.notificationDefaultsVersion = currentNotificationDefaultsVersion,
   });
 
@@ -24,6 +26,8 @@ class AppSettings {
   final bool autoConnectOnLaunch;
   final Set<String> lastConnectedServerIds;
   final bool agentStepProgress;
+  final bool autoStopStaleLanes;
+  final int staleLaneThresholdMinutes;
   final int notificationDefaultsVersion;
 
   bool get needsNotificationDefaultsMigration =>
@@ -57,6 +61,8 @@ class AppSettings {
     bool? autoConnectOnLaunch,
     Set<String>? lastConnectedServerIds,
     bool? agentStepProgress,
+    bool? autoStopStaleLanes,
+    int? staleLaneThresholdMinutes,
     int? notificationDefaultsVersion,
   }) => AppSettings(
     disabledKinds: disabledKinds ?? this.disabledKinds,
@@ -69,6 +75,9 @@ class AppSettings {
     lastConnectedServerIds:
         lastConnectedServerIds ?? this.lastConnectedServerIds,
     agentStepProgress: agentStepProgress ?? this.agentStepProgress,
+    autoStopStaleLanes: autoStopStaleLanes ?? this.autoStopStaleLanes,
+    staleLaneThresholdMinutes:
+        staleLaneThresholdMinutes ?? this.staleLaneThresholdMinutes,
     notificationDefaultsVersion:
         notificationDefaultsVersion ?? this.notificationDefaultsVersion,
   );
@@ -83,6 +92,8 @@ class AppSettings {
     'autoConnectOnLaunch': autoConnectOnLaunch,
     'lastConnectedServerIds': lastConnectedServerIds.toList(),
     'agentStepProgress': agentStepProgress,
+    'autoStopStaleLanes': autoStopStaleLanes,
+    'staleLaneThresholdMinutes': staleLaneThresholdMinutes,
     'notificationDefaultsVersion': notificationDefaultsVersion,
   });
 
@@ -106,6 +117,11 @@ class AppSettings {
           json['notificationPermissionRequested'] == true,
       autoConnectOnLaunch: json['autoConnectOnLaunch'] != false,
       agentStepProgress: json['agentStepProgress'] != false,
+      autoStopStaleLanes: json['autoStopStaleLanes'] != false,
+      staleLaneThresholdMinutes:
+          const {15, 30, 60, 120}.contains(json['staleLaneThresholdMinutes'])
+          ? json['staleLaneThresholdMinutes'] as int
+          : 60,
       notificationDefaultsVersion: json['notificationDefaultsVersion'] is int
           ? json['notificationDefaultsVersion'] as int
           : 0,

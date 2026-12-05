@@ -18,6 +18,8 @@ class Lane {
     this.archivedAt,
     this.activity,
     this.todos = const [],
+    this.lastActivityAt,
+    this.staleNotices = const [],
   });
 
   final String id;
@@ -33,6 +35,8 @@ class Lane {
   final DateTime? archivedAt;
   final String? activity;
   final List<OpencodeTodo> todos;
+  final DateTime? lastActivityAt;
+  final List<StaleLaneNotice> staleNotices;
 
   bool get needsAttention => pendingPermission > 0 || pendingQuestion > 0;
 
@@ -52,6 +56,8 @@ class Lane {
     String? activity,
     bool clearActivity = false,
     List<OpencodeTodo>? todos,
+    DateTime? lastActivityAt,
+    List<StaleLaneNotice>? staleNotices,
   }) => Lane(
     id: id,
     title: title ?? this.title,
@@ -66,7 +72,16 @@ class Lane {
     archivedAt: restore ? null : archivedAt ?? this.archivedAt,
     activity: clearActivity ? null : activity ?? this.activity,
     todos: todos ?? this.todos,
+    lastActivityAt: lastActivityAt ?? this.lastActivityAt,
+    staleNotices: staleNotices ?? this.staleNotices,
   );
+}
+
+class StaleLaneNotice {
+  const StaleLaneNotice({required this.text, required this.at});
+
+  final String text;
+  final DateTime at;
 }
 
 int compareLanes(Lane a, Lane b) {

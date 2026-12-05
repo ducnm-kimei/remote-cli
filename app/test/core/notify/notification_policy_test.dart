@@ -33,6 +33,7 @@ OpencodeEvent eventFor(NotificationKind kind) => OpencodeEvent(
     NotificationKind.error => 'session.error',
     NotificationKind.handoff => 'lane.handoff',
     NotificationKind.progress => 'todo.updated',
+    NotificationKind.stale => 'session.stale',
   },
   receivedAt: now,
   directory: '/repo/project',
@@ -51,6 +52,11 @@ OpencodeEvent eventFor(NotificationKind kind) => OpencodeEvent(
       'todos': [
         {'content': 'Viết test', 'status': 'in_progress', 'priority': 'medium'},
       ],
+    },
+    NotificationKind.stale => {
+      'sessionID': 'lane',
+      'thresholdMinutes': 60,
+      'runID': 'run-1',
     },
     NotificationKind.handoff => {
       'sessionID': 'lane',

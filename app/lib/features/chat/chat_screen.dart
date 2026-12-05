@@ -15,6 +15,7 @@ import '../../ui/theme/ios_theme.dart';
 import '../../ui/shell/session_selection.dart';
 import '../servers/server_repository.dart';
 import '../lanes/lane_state.dart';
+import '../lanes/stale_lane_monitor.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_policy.dart';
 import '../handoff/handoff_repository.dart';
@@ -49,6 +50,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   final _text = TextEditingController();
   final _scroll = ScrollController();
   final _inputFocus = FocusNode(debugLabel: 'chat-input');
+  Timer? _clock;
   bool _atBottom = true;
   bool _newMessages = false;
   ChatKey get _key => (serverId: widget.serverId, sessionId: widget.lane.id);
@@ -59,6 +61,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   void initState() {
     super.initState();
     _text.text = ref.read(chatPreferencesProvider(_key)).draft;
+    _clock = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
     _scroll.addListener(_onScroll);
     if (widget.autoFocusInput) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -85,6 +90,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   void dispose() {
     _text.dispose();
+    _clock?.cancel();
     _scroll.dispose();
     _inputFocus.dispose();
     super.dispose();
@@ -344,6 +350,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             .where((part) => part.isNotEmpty)
             .lastOrNull ??
         widget.lane.projectId;
+    final unresponsive = staleLaneLabel(widget.lane, DateTime.now().toUtc());
     ref.listen(chatControllerProvider(_key), (before, next) {
       if (before?.revision == next.revision) return;
       if (!_atBottom && !_newMessages) {
@@ -396,6 +403,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 overflow: TextOverflow.ellipsis,
                 style: IosTypography.navigationTitle,
               ),
+              if (unresponsive != null)
+                Text(
+                  unresponsive,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: CupertinoColors.systemYellow,
+                  ),
+                ),
               Text(
                 '$projectName · $serverName',
                 maxLines: 1,

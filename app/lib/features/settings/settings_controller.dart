@@ -70,6 +70,16 @@ class SettingsController extends AsyncNotifier<AppSettings> {
       _update((current) => current.copyWith(autoConnectOnLaunch: enabled));
   Future<void> setAgentStepProgress(bool enabled) =>
       _update((current) => current.copyWith(agentStepProgress: enabled));
+  Future<void> setAutoStopStaleLanes(bool enabled) =>
+      _update((current) => current.copyWith(autoStopStaleLanes: enabled));
+  Future<void> setStaleLaneThresholdMinutes(int minutes) {
+    if (!const {15, 30, 60, 120}.contains(minutes)) {
+      throw ArgumentError.value(minutes, 'minutes');
+    }
+    return _update(
+      (current) => current.copyWith(staleLaneThresholdMinutes: minutes),
+    );
+  }
 
   Future<void> markServerConnected(String serverId) => _update(
     (current) => current.copyWith(

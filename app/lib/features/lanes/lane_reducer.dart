@@ -6,6 +6,18 @@ import 'lane_state.dart';
 
 DateTime _latest(DateTime a, DateTime? b) => b != null && b.isAfter(a) ? b : a;
 
+bool _activityEvent(String type) =>
+    type.startsWith('message.') ||
+    type.startsWith('permission.') ||
+    type.startsWith('question.') ||
+    type.startsWith('tool.') ||
+    const {
+      'session.status',
+      'session.idle',
+      'session.error',
+      'todo.updated',
+    }.contains(type);
+
 OpencodeProject projectForSession(
   List<OpencodeProject> projects,
   OpencodeSession session,
@@ -41,6 +53,7 @@ LaneState laneSnapshot({
   required List<PendingRequest> permissions,
   required List<PendingRequest> questions,
   required LaneState previous,
+  Map<String, DateTime> activityAt = const {},
 }) {
   final permissionMap = {
     for (final request in permissions) request.id: request.sessionId,
@@ -84,6 +97,10 @@ LaneState laneSnapshot({
       archivedAt: session.archivedAt,
       activity: old?.activity,
       todos: old?.todos ?? const [],
+      lastActivityAt: activityAt[session.id] == null
+          ? old?.lastActivityAt
+          : _latest(activityAt[session.id]!, old?.lastActivityAt),
+      staleNotices: old?.staleNotices ?? const [],
       busySince: old?.status == LaneStatus.busy
           ? old?.busySince
           : busy
@@ -177,6 +194,8 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           : old?.archivedAt,
       activity: old?.activity,
       todos: old?.todos ?? const [],
+      lastActivityAt: old?.lastActivityAt,
+      staleNotices: old?.staleNotices ?? const [],
       updatedAt: _latest(
         old?.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         session.updatedAt ?? event.receivedAt,
@@ -194,6 +213,21 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           : [...state.projects, project],
       lanes: {...state.lanes, id: lane},
       childSessionIds: {...state.childSessionIds}..remove(id),
+    );
+  }
+  if (event.type == 'session.stale') {
+    if (old == null) return state;
+    final threshold = properties['thresholdMinutes'];
+    final notice = StaleLaneNotice(
+      text:
+          '⏹ Đã tự dừng vì không phản hồi ${threshold is int ? threshold : 60} phút.',
+      at: event.receivedAt ?? DateTime.now().toUtc(),
+    );
+    return state.copyWith(
+      lanes: {
+        ...state.lanes,
+        id: old.copyWith(staleNotices: [...old.staleNotices, notice]),
+      },
     );
   }
   if (const [
@@ -239,6 +273,13 @@ LaneState apply(LaneState state, OpencodeEvent event) {
                           .where((sessionId) => sessionId == id)
                           .length,
                 updatedAt: _latest(old.updatedAt, event.receivedAt),
+                lastActivityAt: event.receivedAt == null
+                    ? old.lastActivityAt
+                    : _latest(
+                        old.lastActivityAt ??
+                            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+                        event.receivedAt,
+                      ),
               ),
             },
     );
@@ -315,10 +356,42 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         ),
       );
   }
+  if (lane == null && _activityEvent(event.type) && event.receivedAt != null) {
+    lane = old.copyWith(
+      updatedAt: _latest(old.updatedAt, event.receivedAt),
+      lastActivityAt: _latest(
+        old.lastActivityAt ?? old.updatedAt,
+        event.receivedAt,
+      ),
+    );
+  }
   if (lane == null) return state;
   // Message updates affect activity time only, never the lane's title or status.
   if (event.type != 'message.updated') {
     lane = lane.copyWith(updatedAt: _latest(lane.updatedAt, event.receivedAt));
+  }
+  if (_activityEvent(event.type)) {
+    final time = jsonObject(jsonObject(properties['info'])['time']);
+    final eventActivityAt = event.type == 'message.updated'
+        ? [
+            jsonTime(time['created']),
+            jsonTime(time['completed']),
+            event.receivedAt,
+          ].whereType<DateTime>().fold<DateTime?>(
+            null,
+            (latest, candidate) =>
+                latest == null ? candidate : _latest(latest, candidate),
+          )
+        : event.receivedAt;
+    if (eventActivityAt != null) {
+      lane = lane.copyWith(
+        lastActivityAt: _latest(
+          lane.lastActivityAt ??
+              DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          eventActivityAt,
+        ),
+      );
+    }
   }
   return state.copyWith(lanes: {...state.lanes, id: lane});
 }

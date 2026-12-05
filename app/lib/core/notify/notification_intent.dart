@@ -8,6 +8,7 @@ enum NotificationKind {
   error,
   handoff,
   progress,
+  stale,
 }
 
 enum NotificationDelivery { system, banner }
@@ -163,7 +164,8 @@ class NotificationIntent {
   bool get allowsBanner =>
       kind == NotificationKind.question ||
       kind == NotificationKind.permission ||
-      kind == NotificationKind.error;
+      kind == NotificationKind.error ||
+      kind == NotificationKind.stale;
   int get id => kind == NotificationKind.progress
       ? progressNotificationId(target)
       : notificationId(
