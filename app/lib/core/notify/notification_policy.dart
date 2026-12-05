@@ -1,4 +1,5 @@
 import '../../features/lanes/lane_state.dart';
+import '../agents/agent_backend_id.dart';
 import '../../features/progress/progress_state.dart';
 import '../opencode/chat_models.dart';
 import '../opencode/ephemeral_session_registry.dart';
@@ -109,16 +110,17 @@ class NotificationPolicy {
         context.ephemeralSessionIds.contains(sessionId)) {
       return null;
     }
+    final lane = after.lanes[sessionId] ?? before.lanes[sessionId];
     final target = NotificationPayload(
       serverId: context.serverId,
       sessionId: sessionId,
+      backend: lane?.backend ?? AgentBackendId.opencode,
     );
     if (context.foreground &&
         context.openLane?.serverId == target.serverId &&
         context.openLane?.sessionId == target.sessionId) {
       return null;
     }
-    final lane = after.lanes[sessionId] ?? before.lanes[sessionId];
     if (isTemporarySessionTitle(
       lane?.title ?? jsonString(jsonObject(event.properties['info'])['title']),
       prefixes: context.temporaryTitlePrefixes,

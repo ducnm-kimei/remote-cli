@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../agents/agent_backend_id.dart';
+
 enum NotificationKind {
   created,
   idle,
@@ -14,18 +16,28 @@ enum NotificationKind {
 enum NotificationDelivery { system, banner }
 
 class NotificationPayload {
-  const NotificationPayload({required this.serverId, required this.sessionId});
+  const NotificationPayload({
+    required this.serverId,
+    required this.sessionId,
+    this.backend = AgentBackendId.opencode,
+  });
 
   final String serverId;
   final String sessionId;
+  final AgentBackendId backend;
 
   String get route =>
       '/servers/${Uri.encodeComponent(serverId)}/lanes/${Uri.encodeComponent(sessionId)}';
-  String get threadIdentifier => jsonEncode([serverId, sessionId]);
+  String get threadIdentifier => jsonEncode([
+    serverId,
+    sessionId,
+    if (backend != AgentBackendId.opencode) backend.name,
+  ]);
 
   Map<String, dynamic> toJson() => {
     'serverId': serverId,
     'sessionId': sessionId,
+    if (backend != AgentBackendId.opencode) 'backend': backend.name,
   };
 
   String encode() => jsonEncode(toJson());
@@ -43,6 +55,8 @@ class NotificationPayload {
       return NotificationPayload(
         serverId: json['serverId'] as String,
         sessionId: json['sessionId'] as String,
+        backend:
+            AgentBackendId.parse(json['backend']) ?? AgentBackendId.opencode,
       );
     } on FormatException {
       return null;
@@ -64,6 +78,7 @@ int progressNotificationId(NotificationPayload target) => notificationId(
     target.serverId,
     target.sessionId,
     NotificationKind.progress.name,
+    if (target.backend != AgentBackendId.opencode) target.backend.name,
   ]),
 );
 
@@ -83,8 +98,13 @@ class PendingNotificationAction {
   // Permission reply (reject/once/always), or the exact question option label.
   final String value;
 
-  String get requestKey =>
-      jsonEncode([target.serverId, target.sessionId, kind.name, requestId]);
+  String get requestKey => jsonEncode([
+    target.serverId,
+    target.sessionId,
+    kind.name,
+    requestId,
+    if (target.backend != AgentBackendId.opencode) target.backend.name,
+  ]);
   int get id => notificationId(requestKey);
 
   String encode() => jsonEncode({
@@ -169,7 +189,13 @@ class NotificationIntent {
   int get id => kind == NotificationKind.progress
       ? progressNotificationId(target)
       : notificationId(
-          jsonEncode([serverId, sessionId, kind.name, requestId ?? runId]),
+          jsonEncode([
+            serverId,
+            sessionId,
+            kind.name,
+            requestId ?? runId,
+            if (target.backend != AgentBackendId.opencode) target.backend.name,
+          ]),
         );
 
   NotificationIntent withBody(String body) => NotificationIntent(
