@@ -1,3 +1,5 @@
+import '../../core/agents/agent_backend_id.dart';
+
 enum ServerAuthType { password, privateKey }
 
 class ServerProfile {
@@ -10,6 +12,8 @@ class ServerProfile {
     required this.authType,
     this.hostKeyFingerprint,
     required this.createdAt,
+    this.enabledBackends = const {AgentBackendId.opencode},
+    this.hasSelectedBackends = true,
   });
 
   final String id;
@@ -20,6 +24,8 @@ class ServerProfile {
   final ServerAuthType authType;
   final String? hostKeyFingerprint;
   final DateTime createdAt;
+  final Set<AgentBackendId> enabledBackends;
+  final bool hasSelectedBackends;
 
   ServerProfile withHostKeyFingerprint(String? fingerprint) => ServerProfile(
     id: id,
@@ -30,6 +36,21 @@ class ServerProfile {
     authType: authType,
     hostKeyFingerprint: fingerprint,
     createdAt: createdAt,
+    enabledBackends: enabledBackends,
+    hasSelectedBackends: hasSelectedBackends,
+  );
+
+  ServerProfile withBackends(Set<AgentBackendId> backends) => ServerProfile(
+    id: id,
+    name: name,
+    host: host,
+    port: port,
+    username: username,
+    authType: authType,
+    hostKeyFingerprint: hostKeyFingerprint,
+    createdAt: createdAt,
+    enabledBackends: Set.unmodifiable(backends),
+    hasSelectedBackends: true,
   );
 
   Map<String, dynamic> toJson() => {
@@ -41,6 +62,8 @@ class ServerProfile {
     'authType': authType.name,
     'hostKeyFingerprint': hostKeyFingerprint,
     'createdAt': createdAt.toIso8601String(),
+    'enabledBackends': enabledBackends.map((id) => id.name).toList()..sort(),
+    'hasSelectedBackends': hasSelectedBackends,
   };
 
   factory ServerProfile.fromJson(Map<String, dynamic> json) => ServerProfile(
@@ -52,5 +75,13 @@ class ServerProfile {
     authType: ServerAuthType.values.byName(json['authType'] as String),
     hostKeyFingerprint: json['hostKeyFingerprint'] as String?,
     createdAt: DateTime.parse(json['createdAt'] as String),
+    enabledBackends: json['enabledBackends'] is List
+        ? Set.unmodifiable(
+            (json['enabledBackends'] as List)
+                .map(AgentBackendId.parse)
+                .whereType<AgentBackendId>(),
+          )
+        : const {AgentBackendId.opencode},
+    hasSelectedBackends: json['hasSelectedBackends'] as bool? ?? true,
   );
 }

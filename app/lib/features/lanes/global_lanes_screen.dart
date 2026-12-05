@@ -13,6 +13,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/cli_logo.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../ui/shell/session_selection.dart';
@@ -28,6 +30,7 @@ import '../lanes/lane_state.dart';
 import '../servers/server_profile.dart';
 import '../servers/server_repository.dart';
 import 'lanes_controller.dart';
+import 'backend_lanes.dart';
 import 'session_actions.dart';
 import 'session_preferences.dart';
 import 'stale_lane_monitor.dart';
@@ -64,12 +67,13 @@ class _SessionEntry {
   final Lane lane;
   final SessionFlags flags;
 
-  SessionKey get key => (serverId: server.profile.id, sessionId: lane.id);
+  SessionKey get key => (serverId: server.profile.id, sessionId: lane.key);
 }
 
 class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   final _search = TextEditingController();
   String? _filter;
+  AgentBackendId? _backendFilter;
   bool _editing = false;
   bool _showArchived = false;
   final Set<String> _selected = {};
@@ -118,7 +122,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       final profile = profiles.where((item) => item.id == id).firstOrNull;
       if (profile == null) continue;
       servers.add(
-        _ServerLanes(profile, connection, ref.watch(visibleLanesProvider(id))),
+        _ServerLanes(
+          profile,
+          connection,
+          ref.watch(allBackendLanesProvider(id)),
+        ),
       );
     }
     servers.sort(
@@ -131,7 +139,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final canCreate = servers.any(
       (server) =>
           (selectedFilter == null || selectedFilter == server.profile.id) &&
-          server.connection.status == ConnectionStatus.ready,
+          server.connection.readyBackends
+              .intersection(server.profile.enabledBackends)
+              .isNotEmpty,
     );
     final query = _search.text.trim().toLowerCase();
     final entries =
@@ -139,13 +149,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           for (final server in servers)
             if (selectedFilter == null || selectedFilter == server.profile.id)
               for (final lane in server.state.lanes.values)
-                if (!server.state.childSessionIds.contains(lane.id))
+                if (!server.state.childSessionIds.contains(lane.key) &&
+                    (_backendFilter == null || lane.backend == _backendFilter))
                   _SessionEntry(
                     server,
                     lane,
                     preferences.flags((
                       serverId: server.profile.id,
-                      sessionId: lane.id,
+                      sessionId: lane.key,
                     )),
                   ),
         ].where((entry) {
@@ -158,6 +169,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           return true;
         }).toList();
     int compare(_SessionEntry a, _SessionEntry b) {
+      final recent = b.lane.updatedAt.compareTo(a.lane.updatedAt);
+      if (recent != 0) return recent;
       final attention = (b.lane.needsAttention ? 1 : 0).compareTo(
         a.lane.needsAttention ? 1 : 0,
       );
@@ -166,7 +179,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         a.lane.status == LaneStatus.busy ? 1 : 0,
       );
       if (busy != 0) return busy;
-      return b.lane.updatedAt.compareTo(a.lane.updatedAt);
+      return '${a.server.profile.id}/${a.lane.key}'.compareTo(
+        '${b.server.profile.id}/${b.lane.key}',
+      );
     }
 
     entries.sort(compare);
@@ -257,6 +272,57 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               ),
             ),
           ),
+        if (servers.any(
+          (server) => server.profile.enabledBackends.any(
+            (id) => id != AgentBackendId.opencode,
+          ),
+        ))
+          SizedBox(
+            height: 48,
+            child: ListView(
+              key: const ValueKey('cli-filters'),
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              children: [
+                for (final id in [null, ...AgentBackendId.values])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: CupertinoButton(
+                      key: ValueKey('cli-filter-${id?.name ?? 'all'}'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      color: _backendFilter == id
+                          ? IosColors.resolve(IosColors.accent, context)
+                          : IosColors.resolve(
+                              CupertinoColors.systemGrey5,
+                              context,
+                            ),
+                      onPressed: () => setState(() => _backendFilter = id),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (id != null) ...[
+                            CliLogo(id, size: 18),
+                            const SizedBox(width: 6),
+                          ],
+                          Text(
+                            id?.label ?? 'Mọi CLI',
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: _backendFilter == id
+                                  ? CupertinoColors.white
+                                  : IosColors.resolve(IosColors.label, context),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
         if (servers.isEmpty)
           const Padding(
             padding: EdgeInsets.all(32),
@@ -276,15 +342,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           ),
         for (final server in servers)
           if (selectedFilter == null || selectedFilter == server.profile.id)
-            _serverGroup(
-              server,
-              visible
-                  .where(
-                    (entry) => entry.server.profile.id == server.profile.id,
-                  )
-                  .toList(),
-              showSummary: selectedFilter == null,
-            ),
+            _serverGroup(server, const [], showSummary: selectedFilter == null),
+        if (visible.isNotEmpty)
+          GroupedSection(
+            children: [for (final entry in visible) _sessionRow(entry)],
+          ),
         if (active.isEmpty && servers.isNotEmpty)
           Padding(
             padding: const EdgeInsets.all(32),
@@ -508,7 +570,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
   Widget _sessionRow(_SessionEntry entry) {
     final lane = entry.lane;
-    final key = '${entry.server.profile.id}/${lane.id}';
+    final key = '${entry.server.profile.id}/${lane.key}';
     final unresponsive = staleLaneLabel(
       lane,
       ref.read(staleLaneClockProvider)(),
@@ -522,6 +584,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ? 'Duyệt'
         : null;
     final sub = <String>[
+      lane.backend.label,
+      entry.server.profile.name,
       _projectName(entry.server.state, lane),
       _relativeUpdatedAt(lane.updatedAt, DateTime.now().toUtc()),
     ];
@@ -600,6 +664,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                       value: _selected.contains(key),
                       onChanged: (_) => _toggleSelection(key),
                     ),
+                  CliLogo(lane.backend, size: 28),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -821,6 +887,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   }
 
   Future<void> _open(_SessionEntry entry) async {
+    if (entry.lane.backend != AgentBackendId.opencode) {
+      _message('${entry.lane.backend.label}: sắp hỗ trợ điều khiển.');
+      return;
+    }
     unawaited(
       ref
           .read(recentProjectProvider.notifier)
@@ -832,6 +902,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
   Future<void> _actions(_SessionEntry entry) async {
     final lane = entry.lane;
+    if (lane.backend != AgentBackendId.opencode) {
+      _message('${lane.backend.label}: sắp hỗ trợ điều khiển.');
+      return;
+    }
     final flags = entry.flags;
     final action = await showSessionActions(
       context,
@@ -1013,8 +1087,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         const <ServerProfile>[];
     final connections = ref.read(connectionManagerProvider);
     final ready = profiles.where((profile) {
-      final status = connections[profile.id]?.status;
-      return status == ConnectionStatus.ready;
+      return connections[profile.id]?.readyBackends
+              .intersection(profile.enabledBackends)
+              .isNotEmpty ==
+          true;
     }).toList();
     if (ready.isEmpty) return;
     final created =
@@ -1060,6 +1136,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       ? widget.initialServerId!
       : widget.serverProfiles.first.id;
   String? _directory;
+  AgentBackendId _backend = AgentBackendId.opencode;
   ChatOptions _options = const ChatOptions();
   ChatModel? _model;
   String? _agent;
@@ -1115,6 +1192,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   Future<void> _load() async {
     final generation = ++_loadGeneration;
     final serverId = _serverId;
+    final readyBackends = _readyBackends;
+    if (!readyBackends.contains(_backend) && readyBackends.isNotEmpty) {
+      _backend = readyBackends.first;
+    }
     setState(() {
       _loading = true;
       _error = null;
@@ -1226,6 +1307,21 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                 ],
               ],
             ),
+            _label('CLI'),
+            GroupedSection(
+              children: [
+                for (final id in _readyBackends)
+                  _selectionRow(
+                    id.label,
+                    selected: id == _backend,
+                    logo: id,
+                    onTap: () {
+                      setState(() => _backend = id);
+                      unawaited(_load());
+                    },
+                  ),
+              ],
+            ),
             _label('Project'),
             GroupedSection(
               children: [
@@ -1283,7 +1379,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                 key: const ValueKey('first-session-message'),
                 controller: _message,
                 focusNode: _messageFocus,
-                placeholder: 'Bạn muốn opencode làm gì?',
+                placeholder: 'Bạn muốn ${_backend.label} làm gì?',
                 minLines: 4,
                 maxLines: 4,
                 padding: const EdgeInsets.all(14),
@@ -1340,11 +1436,13 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     required VoidCallback onTap,
     bool enabled = true,
     bool accent = false,
+    AgentBackendId? logo,
   }) => CupertinoButton(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
     onPressed: enabled && !_creating && _createdSession == null ? onTap : null,
     child: Row(
       children: [
+        if (logo != null) ...[CliLogo(logo), const SizedBox(width: 10)],
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1495,7 +1593,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       return;
     }
     final client = ref.read(laneClientProvider(serverId));
-    if (client == null) {
+    if (client == null ||
+        !_readyBackends.contains(_backend) ||
+        _backend != AgentBackendId.opencode) {
       setState(() => _error = 'Máy chưa sẵn sàng. Hãy kết nối lại.');
       return;
     }
@@ -1553,5 +1653,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         });
       }
     }
+  }
+
+  Set<AgentBackendId> get _readyBackends {
+    final profile = widget.serverProfiles.firstWhere(
+      (profile) => profile.id == _serverId,
+    );
+    return ref
+            .read(connectionManagerProvider)[_serverId]
+            ?.readyBackends
+            .intersection(profile.enabledBackends) ??
+        const {};
   }
 }

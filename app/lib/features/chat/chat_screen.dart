@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/agents/cli_logo.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/semver.dart';
@@ -523,11 +524,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           middle: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                widget.lane.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: IosTypography.navigationTitle,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CliLogo(widget.lane.backend, size: 18),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      widget.lane.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: IosTypography.navigationTitle,
+                    ),
+                  ),
+                ],
               ),
               Text(
                 unresponsive ?? '$projectName · $serverName',

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/features/servers/server_profile.dart';
 
 import '../../support/server_fixtures.dart';
@@ -31,6 +32,8 @@ void main() {
           'authType',
           'hostKeyFingerprint',
           'createdAt',
+          'enabledBackends',
+          'hasSelectedBackends',
         ]),
       );
     });
@@ -47,5 +50,22 @@ void main() {
     expect(restored.port, 22);
     expect(restored.hostKeyFingerprint, isNull);
     expect(restored.toJson(), profile.toJson());
+  });
+
+  test('CLI choice survives JSON, TOFU and unknown future backend IDs', () {
+    final selected = testServer().withBackends({
+      AgentBackendId.claude,
+      AgentBackendId.antigravity,
+    });
+    final restored = ServerProfile.fromJson({
+      ...selected.toJson(),
+      'enabledBackends': ['claude', 'antigravity', 'future-cli'],
+    });
+    expect(restored.enabledBackends, selected.enabledBackends);
+    expect(restored.hasSelectedBackends, isTrue);
+    expect(
+      restored.withHostKeyFingerprint('fingerprint').enabledBackends,
+      selected.enabledBackends,
+    );
   });
 }

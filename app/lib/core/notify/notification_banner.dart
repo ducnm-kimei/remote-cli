@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'notification_intent.dart';
+import '../agents/cli_logo.dart';
 
 class InAppNotice {
   const InAppNotice({required this.title, this.body = '', this.target});
@@ -67,6 +68,10 @@ class NotificationBanner extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(16, 12, 4, 12),
         child: Row(
           children: [
+            if (notice.target case final target?) ...[
+              CliLogo(target.backend, size: 28),
+              const SizedBox(width: 10),
+            ],
             Expanded(
               child: Column(
                 mainAxisSize: MainAxisSize.min,

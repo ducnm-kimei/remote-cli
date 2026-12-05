@@ -72,6 +72,13 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => precacheImage(
+          AssetImage(chatLane.backend.asset),
+          tester.element(find.byType(ChatScreen)),
+        ),
+      );
+      await tester.pumpAndSettle();
       expect(find.byType(ActivityBlockView), findsNWidgets(2));
       expect(find.byType(ActivityStep), findsNothing);
       expect(find.text('360 token · \$0.00600'), findsOneWidget);

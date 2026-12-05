@@ -1,3 +1,5 @@
+import '../agents/agent_backend_id.dart';
+
 Map<String, dynamic> jsonObject(Object? value) => value is Map
     ? {
         for (final entry in value.entries)
@@ -59,6 +61,7 @@ class OpencodeSession {
     this.title = 'Lane chưa có tiêu đề',
     this.updatedAt,
     this.archivedAt,
+    this.backend = AgentBackendId.opencode,
   });
 
   final String id;
@@ -68,6 +71,7 @@ class OpencodeSession {
   final String title;
   final DateTime? updatedAt;
   final DateTime? archivedAt;
+  final AgentBackendId backend;
 
   factory OpencodeSession.fromJson(Map<String, dynamic> json) {
     final time = jsonObject(json['time']);
@@ -80,6 +84,7 @@ class OpencodeSession {
           jsonString(location['directory']) ??
           '',
       parentId: jsonString(json['parentID']),
+      backend: AgentBackendId.parse(json['backend']) ?? AgentBackendId.opencode,
       title: jsonString(json['title']) ?? 'Lane chưa có tiêu đề',
       updatedAt: jsonTime(time['updated']) ?? jsonTime(time['created']),
       archivedAt: time['archived'] is num && (time['archived'] as num) > 0
@@ -93,6 +98,7 @@ class OpencodeSession {
     'projectID': projectId,
     'directory': directory,
     'title': title,
+    if (backend != AgentBackendId.opencode) 'backend': backend.name,
     if (parentId != null) 'parentID': parentId,
     if (updatedAt != null || archivedAt != null)
       'time': {

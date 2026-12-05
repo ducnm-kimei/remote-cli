@@ -11,6 +11,7 @@ import '../handoff/handoff_repository.dart';
 import '../servers/provider_profile.dart';
 import '../servers/provider_repository.dart';
 import '../servers/server_repository.dart';
+import '../servers/server_cli_settings.dart';
 import 'app_settings.dart';
 import 'settings_controller.dart';
 
@@ -131,6 +132,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ...?data?.limits,
     };
     return [
+      if (servers.isNotEmpty)
+        GroupedSection(
+          title: 'CLI trên server',
+          children: [
+            for (final server in servers)
+              GroupedRow(
+                key: ValueKey('settings-cli-${server.id}'),
+                title: Text(server.name),
+                subtitle: Text(
+                  server.enabledBackends.map((id) => id.label).join(', '),
+                ),
+                chevron: true,
+                onTap: () => Navigator.of(context).push(
+                  CupertinoPageRoute<void>(
+                    builder: (_) => ServerCliSettings(serverId: server.id),
+                  ),
+                ),
+              ),
+          ],
+        ),
       GroupedSection(
         title: 'Chạy nền',
         footer: const Text('App không lưu và không gửi vị trí của bạn đi đâu.'),

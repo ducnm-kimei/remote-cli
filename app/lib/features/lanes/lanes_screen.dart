@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/agents/cli_logo.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/opencode/models.dart';
@@ -332,6 +333,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                   child: ListTile(
                     key: ValueKey('lane-${lane.id}'),
                     selected: lane.id == widget.selectedSessionId,
+                    leading: CliLogo(lane.backend),
                     title: Text(
                       lane.title,
                       maxLines: 2,

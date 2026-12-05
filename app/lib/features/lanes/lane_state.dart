@@ -1,3 +1,4 @@
+import '../../core/agents/agent_backend_id.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/todo.dart';
 
@@ -20,9 +21,13 @@ class Lane {
     this.todos = const [],
     this.lastActivityAt,
     this.staleNotices = const [],
+    this.backend = AgentBackendId.opencode,
   });
 
   final String id;
+  final AgentBackendId backend;
+  String get key =>
+      backend == AgentBackendId.opencode ? id : '${backend.name}:$id';
   final String title;
   final String directory;
   final String projectId;
@@ -58,8 +63,10 @@ class Lane {
     List<OpencodeTodo>? todos,
     DateTime? lastActivityAt,
     List<StaleLaneNotice>? staleNotices,
+    AgentBackendId? backend,
   }) => Lane(
     id: id,
+    backend: backend ?? this.backend,
     title: title ?? this.title,
     directory: directory ?? this.directory,
     projectId: projectId ?? this.projectId,

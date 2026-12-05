@@ -8,6 +8,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../storage/secure_store.dart';
+import '../agents/agent_backend_id.dart';
 import '../opencode/models.dart';
 import 'notification_intent.dart';
 import 'pending_action_queue.dart';
@@ -94,6 +95,7 @@ class LocalNotifier
   final FlutterLocalNotificationsPlugin _plugin;
   Future<void> _showTail = Future.value();
   static const _categories = MethodChannel('rc.notifications');
+  final _logoFiles = <AgentBackendId, File>{};
 
   @override
   bool get supported => Platform.isIOS || Platform.isAndroid;
@@ -205,6 +207,18 @@ class LocalNotifier
 
   Future<void> _show(NotificationIntent intent) async {
     if (!supported) return;
+    final backend = intent.target.backend;
+    final logo = (await rootBundle.load(backend.asset)).buffer.asUint8List();
+    File? logoFile;
+    if (Platform.isIOS) {
+      logoFile = _logoFiles[backend];
+      if (logoFile == null || !await logoFile.exists()) {
+        final directory = await Directory.systemTemp.createTemp('rc-cli-logo-');
+        logoFile = await File('${directory.path}/${backend.name}.png')
+            .writeAsBytes(logo);
+        _logoFiles[backend] = logoFile;
+      }
+    }
     String? categoryId;
     if (Platform.isIOS && intent.actions.isNotEmpty) {
       categoryId = 'rc.actions.${intent.id}';
@@ -226,7 +240,7 @@ class LocalNotifier
     }
     await _plugin.show(
       id: intent.id,
-      title: intent.title,
+      title: '${backend.label} · ${intent.title}',
       body: intent.body,
       payload: intent.target.encode(),
       notificationDetails: NotificationDetails(
@@ -239,6 +253,9 @@ class LocalNotifier
           presentSound: !intent.silent,
           presentBadge: false,
           sound: intent.silent ? null : 'default',
+          attachments: logoFile == null
+              ? null
+              : [DarwinNotificationAttachment(logoFile.path)],
         ),
         android: AndroidNotificationDetails(
           intent.silent ? 'rc.progress.v1' : 'rc.events.v1',
@@ -251,6 +268,7 @@ class LocalNotifier
           enableVibration: !intent.silent,
           onlyAlertOnce: intent.silent,
           groupKey: intent.target.threadIdentifier,
+          largeIcon: ByteArrayAndroidBitmap(logo),
           styleInformation: BigTextStyleInformation(intent.body),
           actions: [
             for (final action in intent.actions)

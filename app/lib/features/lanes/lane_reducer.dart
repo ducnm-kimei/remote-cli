@@ -113,6 +113,7 @@ LaneState laneSnapshot({
     final lastError = busy ? null : old?.lastError;
     lanes[session.id] = Lane(
       id: session.id,
+      backend: session.backend,
       title: session.title,
       directory: session.directory.isEmpty
           ? project.worktree
@@ -247,6 +248,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
     final project = projectForSession(state.projects, session);
     final lane = Lane(
       id: id,
+      backend: old?.backend ?? session.backend,
       title: jsonString(info['title']) ?? old?.title ?? session.title,
       directory: session.directory.isEmpty
           ? project.worktree

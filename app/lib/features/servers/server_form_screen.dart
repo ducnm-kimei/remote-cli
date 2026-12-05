@@ -7,6 +7,8 @@ import 'package:go_router/go_router.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/agents/agent_backend_id.dart';
+import 'server_cli_settings.dart';
 import 'server_profile.dart';
 import 'server_repository.dart';
 
@@ -99,6 +101,21 @@ class _ServerFormScreenState extends ConsumerState<ServerFormScreen> {
     child: Scaffold(
       appBar: AppBar(
         title: Text(_isEditing ? 'Sửa server' : 'Thêm server'),
+        actions: [
+          if (_original != null)
+            TextButton(
+              key: const ValueKey('server-cli-settings'),
+              onPressed: _isSaving
+                  ? null
+                  : () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            ServerCliSettings(serverId: _original!.id),
+                      ),
+                    ),
+              child: const Text('CLI'),
+            ),
+        ],
         leading: IconButton(
           tooltip: 'Về danh sách server',
           onPressed: _isSaving ? null : () => context.go('/'),
@@ -397,6 +414,14 @@ class _ServerFormScreenState extends ConsumerState<ServerFormScreen> {
     FocusScope.of(context).unfocus();
     setState(() => _isSaving = true);
 
+    final latest =
+        ref
+            .read(serverRepositoryProvider)
+            .asData
+            ?.value
+            .where((profile) => profile.id == _original?.id)
+            .firstOrNull ??
+        _original;
     final profile = ServerProfile(
       id: _original?.id ?? const Uuid().v4(),
       name: _name.text.trim(),
@@ -406,6 +431,9 @@ class _ServerFormScreenState extends ConsumerState<ServerFormScreen> {
       authType: _authType,
       hostKeyFingerprint: _original?.hostKeyFingerprint,
       createdAt: _original?.createdAt ?? DateTime.now().toUtc(),
+      enabledBackends:
+          latest?.enabledBackends ?? const {AgentBackendId.opencode},
+      hasSelectedBackends: latest?.hasSelectedBackends ?? false,
     );
     final ServerSecret? secret;
     if (_authType == ServerAuthType.password) {

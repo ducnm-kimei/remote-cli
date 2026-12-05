@@ -8,6 +8,8 @@ import 'package:go_router/go_router.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/connection/connection_failure.dart';
+import '../../core/agents/agent_backend.dart';
+import 'cli_selection.dart';
 import 'server_repository.dart';
 
 class ConnectionScreen extends ConsumerStatefulWidget {
@@ -17,12 +19,14 @@ class ConnectionScreen extends ConsumerStatefulWidget {
     this.selectedSessionId,
     this.autoLeaveOnReady = true,
     this.autoFocusInput = false,
+    this.manageCli = false,
   });
 
   final String serverId;
   final String? selectedSessionId;
   final bool autoLeaveOnReady;
   final bool autoFocusInput;
+  final bool manageCli;
 
   @override
   ConsumerState<ConnectionScreen> createState() => _ConnectionScreenState();
@@ -40,8 +44,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
         unawaited(
           ref.read(connectionManagerProvider.notifier).connect(widget.serverId),
         );
-      } else if (connection.status == ConnectionStatus.ready &&
-          widget.autoLeaveOnReady) {
+      } else if (_shouldLeave(connection)) {
         _leaveForChat();
       }
     });
@@ -54,7 +57,10 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
         (connections) => connections[widget.serverId]?.status,
       ),
       (_, status) {
-        if (status == ConnectionStatus.ready && widget.autoLeaveOnReady) {
+        if (status == ConnectionStatus.ready &&
+            _shouldLeave(
+              ref.read(connectionManagerProvider)[widget.serverId]!,
+            )) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) _leaveForChat();
           });
@@ -71,8 +77,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
     final profile = profiles
         ?.where((profile) => profile.id == widget.serverId)
         .firstOrNull;
-    if (connection.status == ConnectionStatus.ready &&
-        widget.autoLeaveOnReady) {
+    if (_shouldLeave(connection)) {
       // A root host-key dialog can pause this route's provider listener. A fast
       // handshake may reach ready before that dialog finishes closing.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -127,11 +132,68 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                       ),
                     ],
                   ),
-                for (final step in _steps.entries)
+                for (final step in _steps.entries.where(
+                  (step) =>
+                      step.key.index <
+                          ConnectionStatus.locatingOpencode.index ||
+                      ((connection.cliSetup == CliSetupPhase.none ||
+                              connection.cliSetup == CliSetupPhase.complete) &&
+                          connection.enabledBackends.contains(
+                            AgentBackendId.opencode,
+                          )),
+                ))
                   _ConnectionStep(
                     status: step.key,
                     label: step.value,
                     connection: connection,
+                  ),
+                if (connection.cliSetup == CliSetupPhase.detecting ||
+                    connection.cliSetup == CliSetupPhase.choosing ||
+                    (widget.manageCli &&
+                        !connection.isBusy &&
+                        ref
+                                .read(connectionManagerProvider.notifier)
+                                .sshFor(widget.serverId) !=
+                            null))
+                  CliSelection(
+                    serverId: widget.serverId,
+                    settings: widget.manageCli,
+                  ),
+                if (connection.cliSetup == CliSetupPhase.preparing)
+                  const ListTile(
+                    leading: CircularProgressIndicator(),
+                    title: Text('Đang chuẩn bị CLI…'),
+                  ),
+                if (!widget.manageCli &&
+                    (connection.cliSetup == CliSetupPhase.complete ||
+                        (connection.cliSetup == CliSetupPhase.none &&
+                            connection.backends.keys.any(
+                              (id) => id != AgentBackendId.opencode,
+                            ))))
+                  CliConnectionSummary(connection: connection),
+                if (!widget.manageCli &&
+                    connection.status == ConnectionStatus.ready &&
+                    connection.backends.values.any(
+                      (backend) =>
+                          backend.availability == AgentAvailability.failed,
+                    ))
+                  TextButton(
+                    onPressed: connection.operationBusy
+                        ? null
+                        : () => ref
+                              .read(connectionManagerProvider.notifier)
+                              .selectBackends(
+                                widget.serverId,
+                                connection.enabledBackends,
+                              ),
+                    child: const Text('Thử lại CLI'),
+                  ),
+                if (connection.status == ConnectionStatus.ready &&
+                    connection.readyBackends.isNotEmpty &&
+                    !widget.manageCli)
+                  FilledButton(
+                    onPressed: _leaveForChat,
+                    child: const Text('Mở Chat'),
                   ),
                 if (connection.restartStatus != OpencodeRestartStatus.none)
                   ListTile(
@@ -343,6 +405,13 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
       );
     }
   }
+
+  bool _shouldLeave(ServerConnection connection) =>
+      widget.autoLeaveOnReady &&
+      connection.status == ConnectionStatus.ready &&
+      connection.readyBackends.isNotEmpty &&
+      !(connection.cliSetup == CliSetupPhase.complete &&
+          connection.backends.values.any((backend) => !backend.ready));
 
   Future<void> _installOpencode() async {
     try {
