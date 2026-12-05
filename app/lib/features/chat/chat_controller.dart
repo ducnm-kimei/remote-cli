@@ -1,17 +1,14 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/opencode/message_id.dart';
+import '../../core/outbox/outbox_controller.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/opencode_v2_client.dart';
 import '../../core/opencode/request_failure.dart';
 import '../lanes/lanes_controller.dart';
-import '../handoff/handoff_controller.dart';
-import '../progress/progress_prompt.dart';
 import '../progress/progress_state.dart';
 import 'chat_reducer.dart';
 import 'chat_state.dart';
@@ -40,6 +37,10 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
     model: state.model,
     agent: state.agent,
   );
+  void clearSentDraft(String sentDraft) {
+    if (ref.mounted && state.draft == sentDraft) draft('');
+  }
+
   void model(ChatModel value) => state = ChatPreferences(
     draft: state.draft,
     model: value,
@@ -70,14 +71,13 @@ class ChatController extends Notifier<ChatState> {
   _HistoryOperation? _refreshing;
   Completer<void>? _olderPending;
   bool _refreshAgain = false;
-  bool _preparingSend = false;
   bool _historyInitialized = false;
   int _historyLimit = 100;
   final _seenCursors = <String>{};
   final _failures = <String, OpencodeRequestFailure>{};
   final _unanchoredMessages = <String>{};
   Future<void>? _optionsLoading;
-  bool _optionsReady = false;
+  String? _outboxError;
 
   @override
   ChatState build() {
@@ -100,7 +100,6 @@ class ChatController extends Notifier<ChatState> {
         _seenCursors.clear();
         _failures.clear();
         _unanchoredMessages.clear();
-        _optionsReady = false;
         _optionsLoading = null;
         scheduleMicrotask(() {
           if (ref.mounted) unawaited(reload());
@@ -112,6 +111,9 @@ class ChatController extends Notifier<ChatState> {
       (_, client) => _setClient(client),
     );
     final subscription = lanes.events.listen(_onEvent);
+    ref.listen(outboxControllerProvider(key.serverId), (_, next) {
+      _mergeOutbox(next);
+    });
     ref.onDispose(() {
       _generation++;
       unawaited(subscription.cancel());
@@ -124,10 +126,45 @@ class ChatController extends Notifier<ChatState> {
         .lanes[key.sessionId];
     return ChatState(
       sessionId: key.sessionId,
+      messages: _outboxMessages(
+        ref.read(outboxControllerProvider(key.serverId)),
+      ),
       progressEntries: [
         for (final notice in lane?.staleNotices ?? const [])
           ProgressEntry(text: notice.text, at: notice.at),
       ],
+    );
+  }
+
+  List<ChatMessage> _outboxMessages(OutboxState outbox) => [
+    for (final item in outbox.items)
+      if (item.sessionId == key.sessionId) item.message,
+    ...outbox.confirmed.where(
+      (message) => message.info.sessionId == key.sessionId,
+    ),
+  ];
+
+  void _mergeOutbox(OutboxState outbox) {
+    if (!ref.mounted) return;
+    final failure = outbox.items
+        .where(
+          (item) => item.sessionId == key.sessionId && item.lastError != null,
+        )
+        .lastOrNull
+        ?.lastError;
+    final previousError = _outboxError;
+    _outboxError = outbox.storageError ?? failure;
+    state = state.copyWith(
+      messages: mergeChatMessages(_outboxMessages(outbox), [
+        for (final message in state.messages)
+          if (message.delivery == MessageDelivery.confirmed) message,
+      ]),
+      revision: state.revision + 1,
+      error: _outboxError,
+      clearError:
+          _outboxError == null &&
+          previousError != null &&
+          state.error == previousError,
     );
   }
 
@@ -138,7 +175,6 @@ class ChatController extends Notifier<ChatState> {
     _refreshing = null;
     _olderPending = null;
     _refreshAgain = false;
-    _optionsReady = false;
     _optionsLoading = null;
     _historyInitialized = false;
     state = state.copyWith(
@@ -146,17 +182,7 @@ class ChatController extends Notifier<ChatState> {
       loading: false,
       loadingOlder: false,
     );
-    state = state.copyWith(
-      replying: {},
-      stopping: false,
-      messages: [
-        for (final message in state.messages)
-          if (message.delivery == MessageDelivery.sending)
-            message.copyWith(delivery: MessageDelivery.uncertain)
-          else
-            message,
-      ],
-    );
+    state = state.copyWith(replying: {}, stopping: false);
     if (client != null) {
       unawaited(refresh());
       _optionsLoading = _loadOptions(client, _generation);
@@ -173,7 +199,6 @@ class ChatController extends Notifier<ChatState> {
       'GET /config/providers, /agent, /config',
       () => client.chatOptions(directory: _directory),
       (options) {
-        _optionsReady = true;
         state = state.copyWith(options: options);
       },
     );
@@ -414,6 +439,9 @@ class ChatController extends Notifier<ChatState> {
                 if (messageId == id) needsConfirmation = true;
               },
             );
+            ref
+                .read(outboxControllerProvider(key.serverId).notifier)
+                .confirmMessages([message]);
             if (!needsConfirmation) _unanchoredMessages.remove(id);
           },
         );
@@ -549,6 +577,9 @@ class ChatController extends Notifier<ChatState> {
       clearOlderCursor: updateCursor && page.nextCursor == null,
     );
     _historyInitialized = true;
+    ref
+        .read(outboxControllerProvider(key.serverId).notifier)
+        .confirmMessages(page.messages);
     _trace(
       older ? 'history.older' : 'history.latest',
       endpoint: _messageEndpoint,
@@ -694,196 +725,43 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
-  Future<bool> send(String text) async {
-    if (_preparingSend) return false;
-    if (text.trim().isEmpty ||
-        _client == null ||
-        !state.connected ||
-        _directory.isEmpty) {
-      return false;
-    }
+  Future<bool> send(String text) {
+    if (text.trim().isEmpty || _directory.isEmpty) return Future.value(false);
     final preferences = ref.read(chatPreferencesProvider(key));
-    final generation = _generation;
-    if (preferences.model == null &&
-        state.lastModel == null &&
-        !_optionsReady) {
-      _preparingSend = true;
-      try {
-        _optionsLoading ??= _loadOptions(_client!, generation);
-        await _optionsLoading;
-      } finally {
-        _preparingSend = false;
-      }
-      if (!_current(generation) || !_optionsReady || !state.connected) {
-        return false;
-      }
-    }
-    final model =
-        preferences.model ?? state.lastModel ?? state.options.defaultModel;
-    final agent =
-        preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
-    final now = DateTime.now().toUtc();
-    final id = newMessageId();
-    final message = ChatMessage(
-      info: MessageInfo(
-        id: id,
-        sessionId: key.sessionId,
-        role: 'user',
-        createdAt: now,
-        model: model,
-        agent: agent,
-      ),
-      parts: [
-        ChatPart({
-          'id': 'prt_$id',
-          'messageID': id,
-          'sessionID': key.sessionId,
-          'type': 'text',
-          'text': text.trim(),
-          '_optimistic': true,
-        }),
-      ],
-      delivery: MessageDelivery.sending,
+    final drafts = ref.read(chatPreferencesProvider(key).notifier);
+    final outbox = ref.read(outboxControllerProvider(key.serverId).notifier);
+    // Capture retained notifiers before returning. No continuation uses this
+    // auto-disposed controller, including while storage or handoff is awaiting.
+    final queued = outbox.enqueue(
+      sessionId: key.sessionId,
+      directory: _directory,
+      text: text,
+      model: preferences.model ?? state.lastModel ?? state.options.defaultModel,
+      agent: preferences.agent ?? state.lastAgent ?? state.options.defaultAgent,
+      onPersisted: () => drafts.clearSentDraft(preferences.draft),
     );
-    ref.read(chatPreferencesProvider(key).notifier).draft('');
-    state = state.copyWith(
-      messages: [...state.messages, message],
-      revision: state.revision + 1,
+    return queued.then(outbox.deliver).catchError((Object _) => false);
+  }
+
+  Future<bool> retry(String id) =>
+      ref.read(outboxControllerProvider(key.serverId).notifier).retry(id);
+
+  Future<void> editFailed(String id) async {
+    final outbox = ref.read(outboxControllerProvider(key.serverId).notifier);
+    final item = outbox.item(id);
+    if (item == null || item.status != OutboxStatus.failed) return;
+    final drafts = ref.read(chatPreferencesProvider(key).notifier);
+    final draft = ref.read(chatPreferencesProvider(key)).draft;
+    drafts.draft(
+      draft.isEmpty || draft.trim() == item.text
+          ? item.text
+          : '$draft\n\n${item.text}',
     );
-    _preparingSend = true;
-    try {
-      final moved = await ref
-          .read(handoffControllerProvider(key.serverId).notifier)
-          .beforeSend(key.sessionId, text, model: model, agent: agent);
-      if (moved) {
-        _removeMessage(id);
-        return true;
-      }
-    } catch (_) {
-      _delivery(id, MessageDelivery.failed);
-      return false;
-    } finally {
-      _preparingSend = false;
-    }
-    if (!_current(generation) || !state.connected) return false;
-    return _send(message);
+    await outbox.discard(id);
   }
 
-  Future<bool> retry(String id) async {
-    if (_preparingSend) return false;
-    final message = state.messages.where((m) => m.info.id == id).firstOrNull;
-    if (message == null ||
-        (message.delivery != MessageDelivery.failed &&
-            message.delivery != MessageDelivery.uncertain)) {
-      return false;
-    }
-    _preparingSend = true;
-    final generation = _generation;
-    _delivery(id, MessageDelivery.sending);
-    try {
-      if (await ref
-          .read(handoffControllerProvider(key.serverId).notifier)
-          .beforeSend(
-            key.sessionId,
-            message.text,
-            model: message.info.model,
-            agent: message.info.agent,
-          )) {
-        _removeMessage(id);
-        return true;
-      }
-    } catch (_) {
-      _delivery(id, MessageDelivery.failed);
-      return false;
-    } finally {
-      _preparingSend = false;
-    }
-    if (!_current(generation)) return false;
-    return _send(message);
-  }
-
-  Future<bool> _send(ChatMessage message) async {
-    final client = _client;
-    if (client == null || !state.connected) return false;
-    final generation = _generation;
-    _delivery(message.info.id, MessageDelivery.sending);
-    try {
-      final system = await ref.read(progressPromptProvider.future);
-      if (!_current(generation) || !state.connected) return false;
-      _trace(
-        'prompt.started',
-        endpoint: 'POST /session/{id}/prompt_async',
-        messageId: message.info.id,
-        model: message.info.model,
-      );
-      await client.promptAsync(
-        key.sessionId,
-        directory: _directory,
-        text: message.text,
-        messageId: message.info.id,
-        model: message.info.model,
-        agent: message.info.agent,
-        system: system,
-      );
-      if (_current(generation)) {
-        _delivery(message.info.id, MessageDelivery.accepted);
-        _trace(
-          'prompt.accepted',
-          endpoint: 'POST /session/{id}/prompt_async',
-          messageId: message.info.id,
-          model: message.info.model,
-        );
-      }
-      return true;
-    } catch (error) {
-      if (_current(generation)) {
-        final failure = OpencodeRequestFailure.from(
-          error,
-          endpoint: 'POST /session/{id}/prompt_async',
-        );
-        _trace(
-          'prompt.failed',
-          endpoint: failure.endpoint,
-          messageId: message.info.id,
-          model: message.info.model,
-          failure: failure,
-        );
-        // SSE confirmation takes precedence over an HTTP timeout.
-        final current = state.messages
-            .where((m) => m.info.id == message.info.id)
-            .firstOrNull;
-        if (current?.delivery == MessageDelivery.confirmed) return true;
-        state = state.copyWith(
-          error: '$failure Kiểm tra kết nối hoặc model/provider rồi gửi lại.',
-        );
-        _delivery(
-          message.info.id,
-          error is TimeoutException ||
-                  error is SocketException ||
-                  (error is HttpException && error is! OpencodeHttpException)
-              ? MessageDelivery.uncertain
-              : MessageDelivery.failed,
-        );
-      }
-      return false;
-    }
-  }
-
-  void _delivery(String id, MessageDelivery delivery) => state = state.copyWith(
-    messages: [
-      for (final message in state.messages)
-        if (message.info.id == id &&
-            message.delivery != MessageDelivery.confirmed)
-          message.copyWith(delivery: delivery)
-        else
-          message,
-    ],
-  );
-
-  void _removeMessage(String id) => state = state.copyWith(
-    messages: state.messages.where((message) => message.info.id != id).toList(),
-    revision: state.revision + 1,
-  );
+  Future<void> discardFailed(String id) =>
+      ref.read(outboxControllerProvider(key.serverId).notifier).discard(id);
 
   Future<void> stop() async {
     if (state.stopping) return;

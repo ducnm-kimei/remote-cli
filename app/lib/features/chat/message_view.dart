@@ -16,10 +16,14 @@ class MessageView extends StatelessWidget {
     required this.message,
     required this.busy,
     this.onRetry,
+    this.onEdit,
+    this.onDiscard,
   });
   final ChatMessage message;
   final bool busy;
   final VoidCallback? onRetry;
+  final VoidCallback? onEdit;
+  final VoidCallback? onDiscard;
 
   @override
   Widget build(BuildContext context) {
@@ -65,6 +69,10 @@ class MessageView extends StatelessWidget {
     final bubbleText = CupertinoTheme.brightnessOf(context) == Brightness.dark
         ? Colors.black
         : Colors.white;
+    final actionStyle = TextButton.styleFrom(
+      foregroundColor: bubbleText,
+      disabledForegroundColor: bubbleText.withValues(alpha: .5),
+    );
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -94,10 +102,28 @@ class MessageView extends StatelessWidget {
             child:
                 message.delivery == MessageDelivery.failed ||
                     message.delivery == MessageDelivery.uncertain
-                ? TextButton.icon(
-                    onPressed: onRetry,
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Gửi lại'),
+                ? Wrap(
+                    spacing: 4,
+                    children: [
+                      TextButton.icon(
+                        style: actionStyle,
+                        onPressed: onRetry,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Gửi lại'),
+                      ),
+                      if (message.delivery == MessageDelivery.failed) ...[
+                        TextButton(
+                          style: actionStyle,
+                          onPressed: onEdit,
+                          child: const Text('Sửa'),
+                        ),
+                        TextButton(
+                          style: actionStyle,
+                          onPressed: onDiscard,
+                          child: const Text('Xoá'),
+                        ),
+                      ],
+                    ],
                   )
                 : Text(
                     message.delivery == MessageDelivery.sending
@@ -111,6 +137,8 @@ class MessageView extends StatelessWidget {
             'Chưa rõ đã gửi chưa',
             style: TextStyle(fontSize: 12, color: bubbleText),
           ),
+        if (user && message.delivery == MessageDelivery.failed)
+          Text('Gửi lỗi', style: TextStyle(fontSize: 12, color: bubbleText)),
       ],
     );
     return Padding(

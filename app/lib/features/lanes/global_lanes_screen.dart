@@ -1623,36 +1623,22 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     try {
       final controller = ref.read(lanesControllerProvider(serverId).notifier);
       final session = await controller.createLane(directory);
-      if (!mounted) return;
       _createdSession = session;
+      if (firstMessage.isNotEmpty) {
+        await controller.queueFirstMessage(
+          session,
+          firstMessage,
+          model: model,
+          agent: agent,
+        );
+      }
+      if (!mounted) return;
       final preferences = ref.read(
         chatPreferencesProvider((serverId: serverId, sessionId: session.id))
             .notifier,
       );
       if (model != null) preferences.model(model);
       if (agent != null) preferences.agent(agent);
-      if (firstMessage.isNotEmpty) {
-        final key = (serverId: serverId, sessionId: session.id);
-        // Retain the optimistic first message across the sheet -> chat route
-        // transition, including HTTP acceptance before persistence/SSE catches up.
-        ref.listenManual(chatControllerProvider(key), (_, _) {});
-        await Future<void>.delayed(Duration.zero);
-        if (!mounted) return;
-        final sent = await ref
-            .read(chatControllerProvider(key).notifier)
-            .send(firstMessage);
-        if (!mounted) return;
-        if (!sent) {
-          final chat = ref.read(chatControllerProvider(key));
-          setState(() {
-            _creating = false;
-            _error =
-                'Session đã tạo. ${chat.error ?? 'Tin nhắn đầu chưa được xác nhận.'} '
-                'Mở chat để kiểm tra và gửi lại.';
-          });
-          return;
-        }
-      }
       if (mounted) {
         Navigator.pop(context, (serverId: serverId, sessionId: session.id));
       }
