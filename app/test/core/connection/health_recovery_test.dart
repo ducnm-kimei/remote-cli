@@ -239,6 +239,19 @@ void main() {
     },
   );
 
+  test('one timed-out health probe keeps a ready connection alive', () async {
+    fixture.healthResponds = true;
+    await manager.connect(id);
+    expect(state().status, ConnectionStatus.ready);
+    final calls = connector.calls;
+    fixture.failHealthTimes = 1;
+    await manager.checkHealth(id);
+    expect(state().status, ConnectionStatus.ready);
+    expect(state().reconnectAttempt, 0);
+    expect(connector.calls, calls);
+    expect(connector.restarts, 0);
+  });
+
   test(
     'six reconnects close hanging health/SSE/channels before opening new ones',
     () async {

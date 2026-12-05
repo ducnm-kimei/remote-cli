@@ -187,10 +187,17 @@ class ChatController extends Notifier<ChatState> {
     _refreshAgain = false;
     _optionsLoading = null;
     _historyInitialized = false;
+    // A replacement transport invalidates read failures from the old tunnel;
+    // the lane reload below re-reads every endpoint. Without this, a raw
+    // "GET /session/{id}/message: mất kết nối HTTP" would stay on screen for
+    // the whole reconnect window even though recovery is already underway.
+    _failures.clear();
     state = state.copyWith(
       connected: client != null,
       loading: false,
       loadingOlder: false,
+      error: _outboxError,
+      clearError: _outboxError == null,
     );
     state = state.copyWith(replying: {}, stopping: false);
     if (client is BridgeSessionClient) {
@@ -227,6 +234,7 @@ class ChatController extends Notifier<ChatState> {
     if (!ref.mounted) return;
     if (event.type == 'reconnecting') {
       state = state.copyWith(connected: false);
+      _discardReadFailures();
     } else if (event.type == 'server.connected' ||
         event.type == 'reconnected') {
       state = state.copyWith(connected: _client != null);
@@ -513,6 +521,18 @@ class ChatController extends Notifier<ChatState> {
       final failure = error is OpencodeRequestFailure
           ? error
           : OpencodeRequestFailure.from(error, endpoint: endpoint);
+      if (_recovering) {
+        // The tunnel is being replaced and the reconnect snapshot will re-read
+        // this endpoint. Surfacing the raw transport failure now would only add
+        // a misleading error banner on top of the reconnect indicator.
+        onFailure?.call();
+        _trace(
+          'request.deferred',
+          endpoint: failure.endpoint,
+          failure: failure,
+        );
+        return;
+      }
       _failures[endpoint] = failure;
       onFailure?.call();
       _trace('request.failed', endpoint: failure.endpoint, failure: failure);
@@ -521,7 +541,25 @@ class ChatController extends Notifier<ChatState> {
     _showReadFailures();
   }
 
+  // A reconnect replaces the tunnel, so failures recorded against the old one
+  // are stale: keep the existing messages but drop the error until the new
+  // client's refresh either succeeds or fails again.
+  bool get _recovering =>
+      ref.read(lanesControllerProvider(key.serverId)).reconnecting;
+
+  void _discardReadFailures() {
+    _failures.clear();
+    state = state.copyWith(
+      error: _outboxError,
+      clearError: _outboxError == null,
+    );
+  }
+
   void _showReadFailures() {
+    if (_recovering) {
+      _discardReadFailures();
+      return;
+    }
     state = state.copyWith(
       error: _failures.isEmpty
           ? null
