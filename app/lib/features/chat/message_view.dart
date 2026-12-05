@@ -8,6 +8,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
 import '../../ui/theme/ios_theme.dart';
+import 'agent_timeline.dart';
 
 class MessageView extends StatelessWidget {
   const MessageView({
@@ -23,6 +24,31 @@ class MessageView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final user = message.info.role == 'user';
+    if (!user) {
+      final timeline = AgentTimeline.build([message]);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final item in timeline.items)
+            switch (item) {
+              SpeechBlock() => SpeechBlockView(
+                key: ValueKey(item.id),
+                block: item,
+              ),
+              ActivityBlock() => ActivityBlockView(
+                key: PageStorageKey(item.id),
+                block: item,
+              ),
+              ErrorTimelineItem() => Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: ErrorBox(message: item.error),
+              ),
+              TurnFooter() => TurnFooterView(footer: item, busy: busy),
+              _ => const SizedBox.shrink(),
+            },
+        ],
+      );
+    }
     // A delta received before its part has no authoritative type or prefix yet;
     // it may be reasoning. Wait for a typed part update or history snapshot.
     final parts = message.parts.where(
@@ -62,21 +88,6 @@ class MessageView extends StatelessWidget {
             _ => const SizedBox.shrink(),
           },
         if (message.info.error case final error?) ErrorBox(message: error),
-        if (!user &&
-            !busy &&
-            message.info.completedAt != null &&
-            message.info.cost > 0)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(
-              '${message.info.totalTokens} token · \$${message.info.cost.toStringAsFixed(5)}',
-              key: ValueKey('usage-${message.info.id}'),
-              style: TextStyle(
-                fontSize: 12,
-                color: IosColors.resolve(IosColors.secondaryLabel, context),
-              ),
-            ),
-          ),
         if (user && message.delivery != MessageDelivery.confirmed)
           Padding(
             padding: const EdgeInsets.only(top: 6),
@@ -160,7 +171,6 @@ class ChatMarkdown extends StatelessWidget {
   final String text;
   @override
   Widget build(BuildContext context) => MarkdownBody(
-    key: PageStorageKey('markdown-${text.hashCode}'),
     data: text,
     selectable: true,
     styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
@@ -267,6 +277,265 @@ class _CodeBlockState extends State<CodeBlock> {
   );
 }
 
+class SpeechBlockView extends StatelessWidget {
+  const SpeechBlockView({super.key, required this.block});
+  final SpeechBlock block;
+
+  @override
+  Widget build(BuildContext context) => block.part.text.isEmpty
+      ? const SizedBox.shrink()
+      : Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child: ChatMarkdown(text: block.part.text),
+        );
+}
+
+class TurnFooterView extends StatelessWidget {
+  const TurnFooterView({
+    super.key,
+    required this.footer,
+    required this.busy,
+    this.thinking = false,
+  });
+  final TurnFooter footer;
+  final bool busy;
+  final bool thinking;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      if (thinking) const ActivityIndicatorRow(),
+      if (!busy && footer.completed && (footer.tokens > 0 || footer.cost > 0))
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          child: Text(
+            '${footer.tokens} token · \$${footer.cost.toStringAsFixed(5)}',
+            key: ValueKey('usage-${footer.messages.last.id}'),
+            style: TextStyle(
+              fontSize: 12,
+              color: IosColors.resolve(IosColors.secondaryLabel, context),
+            ),
+          ),
+        ),
+    ],
+  );
+}
+
+class ActivityIndicatorRow extends StatelessWidget {
+  const ActivityIndicatorRow({super.key});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+    child: _ActivityLabel(label: 'Đang suy nghĩ…', active: true),
+  );
+}
+
+class _ActivityLabel extends StatelessWidget {
+  const _ActivityLabel({
+    required this.label,
+    this.errors = 0,
+    this.active = false,
+  });
+  final String label;
+  final int errors;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    key: active ? const ValueKey('chat-thinking') : null,
+    liveRegion: active,
+    child: Row(
+      children: [
+        Icon(
+          Icons.format_list_bulleted_rounded,
+          size: 18,
+          color: IosColors.resolve(IosColors.secondaryLabel, context),
+        ),
+        const SizedBox(width: 9),
+        if (active) ...[
+          const CupertinoActivityIndicator(radius: 6),
+          const SizedBox(width: 8),
+        ],
+        Expanded(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 14,
+              color: IosColors.resolve(IosColors.secondaryLabel, context),
+            ),
+          ),
+        ),
+        if (errors > 0)
+          Text(
+            ' · $errors lỗi',
+            style: TextStyle(
+              fontSize: 13,
+              color: IosColors.resolve(IosColors.destructive, context),
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
+class ActivityBlockView extends StatelessWidget {
+  const ActivityBlockView({
+    super.key,
+    required this.block,
+    this.active = false,
+  });
+  final ActivityBlock block;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+    child: _ActivityDisclosure(
+      key: PageStorageKey('disclosure-${block.id}'),
+      label: _ActivityLabel(
+        label: active
+            ? currentActivityLabel(block.current)
+            : block.summary.label,
+        errors: block.summary.errors,
+        active: active,
+      ),
+      details: () => Padding(
+        padding: const EdgeInsets.only(left: 8, bottom: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final part in block.parts)
+              ActivityStep(key: PageStorageKey('step-${part.id}'), part: part),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// Expansion state lives in the route's PageStorage bucket. Closed disclosures
+/// never invoke details, including nested steps with large tool outputs.
+class _ActivityDisclosure extends StatefulWidget {
+  const _ActivityDisclosure({
+    super.key,
+    required this.label,
+    required this.details,
+  });
+  final Widget label;
+  final Widget Function() details;
+
+  @override
+  State<_ActivityDisclosure> createState() => _ActivityDisclosureState();
+}
+
+class _ActivityDisclosureState extends State<_ActivityDisclosure> {
+  bool _expanded = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _expanded =
+        PageStorage.maybeOf(context)?.readState(context, identifier: widget.key)
+            as bool? ??
+        false;
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Semantics(
+        button: true,
+        expanded: _expanded,
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            onTap: () {
+              setState(() => _expanded = !_expanded);
+              PageStorage.maybeOf(context)
+                  ?.writeState(context, _expanded, identifier: widget.key);
+            },
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 40),
+              child: Row(
+                children: [
+                  Expanded(child: widget.label),
+                  const SizedBox(width: 6),
+                  AnimatedRotation(
+                    turns: _expanded ? .25 : 0,
+                    duration: const Duration(milliseconds: 160),
+                    child: Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: IosColors.resolve(
+                        IosColors.secondaryLabel,
+                        context,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+      AnimatedSize(
+        duration: const Duration(milliseconds: 160),
+        alignment: Alignment.topCenter,
+        curve: Curves.easeOut,
+        child: _expanded ? widget.details() : const SizedBox.shrink(),
+      ),
+    ],
+  );
+}
+
+class ActivityStep extends StatelessWidget {
+  const ActivityStep({super.key, required this.part});
+  final ChatPart part;
+
+  @override
+  Widget build(BuildContext context) {
+    if (part.type == 'tool') return ToolCard(part: part);
+    final reasoning = part.type == 'reasoning';
+    return _ActivityDisclosure(
+      key: PageStorageKey('detail-${part.id}'),
+      label: Row(
+        children: [
+          Icon(
+            reasoning ? Icons.psychology_outlined : Icons.refresh_rounded,
+            size: 16,
+            color: IosColors.resolve(IosColors.secondaryLabel, context),
+          ),
+          const SizedBox(width: 9),
+          Text(
+            reasoning ? 'Suy nghĩ' : 'Thử lại',
+            style: const TextStyle(fontSize: 13),
+          ),
+        ],
+      ),
+      details: () => Padding(
+        padding: const EdgeInsets.fromLTRB(25, 0, 4, 8),
+        child: SelectableText(
+          reasoning
+              ? (part.partialFields.contains('text')
+                    ? 'Đang chờ nội dung…'
+                    : part.text)
+              : opencodeError(part.data['error']) ?? 'Đang thử lại…',
+          style: TextStyle(
+            fontSize: 13,
+            height: 1.35,
+            color: IosColors.resolve(IosColors.secondaryLabel, context),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class ToolCard extends StatelessWidget {
   const ToolCard({super.key, required this.part});
   final ChatPart part;
@@ -275,14 +544,6 @@ class ToolCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final state = part.toolState;
     final input = part.input;
-    final title =
-        jsonString(input['filePath']) ??
-        jsonString(input['path']) ??
-        jsonString(input['command']) ??
-        jsonString(input['pattern']) ??
-        jsonString(input['query']) ??
-        jsonString(state['title']) ??
-        '';
     final editing = {
       'edit',
       'write',
@@ -298,75 +559,72 @@ class ToolCard extends StatelessWidget {
             .map((file) => jsonString(file['diff']) ?? '')
             .where((text) => text.isNotEmpty)
             .join('\n');
-    final verb = switch (part.tool) {
-      'read' => 'Đọc',
-      'edit' || 'write' || 'patch' || 'apply_patch' => 'Sửa',
-      'bash' || 'task' => 'Chạy',
-      'grep' || 'glob' || 'websearch' => 'Tìm',
-      'webfetch' => 'Tải',
-      _ => part.tool,
-    };
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 3),
-      decoration: BoxDecoration(
-        color: IosColors.resolve(IosColors.cell, context),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: ExpansionTile(
-        key: PageStorageKey('tool-${part.id}'),
-        tilePadding: const EdgeInsets.symmetric(horizontal: 12),
-        minTileHeight: 44,
-        shape: const Border(),
-        collapsedShape: const Border(),
-        leading: switch (part.toolStatus) {
-          'completed' => Icon(
-            Icons.check_rounded,
-            size: 16,
-            color: IosColors.resolve(IosColors.success, context),
-          ),
-          'error' => Icon(
-            Icons.close_rounded,
-            size: 16,
-            color: IosColors.resolve(IosColors.destructive, context),
-          ),
-          _ => const CupertinoActivityIndicator(radius: 8),
-        },
-        title: Text(
-          '$verb  $title',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontFamily: 'Menlo',
-            fontSize: 13,
-            color: IosColors.resolve(IosColors.label, context),
-          ),
-        ),
-        trailing: Icon(
-          Icons.expand_more_rounded,
-          size: 12,
-          color: IosColors.resolve(IosColors.secondaryLabel, context),
-        ),
-        childrenPadding: const EdgeInsets.symmetric(horizontal: 12),
+    return _ActivityDisclosure(
+      key: PageStorageKey('tool-${part.id}'),
+      label: Row(
         children: [
-          const Align(alignment: Alignment.centerLeft, child: Text('Đầu vào')),
-          LimitedCode(text: const JsonEncoder.withIndent('  ').convert(input)),
-          if (state['output'] is String) ...[
-            const Align(
-              alignment: Alignment.centerLeft,
-              child: Text('Kết quả'),
+          switch (part.toolStatus) {
+            'completed' => Icon(
+              Icons.check_rounded,
+              size: 16,
+              color: IosColors.resolve(IosColors.success, context),
             ),
-            LimitedCode(text: state['output'] as String),
-          ],
-          if (state['error'] case final String error) ErrorBox(message: error),
-          if (editing && diff.isNotEmpty) ...[
-            const Align(
-              alignment: Alignment.centerLeft,
-              child: Text('Thay đổi'),
+            'error' => Icon(
+              Icons.close_rounded,
+              size: 16,
+              color: IosColors.resolve(IosColors.destructive, context),
             ),
-            LimitedCode(text: diff, diff: true),
-          ],
+            _ => Icon(
+              Icons.schedule_rounded,
+              size: 16,
+              color: IosColors.resolve(IosColors.secondaryLabel, context),
+            ),
+          },
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              '${activityVerb(part)}  ${activityTitle(part)}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontFamily: 'Menlo',
+                fontSize: 13,
+                color: IosColors.resolve(IosColors.label, context),
+              ),
+            ),
+          ),
         ],
+      ),
+      details: () => Padding(
+        padding: const EdgeInsets.only(left: 25, bottom: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Text('Đầu vào'),
+            ),
+            LimitedCode(
+              text: const JsonEncoder.withIndent('  ').convert(input),
+            ),
+            if (state['output'] is String) ...[
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Text('Kết quả'),
+              ),
+              LimitedCode(text: state['output'] as String),
+            ],
+            if (state['error'] case final String error)
+              ErrorBox(message: error),
+            if (editing && diff.isNotEmpty) ...[
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Text('Thay đổi'),
+              ),
+              LimitedCode(text: diff, diff: true),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -391,7 +649,13 @@ class _LimitedCodeState extends State<LimitedCode> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        CodeBlock(text: text, diff: widget.diff),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 260),
+          child: SingleChildScrollView(
+            primary: false,
+            child: CodeBlock(text: text, diff: widget.diff),
+          ),
+        ),
         if (truncated)
           TextButton(
             onPressed: () => setState(() => _all = !_all),

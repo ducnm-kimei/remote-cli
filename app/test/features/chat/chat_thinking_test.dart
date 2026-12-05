@@ -266,7 +266,8 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
   }
 
   for (final source in ['snapshot', 'SSE']) {
@@ -303,7 +304,6 @@ void main() {
             lanes.emitEvent(event);
             await tester.pump();
             expect(indicator, findsOneWidget);
-            expect(find.text('Đang suy nghĩ…'), findsOneWidget);
             expect(find.textContaining('Private reasoning'), findsNothing);
             expect(find.text('Suy nghĩ của agent'), findsNothing);
           }
@@ -313,13 +313,22 @@ void main() {
               await emit(event);
             }
           }
-          expect(find.text('Đọc  lib/main.dart'), findsOneWidget);
+          expect(find.text('Đọc  lib/main.dart'), findsNothing);
           expect(find.byKey(const ValueKey('usage-msg_tool')), findsNothing);
+          final block = find.byType(ActivityBlockView);
+          await tester.tap(
+            find.descendant(of: block, matching: find.byType(InkWell)).first,
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(find.text('Đọc  lib/main.dart'), findsOneWidget);
           await tester.tap(find.text('Đọc  lib/main.dart'));
-          await tester.pumpAndSettle();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
           expect(find.text('Kết quả'), findsOneWidget);
           await tester.tap(find.text('Đọc  lib/main.dart'));
-          await tester.pumpAndSettle();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
           expect(indicator, findsOneWidget);
 
           await emit(
