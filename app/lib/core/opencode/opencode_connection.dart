@@ -7,6 +7,8 @@ import '../ssh/local_forwarder.dart';
 import '../ssh/ssh_connector.dart';
 import 'bootstrap.dart';
 import 'opencode_client.dart';
+import 'opencode_v2_client.dart';
+import 'semver.dart';
 
 class OpencodeConnectionOptions {
   const OpencodeConnectionOptions({
@@ -17,6 +19,7 @@ class OpencodeConnectionOptions {
     this.healthTimeout = const Duration(seconds: 5),
     this.recoveryTimeout = const Duration(seconds: 20),
     this.pollInterval = const Duration(milliseconds: 500),
+    this.ensureV2Password,
   });
 
   final ConnectionCancellation? cancellation;
@@ -26,6 +29,7 @@ class OpencodeConnectionOptions {
   final Duration healthTimeout;
   final Duration recoveryTimeout;
   final Duration pollInterval;
+  final Future<String> Function()? ensureV2Password;
 }
 
 class OpencodeConnection {
@@ -33,12 +37,14 @@ class OpencodeConnection {
     required this.tunnel,
     required this.client,
     required this.version,
+    this.protocol = OpencodeProtocol.v1,
     this.binaryPath,
   });
 
   final PortForwarder tunnel;
   final OpencodeClient client;
   final String version;
+  final OpencodeProtocol protocol;
   final String? binaryPath;
 
   int get localPort => tunnel.localPort;
@@ -99,6 +105,7 @@ class OpencodeConnection {
           knownBinary: binaryPath,
           recovery: recovery,
           forceRestart: forceRestart,
+          ensureV2Password: settings.ensureV2Password,
           onRestart: settings.onRestart,
         ),
       );
@@ -114,12 +121,17 @@ class OpencodeConnection {
         forwarder.start(opencodeRemotePort),
       );
       cancellation.check();
-      client = OpencodeClient(
-        baseUrl: Uri.parse('http://127.0.0.1:$localPort'),
-        timeout: recovery.used
-            ? settings.recoveryTimeout
-            : settings.healthTimeout,
-      );
+      final baseUrl = Uri.parse('http://127.0.0.1:$localPort');
+      final timeout = recovery.used
+          ? settings.recoveryTimeout
+          : settings.healthTimeout;
+      client = bootstrap.protocol == OpencodeProtocol.v2
+          ? OpencodeV2Client(
+              baseUrl: baseUrl,
+              password: bootstrap.serverPassword!,
+              timeout: timeout,
+            )
+          : OpencodeV1Client(baseUrl: baseUrl, timeout: timeout);
       return cancellation.bind(_checkHealth(client!));
     }
 
@@ -146,9 +158,25 @@ class OpencodeConnection {
         tunnel: tunnel!,
         client: client!,
         version: health.version,
+        protocol: bootstrap.protocol,
         binaryPath: binaryPath,
       );
     } catch (error) {
+      if (error is OpencodeProtocolMismatchException) {
+        throw const ConnectionFailure(
+          ConnectionErrorCode.opencodeProtocolMismatch,
+          'Phiên bản opencode không khớp giao thức.',
+          step: ConnectionStep.health,
+          detail: 'HTTP 200 trả về HTML thay vì JSON.',
+        );
+      }
+      if (error is OpencodeHttpException && error.statusCode == 401) {
+        throw const ConnectionFailure(
+          ConnectionErrorCode.opencodeV2PasswordMismatch,
+          'Cổng 4096 có opencode v2 với mật khẩu khác.',
+          step: ConnectionStep.health,
+        );
+      }
       await closeTransport();
       if (error is ConnectionCancelled) rethrow;
       if (error is ConnectionFailure &&

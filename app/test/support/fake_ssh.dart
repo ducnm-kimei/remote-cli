@@ -8,12 +8,16 @@ import 'package:remote_cli/features/servers/server_secret.dart';
 const testFingerprint = 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const otherFingerprint = 'SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE';
 
-class FakeExecutor implements RemoteExecutor {
+class FakeExecutor implements RemoteExecutor, RemoteStreamExecutor {
   FakeExecutor(this.handle);
 
   final FutureOr<ExecResult> Function(String) handle;
   final commands = <String>[];
   final timeouts = <Duration>[];
+  String? streamedCommand;
+  List<int>? streamedInput;
+  final streamedCommands = <String>[];
+  final streamedInputs = <List<int>?>[];
 
   @override
   Future<ExecResult> exec(
@@ -22,7 +26,30 @@ class FakeExecutor implements RemoteExecutor {
   }) async {
     commands.add(command);
     timeouts.add(timeout);
-    return await handle(command);
+    final result = await handle(command);
+    if (command.endsWith(' --version') && result.stdout.trim().isEmpty) {
+      return execOutput('opencode v1.19.6');
+    }
+    return result;
+  }
+
+  @override
+  Future<ExecResult> execStreaming(
+    String command, {
+    Duration timeout = const Duration(seconds: 10),
+    List<int>? stdin,
+    required void Function(String chunk) onOutput,
+  }) async {
+    commands.add(command);
+    timeouts.add(timeout);
+    streamedCommand = command;
+    streamedInput = stdin;
+    streamedCommands.add(command);
+    streamedInputs.add(stdin);
+    final result = await handle(command);
+    if (result.stdout.isNotEmpty) onOutput(result.stdout);
+    if (result.stderr.isNotEmpty) onOutput(result.stderr);
+    return result;
   }
 }
 
@@ -49,7 +76,13 @@ class FakeSshConnection
   Future<ExecResult> exec(
     String command, {
     Duration timeout = const Duration(seconds: 10),
-  }) async => await execHandler?.call(command) ?? execOutput('');
+  }) async {
+    final result = await execHandler?.call(command) ?? execOutput('');
+    if (command.endsWith(' --version') && result.stdout.trim().isEmpty) {
+      return execOutput('opencode v1.19.6');
+    }
+    return result;
+  }
 
   @override
   Future<ExecResult> execStreaming(

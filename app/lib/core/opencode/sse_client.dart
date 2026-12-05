@@ -33,13 +33,18 @@ Stream<Map<String, dynamic>> parseSse(Stream<List<int>> bytes) async* {
 class SseClient {
   SseClient({
     required this.baseUrl,
+    Map<String, String> headers = const {},
+    this.endpoint = '/global/event',
     this.connectTimeout = const Duration(seconds: 5),
     this.idleTimeout = const Duration(seconds: 45),
     this.retryDelay = backoffFor,
     this.reconnectAutomatically = true,
-  }) : _scope = TunnelHttpScope.forUrl(baseUrl);
+  }) : headers = Map.of(headers),
+       _scope = TunnelHttpScope.forUrl(baseUrl);
 
   final Uri baseUrl;
+  final Map<String, String> headers;
+  String endpoint;
   final Duration connectTimeout;
   final Duration idleTimeout;
   final Duration Function(int attempt) retryDelay;
@@ -77,12 +82,13 @@ class SseClient {
                 (() async {
                   final request = await operation!.open(
                     'GET',
-                    baseUrl.resolve('/global/event'),
+                    baseUrl.resolve(endpoint),
                   );
                   request.headers.set(
                     HttpHeaders.acceptHeader,
                     'text/event-stream',
                   );
+                  headers.forEach(request.headers.set);
                   return request.close();
                 })(),
               )

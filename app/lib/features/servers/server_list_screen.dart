@@ -333,7 +333,7 @@ class _ServerListScreenState extends ConsumerState<ServerListScreen> {
               ),
             if (reconnecting) _RetrySubtitle(connection: connection),
             Text(
-              '$address${ready && connection.version != null ? ' · opencode ${connection.version}' : ''}',
+              '$address${ready && connection.version != null ? ' · opencode ${connection.version} · API ${connection.protocol.name}' : ''}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),

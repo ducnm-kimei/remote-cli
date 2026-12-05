@@ -76,7 +76,7 @@ Future<void> main() async {
       }),
     );
     step(
-      'opencode ${opencode.version} — sẵn sàng qua tunnel 127.0.0.1:${opencode.localPort}',
+      'opencode ${opencode.version} (${opencode.protocol.name}) — sẵn sàng qua tunnel 127.0.0.1:${opencode.localPort}',
     );
     final client = opencode.client;
     final projects = await client.projects();
@@ -96,7 +96,11 @@ Future<void> main() async {
             )
             .worktree;
     createdDirectory = directory;
-    sse = SseClient(baseUrl: client.baseUrl);
+    sse = SseClient(
+      baseUrl: client.baseUrl,
+      headers: client.requestHeaders,
+      endpoint: client.eventPath,
+    );
     final connected = Completer<void>();
     final createdEvents = <String>{};
     final matchingCreated = Completer<void>();

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'models.dart';
 import 'chat_models.dart';
 import 'onboarding_models.dart';
+import 'semver.dart';
 import 'todo.dart';
 import 'tunnel_http.dart';
 
@@ -19,6 +20,22 @@ class OpencodeHttpException extends HttpException {
   final int statusCode;
   final String method;
   final String path;
+}
+
+class OpencodeProtocolMismatchException implements Exception {
+  const OpencodeProtocolMismatchException();
+
+  @override
+  String toString() => 'Phiên bản opencode không khớp giao thức.';
+}
+
+class UnsupportedOnV2 implements Exception {
+  const UnsupportedOnV2();
+
+  static const message = 'Chưa hỗ trợ trên opencode v2 (đang làm)';
+
+  @override
+  String toString() => message;
 }
 
 class OpencodeHealth {
@@ -48,6 +65,10 @@ class OpencodeClient {
 
   final Uri baseUrl;
   final Duration timeout;
+
+  OpencodeProtocol get protocol => OpencodeProtocol.v1;
+  Map<String, String> get requestHeaders => const {};
+  String get eventPath => '/global/event';
 
   // Keep the transport's const construction and identity stable when settings
   // change. The resolver also covers deferred delivery after a lane handoff.
@@ -578,10 +599,30 @@ class OpencodeClient {
     Duration? requestTimeout,
     Future<void>? cancelWhen,
     void Function(HttpHeaders)? onResponse,
+  }) => request(
+    method,
+    path,
+    query: query,
+    body: body,
+    requestTimeout: requestTimeout,
+    cancelWhen: cancelWhen,
+    onResponse: onResponse,
+  );
+
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
   }) async {
     final effectiveTimeout = requestTimeout ?? timeout;
     final operation = _scope.open(
-      exclusive: path == '/global/health' ? 'health' : null,
+      exclusive: path == '/global/health' || path == '/api/info'
+          ? 'health'
+          : null,
     );
     operation.http.connectionTimeout = effectiveTimeout;
     final cancellation = cancelWhen?.asStream().listen((_) {
@@ -599,6 +640,7 @@ class OpencodeClient {
               );
               request.followRedirects = false;
               request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+              requestHeaders.forEach(request.headers.set);
               if (body != null) {
                 request.headers.contentType = ContentType.json;
                 request.write(jsonEncode(body));
@@ -609,7 +651,15 @@ class OpencodeClient {
               }
               onResponse?.call(response.headers);
               final responseBody = await utf8.decoder.bind(response).join();
-              return responseBody.isEmpty ? null : jsonDecode(responseBody);
+              if (responseBody.isEmpty) return null;
+              try {
+                return jsonDecode(responseBody);
+              } on FormatException {
+                if (responseBody.trimLeft().startsWith('<')) {
+                  throw const OpencodeProtocolMismatchException();
+                }
+                rethrow;
+              }
             })(),
           )
           .timeout(effectiveTimeout);
@@ -618,4 +668,10 @@ class OpencodeClient {
       await cancellation?.cancel();
     }
   }
+}
+
+// Explicit versioned name for callers that choose a transport from bootstrap.
+// OpencodeClient remains the v1-compatible constructor used by existing app code.
+class OpencodeV1Client extends OpencodeClient {
+  const OpencodeV1Client({required super.baseUrl, super.timeout});
 }

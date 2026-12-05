@@ -34,3 +34,11 @@ HOME=$H XDG_CONFIG_HOME=$H/.config XDG_DATA_HOME=$H/.local/share XDG_STATE_HOME=
 curl -u opencode:<pw> http://127.0.0.1:4196/api/info
 ```
 **Không** chạy v2 với HOME thật: v2 có migration dữ liệu v1 (`/api/experimental/migration/v1`).
+
+## Tích hợp nền trong app
+
+- Bootstrap đọc `<binary> --version` sau khi tìm binary; `major >= 2` chọn giao thức v2.
+- Mật khẩu server được sinh độc lập theo server trong secure storage. Khi chạy `serve`, shell đọc mật khẩu từ stdin rồi export `OPENCODE_SERVER_PASSWORD`; không đưa mật khẩu vào argv. Các log khởi động được lọc dòng có `password`.
+- Health v2 dùng `GET /api/info` với Basic user `opencode`; lệnh dò truyền cấu hình curl qua stdin. HTTP 200 HTML là dấu hiệu giao thức không khớp. HTTP 401 chỉ được khởi động lại khi xác minh tiến trình chiếm cổng 4096 đúng là `opencode serve --port 4096`.
+- `/api/project` trả mảng thô; `/api/session` trả envelope `data` và `cursor.next`. Tạo session nhận `location: {directory}`. `GET /api/event` dùng cùng Basic header; parser bỏ dòng heartbeat và chuẩn hoá các sự kiện session sang model lane hiện tại.
+- Chạy kiểm thử tích hợp trong worktree bằng `OC_V2_BIN=/đường/dẫn/opencode flutter test test/core/opencode/opencode_v2_integration_test.dart`. Test đặt `HOME` và các thư mục XDG trong thư mục tạm, chọn cổng trống, truyền mật khẩu qua môi trường của tiến trình thử nghiệm, rồi dọn tiến trình/thư mục.

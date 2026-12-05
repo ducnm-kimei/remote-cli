@@ -111,6 +111,22 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                   Text('${profile.username}@${profile.host}:${profile.port}'),
                   const SizedBox(height: 16),
                 ],
+                if (connection.version != null)
+                  ExpansionTile(
+                    key: const ValueKey('server-details'),
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('Chi tiết server'),
+                    children: [
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: SelectableText(
+                          'opencode ${connection.version}\n'
+                          'Giao thức API ${connection.protocol.name}',
+                          key: const ValueKey('server-version-details'),
+                        ),
+                      ),
+                    ],
+                  ),
                 for (final step in _steps.entries)
                   _ConnectionStep(
                     status: step.key,

@@ -20,4 +20,15 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test('parses CLI version output and selects protocol by major version', () {
+    final v2 = OpencodeVersion.parseOutput('opencode v2.4.4');
+    expect(v2?.value, '2.4.4');
+    expect(v2?.protocol, OpencodeProtocol.v2);
+
+    final v1 = OpencodeVersion.parseOutput('1.19.6');
+    expect(v1?.value, '1.19.6');
+    expect(v1?.protocol, OpencodeProtocol.v1);
+    expect(OpencodeVersion.parseOutput('version unknown'), isNull);
+  });
 }

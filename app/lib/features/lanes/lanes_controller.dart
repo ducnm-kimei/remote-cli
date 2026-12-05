@@ -8,6 +8,7 @@ import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/request_failure.dart';
+import '../../core/opencode/semver.dart';
 import '../../core/opencode/sse_client.dart';
 import '../settings/app_settings.dart';
 import '../settings/settings_controller.dart';
@@ -139,7 +140,9 @@ class LanesController extends Notifier<LaneState> {
   Future<void> _start(OpencodeClient client, int generation) async {
     await refresh();
     if (!_current(generation)) return;
-    final sse = ref.read(sseClientFactoryProvider)(client.baseUrl);
+    final sse = ref.read(sseClientFactoryProvider)(client.baseUrl)
+      ..headers.addAll(client.requestHeaders);
+    sse.endpoint = client.eventPath;
     sse.onTransportFailure = () {
       if (!_current(generation)) return;
       _staleMonitor?.stop();
@@ -328,6 +331,16 @@ class LanesController extends Notifier<LaneState> {
       for (final session in sessionLists.expand((list) => list))
         session.id: session,
     }.values.toList();
+    if (client.protocol == OpencodeProtocol.v2) {
+      return laneSnapshot(
+        projects: projects,
+        sessions: sessions,
+        statuses: const {},
+        permissions: const [],
+        questions: const [],
+        previous: ref.mounted ? state : LaneState(),
+      );
+    }
     final directories = {
       for (final project in projects) project.worktree,
       for (final project in projects) ...project.sandboxes,

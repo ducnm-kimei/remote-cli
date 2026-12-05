@@ -78,6 +78,31 @@ void main() {
   });
 
   test(
+    'opencode server passwords are generated per server and retained securely',
+    () async {
+      final first = testServer();
+      final second = testServer(id: '00000000-0000-4000-8000-000000000002');
+      await repository.save(first, secret: testPasswordSecret);
+      await repository.save(second, secret: testPasswordSecret);
+
+      final firstPassword = await repository.ensureOpencodePassword(first.id);
+      final secondPassword = await repository.ensureOpencodePassword(second.id);
+      expect(firstPassword, matches(RegExp(r'^[A-Za-z0-9_-]{43}$')));
+      expect(base64Url.decode('$firstPassword='), hasLength(32));
+      expect(secondPassword, isNot(firstPassword));
+      expect(await repository.ensureOpencodePassword(first.id), firstPassword);
+      expect(
+        (await repository.readSecret(first.id))!.opencodePassword,
+        firstPassword,
+      );
+      expect(
+        store.values[ServerRepository.profilesKey],
+        isNot(contains(firstPassword)),
+      );
+    },
+  );
+
+  test(
     'switching auth replaces the whole secret including old password',
     () async {
       final profile = testServer();
