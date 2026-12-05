@@ -40,7 +40,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
   const healthy =
-      '{"version":"1.0.0","pid":42,"backends":[{"id":"claude","installed":true}]}\n200';
+      '{"version":"1.1.0","pid":42,"backends":[{"id":"claude","installed":true}]}\n200';
 
   test(
     'bundle asset is byte-identical to the canonical server script',
@@ -191,6 +191,38 @@ void main() {
       isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
     );
     expect(exec.commands, isNot(contains(RcBridgeBootstrap.startCommand)));
+  });
+
+  test('old daemon restarts even when the login helper already uploaded the new script', () async {
+    var probes = 0;
+    final exec = FakeExecutor((command) {
+      if (command == RcBridgeBootstrap.pythonCommand) {
+        return execOutput('Python 3.12.1');
+      }
+      if (command == RcBridgeBootstrap.uploadCommand) {
+        return execOutput('unchanged');
+      }
+      if (command == RcBridgeBootstrap.healthCommand) {
+        return execOutput(
+          probes++ == 0 ? healthy.replaceFirst('1.1.0', '1.0.0') : healthy,
+        );
+      }
+      return execOutput('');
+    });
+    await RcBridgeBootstrap(
+      exec,
+      secureStore: MemorySecrets(),
+      serverId: 'upgrade',
+      loadScript: () async => 'script',
+    ).ensureServer();
+    expect(
+      exec.commands,
+      containsAllInOrder([
+        RcBridgeBootstrap.checkListenerCommand,
+        RcBridgeBootstrap.stopListenerCommand,
+        RcBridgeBootstrap.startCommand,
+      ]),
+    );
   });
 
   test('checksum uploader only writes on difference and atomically replaces private file', () async {

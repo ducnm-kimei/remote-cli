@@ -14,6 +14,7 @@ import '../../ui/widgets/grouped_section.dart';
 import '../servers/cli_login_steps.dart';
 import '../servers/server_repository.dart';
 import 'bridge_connection_provider.dart';
+import 'claude_accounts.dart';
 
 final sessionSshConnectedProvider = Provider.family<bool, String>((
   ref,
@@ -43,12 +44,18 @@ final sessionReadyBackendsProvider =
           .where((item) => item.id == serverId)
           .firstOrNull;
       final auth = ref.watch(cliAuthProvider(serverId));
+      final accounts =
+          ref.watch(claudeAccountInfoProvider(serverId)).asData?.value ??
+          ref.watch(claudeAccountsProvider(serverId)) ??
+          const [];
       return ref
           .watch(controllableBackendsProvider(serverId))
           .where(
             (id) =>
                 (profile?.enabledBackends.contains(id) ?? false) &&
                 (id == AgentBackendId.opencode ||
+                    (id == AgentBackendId.claude &&
+                        accounts.any((account) => account.loggedIn == true)) ||
                     auth[id]?.phase == CliLoginPhase.loggedIn ||
                     connection?.backends[id]?.login ==
                         AgentLoginStatus.loggedIn ||

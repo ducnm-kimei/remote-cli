@@ -1,17 +1,22 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/cupertino.dart' show CupertinoButton;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend.dart';
 import 'package:remote_cli/core/agents/cli_logo.dart';
+import 'package:remote_cli/core/bridge/models.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/notify/notification_banner.dart';
 import 'package:remote_cli/core/notify/notification_intent.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/backend_lanes.dart';
+import 'package:remote_cli/features/lanes/claude_accounts.dart';
 import 'package:remote_cli/features/lanes/global_lanes_screen.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
+import 'package:remote_cli/features/lanes/session_cli_picker.dart';
 import 'package:remote_cli/features/servers/connection_screen.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 
@@ -40,6 +45,8 @@ void main() {
   Future<ProviderContainer> setup(
     WidgetTester tester, {
     bool selecting = false,
+    bool withAccounts = false,
+    bool singleAccounts = false,
   }) async {
     usePhoneViewport(tester);
     tester.view.physicalSize = const Size(430, 1100);
@@ -110,20 +117,74 @@ void main() {
       'Sửa API',
       10,
     ).copyWith(status: LaneStatus.busy);
-    final cc = lane(AgentBackendId.claude, 'Rà soát đăng nhập', 20);
+    final cc = lane(AgentBackendId.claude, 'Rà soát đăng nhập', 20).copyWith(
+      accountId: withAccounts ? 'a' : null,
+      accountLabel: withAccounts ? 'claude3' : null,
+      terminalActive: withAccounts,
+    );
     final agy = lane(AgentBackendId.antigravity, 'Dựng giao diện', 30);
     final container = ProviderContainer(
       overrides: [
+        if (withAccounts || singleAccounts) ...[
+          for (final id in ['one', 'two']) ...[
+            sessionReadyBackendsProvider(id).overrideWithValue({
+              AgentBackendId.opencode,
+              AgentBackendId.claude,
+            }),
+            laneClientProvider(id).overrideWithValue(manager.clients[id]),
+          ],
+          claudeAccountsProvider('two').overrideWithValue([
+            BridgeAccount.fromJson({
+              'id': 'default-b',
+              'label': 'Server B default',
+              'configDir': '/server-b/.claude',
+            }),
+          ]),
+          claudeAccountsProvider('one').overrideWithValue([
+            BridgeAccount.fromJson({
+              'id': 'a',
+              'label': withAccounts ? 'claude3' : '.claude',
+              'configDir': '/fixture/.claude-acc3',
+            }),
+            if (withAccounts)
+              BridgeAccount.fromJson({
+                'id': 'b',
+                'label': 'claude2',
+                'configDir': '/fixture/.claude-acc2',
+              }),
+          ]),
+        ],
         staleLaneClockProvider.overrideWithValue(
           () => DateTime.utc(2026, 12, 5, 12),
         ),
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
         lanesControllerProvider('one').overrideWith(
-          () => FakeLanesController('one', LaneState(lanes: {oc.id: oc})),
+          () => FakeLanesController(
+            'one',
+            LaneState(
+              projects: [
+                if (withAccounts || singleAccounts)
+                  OpencodeProject(id: 'fixture', worktree: '/workspace/demo'),
+              ],
+              lanes: {oc.id: oc},
+            ),
+          ),
         ),
-        lanesControllerProvider('two')
-            .overrideWith(() => FakeLanesController('two', LaneState())),
+        lanesControllerProvider('two').overrideWith(
+          () => FakeLanesController(
+            'two',
+            LaneState(
+              projects: [
+                if (withAccounts || singleAccounts)
+                  OpencodeProject(
+                    id: 'fixture-b',
+                    worktree: '/workspace/server-b',
+                  ),
+              ],
+            ),
+          ),
+        ),
         additionalBackendLanesProvider('one').overrideWithValue({
           AgentBackendId.claude: LaneState(lanes: {cc.id: cc}),
         }),
@@ -293,4 +354,142 @@ void main() {
       AgentBackendId.claude,
     );
   });
+
+  testWidgets(
+    'Claude account labels, account filters and terminal activity are visible',
+    (tester) async {
+      final container = await setup(tester, withAccounts: true);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const SheetTestApp(home: GlobalLanesScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('claude-account-filters')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('account-filter-one/a')));
+      await tester.pumpAndSettle();
+      expect(find.text('Rà soát đăng nhập'), findsOneWidget);
+      expect(find.text('Sửa API'), findsNothing);
+      expect(find.text('Đang chạy ở terminal'), findsOneWidget);
+      expect(find.text('claude3'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('account-filter-one/b')));
+      await tester.pumpAndSettle();
+      expect(find.text('Rà soát đăng nhập'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('filter-two')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('claude-account-filters')),
+        findsNothing,
+      );
+      expect(find.textContaining('claude3'), findsNothing);
+      expect(find.textContaining('claude2'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'two servers with one account each have no account filters or extra account picker',
+    (tester) async {
+      final container = await setup(tester, singleAccounts: true);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const SheetTestApp(
+            home: GlobalLanesScreen(initialServerId: 'one'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('claude-account-filters')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('filter-all')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('claude-account-filters')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('session-cli-claude')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('PROJECT'),
+        180,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const ValueKey('new-session-scroll')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      expect(find.text('TÀI KHOẢN CLAUDE'), findsNothing);
+      expect(find.text('Server B default'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'new Claude session selects the last account on that server and hides other servers accounts',
+    (tester) async {
+      final container = await setup(tester, withAccounts: true);
+      await container.read(recentClaudeAccountProvider.future);
+      await container
+          .read(recentClaudeAccountProvider.notifier)
+          .remember('one', 'b');
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const SheetTestApp(
+            home: GlobalLanesScreen(initialServerId: 'one'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('session-cli-claude')));
+      await tester.pumpAndSettle();
+      expect(container.read(claudeAccountsProvider('one')), hasLength(2));
+      final sheet = find.byKey(const ValueKey('new-session-capture'));
+      Finder sheetText(String text) =>
+          find.descendant(of: sheet, matching: find.text(text));
+      final scroll = find
+          .descendant(
+            of: find.byKey(const ValueKey('new-session-scroll')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        sheetText('claude2'),
+        180,
+        scrollable: scroll,
+      );
+      expect(sheetText('TÀI KHOẢN CLAUDE'), findsOneWidget);
+      expect(sheetText('Server B default'), findsNothing);
+      final chosen = find
+          .ancestor(
+            of: sheetText('claude2'),
+            matching: find.byType(CupertinoButton),
+          )
+          .first;
+      expect(
+        find.descendant(of: chosen, matching: find.byIcon(Icons.check)),
+        findsOneWidget,
+      );
+      await tester.scrollUntilVisible(
+        sheetText('Linux'),
+        -180,
+        scrollable: scroll,
+      );
+      await tester.tap(sheetText('Linux'));
+      await tester.pumpAndSettle();
+      expect(sheetText('TÀI KHOẢN CLAUDE'), findsNothing);
+      expect(sheetText('claude2'), findsNothing);
+      expect(sheetText('claude3'), findsNothing);
+    },
+  );
 }

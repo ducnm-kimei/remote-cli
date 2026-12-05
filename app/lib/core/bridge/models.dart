@@ -12,7 +12,7 @@ List<T> bridgeList<T>(Object? value, T Function(Map<String, dynamic>) parse) {
   return value.map((row) => parse(bridgeObject(row))).toList();
 }
 
-enum BridgeSessionStatus { idle, busy, error }
+enum BridgeSessionStatus { idle, busy, error, active }
 
 enum BridgePartType { text, reasoning, tool }
 
@@ -40,6 +40,9 @@ class BridgeBackendInfo {
       version = json['version'] as String?,
       loggedIn = json['loggedIn'] as bool?,
       binary = json['binary'] as String?,
+      accounts = json['accounts'] == null
+          ? const []
+          : bridgeList(json['accounts'], BridgeAccount.fromJson),
       capabilities = json['capabilities'] is Map<String, dynamic>
           ? BridgeCapabilities.fromJson(bridgeObject(json['capabilities']))
           : null;
@@ -49,8 +52,26 @@ class BridgeBackendInfo {
   final String? version;
   final bool? loggedIn;
   final String? binary;
+  final List<BridgeAccount> accounts;
   // Absence preserves the app's legacy Claude defaults; an empty map disables all.
   final BridgeCapabilities? capabilities;
+}
+
+class BridgeAccount {
+  BridgeAccount.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      label = json['label'] as String,
+      configDir = json['configDir'] as String,
+      loggedIn = json['loggedIn'] as bool?,
+      email = json['email'] as String?,
+      plan = json['plan'] as String?;
+
+  final String id;
+  final String label;
+  final String configDir;
+  final bool? loggedIn;
+  final String? email;
+  final String? plan;
 }
 
 class BridgeInfo {
@@ -73,6 +94,8 @@ class BridgeSession {
       createdAt = DateTime.parse(json['createdAt'] as String),
       updatedAt = DateTime.parse(json['updatedAt'] as String),
       status = BridgeSessionStatus.values.byName(json['status'] as String),
+      account = json['account'] as String?,
+      accountLabel = json['accountLabel'] as String?,
       model = json['model'] as String?;
 
   final String id;
@@ -83,6 +106,15 @@ class BridgeSession {
   final DateTime updatedAt;
   final BridgeSessionStatus status;
   final String? model;
+  final String? account;
+  final String? accountLabel;
+}
+
+class BridgeSessionPage {
+  const BridgeSessionPage(this.sessions, this.nextCursor);
+
+  final List<BridgeSession> sessions;
+  final String? nextCursor;
 }
 
 class BridgePart {

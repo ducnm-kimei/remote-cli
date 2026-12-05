@@ -344,6 +344,8 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          if (lane.accountLabel != null)
+                            Text(lane.accountLabel!),
                           Text(
                             relativeUpdatedAt(
                               lane.updatedAt,
@@ -451,6 +453,7 @@ class LaneBadges extends ConsumerWidget {
     spacing: 8,
     runSpacing: 4,
     children: [
+      if (lane.terminalActive) const Text('● Đang chạy ở terminal'),
       if (serverId != null)
         if (ref.watch(outboxControllerProvider(serverId!)).label(lane.id)
             case final label?)
@@ -474,7 +477,7 @@ class LaneBadges extends ConsumerWidget {
             fontWeight: FontWeight.w600,
           ),
         ),
-      if (!lane.needsAttention)
+      if (!lane.needsAttention && !lane.terminalActive)
         Text(switch (lane.status) {
           LaneStatus.busy => '⏳ Đang chạy',
           LaneStatus.idle => '✅ Rảnh',

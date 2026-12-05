@@ -10,6 +10,9 @@ import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
 import '../../core/agents/ios_browser.dart';
+import '../../core/bridge/models.dart';
+import '../../core/connection/connection_manager.dart';
+import '../lanes/claude_accounts.dart';
 
 typedef CliBrowserOpener = Future<void> Function(BuildContext context, Uri uri);
 final cliBrowserOpenerProvider = Provider<CliBrowserOpener>(
@@ -25,16 +28,172 @@ class CliLoginSteps extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final states = ref.watch(cliAuthProvider(serverId));
     final controller = ref.read(cliAuthProvider(serverId).notifier);
+    final accounts = (backendId == null || backendId == AgentBackendId.claude)
+        ? ref.watch(claudeAccountInfoProvider(serverId)).asData?.value ??
+              const <BridgeAccount>[]
+        : const <BridgeAccount>[];
     return Column(
       children: [
         for (final id in states.keys)
           if ((backendId == null || backendId == id) &&
+              (id != AgentBackendId.claude || accounts.isEmpty) &&
               controller.flowFor(id) != null)
             CliLoginCard(
               key: ValueKey('login-flow-${id.name}'),
               flow: controller.flowFor(id)!,
               openBrowser: ref.watch(cliBrowserOpenerProvider),
             ),
+        if ((backendId == null || backendId == AgentBackendId.claude) &&
+            accounts.isNotEmpty)
+          ClaudeAccountsLogin(serverId: serverId, accounts: accounts),
+      ],
+    );
+  }
+}
+
+class ClaudeAccountsLogin extends ConsumerWidget {
+  const ClaudeAccountsLogin({
+    super.key,
+    required this.serverId,
+    required this.accounts,
+  });
+  final String serverId;
+  final List<BridgeAccount> accounts;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final info = ref.watch(claudeAccountInfoProvider(serverId));
+    final generic = ref
+        .read(cliAuthProvider(serverId).notifier)
+        .flowFor(AgentBackendId.claude);
+    if (info.asData?.value.any((a) => a.loggedIn == true) == true &&
+        generic != null &&
+        !generic.state.canContinue &&
+        !generic.state.busy) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) generic.skip();
+      });
+    }
+    final binary = ref
+        .watch(connectionManagerProvider)[serverId]
+        ?.backends[AgentBackendId.claude]
+        ?.binary;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (info.isLoading) const LinearProgressIndicator(),
+        if (info.hasError)
+          const Text('Không kiểm tra được tài khoản Claude. Hãy thử lại.'),
+        for (final account in info.asData?.value ?? accounts)
+          if (binary != null)
+            _ClaudeAccountLogin(
+              key: ValueKey('claude-account-${account.id}'),
+              serverId: serverId,
+              account: account,
+              binary: binary,
+            ),
+        TextButton(
+          onPressed: () => ref.invalidate(claudeAccountInfoProvider(serverId)),
+          child: const Text('Kiểm tra lại tài khoản Claude'),
+        ),
+        if (generic != null && !generic.state.canContinue)
+          TextButton(onPressed: generic.skip, child: const Text('Để sau')),
+      ],
+    );
+  }
+}
+
+class _ClaudeAccountLogin extends ConsumerStatefulWidget {
+  const _ClaudeAccountLogin({
+    super.key,
+    required this.serverId,
+    required this.account,
+    required this.binary,
+  });
+  final String serverId;
+  final BridgeAccount account;
+  final String binary;
+  @override
+  ConsumerState<_ClaudeAccountLogin> createState() =>
+      _ClaudeAccountLoginState();
+}
+
+class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
+  CliLoginFlow? _flow;
+  CliLoginPhase? _lastPhase;
+
+  void _onFlowChanged() {
+    final phase = _flow?.state.phase;
+    if (phase == CliLoginPhase.loggedIn && phase != _lastPhase) {
+      ref.invalidate(claudeAccountInfoProvider(widget.serverId));
+    }
+    _lastPhase = phase;
+  }
+
+  @override
+  void didUpdateWidget(covariant _ClaudeAccountLogin oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.serverId != widget.serverId ||
+        oldWidget.binary != widget.binary ||
+        oldWidget.account.configDir != widget.account.configDir ||
+        (oldWidget.account.loggedIn != widget.account.loggedIn &&
+            _flow?.state.busy != true)) {
+      _flow?.dispose();
+      _flow = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _flow?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ssh = ref
+        .read(connectionManagerProvider.notifier)
+        .sshFor(widget.serverId);
+    if (ssh == null) return const SizedBox.shrink();
+    final account = widget.account;
+    final flow = _flow ??=
+        CliLoginFlow(
+            AgentBackendId.claude,
+            widget.binary,
+            ref
+                .read(cliLoginServiceProvider)(ssh)
+                .forConfigDir(account.configDir),
+          )
+          ..state = CliLoginState(
+            phase: account.loggedIn == true
+                ? CliLoginPhase.loggedIn
+                : account.loggedIn == false
+                ? CliLoginPhase.choosing
+                : CliLoginPhase.unknown,
+          )
+          ..addListener(_onFlowChanged);
+    _lastPhase ??= flow.state.phase;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          '${account.label}${account.email == null ? '' : ' · ${account.email}'}${account.plan == null ? '' : ' · ${account.plan}'}',
+        ),
+        Text(account.configDir, style: Theme.of(context).textTheme.bodySmall),
+        CliLoginCard(
+          flow: flow,
+          openBrowser: ref.watch(cliBrowserOpenerProvider),
+        ),
+        ListenableBuilder(
+          listenable: flow,
+          builder: (context, _) => flow.state.phase == CliLoginPhase.loggedIn
+              ? TextButton(
+                  key: ValueKey('switch-claude-account-${account.id}'),
+                  onPressed: flow.chooseLogin,
+                  child: const Text('Đổi tài khoản'),
+                )
+              : const SizedBox.shrink(),
+        ),
       ],
     );
   }

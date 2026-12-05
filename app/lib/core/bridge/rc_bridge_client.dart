@@ -12,7 +12,7 @@ class RcBridgeClient {
   RcBridgeClient({
     required this.baseUrl,
     required String password,
-    this.timeout = const Duration(seconds: 10),
+    this.timeout = const Duration(seconds: 30),
     Duration connectTimeout = const Duration(seconds: 5),
     Duration idleTimeout = const Duration(seconds: 45),
     bool reconnectAutomatically = true,
@@ -80,20 +80,61 @@ class RcBridgeClient {
     _events._controller.add(event);
   }
 
-  Future<BridgeInfo> info() async => BridgeInfo.fromJson(
-    bridgeObject(await request('GET', '/info', query: {'auth': 'false'})),
-  );
+  Future<BridgeInfo> info({bool checkAuth = false}) async =>
+      BridgeInfo.fromJson(
+        bridgeObject(
+          await request('GET', '/info', query: {'auth': '$checkAuth'}),
+        ),
+      );
 
-  Future<List<BridgeSession>> sessions({String? backend}) async => bridgeList(
-    await request('GET', '/sessions', query: {'backend': ?backend}),
-    BridgeSession.fromJson,
-  );
+  Future<List<BridgeSession>> sessions({
+    String? backend,
+    int? limit,
+    String? before,
+    String? directory,
+    String? account,
+  }) async => (await sessionPage(
+    backend: backend,
+    limit: limit,
+    before: before,
+    directory: directory,
+    account: account,
+  )).sessions;
+
+  Future<BridgeSessionPage> sessionPage({
+    String? backend,
+    int? limit,
+    String? before,
+    String? directory,
+    String? account,
+  }) async {
+    String? cursor;
+    final result = await request(
+      'GET',
+      '/sessions',
+      query: {
+        'backend': ?backend,
+        if (limit != null) 'limit': '$limit',
+        'before': ?before,
+        'directory': ?directory,
+        'account': ?account,
+      },
+      onResponse: (headers) {
+        cursor = headers.value('x-rc-next-cursor');
+      },
+    );
+    return BridgeSessionPage(
+      bridgeList(result, BridgeSession.fromJson),
+      cursor,
+    );
+  }
 
   Future<BridgeSession> createSession({
     required String backend,
     required String directory,
     String? model,
     String? title,
+    String? account,
   }) async => BridgeSession.fromJson(
     bridgeObject(
       await request(
@@ -104,6 +145,7 @@ class RcBridgeClient {
           'directory': directory,
           'model': ?model,
           'title': ?title,
+          'account': ?account,
         },
       ),
     ),
@@ -129,12 +171,18 @@ class RcBridgeClient {
     required String id,
     required String text,
     String? model,
+    bool confirmActive = false,
   }) async => BridgePromptReceipt.fromJson(
     bridgeObject(
       await request(
         'POST',
         '${_sessionPath(sessionId)}/prompt',
-        body: {'id': id, 'text': text, 'model': ?model},
+        body: {
+          'id': id,
+          'text': text,
+          'model': ?model,
+          if (confirmActive) 'confirmActive': true,
+        },
       ),
     ),
   );
@@ -165,6 +213,7 @@ class RcBridgeClient {
     String path, {
     Map<String, String> query = const {},
     Map<String, dynamic>? body,
+    void Function(HttpHeaders)? onResponse,
   }) async {
     final operation = _scope.open();
     try {
@@ -187,6 +236,7 @@ class RcBridgeClient {
               request.add(bytes);
             }
             final response = await request.close();
+            onResponse?.call(response.headers);
             final raw = await utf8.decoder.bind(response).join();
             if (response.statusCode < 200 || response.statusCode >= 300) {
               String code = 'http_error';

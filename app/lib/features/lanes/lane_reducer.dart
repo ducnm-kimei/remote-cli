@@ -1,4 +1,5 @@
 import '../../core/opencode/models.dart';
+import '../../core/bridge/bridge_session_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/chat_models.dart';
 import '../progress/progress_state.dart';
@@ -114,6 +115,11 @@ LaneState laneSnapshot({
     lanes[session.id] = Lane(
       id: session.id,
       backend: session.backend,
+      accountId: session is AccountSession ? session.source.account : null,
+      accountLabel: session is AccountSession
+          ? session.source.accountLabel
+          : null,
+      terminalActive: statuses[session.id]?.type == 'active',
       title: session.title,
       directory: session.directory.isEmpty
           ? project.worktree
@@ -251,6 +257,10 @@ LaneState apply(LaneState state, OpencodeEvent event) {
     final lane = Lane(
       id: id,
       backend: old?.backend ?? session.backend,
+      accountId: jsonString(info['account']) ?? old?.accountId,
+      accountLabel: jsonString(info['accountLabel']) ?? old?.accountLabel,
+      terminalActive:
+          info['terminalActive'] as bool? ?? old?.terminalActive ?? false,
       title: jsonString(info['title']) ?? old?.title ?? session.title,
       directory: session.directory.isEmpty
           ? project.worktree
@@ -399,6 +409,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       );
       if (status.isBusy) {
         lane = old.copyWith(
+          terminalActive: false,
           todos:
               old.status != LaneStatus.busy &&
                   ProgressSnapshot(old.todos).isComplete
@@ -413,9 +424,12 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         );
       } else if (status.type == 'idle') {
         lane = old.copyWith(
+          terminalActive: false,
           status: old.lastError == null ? LaneStatus.idle : LaneStatus.error,
           clearActivity: true,
         );
+      } else if (status.type == 'active') {
+        lane = old.copyWith(terminalActive: true);
       }
     case 'session.idle':
       lane = old.copyWith(

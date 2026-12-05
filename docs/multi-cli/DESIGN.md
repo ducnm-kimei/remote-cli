@@ -20,17 +20,17 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |
 |---|---|---|
 | GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"permissionMode":str?}}]}` |
-| GET | `/sessions?backend=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error","model"?}]` |
-| POST | `/sessions` | `{"backend","directory","model"?,"title"?}` → session |
+| GET | `/sessions?backend=&limit=&before=&directory=&account=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error|active","model"?,"account"?,"accountLabel"?,"nativeId"?}]`; `X-RC-Next-Cursor` khi còn trang |
+| POST | `/sessions` | `{"backend","directory","model"?,"title"?,"account"?}` → session |
 | GET | `/sessions/{id}/messages?limit=&before=` | lịch sử chuẩn hoá: `[{"id","role":"user|assistant","createdAt","parts":[{"id","type":"text|reasoning|tool","text"?,"tool"?,"input"?,"output"?,"status"?}]}]` |
-| POST | `/sessions/{id}/prompt` | `{"id","text","model"?}` — `id` idempotent (gửi lại cùng id không tạo tin trùng) |
+| POST | `/sessions/{id}/prompt` | `{"id","text","model"?,"confirmActive"?}` — `id` idempotent (gửi lại cùng id không tạo tin trùng) |
 | POST | `/sessions/{id}/interrupt` | dừng lượt đang chạy |
 | GET | `/permissions` | yêu cầu quyền đang chờ |
 | POST | `/permissions/{id}/reply` | `{"decision":"once|always|reject","message"?}` |
 | GET | `/events` | SSE, mỗi dòng `data: {"id","type","backend","sessionId","at","data":{...}}`; heartbeat `: hb` mỗi 15s. Loại: `session.created/updated/status`, `message.created`, `part.delta` (text/reasoning), `part.updated` (tool started/running/completed/error), `permission.requested/resolved`, `message.completed`, `session.error` |
 
 Ánh xạ Claude Code (`claude` ≥ 2.x):
-- Session = session Claude (`~/.claude/projects/<cwd-slug>/<session-id>.jsonl`). Danh sách/lịch sử đọc từ các file jsonl (đọc lười, theo mtime; không tải toàn bộ file lớn).
+- Session = session Claude (`<configDir>/projects/<cwd-slug>/<session-id>.jsonl`, mặc định `~/.claude`). Danh sách/lịch sử đọc từ các file jsonl (đọc lười, theo mtime; không tải toàn bộ file lớn).
 - Gửi: giữ một tiến trình `claude -p --input-format stream-json --output-format stream-json --include-partial-messages --verbose --resume <id>` mỗi session đang hoạt động (session mới: `--session-id <uuid>`), cwd = directory; ghi user message dạng stream-json vào stdin; parse stdout → sự kiện chuẩn hoá. Tiến trình rảnh > 10 phút thì đóng; gửi tiếp thì `--resume` lại.
 - Dừng: gửi tín hiệu interrupt (SIGINT) cho tiến trình của session.
 - Quyền: `--permission-prompt-tool mcp__rcbridge__approve` + `--mcp-config` trỏ tới MCP stdio server nhỏ do chính bridge cung cấp; tool đó gọi ngược về bridge (Unix socket) và chờ quyết định từ app (`permission.requested`).
@@ -38,7 +38,8 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 
 ### Quy ước chi tiết v1 (task 028, xác minh Claude Code 2.1.337)
 
-- Mốc thời gian là chuỗi RFC 3339 UTC. ID session Claude là UUID. Session mới được
+- Mốc thời gian là chuỗi RFC 3339 UTC. ID native của session Claude là UUID
+  (wire ID từ 1.1.0 thêm account namespace như mục 037). Session mới được
   lưu ngay trong metadata của bridge; CLI chỉ khởi chạy khi gửi prompt đầu tiên.
 - `POST /sessions` trả HTTP 201. Prompt trả HTTP 202 với
   `{"id","accepted":true,"duplicate":bool}`; interrupt/reply trả `{"ok":true}`.
@@ -200,6 +201,104 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
   chưa xác minh lượt model/duyệt quyền bằng tài khoản thật.
 
 ## Cài đặt CLI (chạy qua SSH, có tiến trình hiển thị)
+
+### Nhiều tài khoản Claude và danh sách lớn (task 037, 2026-12-06)
+
+- Bridge **1.1.0** phát hiện config dir mặc định `~/.claude`, biến môi trường
+  `CLAUDE_CONFIG_DIR`, các thư mục `~/.claude*` có `projects/` hoặc
+  `.credentials.json`, và alias lấy bằng `zsh -ic alias` / `bash -ic alias`
+  (mỗi shell tối đa 3 giây). Chỉ parse assignment `CLAUDE_CONFIG_DIR` và tên
+  alias, chỉ mở rộng `$HOME`/`${HOME}`/`~`; không thực thi alias, không mở rộng
+  biến KEY/TOKEN, không đọc file credential Claude. Các assignment khác bị bỏ qua.
+  Cùng đường dẫn canonical được gộp; alias được ưu tiên làm nhãn. Config từ biến
+  môi trường/alias phải là thư mục có thật trên server đó; bỏ alias cũ trỏ tới
+  thư mục đã xóa. `$HOME_OTHER` không được hiểu nhầm thành `$HOME`.
+- `/info.backends[id=claude].accounts` chứa
+  `{id,label,configDir,loggedIn?,email?,plan?}`; ID là 16 ký tự đầu SHA-256 của
+  đường dẫn canonical. Probe dùng chung `BackendCredentials.status` với 034:
+  `CLAUDE_CONFIG_DIR=<config> claude auth status --json`, tối đa bốn probe song
+  song, giữ unknown khi lỗi. Email/subscriptionType là các trường cho phép công
+  bố, không chuyển tiếp raw auth JSON. `/info?auth=false` vẫn không chờ probe auth.
+- Màn CLI lấy cùng dữ liệu qua helper SSH `--auth-action accounts`; từng tài khoản
+  có luồng PTY 029 riêng với `--auth-config-dir`, status/login/save đều giữ config
+  dir đó. API key/selector của tài khoản bổ sung nằm ở `<config>/remote-cli`,
+  tách khỏi credential mặc định của bridge; key/OAuth token môi trường mặc định
+  không lọt sang tài khoản khác. Một alias đã đăng nhập cho phép mở Chat dù config
+  mặc định chưa đăng nhập; picker Session mới xét tài khoản đã đăng nhập riêng
+  của đúng server. Hoàn tất login một tài khoản tải lại email/gói và danh sách
+  trạng thái; có thể chọn Để sau cho những tài khoản còn lại.
+- Session wire là `<account-id>:<native-uuid>` và có `account`, `accountLabel`,
+  `nativeId`; ID app thêm tiền tố backend `claude:`. CLI chỉ nhận UUID native ở
+  `--resume`/`--session-id` và user frame; prompt, history, interrupt, quyền đều
+  được định tuyến theo session. SQLite bridge cũ được nâng ID và các liên kết
+  prompts/messages/auth_rejections cùng lúc để giữ chống gửi trùng và lịch sử.
+  HTTP vẫn nhận UUID mặc định cũ. Tùy chọn `projects=` phục vụ embedding/test cũ
+  giữ UUID cũ và chỉ một nguồn dữ liệu được chỉ định tường minh.
+- `/sessions?backend=claude&limit=200&before=<cursor>&directory=<cwd>&account=<id>`
+  giữ response array tương thích. `limit` hợp lệ 1–1000 **cho mỗi tài khoản**;
+  header `X-RC-Next-Cursor` chứa cursor opaque với ranh giới `(mtime, id)` riêng
+  từng tài khoản, không bỏ sót tài khoản mới/cũ xen kẽ hay mtime trùng nhau.
+  Trang rỗng vẫn có thể có cursor nếu các transcript trong trang đang hỏng/dở dang.
+  Timestamp mtime có sáu chữ số phần giây cố định để giữ đúng thứ tự khi phân trang
+  giữa mốc giây tròn và mốc có phần lẻ.
+  `directory` lọc server theo cwd; dựa trên slug project chuẩn Claude và các
+  project đã được index để hỗ trợ tên thư mục project cũ/tùy chỉnh.
+- Mỗi trang dùng `os.scandir` + `stat`, chỉ lấy transcript UUID ngay dưới thư mục
+  project, bỏ subagent. Sắp mtime trước khi đọc; tối đa N metadata/tài khoản,
+  đầu 16 KiB + cuối 16 KiB/file. SQLite `claude_metadata` khóa đường dẫn và
+  signature `(mtime_ns,size)`, lưu cả cwd/title/model/created/updated, dùng lại
+  sau restart. File hỏng không làm mất trang tiếp theo. Mở một session cũ hơn
+  trang đầu tra UUID/path trực tiếp, không parse lại cả danh sách.
+- `status:active` khi mtime dưới hai phút hoặc `/proc` cho thấy argv của tiến trình
+  Claude thuộc user có UUID tương ứng. Hint `/proc` cache hai giây, bỏ PID do bridge
+  quản lý, không đọc environ. macOS/host hạn chế `/proc` dùng mtime. Đây là heuristic:
+  CLI vừa đóng vẫn có thể hiện active hai phút; UUID không có trong argv có thể
+  không được nhận diện khi terminal đang chờ lâu. Bridge không dừng tiến trình
+  terminal bên ngoài; interrupt chỉ điều khiển tiến trình mà bridge sở hữu.
+- Chat hiển thị nhãn tài khoản cạnh logo, bộ lọc khi server có nhiều tài khoản, dấu chấm
+  “Đang chạy ở terminal”, và “Tải thêm” cho Claude. Session mới chọn tài khoản,
+  lưu tài khoản dùng gần nhất theo server vào secure storage (chỉ ID, không token).
+  Server chỉ có một tài khoản ẩn cả bộ lọc và phần chọn tài khoản ở Session mới;
+  hai server mỗi server một tài khoản cũng không tạo bộ lọc giả. Khi xem mọi server,
+  nhãn bộ lọc thêm tên server, khóa lọc gồm server/account để không trộn tài khoản.
+  Gửi vào active phải xác nhận “Session đang chạy ở terminal — vẫn gửi?”; Huỷ
+  không gửi request prompt. Bridge trả 409 `session_active` nếu thiếu
+  `confirmActive:true`, cũng xử lý trường hợp active xuất hiện sau snapshot.
+  Hộp thoại hết hạn sau 20 giây để không gửi muộn sau timeout outbox.
+- `BridgeSessionClient` cache Future danh sách và quyền trong từng vòng refresh;
+  `sessions(dir)`/`sessionStatus` dùng snapshot đó. Controller tải từng nguồn
+  backend độc lập, không đưa 300 thư mục bridge vào vòng gọi opencode v1.
+  `MultiAgentClient.projects()` gộp thư mục trùng. Mỗi refresh chỉ một GET
+  `/sessions`/backend; “Tải thêm” gọi thêm một trang và gộp theo ID. Refresh đầy
+  đủ quay về trang đầu. Timeout REST bridge 30 giây; lỗi danh sách được hiển thị
+  cùng snapshot cũ. Response giữ cursor cạnh đúng trang, gộp các lần bấm Tải thêm
+  đồng thời và bỏ response trang cũ về sau khi đã bắt đầu refresh mới.
+  Bootstrap kiểm phiên bản daemon, khởi động lại có xác minh
+  khi daemon <1.1.0 kể cả helper login đã upload file mới trước đó.
+
+Đo trên máy dev macOS arm64 bằng `test_multi_account.py` (HTTP loopback có Basic
+auth, Python chuẩn, HOME tạm trong worktree; 10.000 transcript/4 config dir, file
+nhỏ, khoảng 8 KiB và 51 file JSONL có dữ liệu khoảng 5 MiB, không dùng sparse;
+không phải cold disk cache):
+
+| Phép đo | Thời gian |
+|---|---:|
+| `/sessions` lần đầu, 800 metadata | 0,188 s |
+| Lần hai, RAM cache | 0,136 s |
+| Restart daemon, SQLite cache | 0,189 s |
+
+Test chặn mọi lần mở `.jsonl` ở lượt sau restart, xác nhận SQLite có đúng 800
+metadata ở trang đầu. Test Dart dùng 300 thư mục và hai backend, xác nhận cả
+`projects()`/lọc directory/status và refresh controller đều chỉ 1 GET/backend.
+Số đo này không thay cho đo trên HP/ổ đĩa thực. Test fake CLI xác nhận config dir,
+resume UUID, history, quyền, interrupt và ID trùng nhau giữa bốn tài khoản.
+Test HOME độc lập với shell zsh giả kiểm tra server A có bốn tài khoản còn server B
+chỉ có `.claude`; kiểm thử widget xác nhận nhãn/bộ lọc/picker không đi theo server A
+khi đổi sang B, chọn lại tài khoản gần nhất đúng server, và login PTY đúng config.
+Chạy lại số đo bằng `python3 -m unittest discover -s bridge/tests -p test_multi_account.py -v`.
+Nghiệm thu tại worktree 037 ngày 2026-12-06: `scripts/verify.sh` xanh (Dart 773
+test qua, 1 skip; Python 70 test, 2 skip). `flutter build ios --simulator --debug`
+thành công, Xcode build 13,7 giây, kết quả `app/build/ios/iphonesimulator/Runner.app`.
 
 ### Trạng thái đăng nhập và phục hồi auth (task 034, 2026-12-05)
 
