@@ -18,6 +18,18 @@ the task worktree. It did not authenticate an account or spend a model turn.
   Based on <https://agentclientprotocol.com/protocol/session-setup> and
   <https://antigravity.google/docs/cli/acp.md>. Authenticated native replay has
   not been captured in this worktree.
+- `antigravity_permission.json`: synthetic ACP `session/request_permission`, with
+  deliberately opaque option IDs in a different order from the UI decisions.
+  Based on <https://agentclientprotocol.com/protocol/tool-calls> and
+  <https://antigravity.google/docs/ide/extensions/acp.md>. Fake live ACP turns use
+  this fixture and standard `session/prompt`, update and cancel envelopes.
+  These are not captures of authenticated model turns.
+
+Review follow-up rechecked the actual 1.5.25 binary without login:
+`agy --settings '{"agentMode":"","toolPermission":"request-review"}' acp`
+initializes successfully. Putting `--settings` after `acp` is rejected, and an
+invalid `toolPermission` type is rejected before ACP initialization. No model
+turn, permission action or account data was captured in this follow-up.
 
 Fixtures use public example UUIDs, `/home/user/project`, harmless relative file
 names, and no personal paths, account identifiers, signatures or credentials.

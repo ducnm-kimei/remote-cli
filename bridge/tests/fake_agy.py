@@ -24,20 +24,68 @@ if "--version" in sys.argv:
     print("1.5.25")
     sys.exit(0)
 if "--help" in sys.argv:
-    print("-p --output-format json --settings --model")
+    print("-p --output-format json --model")
+    if not (root / "agy-no-settings").exists():
+        print("--settings Settings for this session")
     if not (root / "agy-json-only").exists():
         print("--input-format text, stream-json --output-format text, json, stream-json --disable-slash-commands")
     if not (root / "agy-no-resume").exists():
         print("--conversation Resume a previous conversation by ID")
-    print("acp Start the Agent Client Protocol stdio server")
+    if not (root / "agy-no-acp").exists():
+        print("acp Start the Agent Client Protocol stdio server")
     sys.exit(0)
 
-if sys.argv[1:] == ["acp"]:
+def record(name, value):
+    with (root / name).open("a") as stream:
+        stream.write(json.dumps(value) + "\n")
+
+
+if "acp" in sys.argv:
+    live = "--settings" in sys.argv
+    if live:
+        assert sys.argv.index("--settings") < sys.argv.index("acp")
+        assert json.loads(sys.argv[sys.argv.index("--settings") + 1]) == {"agentMode": "", "toolPermission": "request-review"}
+        assert "--dangerously-skip-permissions" not in sys.argv
+        record("agy-invocations.jsonl", {"argv": sys.argv[1:], "cwd": str(Path.cwd())})
     if (root / "agy-acp-hang").exists():
         time.sleep(60)
+    conversation, waiting, pending = None, None, None
+
+    def update(value):
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": conversation, "update": value}})
+
+    def complete_turn(request_id, text, approved=True):
+        if text != "result-only":
+            update({"sessionUpdate": "tool_call_update", "toolCallId": "tool-1",
+                    "status": "completed" if approved else "failed", "rawOutput": "hello_headless_demo\r\n"})
+        if text == "reasoning":
+            update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Think"}})
+        fragments = ["pong\n"] if text == "result-only" else ["pong", "\n"]
+        for fragment in fragments:
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": fragment}})
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+
     for line in sys.stdin:
         request = json.loads(line)
-        rid, method = request["id"], request["method"]
+        rid, method = request.get("id"), request.get("method")
+        if not method:
+            if pending and rid == pending["id"]:
+                record("agy-permission-decisions.jsonl", request)
+                outcome = request["result"]["outcome"]
+                if outcome["outcome"] == "cancelled":
+                    send({"jsonrpc": "2.0", "id": waiting["rid"], "result": {"stopReason": "cancelled"}})
+                else:
+                    complete_turn(waiting["rid"], waiting["text"], outcome.get("optionId") != "deny-this-operation")
+                pending, waiting = None, None
+            continue
+        if live:
+            record("agy-acp-requests.jsonl", request)
+        if method == "session/cancel":
+            (root / "agy-cancelled").write_text(request["params"]["sessionId"])
+            if waiting and not pending:
+                send({"jsonrpc": "2.0", "id": waiting["rid"], "result": {"stopReason": "cancelled"}})
+                waiting = None
+            continue
         if method == "initialize":
             result = fixture("antigravity_acp_init.json")["result"]
         else:
@@ -53,16 +101,61 @@ if sys.argv[1:] == ["acp"]:
                     result = {"sessions": native[:1], "nextCursor": "page-two"}
                 else:
                     result = {"sessions": native[1:] if "cursor" in request["params"] else native}
-            elif method == "session/load":
+            elif method in ("session/new", "session/load"):
+                if live and (root / "agy-acp-refuse-start").exists():
+                    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "session setup unavailable"}})
+                    continue
+                conversation = request["params"].get("sessionId") or str(uuid.uuid4())
                 if (root / "agy-replay-permission").exists():
                     send({"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission", "params": {}})
                     reply = json.loads(sys.stdin.readline())
                     (root / "agy-replay-decision.json").write_text(json.dumps(reply))
-                for raw in (fixtures / "antigravity_history.jsonl").read_text().splitlines():
-                    row = json.loads(raw)
-                    row["params"]["sessionId"] = request["params"]["sessionId"]
-                    send(row)
-                result = {}
+                if method == "session/load":
+                    for raw in (fixtures / "antigravity_history.jsonl").read_text().splitlines():
+                        row = json.loads(raw)
+                        row["params"]["sessionId"] = conversation
+                        send(row)
+                result = {"sessionId": conversation, "configOptions": [{"id": "model-selector", "category": "model",
+                    "type": "select", "currentValue": "flash", "options": [{"value": "flash", "name": "Flash"}, {"value": "pro", "name": "Pro"}]}]}
+            elif method == "session/set_config_option":
+                (root / "agy-model").write_text(request["params"]["value"])
+                result = {"configOptions": []}
+            elif method == "session/prompt":
+                assert live
+                assert request["params"]["sessionId"] == conversation
+                text = request["params"]["prompt"][0]["text"]
+                record("agy-prompts.jsonl", {"text": text, "conversation_id": conversation})
+                if text == "crash":
+                    sys.exit(2)
+                if text == "malformed":
+                    update([])
+                    continue
+                if text == "error":
+                    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "private-model-diagnostic"}})
+                    continue
+                if text == "canceled":
+                    result = {"stopReason": "cancelled"}
+                else:
+                    update({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": text}})
+                    update({"sessionUpdate": "tool_call", "toolCallId": "tool-1", "name": "run_command",
+                            "title": "Run command", "rawInput": {"CommandLine": "echo hello_headless_demo"}, "status": "pending"})
+                    if text == "wait":
+                        waiting = {"rid": rid, "text": text}
+                        continue
+                    if text.startswith("permission"):
+                        waiting = {"rid": rid, "text": text}
+                        pending = fixture("antigravity_permission.json")
+                        pending["params"]["sessionId"] = conversation
+                        if text == "permission-missing-options":
+                            pending["params"]["options"] = [option for option in pending["params"]["options"] if option["kind"] == "reject_once"]
+                        if text == "permission-no-reject":
+                            pending["params"]["options"] = [option for option in pending["params"]["options"] if option["kind"] != "reject_once"]
+                        send(pending)
+                        if text == "permission-crash":
+                            sys.exit(2)
+                        continue
+                    complete_turn(rid, text)
+                    continue
             else:
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown method"}})
                 continue

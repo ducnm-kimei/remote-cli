@@ -50,7 +50,8 @@ class RealAntigravitySmoke(unittest.TestCase):
                 backend = next(row for row in request("GET", "/info")["backends"] if row["id"] == "antigravity")
                 if not backend["installed"] or backend.get("loggedIn") is not True:
                     self.skipTest("A real agy with cached login is required; no interactive login is attempted")
-                self.assertFalse(backend["capabilities"]["permissions"])
+                self.assertTrue(backend["capabilities"]["permissions"])
+                self.assertEqual(backend["capabilities"]["permissionMode"], "interactive")
                 connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=90)
                 connections.append(connection)
                 connection.request("GET", "/events", headers=headers)

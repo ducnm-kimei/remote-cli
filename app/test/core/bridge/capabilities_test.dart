@@ -28,9 +28,9 @@ void main() {
             'capabilities': {
               'stream': true,
               'resume': true,
-              'permissions': false,
+              'permissions': true,
               'history': true,
-              'permissionMode': 'configured-rules',
+              'permissionMode': 'interactive',
               'futureFeature': true,
             },
           },
@@ -42,11 +42,23 @@ void main() {
       expect(agy.loggedIn, isNull);
       expect(agy.capabilities.stream, isTrue);
       expect(agy.capabilities.resume, isTrue);
-      expect(agy.capabilities.permissions, isFalse);
+      expect(agy.capabilities.permissions, isTrue);
       expect(agy.capabilities.history, isTrue);
-      expect(agy.capabilities.permissionMode, 'configured-rules');
+      expect(agy.capabilities.permissionMode, 'interactive');
     },
   );
+
+  test('headless fallback keeps configured rules without permission cards', () {
+    final capabilities = BridgeCapabilities.fromJson({
+      'stream': true,
+      'resume': true,
+      'permissions': false,
+      'history': true,
+      'permissionMode': 'configured-rules',
+    });
+    expect(capabilities.permissions, isFalse);
+    expect(capabilities.permissionMode, 'configured-rules');
+  });
 
   test(
     'older bridges and partial capabilities disable unadvertised features',

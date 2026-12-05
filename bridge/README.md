@@ -86,10 +86,15 @@ shell. `/info` reports both backends, with separate `stream`, `resume`,
 `permissions`, and `history` capabilities. The Dart capabilities model treats
 missing flags as false so an older bridge can still be decoded.
 
-The agy 1.5.25 adapter keeps a stream-json process per active session, uses the
-CLI's conversation ID for continuation after idle/restart/model changes, and
-stores that mapping and normalized messages in the private bridge database.
-It falls back to a single JSON response when stream input is absent from help.
+The agy 1.5.25 adapter keeps an ACP process per active session. It initializes
+`session/new` or `session/load`, sends turns with `session/prompt`, and translates
+ACP text, thought and tool updates into bridge SSE. Conversation IDs and normalized
+messages live in the private bridge database; continuation after idle/restart/model
+changes loads the same native conversation. Interrupt sends `session/cancel` and
+cancels pending permission requests before closing the process, with bounded
+process termination if ACP does not finish. Models use ACP's model config option.
+If ACP is absent from help, the adapter uses the headless stream-json protocol,
+or a single JSON response when stream input is absent too.
 Native sessions and their history are read through short-lived ACP clients
 (`session/list` and `session/load`), without inspecting credentials or decoding
 internal conversation databases. Taking over a native conversation snapshots
@@ -101,19 +106,31 @@ Sign in once with interactive `agy` or `agy acp --login`. The bridge checks auth
 via ACP `session/list`, without a model turn. An explicit auth-required error
 reports `loggedIn: false`; an unavailable/failed probe leaves it unknown.
 
-Headless agy does not accept interactive permission replies. Configure scoped
+ACP `session/request_permission` appears in bridge `/permissions` and SSE as
+`permission.requested`. Decisions select the original agy option ID by kind:
+`once` → `allow_once`, `always` → `allow_always`, `reject` → `reject_once`.
+The CLI owns the scope and persistence of `always`. A missing allow option returns
+`agy_permission_option_unavailable` without approving. The default 30 minute
+timeout rejects; interruption/shutdown cancel. `/info` reports `permissions: true`
+and `permissionMode: "interactive"` for ACP. History replay always cancels requests
+and never raises permission cards.
+
+Headless fallback does not accept interactive permission replies. Configure scoped
 rules in `~/.gemini/antigravity-cli/settings.json`, for example:
 
 ```json
 {"permissions":{"allow":["command(git status)"],"ask":[],"deny":["write_file(.env)"]}}
 ```
 
-The adapter pins `agentMode: ""` and `toolPermission: "request-review"` for its
-process while preserving configured rules. It reports `permissions: false` and
-`permissionMode: "configured-rules"`; agy soft-denies unapproved actions, which
-can still end in SUCCESS. No agy permission cards are emitted. Reopen a session's
-process (interrupt or wait for idle reaping) to load changed permission settings.
-Stream reasoning and interactive questions are not exposed by this adapter.
+Both paths pin `agentMode: ""` and `toolPermission: "request-review"` with the
+global `--settings` flag, before the `acp` subcommand when applicable. A CLI without
+that flag is rejected at `/prompt` with `agy_unsafe_permissions` and an update
+instruction, before any turn starts. ACP failures never trigger a headless retry.
+Configured allow/ask/deny rules remain in effect. The fallback reports
+`permissions: false` and `permissionMode: "configured-rules"`; agy soft-denies
+unapproved actions, which can still end in SUCCESS. Reopen a session's process
+(interrupt or wait for idle reaping) to load changed permission settings.
+Interactive questions via ACP elicitation and headless reasoning are not exposed.
 
 Real agy integration, only when already logged in, is opt-in and spends one or
 two model turns:
