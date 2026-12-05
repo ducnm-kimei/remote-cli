@@ -1,4 +1,5 @@
 import 'models.dart';
+import 'opencode_v2_adapter.dart';
 import 'todo.dart';
 
 class OpencodeEvent {
@@ -34,40 +35,10 @@ class OpencodeEvent {
     if (json['type'] is String &&
         json['data'] is Map &&
         json['properties'] == null) {
-      final data = jsonObject(json['data']);
-      var type = jsonString(json['type'])!;
-      if (type == 'session.renamed' ||
-          type == 'session.metadata.updated' ||
-          type == 'session.archived' ||
-          type == 'session.unarchived' ||
-          type == 'session.moved') {
-        type = 'session.updated';
-      }
-      final session = jsonObject(data['session'] ?? data['info']);
-      final sessionId =
-          jsonString(data['sessionID']) ??
-          jsonString(session['id']) ??
-          jsonString(data['id']);
-      final location = jsonObject(json['location']);
-      final directory = jsonString(location['directory']);
-      final info = {
-        ...data,
-        ...session,
-        'id': ?sessionId,
-        'directory': ?directory,
-      };
-      return OpencodeEvent(
-        type: type,
-        directory: directory,
-        properties: Map.unmodifiable({
-          ...data,
-          'sessionID': ?sessionId,
-          'info': ?(type == 'session.created' || type == 'session.updated'
-              ? info
-              : null),
-        }),
-        receivedAt: receivedAt ?? DateTime.now().toUtc(),
-      );
+      final normalized = OpencodeV2EventAdapter().convert(json);
+      return normalized.isEmpty
+          ? const OpencodeEvent(type: '')
+          : OpencodeEvent.fromJson(normalized.first, receivedAt: receivedAt);
     }
     var payload = json;
     String? directory = jsonString(json['directory']);

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
+import '../../core/opencode/opencode_v2_adapter.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/widgets.dart';
 
@@ -275,12 +276,21 @@ class _QuestionCardState extends State<QuestionCard> {
   final Map<int, String> _customAnswers = {};
   final Set<int> _customOpen = {};
   bool get _disabled => widget.replying != null;
+  List<List<String>> get _values => [
+    for (var i = 0; i < widget.request.questions.length; i++) [...?_answers[i]],
+  ];
+  bool _visible(int index) =>
+      widget.request.questions[index].v2Field.isEmpty ||
+      v2FieldVisible(widget.request.questions, _values, index);
   bool get _valid =>
       widget.request.questions.isNotEmpty &&
-      List.generate(
-        widget.request.questions.length,
-        (index) => index,
-      ).every((index) => _answers[index]?.isNotEmpty == true);
+      List.generate(widget.request.questions.length, (index) => index).every(
+        (index) =>
+            !_visible(index) ||
+            (widget.request.questions[index].v2Field.isNotEmpty &&
+                widget.request.questions[index].v2Field['required'] != true) ||
+            _answers[index]?.isNotEmpty == true,
+      );
 
   void _choose(int index, String label) {
     if (_disabled) return;
@@ -305,7 +315,7 @@ class _QuestionCardState extends State<QuestionCard> {
     if (!_valid || _disabled) return;
     widget.onReply([
       for (var index = 0; index < widget.request.questions.length; index++)
-        [..._answers[index]!],
+        [...?_answers[index]],
     ]);
   }
 
@@ -340,132 +350,131 @@ class _QuestionCardState extends State<QuestionCard> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const _RequestHeading('AGENT HỎI', Icons.question_mark_rounded),
-        for (
-          var index = 0;
-          index < widget.request.questions.length;
-          index++
-        ) ...[
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (widget.request.questions.length > 1 &&
-                    widget.request.questions[index].header.isNotEmpty)
-                  Text(
-                    widget.request.questions[index].header,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: IosColors.resolve(
-                        IosColors.secondaryLabel,
-                        context,
-                      ),
-                    ),
-                  ),
-                Text(
-                  widget.request.questions[index].question,
-                  style: const TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w600,
-                    height: 1.3,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          for (final option in widget.request.questions[index].options)
+        for (var index = 0; index < widget.request.questions.length; index++)
+          if (_visible(index)) ...[
             Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: CupertinoButton(
-                key: ValueKey('${widget.request.id}-$index-${option.label}'),
-                minimumSize: const Size(double.infinity, 44),
-                color: _answers[index]?.contains(option.label) == true
-                    ? IosColors.resolve(IosColors.separator, context)
-                    : IosColors.resolve(IosColors.groupedBackground, context),
-                borderRadius: BorderRadius.circular(12),
-                alignment: Alignment.centerLeft,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 11,
-                ),
-                onPressed: _disabled
-                    ? null
-                    : () => _choose(index, option.label),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (widget.request.questions.length > 1 &&
+                      widget.request.questions[index].header.isNotEmpty)
                     Text(
-                      option.label,
+                      widget.request.questions[index].header,
                       style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: IosColors.resolve(IosColors.accent, context),
-                      ),
-                    ),
-                    if (option.description.isNotEmpty)
-                      Text(
-                        option.description,
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: IosColors.resolve(IosColors.label, context),
+                        fontSize: 13,
+                        color: IosColors.resolve(
+                          IosColors.secondaryLabel,
+                          context,
                         ),
                       ),
-                  ],
-                ),
-              ),
-            ),
-          if (widget.request.questions[index].custom) ...[
-            Row(
-              children: [
-                Expanded(
-                  child: CupertinoButton(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    alignment: Alignment.centerLeft,
-                    color:
-                        _customAnswers[index] != null &&
-                            _answers[index]?.contains(_customAnswers[index]) ==
-                                true
-                        ? IosColors.resolve(
-                            IosColors.groupedBackground,
-                            context,
-                          )
-                        : null,
-                    onPressed: _disabled
-                        ? null
-                        : () {
-                            final custom = _customAnswers[index];
-                            if (custom == null) {
-                              setState(() => _customOpen.add(index));
-                            } else {
-                              _choose(index, custom);
-                            }
-                          },
-                    child: Text(
-                      _customAnswers[index] == null
-                          ? 'Khác…'
-                          : 'Khác: ${_customAnswers[index]}',
-                      style: const TextStyle(fontSize: 15),
+                    ),
+                  Text(
+                    widget.request.questions[index].question,
+                    style: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                      height: 1.3,
                     ),
                   ),
-                ),
-                if (widget.request.immediate) _skipButton(),
-              ],
+                ],
+              ),
             ),
-            if (_customAnswers[index] != null)
-              CupertinoButton(
-                onPressed: _disabled
-                    ? null
-                    : () => setState(() => _customOpen.add(index)),
-                child: const Text('Sửa câu trả lời khác'),
+            for (final option in widget.request.questions[index].options)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: CupertinoButton(
+                  key: ValueKey('${widget.request.id}-$index-${option.label}'),
+                  minimumSize: const Size(double.infinity, 44),
+                  color: _answers[index]?.contains(option.label) == true
+                      ? IosColors.resolve(IosColors.separator, context)
+                      : IosColors.resolve(IosColors.groupedBackground, context),
+                  borderRadius: BorderRadius.circular(12),
+                  alignment: Alignment.centerLeft,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
+                  ),
+                  onPressed: _disabled
+                      ? null
+                      : () => _choose(index, option.label),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        option.label,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: IosColors.resolve(IosColors.accent, context),
+                        ),
+                      ),
+                      if (option.description.isNotEmpty)
+                        Text(
+                          option.description,
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: IosColors.resolve(IosColors.label, context),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
-            if (_customOpen.contains(index))
-              _CustomAnswer(
-                key: ValueKey('${widget.request.id}-custom-$index'),
-                disabled: _disabled,
-                onSend: (text) => _custom(index, text),
+            if (widget.request.questions[index].custom) ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: CupertinoButton(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      alignment: Alignment.centerLeft,
+                      color:
+                          _customAnswers[index] != null &&
+                              _answers[index]?.contains(
+                                    _customAnswers[index],
+                                  ) ==
+                                  true
+                          ? IosColors.resolve(
+                              IosColors.groupedBackground,
+                              context,
+                            )
+                          : null,
+                      onPressed: _disabled
+                          ? null
+                          : () {
+                              final custom = _customAnswers[index];
+                              if (custom == null) {
+                                setState(() => _customOpen.add(index));
+                              } else {
+                                _choose(index, custom);
+                              }
+                            },
+                      child: Text(
+                        _customAnswers[index] == null
+                            ? 'Khác…'
+                            : 'Khác: ${_customAnswers[index]}',
+                        style: const TextStyle(fontSize: 15),
+                      ),
+                    ),
+                  ),
+                  if (widget.request.immediate) _skipButton(),
+                ],
               ),
+              if (_customAnswers[index] != null)
+                CupertinoButton(
+                  onPressed: _disabled
+                      ? null
+                      : () => setState(() => _customOpen.add(index)),
+                  child: const Text('Sửa câu trả lời khác'),
+                ),
+              if (_customOpen.contains(index))
+                _CustomAnswer(
+                  key: ValueKey('${widget.request.id}-custom-$index'),
+                  disabled: _disabled,
+                  onSend: (text) => _custom(index, text),
+                ),
+            ],
           ],
-        ],
         Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [

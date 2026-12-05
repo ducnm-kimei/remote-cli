@@ -1,0 +1,54 @@
+{
+  "data": {
+    "id": "frm_24509a49f00160hTA679beYZwr",
+    "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+    "title": "Câu hỏi thử nghiệm",
+    "fields": [
+      {
+        "key": "choice",
+        "title": "Chọn cách chạy",
+        "required": true,
+        "type": "string",
+        "options": [
+          {
+            "value": "safe",
+            "label": "An toàn"
+          }
+        ]
+      },
+      {
+        "key": "tags",
+        "title": "Nhãn",
+        "type": "multiselect",
+        "options": [
+          {
+            "value": "unit",
+            "label": "Unit"
+          }
+        ],
+        "custom": true
+      },
+      {
+        "key": "confirmed",
+        "title": "Xác nhận",
+        "type": "boolean"
+      },
+      {
+        "key": "count",
+        "title": "Số lượt",
+        "type": "integer",
+        "minimum": 1
+      },
+      {
+        "key": "ratio",
+        "title": "Tỷ lệ",
+        "type": "number"
+      },
+      {
+        "key": "note",
+        "title": "Ghi chú",
+        "type": "string"
+      }
+    ]
+  }
+}

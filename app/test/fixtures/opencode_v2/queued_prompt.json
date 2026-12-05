@@ -1,0 +1,14 @@
+{
+  "data": {
+    "id": "msg_fixture_queued",
+    "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+    "time": {
+      "created": 1796454589812
+    },
+    "type": "user",
+    "payload": {
+      "text": "Chỉ trả lời pong."
+    },
+    "delivery": "steer"
+  }
+}

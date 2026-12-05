@@ -1,0 +1,32 @@
+{
+  "data": {
+    "id": "ses_dbaf65bafffekc6GWNAScLRPcE",
+    "projectID": "28f826d3bd385cf723548b8e8bf7c10d6342393e",
+    "cost": 0,
+    "tokens": {
+      "input": 0,
+      "output": 0,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "time": {
+      "created": 1796454589552,
+      "updated": 1796454589552
+    },
+    "title": "v2-wire-fixture",
+    "subpath": "app/tool/.v2-runtime/capture-uwkom0me",
+    "permissions": [
+      {
+        "action": "*",
+        "resource": "*",
+        "effect": "ask"
+      }
+    ],
+    "location": {
+      "directory": "/home/user"
+    }
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "data": [
+    {
+      "id": "msg_24509bcaa001x61V5ZX150iOld",
+      "time": {
+        "created": 1796454595754
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    },
+    {
+      "id": "msg_24509b34d001tNaw1UPzaTs53V",
+      "time": {
+        "created": 1796454593360,
+        "firstToken": 1796454594957,
+        "streamed": 1796454595724,
+        "completed": 1796454595749
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "big-pickle",
+        "providerID": "opencode",
+        "variant": "default"
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "**Responding to user request**\n\nOkay, the user asked me to run `pwd` and then reply with \"pong.\" I did the `pwd` command, so now I’ll just respond with \"pong\" as requested. Simple enough! I’ll make sure to keep it clear and straightforward.",
+          "time": {
+            "created": 1796454594959,
+            "completed": 1796454595717
+          }
+        },
+        {
+          "type": "text",
+          "text": "pong"
+        }
+      ],
+      "snapshot": {
+        "start": "7d94cba759d571751a6bb900b74aa9941ef586cd",
+        "end": "7d94cba759d571751a6bb900b74aa9941ef586cd",
+        "files": []
+      },
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 539,
+        "output": 12,
+        "reasoning": 17,
+        "cache": {
+          "read": 7680,
+          "write": 0
+        }
+      }
+    }
+  ],
+  "cursor": {
+    "previous": "eyJpZCI6Im1zZ18yNDUwOWJjYWEwMDF4NjFWNVpYMTUwaU9sZCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+    "next": "eyJpZCI6Im1zZ18yNDUwOWIzNGQwMDF0TmF3MVVQemFUczUzViIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+  }
+}

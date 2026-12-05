@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'opencode_event.dart';
+import 'opencode_v2_adapter.dart';
 import 'tunnel_http.dart';
 
 // LineSplitter and the streaming UTF-8 decoder retain partial lines/code points.
@@ -99,11 +100,17 @@ class SseClient {
           if (_closed) break;
           if (reconnecting) _emit(const OpencodeEvent(type: 'reconnected'));
           reconnecting = false;
+          final v2 = OpencodeV2EventAdapter();
           await for (final json in parseSse(response.timeout(idleTimeout))) {
             if (_closed) break;
             attempt = 0;
-            final event = OpencodeEvent.fromJson(json);
-            if (event.type.isNotEmpty) _emit(event);
+            final frames = json['data'] is Map && json['properties'] == null
+                ? v2.convert(json)
+                : [json];
+            for (final frame in frames) {
+              final event = OpencodeEvent.fromJson(frame);
+              if (event.type.isNotEmpty) _emit(event);
+            }
           }
           operation.close();
           if (!_closed && !_scope.closed && !operation.superseded) {

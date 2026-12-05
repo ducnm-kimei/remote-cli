@@ -15,6 +15,7 @@ import '../../ui/theme/ios_theme.dart';
 import '../../ui/shell/session_selection.dart';
 import '../servers/server_repository.dart';
 import '../lanes/lane_state.dart';
+import '../lanes/lanes_controller.dart';
 import '../lanes/stale_lane_monitor.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_policy.dart';
@@ -200,7 +201,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       selected: model,
     );
     if (chosen != null && mounted) {
-      ref.read(chatPreferencesProvider(_key).notifier).model(chosen);
+      await _perform(() => _controller.selectModel(chosen));
     }
   }
 
@@ -217,7 +218,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               CupertinoActionSheetAction(
                 isDefaultAction: name == agent,
                 onPressed: () {
-                  ref.read(chatPreferencesProvider(_key).notifier).agent(name);
+                  unawaited(_perform(() => _controller.selectAgent(name)));
                   Navigator.pop(context);
                 },
                 child: Text(name),
@@ -236,12 +237,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       builder: (context) => CupertinoActionSheet(
         title: const Text('Thao tác với chat'),
         actions: [
-          for (final entry in const [
-            ('reload', 'Tải lại chat'),
-            ('install', 'Cài provider…'),
-            ('remove', 'Gỡ provider…'),
-            ('profiles', 'Hồ sơ provider'),
-          ])
+          for (final entry
+              in const [
+                ('reload', 'Tải lại chat'),
+                ('install', 'Cài provider…'),
+                ('remove', 'Gỡ provider…'),
+                ('profiles', 'Hồ sơ provider'),
+              ].where(
+                (entry) =>
+                    entry.$1 == 'reload' ||
+                    (ref
+                            .read(laneClientProvider(widget.serverId))
+                            ?.supportsProviderLogin ??
+                        true),
+              ))
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(context, entry.$1),
               child: Text(entry.$2),

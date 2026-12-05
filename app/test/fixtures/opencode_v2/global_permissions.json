@@ -1,0 +1,21 @@
+{
+  "location": {
+    "directory": "/home/user"
+  },
+  "data": [
+    {
+      "id": "per_24509a49b001SQXP2ObrkTmacp",
+      "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+      "action": "bash",
+      "resources": [
+        "pwd"
+      ],
+      "save": [
+        "pwd"
+      ],
+      "metadata": {
+        "command": "pwd"
+      }
+    }
+  ]
+}

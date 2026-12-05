@@ -1,0 +1,37 @@
+{
+  "data": {
+    "id": "frm_24509a516001oPCY3ke5JHLL53",
+    "sessionID": "ses_dbaf65bafffekc6GWNAScLRPcE",
+    "title": "Điều kiện",
+    "fields": [
+      {
+        "key": "enabled",
+        "required": true,
+        "type": "boolean"
+      },
+      {
+        "key": "details",
+        "required": true,
+        "when": [
+          {
+            "key": "enabled",
+            "op": "eq",
+            "value": true
+          }
+        ],
+        "type": "string"
+      },
+      {
+        "key": "hidden",
+        "hidden": true,
+        "type": "integer",
+        "default": 3
+      },
+      {
+        "key": "external",
+        "type": "external",
+        "url": "https://example.com/verify"
+      }
+    ]
+  }
+}

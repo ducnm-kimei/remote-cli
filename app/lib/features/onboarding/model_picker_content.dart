@@ -29,6 +29,7 @@ class ModelPickerContent extends StatelessWidget {
     required this.onSetup,
     this.enabled = true,
     this.footer,
+    this.providerLogin = true,
   });
 
   final List<ModelPickerItem> models;
@@ -37,6 +38,7 @@ class ModelPickerContent extends StatelessWidget {
   final ValueChanged<ModelSetupAction> onSetup;
   final bool enabled;
   final Widget? footer;
+  final bool providerLogin;
 
   @override
   Widget build(BuildContext context) => ListView(
@@ -82,54 +84,65 @@ class ModelPickerContent extends StatelessWidget {
             ),
         ],
       ),
-      GroupedSection(
-        title: 'Thêm model',
-        separatorInset: 58,
-        footer: const Text(
-          'Token đăng nhập chỉ lưu trên server. API key không bao giờ được gửi cho model miễn phí.',
-        ),
-        children: [
-          for (final entry in const [
-            (
-              ModelSetupAction.chatgpt,
-              'Đăng nhập ChatGPT Plus/Pro',
-              'Dùng gói ChatGPT bạn đang có',
-              Icons.person_outline_rounded,
-              Color(0xFF10A37F),
-            ),
-            (
-              ModelSetupAction.copilot,
-              'Đăng nhập GitHub Copilot',
-              'Dùng gói Copilot bạn đang có',
-              Icons.code_rounded,
-              Color(0xFF24292F),
-            ),
-            (
-              ModelSetupAction.apiKey,
-              'Nhập API key',
-              'Anthropic, OpenAI, Gemini…',
-              Icons.key_rounded,
-              Color(0xFF636366),
-            ),
-            (
-              ModelSetupAction.custom,
-              'Provider riêng (relay)',
-              'Dán config, trợ lý AI tự cấu hình',
-              Icons.auto_awesome_rounded,
-              Color(0xFF5856D6),
-            ),
-          ])
+      if (!providerLogin)
+        const GroupedSection(
+          children: [
             GroupedRow(
-              key: ValueKey('setup-${entry.$1.name}'),
-              title: Text(entry.$2),
-              subtitle: Text(entry.$3),
-              icon: entry.$4,
-              iconColor: entry.$5,
-              chevron: true,
-              onTap: enabled ? () => onSetup(entry.$1) : null,
+              title: Text(
+                'Cấu hình provider bằng CLI trên server: `opencode auth`',
+              ),
             ),
-        ],
-      ),
+          ],
+        ),
+      if (providerLogin)
+        GroupedSection(
+          title: 'Thêm model',
+          separatorInset: 58,
+          footer: const Text(
+            'Token đăng nhập chỉ lưu trên server. API key không bao giờ được gửi cho model miễn phí.',
+          ),
+          children: [
+            for (final entry in const [
+              (
+                ModelSetupAction.chatgpt,
+                'Đăng nhập ChatGPT Plus/Pro',
+                'Dùng gói ChatGPT bạn đang có',
+                Icons.person_outline_rounded,
+                Color(0xFF10A37F),
+              ),
+              (
+                ModelSetupAction.copilot,
+                'Đăng nhập GitHub Copilot',
+                'Dùng gói Copilot bạn đang có',
+                Icons.code_rounded,
+                Color(0xFF24292F),
+              ),
+              (
+                ModelSetupAction.apiKey,
+                'Nhập API key',
+                'Anthropic, OpenAI, Gemini…',
+                Icons.key_rounded,
+                Color(0xFF636366),
+              ),
+              (
+                ModelSetupAction.custom,
+                'Provider riêng (relay)',
+                'Dán config, trợ lý AI tự cấu hình',
+                Icons.auto_awesome_rounded,
+                Color(0xFF5856D6),
+              ),
+            ])
+              GroupedRow(
+                key: ValueKey('setup-${entry.$1.name}'),
+                title: Text(entry.$2),
+                subtitle: Text(entry.$3),
+                icon: entry.$4,
+                iconColor: entry.$5,
+                chevron: true,
+                onTap: enabled ? () => onSetup(entry.$1) : null,
+              ),
+          ],
+        ),
       ?footer,
     ],
   );

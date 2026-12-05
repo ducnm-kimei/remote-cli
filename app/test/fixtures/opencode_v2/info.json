@@ -1,0 +1,14 @@
+{
+  "version": "2.4.4",
+  "pid": 35822,
+  "hostname": "Nguyens-MacBook-Air.local",
+  "urls": [
+    "http://127.0.0.1:50855"
+  ],
+  "paths": {
+    "tmp": "/private/var/folders/gm/9dw4qxjn6m5bk73f3d2qd7500000gn/T/opencode"
+  },
+  "capabilities": {
+    "persistentPty": true
+  }
+}

@@ -297,18 +297,21 @@ class QuestionInfo {
     this.options = const [],
     this.multiple = false,
     this.custom = false,
+    this.v2Field = const {},
   });
   final String question;
   final String header;
   final List<QuestionOption> options;
   final bool multiple;
   final bool custom;
+  final Map<String, dynamic> v2Field;
   factory QuestionInfo.fromJson(Map<String, dynamic> json) => QuestionInfo(
     question: jsonString(json['question']) ?? '',
     header: jsonString(json['header']) ?? '',
     options: jsonObjects(json['options']).map(QuestionOption.fromJson).toList(),
     multiple: json['multiple'] == true,
     custom: json['custom'] == true,
+    v2Field: jsonObject(json['v2Field']),
   );
 }
 
@@ -319,7 +322,12 @@ class QuestionRequest extends ChatRequest {
     required List<QuestionInfo> questions,
   }) : questions = List.unmodifiable(questions);
   final List<QuestionInfo> questions;
-  bool get immediate => questions.length == 1 && !questions.single.multiple;
+  bool get immediate =>
+      questions.length == 1 &&
+      !questions.single.multiple &&
+      (questions.single.v2Field.isEmpty ||
+          (questions.single.v2Field['required'] == true &&
+              questions.single.options.isNotEmpty));
   factory QuestionRequest.fromJson(Map<String, dynamic> json) =>
       QuestionRequest(
         id: jsonString(json['id']) ?? '',
