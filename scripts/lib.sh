@@ -139,7 +139,8 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     try: ev = json.loads(line)
     except ValueError: continue
     if ev.get("type") == "error": print(json.dumps(ev.get("error", {})))' "$out" 2>/dev/null; tail -n 20 "$rd/run-$n.stderr" 2>/dev/null)"
-  if [[ $rc -ne 0 ]] && grep -Eiq "$upstream_re" <<<"$errors" \
+  # An error event ends the run even when opencode exits 0 (attached mode), so do not require rc != 0.
+  if grep -Eiq "$upstream_re" <<<"$errors" \
      && [[ "${OC_UPSTREAM_RETRY:-0}" -lt 4 && -s "$rd/session" ]]; then
     local k=$(( ${OC_UPSTREAM_RETRY:-0} + 1 ))
     log "provider lỗi tạm thời (lần $k) — chờ $(( k * 30 ))s rồi tiếp tục cùng session"
