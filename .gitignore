@@ -20,3 +20,5 @@ node_modules/
 # bridge test temp dirs (tests create them inside bridge/)
 /bridge/*/
 !/bridge/tests/
+# flutter golden failure output
+app/test/**/failures/
