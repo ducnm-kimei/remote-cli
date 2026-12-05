@@ -134,6 +134,7 @@ ChatState apply(ChatState state, OpencodeEvent event) {
         statusMessage: jsonString(status['message']),
         clearStatusMessage: status['message'] == null,
         clearSessionError: true,
+        authRequired: status['type'] == 'busy' ? false : null,
       );
     case 'session.idle':
       return state.copyWith(status: 'idle', clearStatusMessage: true);
@@ -141,6 +142,10 @@ ChatState apply(ChatState state, OpencodeEvent event) {
       return state.copyWith(
         status: 'error',
         sessionError: opencodeError(properties['error']) ?? 'Agent gặp lỗi.',
+        authRequired: const {
+          'auth_required',
+          'agy_auth_required',
+        }.contains(jsonObject(properties['error'])['code']),
       );
     case 'todo.updated':
       final todos = event.todos;

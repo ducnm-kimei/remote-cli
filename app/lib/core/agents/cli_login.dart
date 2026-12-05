@@ -11,6 +11,7 @@ import 'agent_backend.dart';
 
 enum CliLoginPhase {
   checking,
+  unknown,
   choosing,
   running,
   verifying,
@@ -28,6 +29,7 @@ class CliLoginState {
     this.error,
     this.detail,
     this.apiKey = false,
+    this.rechecking = false,
   });
 
   final CliLoginPhase phase;
@@ -37,19 +39,25 @@ class CliLoginState {
   final String? error;
   final String? detail;
   final bool apiKey;
+  final bool rechecking;
 
   bool get busy =>
+      rechecking ||
       phase == CliLoginPhase.checking ||
       phase == CliLoginPhase.running ||
       phase == CliLoginPhase.verifying;
   bool get canContinue =>
-      phase == CliLoginPhase.loggedIn || phase == CliLoginPhase.skipped;
+      phase == CliLoginPhase.loggedIn ||
+      phase == CliLoginPhase.unknown ||
+      phase == CliLoginPhase.skipped;
   String get label => phase == CliLoginPhase.loggedIn
       ? apiKey
             ? 'Đã lưu API key trên server'
             : 'Đã đăng nhập'
       : phase == CliLoginPhase.checking
       ? 'Đang kiểm tra đăng nhập…'
+      : phase == CliLoginPhase.unknown
+      ? 'Chưa xác định trạng thái đăng nhập'
       : 'Chưa đăng nhập';
 }
 
@@ -233,7 +241,7 @@ class CliLoginService {
     await prepare();
     final result = await ssh.exec(
       command(id, 'status', binary),
-      timeout: const Duration(seconds: 12),
+      timeout: const Duration(seconds: 25),
     );
     if (result.exitCode != 0) {
       throw StateError('Không kiểm tra được đăng nhập.');
@@ -281,12 +289,17 @@ class CliLoginFlow extends ChangeNotifier {
     this.binary,
     this.service, {
     this.timeout = const Duration(minutes: 5),
-  });
+    bool previouslyLoggedIn = false,
+  }) : state = CliLoginState(
+         phase: previouslyLoggedIn
+             ? CliLoginPhase.loggedIn
+             : CliLoginPhase.checking,
+       );
   final AgentBackendId id;
   final String binary;
   final CliLoginService service;
   final Duration timeout;
-  CliLoginState state = const CliLoginState();
+  CliLoginState state;
   LoginOutput _output = LoginOutput();
   SshPtySession? _pty;
   StreamSubscription<String>? _subscription;
@@ -303,7 +316,18 @@ class CliLoginFlow extends ChangeNotifier {
 
   Future<void> check() async {
     final generation = ++_generation;
-    _publish(const CliLoginState());
+    _verifying = false;
+    await _stop();
+    if (_disposed || generation != _generation) return;
+    _publish(
+      state.phase == CliLoginPhase.loggedIn
+          ? CliLoginState(
+              phase: CliLoginPhase.loggedIn,
+              apiKey: state.apiKey,
+              rechecking: true,
+            )
+          : const CliLoginState(),
+    );
     try {
       final result = await service
           .status(id, binary)
@@ -311,22 +335,28 @@ class CliLoginFlow extends ChangeNotifier {
       if (_disposed || generation != _generation) return;
       _publish(
         CliLoginState(
-          phase: result.$1 == AgentLoginStatus.loggedIn
-              ? CliLoginPhase.loggedIn
-              : CliLoginPhase.choosing,
+          phase: switch (result.$1) {
+            AgentLoginStatus.loggedIn ||
+            AgentLoginStatus.notRequired => CliLoginPhase.loggedIn,
+            AgentLoginStatus.loggedOut => CliLoginPhase.choosing,
+            AgentLoginStatus.unknown => CliLoginPhase.unknown,
+          },
           apiKey: result.$2,
         ),
       );
     } catch (_) {
       if (!_disposed && generation == _generation) {
-        _publish(
-          const CliLoginState(
-            phase: CliLoginPhase.failed,
-            error: 'Không kiểm tra được đăng nhập. Kiểm tra Python 3.8 trở lên trên server và thử lại.',
-          ),
-        );
+        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
       }
     }
+  }
+
+  void chooseLogin() {
+    ++_generation;
+    _verifying = false;
+    unawaited(_stop());
+    _output.clear();
+    _publish(const CliLoginState(phase: CliLoginPhase.choosing));
   }
 
   Future<void> start() async {
@@ -448,21 +478,19 @@ class CliLoginFlow extends ChangeNotifier {
           .status(id, binary)
           .timeout(const Duration(seconds: 35));
       if (_disposed || generation != _generation) return;
-      if (result.$1 != AgentLoginStatus.loggedIn) {
-        _fail(
-          result.$1 == AgentLoginStatus.unknown
-              ? 'CLI chưa xác nhận được tài khoản. Hãy thử lại hoặc dùng API key.'
-              : 'CLI chưa lưu đăng nhập trên server. Hãy thử lại.',
-        );
+      if (result.$1 == AgentLoginStatus.unknown) {
+        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
+        return;
+      }
+      if (result.$1 == AgentLoginStatus.loggedOut) {
+        _fail('CLI chưa lưu đăng nhập trên server. Hãy thử lại.');
         return;
       }
       _output.clear();
       _publish(CliLoginState(phase: CliLoginPhase.loggedIn, apiKey: result.$2));
     } catch (_) {
       if (!_disposed && generation == _generation) {
-        _fail(
-          'Không xác minh được trạng thái đăng nhập trên server. Hãy thử lại.',
-        );
+        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
       }
     } finally {
       if (generation == _generation) _verifying = false;

@@ -99,6 +99,14 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/sessions/absent/messages?limit=no")[0], 400)
         self.assertEqual(self.request("POST", "/permissions/missing/reply", {"decision": "bad"})[0], 400)
 
+    def test_health_does_not_wait_for_auth_or_populate_the_auth_cache(self):
+        with mock.patch.object(self.bridge.credentials, "status", side_effect=AssertionError("Health attempted an auth probe")) as status:
+            code, body = self.request("GET", "/info?auth=false")
+            self.assertEqual(code, 200)
+            self.assertNotIn("loggedIn", body["backends"][0])
+            status.assert_not_called()
+        self.assertTrue(self.request("GET", "/info")[1]["backends"][0]["loggedIn"])
+
     def test_sse_history_idempotency_and_second_turn(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         self.connections.append(connection)
@@ -234,6 +242,76 @@ class BridgeTest(unittest.TestCase):
                     self.assertTrue(environment.get("ANTHROPIC_API_KEY") == key)
             if key is not None:
                 self.assertNotIn(key, (self.state / "bridge.log").read_text())
+
+    def test_auth_rejection_preserves_outbox_id_and_allows_retry_after_login(self):
+        for text in ("auth-json", "auth-401", "auth-login", "auth-stderr"):
+            sid = self.create()
+            channel = self.bridge.bus.subscribe()
+            pid = str(uuid.uuid4())
+            self.assertEqual(self.prompt(sid, text, pid)[0], 202)
+            wait_for(lambda: self.bridge.runtimes[sid].status == "error")
+            with self.bridge.lock:
+                frames = []
+                while not channel.empty():
+                    frames.append(channel.get_nowait())
+                failures = [frame for frame in frames if frame["type"] == "session.error"]
+                self.assertEqual(failures[-1]["data"], {"code": "auth_required",
+                    "message": "Claude Code trên server chưa đăng nhập", "promptId": pid})
+                self.assertFalse(any(frame["type"] == "message.created" and frame["data"]["role"] == "user" for frame in frames))
+            self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages")[1], [])
+            self.assertEqual(self.prompt(sid, "different", pid)[0], 409)
+            (self.work / "auth-enabled").touch()
+            status, receipt = self.prompt(sid, text, pid)
+            self.assertEqual(status, 202)
+            self.assertFalse(receipt["duplicate"])
+            self.idle(sid)
+            self.assertTrue(self.prompt(sid, text, pid)[1]["duplicate"])
+            messages = self.request("GET", "/sessions/" + sid + "/messages")[1]
+            self.assertEqual(len([row for row in messages if row["id"] == pid]), 1)
+            (self.work / "auth-enabled").unlink()
+        log = (self.state / "bridge.log").read_text()
+        self.assertNotIn("Please run /login", log)
+
+    def test_pending_user_history_cannot_confirm_an_unfinished_auth_check(self):
+        sid = self.create()
+        self.prompt(sid, "wait", "pending")
+        rows = self.request("GET", "/sessions/" + sid + "/messages")[1]
+        self.assertTrue(rows[0]["pending"])
+
+    def test_auth_rejection_hides_native_history_and_preserves_retry_after_restart(self):
+        sid = self.create()
+        self.prompt(sid, "auth-json", "retry-native")
+        wait_for(lambda: self.bridge.runtimes[sid].status == "error")
+        with self.bridge.lock:
+            native_id = self.bridge.db.execute("SELECT uuid FROM prompts WHERE session=?", (sid,)).fetchone()[0]
+        project = self.work / "projects/project"
+        project.mkdir(parents=True)
+        rows = [
+            {"type": "user", "uuid": native_id, "cwd": str(self.work), "message": {"content": "auth-json"}},
+            {"type": "assistant", "error": "authentication_failed", "message": {"id": "auth-failure",
+                "content": [{"type": "text", "text": "Please run /login"}]}},
+        ]
+        (project / (sid + ".jsonl")).write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages")[1], [])
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        self.bridge.close()
+        self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects",
+                                binary=str(self.work / "claude"), agy_binary=False)
+        self.server = rc.BridgeHTTPServer(0, self.bridge)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages")[1], [])
+        self.assertEqual(self.prompt(sid, "different", "retry-native")[0], 409)
+        (self.work / "auth-enabled").touch()
+        self.assertFalse(self.prompt(sid, "auth-json", "retry-native")[1]["duplicate"])
+        self.idle(sid)
+        with self.bridge.lock:
+            retried_native = self.bridge.db.execute("SELECT uuid FROM prompts WHERE session=?", (sid,)).fetchone()[0]
+        self.assertNotEqual(retried_native, native_id)
+        messages = self.request("GET", "/sessions/" + sid + "/messages")[1]
+        self.assertEqual(len([row for row in messages if row["id"] == "retry-native"]), 1)
 
     def test_real_stream_fixture_normalizes_like_history(self):
         sid = self.create()

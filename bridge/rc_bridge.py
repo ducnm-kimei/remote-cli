@@ -162,10 +162,61 @@ class BackendCredentials:
             return {"loggedIn": True, "method": "apiKey"}
         if backend == "claude":
             result = subprocess.run(self.command(backend, binary), env=environment,
-                                    capture_output=True, text=True, timeout=8)
+                                    capture_output=True, text=True, timeout=20)
             value = json.loads(result.stdout)
-            return {"loggedIn": value.get("loggedIn") if isinstance(value.get("loggedIn"), bool) else None}
+            configured = (value.get("authMethod") not in (None, "", "none") or
+                          value.get("apiProvider") not in (None, "", "firstParty"))
+            return {"loggedIn": True if configured else value.get("loggedIn")
+                    if isinstance(value.get("loggedIn"), bool) else None}
         return {"loggedIn": agy_login_status(binary, environment)}
+
+
+def credential_file(path):
+    """Recognize credential structure locally without logging or validating tokens."""
+    try:
+        with Path(path).open("r", encoding="utf-8") as stream:
+            value = json.loads(stream.read(65537))
+        return isinstance(value, dict) and any(isinstance(value.get(key), str) and value[key]
+                                              for key in ("refresh_token", "access_token", "private_key"))
+    except (OSError, ValueError, UnicodeError):
+        return False
+
+
+def auth_required(value, backend):
+    """Use only error frames/diagnostics, never arbitrary tool or assistant text."""
+    text = encode(value) if not isinstance(value, str) else value
+    if re.search(r'auth(?:entication)?[_ -](?:required|error)|not authenticated|please (?:run|use)\s+/login', text, re.I):
+        return True
+    if backend == "claude":
+        return re.search(r'\b401\b|not logged in[^\n]*[/ ]login|invalid (?:api[ _-]?key|authentication)', text, re.I) is not None
+    return oauth_required(text) or re.search(r'sign in to continue', text, re.I) is not None
+
+
+def oauth_required(text):
+    return re.search(r'https://[^\s"<>]*(?:oauth|accounts\.google\.com)', text, re.I) is not None
+
+
+def auth_message(backend):
+    return ("Claude Code" if backend == "claude" else "Antigravity") + " trên server chưa đăng nhập"
+
+
+def read_auth_output(stream, backend, reject):
+    """Drain stderr in bounded memory; raw auth output never reaches a log/event."""
+    output = ""
+    rejected = False
+    try:
+        while True:
+            chunk = os.read(stream.fileno(), 4096)
+            if not chunk:
+                break
+            output = (output + chunk.decode("utf-8", errors="replace"))[-16384:]
+            if not rejected and auth_required(output, backend):
+                rejected = True
+                reject()
+    except (OSError, ValueError):
+        pass
+    finally:
+        stream.close()
 
 
 def agy_login_status(binary, environment):
@@ -174,6 +225,19 @@ def agy_login_status(binary, environment):
     agy has no documented machine-readable auth status command. Only an explicit
     authenticated banner is proof; an unfamiliar renderer returns unknown.
     """
+    if environment.get("GEMINI_API_KEY") or environment.get("GOOGLE_API_KEY"):
+        return True
+    home = Path(environment.get("HOME") or Path.home())
+    # Gemini CLI's OAuth cache. agy itself currently uses the OS keyring.
+    if credential_file(home / ".gemini/oauth_creds.json"):
+        return True
+    vertex = environment.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true")
+    adc_enabled = environment.get("AGY_ADC_AUTH", "").lower() in ("1", "true")
+    if vertex or adc_enabled:
+        adc = environment.get("GOOGLE_APPLICATION_CREDENTIALS")
+        config = Path(environment.get("CLOUDSDK_CONFIG") or home / ".config/gcloud")
+        if credential_file(adc if adc else config / "application_default_credentials.json"):
+            return True
     import pty
     import select
     master, slave = pty.openpty()
@@ -203,7 +267,8 @@ def agy_login_status(binary, environment):
                 return True
             if re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)", plain, re.I):
                 return True
-            if re.search(r"https://\S*(?:oauth|accounts\.google)|sign in to continue|select.*auth.*method", plain, re.I):
+            if auth_required(plain, "antigravity") or re.search(
+                    r"\bsign[ -]in to continue\b|\b(?:select|choose) (?:an? |your )?auth(?:entication)? method\b", plain, re.I):
                 return False
         return None
     finally:
@@ -343,6 +408,8 @@ def message_id(row):
 def normal_message(row, outputs=None):
     role = row.get("type")
     if role not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta"):
+        return None
+    if row.get("error") and auth_required(row, "claude"):
         return None
     mid = message_id(row)
     if not mid:
@@ -533,12 +600,16 @@ class AgyACP:
         try:
             self.process = subprocess.Popen(command, cwd=directory, env=adapter.env,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                            stderr=subprocess.PIPE, text=True, encoding="utf-8",
                                             bufsize=1, start_new_session=True)
         except OSError:
             raise ApiError(503, "agy_start_failed", "Không khởi động được Antigravity ACP.")
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
+        self.error_reader = threading.Thread(target=read_auth_output, args=(
+            self.process.stderr, "antigravity", lambda: self.rows.put(
+                ApiError(401, "auth_required", auth_message("antigravity")))), daemon=True)
+        self.error_reader.start()
 
     def _read(self):
         try:
@@ -552,9 +623,13 @@ class AgyACP:
                 try:
                     row = json.loads(line)
                     if isinstance(row, dict):
-                        self.rows.put(row)
+                        if oauth_required(line):
+                            self.rows.put(ApiError(401, "auth_required", auth_message("antigravity")))
+                        else:
+                            self.rows.put(row)
                 except ValueError:
-                    continue
+                    if auth_required(line, "antigravity"):
+                        self.rows.put(ApiError(401, "auth_required", auth_message("antigravity")))
         except (OSError, UnicodeError):
             pass
         finally:
@@ -602,8 +677,8 @@ class AgyACP:
                     continue
                 error = row.get("error")
                 if isinstance(error, dict):
-                    if error.get("code") == -32000:
-                        raise ApiError(401, "agy_auth_required", "Antigravity chưa đăng nhập; hãy chạy agy để đăng nhập.")
+                    if error.get("code") == -32000 or auth_required(error, "antigravity"):
+                        raise ApiError(401, "auth_required", auth_message("antigravity"))
                     raise ApiError(503, "agy_acp_error", "Không đọc được dữ liệu Antigravity qua ACP.")
                 result = row.get("result")
                 if not isinstance(result, dict):
@@ -653,6 +728,7 @@ class AgyACP:
             while not self.rows.empty():
                 self.rows.get_nowait()
             self.reader.join(timeout=1)
+        self.error_reader.join(timeout=1)
 
 
 class AgyHistory:
@@ -803,9 +879,10 @@ class AntigravityAdapter:
                 client.close()
         return self.native
 
-    def info(self):
+    def info(self, check_auth=True):
         self.profile()
-        self.login_status()
+        if check_auth:
+            self.login_status()
         result = {"id": "antigravity", "installed": self.binary is not None,
                   "capabilities": dict(self.capabilities)}
         if self.binary:
@@ -817,8 +894,10 @@ class AntigravityAdapter:
         return result
 
     def sessions(self):
-        links = dict((conversation, sid) for sid, conversation in self.bridge.db.execute(
-            "SELECT session,conversation FROM agy_sessions"))
+        with self.bridge.lock:
+            self.bridge.check_open()
+            links = dict((conversation, sid) for sid, conversation in self.bridge.db.execute(
+                "SELECT session,conversation FROM agy_sessions"))
         result = {}
         for row in self.list_native():
             native_id, directory = row.get("sessionId"), row.get("cwd")
@@ -832,7 +911,9 @@ class AntigravityAdapter:
         return result
 
     def conversation(self, sid):
-        row = self.bridge.db.execute("SELECT conversation FROM agy_sessions WHERE session=?", (sid,)).fetchone()
+        with self.bridge.lock:
+            self.bridge.check_open()
+            row = self.bridge.db.execute("SELECT conversation FROM agy_sessions WHERE session=?", (sid,)).fetchone()
         if row:
             return row[0]
         return sid[4:] if sid.startswith("agy:") and not sid.startswith("agy:bridge:") else None
@@ -840,11 +921,13 @@ class AntigravityAdapter:
     def link(self, sid, conversation):
         if not isinstance(conversation, str) or not conversation:
             return
-        existing = self.conversation(sid)
-        if existing and existing != conversation:
-            raise ValueError("Conversation changed")
-        self.bridge.db.execute("INSERT OR REPLACE INTO agy_sessions VALUES (?,?)", (sid, conversation))
-        self.bridge.db.commit()
+        with self.bridge.lock:
+            self.bridge.check_open()
+            existing = self.conversation(sid)
+            if existing and existing != conversation:
+                raise ValueError("Conversation changed")
+            self.bridge.db.execute("INSERT OR REPLACE INTO agy_sessions VALUES (?,?)", (sid, conversation))
+            self.bridge.db.commit()
 
     def history(self, session):
         self.profile()
@@ -863,7 +946,9 @@ class AntigravityAdapter:
             client.close()
 
     def managed(self, sid):
-        return self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is not None
+        with self.bridge.lock:
+            self.bridge.check_open()
+            return self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is not None
 
     def prepare(self, session):
         if not self.managed(session["id"]):
@@ -878,12 +963,14 @@ class AntigravityAdapter:
                 index = next((i for i, row in enumerate(rows) if row["id"] == before), 0)
                 rows = rows[:index]
             return rows[-limit:]
-        cursor = self.bridge.db.execute("SELECT rowid FROM messages WHERE session=? AND id=?", (sid, before)).fetchone() if before else None
-        if before and cursor is None:
-            return []
-        rows = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND rowid<? ORDER BY rowid DESC LIMIT ?",
-                                      (sid, cursor[0] if cursor else 9223372036854775807, limit))
-        return list(reversed([json.loads(row[0]) for row in rows]))
+        with self.bridge.lock:
+            self.bridge.check_open()
+            cursor = self.bridge.db.execute("SELECT rowid FROM messages WHERE session=? AND id=?", (sid, before)).fetchone() if before else None
+            if before and cursor is None:
+                return []
+            rows = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND rowid<? ORDER BY rowid DESC LIMIT ?",
+                                          (sid, cursor[0] if cursor else 9223372036854775807, limit))
+            return list(reversed([json.loads(row[0]) for row in rows]))
 
 
 class Bridge:
@@ -893,17 +980,26 @@ class Bridge:
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), check_same_thread=False)
+        self.closed = threading.Event()
+        # HTTP, CLI readers and the reaper share this connection. The same RLock
+        # guards execute, cursor consumption, commit and close, including callers
+        # outside HTTP. SQLite's timeout also bounds contention with other processes.
+        self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), timeout=10, check_same_thread=False)
         os.chmod(str(self.state / "bridge.sqlite3"), 0o600)
-        self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS prompts (session TEXT, id TEXT, digest TEXT, uuid TEXT,
-                PRIMARY KEY(session,id));
-            CREATE TABLE IF NOT EXISTS messages (session TEXT, id TEXT, value TEXT,
-                PRIMARY KEY(session,id));
-            CREATE TABLE IF NOT EXISTS agy_sessions (session TEXT PRIMARY KEY, conversation TEXT NOT NULL);
-        """)
-        self.db.commit()
+        with self.lock:
+            self.db.execute("PRAGMA busy_timeout=10000")
+            self.db.execute("PRAGMA journal_mode=WAL").fetchone()
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS prompts (session TEXT, id TEXT, digest TEXT, uuid TEXT,
+                    PRIMARY KEY(session,id));
+                CREATE TABLE IF NOT EXISTS messages (session TEXT, id TEXT, value TEXT,
+                    PRIMARY KEY(session,id));
+                CREATE TABLE IF NOT EXISTS auth_rejections (session TEXT, id TEXT, uuid TEXT,
+                    PRIMARY KEY(session,uuid));
+                CREATE TABLE IF NOT EXISTS agy_sessions (session TEXT PRIMARY KEY, conversation TEXT NOT NULL);
+            """)
+            self.db.commit()
         self.files = ClaudeFiles(projects or Path.home() / ".claude/projects")
         self.credentials = BackendCredentials(self.state / "credentials" if state is not None else None)
         self.auth_signature = None
@@ -918,7 +1014,6 @@ class Bridge:
         self.always = set()
         self.idle_seconds, self.permission_seconds = idle_seconds, permission_seconds
         self.heartbeat_seconds = heartbeat_seconds
-        self.closed = threading.Event()
         self.runtime_dir = Path(tempfile.mkdtemp(prefix="m-", dir=str(self.state)))
         self.socket_path = str(self.runtime_dir / "s")
         self.mcp = PermissionServer(self.socket_path, self)
@@ -929,7 +1024,12 @@ class Bridge:
         self.reaper.start()
         self.log.info("bridge.started version=%s", VERSION)
 
-    def info(self):
+    def check_open(self):
+        # Called under self.lock before touching the shared SQLite connection.
+        if self.closed.is_set():
+            raise ApiError(503, "bridge_closed", "Bridge đang đóng; hãy kết nối lại.")
+
+    def info(self, check_auth=True):
         with self.lock:
             signature = tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity"))
             if (self.info_cache is not None and time.monotonic() - self.info_at < 30
@@ -949,12 +1049,18 @@ class Bridge:
                     match = re.search(r"\d+\.\d+\.\d+", version.stdout)
                     if match:
                         backend["version"] = match.group()
-                    value = self.credentials.status("claude", self.binary)
-                    if isinstance(value.get("loggedIn"), bool):
-                        backend["loggedIn"] = value["loggedIn"]
+                    if check_auth:
+                        value = self.credentials.status("claude", self.binary)
+                        if isinstance(value.get("loggedIn"), bool):
+                            backend["loggedIn"] = value["loggedIn"]
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
                     pass  # Unknown is distinct from logged out; never log auth output.
-            self.info_cache = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info()]}
+            result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)]}
+            if not check_auth:
+                # SSH login flows perform their own background check. Health
+                # must not depend on a cold auth probe taking twenty seconds.
+                return result
+            self.info_cache = result
             self.info_at = time.monotonic()
             self.auth_signature = signature
             return self.info_cache
@@ -963,6 +1069,7 @@ class Bridge:
         if backend not in (None, "claude", "antigravity"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         with self.lock:
+            self.check_open()
             sessions = {sid: value[0] for sid, value in self.files.sessions().items()} if backend != "antigravity" else {}
             if backend != "claude":
                 sessions.update(self.agy.sessions())
@@ -1004,14 +1111,17 @@ class Bridge:
         if "model" in body:
             session["model"] = body["model"]
         with self.lock:
+            self.check_open()
             self.db.execute("INSERT INTO sessions VALUES (?,?)", (session["id"], encode(session)))
             self.db.commit()
             self.bus.emit("session.created", session["id"], session, backend)
         return session
 
     def store_message(self, sid, message):
-        self.db.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?)", (sid, message["id"], encode(message)))
-        self.db.commit()
+        with self.lock:
+            self.check_open()
+            self.db.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?)", (sid, message["id"], encode(message)))
+            self.db.commit()
 
     def messages(self, sid, limit, before):
         with self.lock:
@@ -1021,8 +1131,10 @@ class Bridge:
             native = self.files.sessions().get(sid)
             # Translate the app's idempotency ID to Claude's user UUID for paging.
             mappings = dict(self.db.execute("SELECT uuid,id FROM prompts WHERE session=?", (sid,)))
+            rejected = {row[0] for row in self.db.execute("SELECT uuid FROM auth_rejections WHERE session=?", (sid,))}
             native_before = next((key for key, value in mappings.items() if value == before), before)
             rows = self.files.messages(native[1], limit, native_before) if native else []
+            rows = [row for row in rows if row["id"] not in rejected]
             for row in rows:
                 if row["id"] in mappings:
                     row["id"] = mappings[row["id"]]
@@ -1053,11 +1165,12 @@ class Bridge:
         digest = hashlib.sha256(encode([text, model]).encode()).hexdigest()
         with self.lock:
             session = self.session(sid)
-            previous = self.db.execute("SELECT digest FROM prompts WHERE session=? AND id=?", (sid, pid)).fetchone()
+            previous = self.db.execute("SELECT digest,uuid FROM prompts WHERE session=? AND id=?", (sid, pid)).fetchone()
             if previous:
                 if previous[0] != digest:
                     raise ApiError(409, "id_conflict", "ID đã được dùng cho nội dung khác.")
-                return {"id": pid, "accepted": True, "duplicate": True}
+                if self.db.execute("SELECT 1 FROM auth_rejections WHERE session=? AND uuid=?", (sid, previous[1])).fetchone() is None:
+                    return {"id": pid, "accepted": True, "duplicate": True}
             runtime = self.runtimes.get(sid)
             if runtime and (runtime.status == "busy" or runtime.stopping):
                 raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
@@ -1073,7 +1186,7 @@ class Bridge:
                     raise ApiError(503, "agy_missing", "Không tìm thấy Antigravity; hãy cài agy.")
                 self.agy.require_safe_permissions()
                 if self.agy.login_status() is False:
-                    raise ApiError(401, "agy_auth_required", "Antigravity chưa đăng nhập; hãy chạy agy để đăng nhập.")
+                    raise ApiError(401, "auth_required", auth_message("antigravity"))
             requested_model = model or session.get("model")
             if runtime and (runtime.process is None or runtime.process.poll() is not None or
                             runtime.model != requested_model or not getattr(runtime, "reusable", True) or
@@ -1087,11 +1200,13 @@ class Bridge:
                     self.agy.prepare(session)
                     runtime = (AntigravityACPProcess if self.agy.acp else AntigravityProcess)(self, session, requested_model)
                 self.runtimes[sid] = runtime
-            native_id = str(uuid.uuid5(uuid.NAMESPACE_URL, sid + ":" + pid))
+            # Claude may deduplicate UUIDs from its failed transcript too. Keep
+            # the app's outbox ID, but use a fresh native UUID on an auth retry.
+            native_id = str(uuid.uuid4() if previous else uuid.uuid5(uuid.NAMESPACE_URL, sid + ":" + pid))
             # Commit before writing to stdin: retries never execute the same prompt twice,
             # including after a daemon crash between acceptance and delivery.
-            self.db.execute("INSERT INTO prompts VALUES (?,?,?,?)", (sid, pid, digest, native_id))
-            user = {"id": pid, "role": "user", "createdAt": now(),
+            self.db.execute("INSERT OR REPLACE INTO prompts VALUES (?,?,?,?)", (sid, pid, digest, native_id))
+            user = {"id": pid, "role": "user", "createdAt": now(), "pending": True,
                     "parts": [{"id": pid + ":0", "type": "text", "text": text}]}
             self.store_message(sid, user)
             session.update(updatedAt=now(), status="idle")
@@ -1102,7 +1217,8 @@ class Bridge:
             self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
             self.db.commit()
             self.bus.emit("session.updated", sid, session, backend)
-            self.bus.emit("message.created", sid, user, backend)
+            # The outbox keeps this unconfirmed until the turn has passed auth.
+            runtime.pending_user = user
             runtime.begin()
             try:
                 runtime.send(text, native_id)
@@ -1238,10 +1354,10 @@ class Bridge:
                 runtime.stop()
 
     def close(self):
-        if self.closed.is_set():
-            return
-        self.closed.set()
         with self.lock:
+            if self.closed.is_set():
+                return
+            self.closed.set()
             for pending in list(self.pending.values()):
                 self._resolve(pending, "reject", "Bridge đang đóng.", cancelled=True)
             runtimes = list(self.runtimes.values())
@@ -1285,13 +1401,16 @@ class ClaudeProcess:
             command += ["--model", model]
         try:
             self.process = subprocess.Popen(command, cwd=session["directory"], stdin=subprocess.PIPE,
-                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                             text=True, encoding="utf-8", bufsize=1, start_new_session=True,
                                             env=bridge.credentials.environment("claude"))
         except (OSError, ValueError):
             raise ApiError(503, "claude_start_failed", "Không khởi động được Claude Code trong thư mục session.")
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
+        self.error_reader = threading.Thread(target=read_auth_output, args=(
+            self.process.stderr, self.backend, self.reject_auth), daemon=True)
+        self.error_reader.start()
 
     def emit(self, kind, data):
         self.bridge.bus.emit(kind, self.sid, data, self.backend)
@@ -1325,6 +1444,14 @@ class ClaudeProcess:
         kind = row.get("type")
         if row.get("parent_tool_use_id"):
             return  # Nested agent frames cannot mutate the main assistant message.
+        error_frame = (kind == "error" or row.get("error") or row.get("is_error") or
+                       str(row.get("subtype", "")).startswith("error") or
+                       (kind == "stream_event" and row.get("event", {}).get("type") == "error"))
+        if error_frame and auth_required(row, self.backend):
+            self.reject_auth()
+            return
+        if self.status != "busy":
+            return
         if kind == "stream_event":
             event = row.get("event", {})
             etype = event.get("type")
@@ -1408,6 +1535,12 @@ class ClaudeProcess:
         if self.status != "busy":
             return
         self.bridge.reject_permissions(self.sid, "Lượt chạy đã kết thúc.")
+        pending = getattr(self, "pending_user", None)
+        if pending:
+            pending.pop("pending", None)
+            self.bridge.store_message(self.sid, pending)
+            self.emit("message.created", pending)
+            self.pending_user = None
         if self.current:
             for message, part in self.tools.values():
                 if part["status"] in ("started", "running"):
@@ -1419,11 +1552,33 @@ class ClaudeProcess:
         self.emit("session.status", {"status": "idle"})
 
     def fail(self, code, message):
+        data = {"code": code, "message": message}
+        if code == "auth_required":
+            self.reusable = False
+            pending = getattr(self, "pending_user", None)
+            if pending:
+                data["promptId"] = pending["id"]
+                # A rejected prompt never executed. Its existing outbox ID can
+                # safely be retried after login, including after daemon restart.
+                with self.bridge.lock:
+                    self.bridge.check_open()
+                    native = self.bridge.db.execute("SELECT uuid FROM prompts WHERE session=? AND id=?", (self.sid, pending["id"])).fetchone()
+                    self.bridge.db.execute("INSERT OR REPLACE INTO auth_rejections VALUES (?,?,?)", (self.sid, pending["id"], native[0]))
+                    self.bridge.db.execute("DELETE FROM messages WHERE session=? AND id=?", (self.sid, pending["id"]))
+                    self.bridge.db.commit()
+                self.pending_user = None
+            self.bridge.info_cache = None
+            self.bridge.agy.auth_at = None
         self.finish(interrupted=True)
         self.status = "error"
-        self.emit("session.error", {"code": code, "message": message})
         self.emit("session.status", {"status": "error"})
+        self.emit("session.error", data)
         self.bridge.log.info("%s.error code=%s", self.backend, code)
+
+    def reject_auth(self):
+        with self.bridge.lock:
+            if not self.stopping and not self.bridge.closed.is_set() and self.status == "busy":
+                self.fail("auth_required", auth_message(self.backend))
 
     def _read(self):
         try:
@@ -1438,6 +1593,8 @@ class ClaudeProcess:
                 try:
                     row = json.loads(line)
                 except ValueError:
+                    if auth_required(line, self.backend):
+                        self.reject_auth()
                     continue
                 with self.bridge.lock:
                     if not self.stopping and isinstance(row, dict):
@@ -1446,6 +1603,9 @@ class ClaudeProcess:
                         except (ValueError, KeyError, TypeError, AttributeError):
                             self.fail(self.backend + "_invalid_output", "CLI trả dữ liệu không hợp lệ.")
         finally:
+            error_reader = getattr(self, "error_reader", None)
+            if error_reader:
+                error_reader.join(timeout=1)
             with self.bridge.lock:
                 if not self.stopping and not self.bridge.closed.is_set() and self.status == "busy":
                     self.fail(self.backend + "_exited", "Tiến trình CLI đã đóng trước khi hoàn thành.")
@@ -1475,6 +1635,9 @@ class ClaudeProcess:
                 pass
         if threading.current_thread() is not self.reader:
             self.reader.join(timeout=3)
+        error_reader = getattr(self, "error_reader", None)
+        if error_reader and threading.current_thread() is not error_reader:
+            error_reader.join(timeout=1)
 
 
 class AntigravityACPProcess(ClaudeProcess):
@@ -1492,7 +1655,9 @@ class AntigravityACPProcess(ClaudeProcess):
         self.turn_done = threading.Event()
         self.turn_done.set()
         self.native = bridge.agy.conversation(self.sid)
-        prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
+        with bridge.lock:
+            bridge.check_open()
+            prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
         if prior and not self.native:
             raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
         self.client = AgyACP(bridge.agy, session["directory"], interactive=True)
@@ -1558,7 +1723,8 @@ class AntigravityACPProcess(ClaudeProcess):
                 self.reusable = False
                 if not self.stopping and not self.bridge.closed.is_set():
                     code = error.code if isinstance(error, ApiError) else "antigravity_invalid_output"
-                    self.fail(code, "Antigravity ACP không hoàn thành lượt chạy.")
+                    self.fail(code, auth_message(self.backend) if code == "auth_required" else
+                              "Antigravity ACP không hoàn thành lượt chạy.")
         finally:
             self.turn_done.set()
 
@@ -1641,7 +1807,9 @@ class AntigravityProcess(ClaudeProcess):
         self.directory = session["directory"]
         self.reusable = bridge.agy.capabilities["stream"]
         conversation = bridge.agy.conversation(self.sid)
-        prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
+        with bridge.lock:
+            bridge.check_open()
+            prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
         if prior and not conversation:
             raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
         if conversation and not bridge.agy.capabilities["resume"]:
@@ -1665,10 +1833,13 @@ class AntigravityProcess(ClaudeProcess):
     def launch(self, command):
         self.process = subprocess.Popen(command, cwd=self.directory, env=self.bridge.agy.env,
                                         stdin=subprocess.PIPE if self.reusable else subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, encoding="utf-8", bufsize=1, start_new_session=True)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
+        self.error_reader = threading.Thread(target=read_auth_output, args=(
+            self.process.stderr, self.backend, self.reject_auth), daemon=True)
+        self.error_reader.start()
 
     def begin(self):
         super().begin()
@@ -1692,6 +1863,13 @@ class AntigravityProcess(ClaudeProcess):
 
     def consume(self, row):
         kind = row.get("event")
+        if oauth_required(encode(row)):
+            self.reject_auth()
+            return
+        result_error = (row.get("result", {}) if kind == "result" else row).get("status") == "ERROR"
+        if (kind == "error" or "error" in row or result_error) and auth_required(row, self.backend):
+            self.reject_auth()
+            return
         if kind == "init":
             self.bridge.agy.link(self.sid, row.get("conversation_id"))
             return
@@ -1886,7 +2064,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.events()
                     return
                 if path == ["info"]:
-                    result = bridge.info()
+                    result = bridge.info(check_auth=query.get("auth") != ["false"])
                 elif path == ["sessions"]:
                     result = bridge.sessions(query.get("backend", [None])[0])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "messages":

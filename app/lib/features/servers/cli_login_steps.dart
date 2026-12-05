@@ -97,6 +97,44 @@ class _CliLoginCardState extends State<CliLoginCard> {
       final state = flow.state;
       final id = flow.id;
       final running = state.phase == CliLoginPhase.running;
+      if (state.phase == CliLoginPhase.loggedIn) {
+        return ListTile(
+          key: ValueKey('cli-login-ok-${id.name}'),
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.check_circle, color: Colors.green),
+          title: Text('${id.label} · ${state.label}'),
+        );
+      }
+      if (state.phase == CliLoginPhase.unknown ||
+          state.phase == CliLoginPhase.checking) {
+        return Padding(
+          key: ValueKey('cli-login-status-${id.name}'),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${id.label} · ${state.label}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              if (state.phase == CliLoginPhase.unknown)
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    TextButton(
+                      onPressed: flow.check,
+                      child: const Text('Kiểm tra lại'),
+                    ),
+                    TextButton(
+                      onPressed: flow.chooseLogin,
+                      child: const Text('Đăng nhập'),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        );
+      }
       return Card(
         key: ValueKey('cli-login-${id.name}'),
         child: Padding(

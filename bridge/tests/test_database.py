@@ -1,0 +1,136 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import sqlite3
+import threading
+import unittest
+
+import test_bridge as helpers
+
+rc = helpers.rc
+
+
+class LockedCursor:
+    def __init__(self, cursor, check):
+        self.cursor, self.check = cursor, check
+
+    def fetchone(self):
+        self.check()
+        return self.cursor.fetchone()
+
+    def fetchall(self):
+        self.check()
+        return self.cursor.fetchall()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.check()
+        return next(self.cursor)
+
+
+class LockedConnection:
+    """Fail at the offending call if production code escapes the bridge lock."""
+    def __init__(self, connection, lock):
+        self.connection, self.lock = connection, lock
+        self.on_execute = None
+
+    def check(self):
+        if not self.lock._is_owned():
+            raise AssertionError("SQLite access without the bridge lock")
+
+    def execute(self, *args):
+        self.check()
+        if self.on_execute:
+            self.on_execute(args[0])
+        return LockedCursor(self.connection.execute(*args), self.check)
+
+    def commit(self):
+        self.check()
+        return self.connection.commit()
+
+    def close(self):
+        self.check()
+        return self.connection.close()
+
+
+class DatabaseTest(unittest.TestCase):
+    tearDown = helpers.BridgeTest.tearDown
+    request = helpers.BridgeTest.request
+
+    def setUp(self):
+        helpers.BridgeTest.setUp(self)
+        with self.bridge.lock:
+            self.bridge.db = LockedConnection(self.bridge.db, self.bridge.lock)
+        self.session = self.bridge.create({"backend": "antigravity", "directory": str(self.work)})
+
+    def message(self, mid):
+        return {"id": mid, "role": "user", "createdAt": rc.now(),
+                "parts": [{"id": mid + ":0", "type": "text", "text": "fixture"}]}
+
+    def test_wal_and_ten_second_busy_timeout(self):
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(self.bridge.db.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
+
+    def test_workers_and_http_serialize_queries_cursor_reads_and_writes(self):
+        sid = self.session["id"]
+        self.bridge.agy.link(sid, "native-fixture")
+        start = threading.Barrier(5)
+
+        def worker(index):
+            start.wait(timeout=15)
+            for turn in range(10):
+                self.bridge.store_message(sid, self.message("worker-%d-%d" % (index, turn)))
+                self.bridge.agy.link(sid, "native-fixture")
+                self.assertEqual(self.bridge.agy.conversation(sid), "native-fixture")
+                self.assertTrue(self.bridge.agy.managed(sid))
+                self.bridge.agy.sessions()
+                self.bridge.agy.messages(self.session, 100, None)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(worker, index) for index in range(4)]
+            start.wait(timeout=15)
+            for _ in range(10):
+                status, _ = self.request("GET", "/sessions/" + sid + "/messages")
+                self.assertEqual(status, 200)
+            for future in futures:
+                future.result(timeout=15)
+        self.assertEqual(len(self.bridge.messages(sid, 100, None)), 40)
+
+    def test_external_writer_contention_keeps_reads_available_and_eventually_commits(self):
+        sid = self.session["id"]
+        path = str(self.state / "bridge.sqlite3")
+        blocker = sqlite3.connect(path, isolation_level=None)
+        reader = sqlite3.connect(path, timeout=0.1)
+        attempted = threading.Event()
+        self.bridge.db.on_execute = lambda sql: attempted.set() if sql.startswith("INSERT") else None
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(self.bridge.store_message, sid, self.message("contended"))
+                try:
+                    self.assertTrue(attempted.wait(timeout=15))
+                    self.assertEqual(reader.execute("SELECT count(*) FROM sessions").fetchone()[0], 1)
+                    self.assertFalse(future.done())
+                finally:
+                    blocker.rollback()
+                future.result(timeout=15)
+            messages = reader.execute("SELECT value FROM messages WHERE id='contended'").fetchall()
+            self.assertEqual(json.loads(messages[0][0])["id"], "contended")
+        finally:
+            blocker.close()
+            reader.close()
+
+    def test_late_workers_cannot_access_the_closed_connection(self):
+        self.bridge.close()
+        sid = self.session["id"]
+        for action in (
+                lambda: self.bridge.store_message(sid, self.message("late")),
+                lambda: self.bridge.agy.link(sid, "native-fixture"),
+                lambda: self.bridge.agy.conversation(sid),
+                lambda: self.bridge.agy.managed(sid),
+                lambda: self.bridge.messages(sid, 100, None)):
+            with self.assertRaises(rc.ApiError) as failure:
+                action()
+            self.assertEqual(failure.exception.code, "bridge_closed")

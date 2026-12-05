@@ -17,6 +17,8 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final RcBridgeClient bridge;
   final AgentBackendId backend;
   final BackendCapabilities capabilities;
+  BridgeEvent? authFailure(String sessionId) =>
+      bridge.authFailure(backend.name, local(sessionId));
   final _sessions = <String, BridgeSession>{};
   final _infos = <String, Map<String, dynamic>>{};
   final _parts = <String, Map<String, dynamic>>{};
@@ -171,7 +173,8 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     );
     return MessagePage(
       messages: [
-        for (final row in rows) normalizeMessage(row, sessionId, history: true),
+        for (final row in rows)
+          if (!row.pending) normalizeMessage(row, sessionId, history: true),
       ],
       nextCursor: rows.length == size ? rows.first.id : null,
       limit: null,
@@ -235,6 +238,9 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
             : null,
       );
     } on RcBridgeException catch (error) {
+      if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
+        bridge.reportAuthRequired(backend.name, local(sessionId));
+      }
       // Preserve the existing outbox's retryable HTTP classification.
       throw OpencodeHttpException(
         error.status ?? 500,
@@ -319,8 +325,12 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           'status': {'type': data['status']},
         });
       case 'session.error':
-        yield normalized('session.error', {'error': data});
+        yield normalized('session.error', {
+          'error': data,
+          'authEventId': event.id,
+        });
       case 'message.created':
+        if (data['pending'] == true) return;
         final message = normalizeMessage(BridgeMessage.fromJson(data), id);
         yield normalized('message.updated', {
           'info': _infos['$id/${message.info.id}'],

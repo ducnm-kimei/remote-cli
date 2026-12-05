@@ -37,6 +37,14 @@ for line in sys.stdin:
         counter.write("1\n")
     if text == "crash":
         sys.exit(2)
+    if text.startswith("auth-") and not Path("auth-enabled").exists():
+        if text == "auth-stderr":
+            print("Please run /login", file=sys.stderr, flush=True)
+            sys.exit(1)
+        send({"type": "result", "is_error": True, "subtype": "error_during_execution",
+              "errors": ["HTTP 401" if text == "auth-401" else "Please run /login" if text == "auth-login"
+                         else {"type": "authentication_error"}]})
+        continue
     if text == "wait":
         time.sleep(60)
     if text.startswith("permission"):

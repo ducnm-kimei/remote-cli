@@ -31,7 +31,7 @@ class LoginPty implements SshPtySession {
 }
 
 class LoginSsh extends FakeSshConnection implements SshPtyConnection {
-  bool loggedIn = false;
+  bool? loggedIn = false;
   bool apiKey = false;
   bool failStatus = false;
   String? receivedKey;
@@ -39,6 +39,7 @@ class LoginSsh extends FakeSshConnection implements SshPtyConnection {
   final commands = <String>[];
   final ptys = <LoginPty>[];
   Completer<SshPtySession>? openGate;
+  Completer<ExecResult>? statusGate;
 
   @override
   Future<ExecResult> exec(
@@ -46,6 +47,7 @@ class LoginSsh extends FakeSshConnection implements SshPtyConnection {
     Duration timeout = const Duration(seconds: 10),
   }) async {
     commands.add(command);
+    if (statusGate case final gate?) return gate.future;
     if (failStatus) throw StateError(injectedError ?? 'status unavailable');
     return ExecResult(
       stdout: jsonEncode({
@@ -107,6 +109,62 @@ void main() {
     );
     addTearDown(() => flow.dispose());
   });
+
+  test(
+    'three verdicts only ask for login after an explicit loggedOut',
+    () async {
+      for (final (value, phase, canContinue) in [
+        (null, CliLoginPhase.unknown, true),
+        (false, CliLoginPhase.choosing, false),
+        (true, CliLoginPhase.loggedIn, true),
+      ]) {
+        ssh.loggedIn = value;
+        await flow.check();
+        expect(flow.state.phase, phase);
+        expect(flow.state.canContinue, canContinue);
+      }
+      ssh.failStatus = true;
+      ssh.injectedError = generatedCredential();
+      await flow.check();
+      expect(flow.state.phase, CliLoginPhase.unknown);
+      expect(flow.state.canContinue, isTrue);
+      expect(flow.state.error, isNull);
+    },
+  );
+
+  test('cached login stays complete while checking and a new auth error wins over the probe', () async {
+    flow.dispose();
+    flow = CliLoginFlow(
+      AgentBackendId.claude,
+      '/remote/claude',
+      CliLoginService(ssh, loadScript: () async => '# fixture'),
+      previouslyLoggedIn: true,
+    );
+    ssh.statusGate = Completer<ExecResult>();
+    final checking = flow.check();
+    await flushLogin();
+    expect(flow.state.phase, CliLoginPhase.loggedIn);
+    expect(flow.state.rechecking, isTrue);
+    expect(flow.state.canContinue, isTrue);
+    flow.chooseLogin();
+    ssh.statusGate!.complete(execOutput('{"loggedIn":true}'));
+    await checking;
+    expect(flow.state.phase, CliLoginPhase.choosing);
+  });
+
+  test(
+    'verification errors and unknown status also leave chat available',
+    () async {
+      ssh.loggedIn = null;
+      await flow.verify();
+      expect(flow.state.phase, CliLoginPhase.unknown);
+      expect(flow.state.canContinue, isTrue);
+      ssh.failStatus = true;
+      await flow.verify();
+      expect(flow.state.phase, CliLoginPhase.unknown);
+      expect(flow.state.canContinue, isTrue);
+    },
+  );
 
   test('PTY strips split ANSI, detects URL and prompt, sends code and rechecks auth', () async {
     await flow.check();

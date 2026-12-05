@@ -22,6 +22,7 @@ class ChatState {
     this.stopping = false,
     this.error,
     this.sessionError,
+    this.authRequired = false,
     this.options = const ChatOptions(),
     this.revision = 0,
     Map<String, PartAddress> requestAnchors = const {},
@@ -66,6 +67,7 @@ class ChatState {
   final bool stopping;
   final String? error;
   final String? sessionError;
+  final bool authRequired;
   final ChatOptions options;
   final int revision;
   bool get busy => status == 'busy' || status == 'retry';
@@ -138,6 +140,7 @@ class ChatState {
     bool? stopping,
     String? error,
     String? sessionError,
+    bool? authRequired,
     ChatOptions? options,
     int? revision,
     bool clearError = false,
@@ -165,6 +168,7 @@ class ChatState {
     stopping: stopping ?? this.stopping,
     error: clearError ? null : error ?? this.error,
     sessionError: clearSessionError ? null : sessionError ?? this.sessionError,
+    authRequired: authRequired ?? this.authRequired,
     options: options ?? this.options,
     revision: revision ?? this.revision,
     requestAnchors: requestAnchors ?? this.requestAnchors,
