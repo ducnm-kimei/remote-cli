@@ -24,7 +24,7 @@ class RealSmoke(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sm-", dir=str(ROOT / "bridge")) as directory:
             work = Path(directory)
             password = secrets.token_urlsafe(32)
-            bridge = rc.Bridge(password, state=work / "s", projects=work / "projects")
+            bridge = rc.Bridge(password, state=work / "s", projects=work / "projects", agy_binary=False)
             server = rc.BridgeHTTPServer(0, bridge)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()

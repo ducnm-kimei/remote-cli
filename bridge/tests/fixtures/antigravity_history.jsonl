@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"055a398f-db14-4c5f-abbb-1bf03f8120a7","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Read sample.txt"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"055a398f-db14-4c5f-abbb-1bf03f8120a7","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reading "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"055a398f-db14-4c5f-abbb-1bf03f8120a7","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the file."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"055a398f-db14-4c5f-abbb-1bf03f8120a7","update":{"sessionUpdate":"tool_call","toolCallId":"read-1","title":"read_file","status":"pending","rawInput":{"path":"sample.txt"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"055a398f-db14-4c5f-abbb-1bf03f8120a7","update":{"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"completed","rawOutput":"fixture-pong"}}}

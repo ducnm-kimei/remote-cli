@@ -8,7 +8,7 @@
 ```
 App ──SSH tunnel──► opencode serve :4096        (giữ nguyên: v1/v2 client hiện có)
     └─SSH tunnel──► rc-bridge     :4097          (mới) ──► claude -p (stream-json, --resume)
-                                                       └─► agy -p (json)
+                                                       └─► agy acp (JSON-RPC; fallback headless nếu thiếu ACP)
 ```
 - opencode có server riêng nên app nói chuyện trực tiếp như hiện nay.
 - Claude Code và Antigravity **không có server**: app cài một daemon nhỏ **rc-bridge** lên server (một file Python 3 chỉ dùng thư viện chuẩn, Python ≥ 3.8, `~/.local/share/remote-cli/bridge/rc_bridge.py`), chạy nền như `opencode serve`, giữ tiến trình CLI sống khi điện thoại ngắt kết nối/vào nền. Không có `python3` → báo lỗi rõ, gợi ý cài.
@@ -19,7 +19,7 @@ App ──SSH tunnel──► opencode serve :4096        (giữ nguyên: v1/v2 
 Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |
 |---|---|---|
-| GET | `/info` | `{"version","pid","backends":[{"id":"claude","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?}]}` |
+| GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"permissionMode":str?}}]}` |
 | GET | `/sessions?backend=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error","model"?}]` |
 | POST | `/sessions` | `{"backend","directory","model"?,"title"?}` → session |
 | GET | `/sessions/{id}/messages?limit=&before=` | lịch sử chuẩn hoá: `[{"id","role":"user|assistant","createdAt","parts":[{"id","type":"text|reasoning|tool","text"?,"tool"?,"input"?,"output"?,"status"?}]}]` |
@@ -76,8 +76,128 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
   có boolean `loggedIn`; cờ `--permission-prompt-tool` được hỗ trợ nhưng ẩn khỏi
   help thông thường. Fixture và smoke dùng `--model haiku`, không bypass quyền.
 
-Ánh xạ Antigravity (`agy`, cài: `curl -fsSL https://antigravity.google/cli/install.sh | bash`, binary `~/.local/bin/agy`):
-- Có chế độ headless `agy -p "<prompt>" --output-format json`; cần đăng nhập tương tác **một lần** trước (credential được cache); headless cần luật quyền tường minh. Task 030 khảo sát CLI thật (session lưu ở đâu, resume, stream) và ghi bổ sung vào file này trước khi code; tính năng không có thì ẩn trên UI.
+### Antigravity — khảo sát task 030, 2026-12-05
+
+- Đã chạy installer chính thức trong HOME tạm `bridge/.agy-survey/home` của
+  worktree, tải bản **1.5.25 darwin_arm64**, xác minh SHA-512 theo manifest. Đã chạy
+  `--version`, `--help`, help của `conversations list`/`acp`, liệt kê conversation,
+  thử headless chưa đăng nhập và trao đổi ACP thật. Không dùng tài khoản/Keychain
+  của người dùng, không hoàn tất OAuth, không có lượt model hay transcript thật.
+  Fixture thành công dựa trên ví dụ định dạng của tài liệu chính thức, không được
+  coi là capture từ tài khoản đã đăng nhập.
+- Nguồn đối chiếu: [headless](https://antigravity.google/docs/cli/headless.md),
+  [reference](https://antigravity.google/docs/cli/reference.md),
+  [conversations](https://antigravity.google/docs/cli/conversations.md),
+  [settings](https://antigravity.google/docs/settings.md?tab=cli),
+  [auth](https://antigravity.google/docs/install.md?tab=cli),
+   [ACP](https://antigravity.google/docs/cli/acp.md),
+   [ACP trong editor](https://antigravity.google/docs/ide/extensions/acp.md),
+   [quyền ACP](https://agentclientprotocol.com/protocol/tool-calls).
+- **Lưu trữ:** CLI đã tạo `~/.gemini/antigravity-cli/`, có
+  `conversation_summaries.db` (SQLite), `implicit/*.pb`, `log/`, `cache/`,
+  `jetski_state.pbtxt`; cấu hình project trong `~/.gemini/config/projects/`.
+  Schema summary đã kiểm tra bằng SQLite thật: `conversation_id`, `title`,
+  `preview`, `workspace_uris`, `last_modified_time`, `parent_conversation_id`,
+  `raw_summary` (blob), v.v. Tài liệu cho biết conversation đầy đủ dùng SQLite và
+  backup trong `conversations_precompact/`; chưa có database conversation đầy đủ
+  trong HOME chưa đăng nhập nên không suy đoán schema transcript/protobuf.
+  `agy conversations list --limit 0` là bảng text, không có cờ JSON trong help.
+  Bridge đọc danh sách/lịch sử native qua **ACP `session/list`, `session/load`**
+  (history replay `session/update`), không parse database nội bộ.
+- **Đăng nhập:** tương tác `agy` hoặc `agy acp --login`; qua SSH là URL + mã dán
+  lại. Token được chia sẻ giữa các ứng dụng qua keyring hệ điều hành; không có
+  `auth status` trong help. ACP `initialize` thật trả `loadSession:true`,
+  `sessionCapabilities.list/resume`, và các phương thức OAuth/API key/ADC.
+  `session/list` và `session/load` thật trong HOME trắng trả JSON-RPC
+  **`-32000 Authentication required`**. Sau hợp nhất task 029, `/info.loggedIn`
+  dùng chung `BackendCredentials.status` với `--auth-action status`: API key đã
+  cấu hình báo true; account dùng `agy_login_status` mở PTY, chỉ nhận banner đăng
+  nhập rõ ràng. Renderer lạ/lỗi probe giữ trạng thái không xác định. ACP dùng cho
+  sessions/history và không ghi đè kết quả xác thực chung. Mọi tiến trình agy
+  (ACP/headless/probe) và Claude lấy env từ `credentials.environment(backend)`;
+  đổi credential làm mới cache `/info` và mở lại tiến trình rảnh cho đúng backend.
+  Thử `-p` chưa đăng nhập
+  vẫn chờ OAuth quá 10 giây dù có `--print-timeout 3s`; không dùng cách đó làm
+  health check. Không ghi URL OAuth hay output auth vào log/fixture.
+- **Gửi/stream qua ACP (review vòng 1):** khi help có ACP, giữ một tiến trình
+  `agy --settings '{"agentMode":"","toolPermission":"request-review"}' acp`
+  cho mỗi session hoạt động. `initialize` → `session/new` (hoặc `session/load`
+  khi đã có ID native) → `session/prompt` với `prompt:[{"type":"text","text":...}]`.
+  Model chọn bằng `session/set_config_option` theo option model CLI trả về
+  (fallback `session/set_model` cho ACP cũ). `session/update` ánh xạ
+  `agent_message_chunk`/`agent_thought_chunk` → text/reasoning `part.delta`,
+  `tool_call`/`tool_call_update` → `part.updated`. Phản hồi `session/prompt`
+  chứa `stopReason` kết thúc lượt. Replay trong `session/load` không phát lại
+  SSE và không xin quyền; chỉ lượt prompt đang chạy được chuyển quyền tới app.
+- **Fallback thiếu ACP:** 1.5.25 cũng có `--input-format stream-json
+  --output-format stream-json`; stdin nhận
+  `{"event":"user","message":{"content":"..."}}`. Giữ tiến trình/session,
+  từng lượt kết thúc bằng `result`; không thêm `-p` khi dùng stream stdin.
+  stdout NDJSON `{"event":"init","conversation_id", "init":{...}}`,
+  `{"event":"step_update","step_update":{"conversation_id","step_index",
+  "state":"ACTIVE|DONE","step_type":"user_input|agent_response|tool|checkpoint",
+  "text_delta"?,"tool_name"?,"tool_info"?:{"name","parameters","output","error"?}}}`,
+  và `{"event":"result","result":{"conversation_id","status","response",...}}`.
+  `text_delta` là phần tăng thêm, kể cả sự kiện DONE. `result.response` lặp lại
+  câu trả lời, không được append lần hai. Stream không công bố trường reasoning
+  riêng; bridge không tự tạo reasoning từ text hay tool output.
+- **Resume/dừng:** ACP lấy ID từ `session/new` và dùng `session/load` sau idle,
+  restart hoặc đổi model; interrupt gửi notification `session/cancel`, trả
+  `outcome:cancelled` cho quyền đang chờ, chờ lượt dừng rồi đóng tiến trình.
+  Nếu CLI không phản hồi thì thu hồi nhóm tiến trình bằng SIGTERM/SIGKILL có
+  thời gian chờ hữu hạn. Fallback dùng `--conversation <id>` (alias `--resume`,
+  `-r`), ID native từ init/result và dừng bằng SIGINT; không dùng `--continue`
+  phụ thuộc cwd. ID app dùng namespace `agy:` và ánh xạ bền sang ID native.
+  Mất context/không hỗ trợ resume trả lỗi, không tự mở conversation khác.
+- **Quyền ACP:** `session/request_permission` trong lượt đang chạy trở thành
+  `permission.requested` (`backend:antigravity`), nằm trong `GET /permissions`.
+  `/permissions/{id}/reply`: once → option có `kind:allow_once`, always →
+  `allow_always`, reject → `reject_once`; gửi **optionId gốc** CLI cấp trong
+  `{"outcome":{"outcome":"selected","optionId":...}}`. Không suy optionId từ
+  tên hiển thị. Thiếu option allow tương ứng trả 400
+  `agy_permission_option_unavailable`, giữ yêu cầu chờ; không tự nâng quyền.
+  CLI chịu trách nhiệm lưu/phạm vi của always; bridge không tự cache quyết định
+  always của agy. Timeout mặc định 30 phút chọn reject_once; không có reject_once
+  thì cancelled. Interrupt, CLI thoát và daemon đóng huỷ quyền chờ; lịch sử
+  chỉ đọc luôn trả cancelled, không sinh thẻ quyền.
+- **Ép chế độ quyền:** đã kiểm tra trên binary 1.5.25 thật rằng `--settings`
+  **trước** `acp` nhận cấu hình và khởi tạo ACP; sau `acp` bị từ chối cờ, JSON
+  sai kiểu (ví dụ `toolPermission:false`) bị chặn trước initialize. Cả ACP và
+  fallback đều pin `agentMode:""`, `toolPermission:"request-review"` cho tiến
+  trình, giữ luật allow/ask/deny đã cấu hình. Nếu help không có `--settings`,
+  `/prompt` trả 503 `agy_unsafe_permissions` với hướng dẫn cập nhật; không khởi
+  chạy lượt/ghi nhận prompt. Lượt ACP khởi tạo thất bại cũng không tự rơi về
+  headless. Chưa có cơ chế tương đương khác được khảo sát.
+- **Quyền fallback:** headless không có vòng hỏi/đáp quyền. `control_request`/
+  `control_response` trên stdin bị từ chối và đóng session. Các tool cần Ask được
+  soft-deny, có thể vẫn kết thúc SUCCESS/exit 0; không đồng nghĩa mọi tool đã chạy.
+  Luật đặt trong `~/.gemini/antigravity-cli/settings.json`, ví dụ
+  `{"permissions":{"allow":["command(git status)"],"ask":[],"deny":["write_file(.env)"]}}`.
+  `/permissions` không sinh yêu cầu agy fallback; `capabilities.permissions:false`,
+  `permissionMode:"configured-rules"`. Cấu hình quyền thay đổi có hiệu lực khi
+  tiến trình session được mở lại.
+- **Capabilities v1:** Claude có cả bốn khả năng; agy 1.5.25 có
+  `stream:true,resume:true,permissions:true,history:true`,
+  `permissionMode:"interactive"` qua ACP. Fallback thiếu ACP báo
+  `permissions:false,permissionMode:"configured-rules"`. Sau hợp nhất task 031,
+  cả hai backend còn báo `sessions:true,prompt:true,interrupt:true`; Claude có
+  `models:true`, Antigravity có `models:false` vì picker hiện tại chỉ có model
+  Claude. Model Dart giữ API map mà app 031 đang dùng cùng getter có kiểu cho
+  các cờ và `permissionMode`; capabilities vắng mặt vẫn giữ mặc định Claude cũ,
+  Antigravity bị ẩn, còn map rỗng hoặc thiếu cờ không bật tính năng tương ứng.
+  `history` bao gồm lịch
+  sử bền của bridge và replay native qua ACP; session native được tiếp quản sẽ
+  chụp lịch sử trước lượt đầu của bridge để giữ ID/phân trang ổn định. Hoạt động
+  terminal đồng thời sau tiếp quản không được đồng bộ vào snapshot này. Replay ACP
+  tải cả transcript trước khi cắt trang; chunk không có timestamp dùng mốc thời
+  gian của summary làm giá trị thay thế. Backend
+  agy cũ không quảng bá stream trong help dùng `-p ... --output-format json`,
+  phát một khối text khi xong; không có resume thì từ chối lượt tiếp theo khi
+  context đã mất. App giải mã capability thiếu thành false và bỏ qua cờ mới.
+  Tính năng chưa hỗ trợ: câu hỏi tương tác dạng ACP elicitation, duyệt quyền và
+  reasoning riêng trong fallback headless, SSE cho thao tác terminal ngoài bridge;
+  không giải mã DB native trực tiếp. Test quyền/live ACP dùng fake theo chuẩn,
+  chưa xác minh lượt model/duyệt quyền bằng tài khoản thật.
 
 ## Cài đặt CLI (chạy qua SSH, có tiến trình hiển thị)
 | CLI | Kiểm tra | Cài |

@@ -136,8 +136,8 @@ class BackendCredentials:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         private_file(path, encode(value))
 
-    def environment(self, backend):
-        environment = dict(os.environ)
+    def environment(self, backend, base=None):
+        environment = dict(os.environ if base is None else base)
         value = self.read(backend)
         if value:
             environment.pop(self.VARIABLES[backend], None)
@@ -155,8 +155,8 @@ class BackendCredentials:
             return [binary, "auth", "login"] if login else [binary, "auth", "status", "--json"]
         return [binary]
 
-    def status(self, backend, binary):
-        environment = self.environment(backend)
+    def status(self, backend, binary, base=None):
+        environment = self.environment(backend, base)
         if self.read(backend).get("method") == "apiKey":
             # Configured is not a billable provider/API validation request.
             return {"loggedIn": True, "method": "apiKey"}
@@ -212,12 +212,22 @@ def agy_login_status(binary, environment):
             os.close(slave)
         if process is not None:
             try:
-                os.killpg(process.pid, signal.SIGTERM)
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except PermissionError:
+                        # macOS can reject a PTY group as its child exits.
+                        process.terminate()
                 process.wait(timeout=1)
             except ProcessLookupError:
                 process.wait()
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except PermissionError:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
                 process.wait()
 
 
@@ -446,14 +456,21 @@ class ClaudeFiles:
 
 
 def find_claude():
-    candidates = [shutil.which("claude")]
+    return find_cli("claude", [Path.home() / ".local/bin/claude", Path.home() / ".claude/local/claude"])
+
+
+def find_agy():
+    return find_cli("agy", [Path.home() / ".local/bin/agy"])
+
+
+def find_cli(name, locations):
     # SSH non-interactive shells often omit the install directory from PATH.
-    candidates += [str(Path.home() / ".local/bin/claude"), str(Path.home() / ".claude/local/claude")]
+    candidates = [shutil.which(name)] + [str(path) for path in locations]
     for path in candidates:
         if path and os.path.isfile(path) and os.access(path, os.X_OK):
             return path
     try:
-        result = subprocess.run([os.environ.get("SHELL", "/bin/sh"), "-lc", "command -v claude"],
+        result = subprocess.run([os.environ.get("SHELL", "/bin/sh"), "-lc", "command -v " + name],
                                 capture_output=True, text=True, timeout=5)
         path = result.stdout.strip()
         if os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK):
@@ -478,8 +495,8 @@ class EventBus:
         with self.lock:
             self.listeners.discard(channel)
 
-    def emit(self, kind, sid, data):
-        event = {"id": str(uuid.uuid4()), "type": kind, "backend": "claude",
+    def emit(self, kind, sid, data, backend="claude"):
+        event = {"id": str(uuid.uuid4()), "type": kind, "backend": backend,
                  "sessionId": sid, "at": now(), "data": data}
         with self.lock:
             for channel in list(self.listeners):
@@ -501,9 +518,377 @@ class EventBus:
             self.listeners.clear()
 
 
+class AgyACP:
+    """ACP transport; one caller reads replies while cancel can write concurrently."""
+    def __init__(self, adapter, directory, timeout=10, interactive=False):
+        self.deadline, self.sequence = time.monotonic() + timeout, 0
+        self.rows = queue.Queue(1024)
+        self.write_lock = threading.Lock()
+        command = [adapter.binary]
+        if interactive:
+            adapter.require_safe_permissions()
+            # Global settings must precede the acp subcommand (verified on 1.5.25).
+            command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
+        command += ["acp"]
+        try:
+            self.process = subprocess.Popen(command, cwd=directory, env=adapter.env,
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                            bufsize=1, start_new_session=True)
+        except OSError:
+            raise ApiError(503, "agy_start_failed", "Không khởi động được Antigravity ACP.")
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        try:
+            while True:
+                line = self.process.stdout.readline(MAX_RECORD + 1)
+                if not line:
+                    break
+                if len(line) > MAX_RECORD:
+                    self.rows.put(ApiError(502, "agy_invalid_output", "Dữ liệu ACP quá lớn."))
+                    break
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        self.rows.put(row)
+                except ValueError:
+                    continue
+        except (OSError, UnicodeError):
+            pass
+        finally:
+            self.rows.put(None)
+            self.process.stdout.close()
+
+    def write(self, row):
+        with self.write_lock:
+            self.process.stdin.write(encode(row) + "\n")
+            self.process.stdin.flush()
+
+    def notify(self, method, params):
+        self.write({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def request(self, method, params):
+        self.sequence += 1
+        request_id = self.sequence
+        self.write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        return request_id
+
+    def call(self, method, params, update=None, permission=None, live=False, request_id=None):
+        try:
+            if request_id is None:
+                request_id = self.request(method, params)
+            while True:
+                row = self.rows.get(timeout=None if live else max(0, self.deadline - time.monotonic()))
+                if isinstance(row, ApiError):
+                    raise row
+                if row is None:
+                    raise ApiError(503, "agy_acp_exited", "Antigravity ACP đã đóng.")
+                if row.get("method"):
+                    if "id" in row:
+                        reply = {"jsonrpc": "2.0", "id": row["id"]}
+                        if row["method"] == "session/request_permission":
+                            # Probes/history never approve; live turns ask the app.
+                            reply["result"] = permission(row.get("params", {})) if permission else {
+                                "outcome": {"outcome": "cancelled"}}
+                        else:
+                            reply["error"] = {"code": -32601, "message": "Method not supported"}
+                        self.write(reply)
+                    elif row["method"] == "session/update" and update:
+                        update(row.get("params", {}))
+                    continue
+                if row.get("id") != request_id:
+                    continue
+                error = row.get("error")
+                if isinstance(error, dict):
+                    if error.get("code") == -32000:
+                        raise ApiError(401, "agy_auth_required", "Antigravity chưa đăng nhập; hãy chạy agy để đăng nhập.")
+                    raise ApiError(503, "agy_acp_error", "Không đọc được dữ liệu Antigravity qua ACP.")
+                result = row.get("result")
+                if not isinstance(result, dict):
+                    raise ApiError(502, "agy_invalid_output", "Phản hồi Antigravity ACP không hợp lệ.")
+                return result
+        except queue.Empty:
+            raise ApiError(503, "agy_timeout", "Antigravity ACP không phản hồi kịp thời.")
+        except (OSError, ValueError):
+            raise ApiError(503, "agy_acp_exited", "Không kết nối được Antigravity ACP.")
+
+    def initialize(self):
+        return self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+                                       "clientInfo": {"name": "rc-bridge", "version": VERSION}})
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        if self.process.poll() is None:
+            try:
+                self.process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                    self.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                    self.process.wait(timeout=2)
+                except ProcessLookupError:
+                    pass
+            except ProcessLookupError:
+                pass
+        # Drain a blocked producer before joining it; an inherited stdout in a
+        # detached child must not keep an HTTP request alive indefinitely.
+        deadline = time.monotonic() + 3
+        while self.reader.is_alive() and time.monotonic() < deadline:
+            try:
+                self.rows.get(timeout=0.05)
+            except queue.Empty:
+                self.reader.join(timeout=0.05)
+        if self.reader.is_alive():
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            while not self.rows.empty():
+                self.rows.get_nowait()
+            self.reader.join(timeout=1)
+
+
+class AgyHistory:
+    def __init__(self, session):
+        self.session, self.rows, self.tools = session, [], {}
+        self.current = None
+
+    def message(self, role, mid=None):
+        if self.current is None or self.current["role"] != role or (mid and self.current["id"] != mid):
+            self.current = {"id": mid or self.session["id"] + ":history:" + str(len(self.rows)),
+                            "role": role, "createdAt": self.session["createdAt"], "parts": []}
+            self.rows.append(self.current)
+        return self.current
+
+    def consume(self, params):
+        change = params.get("update", {})
+        if not isinstance(change, dict):
+            return
+        kind = change.get("sessionUpdate")
+        if kind in ("user_message_chunk", "agent_message_chunk", "agent_thought_chunk"):
+            content = change.get("content", {})
+            if not isinstance(content, dict) or content.get("type") != "text" or not isinstance(content.get("text"), str):
+                return
+            message = self.message("user" if kind == "user_message_chunk" else "assistant", change.get("messageId"))
+            ptype = "reasoning" if kind == "agent_thought_chunk" else "text"
+            if message["parts"] and message["parts"][-1]["type"] == ptype:
+                message["parts"][-1]["text"] += content["text"]
+            else:
+                message["parts"].append({"id": message["id"] + ":" + str(len(message["parts"])),
+                                         "type": ptype, "text": content["text"]})
+        elif kind in ("tool_call", "tool_call_update"):
+            tid = change.get("toolCallId")
+            if not isinstance(tid, str):
+                return
+            part = self.tools.get(tid)
+            if part is None:
+                message = self.message("assistant")
+                part = {"id": tid, "type": "tool", "tool": change.get("title", "tool"), "input": {}, "status": "running"}
+                message["parts"].append(part)
+                self.tools[tid] = part
+            if isinstance(change.get("rawInput"), dict):
+                part["input"] = change["rawInput"]
+            if "rawOutput" in change or "content" in change:
+                part["output"] = change.get("rawOutput", change.get("content"))
+            if "status" in change:
+                part["status"] = {"completed": "completed", "failed": "error", "pending": "started"}.get(
+                    change["status"], "running")
+
+
+class AntigravityAdapter:
+    def __init__(self, bridge, binary, env):
+        self.bridge, self.base_env = bridge, env
+        self.disabled = binary is False
+        self.binary = None if self.disabled else binary
+        self.version, self.logged_in = None, None
+        self.profile_at, self.native_at = None, None
+        self.auth_at, self.auth_signature = None, None
+        self.native = []
+        self.acp, self.settings = False, False
+        self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
+                             "stream": False, "resume": False, "permissions": False,
+                             "history": True, "permissionMode": "configured-rules"}
+
+    @property
+    def env(self):
+        return self.bridge.credentials.environment("antigravity", self.base_env)
+
+    def login_status(self):
+        signature = self.bridge.credentials.signature("antigravity")
+        if self.auth_at is not None and signature == self.auth_signature and time.monotonic() - self.auth_at < 30:
+            return self.logged_in
+        self.auth_at, self.auth_signature = time.monotonic(), signature
+        self.logged_in = None
+        if self.binary:
+            try:
+                value = self.bridge.credentials.status("antigravity", self.binary, self.base_env)
+                self.logged_in = value.get("loggedIn")
+            except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                pass  # Shared with --auth-action status; never log auth output.
+        return self.logged_in
+
+    def profile(self):
+        if self.profile_at is not None and time.monotonic() - self.profile_at < 30:
+            return
+        self.profile_at = time.monotonic()
+        if not self.binary and not self.disabled:
+            self.binary = find_agy()
+        if not self.binary:
+            return
+        try:
+            version = subprocess.run([self.binary, "--version"], env=self.env, capture_output=True,
+                                     text=True, timeout=8)
+            match = re.search(r"\d+\.\d+\.\d+", version.stdout)
+            if match:
+                self.version = match.group()
+            help_result = subprocess.run([self.binary, "--help"], env=self.env, capture_output=True,
+                                         text=True, timeout=8)
+            help_text = help_result.stdout + help_result.stderr
+            self.capabilities["stream"] = "--input-format" in help_text and "stream-json" in help_text
+            self.capabilities["resume"] = "--conversation" in help_text
+            self.settings = "--settings" in help_text
+            self.acp = re.search(r"\bacp\b", help_text) is not None
+            if self.acp:
+                self.capabilities.update(stream=True, resume=True)
+            self.capabilities.update(permissions=self.acp,
+                                     permissionMode="interactive" if self.acp else "configured-rules")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def require_safe_permissions(self):
+        if not self.settings:
+            raise ApiError(503, "agy_unsafe_permissions",
+                           "Phiên bản Antigravity này không cho bridge kiểm soát quyền; hãy cập nhật agy")
+
+    def list_native(self):
+        self.profile()
+        if not self.binary or not self.acp:
+            return self.native
+        if self.native_at is not None and time.monotonic() - self.native_at < 2:
+            return self.native
+        self.native_at = time.monotonic()
+        client = None
+        try:
+            client = AgyACP(self, str(self.bridge.state.resolve()))
+            initialized = client.initialize()
+            caps = initialized.get("agentCapabilities", {})
+            if "list" not in caps.get("sessionCapabilities", {}):
+                return self.native
+            rows, params, cursors = [], {}, set()
+            for _ in range(100):
+                result = client.call("session/list", params)
+                page = result.get("sessions")
+                if not isinstance(page, list):
+                    raise ApiError(502, "agy_invalid_output", "Danh sách Antigravity không hợp lệ.")
+                rows.extend(row for row in page if isinstance(row, dict))
+                cursor = result.get("nextCursor")
+                if not cursor:
+                    self.native = rows
+                    break
+                if not isinstance(cursor, str) or cursor in cursors:
+                    raise ApiError(502, "agy_invalid_output", "Con trỏ Antigravity không hợp lệ.")
+                cursors.add(cursor)
+                params = {"cursor": cursor}
+        except ApiError:
+            pass  # Session discovery must not override the shared credential status.
+        finally:
+            if client:
+                client.close()
+        return self.native
+
+    def info(self):
+        self.profile()
+        self.login_status()
+        result = {"id": "antigravity", "installed": self.binary is not None,
+                  "capabilities": dict(self.capabilities)}
+        if self.binary:
+            result["binary"] = self.binary
+        if self.version:
+            result["version"] = self.version
+        if self.logged_in is not None:
+            result["loggedIn"] = self.logged_in
+        return result
+
+    def sessions(self):
+        links = dict((conversation, sid) for sid, conversation in self.bridge.db.execute(
+            "SELECT session,conversation FROM agy_sessions"))
+        result = {}
+        for row in self.list_native():
+            native_id, directory = row.get("sessionId"), row.get("cwd")
+            if not isinstance(native_id, str) or not native_id or not isinstance(directory, str) or not os.path.isabs(directory):
+                continue
+            sid = links.get(native_id, "agy:" + native_id)
+            modified = row.get("updatedAt") or now()
+            result[sid] = {"id": sid, "backend": "antigravity", "directory": directory,
+                           "title": row.get("title") or "Antigravity", "createdAt": modified,
+                           "updatedAt": modified, "status": "idle"}
+        return result
+
+    def conversation(self, sid):
+        row = self.bridge.db.execute("SELECT conversation FROM agy_sessions WHERE session=?", (sid,)).fetchone()
+        if row:
+            return row[0]
+        return sid[4:] if sid.startswith("agy:") and not sid.startswith("agy:bridge:") else None
+
+    def link(self, sid, conversation):
+        if not isinstance(conversation, str) or not conversation:
+            return
+        existing = self.conversation(sid)
+        if existing and existing != conversation:
+            raise ValueError("Conversation changed")
+        self.bridge.db.execute("INSERT OR REPLACE INTO agy_sessions VALUES (?,?)", (sid, conversation))
+        self.bridge.db.commit()
+
+    def history(self, session):
+        self.profile()
+        if not self.binary or not self.acp:
+            raise ApiError(503, "agy_history_unavailable", "Phiên bản agy không cung cấp lịch sử qua ACP.")
+        client = AgyACP(self, session["directory"])
+        try:
+            initialized = client.initialize()
+            if initialized.get("agentCapabilities", {}).get("loadSession") is not True:
+                raise ApiError(503, "agy_history_unavailable", "Antigravity ACP không hỗ trợ tải lịch sử.")
+            history = AgyHistory(session)
+            client.call("session/load", {"sessionId": self.conversation(session["id"]),
+                                        "cwd": session["directory"], "mcpServers": []}, history.consume)
+            return history.rows
+        finally:
+            client.close()
+
+    def managed(self, sid):
+        return self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is not None
+
+    def prepare(self, session):
+        if not self.managed(session["id"]):
+            for message in self.history(session):
+                self.bridge.store_message(session["id"], message)
+
+    def messages(self, session, limit, before):
+        sid = session["id"]
+        if not self.managed(sid):
+            rows = self.history(session)
+            if before:
+                index = next((i for i, row in enumerate(rows) if row["id"] == before), 0)
+                rows = rows[:index]
+            return rows[-limit:]
+        cursor = self.bridge.db.execute("SELECT rowid FROM messages WHERE session=? AND id=?", (sid, before)).fetchone() if before else None
+        if before and cursor is None:
+            return []
+        rows = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND rowid<? ORDER BY rowid DESC LIMIT ?",
+                                      (sid, cursor[0] if cursor else 9223372036854775807, limit))
+        return list(reversed([json.loads(row[0]) for row in rows]))
+
+
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
-                 permission_seconds=1800, heartbeat_seconds=15):
+                 permission_seconds=1800, heartbeat_seconds=15, agy_binary=None, agy_env=None):
         self.password = password
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
@@ -516,15 +901,18 @@ class Bridge:
                 PRIMARY KEY(session,id));
             CREATE TABLE IF NOT EXISTS messages (session TEXT, id TEXT, value TEXT,
                 PRIMARY KEY(session,id));
+            CREATE TABLE IF NOT EXISTS agy_sessions (session TEXT PRIMARY KEY, conversation TEXT NOT NULL);
         """)
         self.db.commit()
         self.files = ClaudeFiles(projects or Path.home() / ".claude/projects")
-        self.binary = binary or find_claude()
         self.credentials = BackendCredentials(self.state / "credentials" if state is not None else None)
         self.auth_signature = None
+        self.claude_disabled = binary is False
+        self.binary = None if self.claude_disabled else binary or find_claude()
         self.info_cache = None
         self.info_at = 0
         self.bus = EventBus()
+        self.agy = AntigravityAdapter(self, agy_binary, agy_env)
         self.runtimes = {}
         self.pending = {}
         self.always = set()
@@ -543,16 +931,21 @@ class Bridge:
 
     def info(self):
         with self.lock:
-            signature = self.credentials.signature("claude")
+            signature = tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity"))
             if (self.info_cache is not None and time.monotonic() - self.info_at < 30
                     and signature == self.auth_signature):
                 return self.info_cache
-            self.binary = self.binary or find_claude()
-            backend = {"id": "claude", "installed": self.binary is not None}
+            if not self.claude_disabled:
+                self.binary = self.binary or find_claude()
+            backend = {"id": "claude", "installed": self.binary is not None,
+                       "capabilities": {"sessions": True, "prompt": True, "interrupt": True, "models": True,
+                                        "stream": True, "resume": True, "permissions": True,
+                                        "history": True, "permissionMode": "interactive"}}
             if self.binary:
                 backend["binary"] = self.binary
                 try:
-                    version = subprocess.run([self.binary, "--version"], capture_output=True, text=True, timeout=8)
+                    version = subprocess.run([self.binary, "--version"], env=self.credentials.environment("claude"),
+                                             capture_output=True, text=True, timeout=8)
                     match = re.search(r"\d+\.\d+\.\d+", version.stdout)
                     if match:
                         backend["version"] = match.group()
@@ -561,22 +954,26 @@ class Bridge:
                         backend["loggedIn"] = value["loggedIn"]
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
                     pass  # Unknown is distinct from logged out; never log auth output.
-            self.info_cache = {"version": VERSION, "pid": os.getpid(), "backends": [backend]}
+            self.info_cache = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info()]}
             self.info_at = time.monotonic()
             self.auth_signature = signature
             return self.info_cache
 
     def sessions(self, backend=None):
-        if backend not in (None, "claude"):
+        if backend not in (None, "claude", "antigravity"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         with self.lock:
-            sessions = {sid: value[0] for sid, value in self.files.sessions().items()}
+            sessions = {sid: value[0] for sid, value in self.files.sessions().items()} if backend != "antigravity" else {}
+            if backend != "claude":
+                sessions.update(self.agy.sessions())
             for sid, value in self.db.execute("SELECT id,value FROM sessions"):
                 stored = json.loads(value)
+                if backend is not None and stored["backend"] != backend:
+                    continue
                 # Claude's mtime wins once a native transcript exists.
                 if sid in sessions:
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
-                    if stored["title"] == "Claude Code":
+                    if stored["title"] in ("Claude Code", "Antigravity"):
                         stored["title"] = sessions[sid]["title"]
                 sessions[sid] = stored
             for sid, runtime in self.runtimes.items():
@@ -591,7 +988,8 @@ class Bridge:
         return session
 
     def create(self, body):
-        if body.get("backend") != "claude":
+        backend = body.get("backend")
+        if backend not in ("claude", "antigravity"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         directory = body.get("directory")
         if not isinstance(directory, str) or not os.path.isabs(directory) or not os.path.isdir(directory):
@@ -599,15 +997,16 @@ class Bridge:
         for key in ("model", "title"):
             if key in body and (not isinstance(body[key], str) or not body[key].strip()):
                 raise ApiError(400, "invalid_request", "Model hoặc tiêu đề không hợp lệ.")
-        session = {"id": str(uuid.uuid4()), "backend": "claude", "directory": directory,
-                   "title": body.get("title", "Claude Code"), "createdAt": now(),
+        session = {"id": ("agy:bridge:" if backend == "antigravity" else "") + str(uuid.uuid4()),
+                   "backend": backend, "directory": directory,
+                   "title": body.get("title", "Claude Code" if backend == "claude" else "Antigravity"), "createdAt": now(),
                    "updatedAt": now(), "status": "idle"}
         if "model" in body:
             session["model"] = body["model"]
         with self.lock:
             self.db.execute("INSERT INTO sessions VALUES (?,?)", (session["id"], encode(session)))
             self.db.commit()
-            self.bus.emit("session.created", session["id"], session)
+            self.bus.emit("session.created", session["id"], session, backend)
         return session
 
     def store_message(self, sid, message):
@@ -616,7 +1015,9 @@ class Bridge:
 
     def messages(self, sid, limit, before):
         with self.lock:
-            self.session(sid)
+            session = self.session(sid)
+            if session["backend"] == "antigravity":
+                return self.agy.messages(session, limit, before)
             native = self.files.sessions().get(sid)
             # Translate the app's idempotency ID to Claude's user UUID for paging.
             mappings = dict(self.db.execute("SELECT uuid,id FROM prompts WHERE session=?", (sid,)))
@@ -660,17 +1061,31 @@ class Bridge:
             runtime = self.runtimes.get(sid)
             if runtime and (runtime.status == "busy" or runtime.stopping):
                 raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
-            if not self.binary:
-                self.binary = find_claude()
-            if not self.binary:
-                raise ApiError(503, "claude_missing", "Không tìm thấy Claude Code; hãy cài claude 2.x.")
+            backend = session["backend"]
+            if backend == "claude":
+                if not self.binary and not self.claude_disabled:
+                    self.binary = find_claude()
+                if not self.binary:
+                    raise ApiError(503, "claude_missing", "Không tìm thấy Claude Code; hãy cài claude 2.x.")
+            else:
+                self.agy.profile()
+                if not self.agy.binary:
+                    raise ApiError(503, "agy_missing", "Không tìm thấy Antigravity; hãy cài agy.")
+                self.agy.require_safe_permissions()
+                if self.agy.login_status() is False:
+                    raise ApiError(401, "agy_auth_required", "Antigravity chưa đăng nhập; hãy chạy agy để đăng nhập.")
             requested_model = model or session.get("model")
-            if runtime and (runtime.process.poll() is not None or runtime.model != requested_model
-                            or runtime.auth_signature != self.credentials.signature("claude")):
+            if runtime and (runtime.process is None or runtime.process.poll() is not None or
+                            runtime.model != requested_model or not getattr(runtime, "reusable", True) or
+                            getattr(runtime, "auth_signature", None) != self.credentials.signature(backend)):
                 runtime.stop()
                 runtime = None
             if runtime is None:
-                runtime = ClaudeProcess(self, session, requested_model, sid in self.files.sessions())
+                if backend == "claude":
+                    runtime = ClaudeProcess(self, session, requested_model, sid in self.files.sessions())
+                else:
+                    self.agy.prepare(session)
+                    runtime = (AntigravityACPProcess if self.agy.acp else AntigravityProcess)(self, session, requested_model)
                 self.runtimes[sid] = runtime
             native_id = str(uuid.uuid5(uuid.NAMESPACE_URL, sid + ":" + pid))
             # Commit before writing to stdin: retries never execute the same prompt twice,
@@ -680,27 +1095,25 @@ class Bridge:
                     "parts": [{"id": pid + ":0", "type": "text", "text": text}]}
             self.store_message(sid, user)
             session.update(updatedAt=now(), status="idle")
-            if session["title"] == "Claude Code":
+            if session["title"] in ("Claude Code", "Antigravity"):
                 session["title"] = text[:120]
             if requested_model:
                 session["model"] = requested_model
             self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
             self.db.commit()
-            self.bus.emit("session.updated", sid, session)
-            self.bus.emit("message.created", sid, user)
+            self.bus.emit("session.updated", sid, session, backend)
+            self.bus.emit("message.created", sid, user, backend)
             runtime.begin()
             try:
-                runtime.process.stdin.write(encode({"type": "user", "uuid": native_id, "session_id": sid,
-                                                   "message": {"role": "user", "content": text}}) + "\n")
-                runtime.process.stdin.flush()
+                runtime.send(text, native_id)
             except (OSError, ValueError):
-                runtime.fail("claude_unavailable", "Không gửi được tin nhắn cho Claude Code.")
+                runtime.fail(backend + "_unavailable", "Không gửi được tin nhắn cho CLI.")
             return {"id": pid, "accepted": True, "duplicate": False}
 
     def interrupt(self, sid):
         with self.lock:
             self.session(sid)
-            self.reject_permissions(sid, "Lượt chạy đã dừng.")
+            self.reject_permissions(sid, "Lượt chạy đã dừng.", cancelled=True)
             runtime = self.runtimes.get(sid)
             if runtime:
                 # Reject concurrent prompts until the previous CLI has actually exited.
@@ -729,21 +1142,65 @@ class Bridge:
             self._resolve(pending, decision, body.get("message"))
         return {"ok": True}
 
-    def _resolve(self, pending, decision, message=None):
+    def _resolve(self, pending, decision, message=None, cancelled=False):
         request = pending["request"]
-        if decision == "always":
-            self.always.add(pending["rule"])
-        pending["decision"] = {"behavior": "deny", "message": message or "Người dùng từ chối quyền."} if decision == "reject" else {
-            "behavior": "allow", "updatedInput": request["input"]}
+        if "options" in pending:
+            option_id = pending["options"].get(decision)
+            if decision != "reject" and option_id is None:
+                raise ApiError(400, "agy_permission_option_unavailable", "Antigravity không cung cấp lựa chọn quyền này.")
+            pending["decision"] = {"outcome": {"outcome": "cancelled"}} if cancelled or option_id is None else {
+                "outcome": {"outcome": "selected", "optionId": option_id}}
+        else:
+            if decision == "always":
+                self.always.add(pending["rule"])
+            pending["decision"] = {"behavior": "deny", "message": message or "Người dùng từ chối quyền."} if decision == "reject" else {
+                "behavior": "allow", "updatedInput": request["input"]}
         self.pending.pop(request["id"], None)
         self.bus.emit("permission.resolved", request["sessionId"],
-                      {"id": request["id"], "decision": decision})
+                      {"id": request["id"], "decision": decision}, request["backend"])
         pending["ready"].set()
 
-    def reject_permissions(self, sid, message):
+    def reject_permissions(self, sid, message, cancelled=False):
         for pending in list(self.pending.values()):
             if pending["request"]["sessionId"] == sid:
-                self._resolve(pending, "reject", message)
+                self._resolve(pending, "reject", message, cancelled=cancelled)
+
+    def approve_agy(self, runtime, arguments):
+        denied = {"outcome": {"outcome": "cancelled"}}
+        if not isinstance(arguments, dict) or arguments.get("sessionId") != runtime.native:
+            return denied
+        call, options = arguments.get("toolCall"), arguments.get("options")
+        if not isinstance(call, dict) or not isinstance(options, list):
+            return denied
+        mapping = {}
+        for option in options:
+            if isinstance(option, dict) and isinstance(option.get("optionId"), str):
+                decision = {"allow_once": "once", "allow_always": "always", "reject_once": "reject"}.get(option.get("kind"))
+                if decision:
+                    mapping[decision] = option["optionId"]
+        with self.lock:
+            if self.closed.is_set() or runtime.stopping or runtime.status != "busy":
+                return denied
+            owner = runtime.tools.get(call.get("toolCallId"))
+            part = owner[1] if owner else {}
+            tool_input = call.get("rawInput", part.get("input", {}))
+            request = {"id": str(uuid.uuid4()), "backend": "antigravity", "sessionId": runtime.sid,
+                       "tool": call.get("name") or part.get("tool") or call.get("title") or "tool",
+                       "input": tool_input if isinstance(tool_input, dict) else {"value": tool_input}, "createdAt": now()}
+            if isinstance(call.get("toolCallId"), str):
+                request["toolUseId"] = call["toolCallId"]
+            pending = {"request": request, "ready": threading.Event(), "options": mapping}
+            self.pending[request["id"]] = pending
+            self.bus.emit("permission.requested", runtime.sid, request, "antigravity")
+        deadline = time.monotonic() + self.permission_seconds
+        while not pending["ready"].wait(min(0.1, max(0, deadline - time.monotonic()))):
+            with self.lock:
+                if pending["ready"].is_set():
+                    break
+                cancelled = runtime.stopping or self.closed.is_set() or runtime.process.poll() is not None
+                if cancelled or time.monotonic() >= deadline:
+                    self._resolve(pending, "reject", cancelled=cancelled)
+        return pending["decision"]
 
     def approve(self, sid, arguments):
         tool, tool_input = arguments.get("tool_name"), arguments.get("input")
@@ -786,7 +1243,7 @@ class Bridge:
         self.closed.set()
         with self.lock:
             for pending in list(self.pending.values()):
-                self._resolve(pending, "reject", "Bridge đang đóng.")
+                self._resolve(pending, "reject", "Bridge đang đóng.", cancelled=True)
             runtimes = list(self.runtimes.values())
             self.runtimes.clear()
         for runtime in runtimes:
@@ -806,6 +1263,8 @@ class Bridge:
 
 
 class ClaudeProcess:
+    backend = "claude"
+
     def __init__(self, bridge, session, model, resume):
         self.bridge, self.sid, self.model = bridge, session["id"], model
         self.auth_signature = bridge.credentials.signature("claude")
@@ -835,7 +1294,12 @@ class ClaudeProcess:
         self.reader.start()
 
     def emit(self, kind, data):
-        self.bridge.bus.emit(kind, self.sid, data)
+        self.bridge.bus.emit(kind, self.sid, data, self.backend)
+
+    def send(self, text, native_id):
+        self.process.stdin.write(encode({"type": "user", "uuid": native_id, "session_id": self.sid,
+                                        "message": {"role": "user", "content": text}}) + "\n")
+        self.process.stdin.flush()
 
     def begin(self):
         self.status = "busy"
@@ -848,7 +1312,7 @@ class ClaudeProcess:
             if self.current:
                 self.complete_message(self.current)
             self.current = {"id": mid, "role": "assistant", "createdAt": now(), "parts": []}
-            self.emit("message.created", dict(self.current))
+            self.emit("message.created", dict(self.current, parts=[]))
         return self.current
 
     def complete_message(self, message, interrupted=False):
@@ -959,7 +1423,7 @@ class ClaudeProcess:
         self.status = "error"
         self.emit("session.error", {"code": code, "message": message})
         self.emit("session.status", {"status": "error"})
-        self.bridge.log.info("claude.error code=%s", code)
+        self.bridge.log.info("%s.error code=%s", self.backend, code)
 
     def _read(self):
         try:
@@ -977,16 +1441,21 @@ class ClaudeProcess:
                     continue
                 with self.bridge.lock:
                     if not self.stopping and isinstance(row, dict):
-                        self.consume(row)
+                        try:
+                            self.consume(row)
+                        except (ValueError, KeyError, TypeError, AttributeError):
+                            self.fail(self.backend + "_invalid_output", "CLI trả dữ liệu không hợp lệ.")
         finally:
             with self.bridge.lock:
                 if not self.stopping and not self.bridge.closed.is_set() and self.status == "busy":
-                    self.fail("claude_exited", "Tiến trình Claude Code đã đóng trước khi hoàn thành.")
+                    self.fail(self.backend + "_exited", "Tiến trình CLI đã đóng trước khi hoàn thành.")
             self.process.stdout.close()
 
     def stop(self, interrupt=False):
         self.stopping = True
         process = self.process
+        if process is None:
+            return
         if process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGINT if interrupt else signal.SIGTERM)
@@ -999,9 +1468,293 @@ class ClaudeProcess:
                 process.wait(timeout=2)
             except ProcessLookupError:
                 pass
-        process.stdin.close()
+        if process.stdin:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
         if threading.current_thread() is not self.reader:
             self.reader.join(timeout=3)
+
+
+class AntigravityACPProcess(ClaudeProcess):
+    backend = "antigravity"
+    reusable = True
+
+    def __init__(self, bridge, session, model):
+        self.bridge, self.sid, self.model = bridge, session["id"], model
+        self.auth_signature = bridge.credentials.signature("antigravity")
+        self.status, self.last_used = "idle", time.monotonic()
+        self.interrupted, self.stopping = False, False
+        self.current, self.blocks, self.tools = None, {}, {}
+        self.completed = set()
+        self.worker = None
+        self.turn_done = threading.Event()
+        self.turn_done.set()
+        self.native = bridge.agy.conversation(self.sid)
+        prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
+        if prior and not self.native:
+            raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
+        self.client = AgyACP(bridge.agy, session["directory"], interactive=True)
+        self.process, self.reader = self.client.process, self.client.reader
+        try:
+            initialized = self.client.initialize()
+            params = {"cwd": session["directory"], "mcpServers": []}
+            if self.native:
+                if initialized.get("agentCapabilities", {}).get("loadSession") is not True:
+                    raise ApiError(409, "agy_resume_unsupported", "Antigravity ACP không hỗ trợ tiếp tục conversation.")
+                params["sessionId"] = self.native
+                # Replay is already in the bridge snapshot. Never publish or approve it again.
+                setup = self.client.call("session/load", params)
+            else:
+                setup = self.client.call("session/new", params)
+                self.native = setup.get("sessionId")
+                if not isinstance(self.native, str) or not self.native:
+                    raise ApiError(502, "agy_invalid_output", "Antigravity không trả session ID.")
+                bridge.agy.link(self.sid, self.native)
+            if model:
+                config = next((row for row in setup.get("configOptions", []) if isinstance(row, dict) and
+                               (row.get("category") == "model" or row.get("id") == "model")), None)
+                if config:
+                    values = []
+                    for row in config.get("options", []):
+                        values.extend(row.get("options", [row]))
+                    selected = next((row.get("value") for row in values if row.get("value") == model or row.get("name") == model), None)
+                    if selected is None:
+                        raise ApiError(400, "agy_model_unavailable", "Model không có trong danh sách Antigravity ACP.")
+                    self.client.call("session/set_config_option", {"sessionId": self.native,
+                                                                  "configId": config["id"], "value": selected})
+                else:
+                    self.client.call("session/set_model", {"sessionId": self.native, "modelId": model})
+        except (ApiError, ValueError, TypeError, AttributeError, KeyError):
+            self.client.close()
+            raise
+
+    def send(self, text, native_id):
+        self.turn_id = self.sid + ":" + native_id
+        self.turn_done.clear()
+        try:
+            # Write while Bridge.prompt still owns the session lock: an immediate
+            # interrupt must reach the agent after this prompt, never before it.
+            request_id = self.client.request("session/prompt", {"sessionId": self.native,
+                                              "prompt": [{"type": "text", "text": text}]})
+        except (OSError, ValueError):
+            self.turn_done.set()
+            raise
+        self.worker = threading.Thread(target=self._run, args=(request_id,), daemon=True)
+        self.worker.start()
+
+    def _run(self, request_id):
+        try:
+            result = self.client.call("session/prompt", {}, request_id=request_id, update=self.update,
+                                      permission=lambda args: self.bridge.approve_agy(self, args), live=True)
+            with self.bridge.lock:
+                if not self.stopping and not self.bridge.closed.is_set():
+                    if not isinstance(result.get("stopReason"), str):
+                        raise ValueError("Missing ACP stopReason")
+                    self.finish(interrupted=result["stopReason"] == "cancelled")
+        except (ApiError, ValueError, KeyError, TypeError, AttributeError) as error:
+            with self.bridge.lock:
+                self.reusable = False
+                if not self.stopping and not self.bridge.closed.is_set():
+                    code = error.code if isinstance(error, ApiError) else "antigravity_invalid_output"
+                    self.fail(code, "Antigravity ACP không hoàn thành lượt chạy.")
+        finally:
+            self.turn_done.set()
+
+    def update(self, params):
+        with self.bridge.lock:
+            if self.stopping or self.bridge.closed.is_set() or self.status != "busy":
+                return
+            if not isinstance(params, dict) or params.get("sessionId") != self.native:
+                return
+            change = params.get("update", {})
+            kind = change.get("sessionUpdate")
+            if kind in ("agent_message_chunk", "agent_thought_chunk"):
+                content = change.get("content", {})
+                if content.get("type") != "text" or not isinstance(content.get("text"), str):
+                    return
+                wire_id = change.get("messageId")
+                mid = self.turn_id + ":" + wire_id if isinstance(wire_id, str) else self.current["id"] if self.current else self.turn_id
+                message = self._message(mid)
+                ptype = "reasoning" if kind == "agent_thought_chunk" else "text"
+                part = message["parts"][-1] if message["parts"] and message["parts"][-1]["type"] == ptype else None
+                if part is None:
+                    part = {"id": mid + ":" + str(len(message["parts"])), "type": ptype, "text": ""}
+                    message["parts"].append(part)
+                part["text"] += content["text"]
+                self.emit("part.delta", {"messageId": mid, "partId": part["id"], "type": ptype, "delta": content["text"]})
+                self.bridge.store_message(self.sid, message)
+            elif kind in ("tool_call", "tool_call_update"):
+                tid = change.get("toolCallId")
+                if not isinstance(tid, str):
+                    return
+                owner = self.tools.get(tid)
+                if owner:
+                    message, part = owner
+                else:
+                    message = self._message(self.current["id"] if self.current else self.turn_id)
+                    part = {"id": self.turn_id + ":tool:" + tid, "type": "tool", "tool": "tool",
+                            "input": {}, "status": "started"}
+                    self.tools[tid] = (message, part)
+                    message["parts"].append(part)
+                if change.get("name") or change.get("title"):
+                    part["tool"] = change.get("name") or change["title"]
+                if change.get("rawInput") is not None:
+                    value = change["rawInput"]
+                    part["input"] = value if isinstance(value, dict) else {"value": value}
+                if change.get("rawOutput") is not None:
+                    part["output"] = change["rawOutput"]
+                elif "content" in change:
+                    part["output"] = change["content"]
+                if change.get("status"):
+                    part["status"] = {"pending": "started", "in_progress": "running", "completed": "completed",
+                                      "failed": "error"}.get(change["status"], "running")
+                self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
+                self.bridge.store_message(self.sid, message)
+
+    def stop(self, interrupt=False):
+        self.stopping = True
+        if interrupt or not self.turn_done.is_set():
+            try:
+                self.client.notify("session/cancel", {"sessionId": self.native})
+            except (OSError, ValueError):
+                pass
+            self.turn_done.wait(timeout=2)
+        self.client.close()
+        if self.worker and threading.current_thread() is not self.worker:
+            self.worker.join(timeout=3)
+
+
+class AntigravityProcess(ClaudeProcess):
+    backend = "antigravity"
+
+    def __init__(self, bridge, session, model):
+        bridge.agy.require_safe_permissions()
+        self.bridge, self.sid, self.model = bridge, session["id"], model
+        self.auth_signature = bridge.credentials.signature("antigravity")
+        self.status, self.last_used = "idle", time.monotonic()
+        self.interrupted, self.stopping = False, False
+        self.current, self.blocks, self.tools = None, {}, {}
+        self.completed, self.steps = set(), {}
+        self.process, self.reader = None, None
+        self.directory = session["directory"]
+        self.reusable = bridge.agy.capabilities["stream"]
+        conversation = bridge.agy.conversation(self.sid)
+        prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
+        if prior and not conversation:
+            raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
+        if conversation and not bridge.agy.capabilities["resume"]:
+            raise ApiError(409, "agy_resume_unsupported", "Phiên bản agy này không hỗ trợ tiếp tục conversation.")
+        self.command = [bridge.agy.binary, "--output-format", "stream-json" if self.reusable else "json"]
+        if self.reusable:
+            self.command += ["--input-format", "stream-json", "--disable-slash-commands"]
+        if bridge.agy.settings:
+            # Keep the user's scoped allow/ask/deny rules; avoid agy's default auto mode.
+            self.command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
+        if conversation:
+            self.command += ["--conversation", conversation]
+        if model:
+            self.command += ["--model", model]
+        if self.reusable:
+            try:
+                self.launch(self.command)
+            except OSError:
+                raise ApiError(503, "agy_start_failed", "Không khởi động được Antigravity trong thư mục session.")
+
+    def launch(self, command):
+        self.process = subprocess.Popen(command, cwd=self.directory, env=self.bridge.agy.env,
+                                        stdin=subprocess.PIPE if self.reusable else subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, encoding="utf-8", bufsize=1, start_new_session=True)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def begin(self):
+        super().begin()
+        self.steps, self.completed_steps = {}, set()
+        self.interrupted = False
+
+    def send(self, text, native_id):
+        self.turn_id = self.sid + ":" + native_id
+        if self.reusable:
+            self.process.stdin.write(encode({"event": "user", "message": {"content": text}}) + "\n")
+            self.process.stdin.flush()
+        else:
+            self.launch(self.command + ["-p", text])
+
+    def text(self, message, part, delta):
+        if not isinstance(delta, str) or not delta:
+            return
+        part["text"] += delta
+        self.emit("part.delta", {"messageId": message["id"], "partId": part["id"],
+                                 "type": "text", "delta": delta})
+
+    def consume(self, row):
+        kind = row.get("event")
+        if kind == "init":
+            self.bridge.agy.link(self.sid, row.get("conversation_id"))
+            return
+        if self.status != "busy":
+            return
+        if kind == "step_update":
+            step = row.get("step_update", {})
+            self.bridge.agy.link(self.sid, step.get("conversation_id"))
+            index, stype = step.get("step_index"), step.get("step_type")
+            if not isinstance(index, int) or index < 0 or stype not in ("agent_response", "tool"):
+                return
+            message = self._message(self.turn_id)
+            part = self.steps.get(index)
+            if part is None:
+                part = {"id": message["id"] + ":step:" + str(index)}
+                if stype == "agent_response":
+                    part.update(type="text", text="")
+                else:
+                    part.update(type="tool", tool=step.get("tool_name", "tool"), input={}, status="started")
+                    self.tools[part["id"]] = (message, part)
+                    self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
+                self.steps[index] = part
+                message["parts"].append(part)
+            if index in self.completed_steps:
+                return
+            if stype == "agent_response":
+                self.text(message, part, step.get("text_delta"))
+            elif part["type"] == "tool":
+                info = step.get("tool_info", {})
+                if isinstance(info.get("parameters"), dict):
+                    part["input"] = info["parameters"]
+                if info.get("name"):
+                    part["tool"] = info["name"]
+                if "output" in info:
+                    part["output"] = info["output"]
+                elif info.get("error"):
+                    part["output"] = info["error"]
+                part["status"] = "error" if info.get("error") else "completed" if step.get("state") == "DONE" else "running"
+                self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
+            if step.get("state") == "DONE":
+                self.completed_steps.add(index)
+            self.bridge.store_message(self.sid, message)
+        elif kind == "result" or (kind is None and "status" in row):
+            result = row.get("result", {}) if kind else row
+            self.bridge.agy.link(self.sid, result.get("conversation_id"))
+            response = result.get("response", "")
+            if isinstance(response, str) and response:
+                message = self._message(self.turn_id)
+                streamed = "".join(part.get("text", "") for part in message["parts"] if part["type"] == "text")
+                # The result repeats the streamed answer; append only an unstreamed suffix.
+                if response.startswith(streamed) and response != streamed:
+                    part = next((part for part in reversed(message["parts"]) if part["type"] == "text"), None)
+                    if part is None:
+                        part = {"id": message["id"] + ":result", "type": "text", "text": ""}
+                        message["parts"].append(part)
+                    self.text(message, part, response[len(streamed):])
+            status = result.get("status")
+            if status == "SUCCESS":
+                self.finish()
+            elif status in ("CANCELED", "INTERRUPTED"):
+                self.finish(interrupted=True)
+            else:
+                self.fail("agy_error", "Antigravity không hoàn thành lượt chạy; hãy kiểm tra đăng nhập và cấu hình CLI.")
 
 
 class PermissionServer(socketserver.ThreadingUnixStreamServer):

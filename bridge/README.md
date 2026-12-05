@@ -39,10 +39,12 @@ model prompt. Reference: https://antigravity.google/docs/cli/reference/
 Antigravity API key login writes `GEMINI_API_KEY` into the private credential file
 and merges `modelProvider: "gemini"` into the native
 `~/.gemini/antigravity-cli/settings.json`, preserving other settings. Switching
-to account login clears that provider override and the saved API key. The future
-Antigravity adapter must use `BackendCredentials.environment("antigravity")`;
-the existing Claude adapter already loads `ANTHROPIC_API_KEY` this way and
-restarts idle children after credentials change. Configured API keys are not
+to account login clears that provider override and the saved API key. All
+Antigravity processes (ACP, headless, discovery and auth) and Claude processes
+use `BackendCredentials.environment(backend)`. Test/smoke environment overrides
+are applied as the base before the credential policy, so switching to account
+login also removes inherited keys. Both adapters restart idle children after
+credentials change; `/info` invalidates its cache for either backend. Configured API keys are not
 validated using a billable model call.
 
 The connection screen detects trusted HTTPS OAuth URLs across SSH packets,
@@ -80,3 +82,74 @@ reads and history pages read backwards. External terminal activity appears when
 sessions/history are refreshed; SSE describes turns managed by this daemon. There
 is no SSE replay buffer: after reconnect the client reloads sessions, permissions
 and visible history.
+
+Antigravity is discovered as `agy` on PATH, `~/.local/bin/agy`, or in the login
+shell. `/info` reports both backends, with separate `stream`, `resume`,
+`permissions`, and `history` capabilities plus `permissionMode`. It also advertises
+`sessions`, `prompt`, and `interrupt` for the app's feature gates. `models` is true
+for Claude and false for Antigravity because the current app picker contains only
+Claude model names. The Dart capabilities model retains map access for task 031
+and typed getters for the wire flags. Missing flags in a present map are false;
+an absent map preserves legacy Claude support and keeps Antigravity hidden.
+
+The agy 1.5.25 adapter keeps an ACP process per active session. It initializes
+`session/new` or `session/load`, sends turns with `session/prompt`, and translates
+ACP text, thought and tool updates into bridge SSE. Conversation IDs and normalized
+messages live in the private bridge database; continuation after idle/restart/model
+changes loads the same native conversation. Interrupt sends `session/cancel` and
+cancels pending permission requests before closing the process, with bounded
+process termination if ACP does not finish. Models use ACP's model config option.
+If ACP is absent from help, the adapter uses the headless stream-json protocol,
+or a single JSON response when stream input is absent too.
+Native sessions and their history are read through short-lived ACP clients
+(`session/list` and `session/load`), without inspecting credentials or decoding
+internal conversation databases. Taking over a native conversation snapshots
+its prior history; later terminal edits to that same conversation are not merged
+into the bridge snapshot. ACP history replay currently reads the full transcript
+before applying the requested page limit.
+
+Sign in once with interactive `agy` or `agy acp --login`. `/info.loggedIn` uses
+the same `BackendCredentials.status` path as the SSH `--auth-action status`
+helper: configured API keys report ready, account login is checked by
+`agy_login_status` in a PTY, without a model turn. An unknown banner/probe error
+leaves status unknown. ACP lists native sessions and loads history; its responses
+do not override the shared login status.
+
+ACP `session/request_permission` appears in bridge `/permissions` and SSE as
+`permission.requested`. Decisions select the original agy option ID by kind:
+`once` → `allow_once`, `always` → `allow_always`, `reject` → `reject_once`.
+The CLI owns the scope and persistence of `always`. A missing allow option returns
+`agy_permission_option_unavailable` without approving. The default 30 minute
+timeout rejects; interruption/shutdown cancel. `/info` reports `permissions: true`
+and `permissionMode: "interactive"` for ACP. History replay always cancels requests
+and never raises permission cards.
+
+Headless fallback does not accept interactive permission replies. Configure scoped
+rules in `~/.gemini/antigravity-cli/settings.json`, for example:
+
+```json
+{"permissions":{"allow":["command(git status)"],"ask":[],"deny":["write_file(.env)"]}}
+```
+
+Both paths pin `agentMode: ""` and `toolPermission: "request-review"` with the
+global `--settings` flag, before the `acp` subcommand when applicable. A CLI without
+that flag is rejected at `/prompt` with `agy_unsafe_permissions` and an update
+instruction, before any turn starts. ACP failures never trigger a headless retry.
+Configured allow/ask/deny rules remain in effect. The fallback reports
+`permissions: false` and `permissionMode: "configured-rules"`; agy soft-denies
+unapproved actions, which can still end in SUCCESS. Reopen a session's process
+(interrupt or wait for idle reaping) to load changed permission settings.
+Interactive questions via ACP elicitation and headless reasoning are not exposed.
+
+Real agy integration, only when already logged in, is opt-in and spends one or
+two model turns:
+
+```sh
+RC_BRIDGE_AGY_SMOKE=1 python3 -m unittest discover bridge/tests -p test_agy_smoke.py -v
+```
+
+Optional `RC_BRIDGE_AGY_BINARY`, `RC_BRIDGE_AGY_HOME`, and `RC_BRIDGE_AGY_MODEL`
+select an isolated installation/account/model for that smoke. A missing CLI or
+unknown/logged-out account skips the smoke without starting interactive login.
+The survey in `docs/multi-cli/DESIGN.md` records what was actually run and what
+remains unverified with an authenticated account.
