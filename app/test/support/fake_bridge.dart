@@ -83,6 +83,7 @@ class FakeBridge {
   bool dropNextPrompt = false;
   bool publishPrompts = true;
   int infoFailures = 0;
+  bool authRequired = false;
 
   Map<String, dynamic> get session => {
     'id': sessionId,
@@ -169,6 +170,20 @@ class FakeBridge {
       result = end < 0 ? [] : history.sublist((end - limit).clamp(0, end), end);
     } else if (path.endsWith('/prompt')) {
       prompts.add(body);
+      if (authRequired) {
+        request.response.statusCode = 401;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({
+            'error': {
+              'code': 'auth_required',
+              'message': 'CLI trên server chưa đăng nhập',
+            },
+          }),
+        );
+        await request.response.close();
+        return;
+      }
       final duplicate = !accepted.add(body['id'] as String);
       if (!duplicate) executions++;
       if (dropNextPrompt) {

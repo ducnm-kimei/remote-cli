@@ -22,6 +22,78 @@ import '../../core/agents/cli_login_test.dart'
 import '../../core/agents/cli_login_test.dart' as login_test;
 
 void main() {
+  for (final statusError in [false, true]) {
+    testWidgets(
+      'unknown Claude status leaves Open Chat enabled; exception=$statusError',
+      (tester) async {
+        final ssh = LoginSsh()
+          ..loggedIn = null
+          ..failStatus = statusError;
+        final manager = FakeConnectionManager({
+          'server': const ServerConnection(
+            status: ConnectionStatus.ready,
+            cliSetup: CliSetupPhase.complete,
+            enabledBackends: {AgentBackendId.claude},
+            backends: {
+              AgentBackendId.claude: AgentBackendState(
+                availability: AgentAvailability.ready,
+                binary: '/remote/claude',
+              ),
+            },
+          ),
+        })..sshConnections['server'] = ssh;
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            connectionManagerProvider.overrideWith(() => manager),
+            cliLoginServiceProvider.overrideWithValue(
+              (connection) => CliLoginService(
+                connection,
+                loadScript: () async => '# fixture',
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        final router = GoRouter(
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, _) => const ConnectionScreen(
+                serverId: 'server',
+                autoLeaveOnReady: false,
+              ),
+            ),
+            GoRoute(
+              path: '/chat',
+              builder: (_, _) => const Scaffold(body: Text('Chat đã mở')),
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp.router(routerConfig: router),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('cli-login-claude')), findsNothing);
+        expect(
+          find.textContaining('Chưa xác định trạng thái đăng nhập'),
+          findsWidgets,
+        );
+        expect(find.text('Kiểm tra lại'), findsOneWidget);
+        final open = find.widgetWithText(FilledButton, 'Mở Chat');
+        await tester.ensureVisible(open);
+        expect(tester.widget<FilledButton>(open).onPressed, isNotNull);
+        await tester.tap(open);
+        await tester.pumpAndSettle();
+        expect(find.text('Chat đã mở'), findsOneWidget);
+      },
+    );
+  }
+
   testWidgets(
     'connection waits for login or skip; server CLI settings expose login again',
     (tester) async {
@@ -158,7 +230,9 @@ void main() {
       await tester.runAsync(login_test.flushLogin);
       expect(flow.state.phase, CliLoginPhase.loggedIn);
       await tester.pumpAndSettle();
-      expect(find.text('Đã đăng nhập'), findsOneWidget);
+      expect(find.text('Claude Code · Đã đăng nhập'), findsOneWidget);
+      expect(find.byIcon(Icons.check_circle), findsOneWidget);
+      expect(find.byType(Card), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -196,7 +270,10 @@ void main() {
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pumpAndSettle();
       expect(ssh.receivedKey == key, isTrue);
-      expect(find.text('Đã lưu API key trên server'), findsOneWidget);
+      expect(
+        find.text('Antigravity · Đã lưu API key trên server'),
+        findsOneWidget,
+      );
       expect(find.text(key), findsNothing);
     },
   );

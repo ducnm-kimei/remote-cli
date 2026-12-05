@@ -278,6 +278,116 @@ void main() {
   });
 
   test(
+    'HTTP auth_required reaches chat and retry keeps the durable outbox ID',
+    () async {
+      fake.authRequired = true;
+      final controller = container.read(chatControllerProvider(key).notifier);
+      expect(await controller.send('giữ lại khi cần đăng nhập'), isFalse);
+      await until(() => chat.read().authRequired);
+      final pending = container
+          .read(outboxControllerProvider('server'))
+          .items
+          .single;
+      expect(pending.status, OutboxStatus.failed);
+      expect(pending.text, 'giữ lại khi cần đăng nhập');
+      fake.authRequired = false;
+      expect(await controller.retry(pending.messageId), isTrue);
+      await until(
+        () => container.read(outboxControllerProvider('server')).items.isEmpty,
+      );
+      expect(fake.prompts.map((row) => row['id']).toSet(), {pending.messageId});
+      expect(fake.executions, 1);
+    },
+  );
+
+  test(
+    'auth rejection before chat mounts is retained for the next chat route',
+    () async {
+      fake.publishPrompts = false;
+      final controller = container.read(chatControllerProvider(key).notifier);
+      expect(await controller.send('send from another route'), isTrue);
+      final pending = container
+          .read(outboxControllerProvider('server'))
+          .items
+          .single;
+      chat.close();
+      await container.pump();
+      await fake.emit('session.error', {
+        'code': 'auth_required',
+        'message': 'Claude Code trên server chưa đăng nhập',
+      });
+      await until(
+        () =>
+            container
+                .read(outboxControllerProvider('server'))
+                .items
+                .single
+                .status ==
+            OutboxStatus.failed,
+      );
+      chat = container.listen(chatControllerProvider(key), (_, _) {});
+      await until(() => chat.read().authRequired);
+      expect(
+        chat.read().messages.any(
+          (message) =>
+              message.info.id == pending.messageId &&
+              message.text == pending.text,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test('SSE auth rejection leaves accepted user in outbox through refresh and resends the same ID', () async {
+    fake.publishPrompts = false;
+    final controller = container.read(chatControllerProvider(key).notifier);
+    expect(await controller.send('auth pending'), isTrue);
+    final pending = container
+        .read(outboxControllerProvider('server'))
+        .items
+        .single;
+    final row = {
+      'id': pending.messageId,
+      'role': 'user',
+      'pending': true,
+      'createdAt': DateTime.now().toUtc().toIso8601String(),
+      'parts': [
+        {'id': '${pending.messageId}:0', 'type': 'text', 'text': pending.text},
+      ],
+    };
+    fake.history.add(row);
+    await fake.emit('message.created', row);
+    await controller.reload();
+    expect(
+      container.read(outboxControllerProvider('server')).items.single.messageId,
+      pending.messageId,
+    );
+    fake.history.remove(row);
+    fake.accepted.remove(pending.messageId);
+    await fake.emit('session.error', {
+      'code': 'auth_required',
+      'message': 'Claude Code trên server chưa đăng nhập',
+      'promptId': pending.messageId,
+    });
+    await until(() => chat.read().authRequired);
+    await until(
+      () =>
+          container
+              .read(outboxControllerProvider('server'))
+              .items
+              .single
+              .status ==
+          OutboxStatus.failed,
+    );
+    fake.publishPrompts = true;
+    expect(await controller.retry(pending.messageId), isTrue);
+    await until(
+      () => container.read(outboxControllerProvider('server')).items.isEmpty,
+    );
+    expect(fake.prompts.map((row) => row['id']).toSet(), {pending.messageId});
+  });
+
+  test(
     'bridge stale lane uses the shared watchdog and interrupts only once',
     () async {
       await fake.emit('session.status', {'status': 'busy'});

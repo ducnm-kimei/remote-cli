@@ -40,8 +40,10 @@ class AntigravityTest(unittest.TestCase):
                 "#!/usr/bin/env python3", "#!" + sys.executable, 1))
             path.chmod(0o700)
         self.password = secrets.token_urlsafe(32)
-        self.agy_env = dict(os.environ, RC_FAKE_AGY_ROOT=str(self.work),
-                            RC_FAKE_AGY_FIXTURES=str(ROOT / "bridge/tests/fixtures"))
+        self.agy_env = dict(os.environ, HOME=str(self.work), RC_FAKE_AGY_ROOT=str(self.work),
+                             RC_FAKE_AGY_FIXTURES=str(ROOT / "bridge/tests/fixtures"))
+        for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "AGY_ADC_AUTH"):
+            self.agy_env.pop(key, None)
         self.connections = []
         self.start()
 
@@ -105,9 +107,17 @@ class AntigravityTest(unittest.TestCase):
                 self.assertIs(agy["loggedIn"], expected)
                 sid = self.create()
                 status, error = self.prompt(sid)
-                self.assertEqual((status, error["error"]["code"]), (401, "agy_auth_required"))
+                self.assertEqual((status, error["error"]["code"]), (401, "auth_required"))
         self.assertFalse((self.work / "agy-prompts.jsonl").exists())
         self.assertNotIn("private-auth-diagnostic", (self.state / "bridge.log").read_text())
+
+    def test_health_skips_both_backend_auth_probes(self):
+        with mock.patch.object(self.bridge.credentials, "status", side_effect=AssertionError("Unexpected auth probe")) as status:
+            code, body = self.request("GET", "/info?auth=false")
+            self.assertEqual(code, 200)
+            self.assertEqual(len(body["backends"]), 2)
+            self.assertNotIn("loggedIn", body["backends"][1])
+            status.assert_not_called()
 
     def test_info_uses_task_029_status_even_when_acp_discovery_succeeds(self):
         with mock.patch.object(rc, "agy_login_status", return_value=False) as status:
@@ -540,6 +550,39 @@ class AntigravityTest(unittest.TestCase):
         self.assertTrue(all("acp" in row["argv"] for row in self.rows("agy-invocations.jsonl")))
         self.assertFalse((self.work / "agy-prompts.jsonl").exists())
         self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages")[1], [])
+
+    def test_acp_explicit_auth_required_during_setup_is_http_401_and_retryable(self):
+        sid = self.create()
+        (self.work / "agy-auth").write_text("false")
+        self.refresh()
+        with mock.patch.object(rc, "agy_login_status", return_value=None):
+            status, error = self.prompt(sid, "pong", "auth-setup")
+        self.assertEqual((status, error["error"]["code"]), (401, "auth_required"))
+        self.assertFalse((self.work / "agy-prompts.jsonl").exists())
+        (self.work / "agy-auth").write_text("true")
+        self.refresh()
+        self.assertFalse(self.prompt(sid, "pong", "auth-setup")[1]["duplicate"])
+        self.idle(sid)
+
+    def test_auth_required_during_acp_and_headless_prompt_or_oauth_output(self):
+        for acp in (True, False):
+            if not acp:
+                (self.work / "agy-no-acp").touch()
+                self.refresh()
+            for text in ("auth-required", "auth-oauth"):
+                sid = self.create()
+                channel = self.bridge.bus.subscribe()
+                self.assertEqual(self.prompt(sid, text, "auth-prompt")[0], 202)
+                self.idle(sid)
+                errors = [row for row in self.frames(channel) if row["type"] == "session.error"]
+                self.assertEqual(errors[-1]["data"]["code"], "auth_required")
+                self.assertEqual(errors[-1]["data"]["promptId"], "auth-prompt")
+                self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages")[1], [])
+                (self.work / "auth-enabled").touch()
+                self.assertFalse(self.prompt(sid, text, "auth-prompt")[1]["duplicate"])
+                self.idle(sid)
+                (self.work / "auth-enabled").unlink()
+        self.assertNotIn("accounts.google.com", (self.state / "bridge.log").read_text())
 
 
 if __name__ == "__main__":

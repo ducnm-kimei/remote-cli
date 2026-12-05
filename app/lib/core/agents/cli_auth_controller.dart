@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../connection/connection_manager.dart';
 import '../ssh/ssh_connector.dart';
+import '../storage/secure_store.dart';
 import 'agent_backend.dart';
 import 'cli_login.dart';
 
@@ -26,6 +28,12 @@ class CliAuthController extends Notifier<Map<AgentBackendId, CliLoginState>> {
   final _flows = <AgentBackendId, CliLoginFlow>{};
   SshConnection? _ssh;
   bool _disposed = false;
+  bool _restored = false;
+  final _remembered = <AgentBackendId>{};
+  final _required = <AgentBackendId>{};
+  final _authEvidence = <(AgentBackendId, String)>{};
+  Future<void> _writes = Future.value();
+  String get _storageKey => 'cli.auth.known.v1.$serverId';
 
   @override
   Map<AgentBackendId, CliLoginState> build() {
@@ -39,13 +47,50 @@ class CliAuthController extends Notifier<Map<AgentBackendId, CliLoginState>> {
         flow.dispose();
       }
     });
-    Future.microtask(() {
-      if (!_disposed) _sync(ref.read(connectionManagerProvider)[serverId]);
-    });
+    Future.microtask(_restore);
     return const {};
   }
 
   CliLoginFlow? flowFor(AgentBackendId id) => _flows[id];
+  bool needsLogin(AgentBackendId id) => _required.contains(id);
+
+  Future<void> _restore() async {
+    try {
+      final raw = await ref.read(secureStoreProvider).read(_storageKey);
+      if (_disposed) return;
+      if (raw != null) {
+        final saved = jsonDecode(raw);
+        if (saved is List) {
+          _remembered.addAll(saved.map(AgentBackendId.parse).nonNulls);
+        }
+      }
+    } catch (_) {
+      // A cache failure never changes the CLI's authentication verdict.
+    }
+    if (_disposed) return;
+    _remembered.removeAll(_required);
+    _restored = true;
+    _sync(ref.read(connectionManagerProvider)[serverId]);
+  }
+
+  void requireLogin(AgentBackendId id, {String? evidence}) {
+    if (id == AgentBackendId.opencode) return;
+    if (evidence != null) {
+      if (!_authEvidence.add((id, evidence))) return;
+    }
+    _required.add(id);
+    _remembered.remove(id);
+    _saveRemembered();
+    _flows[id]?.chooseLogin();
+  }
+
+  void _saveRemembered() {
+    final store = ref.read(secureStoreProvider);
+    final value = jsonEncode(_remembered.map((id) => id.name).toList());
+    _writes = _writes
+        .then((_) => store.write(_storageKey, value))
+        .catchError((Object _) {});
+  }
 
   void _sync(ServerConnection? connection) {
     if (_disposed) return;
@@ -61,7 +106,8 @@ class CliAuthController extends Notifier<Map<AgentBackendId, CliLoginState>> {
       _ssh = ssh;
       state = const {};
     }
-    if (ssh == null ||
+    if (!_restored ||
+        ssh == null ||
         connection?.status != ConnectionStatus.ready ||
         connection?.cliSetup == CliSetupPhase.preparing) {
       return;
@@ -81,15 +127,30 @@ class CliAuthController extends Notifier<Map<AgentBackendId, CliLoginState>> {
           backend?.availability == AgentAvailability.failed) {
         continue;
       }
-      final flow = CliLoginFlow(id, backend!.binary!, service);
+      final flow = CliLoginFlow(
+        id,
+        backend!.binary!,
+        service,
+        previouslyLoggedIn: _remembered.contains(id),
+      );
       _flows[id] = flow;
       flow.addListener(() {
         if (!_disposed && identical(_flows[id], flow)) {
+          if (flow.state.phase == CliLoginPhase.loggedIn) {
+            _required.remove(id);
+            if (_remembered.add(id)) _saveRemembered();
+          } else if (flow.state.phase == CliLoginPhase.choosing) {
+            if (_remembered.remove(id)) _saveRemembered();
+          }
           state = {...state, id: flow.state};
         }
       });
       state = {...state, id: flow.state};
-      unawaited(flow.check());
+      if (_required.contains(id)) {
+        flow.chooseLogin();
+      } else {
+        unawaited(flow.check());
+      }
     }
   }
 }

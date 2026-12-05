@@ -200,6 +200,72 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
   chưa xác minh lượt model/duyệt quyền bằng tài khoản thật.
 
 ## Cài đặt CLI (chạy qua SSH, có tiến trình hiển thị)
+
+### Trạng thái đăng nhập và phục hồi auth (task 034, 2026-12-05)
+
+| Kết quả kiểm tra | Màn kết nối | Chat / session |
+|---|---|---|
+| `loggedIn` | Dấu ✓, không mở card đăng nhập | Dùng bình thường |
+| `loggedOut` rõ ràng | Hiện luồng đăng nhập 029; có Để sau | Có thể mở chat để đọc / thử gửi |
+| `unknown`, timeout, lỗi kiểm tra | Dòng nhỏ “Chưa xác định trạng thái đăng nhập”, Kiểm tra lại / Đăng nhập | Mở Chat và tạo session vẫn hoạt động |
+| Đã từng `loggedIn`, đang kiểm tra lại | Giữ ✓, kiểm tra nền; chỉ hỏi nếu kết quả mới là `loggedOut` | Không phải chờ kiểm tra |
+| CLI từ chối xác thực khi gửi | Không tự mở trình duyệt | Banner đúng backend + Đăng nhập; xong có Gửi lại |
+
+- App lưu danh sách backend đã xác nhận theo `serverId` trong secure storage
+  (`cli.auth.known.v1.<serverId>`), không lưu output hay credential CLI. Kết quả
+  loggedOut mới hoặc `auth_required` xoá xác nhận cũ; lỗi kiểm tra không xoá lịch sử.
+- Claude chạy `auth status --json`, timeout **20 giây** (SSH bao ngoài 25 giây).
+  App dùng `/info?auth=false` khi health check/bootstrap bridge để probe auth chậm
+  không làm hỏng kết nối; kiểm tra đăng nhập chạy riêng qua SSH.
+  `loggedIn:true`, `authMethod` khác `none`/rỗng, hoặc `apiProvider` khác
+  `firstParty`/rỗng đều là đã cấu hình. Không source `.bashrc`. Đã chạy **Claude
+  2.1.337 thật**: HOME trắng → loggedOut; `ANTHROPIC_API_KEY=dummy` → loggedIn.
+  Không gửi prompt, không kiểm tra key bằng API trả phí.
+- Antigravity nhận cấu hình từ `GEMINI_API_KEY` / `GOOGLE_API_KEY`; hoặc
+  `GOOGLE_GENAI_USE_VERTEXAI=true` (cũng hỗ trợ `AGY_ADC_AUTH=true`) kèm ADC
+  có cấu trúc credential ở `GOOGLE_APPLICATION_CREDENTIALS`,
+  `$CLOUDSDK_CONFIG/application_default_credentials.json`, hoặc
+  `~/.config/gcloud/application_default_credentials.json`.
+- Đường dẫn OAuth Gemini CLI được đối chiếu với [mã nguồn OAuth của Gemini
+  CLI](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/code_assist/oauth2.ts):
+  **`~/.gemini/oauth_creds.json`**; bridge chỉ đọc cục bộ để tìm field credential
+  không rỗng, không gửi token hay kiểm tra hết hạn. `settings.json`, thông tin
+  account hoặc thư mục cache đơn thuần không đủ bằng chứng.
+- **Khảo sát agy 1.5.25 thật:** tải native arm64 vào worktree, kiểm SHA-512,
+  chạy trong HOME tạm với sandbox chặn Keychain/`security` và không có credential
+  kế thừa. `initialize` trả `authMethods` gồm `oauth-personal`, `oauth-business`,
+  `gemini-api-key`, `agent-platform` **ngay cả khi chưa đăng nhập**; `session/list`
+  mới trả `-32000 Authentication required`. Vì vậy danh sách authMethods không
+  phải bằng chứng đăng nhập và không dùng initialize thành công để báo true.
+  Không hoàn tất OAuth để tránh dùng tài khoản thật; HOME trắng không tạo
+  `oauth_creds.json`. Theo [tài liệu auth agy](https://antigravity.google/docs/install.md?tab=cli),
+  credential sau OAuth của **agy nằm trong keyring hệ điều hành**, không có tên
+  file OAuth agy dưới `.gemini` đã được xác minh. Không suy đoán một tên file
+  agy khác. Khác biệt cần nhớ: agy 1.5.25 thực thi Gemini key cần cả
+  `modelProvider:"gemini"`; tài liệu bản này chỉ hỗ trợ `GEMINI_API_KEY` cho
+  lượt chạy. Nhận diện `GOOGLE_API_KEY`/Vertex ở đây có nghĩa “đã cấu hình”; lỗi
+  auth lúc chạy vẫn được xử lý riêng.
+- Khi không có cấu hình cục bộ, probe PTY chỉ nhận banner đăng nhập / email gói
+  tài khoản rõ ràng là true; URL OAuth / yêu cầu sign in là false; không khớp
+  hoặc lỗi là unknown. Không dùng prompt làm health check, không tốn token.
+- HTTP lỗi auth trả **401 `error.code:auth_required`**; SSE dùng
+  `session.error.data:{code:"auth_required",message,promptId?}` cùng backend và
+  sessionId trong envelope. Nhận Claude `authentication_error`, yêu cầu `/login`,
+  401; ACP authentication required và URL OAuth trên stdout/stderr của agy.
+  HTTP Basic của bridge vẫn có code `unauthorized` riêng.
+  Client giữ lỗi auth trong kết nối để chat mở sau khi outbox gửi từ màn khác
+  vẫn có nút Đăng nhập; cùng một event không huỷ kết quả đăng nhập mới hơn.
+- User message do bridge nhận có `pending:true` cho tới khi kết thúc lượt; app
+  giữ tin này trong outbox 026 và chưa xác nhận từ SSE/lịch sử. Khi auth bị từ
+  chối, bridge xoá user message chưa xác nhận và đánh dấu `auth_rejections`
+  bền trong SQLite để retry **cùng ID/nội dung** sau đăng nhập thực thi lại.
+  Digest vẫn được giữ để đổi nội dung cùng ID bị từ chối; lịch sử native của
+  lượt đã bị từ chối không xác nhận nhầm outbox. UUID native của lượt retry được
+  đổi để Claude không bỏ qua user frame đã nằm trong transcript lỗi cũ; ID app
+  vẫn giữ nguyên. Thành công/generic error/interrupt xác
+  nhận user như bình thường. ID các prompt đã thực thi vẫn chống gửi trùng.
+  Không log output auth, URL OAuth, code, token hay exception gốc.
+
 | CLI | Kiểm tra | Cài |
 |---|---|---|
 | opencode | luồng hiện có | luồng hiện có |

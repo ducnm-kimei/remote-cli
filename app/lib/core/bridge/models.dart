@@ -108,11 +108,13 @@ class BridgeMessage {
   BridgeMessage.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
       role = json['role'] as String,
+      pending = json['pending'] == true,
       createdAt = DateTime.parse(json['createdAt'] as String),
       parts = bridgeList(json['parts'], BridgePart.fromJson);
 
   final String id;
   final String role;
+  final bool pending;
   final DateTime createdAt;
   final List<BridgePart> parts;
 }

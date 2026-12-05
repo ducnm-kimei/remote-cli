@@ -11,12 +11,16 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/agents/cli_logo.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/multi_agent_client.dart';
+import '../../core/agents/cli_auth_controller.dart';
+import '../../core/agents/cli_login.dart';
+import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/semver.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/shell/session_selection.dart';
 import '../servers/server_repository.dart';
+import '../servers/cli_login_steps.dart';
 import '../lanes/lane_state.dart';
 import '../lanes/lanes_controller.dart';
 import '../lanes/stale_lane_monitor.dart';
@@ -190,6 +194,59 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     await _perform(() => _controller.editFailed(id));
     if (mounted) _inputFocus.requestFocus();
+  }
+
+  Future<void> _login() async {
+    final flow = ref
+        .read(cliAuthProvider(widget.serverId).notifier)
+        .flowFor(widget.lane.backend);
+    if (flow == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Hãy kết nối lại SSH để đăng nhập CLI.')),
+      );
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (context) => SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          16,
+          16,
+          16,
+          MediaQuery.viewInsetsOf(context).bottom + 16,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CliLoginCard(
+              flow: flow,
+              openBrowser: ref.read(cliBrowserOpenerProvider),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Quay lại chat'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _retryAfterLogin() async {
+    final failed = ref
+        .read(outboxControllerProvider(widget.serverId))
+        .items
+        .where(
+          (item) =>
+              item.sessionId == widget.lane.id &&
+              item.status == OutboxStatus.failed,
+        )
+        .toList();
+    for (final item in failed) {
+      if (!await _controller.retry(item.messageId)) break;
+    }
   }
 
   Future<void> _discardFailed(String id) async {
@@ -419,6 +476,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
+    final login = state.authRequired
+        ? ref.watch(cliAuthProvider(widget.serverId))[widget.lane.backend]
+        : null;
     final capabilities = capabilitiesFor(
       ref.watch(laneClientProvider(widget.serverId)),
       widget.lane.id,
@@ -733,7 +793,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           child: Text('Đang chờ kết nối với server…'),
                         ),
                       if (state.loading) const LinearProgressIndicator(),
-                      if (state.error case final error?)
+                      if (state.error case final error?
+                          when !state.authRequired)
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
                           child: Column(
@@ -749,7 +810,33 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             ],
                           ),
                         ),
-                      if (state.sessionError case final error?)
+                      if (state.authRequired)
+                        Padding(
+                          key: const ValueKey('chat-auth-required'),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Column(
+                            children: [
+                              Text(
+                                login?.phase == CliLoginPhase.loggedIn
+                                    ? 'Đã đăng nhập. Bạn có thể gửi lại tin nhắn.'
+                                    : '${widget.lane.backend.label} trên server chưa đăng nhập',
+                              ),
+                              TextButton(
+                                key: const ValueKey('chat-auth-action'),
+                                onPressed:
+                                    login?.phase == CliLoginPhase.loggedIn
+                                    ? _retryAfterLogin
+                                    : _login,
+                                child: Text(
+                                  login?.phase == CliLoginPhase.loggedIn
+                                      ? 'Gửi lại'
+                                      : 'Đăng nhập',
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      else if (state.sessionError case final error?)
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
                           child: ErrorBox(message: error),

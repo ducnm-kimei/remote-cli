@@ -133,6 +133,12 @@ if "acp" in sys.argv:
                 assert request["params"]["sessionId"] == conversation
                 text = request["params"]["prompt"][0]["text"]
                 record("agy-prompts.jsonl", {"text": text, "conversation_id": conversation})
+                if text.startswith("auth-") and not (root / "auth-enabled").exists():
+                    if text == "auth-oauth":
+                        print("https://accounts.google.com/o/oauth2/auth?state=fixture", file=sys.stderr, flush=True)
+                    else:
+                        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "auth_required"}})
+                    continue
                 if text == "crash":
                     sys.exit(2)
                 if text == "malformed":
@@ -189,6 +195,12 @@ if streaming:
 def turn(text):
     with (root / "agy-prompts.jsonl").open("a") as stream:
         stream.write(json.dumps({"text": text, "conversation_id": conversation}) + "\n")
+    if text.startswith("auth-") and not (root / "auth-enabled").exists():
+        if text == "auth-oauth":
+            print("https://accounts.google.com/o/oauth2/auth?state=fixture", file=sys.stderr, flush=True)
+        else:
+            send({"event": "result", "result": {"status": "ERROR", "error": "auth_required"}})
+        return
     if text == "wait":
         time.sleep(60)
     if text == "crash":

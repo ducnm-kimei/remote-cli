@@ -34,6 +34,7 @@ class RcBridgeClient {
   final Duration timeout;
   final String _authorization;
   final TunnelHttpScope _scope;
+  final _authFailures = <(String, String), BridgeEvent>{};
   late final _BridgeEvents _events;
 
   // After reconnecting, callers reload sessions, permissions and visible history.
@@ -44,8 +45,44 @@ class RcBridgeClient {
       .asBroadcastStream();
   Stream<BridgeEvent> get events => _sharedEvents;
 
-  Future<BridgeInfo> info() async =>
-      BridgeInfo.fromJson(bridgeObject(await request('GET', '/info')));
+  BridgeEvent? authFailure(String backend, String sessionId) =>
+      _authFailures[(backend, sessionId)];
+
+  void _rememberAuth(BridgeEvent event) {
+    final key = (event.backend, event.sessionId);
+    if (event.type == 'session.error' &&
+        const {
+          'auth_required',
+          'agy_auth_required',
+        }.contains(event.data['code'])) {
+      _authFailures[key] = event;
+    } else if (event.type == 'session.status' &&
+        event.data['status'] == 'busy') {
+      _authFailures.remove(key);
+    }
+  }
+
+  void reportAuthRequired(String backend, String sessionId) {
+    if (_events._closed || _events._controller.isClosed) return;
+    final at = DateTime.now().toUtc();
+    final event = BridgeEvent.fromJson({
+      'id': 'auth-${at.microsecondsSinceEpoch}-$backend',
+      'type': 'session.error',
+      'backend': backend,
+      'sessionId': sessionId,
+      'at': at.toIso8601String(),
+      'data': {
+        'code': 'auth_required',
+        'message': 'CLI trên server chưa đăng nhập',
+      },
+    });
+    _rememberAuth(event);
+    _events._controller.add(event);
+  }
+
+  Future<BridgeInfo> info() async => BridgeInfo.fromJson(
+    bridgeObject(await request('GET', '/info', query: {'auth': 'false'})),
+  );
 
   Future<List<BridgeSession>> sessions({String? backend}) async => bridgeList(
     await request('GET', '/sessions', query: {'backend': ?backend}),
@@ -180,6 +217,7 @@ class RcBridgeClient {
   Future<void> close() async {
     final stopped = _events.close();
     _scope.close();
+    _authFailures.clear();
     await stopped;
   }
 }
@@ -254,6 +292,7 @@ class _BridgeEvents {
             if (_closed) break;
             try {
               final event = BridgeEvent.fromJson(frame);
+              client._rememberAuth(event);
               attempt = 0;
               _controller.add(event);
             } on FormatException {

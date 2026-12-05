@@ -4,6 +4,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/agents/multi_agent_client.dart';
+import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/cli_auth_controller.dart';
+import '../../core/bridge/bridge_session_client.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
@@ -125,8 +128,13 @@ class ChatController extends Notifier<ChatState> {
     final lane = ref
         .read(lanesControllerProvider(key.serverId))
         .lanes[key.sessionId];
+    final backend = AgentBackendId.parse(key.sessionId.split(':').first);
     return ChatState(
       sessionId: key.sessionId,
+      authRequired:
+          backend != null &&
+          backend != AgentBackendId.opencode &&
+          ref.read(cliAuthProvider(key.serverId).notifier).needsLogin(backend),
       messages: _outboxMessages(
         ref.read(outboxControllerProvider(key.serverId)),
       ),
@@ -185,6 +193,15 @@ class ChatController extends Notifier<ChatState> {
       loadingOlder: false,
     );
     state = state.copyWith(replying: {}, stopping: false);
+    if (client is BridgeSessionClient) {
+      final failure = client.authFailure(key.sessionId);
+      if (failure != null) {
+        state = state.copyWith(authRequired: true);
+        ref
+            .read(cliAuthProvider(key.serverId).notifier)
+            .requireLogin(client.backend, evidence: failure.id);
+      }
+    }
     if (client != null) {
       unawaited(refresh());
       _optionsLoading = _loadOptions(client, _generation);
@@ -252,6 +269,17 @@ class ChatController extends Notifier<ChatState> {
         final info = MessageInfo.fromJson(jsonObject(event.properties['info']));
         _trace('message.confirmed', messageId: info.id, model: info.model);
       } else if (event.type == 'session.error') {
+        if (state.authRequired) {
+          final backend = AgentBackendId.parse(key.sessionId.split(':').first);
+          if (backend != null && backend != AgentBackendId.opencode) {
+            ref
+                .read(cliAuthProvider(key.serverId).notifier)
+                .requireLogin(
+                  backend,
+                  evidence: event.properties['authEventId'] as String?,
+                );
+          }
+        }
         final status = opencodeErrorStatus(event.properties['error']);
         _trace(
           providerUnauthorized(event.properties['error'])

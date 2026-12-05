@@ -95,13 +95,15 @@ void main() {
           })
           ..clients['one'] = FakeChatClient()
           ..clients['two'] = FakeChatClient();
+    // Keep the golden's relative labels in the current minute, with stable order.
+    final fixtureNow = DateTime.now().toUtc();
     Lane lane(AgentBackendId backend, String title, int minute) => Lane(
       id: 'shared-id',
       backend: backend,
       title: title,
       directory: '/workspace/demo',
       projectId: '',
-      updatedAt: DateTime.utc(2026, 12, 5, 12, minute),
+      updatedAt: fixtureNow.subtract(Duration(seconds: 30 - minute)),
     );
     final oc = lane(
       AgentBackendId.opencode,

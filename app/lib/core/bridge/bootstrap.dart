@@ -58,7 +58,7 @@ class RcBridgeBootstrap {
     'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --stop-listener --port 4097',
   );
   static String get healthCommand => _login(
-    "curl -sS --connect-timeout 2 --max-time 3 --config - -w '\\n%{http_code}' http://127.0.0.1:4097/info",
+    "curl -sS --connect-timeout 2 --max-time 3 --config - -w '\\n%{http_code}' 'http://127.0.0.1:4097/info?auth=false'",
   );
 
   static String get startCommand => _login(r'''
