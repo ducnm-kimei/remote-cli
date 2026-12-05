@@ -17,8 +17,9 @@ final cliBrowserOpenerProvider = Provider<CliBrowserOpener>(
 );
 
 class CliLoginSteps extends ConsumerWidget {
-  const CliLoginSteps({super.key, required this.serverId});
+  const CliLoginSteps({super.key, required this.serverId, this.backendId});
   final String serverId;
+  final AgentBackendId? backendId;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -27,9 +28,11 @@ class CliLoginSteps extends ConsumerWidget {
     return Column(
       children: [
         for (final id in states.keys)
-          if (controller.flowFor(id) case final flow?)
+          if ((backendId == null || backendId == id) &&
+              controller.flowFor(id) != null)
             CliLoginCard(
-              flow: flow,
+              key: ValueKey('login-flow-${id.name}'),
+              flow: controller.flowFor(id)!,
               openBrowser: ref.watch(cliBrowserOpenerProvider),
             ),
       ],

@@ -82,6 +82,7 @@ class FakeBridge {
   var status = 'idle';
   bool dropNextPrompt = false;
   bool publishPrompts = true;
+  int infoFailures = 0;
 
   Map<String, dynamic> get session => {
     'id': sessionId,
@@ -144,7 +145,15 @@ class FakeBridge {
         : jsonDecode(raw) as Map<String, dynamic>;
     Object result = <String, dynamic>{'ok': true};
     if (path == '/info') {
-      result = info;
+      if (infoFailures > 0) {
+        infoFailures--;
+        request.response.statusCode = 503;
+        result = {
+          'error': {'code': 'temporary', 'message': 'Tạm thời không khả dụng.'},
+        };
+      } else {
+        result = info;
+      }
     } else if (path == '/sessions') {
       result = request.method == 'POST' ? session : [session];
       if (request.method == 'POST') {
