@@ -1,0 +1,295 @@
+import base64
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("rc_bridge", str(ROOT / "bridge/rc_bridge.py"))
+rc = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(rc)
+
+
+def wait_for(predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.01)
+    raise AssertionError("Condition did not become true")
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="t-", dir=str(ROOT / "bridge"))
+        self.work = Path(self.temp.name)
+        self.state = self.work / "s"
+        fake = self.work / "claude"
+        fake.write_text((ROOT / "bridge/tests/fake_claude.py").read_text().replace(
+            "#!/usr/bin/env python3", "#!" + sys.executable, 1))
+        fake.chmod(0o700)
+        self.password = secrets.token_urlsafe(32)
+        self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=str(fake),
+                                heartbeat_seconds=0.05)
+        self.server = rc.BridgeHTTPServer(0, self.bridge)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.auth = "Basic " + base64.b64encode(("rc:" + self.password).encode()).decode()
+        self.connections = []
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.bridge.close()
+        self.thread.join(timeout=3)
+        for connection in self.connections:
+            connection.close()
+        self.temp.cleanup()
+
+    def request(self, method, path, body=None, auth=True):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.connections.append(connection)
+        headers = {"Authorization": self.auth} if auth else {}
+        connection.request(method, path, body=None if body is None else json.dumps(body), headers=headers)
+        response = connection.getresponse()
+        value = json.loads(response.read())
+        connection.close()
+        return response.status, value
+
+    def create(self):
+        status, session = self.request("POST", "/sessions", {"backend": "claude", "directory": str(self.work), "model": "haiku"})
+        self.assertEqual(status, 201)
+        return session["id"]
+
+    def prompt(self, sid, text="pong", pid=None):
+        return self.request("POST", "/sessions/" + sid + "/prompt", {"id": pid or str(uuid.uuid4()), "text": text})
+
+    def idle(self, sid):
+        return wait_for(lambda: sid in self.bridge.runtimes and self.bridge.runtimes[sid].status != "busy")
+
+    def test_auth_errors_and_info(self):
+        for path in ("/info", "/sessions", "/events", "/permissions"):
+            status, body = self.request("GET", path, auth=False)
+            self.assertEqual(status, 401)
+            self.assertEqual(body["error"]["code"], "unauthorized")
+        status, body = self.request("GET", "/info")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["backends"][0]["version"], "2.1.337")
+        self.assertTrue(body["backends"][0]["loggedIn"])
+        self.assertEqual(self.request("GET", "/missing")[0], 404)
+        self.assertEqual(self.request("POST", "/sessions", {"backend": "other"})[0], 400)
+        self.assertEqual(self.request("POST", "/sessions", {"backend": "claude", "directory": "relative"})[0], 400)
+        self.assertEqual(self.request("GET", "/sessions?backend=other")[0], 400)
+        self.assertEqual(self.request("GET", "/sessions/absent/messages")[0], 404)
+        self.assertEqual(self.request("GET", "/sessions/absent/messages?limit=no")[0], 400)
+        self.assertEqual(self.request("POST", "/permissions/missing/reply", {"decision": "bad"})[0], 400)
+
+    def test_sse_history_idempotency_and_second_turn(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.connections.append(connection)
+        connection.request("GET", "/events", headers={"Authorization": self.auth})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.readline(), b": hb\n")
+        response.readline()
+        sid = self.create()
+        pid = str(uuid.uuid4())
+        self.assertEqual(self.prompt(sid, pid=pid)[0], 202)
+        events = []
+        while not any(event["type"] == "message.completed" for event in events):
+            line = response.readline()
+            if line.startswith(b"data: "):
+                events.append(json.loads(line[6:]))
+        self.idle(sid)
+        self.assertTrue(all(event["backend"] == "claude" and event["sessionId"] == sid and event["id"] for event in events))
+        self.assertIn("session.created", [event["type"] for event in events])
+        self.assertEqual([event["data"]["delta"] for event in events if event["type"] == "part.delta"], ["Think", "pong"])
+        self.assertTrue(any(event["type"] == "part.updated" and event["data"]["part"]["status"] == "completed" for event in events))
+        status, duplicate = self.prompt(sid, pid=pid)
+        self.assertEqual(status, 202)
+        self.assertTrue(duplicate["duplicate"])
+        self.assertEqual(self.prompt(sid, text="different", pid=pid)[0], 409)
+        self.assertEqual((self.work / "prompts.count").read_text().splitlines(), ["1"])
+        status, messages = self.request("GET", "/sessions/" + sid + "/messages")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["id"], pid)
+        tool = messages[1]["parts"][2]
+        self.assertEqual((tool["status"], tool["output"]), ("completed", "file contents"))
+        page = self.request("GET", "/sessions/" + sid + "/messages?limit=1&before=" + messages[1]["id"])[1]
+        self.assertEqual([row["id"] for row in page], [pid])
+        process = self.bridge.runtimes[sid].process
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.idle(sid)
+        self.assertIs(self.bridge.runtimes[sid].process, process)
+        response.close()
+
+    def test_interrupt_busy_exit_idle_reaper_and_durable_id(self):
+        sid = self.create()
+        pid = str(uuid.uuid4())
+        self.prompt(sid, "wait", pid)
+        wait_for(lambda: (self.work / "prompts.count").exists())
+        self.assertEqual(self.prompt(sid)[0], 409)
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/interrupt")[0], 200)
+        self.assertEqual((self.work / "interrupted").read_text(), "SIGINT")
+        self.assertEqual(self.request("GET", "/sessions")[1][0]["status"], "idle")
+        self.prompt(sid, "crash")
+        self.idle(sid)
+        self.assertEqual(self.bridge.runtimes[sid].status, "error")
+        self.bridge.idle_seconds = 0.01
+        wait_for(lambda: sid not in self.bridge.runtimes, timeout=6)
+        # Acceptance and message IDs survive the daemon itself restarting.
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        self.bridge.close()
+        self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=str(self.work / "claude"))
+        self.server = rc.BridgeHTTPServer(0, self.bridge)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.assertTrue(self.prompt(sid, "wait", pid)[1]["duplicate"])
+
+    def test_mcp_permission_once_always_reject_and_timeout(self):
+        sid = self.create()
+        for decision in ("once", "reject", "always"):
+            self.prompt(sid, "permission")
+            pending = wait_for(lambda: self.request("GET", "/permissions")[1])
+            request = pending[0]
+            self.assertEqual(request["tool"], "Bash")
+            self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": decision})[0], 200)
+            self.idle(sid)
+            result = json.loads((self.work / "permission.decision").read_text())
+            self.assertEqual(result["behavior"], "deny" if decision == "reject" else "allow")
+        self.prompt(sid, "permission")
+        self.idle(sid)
+        self.assertEqual(self.request("GET", "/permissions")[1], [])
+        self.bridge.always.clear()
+        self.bridge.permission_seconds = 0.1
+        self.prompt(sid, "permission")
+        self.idle(sid)
+        self.assertEqual(json.loads((self.work / "permission.decision").read_text())["behavior"], "deny")
+
+    def test_pending_permission_is_rejected_on_interrupt(self):
+        sid = self.create()
+        events = self.bridge.bus.subscribe()
+        self.prompt(sid, "permission")
+        pending = wait_for(self.bridge.permissions)
+        self.request("POST", "/sessions/" + sid + "/interrupt")
+        self.assertEqual(self.bridge.permissions(), [])
+        self.assertEqual(self.request("POST", "/permissions/" + pending[0]["id"] + "/reply", {"decision": "once"})[0], 404)
+        frames = []
+        while not events.empty():
+            frames.append(events.get_nowait())
+        self.assertTrue(any(frame["type"] == "permission.resolved" and frame["data"]["decision"] == "reject" for frame in frames))
+
+    def test_log_is_private_and_never_contains_prompt_or_password(self):
+        sid = self.create()
+        text = "private-prompt-" + secrets.token_hex(24)
+        self.prompt(sid, text)
+        self.idle(sid)
+        self.request("GET", "/" + self.password)
+        log = self.state / "bridge.log"
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(self.password, log.read_text())
+        self.assertNotIn(text, log.read_text())
+
+    def test_real_stream_fixture_normalizes_like_history(self):
+        sid = self.create()
+        self.prompt(sid)
+        self.idle(sid)
+        runtime = self.bridge.runtimes[sid]
+        events = self.bridge.bus.subscribe()
+        with self.bridge.lock:
+            runtime.begin()
+            for row in rc.json_rows(ROOT / "bridge/tests/fixtures/claude_stream.jsonl"):
+                if runtime.status != "busy":
+                    runtime.begin()
+                runtime.consume(row)
+            self.assertEqual(runtime.status, "idle")
+            messages = [json.loads(row[0]) for row in self.bridge.db.execute(
+                "SELECT value FROM messages WHERE session=?", (sid,))]
+        tools = [part for message in messages for part in message["parts"] if part["type"] == "tool" and part["id"].startswith("toolu_")]
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]["input"], {"file_path": "/home/user/project/sample.txt"})
+        self.assertEqual(tools[0]["status"], "completed")
+        self.assertIn("fixture-pong", tools[0]["output"])
+
+
+class HistoryTest(unittest.TestCase):
+    def test_real_fixtures_and_lazy_pagination(self):
+        fixtures = ROOT / "bridge/tests/fixtures"
+        path = fixtures / "claude_session.jsonl"
+        if not path.exists():
+            self.skipTest("Real CLI fixture is not available")
+        files = rc.ClaudeFiles(fixtures)
+        messages = files.messages(path, 100)
+        self.assertTrue(any(p["type"] == "text" for m in messages for p in m["parts"]))
+        self.assertTrue(any(p["type"] == "tool" and p["status"] == "completed" for m in messages for p in m["parts"]))
+        with tempfile.TemporaryDirectory(prefix="h-", dir=str(ROOT / "bridge")) as directory:
+            project = Path(directory) / "project"
+            project.mkdir()
+            sid = str(uuid.uuid4())
+            target = project / (sid + ".jsonl")
+            target.write_text(path.read_text())
+            session = rc.ClaudeFiles(directory).sessions()[sid][0]
+            self.assertEqual(session["directory"], "/home/user/project")
+            with target.open("a") as stream:
+                for i in range(2000):
+                    stream.write(json.dumps({"type": "user", "uuid": "u" + str(i), "cwd": "/home/user/project",
+                        "message": {"content": "message" + str(i)}, "timestamp": "2026-12-05T00:00:00Z"}) + "\n")
+                stream.write('{"incomplete":')
+            page = files.messages(target, 2)
+            self.assertEqual([m["id"] for m in page], ["u1998", "u1999"])
+            self.assertEqual(files.messages(target, 1, "u1998")[0]["id"], "u1997")
+
+    def test_command_line_modes_and_asset_matches(self):
+        script = ROOT / "bridge/rc_bridge.py"
+        for arg, expected in (("--version", rc.VERSION), ("--self-test", "self-test: OK")):
+            result = subprocess.run([sys.executable, str(script), arg], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn(expected, result.stdout)
+        self.assertIn("- ../bridge/rc_bridge.py", (ROOT / "app/pubspec.yaml").read_text())
+
+    def test_restart_command_identity_is_strict(self):
+        script = "/home/user/.local/share/remote-cli/bridge/rc_bridge.py"
+        self.assertTrue(rc.is_bridge_command("python3 " + script + " --port 4097", script, 4097))
+        self.assertTrue(rc.is_bridge_command("/usr/bin/python3.9 " + script, script, 4097))
+        for command in ("python3 other.py --port 4097", "sh -c 'python3 " + script + " --port 4097'",
+                        "python3 " + script + " --port 4096", "python3 -c 'print(1)' " + script,
+                        "node " + script + " --port 4097", "python3 " + script + " --self-test"):
+            self.assertFalse(rc.is_bridge_command(command, script, 4097))
+
+    def test_fixture_contains_no_personal_paths_or_credentials(self):
+        for path in (ROOT / "bridge/tests/fixtures").glob("*.jsonl"):
+            text = path.read_text()
+            self.assertNotIn("/Users/", text)
+            self.assertNotIn("nguyenduc", text)
+            self.assertNotIn("sk-ant-", text)
+            self.assertNotIn("accessToken", text)
+
+    def test_restart_refuses_foreign_or_reused_pid_before_any_signal(self):
+        with mock.patch.object(rc, "listener_pids", return_value=[123]), mock.patch.object(rc.subprocess, "run") as probe, mock.patch.object(rc.os, "kill") as kill:
+            probe.return_value = subprocess.CompletedProcess([], 0, "python3 other.py --port 4097\n", "")
+            self.assertEqual(rc.manage_listener(4097, True), 73)
+            kill.assert_not_called()
+            valid = "python3 " + str(Path(rc.__file__).absolute()) + " --port 4097"
+            probe.side_effect = [subprocess.CompletedProcess([], 0, valid, ""),
+                                 subprocess.CompletedProcess([], 0, "python3 other.py", "")]
+            self.assertEqual(rc.manage_listener(4097, True), 73)
+            kill.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

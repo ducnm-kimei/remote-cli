@@ -1,0 +1,154 @@
+Map<String, dynamic> bridgeObject(Object? value) {
+  if (value is Map<String, dynamic>) return value;
+  throw const FormatException('Phản hồi rc-bridge không hợp lệ.');
+}
+
+List<T> bridgeList<T>(Object? value, T Function(Map<String, dynamic>) parse) {
+  if (value is! List) {
+    throw const FormatException('Danh sách rc-bridge không hợp lệ.');
+  }
+  return value.map((row) => parse(bridgeObject(row))).toList();
+}
+
+enum BridgeSessionStatus { idle, busy, error }
+
+enum BridgePartType { text, reasoning, tool }
+
+enum BridgePermissionDecision { once, always, reject }
+
+class BridgeBackendInfo {
+  BridgeBackendInfo.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      installed = json['installed'] as bool,
+      version = json['version'] as String?,
+      loggedIn = json['loggedIn'] as bool?,
+      binary = json['binary'] as String?;
+
+  final String id;
+  final bool installed;
+  final String? version;
+  final bool? loggedIn;
+  final String? binary;
+}
+
+class BridgeInfo {
+  BridgeInfo.fromJson(Map<String, dynamic> json)
+    : version = json['version'] as String,
+      pid = json['pid'] as int,
+      backends = bridgeList(json['backends'], BridgeBackendInfo.fromJson);
+
+  final String version;
+  final int pid;
+  final List<BridgeBackendInfo> backends;
+}
+
+class BridgeSession {
+  BridgeSession.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      backend = json['backend'] as String,
+      title = json['title'] as String,
+      directory = json['directory'] as String,
+      createdAt = DateTime.parse(json['createdAt'] as String),
+      updatedAt = DateTime.parse(json['updatedAt'] as String),
+      status = BridgeSessionStatus.values.byName(json['status'] as String),
+      model = json['model'] as String?;
+
+  final String id;
+  final String backend;
+  final String title;
+  final String directory;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+  final BridgeSessionStatus status;
+  final String? model;
+}
+
+class BridgePart {
+  BridgePart.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      type = BridgePartType.values.byName(json['type'] as String),
+      text = json['text'] as String?,
+      tool = json['tool'] as String?,
+      input = json['input'],
+      output = json['output'],
+      status = json['status'] as String?;
+
+  final String id;
+  final BridgePartType type;
+  final String? text;
+  final String? tool;
+  final Object? input;
+  final Object? output;
+  final String? status;
+}
+
+class BridgeMessage {
+  BridgeMessage.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      role = json['role'] as String,
+      createdAt = DateTime.parse(json['createdAt'] as String),
+      parts = bridgeList(json['parts'], BridgePart.fromJson);
+
+  final String id;
+  final String role;
+  final DateTime createdAt;
+  final List<BridgePart> parts;
+}
+
+class BridgePermission {
+  BridgePermission.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      backend = json['backend'] as String,
+      sessionId = json['sessionId'] as String,
+      tool = json['tool'] as String,
+      input = bridgeObject(json['input']),
+      toolUseId = json['toolUseId'] as String?,
+      createdAt = DateTime.parse(json['createdAt'] as String);
+
+  final String id;
+  final String backend;
+  final String sessionId;
+  final String tool;
+  final Map<String, dynamic> input;
+  final String? toolUseId;
+  final DateTime createdAt;
+}
+
+class BridgePromptReceipt {
+  BridgePromptReceipt.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      accepted = json['accepted'] as bool,
+      duplicate = json['duplicate'] as bool;
+
+  final String id;
+  final bool accepted;
+  final bool duplicate;
+}
+
+class BridgeEvent {
+  BridgeEvent.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      type = json['type'] as String,
+      backend = json['backend'] as String,
+      sessionId = json['sessionId'] as String,
+      at = DateTime.parse(json['at'] as String),
+      data = bridgeObject(json['data']);
+
+  final String id;
+  final String type;
+  final String backend;
+  final String sessionId;
+  final DateTime at;
+  final Map<String, dynamic> data;
+}
+
+class RcBridgeException implements Exception {
+  const RcBridgeException(this.code, this.message, {this.status});
+
+  final String code;
+  final String message;
+  final int? status;
+
+  @override
+  String toString() => 'RcBridgeException($code): $message';
+}
