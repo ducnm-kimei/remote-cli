@@ -58,7 +58,7 @@ class MessageView extends StatelessWidget {
     final parts = message.parts.where(
       (part) => switch (part.type) {
         'text' => part.text.isNotEmpty && !part.partialFields.contains('text'),
-        'tool' || 'retry' => true,
+        'tool' || 'retry' || 'file' => true,
         _ => false,
       },
     );
@@ -90,6 +90,7 @@ class MessageView extends StatelessWidget {
                     )
                   : ChatMarkdown(text: part.text),
             'tool' => ToolCard(key: ValueKey(part.id), part: part),
+            'file' => _ImageAttachmentView(part: part),
             'retry' => Text(
               'Đang thử lại… ${opencodeError(part.data['error']) ?? ''}',
             ),
@@ -126,9 +127,11 @@ class MessageView extends StatelessWidget {
                     ],
                   )
                 : Text(
-                    message.delivery == MessageDelivery.sending
-                        ? 'Đang gửi…'
-                        : 'Đã gửi',
+                    switch (message.delivery) {
+                      MessageDelivery.sending => 'Đang gửi…',
+                      MessageDelivery.uploading => 'Đang tải ảnh lên…',
+                      _ => 'Đã gửi',
+                    },
                     style: TextStyle(fontSize: 12, color: bubbleText),
                   ),
           ),
@@ -173,6 +176,31 @@ class MessageView extends StatelessWidget {
           : content,
     );
   }
+}
+
+class _ImageAttachmentView extends StatelessWidget {
+  const _ImageAttachmentView({required this.part});
+  final ChatPart part;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 5),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.image_outlined, size: 17),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(
+            jsonString(part.data['filename']) ?? 'Ảnh đính kèm',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 14),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class ErrorBox extends StatelessWidget {

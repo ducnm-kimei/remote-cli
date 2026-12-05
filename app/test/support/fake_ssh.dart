@@ -109,13 +109,17 @@ class FakeSshConnection
 
 class FakeRemoteSftp implements RemoteSftp {
   final files = <String, String>{};
+  final binaryFiles = <String, List<int>>{};
+  final byteWrites = <String>[];
   final modes = <String, int>{};
   final directories = <String>{};
   bool closed = false;
 
   @override
   Future<bool> exists(String path) async =>
-      files.containsKey(path) || directories.contains(path);
+      files.containsKey(path) ||
+      binaryFiles.containsKey(path) ||
+      directories.contains(path);
 
   @override
   Future<String> readText(String path) async {
@@ -131,6 +135,13 @@ class FakeRemoteSftp implements RemoteSftp {
   }
 
   @override
+  Future<void> writeBytes(String path, List<int> value, {int mode = 0x180}) async {
+    byteWrites.add(path);
+    binaryFiles[path] = List.of(value);
+    modes[path] = mode;
+  }
+
+  @override
   Future<void> createDirectory(String path, {bool recursive = true}) async {
     directories.add(path);
   }
@@ -138,8 +149,12 @@ class FakeRemoteSftp implements RemoteSftp {
   @override
   Future<void> rename(String oldPath, String newPath) async {
     final value = files.remove(oldPath);
-    if (value == null) throw StateError('Missing fake rename source.');
-    files[newPath] = value;
+    final bytes = binaryFiles.remove(oldPath);
+    if (value == null && bytes == null) {
+      throw StateError('Missing fake rename source.');
+    }
+    if (value != null) files[newPath] = value;
+    if (bytes != null) binaryFiles[newPath] = bytes;
     final mode = modes.remove(oldPath);
     if (mode != null) modes[newPath] = mode;
   }
@@ -147,6 +162,7 @@ class FakeRemoteSftp implements RemoteSftp {
   @override
   Future<void> delete(String path) async {
     files.remove(path);
+    binaryFiles.remove(path);
     modes.remove(path);
   }
 

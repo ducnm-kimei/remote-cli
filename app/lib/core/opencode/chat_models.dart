@@ -1,5 +1,63 @@
 import 'models.dart';
 
+const maxChatImageCount = 5;
+const maxChatImageBytes = 10 * 1024 * 1024;
+const maxChatImageTotalBytes = 30 * 1024 * 1024;
+
+class ChatImageAttachment {
+  const ChatImageAttachment({
+    required this.localPath,
+    required this.filename,
+    required this.mimeType,
+    required this.sizeBytes,
+    this.remotePath,
+  });
+
+  final String localPath;
+  final String filename;
+  final String mimeType;
+  final int sizeBytes;
+  final String? remotePath;
+
+  bool get uploaded => remotePath != null;
+
+  ChatImageAttachment copyWith({String? remotePath}) => ChatImageAttachment(
+    localPath: localPath,
+    filename: filename,
+    mimeType: mimeType,
+    sizeBytes: sizeBytes,
+    remotePath: remotePath ?? this.remotePath,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'localPath': localPath,
+    'filename': filename,
+    'mimeType': mimeType,
+    'sizeBytes': sizeBytes,
+    'remotePath': ?remotePath,
+  };
+
+  factory ChatImageAttachment.fromJson(Map<String, dynamic> json) =>
+      ChatImageAttachment(
+        localPath: json['localPath'] as String,
+        filename: json['filename'] as String,
+        mimeType: json['mimeType'] as String,
+        sizeBytes: json['sizeBytes'] as int? ?? 0,
+        remotePath: json['remotePath'] as String?,
+      );
+
+  Map<String, dynamic> toPromptPart() {
+    final path = remotePath;
+    if (path == null) throw StateError('Ảnh chưa được tải lên server.');
+    return {
+      'type': 'file',
+      'mime': mimeType,
+      'url': Uri.file(path).toString(),
+      'filename': filename,
+    };
+  }
+}
+
 List<Map<String, dynamic>> jsonObjects(Object? value) =>
     value is List ? value.whereType<Map>().map(jsonObject).toList() : const [];
 
@@ -182,7 +240,7 @@ class ChatPart {
   );
 }
 
-enum MessageDelivery { confirmed, sending, accepted, failed, uncertain }
+enum MessageDelivery { confirmed, sending, uploading, accepted, failed, uncertain }
 
 class ChatMessage {
   ChatMessage({

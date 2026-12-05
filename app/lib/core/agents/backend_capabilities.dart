@@ -12,9 +12,10 @@ class BackendCapabilities {
     this.handoff = false,
     this.rename = false,
     this.delete = false,
+    this.imageInput = false,
   });
 
-  const BackendCapabilities.opencode()
+  const BackendCapabilities.opencode({this.imageInput = true})
     : sessions = true,
       history = true,
       prompt = true,
@@ -39,11 +40,13 @@ class BackendCapabilities {
       interrupt: supported('interrupt'),
       permissions: supported('permissions'),
       models: supported('models'),
+      imageInput: false,
     );
   }
 
   final bool sessions, history, prompt, interrupt, permissions, models;
   final bool agents, handoff, rename, delete;
+  final bool imageInput;
 }
 
 AgentBackendId backendForSession(String id) {

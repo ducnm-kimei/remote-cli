@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:image_picker/image_picker.dart' show XFile;
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/agents/cli_logo.dart';
@@ -31,6 +33,7 @@ import '../handoff/handoff_transcript.dart';
 import '../handoff/handoff_widgets.dart';
 import '../progress/progress_widgets.dart';
 import 'chat_controller.dart';
+import 'chat_image_picker.dart';
 import 'agent_timeline.dart';
 import 'chat_controls.dart';
 import 'chat_state.dart';
@@ -61,6 +64,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   Timer? _clock;
   bool _atBottom = true;
   bool _newMessages = false;
+  bool _pickingImage = false;
   ChatKey get _key => (serverId: widget.serverId, sessionId: widget.lane.id);
   ChatController get _controller =>
       ref.read(chatControllerProvider(_key).notifier);
@@ -143,14 +147,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   Future<void> _send() async {
     final text = _text.text;
-    if (text.trim().isEmpty) return;
+    final attachments = ref.read(chatPreferencesProvider(_key)).attachments;
+    if (text.trim().isEmpty && attachments.isEmpty) return;
     final priorIds = ref
         .read(chatControllerProvider(_key))
         .messages
         .map((message) => message.info.id)
         .toSet();
     _text.clear();
-    final sending = _controller.send(text);
+    final sending = _controller.send(text, attachments: attachments);
     _atBottom = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _bottom();
@@ -179,6 +184,100 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ),
       );
     }
+  }
+
+  Future<void> _pickImages() async {
+    final source = await showCupertinoModalPopup<_ImagePickSource>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Đính kèm ảnh'),
+        actions: [
+          CupertinoActionSheetAction(
+            onPressed: () => Navigator.pop(context, _ImagePickSource.gallery),
+            child: const Text('Chọn từ thư viện ảnh'),
+          ),
+          CupertinoActionSheetAction(
+            onPressed: () => Navigator.pop(context, _ImagePickSource.camera),
+            child: const Text('Chụp ảnh'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+    setState(() => _pickingImage = true);
+    try {
+      final picker = ref.read(chatImagePickerProvider);
+      final picked = source == _ImagePickSource.gallery
+          ? await picker.pickGallery()
+          : await _cameraImage(picker);
+      if (!mounted || picked.isEmpty) return;
+      final existing = ref.read(chatPreferencesProvider(_key)).attachments;
+      if (existing.length + picked.length > maxChatImageCount) {
+        _showImageError('Có thể gửi tối đa $maxChatImageCount ảnh mỗi tin.');
+        return;
+      }
+      final additions = <ChatImageAttachment>[];
+      for (final image in picked) {
+        final size = await image.length();
+        final filename = imageFileName(image);
+        final mime = imageMimeType(filename);
+        if (mime == null) {
+          _showImageError('Định dạng ảnh chưa hỗ trợ. Hãy chọn JPEG, PNG, WebP hoặc GIF.');
+          return;
+        }
+        if (size <= 0 || size > maxChatImageBytes) {
+          _showImageError('Mỗi ảnh phải có dung lượng tối đa 10 MB.');
+          return;
+        }
+        additions.add(
+          ChatImageAttachment(
+            localPath: image.path,
+            filename: filename,
+            mimeType: mime,
+            sizeBytes: size,
+          ),
+        );
+      }
+      final total = [
+        ...existing.map((image) => image.sizeBytes),
+        ...additions.map((image) => image.sizeBytes),
+      ].fold<int>(0, (sum, size) => sum + size);
+      if (total > maxChatImageTotalBytes) {
+        _showImageError('Tổng dung lượng ảnh trong một tin tối đa 30 MB.');
+        return;
+      }
+      ref.read(chatPreferencesProvider(_key).notifier).attachments([
+        ...existing,
+        ...additions,
+      ]);
+      setState(() {});
+    } catch (_) {
+      if (mounted) _showImageError('Không mở được ảnh. Hãy thử lại.');
+    } finally {
+      if (mounted) setState(() => _pickingImage = false);
+    }
+  }
+
+  void _showImageError(String message) => ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(message)));
+
+  Future<List<XFile>> _cameraImage(ChatImagePicker picker) async {
+    final image = await picker.pickCamera();
+    return image == null ? const [] : [image];
+  }
+
+  void _removeImage(ChatImageAttachment attachment) {
+    final preferences = ref.read(chatPreferencesProvider(_key));
+    ref.read(chatPreferencesProvider(_key).notifier).attachments([
+      for (final image in preferences.attachments)
+        if (!identical(image, attachment)) image,
+    ]);
+    setState(() {});
   }
 
   bool _needsUpgrade(String? version) {
@@ -969,18 +1068,91 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             ),
                           ),
                         ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.end,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            ChatComposerButton(
-                              label: 'Thêm nội dung',
-                              icon: Icons.add_rounded,
-                              onPressed: transferring || outgoing != null
-                                  ? null
-                                  : _addText,
-                            ),
-                            Expanded(
-                              child: TextField(
+                            if (preferences.attachments.isNotEmpty)
+                              SizedBox(
+                                height: 76,
+                                child: ListView.separated(
+                                  key: const ValueKey('chat-image-previews'),
+                                  scrollDirection: Axis.horizontal,
+                                  itemCount: preferences.attachments.length,
+                                  separatorBuilder: (_, _) =>
+                                      const SizedBox(width: 8),
+                                  itemBuilder: (context, index) {
+                                    final image = preferences.attachments[index];
+                                    return SizedBox(
+                                      width: 68,
+                                      child: Stack(
+                                        children: [
+                                          Positioned.fill(
+                                            child: ClipRRect(
+                                              borderRadius: BorderRadius.circular(9),
+                                              child: Image.file(
+                                                File(image.localPath),
+                                                fit: BoxFit.cover,
+                                                errorBuilder: (_, _, _) =>
+                                                    Container(
+                                                      color: IosColors.resolve(
+                                                        IosColors.groupedBackground,
+                                                        context,
+                                                      ),
+                                                      alignment: Alignment.center,
+                                                      child: const Icon(
+                                                        Icons.image_outlined,
+                                                      ),
+                                                    ),
+                                              ),
+                                            ),
+                                          ),
+                                          Positioned(
+                                            top: 0,
+                                            right: 0,
+                                            child: CupertinoButton(
+                                              key: ValueKey('remove-image-$index'),
+                                              padding: EdgeInsets.zero,
+                                              minimumSize: const Size(30, 30),
+                                              onPressed: () => _removeImage(image),
+                                              child: const Icon(
+                                                Icons.cancel,
+                                                size: 21,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                ChatComposerButton(
+                                  label: 'Thêm nội dung',
+                                  icon: Icons.add_rounded,
+                                  onPressed: transferring || outgoing != null
+                                      ? null
+                                      : _addText,
+                                ),
+                                ChatComposerButton(
+                                  key: const ValueKey('chat-attach-image'),
+                                  label: capabilities.imageInput
+                                      ? 'Đính kèm ảnh'
+                                      : 'Backend này chưa hỗ trợ nhận ảnh',
+                                  icon: Icons.image_outlined,
+                                  busy: _pickingImage,
+                                  onPressed: !capabilities.imageInput ||
+                                          transferring ||
+                                          outgoing != null ||
+                                          _pickingImage
+                                      ? null
+                                      : _pickImages,
+                                ),
+                                Expanded(
+                                  child: TextField(
                                 key: const ValueKey('chat-input'),
                                 focusNode: _inputFocus,
                                 controller: _text,
@@ -1037,13 +1209,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       .draft(value);
                                   setState(() {});
                                 },
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            if (capabilities.handoff &&
-                                state.busy &&
-                                _text.text.trim().isNotEmpty)
-                              ChatComposerButton(
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                if (capabilities.handoff &&
+                                    state.busy &&
+                                    (_text.text.trim().isNotEmpty ||
+                                        preferences.attachments.isNotEmpty))
+                                  ChatComposerButton(
                                 key: const ValueKey('chat-send-busy'),
                                 label: 'Gửi tin nhắn',
                                 primary: true,
@@ -1051,9 +1224,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     ? _send
                                     : null,
                                 icon: Icons.arrow_upward_rounded,
-                              ),
-                            if (state.busy && capabilities.interrupt)
-                              ChatComposerButton(
+                                  ),
+                                if (state.busy && capabilities.interrupt)
+                                  ChatComposerButton(
                                 key: const ValueKey('chat-stop'),
                                 onPressed: !state.connected || state.stopping
                                     ? null
@@ -1062,22 +1235,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 busy: state.stopping,
                                 icon: Icons.stop_rounded,
                                 label: 'Dừng agent',
-                              )
-                            else
-                              ChatComposerButton(
+                                  )
+                                else
+                                  ChatComposerButton(
                                 key: const ValueKey('chat-send'),
                                 onPressed:
                                     capabilities.prompt &&
                                         !state.busy &&
                                         !transferring &&
                                         outgoing == null &&
-                                        _text.text.trim().isNotEmpty
+                                        (_text.text.trim().isNotEmpty ||
+                                            preferences.attachments.isNotEmpty)
                                     ? _send
                                     : null,
                                 primary: true,
                                 icon: Icons.arrow_upward_rounded,
                                 label: 'Gửi tin nhắn',
-                              ),
+                                  ),
+                              ],
+                            ),
                           ],
                         ),
                       ),
@@ -1092,6 +1268,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 }
+
+enum _ImagePickSource { gallery, camera }
 
 class _ChatUpgradeBanner extends StatelessWidget {
   const _ChatUpgradeBanner({

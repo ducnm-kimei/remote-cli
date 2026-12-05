@@ -142,6 +142,31 @@ class MultiAgentClient extends OpencodeClient {
     tools: tools,
     noReply: noReply,
   );
+
+  @override
+  Future<void> promptWithAttachments(
+    String sessionId, {
+    required String directory,
+    required String text,
+    List<ChatImageAttachment> attachments = const [],
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) => forSession(sessionId).promptWithAttachments(
+    sessionId,
+    directory: directory,
+    text: text,
+    attachments: attachments,
+    messageId: messageId,
+    model: model,
+    agent: agent,
+    system: system,
+    tools: tools,
+    noReply: noReply,
+  );
   @override
   Future<void> abort(String sessionId, {required String directory}) =>
       forSession(sessionId).abort(sessionId, directory: directory);
@@ -227,7 +252,10 @@ OpencodeClient? sessionClient(OpencodeClient? client, String id) {
 BackendCapabilities capabilitiesFor(OpencodeClient? client, String id) {
   final backend = backendForSession(id);
   if (backend == AgentBackendId.opencode) {
-    return const BackendCapabilities.opencode();
+    final selected = client is MultiAgentClient ? client.opencode : client;
+    return BackendCapabilities.opencode(
+      imageInput: selected?.supportsImageInput ?? true,
+    );
   }
   final selected = client is MultiAgentClient
       ? client.backends[backend]

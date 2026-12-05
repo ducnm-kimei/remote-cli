@@ -180,6 +180,33 @@ class FakeChatClient extends FakeLaneClient {
     if (failPrompt) throw StateError('Offline');
   }
 
+  @override
+  Future<void> promptWithAttachments(
+    String sessionId, {
+    required String directory,
+    required String text,
+    List<ChatImageAttachment> attachments = const [],
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) async {
+    await promptAsync(
+      sessionId,
+      directory: directory,
+      text: text,
+      messageId: messageId,
+      model: model,
+      agent: agent,
+      system: system,
+      tools: tools,
+      noReply: noReply,
+    );
+    if (attachments.isNotEmpty) prompts.last['attachments'] = attachments;
+  }
+
   Future<void> _reply(Map<String, dynamic> body) async {
     replies.add(body);
     if (replyGate != null) await replyGate!.future;

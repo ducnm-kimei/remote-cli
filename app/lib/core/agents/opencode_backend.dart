@@ -112,6 +112,31 @@ class OpencodeSessionClient implements AgentSessionClient {
     model: model,
     agent: agent,
   );
+
+  @override
+  Future<void> promptWithAttachments(
+    String id, {
+    required String directory,
+    required String text,
+    List<ChatImageAttachment> attachments = const [],
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) => client.promptWithAttachments(
+    id,
+    directory: directory,
+    text: text,
+    attachments: attachments,
+    messageId: messageId,
+    model: model,
+    agent: agent,
+    system: system,
+    tools: tools,
+    noReply: noReply,
+  );
   @override
   Future<void> abort(String id, {required String directory}) =>
       client.abort(id, directory: directory);

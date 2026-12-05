@@ -72,6 +72,7 @@ void main() {
         expect(app.permissions, isTrue);
         expect(app.history, isTrue);
         expect(app.models, backend.id == 'claude');
+        expect(app.imageInput, isFalse);
         expect([
           app.agents,
           app.handoff,
@@ -105,6 +106,7 @@ void main() {
     expect(app.interrupt, isTrue);
     expect(app.permissions, isFalse);
     expect(app.models, isFalse);
+    expect(app.imageInput, isFalse);
   });
 
   test(

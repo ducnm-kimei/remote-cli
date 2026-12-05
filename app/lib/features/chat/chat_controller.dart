@@ -18,10 +18,16 @@ import 'chat_reducer.dart';
 import 'chat_state.dart';
 
 class ChatPreferences {
-  const ChatPreferences({this.draft = '', this.model, this.agent});
+  const ChatPreferences({
+    this.draft = '',
+    this.model,
+    this.agent,
+    this.attachments = const [],
+  });
   final String draft;
   final ChatModel? model;
   final String? agent;
+  final List<ChatImageAttachment> attachments;
 }
 
 final chatPreferencesProvider =
@@ -40,7 +46,18 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
     draft: value,
     model: state.model,
     agent: state.agent,
+    attachments: state.attachments,
   );
+  void attachments(List<ChatImageAttachment> value) => state = ChatPreferences(
+    draft: state.draft,
+    model: state.model,
+    agent: state.agent,
+    attachments: value,
+  );
+  void clearSentAttachments(List<ChatImageAttachment> sent) => attachments([
+    for (final attachment in state.attachments)
+      if (!sent.contains(attachment)) attachment,
+  ]);
   void clearSentDraft(String sentDraft) {
     if (ref.mounted && state.draft == sentDraft) draft('');
   }
@@ -49,11 +66,13 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
     draft: state.draft,
     model: value,
     agent: state.agent,
+    attachments: state.attachments,
   );
   void agent(String value) => state = ChatPreferences(
     draft: state.draft,
     model: state.model,
     agent: value,
+    attachments: state.attachments,
   );
 }
 
@@ -793,8 +812,14 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
-  Future<bool> send(String text) {
-    if (text.trim().isEmpty || _directory.isEmpty) return Future.value(false);
+  Future<bool> send(
+    String text, {
+    List<ChatImageAttachment> attachments = const [],
+    void Function()? onPersisted,
+  }) {
+    if ((text.trim().isEmpty && attachments.isEmpty) || _directory.isEmpty) {
+      return Future.value(false);
+    }
     final preferences = ref.read(chatPreferencesProvider(key));
     final drafts = ref.read(chatPreferencesProvider(key).notifier);
     final outbox = ref.read(outboxControllerProvider(key.serverId).notifier);
@@ -804,9 +829,14 @@ class ChatController extends Notifier<ChatState> {
       sessionId: key.sessionId,
       directory: _directory,
       text: text,
+      attachments: attachments,
       model: preferences.model ?? state.lastModel ?? state.options.defaultModel,
       agent: preferences.agent ?? state.lastAgent ?? state.options.defaultAgent,
-      onPersisted: () => drafts.clearSentDraft(preferences.draft),
+      onPersisted: () {
+        drafts.clearSentDraft(preferences.draft);
+        drafts.clearSentAttachments(attachments);
+        onPersisted?.call();
+      },
     );
     return queued.then(outbox.deliver).catchError((Object _) => false);
   }

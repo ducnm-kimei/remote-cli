@@ -25,6 +25,8 @@ class OpencodeV2Client extends OpencodeClient {
   bool get supportsProviderLogin => false;
   @override
   bool get supportsDefaultModelUpdate => false;
+  @override
+  bool get supportsImageInput => false;
 
   @override
   OpencodeProtocol get protocol => OpencodeProtocol.v2;
@@ -281,7 +283,11 @@ class OpencodeV2Client extends OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
+    List<ChatImageAttachment> attachments = const [],
   }) async {
+    if (attachments.isNotEmpty) {
+      throw UnsupportedError('opencode v2 chưa hỗ trợ nhận ảnh.');
+    }
     // Allocate once, before any request, so every prompt has an app-owned ID.
     final id = messageId ?? newMessageId();
     if (agent != null) await switchAgent(sessionId, agent);
