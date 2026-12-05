@@ -167,6 +167,34 @@ void main() {
     },
   );
 
+  test(
+    'JSON bodies provide the UTF8 Content-Length required by rc-bridge',
+    () async {
+      const text = 'Trả lời pong 🙂';
+      final expected = {'id': 'stable-id', 'text': text};
+      server.listen((request) async {
+        expect(request.headers.chunkedTransferEncoding, isFalse);
+        final length = request.contentLength;
+        expect(length, utf8.encode(jsonEncode(expected)).length);
+        final raw = await request.fold<List<int>>(
+          [],
+          (bytes, chunk) => bytes..addAll(chunk),
+        );
+        expect(raw, hasLength(length));
+        expect(jsonDecode(utf8.decode(raw)), expected);
+        respond(request, {
+          'id': 'stable-id',
+          'accepted': true,
+          'duplicate': false,
+        }, status: 202);
+      });
+      expect(
+        (await client.prompt('s1', id: 'stable-id', text: text)).accepted,
+        isTrue,
+      );
+    },
+  );
+
   test('structured errors include auth status and code', () async {
     server.listen(
       (request) => respond(request, {

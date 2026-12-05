@@ -42,7 +42,11 @@ final laneClientProvider = Provider.family<OpencodeClient?, String>((
   );
   final bridge = ref.watch(bridgeBackendsProvider(serverId)).asData?.value;
   if (bridge == null || bridge.clients.isEmpty) return client;
-  return MultiAgentClient(opencode: client, backends: bridge.clients, bridge: bridge.connection.client);
+  return MultiAgentClient(
+    opencode: client,
+    backends: bridge.clients,
+    bridge: bridge.connection.client,
+  );
 });
 
 final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
@@ -178,11 +182,16 @@ class LanesController extends Notifier<LaneState> {
         _events.add(OpencodeEvent(type: 'reconnecting', properties: const {}));
         ref.read(connectionManagerProvider.notifier).reportSseFailure(serverId);
       }
+
       client.bridge.onTransportFailure = disconnected;
       client.bridge.onReconnect = () {
         if (!_current(generation)) return;
         _events.add(OpencodeEvent(type: 'reconnected', properties: const {}));
-        if (_refreshing != null) { _refreshAgain = true; } else { unawaited(refresh()); }
+        if (_refreshing != null) {
+          _refreshAgain = true;
+        } else {
+          unawaited(refresh());
+        }
       };
       client.bridge.onConnected = client.bridge.onReconnect;
       _bridgeSubscription = client.events.listen((event) {
@@ -511,13 +520,19 @@ class LanesController extends Notifier<LaneState> {
     return snapshot;
   }
 
-  Future<OpencodeSession> createLane(String directory, {String? title, AgentBackendId backend = AgentBackendId.opencode}) async {
+  Future<OpencodeSession> createLane(
+    String directory, {
+    String? title,
+    AgentBackendId backend = AgentBackendId.opencode,
+  }) async {
     final client = _client;
     final generation = _generation;
     if (client == null) throw StateError('Server chưa sẵn sàng.');
     OpencodeSession session;
     try {
-      final selected = client is MultiAgentClient ? client.forBackend(backend) : client;
+      final selected = client is MultiAgentClient
+          ? client.forBackend(backend)
+          : client;
       if (backend != AgentBackendId.opencode && client is! MultiAgentClient) {
         throw StateError('CLI chưa sẵn sàng.');
       }

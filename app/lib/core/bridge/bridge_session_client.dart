@@ -22,7 +22,8 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final _parts = <String, Map<String, dynamic>>{};
   final _seen = <String>{};
   String scoped(String id) => backendSessionId(backend, id);
-  String local(String id) => id.startsWith('${backend.name}:') ? bridgeLocalId(id) : id;
+  String local(String id) =>
+      id.startsWith('${backend.name}:') ? bridgeLocalId(id) : id;
 
   @override
   bool get supportsTodos => false;
@@ -34,8 +35,11 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   OpencodeSession normalizeSession(BridgeSession session) {
     _sessions[session.id] = session;
     return OpencodeSession(
-      id: scoped(session.id), backend: backend, directory: session.directory,
-      projectId: 'bridge:${session.directory}', title: session.title,
+      id: scoped(session.id),
+      backend: backend,
+      directory: session.directory,
+      projectId: 'bridge:${session.directory}',
+      title: session.title,
       updatedAt: session.updatedAt,
     );
   }
@@ -44,77 +48,153 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   Future<List<OpencodeSession>> sessions(String directory) async => [
     if (capabilities.sessions)
       for (final session in await bridge.sessions(backend: backend.name))
-        if (directory.isEmpty || directory == session.directory) normalizeSession(session),
+        if (directory.isEmpty || directory == session.directory)
+          normalizeSession(session),
   ];
 
   @override
-  Future<OpencodeSession> createSession(String directory, {String? title, bool askToolPermission = false}) async {
+  Future<OpencodeSession> createSession(
+    String directory, {
+    String? title,
+    bool askToolPermission = false,
+  }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ tạo chat.');
-    return normalizeSession(await bridge.createSession(backend: backend.name, directory: directory, title: title));
+    return normalizeSession(
+      await bridge.createSession(
+        backend: backend.name,
+        directory: directory,
+        title: title,
+      ),
+    );
   }
 
   @override
-  Future<Map<String, OpencodeSessionStatus>> sessionStatus({String? directory}) async {
+  Future<Map<String, OpencodeSessionStatus>> sessionStatus({
+    String? directory,
+  }) async {
     final sessions = await bridge.sessions(backend: backend.name);
     return {
       for (final session in sessions)
-        if (directory == null || directory.isEmpty || directory == session.directory)
+        if (directory == null ||
+            directory.isEmpty ||
+            directory == session.directory)
           scoped(session.id): OpencodeSessionStatus(type: session.status.name),
     };
   }
 
-  Map<String, dynamic> _part(BridgePart part, String sessionId, String messageId) => {
-    'id': part.id, 'messageID': messageId, 'sessionID': sessionId,
+  Map<String, dynamic> _part(
+    BridgePart part,
+    String sessionId,
+    String messageId,
+  ) => {
+    'id': part.id,
+    'messageID': messageId,
+    'sessionID': sessionId,
     'type': part.type.name,
     if (part.text != null) 'text': part.text,
     if (part.type == BridgePartType.tool) ...{
-      'tool': part.tool, 'callID': part.id,
+      'tool': part.tool,
+      'callID': part.id,
       'state': {
-        'status': part.status == 'started' ? 'running' : part.status ?? 'running',
-        'input': part.input, 'output': part.output is String ? part.output : jsonEncode(part.output),
+        'status': part.status == 'started'
+            ? 'running'
+            : part.status ?? 'running',
+        'input': part.input,
+        'output': part.output is String ? part.output : jsonEncode(part.output),
       },
     },
   };
 
-  Map<String, dynamic> _info(BridgeMessage message, String sessionId, {bool completed = false}) => {
-    'id': message.id, 'sessionID': sessionId, 'role': message.role,
+  Map<String, dynamic> _info(
+    BridgeMessage message,
+    String sessionId, {
+    bool completed = false,
+  }) => {
+    'id': message.id,
+    'sessionID': sessionId,
+    'role': message.role,
     'time': {
       'created': message.createdAt.millisecondsSinceEpoch,
-      if (completed && message.role == 'assistant') 'completed': message.createdAt.millisecondsSinceEpoch,
+      if (completed && message.role == 'assistant')
+        'completed': message.createdAt.millisecondsSinceEpoch,
     },
   };
 
-  ChatMessage normalizeMessage(BridgeMessage message, String sessionId, {bool history = false}) {
-    final info = _info(message, sessionId, completed: history && _sessions[local(sessionId)]?.status != BridgeSessionStatus.busy);
+  ChatMessage normalizeMessage(
+    BridgeMessage message,
+    String sessionId, {
+    bool history = false,
+  }) {
+    final info = _info(
+      message,
+      sessionId,
+      completed:
+          history &&
+          _sessions[local(sessionId)]?.status != BridgeSessionStatus.busy,
+    );
     _infos['$sessionId/${message.id}'] = info;
-    final parts = [for (final part in message.parts) _part(part, sessionId, message.id)];
-    for (final part in parts) { _parts.putIfAbsent('$sessionId/${message.id}/${part['id']}', () => part); }
+    final parts = [
+      for (final part in message.parts) _part(part, sessionId, message.id),
+    ];
+    for (final part in parts) {
+      _parts.putIfAbsent('$sessionId/${message.id}/${part['id']}', () => part);
+    }
     return ChatMessage.fromJson({'info': info, 'parts': parts});
   }
 
   @override
-  Future<List<ChatMessage>> messages(String sessionId, {required String directory, int? limit = 100}) async =>
-      (await messagePage(sessionId, directory: directory, limit: limit)).messages;
+  Future<List<ChatMessage>> messages(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+  }) async => (await messagePage(
+    sessionId,
+    directory: directory,
+    limit: limit,
+  )).messages;
 
   @override
-  Future<MessagePage> messagePage(String sessionId, {required String directory, int? limit = 100, String? before}) async {
-    if (!capabilities.history) return MessagePage(messages: const [], limit: null);
+  Future<MessagePage> messagePage(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+    String? before,
+  }) async {
+    if (!capabilities.history) {
+      return MessagePage(messages: const [], limit: null);
+    }
     final size = (limit ?? 100).clamp(1, 500);
-    final rows = await bridge.messages(local(sessionId), limit: size, before: before);
+    final rows = await bridge.messages(
+      local(sessionId),
+      limit: size,
+      before: before,
+    );
     return MessagePage(
-      messages: [for (final row in rows) normalizeMessage(row, sessionId, history: true)],
+      messages: [
+        for (final row in rows) normalizeMessage(row, sessionId, history: true),
+      ],
       nextCursor: rows.length == size ? rows.first.id : null,
       limit: null,
     );
   }
 
   @override
-  Future<ChatMessage> message(String sessionId, String messageId, {required String directory}) async {
+  Future<ChatMessage> message(
+    String sessionId,
+    String messageId, {
+    required String directory,
+  }) async {
     String? before;
     do {
-      final rows = await bridge.messages(local(sessionId), limit: 500, before: before);
+      final rows = await bridge.messages(
+        local(sessionId),
+        limit: 500,
+        before: before,
+      );
       for (final row in rows) {
-        if (row.id == messageId) return normalizeMessage(row, sessionId, history: true);
+        if (row.id == messageId) {
+          return normalizeMessage(row, sessionId, history: true);
+        }
       }
       if (rows.length < 500 || rows.first.id == before) break;
       before = rows.first.id;
@@ -123,19 +203,44 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   @override
-  Future<ChatOptions> chatOptions({required String directory}) async => ChatOptions(
-    models: [if (capabilities.models) for (final id in ['sonnet', 'haiku', 'opus']) ChatModel(providerId: backend.name, modelId: id, name: id)],
-  );
+  Future<ChatOptions> chatOptions({required String directory}) async =>
+      ChatOptions(
+        models: [
+          if (capabilities.models)
+            for (final id in ['sonnet', 'haiku', 'opus'])
+              ChatModel(providerId: backend.name, modelId: id, name: id),
+        ],
+      );
 
   @override
-  Future<void> promptAsync(String sessionId, {required String directory, required String text, String? messageId, ChatModel? model, String? agent, String? system, Map<String, bool>? tools, bool noReply = false}) async {
+  Future<void> promptAsync(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ gửi tin.');
     try {
-      await bridge.prompt(local(sessionId), id: messageId ?? newMessageId(), text: text,
-        model: capabilities.models && model?.providerId == backend.name ? model?.modelId : null);
+      await bridge.prompt(
+        local(sessionId),
+        id: messageId ?? newMessageId(),
+        text: text,
+        model: capabilities.models && model?.providerId == backend.name
+            ? model?.modelId
+            : null,
+      );
     } on RcBridgeException catch (error) {
       // Preserve the existing outbox's retryable HTTP classification.
-      throw OpencodeHttpException(error.status ?? 500, 'POST', '/sessions/{id}/prompt');
+      throw OpencodeHttpException(
+        error.status ?? 500,
+        'POST',
+        '/sessions/{id}/prompt',
+      );
     }
   }
 
@@ -146,31 +251,50 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   Map<String, dynamic> permissionData(BridgePermission request) => {
-    'id': scoped(request.id), 'sessionID': scoped(request.sessionId),
-    'permission': request.tool, 'patterns': [jsonEncode(request.input)],
+    'id': scoped(request.id),
+    'sessionID': scoped(request.sessionId),
+    'permission': request.tool,
+    'patterns': [jsonEncode(request.input)],
     'metadata': request.input,
   };
 
   @override
-  Future<List<PermissionRequest>> permissionRequests({required String directory}) async => [
+  Future<List<PermissionRequest>> permissionRequests({
+    required String directory,
+  }) async => [
     if (capabilities.permissions)
       for (final permission in await bridge.permissions())
-        if (permission.backend == backend.name) PermissionRequest.fromJson(permissionData(permission)),
+        if (permission.backend == backend.name)
+          PermissionRequest.fromJson(permissionData(permission)),
   ];
   @override
-  Future<List<PendingRequest>> pendingPermissions({String? directory}) async => [
-    if (capabilities.permissions)
-      for (final permission in await bridge.permissions())
-        if (permission.backend == backend.name) PendingRequest.fromJson(permissionData(permission)),
-  ];
+  Future<List<PendingRequest>> pendingPermissions({String? directory}) async =>
+      [
+        if (capabilities.permissions)
+          for (final permission in await bridge.permissions())
+            if (permission.backend == backend.name)
+              PendingRequest.fromJson(permissionData(permission)),
+      ];
   @override
-  Future<List<PendingRequest>> pendingQuestions({String? directory}) async => [];
+  Future<List<PendingRequest>> pendingQuestions({String? directory}) async =>
+      [];
   @override
-  Future<List<QuestionRequest>> questionRequests({required String directory}) async => [];
+  Future<List<QuestionRequest>> questionRequests({
+    required String directory,
+  }) async => [];
   @override
-  Future<void> replyPermission(String requestId, PermissionReply reply, {required String directory, String? message}) async {
+  Future<void> replyPermission(
+    String requestId,
+    PermissionReply reply, {
+    required String directory,
+    String? message,
+  }) async {
     if (!capabilities.permissions) throw StateError('CLI chưa hỗ trợ quyền.');
-    await bridge.replyPermission(local(requestId), BridgePermissionDecision.values.byName(reply.name), message: message);
+    await bridge.replyPermission(
+      local(requestId),
+      BridgePermissionDecision.values.byName(reply.name),
+      message: message,
+    );
   }
 
   Iterable<OpencodeEvent> normalizeEvent(BridgeEvent event) sync* {
@@ -178,46 +302,78 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     if (_seen.length > 2048) _seen.remove(_seen.first);
     final id = scoped(event.sessionId);
     final data = event.data;
-    OpencodeEvent normalized(String type, Map<String, dynamic> properties) => OpencodeEvent(
-      type: type, properties: {'sessionID': id, ...properties},
-      directory: _sessions[event.sessionId]?.directory, receivedAt: event.at,
-    );
+    OpencodeEvent normalized(String type, Map<String, dynamic> properties) =>
+        OpencodeEvent(
+          type: type,
+          properties: {'sessionID': id, ...properties},
+          directory: _sessions[event.sessionId]?.directory,
+          receivedAt: event.at,
+        );
     switch (event.type) {
       case 'session.created':
       case 'session.updated':
         final session = normalizeSession(BridgeSession.fromJson(data));
         yield normalized(event.type, {'info': session.toJson()});
       case 'session.status':
-        yield normalized('session.status', {'status': {'type': data['status']}});
+        yield normalized('session.status', {
+          'status': {'type': data['status']},
+        });
       case 'session.error':
         yield normalized('session.error', {'error': data});
       case 'message.created':
         final message = normalizeMessage(BridgeMessage.fromJson(data), id);
-        yield normalized('message.updated', {'info': _infos['$id/${message.info.id}']});
-        for (final part in message.parts) { yield normalized('message.part.updated', {'part': part.data}); }
+        yield normalized('message.updated', {
+          'info': _infos['$id/${message.info.id}'],
+        });
+        for (final part in message.parts) {
+          yield normalized('message.part.updated', {'part': part.data});
+        }
       case 'part.delta':
         final key = '$id/${data['messageId']}/${data['partId']}';
         final old = _parts[key];
         final part = <String, dynamic>{
-          'id': data['partId'], 'messageID': data['messageId'], 'sessionID': id,
-          'type': data['type'], 'text': '${old?['text'] ?? ''}${data['delta'] ?? ''}',
+          'id': data['partId'],
+          'messageID': data['messageId'],
+          'sessionID': id,
+          'type': data['type'],
+          'text': '${old?['text'] ?? ''}${data['delta'] ?? ''}',
         };
         _parts[key] = part;
         yield normalized('message.part.updated', {'part': part});
       case 'part.updated':
-        final part = _part(BridgePart.fromJson(bridgeObject(data['part'])), id, data['messageId'] as String);
+        final part = _part(
+          BridgePart.fromJson(bridgeObject(data['part'])),
+          id,
+          data['messageId'] as String,
+        );
         _parts['$id/${data['messageId']}/${part['id']}'] = part;
         yield normalized('message.part.updated', {'part': part});
       case 'message.completed':
         final key = '$id/${data['messageId']}';
-        final previous = _infos[key] ?? {'id': data['messageId'], 'sessionID': id, 'role': 'assistant'};
-        final info = <String, dynamic>{...previous, 'time': {...jsonObject(previous['time']), 'completed': event.at.millisecondsSinceEpoch}};
+        final previous =
+            _infos[key] ??
+            {'id': data['messageId'], 'sessionID': id, 'role': 'assistant'};
+        final info = <String, dynamic>{
+          ...previous,
+          'time': {
+            ...jsonObject(previous['time']),
+            'completed': event.at.millisecondsSinceEpoch,
+          },
+        };
         _infos[key] = info;
         yield normalized('message.updated', {'info': info});
       case 'permission.requested':
-        if (capabilities.permissions) yield normalized('permission.asked', permissionData(BridgePermission.fromJson(data)));
+        if (capabilities.permissions) {
+          yield normalized(
+            'permission.asked',
+            permissionData(BridgePermission.fromJson(data)),
+          );
+        }
       case 'permission.resolved':
-        yield normalized('permission.replied', {'requestID': scoped(data['id'] as String), 'reply': data['decision']});
+        yield normalized('permission.replied', {
+          'requestID': scoped(data['id'] as String),
+          'reply': data['decision'],
+        });
     }
   }
 }

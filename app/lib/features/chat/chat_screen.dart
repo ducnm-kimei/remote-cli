@@ -271,17 +271,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       builder: (context) => CupertinoActionSheet(
         title: const Text('Thao tác với chat'),
         actions: [
-          for (final entry
-              in const [
-                ('reload', 'Tải lại chat'),
-                ('install', 'Cài provider…'),
-                ('remove', 'Gỡ provider…'),
-                ('profiles', 'Hồ sơ provider'),
-              ].where(
-                (entry) =>
-                    entry.$1 == 'reload' ||
-                    _supportsProviderLogin,
-              ))
+          for (final entry in const [
+            ('reload', 'Tải lại chat'),
+            ('install', 'Cài provider…'),
+            ('remove', 'Gỡ provider…'),
+            ('profiles', 'Hồ sơ provider'),
+          ].where((entry) => entry.$1 == 'reload' || _supportsProviderLogin))
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(context, entry.$1),
               child: Text(entry.$2),
@@ -342,8 +337,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ref.read(chatPreferencesProvider(_key).notifier).draft(value);
   }
 
-  bool get _supportsProviderLogin => widget.lane.backend == AgentBackendId.opencode &&
-      (ref.read(laneClientProvider(widget.serverId))?.supportsProviderLogin ?? false);
+  bool get _supportsProviderLogin =>
+      widget.lane.backend == AgentBackendId.opencode &&
+      (ref.read(laneClientProvider(widget.serverId))?.supportsProviderLogin ??
+          false);
 
   Widget _timelineItem(
     AgentTimelineItem item,
@@ -422,7 +419,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
-    final capabilities = capabilitiesFor(ref.watch(laneClientProvider(widget.serverId)), widget.lane.id);
+    final capabilities = capabilitiesFor(
+      ref.watch(laneClientProvider(widget.serverId)),
+      widget.lane.id,
+    );
     final timeline = state.agentTimeline.items;
     final pendingIndicator =
         state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
@@ -587,75 +587,80 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    if (capabilities.models) Flexible(
-                      flex: 4,
-                      child: ChatControl(
-                        label: model?.name ?? model?.modelId ?? 'Model',
-                        tooltip: 'Chọn model',
-                        dropdown: true,
-                        onPressed: () => _chooseModel(state, model),
+                    if (capabilities.models)
+                      Flexible(
+                        flex: 4,
+                        child: ChatControl(
+                          label: model?.name ?? model?.modelId ?? 'Model',
+                          tooltip: 'Chọn model',
+                          dropdown: true,
+                          onPressed: () => _chooseModel(state, model),
+                        ),
                       ),
-                    ),
-                    if (capabilities.agents) Flexible(
-                      flex: 3,
-                      child: ChatControl(
-                        label: 'Agent: ${agent ?? 'mặc định'}',
-                        tooltip: 'Chọn agent',
-                        dropdown: true,
-                        onPressed: () => _chooseAgent(state, agent),
+                    if (capabilities.agents)
+                      Flexible(
+                        flex: 3,
+                        child: ChatControl(
+                          label: 'Agent: ${agent ?? 'mặc định'}',
+                          tooltip: 'Chọn agent',
+                          dropdown: true,
+                          onPressed: () => _chooseAgent(state, agent),
+                        ),
                       ),
-                    ),
-                    if (capabilities.handoff) Flexible(
-                      flex: 2,
-                      child: ChatContextControl(
-                        decision: decision,
-                        budget: handoffData?.settings.budget ?? 150000,
-                        onTap: () => showCupertinoDialog<void>(
-                          context: context,
-                          builder: (dialogContext) => CupertinoAlertDialog(
-                            title: const Text('Context của lane'),
-                            content: Text(
-                              '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
-                              'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo. Không ngắt agent đang chạy.',
+                    if (capabilities.handoff)
+                      Flexible(
+                        flex: 2,
+                        child: ChatContextControl(
+                          decision: decision,
+                          budget: handoffData?.settings.budget ?? 150000,
+                          onTap: () => showCupertinoDialog<void>(
+                            context: context,
+                            builder: (dialogContext) => CupertinoAlertDialog(
+                              title: const Text('Context của lane'),
+                              content: Text(
+                                '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
+                                'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo. Không ngắt agent đang chạy.',
+                              ),
+                              actions: [
+                                CupertinoDialogAction(
+                                  onPressed: () => Navigator.pop(dialogContext),
+                                  child: const Text('Đóng'),
+                                ),
+                                CupertinoDialogAction(
+                                  onPressed:
+                                      state.busy ||
+                                          transferring ||
+                                          outgoing != null ||
+                                          !state.connected
+                                      ? null
+                                      : () {
+                                          Navigator.pop(dialogContext);
+                                          unawaited(
+                                            _perform(() async {
+                                              await ref
+                                                  .read(
+                                                    handoffControllerProvider(
+                                                      widget.serverId,
+                                                    ).notifier,
+                                                  )
+                                                  .transfer(
+                                                    widget.lane.id,
+                                                    model: model,
+                                                    agent: agent,
+                                                    manual: true,
+                                                  );
+                                            }),
+                                          );
+                                        },
+                                  child: const Text(
+                                    'Tóm tắt & chuyển lane ngay',
+                                  ),
+                                ),
+                              ],
                             ),
-                            actions: [
-                              CupertinoDialogAction(
-                                onPressed: () => Navigator.pop(dialogContext),
-                                child: const Text('Đóng'),
-                              ),
-                              CupertinoDialogAction(
-                                onPressed:
-                                    state.busy ||
-                                        transferring ||
-                                        outgoing != null ||
-                                        !state.connected
-                                    ? null
-                                    : () {
-                                        Navigator.pop(dialogContext);
-                                        unawaited(
-                                          _perform(() async {
-                                            await ref
-                                                .read(
-                                                  handoffControllerProvider(
-                                                    widget.serverId,
-                                                  ).notifier,
-                                                )
-                                                .transfer(
-                                                  widget.lane.id,
-                                                  model: model,
-                                                  agent: agent,
-                                                  manual: true,
-                                                );
-                                          }),
-                                        );
-                                      },
-                                child: const Text('Tóm tắt & chuyển lane ngay'),
-                              ),
-                            ],
                           ),
                         ),
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -683,7 +688,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           padding: const EdgeInsets.all(8),
                           child: Text(error),
                         ),
-                      if (widget.lane.backend == AgentBackendId.opencode && _needsUpgrade(serverConnection.version))
+                      if (widget.lane.backend == AgentBackendId.opencode &&
+                          _needsUpgrade(serverConnection.version))
                         _ChatUpgradeBanner(
                           version: serverConnection.version!,
                           busy: serverConnection.operationBusy,
@@ -845,7 +851,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 !state.loading &&
                                 !state.thinking)
                               Center(
-                                child: Text('Nhắn ${widget.lane.backend.label} để bắt đầu.'),
+                                child: Text(
+                                  'Nhắn ${widget.lane.backend.label} để bắt đầu.',
+                                ),
                               ),
                             if (_newMessages)
                               Positioned(
@@ -889,12 +897,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 key: const ValueKey('chat-input'),
                                 focusNode: _inputFocus,
                                 controller: _text,
-                                enabled: capabilities.prompt && !transferring && outgoing == null,
+                                enabled:
+                                    capabilities.prompt &&
+                                    !transferring &&
+                                    outgoing == null,
                                 minLines: 1,
                                 maxLines: constraints.maxHeight < 400 ? 2 : 6,
                                 style: const TextStyle(fontSize: 16),
                                 decoration: InputDecoration(
-                                  hintText: 'Nhắn ${widget.lane.backend.label}…',
+                                  hintText:
+                                      'Nhắn ${widget.lane.backend.label}…',
                                   hintStyle: TextStyle(
                                     color: IosColors.resolve(
                                       IosColors.secondaryLabel,
@@ -941,7 +953,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               ),
                             ),
                             const SizedBox(width: 4),
-                            if (capabilities.handoff && state.busy && _text.text.trim().isNotEmpty)
+                            if (capabilities.handoff &&
+                                state.busy &&
+                                _text.text.trim().isNotEmpty)
                               ChatComposerButton(
                                 key: const ValueKey('chat-send-busy'),
                                 label: 'Gửi tin nhắn',
@@ -966,7 +980,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               ChatComposerButton(
                                 key: const ValueKey('chat-send'),
                                 onPressed:
-                                    capabilities.prompt && !state.busy && !transferring &&
+                                    capabilities.prompt &&
+                                        !state.busy &&
+                                        !transferring &&
                                         outgoing == null &&
                                         _text.text.trim().isNotEmpty
                                     ? _send

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../agents/agent_backend_id.dart';
+import '../agents/backend_capabilities.dart';
 
 enum NotificationKind {
   created,
@@ -26,8 +27,14 @@ class NotificationPayload {
   final String sessionId;
   final AgentBackendId backend;
 
+  String get laneId =>
+      backend == AgentBackendId.opencode ||
+          sessionId.startsWith('${backend.name}:')
+      ? sessionId
+      : backendSessionId(backend, sessionId);
+
   String get route =>
-      '/servers/${Uri.encodeComponent(serverId)}/lanes/${Uri.encodeComponent(sessionId)}';
+      '/servers/${Uri.encodeComponent(serverId)}/lanes/${Uri.encodeComponent(laneId)}';
   String get threadIdentifier => jsonEncode([
     serverId,
     sessionId,

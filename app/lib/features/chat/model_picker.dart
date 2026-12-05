@@ -19,8 +19,12 @@ Future<ChatModel?> showChatModelPicker({
   String? sessionId,
 }) => showAppSheet<ChatModel>(
   context: context,
-  builder: (_) =>
-      _ChatModelPicker(serverId: serverId, models: models, selected: selected, sessionId: sessionId),
+  builder: (_) => _ChatModelPicker(
+    serverId: serverId,
+    models: models,
+    selected: selected,
+    sessionId: sessionId,
+  ),
 );
 
 class _ChatModelPicker extends ConsumerStatefulWidget {
@@ -51,7 +55,10 @@ class _ChatModelPickerState extends ConsumerState<_ChatModelPicker> {
 
   Future<void> _load() async {
     try {
-      final client = sessionClient(ref.read(laneClientProvider(widget.serverId)), widget.sessionId ?? '');
+      final client = sessionClient(
+        ref.read(laneClientProvider(widget.serverId)),
+        widget.sessionId ?? '',
+      );
       if (client?.supportsProviderLogin != true) return;
       final catalog = await client!.providerCatalog();
       if (mounted) setState(() => _catalog = catalog);
@@ -100,7 +107,10 @@ class _ChatModelPickerState extends ConsumerState<_ChatModelPicker> {
       title: 'Chọn model',
       child: ModelPickerContent(
         providerLogin:
-            sessionClient(ref.watch(laneClientProvider(widget.serverId)), widget.sessionId ?? '')?.supportsProviderLogin ??
+            sessionClient(
+              ref.watch(laneClientProvider(widget.serverId)),
+              widget.sessionId ?? '',
+            )?.supportsProviderLogin ??
             true,
         models: models.values.toList(),
         selectedId: widget.selected?.id,

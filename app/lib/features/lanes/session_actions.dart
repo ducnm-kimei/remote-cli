@@ -20,7 +20,8 @@ Future<SessionAction?> showSessionActions(
       for (final entry in <SessionAction, String>{
         if (canRename) SessionAction.rename: 'Đổi tên',
         SessionAction.pin: pinned ? 'Bỏ ghim' : 'Ghim lên đầu',
-        if (canSummarize) SessionAction.summarize: 'Tóm tắt & tiếp tục ở session mới',
+        if (canSummarize)
+          SessionAction.summarize: 'Tóm tắt & tiếp tục ở session mới',
         SessionAction.archive: archived ? 'Bỏ lưu trữ' : 'Lưu trữ',
         if (canDelete) SessionAction.delete: 'Xoá session',
       }.entries)

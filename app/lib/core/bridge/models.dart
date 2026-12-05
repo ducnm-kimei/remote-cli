@@ -24,7 +24,8 @@ class BridgeBackendInfo {
       loggedIn = json['loggedIn'] as bool?,
       binary = json['binary'] as String?,
       capabilities = json['capabilities'] is Map<String, dynamic>
-          ? bridgeObject(json['capabilities']) : null;
+          ? bridgeObject(json['capabilities'])
+          : null;
 
   final String id;
   final bool installed;

@@ -27,7 +27,9 @@ class Lane {
   final String id;
   final AgentBackendId backend;
   String get key =>
-      backend == AgentBackendId.opencode || id.startsWith('${backend.name}:') ? id : '${backend.name}:$id';
+      backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
+      ? id
+      : '${backend.name}:$id';
   final String title;
   final String directory;
   final String projectId;

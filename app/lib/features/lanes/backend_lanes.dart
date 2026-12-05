@@ -20,7 +20,10 @@ final allBackendLanesProvider = Provider.family<LaneState, String>((
 ) {
   final opencode = ref.watch(visibleLanesProvider(serverId));
   final additional = ref.watch(additionalBackendLanesProvider(serverId));
-  final bridgeError = ref.watch(bridgeBackendsProvider(serverId)).asError?.error;
+  final bridgeError = ref
+      .watch(bridgeBackendsProvider(serverId))
+      .asError
+      ?.error;
   final profile = ref
       .watch(serverRepositoryProvider)
       .asData
@@ -34,7 +37,11 @@ final allBackendLanesProvider = Provider.family<LaneState, String>((
       if (enabled.contains(entry.key)) entry.value,
   ];
   return opencode.copyWith(
-    error: bridgeError == null ? null : bridgeError is RcBridgeException ? bridgeError.message : 'Không kết nối được rc-bridge. Hãy kết nối lại server.',
+    error: bridgeError == null
+        ? null
+        : bridgeError is RcBridgeException
+        ? bridgeError.message
+        : 'Không kết nối được rc-bridge. Hãy kết nối lại server.',
     projects: {
       for (final source in sources)
         for (final project in source.projects) project.id: project,

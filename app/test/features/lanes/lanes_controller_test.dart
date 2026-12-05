@@ -75,7 +75,11 @@ void main() {
       await flushAsync();
       expect(client.snapshots, 0);
       ready();
-      await flushAsync();
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (!state().hasSnapshot && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(state().hasSnapshot, isTrue);
       expect(client.snapshots, 1);
       expect(state().lanes.keys, ['ses_1']);
       final lane = state().lanes['ses_1']!;

@@ -141,7 +141,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final canCreate = servers.any(
       (server) =>
           (selectedFilter == null || selectedFilter == server.profile.id) &&
-          ref.watch(controllableBackendsProvider(server.profile.id))
+          ref
+              .watch(controllableBackendsProvider(server.profile.id))
               .intersection(server.profile.enabledBackends)
               .isNotEmpty,
     );
@@ -346,8 +347,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           if (selectedFilter == null || selectedFilter == server.profile.id)
             _serverGroup(server, const [], showSummary: selectedFilter == null),
         for (final server in servers)
-          if ((selectedFilter == null || selectedFilter == server.profile.id) && server.state.error != null)
-            Padding(padding: const EdgeInsets.all(16), child: Text('${server.profile.name}: ${server.state.error}')),
+          if ((selectedFilter == null || selectedFilter == server.profile.id) &&
+              server.state.error != null)
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text('${server.profile.name}: ${server.state.error}'),
+            ),
         if (visible.isNotEmpty)
           GroupedSection(
             children: [for (final entry in visible) _sessionRow(entry)],
@@ -406,13 +411,19 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                   ),
                 ),
                 const SizedBox(width: 10),
-                if (_selectedEntries.any((entry) => capabilitiesFor(ref.read(laneClientProvider(entry.server.profile.id)), entry.lane.id).delete)) CupertinoButton(
-                  onPressed: _bulkDelete,
-                  child: const Text(
-                    'Xoá',
-                    style: TextStyle(color: IosColors.destructive),
+                if (_selectedEntries.any(
+                  (entry) => capabilitiesFor(
+                    ref.read(laneClientProvider(entry.server.profile.id)),
+                    entry.lane.id,
+                  ).delete,
+                ))
+                  CupertinoButton(
+                    onPressed: _bulkDelete,
+                    child: const Text(
+                      'Xoá',
+                      style: TextStyle(color: IosColors.destructive),
+                    ),
                   ),
-                ),
               ],
             ),
           ),
@@ -609,7 +620,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                   });
     return Dismissible(
       key: ValueKey('session-$key'),
-      direction: _editing ? DismissDirection.none : capabilitiesFor(ref.read(laneClientProvider(entry.server.profile.id)), lane.id).delete ? DismissDirection.horizontal : DismissDirection.startToEnd,
+      direction: _editing
+          ? DismissDirection.none
+          : capabilitiesFor(
+              ref.read(laneClientProvider(entry.server.profile.id)),
+              lane.id,
+            ).delete
+          ? DismissDirection.horizontal
+          : DismissDirection.startToEnd,
       background: const ColoredBox(
         color: IosColors.accent,
         child: Align(
@@ -903,7 +921,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
   Future<void> _actions(_SessionEntry entry) async {
     final lane = entry.lane;
-    final capabilities = capabilitiesFor(ref.read(laneClientProvider(entry.server.profile.id)), lane.id);
+    final capabilities = capabilitiesFor(
+      ref.read(laneClientProvider(entry.server.profile.id)),
+      lane.id,
+    );
     final flags = entry.flags;
     final action = await showSessionActions(
       context,
@@ -991,9 +1012,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       return;
     }
     try {
-      final supported = entry.lane.backend == AgentBackendId.opencode && await ref.read(
-        sessionArchiveSupportProvider(key.serverId).future,
-      );
+      final supported =
+          entry.lane.backend == AgentBackendId.opencode &&
+          await ref.read(sessionArchiveSupportProvider(key.serverId).future);
       if (supported) {
         await ref
             .read(lanesControllerProvider(key.serverId).notifier)
@@ -1063,7 +1084,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   }
 
   Future<void> _bulkDelete() async {
-    final entries = _selectedEntries.where((entry) => capabilitiesFor(ref.read(laneClientProvider(entry.server.profile.id)), entry.lane.id).delete).toList();
+    final entries = _selectedEntries
+        .where(
+          (entry) => capabilitiesFor(
+            ref.read(laneClientProvider(entry.server.profile.id)),
+            entry.lane.id,
+          ).delete,
+        )
+        .toList();
     if (entries.isEmpty ||
         !await confirmSessionDeletion(context, entries.length)) {
       return;
@@ -1087,9 +1115,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ref.read(serverRepositoryProvider).asData?.value ??
         const <ServerProfile>[];
     final ready = profiles.where((profile) {
-      return ref.read(controllableBackendsProvider(profile.id))
-              .intersection(profile.enabledBackends)
-              .isNotEmpty;
+      return ref
+          .read(controllableBackendsProvider(profile.id))
+          .intersection(profile.enabledBackends)
+          .isNotEmpty;
     }).toList();
     if (ready.isEmpty) return;
     final created =
@@ -1205,7 +1234,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     });
     try {
       final shared = ref.read(laneClientProvider(serverId));
-      final client = shared is MultiAgentClient ? shared.forBackend(_backend) : shared;
+      final client = shared is MultiAgentClient
+          ? shared.forBackend(_backend)
+          : shared;
       if (client == null) throw StateError('Máy chưa sẵn sàng.');
       await ref.read(lanesControllerProvider(serverId).notifier).refresh();
       if (!mounted || generation != _loadGeneration) return;
@@ -1351,16 +1382,18 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
             _label('Bắt đầu với'),
             GroupedSection(
               children: [
-                if (_options.models.isNotEmpty) _choiceRow(
-                  'Model',
-                  _model?.name ?? _model?.modelId ?? 'Chưa chọn',
-                  onTap: () => _chooseModel(),
-                ),
-                if (_options.agents.isNotEmpty) _choiceRow(
-                  'Agent',
-                  _agent ?? 'Mặc định',
-                  onTap: () => _chooseAgent(),
-                ),
+                if (_options.models.isNotEmpty)
+                  _choiceRow(
+                    'Model',
+                    _model?.name ?? _model?.modelId ?? 'Chưa chọn',
+                    onTap: () => _chooseModel(),
+                  ),
+                if (_options.agents.isNotEmpty)
+                  _choiceRow(
+                    'Agent',
+                    _agent ?? 'Mặc định',
+                    onTap: () => _chooseAgent(),
+                  ),
               ],
             ),
             Padding(
@@ -1657,6 +1690,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     final profile = widget.serverProfiles.firstWhere(
       (profile) => profile.id == _serverId,
     );
-    return ref.read(controllableBackendsProvider(_serverId)).intersection(profile.enabledBackends);
+    return ref
+        .read(controllableBackendsProvider(_serverId))
+        .intersection(profile.enabledBackends);
   }
 }

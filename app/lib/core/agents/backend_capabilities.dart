@@ -15,9 +15,16 @@ class BackendCapabilities {
   });
 
   const BackendCapabilities.opencode()
-    : sessions = true, history = true, prompt = true, interrupt = true,
-      permissions = true, models = true, agents = true, handoff = true,
-      rename = true, delete = true;
+    : sessions = true,
+      history = true,
+      prompt = true,
+      interrupt = true,
+      permissions = true,
+      models = true,
+      agents = true,
+      handoff = true,
+      rename = true,
+      delete = true;
 
   factory BackendCapabilities.bridge(
     AgentBackendId backend,
@@ -26,9 +33,12 @@ class BackendCapabilities {
     final claude = backend == AgentBackendId.claude;
     bool supported(String key) => values == null ? claude : values[key] == true;
     return BackendCapabilities(
-      sessions: supported('sessions'), history: supported('history'),
-      prompt: supported('prompt'), interrupt: supported('interrupt'),
-      permissions: supported('permissions'), models: supported('models'),
+      sessions: supported('sessions'),
+      history: supported('history'),
+      prompt: supported('prompt'),
+      interrupt: supported('interrupt'),
+      permissions: supported('permissions'),
+      models: supported('models'),
     );
   }
 
@@ -38,7 +48,8 @@ class BackendCapabilities {
 
 AgentBackendId backendForSession(String id) {
   for (final backend in AgentBackendId.values) {
-    if (backend != AgentBackendId.opencode && id.startsWith('${backend.name}:')) {
+    if (backend != AgentBackendId.opencode &&
+        id.startsWith('${backend.name}:')) {
       return backend;
     }
   }
@@ -46,4 +57,5 @@ AgentBackendId backendForSession(String id) {
 }
 
 String bridgeLocalId(String id) => id.substring(id.indexOf(':') + 1);
-String backendSessionId(AgentBackendId backend, String id) => '${backend.name}:$id';
+String backendSessionId(AgentBackendId backend, String id) =>
+    '${backend.name}:$id';

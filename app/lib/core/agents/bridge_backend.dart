@@ -9,7 +9,8 @@ import 'installable_backend.dart';
 typedef OpenBridge = Future<RcBridgeConnection> Function(SshConnection ssh);
 
 class ClaudeBackend extends BridgeBackend {
-  const ClaudeBackend({required super.openBridge}) : super(AgentBackendId.claude);
+  const ClaudeBackend({required super.openBridge})
+    : super(AgentBackendId.claude);
 }
 
 class AntigravityBackend extends BridgeBackend {
@@ -33,11 +34,19 @@ class BridgeBackend extends InstallableBackend {
     OpencodeConnectionOptions? options,
   }) async {
     final connection = await openBridge(ssh);
-    final info = connection.info.backends.where((item) => item.id == id.name).firstOrNull;
+    final info = connection.info.backends
+        .where((item) => item.id == id.name)
+        .firstOrNull;
     if (info == null || !info.installed) {
-      throw AgentInstallFailure('${id.label} chưa có adapter trong rc-bridge.', 'Backend unavailable');
+      throw AgentInstallFailure(
+        '${id.label} chưa có adapter trong rc-bridge.',
+        'Backend unavailable',
+      );
     }
-    return BridgeBackendConnection(connection, BridgeSessionClient(connection.client, id, info));
+    return BridgeBackendConnection(
+      connection,
+      BridgeSessionClient(connection.client, id, info),
+    );
   }
 }
 
