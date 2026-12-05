@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/agents/backend_capabilities.dart';
 import 'package:remote_cli/core/bridge/models.dart';
 
 void main() {
@@ -14,6 +16,10 @@ void main() {
             'installed': true,
             'loggedIn': true,
             'capabilities': {
+              'sessions': true,
+              'prompt': true,
+              'interrupt': true,
+              'models': true,
               'stream': true,
               'resume': true,
               'permissions': true,
@@ -26,6 +32,10 @@ void main() {
             'installed': true,
             'version': '1.5.25',
             'capabilities': {
+              'sessions': true,
+              'prompt': true,
+              'interrupt': true,
+              'models': false,
               'stream': true,
               'resume': true,
               'permissions': true,
@@ -38,18 +48,46 @@ void main() {
       });
       final claude = info.backends.first;
       final agy = info.backends.last;
-      expect(claude.capabilities.permissions, isTrue);
+      expect(claude.capabilities!.permissions, isTrue);
       expect(agy.loggedIn, isNull);
-      expect(agy.capabilities.stream, isTrue);
-      expect(agy.capabilities.resume, isTrue);
-      expect(agy.capabilities.permissions, isTrue);
-      expect(agy.capabilities.history, isTrue);
-      expect(agy.capabilities.permissionMode, 'interactive');
+      final capabilities = agy.capabilities!;
+      expect(capabilities.sessions, isTrue);
+      expect(capabilities.prompt, isTrue);
+      expect(capabilities.interrupt, isTrue);
+      expect(capabilities.models, isFalse);
+      expect(capabilities.stream, isTrue);
+      expect(capabilities.resume, isTrue);
+      expect(capabilities.permissions, isTrue);
+      expect(capabilities.history, isTrue);
+      expect(capabilities.permissionMode, 'interactive');
+      expect(capabilities['futureFeature'], isTrue);
+      for (final backend in info.backends) {
+        final app = BackendCapabilities.bridge(
+          AgentBackendId.values.byName(backend.id),
+          backend.capabilities,
+        );
+        expect(app.sessions, isTrue);
+        expect(app.prompt, isTrue);
+        expect(app.interrupt, isTrue);
+        expect(app.permissions, isTrue);
+        expect(app.history, isTrue);
+        expect(app.models, backend.id == 'claude');
+        expect([
+          app.agents,
+          app.handoff,
+          app.rename,
+          app.delete,
+        ], everyElement(isFalse));
+      }
     },
   );
 
   test('headless fallback keeps configured rules without permission cards', () {
     final capabilities = BridgeCapabilities.fromJson({
+      'sessions': true,
+      'prompt': true,
+      'interrupt': true,
+      'models': false,
       'stream': true,
       'resume': true,
       'permissions': false,
@@ -58,23 +96,73 @@ void main() {
     });
     expect(capabilities.permissions, isFalse);
     expect(capabilities.permissionMode, 'configured-rules');
+    final app = BackendCapabilities.bridge(
+      AgentBackendId.antigravity,
+      capabilities,
+    );
+    expect(app.sessions, isTrue);
+    expect(app.prompt, isTrue);
+    expect(app.interrupt, isTrue);
+    expect(app.permissions, isFalse);
+    expect(app.models, isFalse);
   });
 
   test(
-    'older bridges and partial capabilities disable unadvertised features',
+    'absent capabilities preserve legacy Claude defaults and hide Antigravity',
     () {
       final old = BridgeBackendInfo.fromJson({
         'id': 'claude',
         'installed': false,
       });
-      expect(old.capabilities.stream, isFalse);
-      expect(old.capabilities.resume, isFalse);
-      expect(old.capabilities.permissions, isFalse);
-      expect(old.capabilities.history, isFalse);
-      expect(old.capabilities.permissionMode, isNull);
-      final partial = BridgeCapabilities.fromJson({'history': true});
-      expect(partial.history, isTrue);
-      expect(partial.stream, isFalse);
+      expect(old.capabilities, isNull);
+      for (final backend in [
+        AgentBackendId.claude,
+        AgentBackendId.antigravity,
+      ]) {
+        final app = BackendCapabilities.bridge(backend, old.capabilities);
+        expect([
+          app.sessions,
+          app.history,
+          app.prompt,
+          app.interrupt,
+          app.permissions,
+          app.models,
+        ], everyElement(backend == AgentBackendId.claude ? isTrue : isFalse));
+      }
+    },
+  );
+
+  test(
+    'present empty and partial capabilities disable unadvertised features',
+    () {
+      for (final values in <Map<String, dynamic>>[
+        {},
+        {'history': true},
+      ]) {
+        final info = BridgeBackendInfo.fromJson({
+          'id': 'claude',
+          'installed': true,
+          'capabilities': values,
+        });
+        final capabilities = info.capabilities!;
+        expect(capabilities.stream, isFalse);
+        expect(capabilities.resume, isFalse);
+        expect(capabilities.permissions, isFalse);
+        expect(capabilities.history, values['history'] == true);
+        expect(capabilities.permissionMode, isNull);
+        final app = BackendCapabilities.bridge(
+          AgentBackendId.claude,
+          capabilities,
+        );
+        expect(app.history, values['history'] == true);
+        expect([
+          app.sessions,
+          app.prompt,
+          app.interrupt,
+          app.permissions,
+          app.models,
+        ], everyElement(isFalse));
+      }
     },
   );
 }

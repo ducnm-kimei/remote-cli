@@ -92,7 +92,8 @@ class AntigravityTest(unittest.TestCase):
         self.assertTrue(agy["installed"])
         self.assertTrue(agy["loggedIn"])
         self.assertTrue(claude["capabilities"]["permissions"])
-        self.assertEqual(agy["capabilities"], {"stream": True, "resume": True, "permissions": True,
+        self.assertEqual(agy["capabilities"], {"sessions": True, "prompt": True, "interrupt": True, "models": False,
+                                               "stream": True, "resume": True, "permissions": True,
                                                "history": True, "permissionMode": "interactive"})
         for auth, expected in (("false", False), ("unknown", None)):
             (self.work / "agy-auth").write_text(auth)
@@ -117,6 +118,35 @@ class AntigravityTest(unittest.TestCase):
         self.refresh()
         with mock.patch.object(rc, "agy_login_status", return_value=None):
             self.assertNotIn("loggedIn", self.request("GET", "/info")[1]["backends"][1])
+
+    def test_auth_probe_reaps_child_when_pty_group_signal_is_denied(self):
+        (self.work / "agy-auth-wait").touch()
+        processes = []
+        original_popen = rc.subprocess.Popen
+
+        def launch(*args, **kwargs):
+            process = original_popen(*args, **kwargs)
+            processes.append(process)
+            return process
+
+        def cleanup():
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=3)
+
+        self.addCleanup(cleanup)
+        with mock.patch.object(rc.subprocess, "Popen", side_effect=launch), mock.patch.object(
+                rc.os, "killpg", side_effect=PermissionError(1, "Process group is exiting")) as kill_group:
+            for auth, expected in (("true", True), ("false", False)):
+                (self.work / "agy-auth").write_text(auth)
+                self.refresh()
+                agy = self.request("GET", "/info")[1]["backends"][1]
+                self.assertIs(agy["loggedIn"], expected)
+            self.assertEqual(kill_group.call_count, 2)
+        self.assertTrue(processes)
+        self.assertTrue(all(process.poll() is not None for process in processes))
+        self.assertFalse((self.work / "agy-prompts.jsonl").exists())
 
     def test_credentials_reach_acp_and_headless_and_restart_idle_children(self):
         inherited = secrets.token_urlsafe(32)
@@ -240,6 +270,8 @@ class AntigravityTest(unittest.TestCase):
         self.refresh()
         capabilities = self.request("GET", "/info")[1]["backends"][1]["capabilities"]
         self.assertEqual((capabilities["permissions"], capabilities["permissionMode"]), (False, "configured-rules"))
+        self.assertTrue(all(capabilities[key] for key in ("sessions", "history", "prompt", "interrupt")))
+        self.assertFalse(capabilities["models"])
         sid = self.create()
         channel = self.bridge.bus.subscribe()
         self.prompt(sid, "permission")

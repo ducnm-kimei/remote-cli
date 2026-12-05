@@ -212,12 +212,22 @@ def agy_login_status(binary, environment):
             os.close(slave)
         if process is not None:
             try:
-                os.killpg(process.pid, signal.SIGTERM)
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except PermissionError:
+                        # macOS can reject a PTY group as its child exits.
+                        process.terminate()
                 process.wait(timeout=1)
             except ProcessLookupError:
                 process.wait()
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except PermissionError:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
                 process.wait()
 
 
@@ -702,7 +712,8 @@ class AntigravityAdapter:
         self.auth_at, self.auth_signature = None, None
         self.native = []
         self.acp, self.settings = False, False
-        self.capabilities = {"stream": False, "resume": False, "permissions": False,
+        self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
+                             "stream": False, "resume": False, "permissions": False,
                              "history": True, "permissionMode": "configured-rules"}
 
     @property
@@ -927,7 +938,8 @@ class Bridge:
             if not self.claude_disabled:
                 self.binary = self.binary or find_claude()
             backend = {"id": "claude", "installed": self.binary is not None,
-                       "capabilities": {"stream": True, "resume": True, "permissions": True,
+                       "capabilities": {"sessions": True, "prompt": True, "interrupt": True, "models": True,
+                                        "stream": True, "resume": True, "permissions": True,
                                         "history": True, "permissionMode": "interactive"}}
             if self.binary:
                 backend["binary"] = self.binary

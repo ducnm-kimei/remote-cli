@@ -85,8 +85,12 @@ and visible history.
 
 Antigravity is discovered as `agy` on PATH, `~/.local/bin/agy`, or in the login
 shell. `/info` reports both backends, with separate `stream`, `resume`,
-`permissions`, and `history` capabilities. The Dart capabilities model treats
-missing flags as false so an older bridge can still be decoded.
+`permissions`, and `history` capabilities plus `permissionMode`. It also advertises
+`sessions`, `prompt`, and `interrupt` for the app's feature gates. `models` is true
+for Claude and false for Antigravity because the current app picker contains only
+Claude model names. The Dart capabilities model retains map access for task 031
+and typed getters for the wire flags. Missing flags in a present map are false;
+an absent map preserves legacy Claude support and keeps Antigravity hidden.
 
 The agy 1.5.25 adapter keeps an ACP process per active session. It initializes
 `session/new` or `session/load`, sends turns with `session/prompt`, and translates

@@ -49,6 +49,7 @@ class BridgeBackendInfo {
   final String? version;
   final bool? loggedIn;
   final String? binary;
+  // Absence preserves the app's legacy Claude defaults; an empty map disables all.
   final BridgeCapabilities? capabilities;
 }
 

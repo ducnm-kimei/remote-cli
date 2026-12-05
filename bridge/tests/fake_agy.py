@@ -22,7 +22,9 @@ def fixture(name):
 
 if len(sys.argv) == 1:
     auth = (root / "agy-auth").read_text() if (root / "agy-auth").exists() else "true"
-    print({"true": "Signed in as fixture-user", "false": "Sign in to continue"}.get(auth, "Unknown renderer"))
+    print({"true": "Signed in as fixture-user", "false": "Sign in to continue"}.get(auth, "Unknown renderer"), flush=True)
+    if (root / "agy-auth-wait").exists():
+        time.sleep(60)
     sys.exit(0)
 
 

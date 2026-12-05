@@ -19,7 +19,7 @@ App ──SSH tunnel──► opencode serve :4096        (giữ nguyên: v1/v2 
 Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |
 |---|---|---|
-| GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"capabilities":{"stream":bool,"resume":bool,"permissions":bool,"history":bool,"permissionMode":str?}}]}` |
+| GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"permissionMode":str?}}]}` |
 | GET | `/sessions?backend=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error","model"?}]` |
 | POST | `/sessions` | `{"backend","directory","model"?,"title"?}` → session |
 | GET | `/sessions/{id}/messages?limit=&before=` | lịch sử chuẩn hoá: `[{"id","role":"user|assistant","createdAt","parts":[{"id","type":"text|reasoning|tool","text"?,"tool"?,"input"?,"output"?,"status"?}]}]` |
@@ -179,7 +179,13 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 - **Capabilities v1:** Claude có cả bốn khả năng; agy 1.5.25 có
   `stream:true,resume:true,permissions:true,history:true`,
   `permissionMode:"interactive"` qua ACP. Fallback thiếu ACP báo
-  `permissions:false,permissionMode:"configured-rules"`. `history` bao gồm lịch
+  `permissions:false,permissionMode:"configured-rules"`. Sau hợp nhất task 031,
+  cả hai backend còn báo `sessions:true,prompt:true,interrupt:true`; Claude có
+  `models:true`, Antigravity có `models:false` vì picker hiện tại chỉ có model
+  Claude. Model Dart giữ API map mà app 031 đang dùng cùng getter có kiểu cho
+  các cờ và `permissionMode`; capabilities vắng mặt vẫn giữ mặc định Claude cũ,
+  Antigravity bị ẩn, còn map rỗng hoặc thiếu cờ không bật tính năng tương ứng.
+  `history` bao gồm lịch
   sử bền của bridge và replay native qua ACP; session native được tiếp quản sẽ
   chụp lịch sử trước lượt đầu của bridge để giữ ID/phân trang ổn định. Hoạt động
   terminal đồng thời sau tiếp quản không được đồng bộ vào snapshot này. Replay ACP

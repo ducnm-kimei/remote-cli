@@ -89,6 +89,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(body["backends"][0]["version"], "2.1.337")
         self.assertTrue(body["backends"][0]["loggedIn"])
         self.assertEqual(body["backends"][0]["capabilities"], {
+            "sessions": True, "prompt": True, "interrupt": True, "models": True,
             "stream": True, "resume": True, "permissions": True, "history": True, "permissionMode": "interactive"})
         self.assertEqual(self.request("GET", "/missing")[0], 404)
         self.assertEqual(self.request("POST", "/sessions", {"backend": "other"})[0], 400)
