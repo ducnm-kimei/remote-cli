@@ -28,7 +28,7 @@ Task này làm phần nền: phiên bản, xác thực, khởi động, health, 
 - Unit (fake transport): parse `--version` (`opencode v2.4.4`, `1.19.6`, rác); v2 health 200 JSON/401/HTML/timeout → đúng nhánh; 401 + tiến trình là `opencode serve 4096` → restart đúng 1 lần; 401 + tiến trình lạ → không kill.
 - Unit: header Basic có mặt trên mọi request V2 và SSE; mật khẩu không xuất hiện trong bất kỳ chuỗi log/diagnostic nào (assert trên toàn bộ log thu được).
 - Unit: bóc envelope `data`/`cursor`, phân trang; parse SSE v2 (dùng mẫu trong NOTES.md).
-- **Tích hợp với v2 thật trên máy dev** (test có điều kiện, bỏ qua nếu không có biến môi trường `OC_V2_BIN`): khởi động v2 cô lập theo NOTES.md (HOME riêng trong thư mục tạm, cổng ngẫu nhiên), V2 client: info → tạo session → thấy `session.created` qua SSE → list có session đó. Ghi cách chạy vào báo cáo. Không chạy v2 với HOME thật.
+- **Tích hợp với v2 thật trên máy dev** (test có điều kiện, bỏ qua nếu không có biến môi trường `OC_V2_BIN`; trên máy dev binary v2.4.4 đã có tại `$HOME/.cache/remote-cli/opencode-v2.4.4/opencode`): khởi động v2 cô lập theo NOTES.md (HOME riêng trong thư mục tạm, cổng ngẫu nhiên), V2 client: info → tạo session → thấy `session.created` qua SSE → list có session đó. Ghi cách chạy vào báo cáo. Không chạy v2 với HOME thật.
 - v1: toàn bộ test hiện có vẫn xanh; smoke thật `tool/ssh_smoke.dart` (v1) vẫn OK.
 
 ## Tiêu chí nghiệm thu

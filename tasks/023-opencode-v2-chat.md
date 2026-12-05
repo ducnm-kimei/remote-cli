@@ -30,7 +30,7 @@ Sự kiện SSE: liệt kê mọi `type` mà v2 phát (từ spec, schema của `
 ## Kiểm thử
 - Unit cho từng mapping với fixture JSON **thu từ v2 thật** (không tự bịa shape): chạy v2 cô lập theo NOTES.md, ghi lại response/SSE vào `app/test/fixtures/opencode_v2/` — rà để không có secret/đường dẫn home thật (thay bằng `/home/user`).
 - Muốn có fixture cho lượt chạy model thật (text delta, tool, permission): cấu hình provider cho v2 cô lập bằng biến môi trường / API credential **trong lúc chạy**, đọc key từ cấu hình v1 sẵn có của máy dev nếu cần, **không** ghi key vào repo, fixture hay báo cáo. Nếu không làm được thì dùng session không cần model (tạo session, permission/form tạo qua API `POST …/permission`, `POST …/form`) và ghi rõ trong báo cáo.
-- Smoke `tool/chat_smoke.dart` (hoặc bản v2 mới) chạy được với v2 cô lập khi có `OC_V2_BIN`.
+- Smoke `tool/chat_smoke.dart` (hoặc bản v2 mới) chạy được với v2 cô lập khi có `OC_V2_BIN` (máy dev: `$HOME/.cache/remote-cli/opencode-v2.4.4/opencode`).
 - v1 không đổi hành vi: mọi test cũ xanh, smoke v1 OK.
 
 ## Tiêu chí nghiệm thu
