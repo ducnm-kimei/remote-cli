@@ -12,6 +12,7 @@ class TunnelFixture {
   final paths = <Socket, String>{};
   final channels = <TrackedChannel>{};
   bool healthResponds = false;
+  int failHealthTimes = 0;
   bool sseResponds = false;
   bool partialBody = false;
   int maxHealth = 0;
@@ -39,7 +40,11 @@ class TunnelFixture {
           final sse = count('/global/event');
           if (health > maxHealth) maxHealth = health;
           if (sse > maxSse) maxSse = sse;
-          if (path == '/global/health' && healthResponds) {
+          if (path == '/global/health' && failHealthTimes > 0) {
+            failHealthTimes--;
+            // Leave the probe unanswered so the client sees a timeout, like a
+            // busy opencode that is still working.
+          } else if (path == '/global/health' && healthResponds) {
             const body = '{"healthy":true,"version":"1.19.6"}';
             socket.write(
               'HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body',

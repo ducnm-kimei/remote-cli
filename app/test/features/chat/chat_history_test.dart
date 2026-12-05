@@ -175,6 +175,60 @@ void main() {
     expect(state().error, isNull);
   }, timeout: const Timeout(Duration(seconds: 8)));
 
+  test(
+    'reconnecting clears a stale read error before the new client loads',
+    () async {
+      client.history = [textMessage('msg_a', 'Giữ lại')];
+      await start();
+      client.failures['message'] = List.generate(
+        3,
+        (_) => const HttpException('tunnel closed'),
+      );
+      await controller().refresh().timeout(const Duration(seconds: 3));
+      expect(state().error, contains('mất kết nối HTTP (3 lần)'));
+      expect(state().messages.single.text, 'Giữ lại');
+
+      lanes.emitEvent(chatEvent('reconnecting'));
+      await _flush();
+      expect(state().connected, isFalse);
+      expect(state().error, isNull);
+      expect(state().messages.single.text, 'Giữ lại');
+
+      client.history = [
+        textMessage('msg_a', 'Giữ lại'),
+        textMessage('msg_b', 'Mới', created: 2),
+      ];
+      lanes.emitEvent(chatEvent('reconnected'));
+      await _flush();
+      await _flush();
+      expect(state().connected, isTrue);
+      expect(state().error, isNull);
+      expect(
+        state().messages.map((message) => message.info.id),
+        contains('msg_b'),
+      );
+    },
+    timeout: const Timeout(Duration(seconds: 8)),
+  );
+
+  test(
+    'a read failure during reconnect is deferred instead of shown',
+    () async {
+      client.history = [textMessage('msg_a', 'Giữ lại')];
+      await start();
+      lanes.emit(lanes.state.copyWith(reconnecting: true));
+      client.failures['message'] = List.generate(
+        3,
+        (_) => const HttpException('tunnel closed'),
+      );
+      await controller().refresh().timeout(const Duration(seconds: 3));
+      expect(state().error, isNull);
+      expect(state().messages.single.text, 'Giữ lại');
+      expect(state().loading, isFalse);
+    },
+    timeout: const Timeout(Duration(seconds: 8)),
+  );
+
   for (final status in [400, 401, 403, 404]) {
     test(
       'message HTTP $status is actionable and never retried automatically',

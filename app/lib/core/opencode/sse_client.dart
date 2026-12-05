@@ -37,7 +37,11 @@ class SseClient {
     Map<String, String> headers = const {},
     this.endpoint = '/global/event',
     this.connectTimeout = const Duration(seconds: 5),
-    this.idleTimeout = const Duration(seconds: 45),
+    // opencode sends `server.heartbeat` events, so a quiet stream is normal
+    // during long tool runs or while the app was suspended. Keep this a slow
+    // backstop: SSH keepalive already detects a dead tunnel sooner, and the
+    // old 45s value tore healthy connections down after a short background.
+    this.idleTimeout = const Duration(seconds: 120),
     this.retryDelay = backoffFor,
     this.reconnectAutomatically = true,
   }) : headers = Map.of(headers),

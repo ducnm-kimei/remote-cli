@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:developer' as developer;
+import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -1103,10 +1104,27 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     if (client == null) return;
     attempt.checkingHealth = true;
     try {
-      final health = await client.health();
-      if (!health.healthy) throw const FormatException('Health unavailable.');
-    } catch (_) {
-      await _connectionLost(serverId, attempt);
+      // A busy opencode (long tool call, compaction, queued requests) can miss
+      // a single short probe. Only treat repeated timeouts/socket errors as a
+      // lost tunnel so an active lane is not torn down and reconnected while it
+      // is still working.
+      for (var probe = 1; ; probe++) {
+        try {
+          final health = await client.health();
+          if (!health.healthy) {
+            throw const FormatException('Health unavailable.');
+          }
+          return;
+        } catch (error) {
+          final transient =
+              error is TimeoutException || error is SocketException;
+          if (probe > 1 || !transient || !_isCurrent(serverId, attempt)) {
+            await _connectionLost(serverId, attempt);
+            return;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+      }
     } finally {
       attempt.checkingHealth = false;
     }
