@@ -34,6 +34,7 @@ void main() {
           'createdAt',
           'enabledBackends',
           'hasSelectedBackends',
+          'cliChoiceVersion',
         ]),
       );
     });
@@ -64,6 +65,21 @@ void main() {
     final json = testServer().toJson()..['hasSelectedBackends'] = true;
 
     expect(ServerProfile.fromJson(json).hasSelectedBackends, isTrue);
+  });
+
+  test('missing CLI choice version requires an explicit selection', () {
+    final json = testServer().toJson()
+      ..['hasSelectedBackends'] = true
+      ..remove('cliChoiceVersion');
+    final restored = ServerProfile.fromJson(json);
+
+    expect(restored.hasSelectedBackends, isTrue);
+    expect(restored.cliChoiceVersion, 0);
+    expect(
+      restored.withBackends({AgentBackendId.opencode}).cliChoiceVersion,
+      1,
+    );
+    expect(restored.withHostKeyFingerprint('fingerprint').cliChoiceVersion, 0);
   });
 
   test('CLI choice survives JSON, TOFU and unknown future backend IDs', () {

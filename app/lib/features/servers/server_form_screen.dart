@@ -434,6 +434,7 @@ class _ServerFormScreenState extends ConsumerState<ServerFormScreen> {
       enabledBackends:
           latest?.enabledBackends ?? const {AgentBackendId.opencode},
       hasSelectedBackends: latest?.hasSelectedBackends ?? false,
+      cliChoiceVersion: latest?.cliChoiceVersion ?? 0,
     );
     final ServerSecret? secret;
     if (_authType == ServerAuthType.password) {

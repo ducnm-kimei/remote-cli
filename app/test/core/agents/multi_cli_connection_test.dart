@@ -128,10 +128,13 @@ void main() {
   test(
     'legacy profile selects another CLI once and reconnects without asking',
     () async {
-      final json = profile.toJson()..remove('hasSelectedBackends');
+      final json = profile.toJson()
+        ..['hasSelectedBackends'] = true
+        ..remove('cliChoiceVersion');
       final legacy = ServerProfile.fromJson(json);
       expect(legacy.enabledBackends, {AgentBackendId.opencode});
-      expect(legacy.hasSelectedBackends, isFalse);
+      expect(legacy.hasSelectedBackends, isTrue);
+      expect(legacy.cliChoiceVersion, 0);
       await repository.save(legacy, secret: testPasswordSecret);
 
       final connecting = manager.connect(profile.id);
@@ -157,6 +160,7 @@ void main() {
       });
       await connecting;
       expect((await repository.get(profile.id))!.hasSelectedBackends, isTrue);
+      expect((await repository.get(profile.id))!.cliChoiceVersion, 1);
       expect((await repository.get(profile.id))!.enabledBackends, {
         AgentBackendId.opencode,
         AgentBackendId.claude,
@@ -207,6 +211,7 @@ void main() {
       ServerProfile.fromJson({
         ...profile.toJson(),
         'hasSelectedBackends': false,
+        'cliChoiceVersion': 0,
       }),
       secret: testPasswordSecret,
     );
@@ -253,6 +258,7 @@ void main() {
       AgentBackendId.opencode,
       AgentBackendId.claude,
     });
+    expect((await repository.get(profile.id))!.cliChoiceVersion, 1);
 
     await manager.disconnect(profile.id);
     // Model a fresh transport on reconnect, as the real connector does.
@@ -353,6 +359,7 @@ void main() {
       ServerProfile.fromJson({
         ...profile.toJson(),
         'hasSelectedBackends': false,
+        'cliChoiceVersion': 0,
       }),
       secret: testPasswordSecret,
     );
@@ -361,6 +368,7 @@ void main() {
     await manager.disconnect(profile.id);
     await connecting;
     expect((await repository.get(profile.id))!.hasSelectedBackends, isFalse);
+    expect((await repository.get(profile.id))!.cliChoiceVersion, 0);
     expect(
       container.read(connectionManagerProvider)[profile.id]!.status,
       ConnectionStatus.idle,
