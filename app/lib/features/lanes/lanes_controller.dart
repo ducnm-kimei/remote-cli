@@ -350,58 +350,55 @@ class LanesController extends Notifier<LaneState> {
     );
     final activityAt = <String, DateTime>{};
     await Future.wait(
-      sessions
-          .where(
-            (session) =>
-                statuses[session.id]?.isBusy == true &&
-                session.parentId == null,
-          )
-          .map((session) async {
-            try {
-              final directory = session.directory.isEmpty
-                  ? projectForSession(projects, session).worktree
-                  : session.directory;
-              final page = await client.messagePage(
-                session.id,
-                directory: directory,
-                limit: 1,
-              );
-              DateTime? latest;
-              void include(DateTime? value) {
-                if (value != null &&
-                    (latest == null || value.isAfter(latest!))) {
-                  latest = value;
-                }
-              }
-
-              for (final message in page.messages) {
-                include(message.info.createdAt);
-                include(message.info.completedAt);
-                for (final part in message.parts) {
-                  final time = jsonObject(part.data['time']);
-                  include(jsonTime(time['created']));
-                  include(jsonTime(time['updated']));
-                  include(jsonTime(time['start']));
-                  include(jsonTime(time['end']));
-                  include(jsonTime(time['completed']));
-                  final toolTime = jsonObject(part.toolState['time']);
-                  include(jsonTime(toolTime['start']));
-                  include(jsonTime(toolTime['end']));
-                }
-              }
-              if (latest != null) activityAt[session.id] = latest!;
-            } catch (_) {
-              // Preserve known activity; a session title timestamp is not activity.
+      sessions.where((session) => statuses[session.id]?.isBusy == true).map((
+        session,
+      ) async {
+        try {
+          final directory = session.directory.isEmpty
+              ? projectForSession(projects, session).worktree
+              : session.directory;
+          final page = await client.messagePage(
+            session.id,
+            directory: directory,
+            limit: 1,
+          );
+          DateTime? latest;
+          void include(DateTime? value) {
+            if (value != null && (latest == null || value.isAfter(latest!))) {
+              latest = value;
             }
-            // Allow a full observation window when history has no timestamp. A
-            // session's updated time can reflect only a rename.
-            activityAt.putIfAbsent(
-              session.id,
-              () =>
-                  state.lanes[session.id]?.lastActivityAt ??
-                  ref.read(staleLaneClockProvider)(),
-            );
-          }),
+          }
+
+          for (final message in page.messages) {
+            include(message.info.createdAt);
+            include(message.info.completedAt);
+            for (final part in message.parts) {
+              final time = jsonObject(part.data['time']);
+              include(jsonTime(time['created']));
+              include(jsonTime(time['updated']));
+              include(jsonTime(time['start']));
+              include(jsonTime(time['end']));
+              include(jsonTime(time['completed']));
+              final toolTime = jsonObject(part.toolState['time']);
+              include(jsonTime(toolTime['start']));
+              include(jsonTime(toolTime['end']));
+            }
+          }
+          if (latest != null) activityAt[session.id] = latest!;
+        } catch (_) {
+          // Preserve known activity; a session title timestamp is not activity.
+        }
+        // Allow a full observation window when history has no timestamp. A
+        // session's updated time can reflect only a rename.
+        if (session.parentId == null) {
+          activityAt.putIfAbsent(
+            session.id,
+            () =>
+                state.lanes[session.id]?.lastActivityAt ??
+                ref.read(staleLaneClockProvider)(),
+          );
+        }
+      }),
     );
     var snapshot = laneSnapshot(
       projects: projects,

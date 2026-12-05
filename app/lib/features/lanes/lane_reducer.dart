@@ -18,6 +18,32 @@ bool _activityEvent(String type) =>
       'todo.updated',
     }.contains(type);
 
+DateTime? _activityTime(OpencodeEvent event) {
+  if (!_activityEvent(event.type)) return null;
+  if (event.type != 'message.updated') return event.receivedAt;
+  final time = jsonObject(jsonObject(event.properties['info'])['time']);
+  return [
+    jsonTime(time['created']),
+    jsonTime(time['completed']),
+    event.receivedAt,
+  ].whereType<DateTime>().fold<DateTime?>(
+    null,
+    (latest, candidate) =>
+        latest == null ? candidate : _latest(latest, candidate),
+  );
+}
+
+String? _rootSessionId(String id, Map<String, String> parents) {
+  final visited = <String>{};
+  while (visited.add(id)) {
+    final parent = parents[id];
+    if (parent == null) return id;
+    id = parent;
+  }
+  // Invalid ancestry must neither loop forever nor refresh an unrelated lane.
+  return null;
+}
+
 OpencodeProject projectForSession(
   List<OpencodeProject> projects,
   OpencodeSession session,
@@ -62,6 +88,21 @@ LaneState laneSnapshot({
     for (final request in questions) request.id: request.sessionId,
   };
   final allProjects = {for (final project in projects) project.id: project};
+  final sessionParents = {
+    for (final session in sessions)
+      if (session.parentId != null) session.id: session.parentId!,
+  };
+  final rootActivityAt = {...activityAt};
+  for (final session in sessions) {
+    if (session.parentId == null || statuses[session.id]?.isBusy != true) {
+      continue;
+    }
+    final rootId = _rootSessionId(session.id, sessionParents);
+    final childActivityAt = activityAt[session.id];
+    if (rootId != null && childActivityAt != null) {
+      rootActivityAt[rootId] = _latest(childActivityAt, rootActivityAt[rootId]);
+    }
+  }
   final lanes = <String, Lane>{};
   for (final session in sessions) {
     if (session.parentId != null || session.id.isEmpty) continue;
@@ -97,9 +138,9 @@ LaneState laneSnapshot({
       archivedAt: session.archivedAt,
       activity: old?.activity,
       todos: old?.todos ?? const [],
-      lastActivityAt: activityAt[session.id] == null
+      lastActivityAt: rootActivityAt[session.id] == null
           ? old?.lastActivityAt
-          : _latest(activityAt[session.id]!, old?.lastActivityAt),
+          : _latest(rootActivityAt[session.id]!, old?.lastActivityAt),
       staleNotices: old?.staleNotices ?? const [],
       busySince: busy
           ? (old?.status == LaneStatus.busy ? old?.busySince : null) ??
@@ -123,6 +164,7 @@ LaneState laneSnapshot({
       for (final session in sessions)
         if (session.parentId != null) session.id,
     },
+    sessionParents: sessionParents,
     reconnecting: previous.reconnecting,
   );
 }
@@ -143,11 +185,31 @@ LaneState apply(LaneState state, OpencodeEvent event) {
     );
   }
   if (id == null || id.isEmpty) return state;
+  if (state.sessionParents.containsKey(id)) {
+    final rootId = _rootSessionId(id, state.sessionParents);
+    final root = state.lanes[rootId];
+    final activityAt = _activityTime(event);
+    if (root != null &&
+        activityAt != null &&
+        (root.lastActivityAt == null ||
+            activityAt.isAfter(root.lastActivityAt!))) {
+      state = state.copyWith(
+        lanes: {
+          ...state.lanes,
+          rootId!: root.copyWith(
+            lastActivityAt: activityAt,
+            updatedAt: _latest(root.updatedAt, activityAt),
+          ),
+        },
+      );
+    }
+  }
   final old = state.lanes[id];
   if (event.type == 'session.deleted') {
     return state.copyWith(
       lanes: {...state.lanes}..remove(id),
       childSessionIds: {...state.childSessionIds}..remove(id),
+      sessionParents: {...state.sessionParents}..remove(id),
       permissions: {...state.permissions}
         ..removeWhere((_, sessionId) => sessionId == id),
       questions: {...state.questions}
@@ -176,6 +238,10 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       return state.copyWith(
         lanes: {...state.lanes}..remove(id),
         childSessionIds: {...state.childSessionIds, id},
+        sessionParents: {
+          ...state.sessionParents,
+          if (session.parentId != null) id: session.parentId!,
+        },
       );
     }
     final project = projectForSession(state.projects, session);
@@ -213,6 +279,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           : [...state.projects, project],
       lanes: {...state.lanes, id: lane},
       childSessionIds: {...state.childSessionIds}..remove(id),
+      sessionParents: {...state.sessionParents}..remove(id),
     );
   }
   if (event.type == 'session.stale') {
@@ -382,18 +449,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
     lane = lane.copyWith(updatedAt: _latest(lane.updatedAt, event.receivedAt));
   }
   if (_activityEvent(event.type)) {
-    final time = jsonObject(jsonObject(properties['info'])['time']);
-    final eventActivityAt = event.type == 'message.updated'
-        ? [
-            jsonTime(time['created']),
-            jsonTime(time['completed']),
-            event.receivedAt,
-          ].whereType<DateTime>().fold<DateTime?>(
-            null,
-            (latest, candidate) =>
-                latest == null ? candidate : _latest(latest, candidate),
-          )
-        : event.receivedAt;
+    final eventActivityAt = _activityTime(event);
     if (eventActivityAt != null) {
       lane = lane.copyWith(
         lastActivityAt: _latest(
