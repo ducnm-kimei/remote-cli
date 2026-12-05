@@ -8,6 +8,22 @@ ChatState apply(ChatState state, OpencodeEvent event) {
   if (event.sessionID != state.sessionId) return state;
   final properties = event.properties;
   switch (event.type) {
+    case 'session.stale':
+      final threshold = properties['thresholdMinutes'];
+      final entry = ProgressEntry(
+        text:
+            '⏹ Đã tự dừng vì không phản hồi ${threshold is int ? threshold : 60} phút.',
+        at: event.receivedAt ?? DateTime.now().toUtc(),
+      );
+      if (state.progressEntries.any(
+        (previous) => previous.at == entry.at && previous.text == entry.text,
+      )) {
+        return state;
+      }
+      return state.copyWith(
+        progressEntries: [...state.progressEntries, entry],
+        revision: state.revision + 1,
+      );
     case 'message.updated':
       final info = MessageInfo.fromJson(jsonObject(properties['info']));
       if (info.id.isEmpty) return state;

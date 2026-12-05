@@ -30,6 +30,8 @@ import '../servers/server_repository.dart';
 import 'lanes_controller.dart';
 import 'session_actions.dart';
 import 'session_preferences.dart';
+import 'stale_lane_monitor.dart';
+import '../../core/notify/notification_banner.dart';
 
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -71,11 +73,15 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   bool _editing = false;
   bool _showArchived = false;
   final Set<String> _selected = {};
+  Timer? _clock;
 
   @override
   void initState() {
     super.initState();
     _filter = widget.initialServerId;
+    _clock = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
@@ -88,6 +94,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
   @override
   void dispose() {
+    _clock?.cancel();
     _search.dispose();
     super.dispose();
   }
@@ -172,6 +179,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         .where((entry) => entry.lane.archivedAt != null || entry.flags.archived)
         .toList();
     final visible = active;
+    final now = ref.read(staleLaneClockProvider)();
+    final staleEntries = active
+        .where(
+          (entry) =>
+              entry.server.connection.status == ConnectionStatus.ready &&
+              staleLaneLabel(entry.lane, now) != null,
+        )
+        .toList();
 
     return GroupedPage(
       title: 'Chat',
@@ -229,6 +244,17 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                     selectedFilter == server.profile.id,
                   ),
               ],
+            ),
+          ),
+        if (staleEntries.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+            child: CupertinoButton.filled(
+              key: const ValueKey('stop-unresponsive-lanes'),
+              onPressed: () => _stopUnresponsive(staleEntries),
+              child: Text(
+                'Dừng các lane không phản hồi (${staleEntries.length})',
+              ),
             ),
           ),
         if (servers.isEmpty)
@@ -483,6 +509,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   Widget _sessionRow(_SessionEntry entry) {
     final lane = entry.lane;
     final key = '${entry.server.profile.id}/${lane.id}';
+    final unresponsive = staleLaneLabel(
+      lane,
+      ref.read(staleLaneClockProvider)(),
+    );
     final selected =
         usesSplitLayout(context) &&
         ref.watch(selectedSessionProvider) == entry.key;
@@ -496,16 +526,18 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       _relativeUpdatedAt(lane.updatedAt, DateTime.now().toUtc()),
     ];
     if (entry.flags.pinned) sub.add('Đã ghim');
-    final activity = lane.needsAttention
-        ? lane.pendingQuestion > 0
-              ? 'Agent hỏi cần bạn trả lời'
-              : 'Xin quyền cần bạn duyệt'
-        : lane.activity ??
-              switch (lane.status) {
-                LaneStatus.busy => 'Đang chạy',
-                LaneStatus.idle => 'Vừa xong',
-                LaneStatus.error => lane.lastError ?? 'Có lỗi',
-              };
+    final activity =
+        unresponsive ??
+        (lane.needsAttention
+            ? lane.pendingQuestion > 0
+                  ? 'Agent hỏi cần bạn trả lời'
+                  : 'Xin quyền cần bạn duyệt'
+            : lane.activity ??
+                  switch (lane.status) {
+                    LaneStatus.busy => 'Đang chạy',
+                    LaneStatus.idle => 'Vừa xong',
+                    LaneStatus.error => lane.lastError ?? 'Có lỗi',
+                  });
     return Dismissible(
       key: ValueKey('session-$key'),
       direction: _editing ? DismissDirection.none : DismissDirection.horizontal,
@@ -619,6 +651,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                             Icon(
                               lane.needsAttention
                                   ? Icons.help_outline
+                                  : unresponsive != null
+                                  ? Icons.warning_amber_rounded
                                   : lane.status == LaneStatus.busy
                                   ? Icons.autorenew
                                   : lane.status == LaneStatus.error
@@ -627,6 +661,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                               size: 15,
                               color: IosColors.resolve(
                                 lane.needsAttention
+                                    ? IosColors.warningLabel
+                                    : unresponsive != null
                                     ? IosColors.warningLabel
                                     : lane.status == LaneStatus.busy
                                     ? IosColors.accent
@@ -645,6 +681,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                                 style: IosTypography.caption.copyWith(
                                   color: IosColors.resolve(
                                     lane.needsAttention
+                                        ? IosColors.warningLabel
+                                        : unresponsive != null
                                         ? IosColors.warningLabel
                                         : lane.status == LaneStatus.busy
                                         ? IosColors.accent
@@ -679,7 +717,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                         ),
                       ),
                     )
-                  else if (lane.status == LaneStatus.busy && !_editing)
+                  else if (lane.status == LaneStatus.busy &&
+                      !_editing &&
+                      unresponsive == null)
                     Padding(
                       padding: const EdgeInsets.only(left: 8),
                       child: Pill(
@@ -715,6 +755,70 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   void _toggleSelection(String key) => setState(
     () => _selected.contains(key) ? _selected.remove(key) : _selected.add(key),
   );
+
+  Future<void> _stopUnresponsive(List<_SessionEntry> candidates) async {
+    final confirmed = await showCupertinoDialog<bool>(
+      context: context,
+      builder: (context) => CupertinoAlertDialog(
+        title: Text('Dừng ${candidates.length} lane không phản hồi?'),
+        content: const Text(
+          'Chỉ dừng lượt đang chạy; lịch sử trò chuyện sẽ được giữ lại.',
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Huỷ'),
+          ),
+          CupertinoDialogAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Dừng các lane'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final now = ref.read(staleLaneClockProvider)();
+    final current = <({String serverId, Lane lane})>[];
+    final connections = ref.read(connectionManagerProvider);
+    for (final entry in candidates) {
+      if (connections[entry.server.profile.id]?.status !=
+          ConnectionStatus.ready) {
+        continue;
+      }
+      final lane = ref
+          .read(visibleLanesProvider(entry.server.profile.id))
+          .lanes[entry.lane.id];
+      if (lane != null && staleLaneLabel(lane, now) != null) {
+        current.add((serverId: entry.server.profile.id, lane: lane));
+      }
+    }
+    if (current.isEmpty) return;
+    final results = await Future.wait(
+      current.map((entry) async {
+        try {
+          await ref
+              .read(lanesControllerProvider(entry.serverId).notifier)
+              .abortLane(entry.lane);
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }),
+    );
+    if (!mounted) return;
+    final failed = results.where((success) => !success).length;
+    ref
+        .read(notificationBannerProvider.notifier)
+        .show(
+          InAppNotice(
+            title: failed == 0
+                ? 'Đã gửi yêu cầu dừng ${results.length} lane.'
+                : 'Đã dừng ${results.length - failed}/${results.length} lane. Hãy thử lại các lane còn lại.',
+          ),
+        );
+  }
 
   Future<void> _open(_SessionEntry entry) async {
     unawaited(

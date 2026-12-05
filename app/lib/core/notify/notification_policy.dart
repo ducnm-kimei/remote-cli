@@ -229,6 +229,12 @@ class NotificationPolicy {
             opencodeError(event.properties['error']) ??
             lane?.lastError ??
             'Agent gặp lỗi.';
+      case 'session.stale':
+        kind = NotificationKind.stale;
+        final threshold = event.properties['thresholdMinutes'];
+        title =
+            '⏹ $laneTitle: đã tự dừng vì không phản hồi ${threshold is int ? threshold : 60} phút';
+        body = '';
       default:
         return null;
     }
@@ -236,7 +242,8 @@ class NotificationPolicy {
     if (context.foreground &&
         kind != NotificationKind.question &&
         kind != NotificationKind.permission &&
-        kind != NotificationKind.error) {
+        kind != NotificationKind.error &&
+        kind != NotificationKind.stale) {
       return null;
     }
     return NotificationIntent(
@@ -249,7 +256,8 @@ class NotificationPolicy {
       runId:
           kind == NotificationKind.idle ||
               kind == NotificationKind.error ||
-              kind == NotificationKind.progress
+              kind == NotificationKind.progress ||
+              kind == NotificationKind.stale
           ? notificationRunId(event: event, before: before, after: after)
           : null,
       delivery: context.foreground

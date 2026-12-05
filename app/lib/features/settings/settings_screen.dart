@@ -220,6 +220,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             NotificationKind.created: 'Lane mới',
             NotificationKind.error: 'Lỗi',
             NotificationKind.handoff: 'Tóm tắt và chuyển lane',
+            NotificationKind.stale: 'Lane tự dừng vì không phản hồi',
           }.entries)
             _switch(
               'notification-${entry.key.name}',
@@ -228,6 +229,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               (enabled) =>
                   controller.setKind(entry.key, enabled, serverId: selected),
             ),
+        ],
+      ),
+      GroupedSection(
+        title: 'Lane treo',
+        footer: const Text(
+          'Lane đang chờ bạn sẽ không tự dừng. Cảnh báo không phản hồi vẫn hiện khi tắt tự dừng.',
+        ),
+        children: [
+          _switch(
+            'auto-stop-stale-lanes',
+            'Tự dừng lane không phản hồi',
+            settings.autoStopStaleLanes,
+            controller.setAutoStopStaleLanes,
+            subtitle: 'Chỉ dừng lượt đang chạy; giữ nguyên lịch sử lane.',
+          ),
+          _value(
+            'stale-lane-threshold',
+            'Ngưỡng tự dừng',
+            '${settings.staleLaneThresholdMinutes} phút',
+            () => _chooseStaleThreshold(settings.staleLaneThresholdMinutes),
+          ),
         ],
       ),
       GroupedSection(
@@ -403,6 +425,34 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         () => ref
             .read(handoffRepositoryProvider.notifier)
             .settings(settings.copyWith(ratio: selected / 100)),
+      );
+    }
+  }
+
+  Future<void> _chooseStaleThreshold(int current) async {
+    final selected = await showCupertinoModalPopup<int>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Ngưỡng tự dừng lane treo'),
+        actions: [
+          for (final minutes in const [15, 30, 60, 120])
+            CupertinoActionSheetAction(
+              isDefaultAction: minutes == current,
+              onPressed: () => Navigator.pop(context, minutes),
+              child: Text('$minutes phút'),
+            ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    );
+    if (selected != null && mounted) {
+      await _save(
+        () => ref
+            .read(settingsControllerProvider.notifier)
+            .setStaleLaneThresholdMinutes(selected),
       );
     }
   }

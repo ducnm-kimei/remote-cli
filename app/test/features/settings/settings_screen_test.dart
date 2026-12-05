@@ -11,6 +11,45 @@ import '../../support/widget_helpers.dart';
 
 void main() {
   testWidgets(
+    'stale lane settings expose the default switch and all thresholds',
+    (tester) async {
+      final store = FakeSecureStore();
+      final container = ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+      await pumpTestApp(tester, container, location: '/settings');
+      final autoStop = find.byKey(const ValueKey('auto-stop-stale-lanes'));
+      await Scrollable.ensureVisible(tester.element(autoStop), alignment: .5);
+      await tester.pumpAndSettle();
+      expect(find.text('LANE TREO'), findsOneWidget);
+      expect(tester.widget<CupertinoSwitch>(autoStop).value, isTrue);
+      await tester.tap(autoStop);
+      await tester.pumpAndSettle();
+      final threshold = find.byKey(const ValueKey('stale-lane-threshold'));
+      await Scrollable.ensureVisible(tester.element(threshold), alignment: .5);
+      await tester.pumpAndSettle();
+      expect(find.text('60 phút'), findsOneWidget);
+      await tester.tap(threshold);
+      await tester.pumpAndSettle();
+      for (final minutes in [15, 30, 60, 120]) {
+        expect(
+          find.descendant(
+            of: find.byType(CupertinoActionSheet),
+            matching: find.text('$minutes phút'),
+          ),
+          findsOneWidget,
+        );
+      }
+      await tester.tap(find.text('30 phút'));
+      await tester.pumpAndSettle();
+      final saved = AppSettings.decode(store.values['settings.v1']!);
+      expect(saved.autoStopStaleLanes, isFalse);
+      expect(saved.staleLaneThresholdMinutes, 30);
+    },
+  );
+
+  testWidgets(
     'settings gear opens screen, toggles persist and restore after restart',
     (tester) async {
       final store = FakeSecureStore();

@@ -11,6 +11,7 @@ import '../../core/opencode/request_failure.dart';
 import '../lanes/lanes_controller.dart';
 import '../handoff/handoff_controller.dart';
 import '../progress/progress_prompt.dart';
+import '../progress/progress_state.dart';
 import 'chat_reducer.dart';
 import 'chat_state.dart';
 
@@ -117,7 +118,16 @@ class ChatController extends Notifier<ChatState> {
     scheduleMicrotask(() {
       if (ref.mounted) _setClient(ref.read(laneClientProvider(key.serverId)));
     });
-    return ChatState(sessionId: key.sessionId);
+    final lane = ref
+        .read(lanesControllerProvider(key.serverId))
+        .lanes[key.sessionId];
+    return ChatState(
+      sessionId: key.sessionId,
+      progressEntries: [
+        for (final notice in lane?.staleNotices ?? const [])
+          ProgressEntry(text: notice.text, at: notice.at),
+      ],
+    );
   }
 
   void _setClient(OpencodeClient? client) {

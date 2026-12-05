@@ -15,6 +15,7 @@ import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_repository.dart';
 import 'lane_state.dart';
 import 'lanes_controller.dart';
+import 'stale_lane_monitor.dart';
 
 String relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -436,13 +437,13 @@ class _UpgradeBanner extends StatelessWidget {
   );
 }
 
-class LaneBadges extends StatelessWidget {
+class LaneBadges extends ConsumerWidget {
   const LaneBadges({super.key, required this.lane});
 
   final Lane lane;
 
   @override
-  Widget build(BuildContext context) => Wrap(
+  Widget build(BuildContext context, WidgetRef ref) => Wrap(
     spacing: 8,
     runSpacing: 4,
     children: [
@@ -450,6 +451,15 @@ class LaneBadges extends StatelessWidget {
         Text('⚠️ Chờ duyệt (${lane.pendingPermission})'),
       if (lane.pendingQuestion > 0)
         Text('❓ Chờ trả lời (${lane.pendingQuestion})'),
+      if (staleLaneLabel(lane, ref.read(staleLaneClockProvider)())
+          case final label?)
+        Text(
+          label,
+          style: TextStyle(
+            color: Colors.amber.shade800,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
       if (!lane.needsAttention)
         Text(switch (lane.status) {
           LaneStatus.busy => '⏳ Đang chạy',

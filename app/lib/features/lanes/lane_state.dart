@@ -18,6 +18,8 @@ class Lane {
     this.archivedAt,
     this.activity,
     this.todos = const [],
+    this.lastActivityAt,
+    this.staleNotices = const [],
   });
 
   final String id;
@@ -33,6 +35,8 @@ class Lane {
   final DateTime? archivedAt;
   final String? activity;
   final List<OpencodeTodo> todos;
+  final DateTime? lastActivityAt;
+  final List<StaleLaneNotice> staleNotices;
 
   bool get needsAttention => pendingPermission > 0 || pendingQuestion > 0;
 
@@ -52,6 +56,8 @@ class Lane {
     String? activity,
     bool clearActivity = false,
     List<OpencodeTodo>? todos,
+    DateTime? lastActivityAt,
+    List<StaleLaneNotice>? staleNotices,
   }) => Lane(
     id: id,
     title: title ?? this.title,
@@ -66,7 +72,17 @@ class Lane {
     archivedAt: restore ? null : archivedAt ?? this.archivedAt,
     activity: clearActivity ? null : activity ?? this.activity,
     todos: todos ?? this.todos,
+    lastActivityAt: lastActivityAt ?? this.lastActivityAt,
+    staleNotices: staleNotices ?? this.staleNotices,
   );
+}
+
+class StaleLaneNotice {
+  const StaleLaneNotice({required this.text, required this.at, this.runId});
+
+  final String text;
+  final DateTime at;
+  final String? runId;
 }
 
 int compareLanes(Lane a, Lane b) {
@@ -97,6 +113,7 @@ class LaneState {
     Map<String, Map<String, dynamic>> permissionDetails = const {},
     Map<String, Map<String, dynamic>> questionDetails = const {},
     Set<String> childSessionIds = const {},
+    Map<String, String> sessionParents = const {},
     this.isLoading = false,
     this.hasSnapshot = false,
     this.reconnecting = false,
@@ -107,7 +124,8 @@ class LaneState {
        questions = Map.unmodifiable(questions),
        permissionDetails = Map.unmodifiable(permissionDetails),
        questionDetails = Map.unmodifiable(questionDetails),
-       childSessionIds = Set.unmodifiable(childSessionIds);
+       childSessionIds = Set.unmodifiable(childSessionIds),
+       sessionParents = Map.unmodifiable(sessionParents);
 
   final List<OpencodeProject> projects;
   final Map<String, Lane> lanes;
@@ -116,6 +134,7 @@ class LaneState {
   final Map<String, Map<String, dynamic>> permissionDetails;
   final Map<String, Map<String, dynamic>> questionDetails;
   final Set<String> childSessionIds;
+  final Map<String, String> sessionParents;
   final bool isLoading;
   final bool hasSnapshot;
   final bool reconnecting;
@@ -149,6 +168,7 @@ class LaneState {
     Map<String, Map<String, dynamic>>? permissionDetails,
     Map<String, Map<String, dynamic>>? questionDetails,
     Set<String>? childSessionIds,
+    Map<String, String>? sessionParents,
     bool? isLoading,
     bool? hasSnapshot,
     bool? reconnecting,
@@ -162,6 +182,7 @@ class LaneState {
     permissionDetails: permissionDetails ?? this.permissionDetails,
     questionDetails: questionDetails ?? this.questionDetails,
     childSessionIds: childSessionIds ?? this.childSessionIds,
+    sessionParents: sessionParents ?? this.sessionParents,
     isLoading: isLoading ?? this.isLoading,
     hasSnapshot: hasSnapshot ?? this.hasSnapshot,
     reconnecting: reconnecting ?? this.reconnecting,

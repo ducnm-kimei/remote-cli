@@ -27,6 +27,14 @@ class NotificationDeduplicator {
               before: transition.before,
               after: transition.after,
             );
+      case NotificationKind.stale:
+        identity =
+            intent.runId ??
+            notificationRunId(
+              event: transition.event,
+              before: transition.before,
+              after: transition.after,
+            );
       case NotificationKind.progress:
         // The todo diff ignores identical events; a later return to the same
         // step is still meaningful and must update the existing notification.

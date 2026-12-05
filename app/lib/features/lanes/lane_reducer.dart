@@ -6,6 +6,44 @@ import 'lane_state.dart';
 
 DateTime _latest(DateTime a, DateTime? b) => b != null && b.isAfter(a) ? b : a;
 
+bool _activityEvent(String type) =>
+    type.startsWith('message.') ||
+    type.startsWith('permission.') ||
+    type.startsWith('question.') ||
+    type.startsWith('tool.') ||
+    const {
+      'session.status',
+      'session.idle',
+      'session.error',
+      'todo.updated',
+    }.contains(type);
+
+DateTime? _activityTime(OpencodeEvent event) {
+  if (!_activityEvent(event.type)) return null;
+  if (event.type != 'message.updated') return event.receivedAt;
+  final time = jsonObject(jsonObject(event.properties['info'])['time']);
+  return [
+    jsonTime(time['created']),
+    jsonTime(time['completed']),
+    event.receivedAt,
+  ].whereType<DateTime>().fold<DateTime?>(
+    null,
+    (latest, candidate) =>
+        latest == null ? candidate : _latest(latest, candidate),
+  );
+}
+
+String? _rootSessionId(String id, Map<String, String> parents) {
+  final visited = <String>{};
+  while (visited.add(id)) {
+    final parent = parents[id];
+    if (parent == null) return id;
+    id = parent;
+  }
+  // Invalid ancestry must neither loop forever nor refresh an unrelated lane.
+  return null;
+}
+
 OpencodeProject projectForSession(
   List<OpencodeProject> projects,
   OpencodeSession session,
@@ -41,6 +79,7 @@ LaneState laneSnapshot({
   required List<PendingRequest> permissions,
   required List<PendingRequest> questions,
   required LaneState previous,
+  Map<String, DateTime> activityAt = const {},
 }) {
   final permissionMap = {
     for (final request in permissions) request.id: request.sessionId,
@@ -49,6 +88,21 @@ LaneState laneSnapshot({
     for (final request in questions) request.id: request.sessionId,
   };
   final allProjects = {for (final project in projects) project.id: project};
+  final sessionParents = {
+    for (final session in sessions)
+      if (session.parentId != null) session.id: session.parentId!,
+  };
+  final rootActivityAt = {...activityAt};
+  for (final session in sessions) {
+    if (session.parentId == null || statuses[session.id]?.isBusy != true) {
+      continue;
+    }
+    final rootId = _rootSessionId(session.id, sessionParents);
+    final childActivityAt = activityAt[session.id];
+    if (rootId != null && childActivityAt != null) {
+      rootActivityAt[rootId] = _latest(childActivityAt, rootActivityAt[rootId]);
+    }
+  }
   final lanes = <String, Lane>{};
   for (final session in sessions) {
     if (session.parentId != null || session.id.isEmpty) continue;
@@ -84,10 +138,14 @@ LaneState laneSnapshot({
       archivedAt: session.archivedAt,
       activity: old?.activity,
       todos: old?.todos ?? const [],
-      busySince: old?.status == LaneStatus.busy
-          ? old?.busySince
-          : busy
-          ? session.updatedAt
+      lastActivityAt: rootActivityAt[session.id] == null
+          ? old?.lastActivityAt
+          : _latest(rootActivityAt[session.id]!, old?.lastActivityAt),
+      staleNotices: old?.staleNotices ?? const [],
+      busySince: busy
+          ? (old?.status == LaneStatus.busy ? old?.busySince : null) ??
+                session.updatedAt ??
+                activityAt[session.id]
           : old?.busySince,
     );
   }
@@ -106,6 +164,7 @@ LaneState laneSnapshot({
       for (final session in sessions)
         if (session.parentId != null) session.id,
     },
+    sessionParents: sessionParents,
     reconnecting: previous.reconnecting,
   );
 }
@@ -126,11 +185,31 @@ LaneState apply(LaneState state, OpencodeEvent event) {
     );
   }
   if (id == null || id.isEmpty) return state;
+  if (state.sessionParents.containsKey(id)) {
+    final rootId = _rootSessionId(id, state.sessionParents);
+    final root = state.lanes[rootId];
+    final activityAt = _activityTime(event);
+    if (root != null &&
+        activityAt != null &&
+        (root.lastActivityAt == null ||
+            activityAt.isAfter(root.lastActivityAt!))) {
+      state = state.copyWith(
+        lanes: {
+          ...state.lanes,
+          rootId!: root.copyWith(
+            lastActivityAt: activityAt,
+            updatedAt: _latest(root.updatedAt, activityAt),
+          ),
+        },
+      );
+    }
+  }
   final old = state.lanes[id];
   if (event.type == 'session.deleted') {
     return state.copyWith(
       lanes: {...state.lanes}..remove(id),
       childSessionIds: {...state.childSessionIds}..remove(id),
+      sessionParents: {...state.sessionParents}..remove(id),
       permissions: {...state.permissions}
         ..removeWhere((_, sessionId) => sessionId == id),
       questions: {...state.questions}
@@ -159,6 +238,10 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       return state.copyWith(
         lanes: {...state.lanes}..remove(id),
         childSessionIds: {...state.childSessionIds, id},
+        sessionParents: {
+          ...state.sessionParents,
+          if (session.parentId != null) id: session.parentId!,
+        },
       );
     }
     final project = projectForSession(state.projects, session);
@@ -177,6 +260,8 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           : old?.archivedAt,
       activity: old?.activity,
       todos: old?.todos ?? const [],
+      lastActivityAt: old?.lastActivityAt,
+      staleNotices: old?.staleNotices ?? const [],
       updatedAt: _latest(
         old?.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         session.updatedAt ?? event.receivedAt,
@@ -194,6 +279,33 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           : [...state.projects, project],
       lanes: {...state.lanes, id: lane},
       childSessionIds: {...state.childSessionIds}..remove(id),
+      sessionParents: {...state.sessionParents}..remove(id),
+    );
+  }
+  if (event.type == 'session.stale') {
+    if (old == null) return state;
+    final runId = jsonString(properties['runID']);
+    if (runId != null &&
+        old.staleNotices.any((notice) => notice.runId == runId)) {
+      return state;
+    }
+    final threshold = properties['thresholdMinutes'];
+    final notice = StaleLaneNotice(
+      text:
+          '⏹ Đã tự dừng vì không phản hồi ${threshold is int ? threshold : 60} phút.',
+      at: event.receivedAt ?? DateTime.now().toUtc(),
+      runId: runId,
+    );
+    if (old.staleNotices.any(
+      (previous) => previous.at == notice.at && previous.text == notice.text,
+    )) {
+      return state;
+    }
+    return state.copyWith(
+      lanes: {
+        ...state.lanes,
+        id: old.copyWith(staleNotices: [...old.staleNotices, notice]),
+      },
     );
   }
   if (const [
@@ -239,6 +351,13 @@ LaneState apply(LaneState state, OpencodeEvent event) {
                           .where((sessionId) => sessionId == id)
                           .length,
                 updatedAt: _latest(old.updatedAt, event.receivedAt),
+                lastActivityAt: event.receivedAt == null
+                    ? old.lastActivityAt
+                    : _latest(
+                        old.lastActivityAt ??
+                            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+                        event.receivedAt,
+                      ),
               ),
             },
     );
@@ -315,10 +434,31 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         ),
       );
   }
+  if (lane == null && _activityEvent(event.type) && event.receivedAt != null) {
+    lane = old.copyWith(
+      updatedAt: _latest(old.updatedAt, event.receivedAt),
+      lastActivityAt: _latest(
+        old.lastActivityAt ?? old.updatedAt,
+        event.receivedAt,
+      ),
+    );
+  }
   if (lane == null) return state;
   // Message updates affect activity time only, never the lane's title or status.
   if (event.type != 'message.updated') {
     lane = lane.copyWith(updatedAt: _latest(lane.updatedAt, event.receivedAt));
+  }
+  if (_activityEvent(event.type)) {
+    final eventActivityAt = _activityTime(event);
+    if (eventActivityAt != null) {
+      lane = lane.copyWith(
+        lastActivityAt: _latest(
+          lane.lastActivityAt ??
+              DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          eventActivityAt,
+        ),
+      );
+    }
   }
   return state.copyWith(lanes: {...state.lanes, id: lane});
 }
