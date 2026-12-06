@@ -195,6 +195,17 @@ def timestamp(seconds):
     return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def timestamp_seconds(value):
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() if isinstance(value, str) else 0
+    except (ValueError, OverflowError, OSError):
+        return 0
+
+
+def latest_timestamp(*values):
+    return max(values, key=timestamp_seconds)
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -777,14 +788,18 @@ def process_identity(command):
     return {"backend": backend, "nativeId": sid, "headless": headless}
 
 
+class ProcessSnapshot(dict):
+    available = True
+
+
 def process_snapshot():
     """One ps for the current user on Darwin/Linux. Return sanitized metadata only."""
     try:
         result = subprocess.run(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,lstart=,command="],
                                 env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, timeout=2)
         if result.returncode:
-            return {}
-        rows = {}
+            raise OSError()
+        rows = ProcessSnapshot()
         for line in result.stdout.splitlines():
             match = re.match(r"^\s*(\d+)\s+(\d+)\s+(.{24})\s+(.*)$", line)
             if not match:
@@ -793,9 +808,12 @@ def process_snapshot():
             if started is not None:
                 rows[int(match[1])] = {"ppid": int(match[2]), "started": started,
                                        **process_identity(match[4])}
+        rows.available = bool(rows)
         return rows
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
-        return {}  # Never log exceptions/output: ps may contain private prompts.
+        rows = ProcessSnapshot()
+        rows.available = False
+        return rows  # Never log exceptions/output: ps may contain private prompts.
 
 
 def process_cwd(pid):
@@ -1735,6 +1753,7 @@ class AntigravityAdapter:
         self.auth_at, self.auth_signature = None, None
         self.native = []
         self.status_at, self.status_rows = None, {}
+        self.status_modified = {}
         self.status_lock = threading.Lock()
         self.status_refresh_requested = threading.Event()
         self.acp, self.settings = False, False
@@ -1816,7 +1835,7 @@ class AntigravityAdapter:
                            "Phiên bản Antigravity này không cho bridge kiểm soát quyền; hãy cập nhật agy")
 
     @staticmethod
-    def parse_status_table(output):
+    def parse_status_table(output, modified=None, previous=None):
         lines = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output).splitlines()
         for index, line in enumerate(lines):
             columns = list(re.finditer(r"\b(?:ID|STATUS|SIZE|MODIFIED|TITLE)\b", line))
@@ -1837,6 +1856,23 @@ class AntigravityAdapter:
                 if status not in ("active", "idle") or sid in rows:
                     return None
                 rows[sid] = status
+                if modified is not None:
+                    start, end = positions["MODIFIED"]
+                    value = row[start:end].strip(" │|")
+                    try:
+                        at = datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                    except (ValueError, OverflowError, OSError):
+                        match = re.fullmatch(r"(\d+)\s*(s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hours?|d|days?)(?:\s+ago)?", value)
+                        at = time.time() if value.lower() in ("now", "just now") else None
+                        if match:
+                            unit = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2][0]]
+                            at = time.time() - int(match[1]) * unit
+                            old = timestamp_seconds((previous or {}).get(sid))
+                            # A rounded human age is not evidence of a new message.
+                            if old and abs(at - old) < unit:
+                                at = old
+                    if at is not None:
+                        modified[sid] = timestamp(at)
             return rows
         return None
 
@@ -1846,18 +1882,19 @@ class AntigravityAdapter:
         if (self.status_at is not None and time.monotonic() - self.status_at < 3
                 or not self.status_lock.acquire(blocking=False)):
             return dict(self.status_rows)
-        rows = {}
+        rows, modified = {}, {}
         try:
             if self.binary and self.login_status() is True:
                 result = subprocess.run([self.binary, "conversations", "list", "--limit", "0"],
                                         cwd=str(self.bridge.state.resolve()), env=self.env,
                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
                 if result.returncode == 0:
-                    rows = self.parse_status_table(result.stdout) or {}
+                    rows = self.parse_status_table(result.stdout, modified, self.status_modified) or {}
         except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
             pass  # Do not log output: it can include titles or OAuth diagnostics.
         finally:
             self.status_rows = rows
+            self.status_modified = modified if rows else {}
             self.status_at = time.monotonic()
             self.status_lock.release()
         return dict(self.status_rows)
@@ -1926,7 +1963,10 @@ class AntigravityAdapter:
             if not isinstance(native_id, str) or not native_id or not isinstance(directory, str) or not os.path.isabs(directory):
                 continue
             sid = links.get(native_id, "agy:" + native_id)
-            modified = row.get("updatedAt") or now()
+            modified = row.get("updatedAt")
+            if not timestamp_seconds(modified):
+                # Unknown metadata is not new activity, including after restart.
+                modified = timestamp(0)
             result[sid] = {"id": sid, "backend": "antigravity", "directory": directory,
                            "title": row.get("title") or "Antigravity", "createdAt": modified,
                            "updatedAt": modified,
@@ -2125,7 +2165,11 @@ def claude_open_files():
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
-                 home=None, alias_output=None):
+                 home=None, alias_output=None, auto_archive_minutes=5, auto_archive_dry_run=False):
+        if type(auto_archive_minutes) is not int or auto_archive_minutes < 0:
+            raise ValueError("auto_archive_minutes must be a nonnegative integer")
+        self.auto_archive_minutes = auto_archive_minutes
+        self.auto_archive_dry_run = auto_archive_dry_run
         self.password = password
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
@@ -2153,6 +2197,14 @@ class Bridge:
                 CREATE INDEX IF NOT EXISTS claude_metadata_directory ON claude_metadata(directory);
                 CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
             """)
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(session_flags)")}
+            for name, kind in (("archived_by", "TEXT"), ("archived_at", "TEXT"), ("restored_at", "TEXT"),
+                               ("activity_at", "REAL"), ("viewed_at", "REAL"), ("archive_activity", "REAL"),
+                               ("restore_hold", "REAL")):
+                if name not in columns:
+                    self.db.execute("ALTER TABLE session_flags ADD COLUMN " + name + " " + kind)
+            self.db.execute("UPDATE session_flags SET archive_activity=? WHERE archived=1 AND archive_activity IS NULL",
+                            (time.time(),))
             self.db.commit()
         self.legacy_projects = projects is not None
         self.home = Path(home or Path.home())
@@ -2291,10 +2343,176 @@ class Bridge:
                     files.index = entries
                     files.paths = {Path(name).stem: Path(name) for _, name, _ in entries}
                 self.scanned_at, self.scan_at = now(), time.monotonic()
+            # Reuse the same metadata/process snapshot; never open transcripts here.
+            self.auto_archive(indexes, apply=refresh)
         finally:
             with self.scan_condition:
                 self.scan_running = False
                 self.scan_condition.notify_all()
+
+    def flag(self, sid):
+        row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
+                              "archive_activity,restore_hold FROM session_flags WHERE id=?", (sid,)).fetchone()
+        return dict(zip(("archived", "archivedBy", "archivedAt", "restoredAt", "activityAt", "viewedAt",
+                         "archiveActivity", "restoreHold"), row)) if row else {}
+
+    def activity_time(self, session, flag):
+        modified = timestamp_seconds(session.get("updatedAt"))
+        if session.get("backend") == "antigravity" and self.agy.status_modified:
+            # MODIFIED is activity evidence; preserve ACP's stable list ordering.
+            native = self.agy.conversation(session["id"])
+            modified = max(modified, timestamp_seconds(self.agy.status_modified.get(native)))
+        return max(modified, flag.get("activityAt") or 0)
+
+    def set_archive(self, sid, archived, activity, manual=False):
+        at = now()
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO session_flags(id) VALUES (?)", (sid,))
+            if archived:
+                self.db.execute("UPDATE session_flags SET archived=1,archived_by=?,archived_at=?,archive_activity=? WHERE id=?",
+                                ("manual" if manual else "auto", at, activity, sid))
+            else:
+                self.db.execute("UPDATE session_flags SET archived=0,restored_at=?,restore_hold=? WHERE id=?",
+                                (at, time.time() if manual else None, sid))
+
+    def apply_flags(self, session, restore=True):
+        flag = self.flag(session["id"])
+        activity = self.activity_time(session, flag)
+        if (restore and flag.get("archived") and flag.get("archiveActivity") is not None and
+                activity > flag["archiveActivity"] and not self.auto_archive_dry_run):
+            self.set_archive(session["id"], False, activity)
+            flag = self.flag(session["id"])
+            session.update(archived=False)
+            session.update({key: flag[key] for key in ("archivedBy", "archivedAt", "restoredAt") if flag.get(key)})
+            self.bus.emit("session.updated", session["id"], session, session["backend"])
+        session["archived"] = bool(flag.get("archived"))
+        session.update({key: flag[key] for key in ("archivedBy", "archivedAt", "restoredAt") if flag.get(key)})
+        return session
+
+    def record_activity(self, sid):
+        # Called for actual app/CLI messages, never for history reads or heartbeats.
+        self.db.execute("INSERT OR IGNORE INTO session_flags(id) VALUES (?)", (sid,))
+        self.db.execute("UPDATE session_flags SET activity_at=? WHERE id=?", (time.time(), sid))
+
+    def view_session(self, sid, strict=True):
+        sid = self.session_id(sid)
+        if not (re.fullmatch(r"(?:[0-9a-f]{16}:)?" + UUID_PATTERN, sid) or
+                re.fullmatch(r"agy:(?:bridge:)?[\w-]{1,128}", sid)):
+            if not strict:
+                return {"ok": False}
+            raise ApiError(400, "invalid_session", "ID phiên không hợp lệ.")
+        with self.lock:
+            self.check_open()
+            self.db.execute("INSERT OR IGNORE INTO session_flags(id) VALUES (?)", (sid,))
+            self.db.execute("UPDATE session_flags SET viewed_at=? WHERE id=?", (time.time(), sid))
+            self.db.commit()
+        return {"ok": True}
+
+    def archive_protected(self, session):
+        sid = session["id"]
+        runtime = self.runtimes.get(sid)
+        if runtime and (runtime.status == "busy" or runtime.stopping or
+                        runtime.process is not None and runtime.process.poll() is None or
+                        getattr(runtime, "turn_done", None) is not None and not runtime.turn_done.is_set()):
+            return True
+        return (session.get("liveOnTerminal") or session.get("state") in ("running", "waiting") or
+                session.get("status") in ("busy", "active") or sid in self.process_live or
+                any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+
+    def auto_archive(self, indexes, apply=True):
+        """Metadata only; a bounded batch, with short per-session transactions.
+
+        Cold lists establish the snapshot without archiving before Chat can send
+        its first heartbeat. Manual refresh and the existing five-minute tick apply it.
+        """
+        with self.lock:
+            stored = {sid: json.loads(raw) for sid, raw in self.db.execute("SELECT id,value FROM sessions")}
+            agy = self.agy.sessions(discover=False)
+        aliases = {}
+        for sid, value in stored.items():
+            if value.get("backend") == "claude":
+                aid = value.get("account", self.default_account)
+                native = value.get("nativeId", sid.split(":")[-1])
+                aliases[native if self.legacy_projects else aid + ":" + native] = sid
+        sources, paths = {}, {}
+        for aid, entries in indexes.items():
+            for _, name, info in entries:
+                native = Path(name).stem
+                key = native if self.legacy_projects else aid + ":" + native
+                sid = aliases.get(key, key)
+                sources[sid] = {"id": sid, "backend": "claude", "account": aid, "nativeId": native,
+                                "updatedAt": timestamp(info.st_mtime), "status": "idle", "state": "idle"}
+                paths[sid] = name
+        for sid, value in agy.items():
+            sources[sid] = {key: value[key] for key in ("id", "backend", "updatedAt", "status", "state")}
+        for sid, value in stored.items():
+            if value.get("backend") not in ("claude", "antigravity"):
+                continue
+            source = sources.get(sid)
+            sources[sid] = {key: value[key] for key in
+                            ("id", "backend", "updatedAt", "status", "state", "origin", "account", "nativeId") if key in value}
+            if source:
+                sources[sid]["updatedAt"] = latest_timestamp(value["updatedAt"], source["updatedAt"])
+                if source.get("status") in ("active", "busy") or source.get("state") in ("running", "waiting"):
+                    sources[sid].update(status=source["status"], state=source["state"])
+        with self.lock:
+            flags = {sid: (archived, activity, hold, viewed, watermark)
+                     for sid, archived, activity, hold, viewed, watermark in self.db.execute(
+                         "SELECT id,archived,activity_at,restore_hold,viewed_at,archive_activity FROM session_flags")}
+        if not apply:
+            return 0
+        cutoff = time.time() - self.auto_archive_minutes * 60
+        candidates = []
+        for sid, source in sources.items():
+            archived, activity, hold, viewed, watermark = flags.get(sid, (0, 0, 0, 0, None))
+            latest = self.activity_time(source, {"activityAt": activity})
+            if (archived and watermark is not None and latest > watermark or
+                    not archived and self.auto_archive_minutes and latest and latest <= cutoff and
+                    latest > (hold or 0) and (viewed or 0) < cutoff):
+                candidates.append((sid, source))
+        changed = 0
+        for sid, source in candidates:
+            if changed >= 200 or self.closed.is_set():
+                break
+            try:
+                # Catch a resume/write since the OS snapshot without reparsing JSONL.
+                source = dict(source)
+                if sid in paths:
+                    info = os.stat(paths[sid], follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    source["updatedAt"] = latest_timestamp(source["updatedAt"], timestamp(info.st_mtime))
+                with self.lock:
+                    self.check_open()
+                    flag = self.flag(sid)
+                    activity = self.activity_time(source, flag)
+                    restore = (flag.get("archived") and flag.get("archiveActivity") is not None and
+                               activity > flag["archiveActivity"])
+                    self.classify_session(source, sid in stored,
+                                          any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+                    eligible = (not flag.get("archived") and self.auto_archive_minutes and activity and activity <= cutoff
+                                and activity > (flag.get("restoreHold") or 0) and (flag.get("viewedAt") or 0) < cutoff
+                                and not self.archive_protected(source) and getattr(self.processes, "available", True))
+                    if not restore and not eligible:
+                        continue
+                    if self.auto_archive_dry_run:
+                        changed += 1
+                        continue
+                    self.set_archive(sid, not restore, activity)
+                    changed += 1
+                    # Only publish already known full metadata, never read a transcript.
+                    value = stored.get(sid) or agy.get(sid)
+                    if value is None and sid in paths:
+                        cached = self.file_accounts[source["account"]].cache.get(paths[sid])
+                        if cached:
+                            value = self.scoped_session(cached[1], source["account"])
+                    if value:
+                        value = self.apply_flags(dict(value, **source), restore=False)
+                        self.bus.emit("session.updated", sid, value, source["backend"])
+            except Exception:
+                continue  # One damaged/disappearing session must not stop the batch.
+        self.log.info("sessions.auto_archive count=%d dry_run=%s", changed, self.auto_archive_dry_run)
+        return changed
 
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None):
         matches, pids = {}, dict(registry)
@@ -2490,7 +2708,8 @@ class Bridge:
             if isinstance(default.get("loggedIn"), bool):
                 backend["loggedIn"] = default["loggedIn"]
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)],
-                      "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True}
+                      "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
+                      "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(archive=True)
             backend["capabilities"]["diskCleanup"] = True
@@ -2687,9 +2906,8 @@ class Bridge:
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids)
             result = []
-            flags = dict(self.db.execute("SELECT id,archived FROM session_flags"))
             for sid, value in sessions.items():
-                value["archived"] = bool(flags.get(sid, 0))
+                self.apply_flags(value)
             for aid in list(self.accounts) + ["antigravity"]:
                 rows = sorted((row for row in sessions.values()
                                if row.get("account", "antigravity") == aid
@@ -2733,6 +2951,7 @@ class Bridge:
                 if session and (session["updatedAt"] < value["updatedAt"] or "state" not in session):
                     session["state"] = value.get("state", "idle")
                 session = dict(value, **session) if session else value
+                session["updatedAt"] = latest_timestamp(session["updatedAt"], value["updatedAt"])
                 if not real_user_title(session["title"]):
                     session["title"] = value["title"]
                 session["status"] = native[0]["status"]
@@ -2743,8 +2962,15 @@ class Bridge:
                 session.setdefault("nativeId", sid.split(":")[-1])
             elif sid.split(":")[-1] in self.claude_signals[aid].live_sessions:
                 session = self.scoped_session(self.claude_signals[aid].live_sessions[sid.split(":")[-1]], aid)
-        if session is None and sid.startswith("agy:"):
-            session = self.agy.sessions(discover=False).get(sid)
+        if sid.startswith("agy:"):
+            native = self.agy.sessions(discover=False).get(sid)
+            if native:
+                if session:
+                    session["updatedAt"] = latest_timestamp(session["updatedAt"], native["updatedAt"])
+                    if native["status"] in ("active", "busy") or native["state"] in ("running", "waiting"):
+                        session.update(status=native["status"], state=native["state"])
+                else:
+                    session = native
         if session is None:
             raise ApiError(404, "session_not_found", "Không tìm thấy session.")
         if sid in self.runtimes:
@@ -2763,9 +2989,7 @@ class Bridge:
         app_owned = stored is not None or self.db.execute(
             "SELECT 1 FROM prompts WHERE session IN (?,?) LIMIT 1", (sid, legacy_id)).fetchone() is not None
         waiting = any(value["request"]["sessionId"] == sid for value in self.pending.values())
-        flag = self.db.execute("SELECT archived FROM session_flags WHERE id=?", (sid,)).fetchone()
-        session["archived"] = bool(flag and flag[0])
-        return self.classify_session(session, app_owned, waiting)
+        return self.apply_flags(self.classify_session(session, app_owned, waiting))
 
     def archive(self, sid, body):
         if type(body.get("archived")) is not bool:
@@ -2773,13 +2997,10 @@ class Bridge:
         self.inspect_session(sid, force=True)
         with self.lock:
             session = self.session(sid, check_recovery=False)
-            if body["archived"] and (session.get("liveOnTerminal") or session["state"] in ("running", "waiting") or
-                                     session["status"] in ("busy", "active")):
+            if body["archived"] and self.archive_protected(session):
                 raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ; không thể lưu trữ.")
-            self.db.execute("INSERT OR REPLACE INTO session_flags VALUES (?,?)",
-                            (session["id"], int(body["archived"])))
-            self.db.commit()
-            session["archived"] = body["archived"]
+            self.set_archive(session["id"], body["archived"], self.activity_time(session, self.flag(session["id"])), manual=True)
+            self.apply_flags(session, restore=False)
             self.bus.emit("session.updated", session["id"], session, session["backend"])
             return session
 
@@ -3055,6 +3276,7 @@ class Bridge:
         with self.lock:
             self.check_open()
             self.db.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?)", (sid, message["id"], encode(message)))
+            self.record_activity(sid)
             self.db.commit()
 
     def messages(self, sid, limit, before):
@@ -3240,6 +3462,9 @@ class Bridge:
             parts.append({"id": pid + ":" + str(len(parts)), "type": "text", "text": "📎 Ảnh đính kèm: " + image["name"]})
         user = {"id": pid, "role": "user", "createdAt": now(), "pending": True, "parts": parts}
         self.store_message(sid, user)
+        if self.flag(sid).get("archived"):
+            self.set_archive(sid, False, time.time())
+        self.apply_flags(session, restore=False)
         session.update(updatedAt=now(), status="idle", origin="app", state="idle")
         if session["title"] in ("Claude Code", "Antigravity"):
             session["title"] = text[:120] or "Ảnh đính kèm"
@@ -3385,11 +3610,20 @@ class Bridge:
             expired = []
             with self.lock:
                 for sid, runtime in list(self.runtimes.items()):
-                    if runtime.status != "busy" and time.monotonic() - runtime.last_used >= self.idle_seconds:
-                        self.runtimes.pop(sid)
+                    idle = min(self.idle_seconds, self.auto_archive_minutes * 60) if self.auto_archive_minutes else self.idle_seconds
+                    done = getattr(runtime, "turn_done", None)
+                    if (runtime.status != "busy" and (done is None or done.is_set()) and
+                            time.monotonic() - runtime.last_used >= idle):
+                        # Keep ownership until the OS process has actually exited.
+                        # A simultaneous archive scan must still see stopping/alive.
+                        runtime.stopping = True
                         expired.append(runtime)
             for runtime in expired:
                 runtime.stop()
+                with self.lock:
+                    if (self.runtimes.get(runtime.sid) is runtime and
+                            (runtime.process is None or runtime.process.poll() is not None)):
+                        self.runtimes.pop(runtime.sid)
 
     def close(self):
         with self.lock:
@@ -4179,8 +4413,11 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError()
                     except ValueError:
                         raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–500.")
+                    bridge.view_session(path[1], strict=False)
                     result = bridge.messages(path[1], limit, query.get("before", [None])[0])
                 elif len(path) == 2 and path[0] == "sessions":
+                    if not path[1].startswith("ses_"):
+                        bridge.view_session(path[1], strict=False)
                     bridge.refresh_snapshot()
                     bridge.inspect_session(path[1])
                     with bridge.lock:
@@ -4205,6 +4442,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.interrupt(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "recover":
                     self.respond(200, bridge.recover(path[1]))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "view":
+                    self.respond(200, bridge.view_session(path[1]))
                 elif len(path) == 3 and path[0] == "permissions" and path[2] == "reply":
                     self.respond(200, bridge.reply(path[1], self.body()))
                 else:
@@ -4289,7 +4528,20 @@ def is_bridge_command(command, script, port):
         if not Path(script).is_absolute() or args[1] != str(script):
             return False
         options = args[2:]
-        return options == ["--port", str(port)] or (port == 4097 and not options)
+        seen, listener_port = set(), 4097
+        while options:
+            option = options.pop(0)
+            if option in seen:
+                return False
+            seen.add(option)
+            if option == "--auto-archive-dry-run":
+                continue
+            if option not in ("--port", "--auto-archive-minutes") or not options or not re.fullmatch(r"\d+", options[0]):
+                return False
+            value = int(options.pop(0))
+            if option == "--port":
+                listener_port = value
+        return listener_port == port
     except ValueError:
         return False
 
@@ -4341,6 +4593,10 @@ def main():
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--port", type=int, default=4097)
+    parser.add_argument("--auto-archive-minutes", type=int, default=5,
+                        help="Archive inactive Claude/Antigravity sessions after N minutes (0 disables).")
+    parser.add_argument("--auto-archive-dry-run", action="store_true",
+                        help="Count auto-archive candidates without changing archive flags.")
     parser.add_argument("--check-listener", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stop-listener", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--mcp-stdio", action="store_true", help=argparse.SUPPRESS)
@@ -4351,6 +4607,8 @@ def main():
     parser.add_argument("--auth-binary", help=argparse.SUPPRESS)
     parser.add_argument("--auth-config-dir", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.auto_archive_minutes < 0:
+        parser.error("--auto-archive-minutes phải không âm.")
     if args.auth_action:
         if not args.auth_backend:
             parser.error("Thiếu backend xác thực.")
@@ -4367,7 +4625,8 @@ def main():
     if not password or len(password) > 4096:
         parser.error("Cần mật khẩu không rỗng từ dòng đầu stdin (tối đa 4096 ký tự).")
     os.umask(0o077)
-    bridge = Bridge(password)
+    bridge = Bridge(password, auto_archive_minutes=args.auto_archive_minutes,
+                    auto_archive_dry_run=args.auto_archive_dry_run)
     server = None
     try:
         server = BridgeHTTPServer(args.port, bridge)

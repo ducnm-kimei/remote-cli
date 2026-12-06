@@ -30,6 +30,8 @@ class Lane {
     this.origin,
     this.sessionState,
     this.remoteArchived,
+    this.archivedBy,
+    this.restoredAt,
     this.liveOnTerminal,
     this.liveKind,
     this.parentSessionId,
@@ -44,6 +46,8 @@ class Lane {
   final SessionOrigin? origin;
   final AgentSessionState? sessionState;
   final bool? remoteArchived;
+  final String? archivedBy;
+  final DateTime? restoredAt;
   final bool? liveOnTerminal;
   final String? liveKind;
   final String? parentSessionId;
@@ -107,6 +111,8 @@ class Lane {
     SessionOrigin? origin,
     AgentSessionState? sessionState,
     bool? remoteArchived,
+    String? archivedBy,
+    DateTime? restoredAt,
     bool? liveOnTerminal,
     String? liveKind,
     String? parentSessionId,
@@ -121,6 +127,8 @@ class Lane {
     origin: origin ?? this.origin,
     sessionState: sessionState ?? this.sessionState,
     remoteArchived: remoteArchived ?? this.remoteArchived,
+    archivedBy: archivedBy ?? this.archivedBy,
+    restoredAt: restoredAt ?? this.restoredAt,
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
     liveKind: liveKind ?? this.liveKind,
     parentSessionId: parentSessionId ?? this.parentSessionId,

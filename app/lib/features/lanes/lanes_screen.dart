@@ -19,6 +19,7 @@ import 'lane_state.dart';
 import 'lanes_controller.dart';
 import 'stale_lane_monitor.dart';
 import 'cleanup_screen.dart';
+import 'auto_archive_server_info.dart';
 import '../../core/agents/project_label.dart';
 
 String relativeUpdatedAt(DateTime updatedAt, DateTime now) {
@@ -172,6 +173,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
       body: SafeArea(
         child: Column(
           children: [
+            if (!chatOnly) AutoArchiveServerInfo(serverId: widget.serverId),
             if (!chatOnly)
               FreeModelBanner(
                 key: ValueKey('models-${widget.serverId}'),

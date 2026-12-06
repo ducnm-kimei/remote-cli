@@ -46,6 +46,7 @@ import 'request_cards.dart';
 import 'session_automation.dart';
 import 'session_automation_controls.dart';
 import 'permission_automation_policy.dart';
+import 'session_view_heartbeat.dart';
 
 class ChatScreen extends ConsumerStatefulWidget {
   const ChatScreen({
@@ -1448,7 +1449,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         await _controller.refresh(silent: true);
         return mounted && ref.read(chatControllerProvider(_key)).error == null;
       },
-      child: page,
+      child: SessionViewHeartbeat(
+        serverId: widget.serverId,
+        sessionId: widget.lane.id,
+        child: page,
+      ),
     );
   }
 }

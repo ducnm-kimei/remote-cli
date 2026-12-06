@@ -41,7 +41,8 @@ class MultiAccountTest(unittest.TestCase):
 
     def open_bridge(self):
         self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
-                                alias_output=self.aliases, binary=str(self.fake), agy_binary=False)
+                                alias_output=self.aliases, binary=str(self.fake), agy_binary=False,
+                                auto_archive_minutes=0)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

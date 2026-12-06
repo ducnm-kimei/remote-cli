@@ -126,6 +126,8 @@ LaneState laneSnapshot({
       remoteArchived: session is AccountSession
           ? session.source.archived
           : null,
+      archivedBy: session is AccountSession ? session.source.archivedBy : null,
+      restoredAt: session is AccountSession ? session.source.restoredAt : null,
       liveOnTerminal: session is AccountSession
           ? session.source.liveOnTerminal
           : null,
@@ -278,6 +280,12 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       origin: SessionOrigin.parse(info['origin']) ?? old?.origin,
       sessionState: AgentSessionState.parse(info['state']) ?? old?.sessionState,
       remoteArchived: info['remoteArchived'] as bool? ?? old?.remoteArchived,
+      archivedBy: info.containsKey('archivedBy')
+          ? jsonString(info['archivedBy'])
+          : old?.archivedBy,
+      restoredAt:
+          DateTime.tryParse(info['restoredAt'] as String? ?? '') ??
+          old?.restoredAt,
       liveOnTerminal: info['liveOnTerminal'] as bool? ?? old?.liveOnTerminal,
       liveKind: info.containsKey('liveKind')
           ? jsonString(info['liveKind'])
