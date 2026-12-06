@@ -11,15 +11,71 @@ import 'rc_bridge_client.dart';
 // to the daemon; all app identities include the backend, including permission IDs.
 class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   BridgeSessionClient(this.bridge, this.backend, BridgeBackendInfo info)
-    : capabilities = BackendCapabilities.bridge(backend, info.capabilities),
+    : accounts = info.accounts,
+      capabilities = BackendCapabilities.bridge(backend, info.capabilities),
       super(baseUrl: bridge.baseUrl, timeout: bridge.timeout);
 
   final RcBridgeClient bridge;
   final AgentBackendId backend;
   final BackendCapabilities capabilities;
+  final List<BridgeAccount> accounts;
+  Future<bool> Function(String sessionId)? confirmActiveSend;
+  Future<List<BridgeSession>>? _snapshot;
+  Future<List<BridgePermission>>? _permissionsSnapshot;
+  Future<List<OpencodeSession>>? _loadingMore;
+  int _refreshGeneration = 0;
+  String? _nextCursor;
+  bool get hasMore => _nextCursor != null;
+
+  void beginRefresh() {
+    _refreshGeneration++;
+    _snapshot = null;
+    _permissionsSnapshot = null;
+    _loadingMore = null;
+    _nextCursor = null;
+  }
+
+  Future<List<BridgeSession>> _list() {
+    final generation = _refreshGeneration;
+    return _snapshot ??= () async {
+      final page = await bridge.sessionPage(backend: backend.name);
+      if (generation == _refreshGeneration) _nextCursor = page.nextCursor;
+      return page.sessions;
+    }();
+  }
+
+  Future<List<BridgePermission>> _permissions() =>
+      _permissionsSnapshot ??= bridge.permissions();
+
+  Future<List<OpencodeSession>> loadMore() {
+    final generation = _refreshGeneration;
+    return _loadingMore ??= _loadMore(generation).whenComplete(() {
+      if (generation == _refreshGeneration) _loadingMore = null;
+    });
+  }
+
+  Future<List<OpencodeSession>> _loadMore(int generation) async {
+    final previous = await _list();
+    final cursor = _nextCursor;
+    if (cursor == null || generation != _refreshGeneration) return const [];
+    final page = await bridge.sessionPage(
+      backend: backend.name,
+      before: cursor,
+    );
+    if (generation != _refreshGeneration) return const [];
+    _nextCursor = page.nextCursor;
+    _snapshot = Future.value(
+      {
+        for (final row in [...previous, ...page.sessions]) row.id: row,
+      }.values.toList(),
+    );
+    return page.sessions.map(normalizeSession).toList();
+  }
+
   BridgeEvent? authFailure(String sessionId) =>
       bridge.authFailure(backend.name, local(sessionId));
   final _sessions = <String, BridgeSession>{};
+  final _statuses = <String, String>{};
   final _infos = <String, Map<String, dynamic>>{};
   final _parts = <String, Map<String, dynamic>>{};
   final _seen = <String>{};
@@ -36,7 +92,9 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
 
   OpencodeSession normalizeSession(BridgeSession session) {
     _sessions[session.id] = session;
-    return OpencodeSession(
+    _statuses[session.id] = session.status.name;
+    return AccountSession(
+      source: session,
       id: scoped(session.id),
       backend: backend,
       directory: session.directory,
@@ -49,7 +107,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   @override
   Future<List<OpencodeSession>> sessions(String directory) async => [
     if (capabilities.sessions)
-      for (final session in await bridge.sessions(backend: backend.name))
+      for (final session in await _list())
         if (directory.isEmpty || directory == session.directory)
           normalizeSession(session),
   ];
@@ -70,11 +128,24 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     );
   }
 
+  Future<OpencodeSession> createForAccount(
+    String directory, {
+    String? title,
+    String? account,
+  }) async => normalizeSession(
+    await bridge.createSession(
+      backend: backend.name,
+      directory: directory,
+      title: title,
+      account: account,
+    ),
+  );
+
   @override
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
   }) async {
-    final sessions = await bridge.sessions(backend: backend.name);
+    final sessions = await _list();
     return {
       for (final session in sessions)
         if (directory == null ||
@@ -228,15 +299,46 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     bool noReply = false,
   }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ gửi tin.');
+    var confirmed = false;
+    final deadline = DateTime.now().add(timeout - const Duration(seconds: 1));
+    Future<bool> confirm() async =>
+        await confirmActiveSend
+                ?.call(sessionId)
+                .timeout(const Duration(seconds: 20), onTimeout: () => false) ==
+            true &&
+        DateTime.now().isBefore(deadline);
+    final promptId = messageId ?? newMessageId();
     try {
-      await bridge.prompt(
-        local(sessionId),
-        id: messageId ?? newMessageId(),
-        text: text,
-        model: capabilities.models && model?.providerId == backend.name
-            ? model?.modelId
-            : null,
-      );
+      if (_statuses[local(sessionId)] == 'active') {
+        confirmed = await confirm();
+        if (!confirmed) {
+          throw const RcBridgeException(
+            'session_active',
+            'Đã huỷ gửi vào session đang chạy ở terminal.',
+            status: 409,
+          );
+        }
+      }
+      Future<void> send() async {
+        await bridge.prompt(
+          local(sessionId),
+          id: promptId,
+          text: text,
+          model: capabilities.models && model?.providerId == backend.name
+              ? model?.modelId
+              : null,
+          confirmActive: confirmed,
+        );
+      }
+
+      try {
+        await send();
+      } on RcBridgeException catch (error) {
+        if (error.code != 'session_active' || confirmed) rethrow;
+        confirmed = await confirm();
+        if (!confirmed) rethrow;
+        await send();
+      }
     } on RcBridgeException catch (error) {
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));
@@ -269,7 +371,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     required String directory,
   }) async => [
     if (capabilities.permissions)
-      for (final permission in await bridge.permissions())
+      for (final permission in await _permissions())
         if (permission.backend == backend.name)
           PermissionRequest.fromJson(permissionData(permission)),
   ];
@@ -277,7 +379,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   Future<List<PendingRequest>> pendingPermissions({String? directory}) async =>
       [
         if (capabilities.permissions)
-          for (final permission in await bridge.permissions())
+          for (final permission in await _permissions())
             if (permission.backend == backend.name)
               PendingRequest.fromJson(permissionData(permission)),
       ];
@@ -321,6 +423,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         final session = normalizeSession(BridgeSession.fromJson(data));
         yield normalized(event.type, {'info': session.toJson()});
       case 'session.status':
+        _statuses[event.sessionId] = data['status'] as String;
         yield normalized('session.status', {
           'status': {'type': data['status']},
         });
@@ -386,4 +489,25 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         });
     }
   }
+}
+
+class AccountSession extends OpencodeSession {
+  const AccountSession({
+    required this.source,
+    required super.id,
+    required super.backend,
+    required super.directory,
+    required super.projectId,
+    required super.title,
+    super.updatedAt,
+  });
+  final BridgeSession source;
+
+  @override
+  Map<String, dynamic> toJson() => {
+    ...super.toJson(),
+    'account': source.account,
+    'accountLabel': source.accountLabel,
+    'terminalActive': source.status == BridgeSessionStatus.active,
+  };
 }

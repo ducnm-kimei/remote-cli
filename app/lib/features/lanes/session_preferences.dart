@@ -130,11 +130,12 @@ final recentProjectProvider =
 
 class RecentProjectController extends AsyncNotifier<Map<String, String>> {
   static const storageKey = 'ui.server-projects.v1';
+  String get preferenceKey => storageKey;
   Future<void> _tail = Future.value();
 
   @override
   Future<Map<String, String>> build() async {
-    final raw = await ref.read(secureStoreProvider).read(storageKey);
+    final raw = await ref.read(secureStoreProvider).read(preferenceKey);
     if (raw == null) return const {};
     final decoded = jsonDecode(raw);
     if (decoded is! Map) return const {};
@@ -153,7 +154,9 @@ class RecentProjectController extends AsyncNotifier<Map<String, String>> {
         ...previous,
         serverId: directory,
       });
-      await ref.read(secureStoreProvider).write(storageKey, jsonEncode(next));
+      await ref
+          .read(secureStoreProvider)
+          .write(preferenceKey, jsonEncode(next));
       if (ref.mounted) state = AsyncData(next);
     });
     _tail = operation.then<void>((_) {}, onError: (Object _, StackTrace _) {});

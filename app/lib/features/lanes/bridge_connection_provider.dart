@@ -8,6 +8,7 @@ import '../../core/bridge/bridge_session_client.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/ssh/ssh_connector.dart';
 import '../../core/storage/secure_store.dart';
+import 'claude_accounts.dart';
 
 final openBridgeProvider =
     Provider<Future<RcBridgeConnection> Function(SshConnection, String)>((ref) {
@@ -17,7 +18,7 @@ final openBridgeProvider =
         secureStore: store,
         serverId: serverId,
       ).connect();
-    });
+    }, retry: (count, error) => null);
 
 class BridgeBackends {
   BridgeBackends(this.connection, this.clients);
@@ -132,10 +133,13 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
         .firstOrNull;
     if (backendInfo == null) continue;
     final client = BridgeSessionClient(connection.client, id, backendInfo);
+    client.confirmActiveSend = (sessionId) => ref.mounted
+        ? ref.read(activeSessionConfirmationProvider)(sessionId)
+        : Future.value(false);
     if (client.capabilities.sessions) clients[id] = client;
   }
   return BridgeBackends(connection, clients);
-});
+}, retry: (count, error) => null);
 
 final controllableBackendsProvider =
     Provider.family<Set<AgentBackendId>, String>((ref, serverId) {

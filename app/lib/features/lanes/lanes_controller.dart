@@ -6,6 +6,8 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/multi_agent_client.dart';
+import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/models.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/opencode_client.dart';
@@ -25,6 +27,7 @@ import 'lane_transition.dart';
 import 'reconnect_snapshot_diff.dart';
 import 'stale_lane_monitor.dart';
 import 'bridge_connection_provider.dart';
+import 'claude_accounts.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -193,7 +196,7 @@ class LanesController extends Notifier<LaneState> {
           unawaited(refresh());
         }
       };
-      client.bridge.onConnected = client.bridge.onReconnect;
+      client.bridge.onConnected = () {};
       _bridgeSubscription = client.events.listen((event) {
         if (!_current(generation)) return;
         _events.add(event);
@@ -376,7 +379,11 @@ class LanesController extends Notifier<LaneState> {
           if (_current(generation)) {
             state = state.copyWith(
               isLoading: false,
-              error: 'Không tải được danh sách lane. Kéo xuống để thử lại.',
+              error: error is RcBridgeException
+                  ? 'rc-bridge: ${error.message}'
+                  : error is TimeoutException && client is MultiAgentClient
+                  ? 'rc-bridge hoặc opencode tải danh sách quá thời gian chờ. Kéo xuống để thử lại.'
+                  : 'Không tải được danh sách lane. Kéo xuống để thử lại.',
             );
           }
         })
@@ -394,38 +401,74 @@ class LanesController extends Notifier<LaneState> {
   }
 
   Future<LaneState> _loadSnapshot(OpencodeClient client) async {
-    final projects = await client.projects();
-    final sessionLists = await Future.wait(
-      client.protocol == OpencodeProtocol.v2
-          ? [client.sessions('')]
-          : projects.map((project) => client.sessions(project.worktree)),
-    );
-    final sessions = {
-      for (final session in sessionLists.expand((list) => list))
-        session.id: session,
-    }.values.toList();
-    final directories = client.protocol == OpencodeProtocol.v2
-        ? {''}
-        : {
-            for (final project in projects) project.worktree,
-            for (final project in projects) ...project.sandboxes,
-            for (final session in sessions)
-              if (session.directory.isNotEmpty) session.directory,
-          };
+    if (client is MultiAgentClient) client.beginRefresh();
+    if (client is BridgeSessionClient) client.beginRefresh();
+    final projects = <OpencodeProject>[];
+    final sessionMap = <String, OpencodeSession>{};
     final statuses = <String, OpencodeSessionStatus>{};
     final permissions = <PendingRequest>[];
     final questions = <PendingRequest>[];
+    final sources = client is MultiAgentClient
+        ? [
+            if (client.opencode != null) client.opencode!,
+            ...client.backends.values,
+          ]
+        : [client];
     await Future.wait(
-      directories.map((directory) async {
-        await Future.wait([
-          client.sessionStatus(directory: directory).then(statuses.addAll),
-          client
-              .pendingPermissions(directory: directory)
-              .then(permissions.addAll),
-          client.pendingQuestions(directory: directory).then(questions.addAll),
-        ]);
+      sources.map((source) async {
+        final sourceProjects = source is BridgeSessionClient
+            ? <OpencodeProject>[]
+            : await source.projects();
+        final lists = await Future.wait(
+          source is BridgeSessionClient ||
+                  source.protocol == OpencodeProtocol.v2
+              ? [source.sessions('')]
+              : sourceProjects.map(
+                  (project) => source.sessions(project.worktree),
+                ),
+        );
+        final sourceSessions = {
+          for (final row in lists.expand((rows) => rows)) row.id: row,
+        };
+        sessionMap.addAll(sourceSessions);
+        projects.addAll(sourceProjects);
+        if (source is BridgeSessionClient) {
+          projects.addAll(
+            {
+              for (final row in sourceSessions.values)
+                row.projectId: OpencodeProject(
+                  id: row.projectId,
+                  worktree: row.directory,
+                ),
+            }.values,
+          );
+        }
+        final directories =
+            source is BridgeSessionClient ||
+                source.protocol == OpencodeProtocol.v2
+            ? {''}
+            : {
+                for (final project in sourceProjects) project.worktree,
+                for (final project in sourceProjects) ...project.sandboxes,
+                for (final row in sourceSessions.values)
+                  if (row.directory.isNotEmpty) row.directory,
+              };
+        await Future.wait(
+          directories.map((directory) async {
+            await Future.wait([
+              source.sessionStatus(directory: directory).then(statuses.addAll),
+              source
+                  .pendingPermissions(directory: directory)
+                  .then(permissions.addAll),
+              source
+                  .pendingQuestions(directory: directory)
+                  .then(questions.addAll),
+            ]);
+          }),
+        );
       }),
     );
+    final sessions = sessionMap.values.toList();
     final activityAt = <String, DateTime>{};
     await Future.wait(
       sessions.where((session) => statuses[session.id]?.isBusy == true).map((
@@ -524,6 +567,7 @@ class LanesController extends Notifier<LaneState> {
     String directory, {
     String? title,
     AgentBackendId backend = AgentBackendId.opencode,
+    String? account,
   }) async {
     final client = _client;
     final generation = _generation;
@@ -536,7 +580,21 @@ class LanesController extends Notifier<LaneState> {
       if (backend != AgentBackendId.opencode && client is! MultiAgentClient) {
         throw StateError('CLI chưa sẵn sàng.');
       }
-      session = await selected.createSession(directory, title: title);
+      session = selected is BridgeSessionClient
+          ? await selected.createForAccount(
+              directory,
+              title: title,
+              account: account,
+            )
+          : await selected.createSession(directory, title: title);
+      if (session is AccountSession && session.source.account != null) {
+        unawaited(
+          ref
+              .read(recentClaudeAccountProvider.notifier)
+              .remember(serverId, session.source.account!)
+              .catchError((Object _) {}),
+        );
+      }
     } catch (error) {
       ref.read(opencodeDiagnosticsProvider)(
         OpencodeDiagnostic(
@@ -573,6 +631,41 @@ class LanesController extends Notifier<LaneState> {
       );
     }
     return session;
+  }
+
+  Future<void> loadMoreClaude() async {
+    final shared = _client;
+    final generation = _generation;
+    final selected = shared is MultiAgentClient
+        ? shared.backends[AgentBackendId.claude]
+        : shared is BridgeSessionClient
+        ? shared
+        : null;
+    if (selected == null || !selected.hasMore || state.isLoading) return;
+    state = state.copyWith(isLoading: true, clearError: true);
+    try {
+      final page = await selected.loadMore();
+      if (!_current(generation)) return;
+      for (final row in page) {
+        _onEvent(
+          OpencodeEvent(
+            type: 'session.updated',
+            properties: {'info': row.toJson()},
+            directory: row.directory,
+          ),
+        );
+      }
+      state = state.copyWith(isLoading: false);
+    } catch (error) {
+      if (_current(generation)) {
+        state = state.copyWith(
+          isLoading: false,
+          error: error is RcBridgeException
+              ? 'rc-bridge: ${error.message}'
+              : 'Không tải thêm được session Claude. Hãy thử lại.',
+        );
+      }
+    }
   }
 
   Future<void> queueFirstMessage(

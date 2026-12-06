@@ -1,0 +1,120 @@
+import 'dart:async';
+
+import 'package:flutter/cupertino.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/cli_auth_controller.dart';
+import '../../core/connection/connection_manager.dart';
+import '../../core/agents/multi_agent_client.dart';
+import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/models.dart';
+import '../../router.dart';
+import 'lanes_controller.dart';
+import 'session_preferences.dart';
+
+final recentClaudeAccountProvider =
+    AsyncNotifierProvider<RecentClaudeAccountController, Map<String, String>>(
+      RecentClaudeAccountController.new,
+      retry: (count, error) => null,
+    );
+
+class RecentClaudeAccountController extends RecentProjectController {
+  @override
+  String get preferenceKey => 'ui.claude-accounts.v1';
+}
+
+final claudeAccountsProvider = Provider.family<List<BridgeAccount>, String>((
+  ref,
+  serverId,
+) {
+  final client = ref.watch(laneClientProvider(serverId));
+  return (client is MultiAgentClient
+              ? client.backends[AgentBackendId.claude]
+              : client is BridgeSessionClient &&
+                    client.backend == AgentBackendId.claude
+              ? client
+              : null)
+          ?.accounts ??
+      const [];
+});
+
+final claudeHasMoreProvider = Provider.family<bool, String>((ref, serverId) {
+  ref.watch(visibleLanesProvider(serverId));
+  final client = ref.watch(laneClientProvider(serverId));
+  return (client is MultiAgentClient
+              ? client.backends[AgentBackendId.claude]
+              : client is BridgeSessionClient &&
+                    client.backend == AgentBackendId.claude
+              ? client
+              : null)
+          ?.hasMore ??
+      false;
+});
+
+// A callback keeps the transport usable in tests and gives background sends a
+// fail-closed default when there is no navigator available for consent.
+final activeSessionConfirmationProvider =
+    Provider<Future<bool> Function(String)>((ref) {
+      return (_) async {
+        final context = ref
+            .read(routerProvider)
+            .routerDelegate
+            .navigatorKey
+            .currentContext;
+        if (context == null ||
+            !context.mounted ||
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.paused) {
+          return false;
+        }
+        return confirmTerminalSessionSend(context);
+      };
+    });
+
+Future<bool> confirmTerminalSessionSend(BuildContext context) async {
+  Timer? deadline;
+  final result = await showCupertinoDialog<bool>(
+    context: context,
+    builder: (context) {
+      deadline ??= Timer(const Duration(seconds: 20), () {
+        if (context.mounted) Navigator.of(context).pop(false);
+      });
+      return CupertinoAlertDialog(
+        title: const Text('Session đang chạy ở terminal — vẫn gửi?'),
+        content: const Text(
+          'Gửi đồng thời có thể làm gián đoạn công việc đang mở trên server.',
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Huỷ'),
+          ),
+          CupertinoDialogAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Vẫn gửi'),
+          ),
+        ],
+      );
+    },
+  );
+  deadline?.cancel();
+  return result == true;
+}
+
+final claudeAccountInfoProvider =
+    FutureProvider.family<List<BridgeAccount>, String>((ref, serverId) async {
+      final connection = ref.watch(
+        connectionManagerProvider.select((states) => states[serverId]),
+      );
+      final ssh = ref.read(connectionManagerProvider.notifier).sshFor(serverId);
+      final binary = connection?.backends[AgentBackendId.claude]?.binary;
+      if (ssh == null ||
+          binary == null ||
+          connection?.enabledBackends.contains(AgentBackendId.claude) != true ||
+          connection?.status != ConnectionStatus.ready) {
+        return const [];
+      }
+      return ref.read(cliLoginServiceProvider)(ssh).accounts(binary);
+    }, retry: (count, error) => null);

@@ -24,6 +24,12 @@ class MultiAgentClient extends OpencodeClient {
   final Map<AgentBackendId, BridgeSessionClient> backends;
   final RcBridgeClient bridge;
 
+  void beginRefresh() {
+    for (final client in backends.values) {
+      client.beginRefresh();
+    }
+  }
+
   OpencodeClient forSession(String id) => forBackend(backendForSession(id));
   OpencodeClient forBackend(AgentBackendId id) => id == AgentBackendId.opencode
       ? opencode ?? (throw StateError('opencode chưa sẵn sàng.'))
@@ -40,13 +46,16 @@ class MultiAgentClient extends OpencodeClient {
   @override
   bool get supportsProviderLogin => opencode?.supportsProviderLogin ?? false;
   @override
-  Future<List<OpencodeProject>> projects() async => [
-    if (opencode != null) ...await opencode!.projects(),
-    for (final session in (await Future.wait([
-      for (final client in backends.values) client.sessions(''),
-    ])).expand((rows) => rows))
-      OpencodeProject(id: session.projectId, worktree: session.directory),
-  ];
+  Future<List<OpencodeProject>> projects() async => {
+    for (final project in [
+      if (opencode != null) ...await opencode!.projects(),
+      for (final session in (await Future.wait([
+        for (final client in backends.values) client.sessions(''),
+      ])).expand((rows) => rows))
+        OpencodeProject(id: session.projectId, worktree: session.directory),
+    ])
+      project.worktree: project,
+  }.values.toList();
   @override
   Future<List<OpencodeSession>> sessions(String directory) async => [
     if (opencode != null) ...await opencode!.sessions(directory),

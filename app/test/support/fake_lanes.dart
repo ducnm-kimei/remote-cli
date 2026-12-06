@@ -212,6 +212,7 @@ class FakeLanesController extends LanesController {
     String directory, {
     String? title,
     AgentBackendId backend = AgentBackendId.opencode,
+    String? account,
   }) async {
     if (failCreate) throw StateError('Offline');
     creations.add((directory: directory, title: title));

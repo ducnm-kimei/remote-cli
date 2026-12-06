@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../ssh/local_forwarder.dart';
 import '../ssh/ssh_connector.dart';
 import '../storage/secure_store.dart';
+import '../opencode/semver.dart';
 import 'rc_bridge_client.dart';
 
 const rcBridgeRemotePort = 4097;
@@ -185,6 +186,7 @@ print('unchanged' if same else 'changed')
     _password = await _bind(_ensurePassword());
     final initial = await _health();
     if (initial.$1 != null &&
+        compareSemver(initial.$1!.version, '1.1.0') >= 0 &&
         !forceRestart &&
         uploaded.stdout.trim() == 'unchanged') {
       return initial.$1!;

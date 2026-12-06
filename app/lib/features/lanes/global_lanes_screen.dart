@@ -36,6 +36,7 @@ import 'session_actions.dart';
 import 'session_preferences.dart';
 import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
+import 'claude_accounts.dart';
 import '../../core/notify/notification_banner.dart';
 
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
@@ -76,6 +77,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   final _search = TextEditingController();
   String? _filter;
   AgentBackendId? _backendFilter;
+  String? _accountFilter;
   bool _editing = false;
   bool _showArchived = false;
   final Set<String> _selected = {};
@@ -95,6 +97,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.initialServerId != widget.initialServerId) {
       _filter = widget.initialServerId;
+      _accountFilter = null;
     }
   }
 
@@ -142,13 +145,43 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       (server) => ref.watch(sessionSshConnectedProvider(server.profile.id)),
     );
     final query = _search.text.trim().toLowerCase();
+    final accountsByServer = <String, Map<String, String>>{
+      for (final server in servers)
+        server.profile.id: {
+          for (final account in ref.watch(
+            claudeAccountsProvider(server.profile.id),
+          ))
+            account.id: account.label,
+          for (final lane in server.state.lanes.values)
+            if (lane.accountId != null)
+              lane.accountId!: lane.accountLabel ?? lane.accountId!,
+        },
+    };
+    final accounts = <String, String>{
+      for (final server in servers)
+        if ((selectedFilter == null || selectedFilter == server.profile.id) &&
+            accountsByServer[server.profile.id]!.length > 1)
+          for (final account in accountsByServer[server.profile.id]!.entries)
+            '${server.profile.id}/${account.key}': selectedFilter == null
+                ? '${server.profile.name} · ${account.value}'
+                : account.value,
+    };
+    final accountFilter =
+        (_backendFilter == null || _backendFilter == AgentBackendId.claude) &&
+            accounts.containsKey(_accountFilter)
+        ? _accountFilter
+        : null;
     final entries =
         <_SessionEntry>[
           for (final server in servers)
             if (selectedFilter == null || selectedFilter == server.profile.id)
               for (final lane in server.state.lanes.values)
                 if (!server.state.childSessionIds.contains(lane.key) &&
-                    (_backendFilter == null || lane.backend == _backendFilter))
+                    (_backendFilter == null ||
+                        lane.backend == _backendFilter) &&
+                    (accountFilter == null ||
+                        '${server.profile.id}/${lane.accountId}' ==
+                            accountFilter))
                   _SessionEntry(
                     server,
                     lane,
@@ -159,7 +192,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                   ),
         ].where((entry) {
           if (query.isNotEmpty &&
-              !'${entry.lane.title} ${_projectName(entry.server.state, entry.lane)} ${entry.lane.directory}'
+              !'${entry.lane.title} ${entry.lane.accountLabel ?? ''} ${_projectName(entry.server.state, entry.lane)} ${entry.lane.directory}'
                   .toLowerCase()
                   .contains(query)) {
             return false;
@@ -297,7 +330,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                               CupertinoColors.systemGrey5,
                               context,
                             ),
-                      onPressed: () => setState(() => _backendFilter = id),
+                      onPressed: () => setState(() {
+                        _backendFilter = id;
+                        _accountFilter = null;
+                      }),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -316,6 +352,27 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                           ),
                         ],
                       ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        if (accounts.length > 1 &&
+            (_backendFilter == null || _backendFilter == AgentBackendId.claude))
+          SizedBox(
+            height: 44,
+            child: ListView(
+              key: const ValueKey('claude-account-filters'),
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              children: [
+                for (final id in [null, ...accounts.keys])
+                  CupertinoButton(
+                    key: ValueKey('account-filter-${id ?? 'all'}'),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    onPressed: () => setState(() => _accountFilter = id),
+                    child: Text(
+                      '${accountFilter == id ? '✓ ' : ''}${accounts[id] ?? 'Mọi tài khoản'}',
                     ),
                   ),
               ],
@@ -422,6 +479,22 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               ],
             ),
           ),
+        for (final server in servers)
+          if ((selectedFilter == null || selectedFilter == server.profile.id) &&
+              (_backendFilter == null ||
+                  _backendFilter == AgentBackendId.claude) &&
+              ref.watch(claudeHasMoreProvider(server.profile.id)))
+            CupertinoButton(
+              key: ValueKey('load-more-claude-${server.profile.id}'),
+              onPressed: server.state.isLoading
+                  ? null
+                  : () => ref
+                        .read(
+                          lanesControllerProvider(server.profile.id).notifier,
+                        )
+                        .loadMoreClaude(),
+              child: Text('Tải thêm · Claude · ${server.profile.name}'),
+            ),
         const SizedBox(height: 24),
       ],
     );
@@ -596,12 +669,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         : null;
     final sub = <String>[
       lane.backend.label,
+      if (lane.accountLabel != null) lane.accountLabel!,
       entry.server.profile.name,
       _projectName(entry.server.state, lane),
       _relativeUpdatedAt(lane.updatedAt, ref.read(staleLaneClockProvider)()),
     ];
     if (entry.flags.pinned) sub.add('Đã ghim');
     final activity =
+        (lane.terminalActive ? 'Đang chạy ở terminal' : null) ??
         unresponsive ??
         (lane.needsAttention
             ? lane.pendingQuestion > 0
@@ -682,7 +757,26 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                       value: _selected.contains(key),
                       onChanged: (_) => _toggleSelection(key),
                     ),
-                  CliLogo(lane.backend, size: 28),
+                  if (lane.accountLabel == null)
+                    CliLogo(lane.backend, size: 28)
+                  else
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CliLogo(lane.backend, size: 28),
+                        const SizedBox(height: 2),
+                        SizedBox(
+                          width: 54,
+                          child: Text(
+                            lane.accountLabel!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: IosTypography.caption,
+                          ),
+                        ),
+                      ],
+                    ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Column(
@@ -733,7 +827,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                         Row(
                           children: [
                             Icon(
-                              lane.needsAttention
+                              lane.terminalActive
+                                  ? Icons.circle
+                                  : lane.needsAttention
                                   ? Icons.help_outline
                                   : unresponsive != null
                                   ? Icons.warning_amber_rounded
@@ -905,6 +1001,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   }
 
   Future<void> _open(_SessionEntry entry) async {
+    if (entry.lane.accountId != null) {
+      unawaited(
+        ref
+            .read(recentClaudeAccountProvider.notifier)
+            .remember(entry.server.profile.id, entry.lane.accountId!)
+            .catchError((Object _) {}),
+      );
+    }
     unawaited(
       ref
           .read(recentProjectProvider.notifier)
@@ -1166,6 +1270,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       : widget.serverProfiles.first.id;
   String? _directory;
   AgentBackendId _backend = AgentBackendId.opencode;
+  String? _accountId;
   ChatOptions _options = const ChatOptions();
   ChatModel? _model;
   String? _agent;
@@ -1240,6 +1345,17 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       if (!mounted || generation != _loadGeneration) return;
       final state = ref.read(visibleLanesProvider(serverId));
       final recent = await ref.read(recentProjectProvider.future);
+      final recentAccounts = await ref.read(recentClaudeAccountProvider.future);
+      if (!mounted || generation != _loadGeneration) return;
+      final accounts = ref.read(claudeAccountsProvider(serverId));
+      if (!accounts.any((account) => account.id == _accountId)) {
+        _accountId =
+            accounts
+                .where((a) => a.id == recentAccounts[serverId])
+                .firstOrNull
+                ?.id ??
+            accounts.firstOrNull?.id;
+      }
       var directory =
           _directory ??
           recent[serverId] ??
@@ -1368,6 +1484,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                       setState(() {
                         _serverId = widget.serverProfiles[i].id;
                         _directory = null;
+                        _accountId = null;
                         final ready = _readyBackends;
                         if (!ready.contains(_backend) && ready.isNotEmpty) {
                           _backend = ready.first;
@@ -1391,6 +1508,24 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                 unawaited(_load());
               },
             ),
+            if (_backend == AgentBackendId.claude &&
+                ref.watch(claudeAccountsProvider(_serverId)).length > 1) ...[
+              _label('Tài khoản Claude'),
+              GroupedSection(
+                children: [
+                  for (final account in ref.watch(
+                    claudeAccountsProvider(_serverId),
+                  ))
+                    _selectionRow(
+                      account.label,
+                      subtitle: account.configDir,
+                      selected: _accountId == account.id,
+                      enabled: !_creating && _createdSession == null,
+                      onTap: () => setState(() => _accountId = account.id),
+                    ),
+                ],
+              ),
+            ],
             _label('Project'),
             GroupedSection(
               children: [
@@ -1682,7 +1817,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     });
     try {
       final controller = ref.read(lanesControllerProvider(serverId).notifier);
-      final session = await controller.createLane(directory, backend: _backend);
+      final session = await controller.createLane(
+        directory,
+        backend: _backend,
+        account: _backend == AgentBackendId.claude ? _accountId : null,
+      );
       _createdSession = session;
       if (firstMessage.isNotEmpty) {
         await controller.queueFirstMessage(

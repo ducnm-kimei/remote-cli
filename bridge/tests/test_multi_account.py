@@ -1,0 +1,348 @@
+"""Synthetic HOME only: discovery, account isolation, paging and 10k HTTP timings."""
+import base64
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from unittest import mock
+
+from test_bridge import ROOT, rc, wait_for
+
+
+class MultiAccountTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="accounts-", dir=ROOT / "bridge")
+        self.work = Path(self.temp.name)
+        self.home = self.work / "home"
+        self.home.mkdir()
+        self.configs = [self.home / name for name in (".claude", ".claude-acc1", ".claude-acc2", ".claude-acc3")]
+        for config in self.configs:
+            (config / "projects").mkdir(parents=True)
+        self.aliases = "\n".join("alias claude%d='IGNORED_KEY=$UNDEFINED CLAUDE_CONFIG_DIR=$HOME/.claude-acc%d claude'" % (i, i)
+                                 for i in range(1, 4))
+        self.fake = self.work / "claude"
+        source = (ROOT / "bridge/tests/fake_claude.py").read_text().replace(
+            "#!/usr/bin/env python3", "#!" + sys.executable, 1)
+        source = source.replace('"authMethod": "oauth_token"',
+                                '"authMethod": "oauth_token", "email": "fixture@example.test", "subscriptionType": "pro"')
+        source = source.replace('config = json.loads(',
+            'Path("launch.json").write_text(json.dumps({"config": os.environ.get("CLAUDE_CONFIG_DIR"), "args": sys.argv[1:]}))\nconfig = json.loads(')
+        self.fake.write_text(source)
+        self.fake.chmod(0o700)
+        self.bridge = None
+        self.server = None
+
+    def open_bridge(self):
+        self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
+                                alias_output=self.aliases, binary=str(self.fake), agy_binary=False)
+        self.server = rc.BridgeHTTPServer(0, self.bridge)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop_bridge(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join()
+            self.server = None
+        if self.bridge:
+            self.bridge.close()
+            self.bridge = None
+
+    def tearDown(self):
+        self.stop_bridge()
+        self.temp.cleanup()
+
+    def request(self, path):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        try:
+            connection.request("GET", path, headers={"Authorization": "Basic " + base64.b64encode(b"rc:fixture").decode()})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read()), response.getheader("X-RC-Next-Cursor")
+        finally:
+            connection.close()
+
+    def transcript(self, config, sid, directory=None, age=600, size=0):
+        directory = directory or str(self.work)
+        project = config / "projects" / rc.re.sub(r"[^a-zA-Z0-9]", "-", directory)
+        project.mkdir(exist_ok=True)
+        path = project / (sid + ".jsonl")
+        row = {"type": "user", "uuid": "user-" + sid, "cwd": directory,
+               "message": {"content": "Fixture title " + config.name}}
+        with path.open("wb") as stream:
+            stream.write((json.dumps(row) + "\n").encode())
+            if size:
+                filler = (json.dumps({"type": "progress", "data": "x" * 1000}) + "\n").encode()
+                stream.write(filler * max(0, (size - stream.tell()) // len(filler) + 1))
+                stream.write(b'\n{"type":"assistant","message":{"model":"haiku"}}\n')
+        modified = time.time() - age
+        os.utime(path, (modified, modified))
+        return path
+
+    def test_shell_aliases_info_and_correct_environment_for_resume_prompt_permissions_interrupt(self):
+        real_run = subprocess.run
+        def run(command, **kwargs):
+            if command[1:] == ["-ic", "alias"]:
+                return subprocess.CompletedProcess(command, 0, self.aliases, "")
+            return real_run(command, **kwargs)
+        with mock.patch.object(rc.subprocess, "run", side_effect=run), mock.patch.object(
+                rc.shutil, "which", return_value=str(self.fake)):
+            accounts = rc.discover_claude_accounts(self.home, environment={"HOME": str(self.home)})
+        self.assertEqual({a["label"] for a in accounts.values()}, {".claude", "claude1", "claude2", "claude3"})
+        self.assertNotIn("IGNORED_KEY", json.dumps(accounts))
+        self.assertEqual(rc.claude_aliases("bad='CLAUDE_CONFIG_DIR=$(touch /no) claude'", self.home), [])
+        self.open_bridge()
+        code, info, _ = self.request("/info")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(info["backends"][0]["accounts"]), 4)
+        self.assertTrue(all(a["loggedIn"] and a["email"] == "fixture@example.test" and a["plan"] == "pro"
+                            for a in info["backends"][0]["accounts"]))
+        sid = str(uuid.uuid4())
+        for config in self.configs:
+            self.transcript(config, sid)
+        sessions = self.request("/sessions?backend=claude")[1]
+        self.assertEqual(len({s["id"] for s in sessions}), 4)
+        for session in sessions:
+            account = accounts[session["account"]]
+            self.assertEqual(session["id"], account["id"] + ":" + sid)
+            self.assertEqual(len(self.bridge.messages(session["id"], 100, None)), 1)
+            self.bridge.prompt(session["id"], {"id": "p", "text": "permission"})
+            pending = wait_for(self.bridge.permissions)[0]
+            self.assertEqual(pending["sessionId"], session["id"])
+            launch = json.loads((self.work / "launch.json").read_text())
+            self.assertEqual(launch["config"], account["configDir"])
+            self.assertEqual(launch["args"][launch["args"].index("--resume") + 1], sid)
+            self.bridge.reply(pending["id"], {"decision": "once"})
+            wait_for(lambda: self.bridge.runtimes[session["id"]].status == "idle")
+            self.bridge.prompt(session["id"], {"id": "wait", "text": "wait"})
+            self.bridge.interrupt(session["id"])
+
+    def test_active_confirmation_paging_directory_and_invalid_parameters(self):
+        self.open_bridge()
+        for i in range(7):
+            for config in self.configs:
+                self.transcript(config, str(uuid.UUID(int=i + 1)), age=i * 60)
+        code, first, cursor = self.request("/sessions?backend=claude&limit=2")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(first), 8)
+        self.assertEqual({s["status"] for s in first}, {"active"})
+        active = first[0]
+        with self.assertRaises(rc.ApiError) as error:
+            self.bridge.prompt(active["id"], {"id": "p", "text": "pong"})
+        self.assertEqual(error.exception.code, "session_active")
+        self.bridge.prompt(active["id"], {"id": "p", "text": "pong", "confirmActive": True})
+        wait_for(lambda: self.bridge.runtimes[active["id"]].status == "idle")
+        ids = {s["id"] for s in first}
+        while cursor:
+            _, page, cursor = self.request("/sessions?backend=claude&limit=2&before=" + cursor)
+            self.assertFalse(ids.intersection(s["id"] for s in page))
+            ids.update(s["id"] for s in page)
+        self.assertEqual(len(ids), 28)
+        from urllib.parse import quote
+        self.assertEqual(len(self.request("/sessions?directory=" + quote(str(self.work)))[1]), 28)
+        self.assertEqual(self.request("/sessions?limit=0")[0], 400)
+        self.assertEqual(self.request("/sessions?before=invalid")[0], 400)
+
+    def test_discovery_and_info_are_local_to_each_server_and_ignore_stale_aliases(self):
+        home_b = self.work / "server-b"
+        (home_b / ".claude/projects").mkdir(parents=True)
+        (self.home / ".claude-unrelated").mkdir()
+        shell = self.work / "zsh"
+        shell.write_text("#!" + sys.executable + "\nimport os\nprint(" + repr(self.aliases) +
+                         ") if os.environ['HOME'] == " + repr(str(self.home)) + " else None\n")
+        shell.chmod(0o700)
+        real_which = rc.shutil.which
+        with mock.patch.object(rc.shutil, "which", side_effect=lambda name: str(shell)
+                               if name in ("zsh", "bash") else real_which(name)):
+            with mock.patch.dict(os.environ, {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": ""}):
+                a = rc.Bridge("fixture", state=self.work / "state-a", home=self.home,
+                              binary=str(self.fake), agy_binary=False)
+            with mock.patch.dict(os.environ, {"HOME": str(home_b), "CLAUDE_CONFIG_DIR": ""}):
+                b = rc.Bridge("fixture", state=self.work / "state-b", home=home_b,
+                              binary=str(self.fake), agy_binary=False)
+        try:
+            accounts_a = a.info()["backends"][0]["accounts"]
+            accounts_b = b.info()["backends"][0]["accounts"]
+            self.assertEqual({row["label"] for row in accounts_a},
+                             {".claude", "claude1", "claude2", "claude3"})
+            self.assertEqual([row["label"] for row in accounts_b], [".claude"])
+            self.assertTrue(all(Path(row["configDir"]).parent == self.home for row in accounts_a))
+            self.assertEqual(accounts_b[0]["configDir"], str(home_b / ".claude"))
+            self.assertTrue({row["id"] for row in accounts_a}.isdisjoint(row["id"] for row in accounts_b))
+            self.assertEqual(b.sessions("claude"), [])
+        finally:
+            a.close()
+            b.close()
+        stale = "stale='CLAUDE_CONFIG_DIR=$HOME/.claude-missing claude'"
+        discovered = rc.discover_claude_accounts(home_b, environment={"CLAUDE_CONFIG_DIR": str(home_b / "missing")},
+                                                alias_output=stale)
+        self.assertEqual([row["label"] for row in discovered.values()], [".claude"])
+        self.assertIsNone(rc.claude_config_path("$HOME_OTHER/.claude", self.home))
+
+    def test_metadata_cache_invalidates_on_size_or_mtime_and_preserves_old_uuid_links(self):
+        sid = str(uuid.uuid4())
+        path = self.transcript(self.configs[0], sid)
+        self.open_bridge()
+        first = self.bridge.sessions("claude")[0]
+        original = path.stat()
+        with path.open("a") as stream:
+            stream.write('{"type":"custom-title","customTitle":"Changed fixture title"}\n')
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(self.bridge.sessions("claude")[0]["title"], "Changed fixture title")
+        os.utime(path, (original.st_mtime + 1, original.st_mtime + 1))
+        original_open, reads = Path.open, []
+        def record_open(target, *args, **kwargs):
+            reads.append(target)
+            return original_open(target, *args, **kwargs)
+        with mock.patch.object(Path, "open", record_open):
+            self.assertEqual(self.bridge.sessions("claude")[0]["title"], "Changed fixture title")
+        self.assertEqual(reads, [path])
+        self.assertEqual(self.bridge.session(sid)["id"], first["id"])
+        self.assertEqual(len(self.bridge.messages(sid, 100, None)), 1)
+        self.bridge.prompt(sid, {"id": "old-link", "text": "pong"})
+        wait_for(lambda: self.bridge.runtimes[first["id"]].status == "idle")
+        self.assertTrue(self.bridge.prompt(first["id"], {"id": "old-link", "text": "pong"})["duplicate"])
+        self.bridge.interrupt(sid)
+
+    def test_subsecond_mtime_sort_and_account_directory_filter_before_metadata(self):
+        from urllib.parse import quote
+        sid_new, sid_old = str(uuid.UUID(int=1)), str(uuid.UUID(int=2))
+        path = self.transcript(self.configs[0], sid_new)
+        os.utime(path, ns=(1700000000500000000, 1700000000500000000))
+        path = self.transcript(self.configs[0], sid_old)
+        os.utime(path, ns=(1700000000000000000, 1700000000000000000))
+        other_directory = str(self.work / "other-project")
+        self.transcript(self.configs[0], str(uuid.uuid4()), directory=other_directory)
+        self.open_bridge()
+        aid = self.bridge.default_account
+        files = self.bridge.file_accounts[aid]
+        with mock.patch.object(files, "metadata", wraps=files.metadata) as read:
+            _, page, cursor = self.request("/sessions?backend=claude&limit=1&account=" + aid +
+                                           "&directory=" + quote(str(self.work)))
+            self.assertEqual(read.call_count, 1)
+        self.assertEqual(page[0]["nativeId"], sid_new)
+        _, page, _ = self.request("/sessions?backend=claude&limit=1&account=" + aid +
+                                  "&directory=" + quote(str(self.work)) + "&before=" + cursor)
+        self.assertEqual(page[0]["nativeId"], sid_old)
+
+    def test_ssh_auth_helper_status_and_login_keep_the_selected_config(self):
+        probe = self.work / "auth-probe"
+        probe.write_text("#!" + sys.executable + "\n" +
+                         "import json, os\nfrom pathlib import Path\n" +
+                         'Path("auth-launch.json").write_text(json.dumps({"config": os.environ.get("CLAUDE_CONFIG_DIR"), '
+                         '"defaultKeyPresent": "ANTHROPIC_API_KEY" in os.environ or "CLAUDE_CODE_OAUTH_TOKEN" in os.environ}))\n' +
+                         'print(json.dumps({"loggedIn": True, "email": "fixture@example.test", "subscriptionType": "pro"}))\n')
+        probe.chmod(0o700)
+        config = self.configs[3]
+        environment = {**os.environ, "HOME": str(self.home), "ANTHROPIC_API_KEY": "fixture-only",
+                       "CLAUDE_CODE_OAUTH_TOKEN": "fixture-only", "CLAUDE_CONFIG_DIR": str(self.configs[1])}
+        for action in ("status", "login"):
+            result = subprocess.run([sys.executable, str(ROOT / "bridge/rc_bridge.py"),
+                                     "--auth-action", action, "--auth-backend", "claude",
+                                     "--auth-binary", str(probe), "--auth-config-dir", str(config)],
+                                    env=environment, cwd=self.work, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0)
+            launch = json.loads((self.work / "auth-launch.json").read_text())
+            self.assertEqual(launch, {"config": str(config), "defaultKeyPresent": False})
+            if action == "status":
+                self.assertEqual(json.loads(result.stdout), {"loggedIn": True, "email": "fixture@example.test", "plan": "pro"})
+        self.assertTrue((config / "remote-cli/claude.json").is_file())
+        self.assertFalse((self.configs[0] / "remote-cli").exists())
+
+    def test_10000_transcripts_http_budget_and_durable_sqlite_cache(self):
+        for i in range(10000):
+            self.transcript(self.configs[i % 4], str(uuid.UUID(int=i + 1)), age=i + 600,
+                            size=5 * 1024 * 1024 if i % 197 == 0 else 8192 if i % 3 == 0 else 0)
+        # Subagent transcripts must never enter the top-level scan.
+        nested = self.configs[0] / "projects/subagents/nested"
+        nested.mkdir(parents=True)
+        (nested / (str(uuid.uuid4()) + ".jsonl")).write_text("{}\n")
+        self.open_bridge()
+        timings = []
+        for _ in range(2):
+            started = time.perf_counter()
+            code, page, cursor = self.request("/sessions?backend=claude")
+            timings.append(time.perf_counter() - started)
+            self.assertEqual(code, 200)
+            self.assertEqual(len(page), 800)
+            self.assertIsNotNone(cursor)
+        self.assertLess(timings[0], 5)
+        self.assertLess(timings[1], 1)
+        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
+        self.stop_bridge()
+        self.open_bridge()
+        original_open = Path.open
+        def no_transcript_read(path, *args, **kwargs):
+            if path.suffix == ".jsonl":
+                raise AssertionError("Restart read transcript instead of SQLite")
+            return original_open(path, *args, **kwargs)
+        with mock.patch.object(Path, "open", no_transcript_read):
+            started = time.perf_counter()
+            self.assertEqual(len(self.request("/sessions?backend=claude")[1]), 800)
+            restarted = time.perf_counter() - started
+        self.assertLess(restarted, 1)
+        oldest_account = next(aid for aid, account in self.bridge.accounts.items()
+                              if account["configDir"] == str(self.configs[3].resolve()))
+        self.assertEqual(len(self.bridge.messages(oldest_account + ":" + str(uuid.UUID(int=10000)), 100, None)), 1)
+        print("10k HTTP /sessions: cold=%.3fs warm=%.3fs restart=%.3fs (800 metadata rows)" %
+              (*timings, restarted))
+
+    def test_restart_migrates_managed_uuid_and_keeps_history_and_idempotency(self):
+        legacy = rc.Bridge("fixture", state=self.work / "state", projects=self.configs[0] / "projects",
+                           binary=str(self.fake), agy_binary=False)
+        try:
+            session = legacy.create({"backend": "claude", "directory": str(self.work)})
+            legacy.prompt(session["id"], {"id": "durable", "text": "pong"})
+            wait_for(lambda: legacy.runtimes[session["id"]].status == "idle")
+        finally:
+            legacy.close()
+        self.open_bridge()
+        updated = self.bridge.sessions("claude")[0]
+        self.assertEqual(updated["nativeId"], session["id"])
+        self.assertNotEqual(updated["id"], session["id"])
+        self.assertTrue(self.bridge.prompt(updated["id"], {"id": "durable", "text": "pong"})["duplicate"])
+        self.assertEqual(self.bridge.messages(updated["id"], 100, None)[0]["id"], "durable")
+
+    def test_old_transcript_with_process_hint_and_bounded_invalid_metadata(self):
+        sid = str(uuid.uuid4())
+        self.transcript(self.configs[0], sid, age=900)
+        self.open_bridge()
+        with mock.patch.object(rc, "terminal_claude_ids", return_value={sid}):
+            page = self.bridge.sessions("claude")
+            self.assertEqual(page[0]["status"], "active")
+        self.assertEqual(self.bridge.session(page[0]["id"])["status"], "active")
+        project = next((self.configs[0] / "projects").iterdir())
+        for i in range(25):
+            path = project / (str(uuid.uuid4()) + ".jsonl")
+            path.write_text('{"unfinished":')
+        files = self.bridge.file_accounts[self.bridge.default_account]
+        with mock.patch.object(files, "metadata", wraps=files.metadata) as read:
+            first, cursor = self.bridge.session_page("claude", limit=3)
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(first, [])
+            self.assertIsNotNone(cursor)
+
+    def test_equal_mtime_across_projects_has_no_missing_or_duplicate_page(self):
+        for i in range(9):
+            path = self.transcript(self.configs[0], str(uuid.UUID(int=i + 1)), directory=str(self.work / str(9 - i)))
+            os.utime(path, (1700000000, 1700000000))
+        self.open_bridge()
+        seen, cursor = set(), None
+        while True:
+            page, cursor = self.bridge.session_page("claude", limit=2, before=cursor)
+            self.assertFalse(seen.intersection(row["id"] for row in page))
+            seen.update(row["id"] for row in page)
+            if cursor is None:
+                break
+        self.assertEqual(len(seen), 9)
+
+
+if __name__ == "__main__":
+    unittest.main()

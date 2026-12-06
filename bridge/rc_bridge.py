@@ -4,6 +4,7 @@
 import argparse
 import base64
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
@@ -29,16 +30,16 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MAX_RECORD = 4 * 1024 * 1024
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def timestamp(seconds):
-    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def encode(value):
@@ -167,7 +168,10 @@ class BackendCredentials:
             configured = (value.get("authMethod") not in (None, "", "none") or
                           value.get("apiProvider") not in (None, "", "firstParty"))
             return {"loggedIn": True if configured else value.get("loggedIn")
-                    if isinstance(value.get("loggedIn"), bool) else None}
+                    if isinstance(value.get("loggedIn"), bool) else None,
+                    **{key: value[source][:256] for key, source in
+                       (("email", "email"), ("plan", "subscriptionType"))
+                       if isinstance(value.get(source), str)}}
         return {"loggedIn": agy_login_status(binary, environment)}
 
 
@@ -299,18 +303,43 @@ def agy_login_status(binary, environment):
 def auth_cli(args):
     """SSH-only helper: status is a boolean; secrets travel exclusively via stdin."""
     try:
-        credentials = BackendCredentials()
+        config = getattr(args, "auth_config_dir", None)
+        if config and (args.auth_backend != "claude" or not os.path.isabs(config)):
+            raise ValueError("Invalid account directory")
+        scoped = config and Path(config).resolve() != (Path.home() / ".claude").resolve()
+        credentials = BackendCredentials(Path(config) / "remote-cli" if scoped else None)
+        base = {**os.environ, "CLAUDE_CONFIG_DIR": config} if config else None
+        if scoped:
+            base.pop("ANTHROPIC_API_KEY", None)
+            base.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         if args.auth_action == "save":
             credentials.save(args.auth_backend, sys.stdin.read(8194).strip())
             print('{"ok":true}')
             return 0
         binary = args.auth_binary or (find_claude() if args.auth_backend == "claude"
                                       else shutil.which("agy") or str(Path.home() / ".local/bin/agy"))
+        if args.auth_action == "accounts":
+            def probe(account):
+                config = account["configDir"]
+                default = Path(config) == (Path.home() / ".claude").resolve()
+                scoped_credentials = BackendCredentials(None if default else Path(config) / "remote-cli")
+                environment = dict(os.environ, CLAUDE_CONFIG_DIR=config)
+                if not default:
+                    environment.pop("ANTHROPIC_API_KEY", None)
+                    environment.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+                try:
+                    account.update(scoped_credentials.status("claude", binary, environment))
+                except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                    account["loggedIn"] = None
+                return account
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                print(encode(list(pool.map(probe, discover_claude_accounts().values()))))
+            return 0
         if args.auth_action == "status":
-            print(encode(credentials.status(args.auth_backend, binary)))
+            print(encode(credentials.status(args.auth_backend, binary, base)))
             return 0
         credentials.save(args.auth_backend)  # Explicitly switch away from API key.
-        environment = credentials.environment(args.auth_backend)
+        environment = credentials.environment(args.auth_backend, base)
         environment.update(BROWSER="false", NO_COLOR="1", TERM="xterm-256color")
         os.execvpe(binary, credentials.command(args.auth_backend, binary, login=True), environment)
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
@@ -437,57 +466,232 @@ def normal_message(row, outputs=None):
     return {"id": mid, "role": role, "createdAt": row.get("timestamp") or now(), "parts": parts}
 
 
+def claude_config_path(value, home):
+    """Expand HOME only. Never evaluate aliases, substitutions or other variables."""
+    value = re.sub(r"\$(?:\{HOME\}|HOME(?![A-Za-z0-9_]))", lambda _: str(home), value)
+    if value == "~" or value.startswith("~/"):
+        value = str(home) + value[1:]
+    if not os.path.isabs(value) or any(c in value for c in ("$", "`", "\x00", "\n")):
+        return None
+    return os.path.realpath(value)
+
+
+def claude_aliases(output, home):
+    result = []
+    for line in output.splitlines():
+        match = re.match(r"^(?:alias )?([\w.-]+)=(.*)$", line)
+        if not match:
+            continue
+        try:
+            quoted = shlex.split(match[2])
+            words = shlex.split(quoted[0]) if len(quoted) == 1 else quoted
+        except ValueError:
+            continue
+        # Consume assignments but inspect only CLAUDE_CONFIG_DIR. Shell syntax,
+        # wrappers/functions and commands after claude are deliberately rejected.
+        if words and words[0] == "env":
+            words = words[1:]
+        config = None
+        for index, word in enumerate(words):
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", word):
+                if word.startswith("CLAUDE_CONFIG_DIR="):
+                    config = claude_config_path(word.partition("=")[2], home)
+                continue
+            if Path(word).name == "claude" and config and not any(
+                    token in words[index + 1:] for token in (";", "&&", "||", "|")):
+                result.append((match[1], config))
+            break
+    return result
+
+
+def discover_claude_accounts(home=None, environment=None, alias_output=None):
+    home = Path(home or Path.home())
+    environment = os.environ if environment is None else environment
+    paths = {str((home / ".claude").resolve()): ".claude"}
+    configured = claude_config_path(environment.get("CLAUDE_CONFIG_DIR", ""), home)
+    if configured and Path(configured).is_dir():
+        paths[configured] = Path(configured).name
+    try:
+        with os.scandir(home) as entries:
+            for entry in entries:
+                if entry.name.startswith(".claude") and entry.is_dir() and (
+                        (Path(entry.path) / "projects").is_dir() or
+                        (Path(entry.path) / ".credentials.json").is_file()):
+                    paths[os.path.realpath(entry.path)] = entry.name
+    except OSError:
+        pass
+    if alias_output is None:
+        outputs = []
+        for shell in ("zsh", "bash"):
+            binary = shutil.which(shell)
+            if binary:
+                try:
+                    probe = subprocess.run([binary, "-ic", "alias"], env=environment,
+                                           capture_output=True, text=True, timeout=3)
+                    outputs.append(probe.stdout)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        alias_output = "\n".join(outputs)
+    for label, path in sorted(claude_aliases(alias_output, home)):
+        if Path(path).is_dir():
+            paths[path] = label
+    return {hashlib.sha256(path.encode()).hexdigest()[:16]: {
+        "id": hashlib.sha256(path.encode()).hexdigest()[:16], "label": label,
+        "configDir": path} for path, label in sorted(paths.items())}
+
+
+def terminal_claude_ids(excluded=()):
+    """Cheap Linux hint: current user's argv only, never /proc/*/environ."""
+    found = set()
+    try:
+        with os.scandir("/proc") as processes:
+            for entry in processes:
+                if not entry.name.isdigit() or int(entry.name) in excluded:
+                    continue
+                try:
+                    if entry.stat().st_uid != os.getuid():
+                        continue
+                    with open(entry.path + "/cmdline", "rb") as stream:
+                        args = stream.read(8192).decode("utf-8", errors="replace").split("\0")
+                    if not any("claude" in Path(arg).name for arg in args[:2]):
+                        continue
+                    found.update(arg for arg in args if re.fullmatch(r"[0-9a-fA-F-]{36}", arg))
+                except OSError:
+                    pass  # A process can disappear between scandir and cmdline.
+    except OSError:
+        pass  # macOS and restricted /proc use the recent-mtime hint instead.
+    return found
+
+
 class ClaudeFiles:
-    def __init__(self, projects):
+    def __init__(self, projects, db=None):
         self.projects = Path(projects)
         self.cache = {}
+        self.paths = {}
+        self.db = db
+        self.more, self.boundary = False, None
 
-    def sessions(self):
-        found = {}
-        # Only top-level session files, never subagent transcripts.
-        for path in self.projects.glob("*/*.jsonl"):
-            try:
-                stat = path.stat()
-                if not re.fullmatch(r"[0-9a-fA-F-]{36}", path.stem):
-                    continue
-                signature = (stat.st_mtime_ns, stat.st_size)
-                cached = self.cache.get(str(path))
-                if cached and cached[0] == signature:
-                    session = dict(cached[1])
-                else:
-                    directory, title, created, model = "", "", None, None
-                    # Metadata is bounded even for multi-GB transcripts.
-                    with path.open("rb") as stream:
-                        head = stream.read(65536)
-                        stream.seek(max(0, stat.st_size - 65536))
-                        tail = stream.read(65536)
-                    for raw in head.splitlines() + tail.splitlines():
-                        try:
-                            row = json.loads(raw)
-                            if not isinstance(row, dict) or row.get("isSidechain"):
-                                continue
-                            directory = directory or row.get("cwd", "")
-                            created = created or row.get("timestamp")
-                            if row.get("type") == "summary":
-                                title = row.get("summary") or title
-                            elif row.get("type") == "user" and not title:
-                                title = next((p.get("text", "")[:120] for p in content_of(row)
-                                              if p.get("type") == "text"), "")
-                            model = row.get("message", {}).get("model") or model
-                        except (ValueError, UnicodeError, AttributeError):
-                            pass
-                    if not directory:
+    def entries(self, directory=None):
+        found = []
+        slug = re.sub(r"[^a-zA-Z0-9]", "-", directory) if directory else None
+        try:
+            with os.scandir(self.projects) as projects:
+                for project in projects:
+                    if not project.is_dir(follow_symlinks=False):
                         continue
-                    session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code",
-                               "directory": directory, "createdAt": created or timestamp(stat.st_mtime),
-                               "updatedAt": timestamp(stat.st_mtime), "status": "idle"}
-                    if model:
-                        session["model"] = model
-                    self.cache[str(path)] = (signature, dict(session))
+                    if slug and project.name != slug:
+                        # Previously indexed/custom project names remain filterable.
+                        known = self.db and self.db.execute(
+                            "SELECT 1 FROM claude_metadata WHERE directory=? AND path LIKE ? LIMIT 1",
+                            (directory, project.path + "/%" )).fetchone()
+                        if not known:
+                            continue
+                    try:
+                        with os.scandir(project.path) as files:
+                            for entry in files:
+                                if not re.fullmatch(r"[0-9a-fA-F-]{36}\.jsonl", entry.name):
+                                    continue
+                                info = entry.stat(follow_symlinks=False)
+                                if stat.S_ISREG(info.st_mode):
+                                    path = Path(entry.path)
+                                    self.paths[path.stem] = path
+                                    found.append((info.st_mtime_ns, entry.path, info))
+                    except PermissionError:
+                        raise ApiError(503, "claude_sessions_unreadable", "Không đọc được thư mục session Claude.")
+                    except OSError:
+                        continue
+        except FileNotFoundError:
+            return []
+        except OSError:
+            raise ApiError(503, "claude_sessions_unreadable", "Không đọc được thư mục session Claude.")
+        return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
+                      reverse=True)
+
+    def metadata(self, path, info):
+        key = str(path)
+        signature = (info.st_mtime_ns, info.st_size)
+        cached = self.cache.get(key)
+        if cached and cached[0] == signature:
+            return dict(cached[1])
+        if self.db:
+            row = self.db.execute("SELECT value FROM claude_metadata WHERE path=? AND mtime=? AND size=?",
+                                  (key, *signature)).fetchone()
+            if row:
+                value = json.loads(row[0])
+                self.cache[key] = (signature, value)
+                return dict(value)
+        directory, title, created, model = "", "", None, None
+        with path.open("rb") as stream:
+            head = stream.read(16384)
+            tail = b""
+            if info.st_size > 16384:
+                stream.seek(max(16384, info.st_size - 16384))
+                tail = stream.read(16384)
+        for raw in head.splitlines() + tail.splitlines():
+            try:
+                row = json.loads(raw)
+                if not isinstance(row, dict) or row.get("isSidechain"):
+                    continue
+                directory = directory or row.get("cwd", "")
+                created = created or row.get("timestamp")
+                if row.get("type") in ("summary", "custom-title"):
+                    title = row.get("customTitle") or row.get("summary") or title
+                elif row.get("type") == "user" and not title:
+                    title = next((p.get("text", "")[:120] for p in content_of(row)
+                                  if p.get("type") == "text"), "")
+                model = row.get("message", {}).get("model") or model
+            except (ValueError, UnicodeError, AttributeError):
+                pass
+        session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code",
+                   "directory": directory, "createdAt": created or timestamp(info.st_mtime),
+                   "updatedAt": timestamp(info.st_mtime), "status": "idle"}
+        if model:
+            session["model"] = model
+        self.cache[key] = (signature, dict(session))
+        if self.db:
+            self.db.execute("INSERT OR REPLACE INTO claude_metadata VALUES (?,?,?,?,?)",
+                            (key, *signature, directory, encode(session)))
+        return session
+
+    def sessions(self, limit=200, before=None, directory=None):
+        found = {}
+        candidates = [entry for entry in self.entries(directory) if not before or
+                      (timestamp(entry[2].st_mtime), Path(entry[1]).stem) < tuple(before)]
+        self.more = len(candidates) > limit
+        selected = candidates[:limit]
+        self.boundary = ([timestamp(selected[-1][2].st_mtime), Path(selected[-1][1]).stem]
+                         if selected else None)
+        for _, name, info in selected:
+            path = Path(name)
+            try:
+                session = self.metadata(path, info)
+                if not session["directory"] or (directory and directory != session["directory"]):
+                    continue
+                session["status"] = "active" if time.time() - info.st_mtime < 120 else "idle"
                 found[path.stem] = (session, path)
             except OSError:
                 continue
+        if self.db:
+            self.db.commit()
         return found
+
+    def find(self, sid):
+        path = self.paths.get(sid)
+        if path is None:
+            # Only compare file names here, never parse other transcripts.
+            self.entries()
+            path = self.paths.get(sid)
+        try:
+            if path is not None:
+                info = path.stat()
+                session = self.metadata(path, info)
+                session["status"] = "active" if time.time() - info.st_mtime < 120 else "idle"
+                if self.db:
+                    self.db.commit()
+                return session, path
+        except OSError:
+            pass
+        return None
 
     def messages(self, path, limit, before=None):
         outputs, result, seen = {}, [], set()
@@ -975,7 +1179,8 @@ class AntigravityAdapter:
 
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
-                 permission_seconds=1800, heartbeat_seconds=15, agy_binary=None, agy_env=None):
+                 permission_seconds=1800, heartbeat_seconds=15, agy_binary=None, agy_env=None,
+                 home=None, alias_output=None):
         self.password = password
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
@@ -998,9 +1203,43 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS auth_rejections (session TEXT, id TEXT, uuid TEXT,
                     PRIMARY KEY(session,uuid));
                 CREATE TABLE IF NOT EXISTS agy_sessions (session TEXT PRIMARY KEY, conversation TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS claude_metadata (path TEXT PRIMARY KEY, mtime INTEGER,
+                    size INTEGER, directory TEXT, value TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS claude_metadata_directory ON claude_metadata(directory);
             """)
             self.db.commit()
-        self.files = ClaudeFiles(projects or Path.home() / ".claude/projects")
+        self.legacy_projects = projects is not None
+        self.home = Path(home or Path.home())
+        if projects is not None:
+            config = str(Path(projects).resolve().parent)
+            aid = hashlib.sha256(config.encode()).hexdigest()[:16]
+            self.accounts = {aid: {"id": aid, "label": Path(config).name, "configDir": config}}
+        else:
+            self.accounts = discover_claude_accounts(self.home, alias_output=alias_output)
+        self.file_accounts = {aid: ClaudeFiles(projects if projects is not None else
+                                              Path(account["configDir"]) / "projects", self.db)
+                              for aid, account in self.accounts.items()}
+        self.default_account = next((aid for aid, account in self.accounts.items()
+                                     if account["configDir"] == str((self.home / ".claude").resolve())),
+                                    next(iter(self.accounts)))
+        configured = claude_config_path(os.environ.get("CLAUDE_CONFIG_DIR", ""), self.home)
+        self.selected_account = next((aid for aid, account in self.accounts.items()
+                                      if account["configDir"] == configured), self.default_account)
+        self.files = self.file_accounts[self.default_account]
+        if not self.legacy_projects:
+            # Upgrade existing bridge-owned UUIDs together with their durable
+            # outbox/history links; native UUIDs passed to Claude never change.
+            with self.lock:
+                for sid, raw in self.db.execute("SELECT id,value FROM sessions").fetchall():
+                    value = json.loads(raw)
+                    if value.get("backend") != "claude" or ":" in sid:
+                        continue
+                    value = self.scoped_session(value, self.default_account)
+                    self.db.execute("UPDATE sessions SET id=?,value=? WHERE id=?",
+                                    (value["id"], encode(value), sid))
+                    for table in ("prompts", "messages", "auth_rejections"):
+                        self.db.execute("UPDATE " + table + " SET session=? WHERE session=?", (value["id"], sid))
+                self.db.commit()
         self.credentials = BackendCredentials(self.state / "credentials" if state is not None else None)
         self.auth_signature = None
         self.claude_disabled = binary is False
@@ -1010,6 +1249,7 @@ class Bridge:
         self.bus = EventBus()
         self.agy = AntigravityAdapter(self, agy_binary, agy_env)
         self.runtimes = {}
+        self.terminal_ids, self.terminal_at = set(), 0
         self.pending = {}
         self.always = set()
         self.idle_seconds, self.permission_seconds = idle_seconds, permission_seconds
@@ -1024,6 +1264,48 @@ class Bridge:
         self.reaper.start()
         self.log.info("bridge.started version=%s", VERSION)
 
+    def account_credentials(self, account):
+        if account == self.default_account:
+            return self.credentials
+        return BackendCredentials(Path(self.accounts[account]["configDir"]) / "remote-cli")
+
+    def account_environment(self, account):
+        base = dict(os.environ, CLAUDE_CONFIG_DIR=self.accounts[account]["configDir"])
+        if account != self.default_account:
+            base.pop("ANTHROPIC_API_KEY", None)
+            base.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        return self.account_credentials(account).environment("claude", base)
+
+    def account_for(self, session):
+        account = session.get("account", self.default_account)
+        if account not in self.accounts:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
+        return account
+
+    def update_terminal_ids(self):
+        if time.monotonic() - self.terminal_at >= 2:
+            self.terminal_at = time.monotonic()
+            excluded = {runtime.process.pid for runtime in self.runtimes.values()
+                        if runtime.process is not None}
+            self.terminal_ids = terminal_claude_ids(excluded)
+
+    def native_session(self, sid, account):
+        native = sid.split(":", 1)[-1]
+        return self.file_accounts[account].find(native)
+
+    def session_id(self, sid):
+        # Preserve old default-account outbox links after the database upgrade.
+        if not self.legacy_projects and ":" not in sid:
+            return self.default_account + ":" + sid
+        return sid
+
+    def scoped_session(self, session, account):
+        session = dict(session, account=account, accountLabel=self.accounts[account]["label"])
+        session["nativeId"] = session["id"]
+        if not self.legacy_projects:
+            session["id"] = account + ":" + session["id"]
+        return session
+
     def check_open(self):
         # Called under self.lock before touching the shared SQLite connection.
         if self.closed.is_set():
@@ -1031,7 +1313,8 @@ class Bridge:
 
     def info(self, check_auth=True):
         with self.lock:
-            signature = tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity"))
+            signature = (tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity")),
+                         tuple(self.account_credentials(aid).signature("claude") for aid in self.accounts))
             if (self.info_cache is not None and time.monotonic() - self.info_at < 30
                     and signature == self.auth_signature):
                 return self.info_cache
@@ -1049,12 +1332,25 @@ class Bridge:
                     match = re.search(r"\d+\.\d+\.\d+", version.stdout)
                     if match:
                         backend["version"] = match.group()
-                    if check_auth:
-                        value = self.credentials.status("claude", self.binary)
-                        if isinstance(value.get("loggedIn"), bool):
-                            backend["loggedIn"] = value["loggedIn"]
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
                     pass  # Unknown is distinct from logged out; never log auth output.
+            accounts = [dict(account) for account in self.accounts.values()]
+            def probe(account):
+                if self.binary and check_auth:
+                    try:
+                        credentials = self.account_credentials(account["id"])
+                        account.update(credentials.status("claude", self.binary,
+                                                          self.account_environment(account["id"])))
+                    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                        account["loggedIn"] = None
+                return account
+            if check_auth:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    accounts = list(pool.map(probe, accounts))
+            backend["accounts"] = accounts
+            default = next(account for account in accounts if account["id"] == self.selected_account)
+            if isinstance(default.get("loggedIn"), bool):
+                backend["loggedIn"] = default["loggedIn"]
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)]}
             if not check_auth:
                 # SSH login flows perform their own background check. Health
@@ -1065,33 +1361,114 @@ class Bridge:
             self.auth_signature = signature
             return self.info_cache
 
-    def sessions(self, backend=None):
+    def sessions(self, backend=None, limit=200, before=None, directory=None, account=None):
+        return self.session_page(backend, limit, before, directory, account)[0]
+
+    def session_page(self, backend=None, limit=200, before=None, directory=None, account=None):
         if backend not in (None, "claude", "antigravity"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
+        if not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–1000.")
+        cursors = {}
+        if before:
+            try:
+                cursors = json.loads(base64.urlsafe_b64decode(before.encode()).decode())
+                if not isinstance(cursors, dict) or any(
+                        not isinstance(k, str) or not isinstance(v, list) or len(v) != 2 or
+                        not all(isinstance(part, str) for part in v) for k, v in cursors.items()):
+                    raise ValueError()
+            except (ValueError, UnicodeError):
+                raise ApiError(400, "invalid_cursor", "Con trỏ danh sách session không hợp lệ.")
+        if account is not None and account not in self.accounts:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
         with self.lock:
             self.check_open()
-            sessions = {sid: value[0] for sid, value in self.files.sessions().items()} if backend != "antigravity" else {}
+            self.update_terminal_ids()
+            sessions, more = {}, False
+            boundaries = {}
+            if backend != "antigravity":
+                for aid, files in self.file_accounts.items():
+                    if account and account != aid:
+                        continue
+                    cursor = cursors.get(aid)
+                    native_cursor = [cursor[0], cursor[1].split(":")[-1]] if cursor else None
+                    for value, _ in files.sessions(limit, native_cursor, directory).values():
+                        if value["id"] in self.terminal_ids:
+                            value["status"] = "active"
+                        value = self.scoped_session(value, aid)
+                        sessions[value["id"]] = value
+                    if files.more and files.boundary:
+                        boundary = list(files.boundary)
+                        if not self.legacy_projects:
+                            boundary[1] = aid + ":" + boundary[1]
+                        boundaries[aid] = boundary
             if backend != "claude":
                 sessions.update(self.agy.sessions())
             for sid, value in self.db.execute("SELECT id,value FROM sessions"):
                 stored = json.loads(value)
                 if backend is not None and stored["backend"] != backend:
                     continue
+                if stored["backend"] == "claude":
+                    aid = stored.setdefault("account", self.default_account)
+                    if aid not in self.accounts or (account and account != aid):
+                        continue
+                    stored["accountLabel"] = self.accounts[aid]["label"]
+                    if (sid not in sessions and aid in boundaries and
+                            (stored["updatedAt"], stored["id"]) < tuple(boundaries[aid])):
+                        continue
                 # Claude's mtime wins once a native transcript exists.
                 if sid in sessions:
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
                     if stored["title"] in ("Claude Code", "Antigravity"):
                         stored["title"] = sessions[sid]["title"]
+                    stored["status"] = sessions[sid]["status"]
                 sessions[sid] = stored
             for sid, runtime in self.runtimes.items():
                 if sid in sessions:
                     sessions[sid]["status"] = runtime.status
-            return sorted(sessions.values(), key=lambda item: item["updatedAt"], reverse=True)
+            result = []
+            for aid in list(self.accounts) + ["antigravity"]:
+                rows = sorted((row for row in sessions.values()
+                               if row.get("account", "antigravity") == aid
+                               and (not directory or row["directory"] == directory)
+                               and (aid not in cursors or
+                                    (row["updatedAt"], row["id"]) < tuple(cursors[aid]))),
+                              key=lambda row: (row["updatedAt"], row["id"]), reverse=True)
+                page = rows[:limit]
+                if len(rows) > limit or aid in boundaries:
+                    more = True
+                if page:
+                    cursors[aid] = [page[-1]["updatedAt"], page[-1]["id"]]
+                    result.extend(page)
+                if aid in boundaries and len(page) < limit:
+                    cursors[aid] = boundaries[aid]
+            cursor = base64.urlsafe_b64encode(encode(cursors).encode()).decode() if more else None
+            return sorted(result, key=lambda item: (item["updatedAt"], item["id"]), reverse=True), cursor
 
     def session(self, sid):
-        session = next((item for item in self.sessions() if item["id"] == sid), None)
+        sid = self.session_id(sid)
+        self.check_open()
+        self.update_terminal_ids()
+        stored = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        session = json.loads(stored[0]) if stored else None
+        aid = sid.split(":")[0] if ":" in sid else self.default_account
+        if aid in self.accounts and (not session or session["backend"] == "claude"):
+            native = self.native_session(sid, aid)
+            if native:
+                value = self.scoped_session(native[0], aid)
+                session = dict(value, **session) if session else value
+                session["status"] = native[0]["status"]
+                if value["nativeId"] in self.terminal_ids:
+                    session["status"] = "active"
+            if session:
+                session.setdefault("account", aid)
+                session.setdefault("nativeId", sid.split(":")[-1])
+        if session is None and sid.startswith("agy:"):
+            session = self.agy.sessions().get(sid)
         if session is None:
             raise ApiError(404, "session_not_found", "Không tìm thấy session.")
+        if sid in self.runtimes:
+            session["status"] = self.runtimes[sid].status
         return session
 
     def create(self, body):
@@ -1108,6 +1485,11 @@ class Bridge:
                    "backend": backend, "directory": directory,
                    "title": body.get("title", "Claude Code" if backend == "claude" else "Antigravity"), "createdAt": now(),
                    "updatedAt": now(), "status": "idle"}
+        if backend == "claude":
+            aid = body.get("account", self.selected_account)
+            if aid not in self.accounts:
+                raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
+            session = self.scoped_session(session, aid)
         if "model" in body:
             session["model"] = body["model"]
         with self.lock:
@@ -1124,16 +1506,18 @@ class Bridge:
             self.db.commit()
 
     def messages(self, sid, limit, before):
+        sid = self.session_id(sid)
         with self.lock:
             session = self.session(sid)
             if session["backend"] == "antigravity":
                 return self.agy.messages(session, limit, before)
-            native = self.files.sessions().get(sid)
+            files = self.file_accounts[self.account_for(session)]
+            native = self.native_session(sid, self.account_for(session))
             # Translate the app's idempotency ID to Claude's user UUID for paging.
             mappings = dict(self.db.execute("SELECT uuid,id FROM prompts WHERE session=?", (sid,)))
             rejected = {row[0] for row in self.db.execute("SELECT uuid FROM auth_rejections WHERE session=?", (sid,))}
             native_before = next((key for key, value in mappings.items() if value == before), before)
-            rows = self.files.messages(native[1], limit, native_before) if native else []
+            rows = files.messages(native[1], limit, native_before) if native else []
             rows = [row for row in rows if row["id"] not in rejected]
             for row in rows:
                 if row["id"] in mappings:
@@ -1156,6 +1540,7 @@ class Bridge:
             return sorted(merged.values(), key=lambda item: item["createdAt"])[-limit:]
 
     def prompt(self, sid, body):
+        sid = self.session_id(sid)
         pid, text = body.get("id"), body.get("text")
         if not isinstance(pid, str) or not pid or len(pid) > 256 or not isinstance(text, str) or not text.strip():
             raise ApiError(400, "invalid_request", "Cần id và nội dung tin nhắn.")
@@ -1175,6 +1560,9 @@ class Bridge:
             if runtime and (runtime.status == "busy" or runtime.stopping):
                 raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
             backend = session["backend"]
+            if (backend == "claude" and not self.legacy_projects and session["status"] == "active"
+                    and body.get("confirmActive") is not True):
+                raise ApiError(409, "session_active", "Session đang chạy ở terminal — vẫn gửi?")
             if backend == "claude":
                 if not self.binary and not self.claude_disabled:
                     self.binary = find_claude()
@@ -1190,12 +1578,15 @@ class Bridge:
             requested_model = model or session.get("model")
             if runtime and (runtime.process is None or runtime.process.poll() is not None or
                             runtime.model != requested_model or not getattr(runtime, "reusable", True) or
-                            getattr(runtime, "auth_signature", None) != self.credentials.signature(backend)):
+                             getattr(runtime, "auth_signature", None) !=
+                             (self.account_credentials(self.account_for(session)).signature("claude")
+                              if backend == "claude" else self.credentials.signature(backend))):
                 runtime.stop()
                 runtime = None
             if runtime is None:
                 if backend == "claude":
-                    runtime = ClaudeProcess(self, session, requested_model, sid in self.files.sessions())
+                    runtime = ClaudeProcess(self, session, requested_model,
+                                            self.native_session(sid, self.account_for(session)) is not None)
                 else:
                     self.agy.prepare(session)
                     runtime = (AntigravityACPProcess if self.agy.acp else AntigravityProcess)(self, session, requested_model)
@@ -1227,6 +1618,7 @@ class Bridge:
             return {"id": pid, "accepted": True, "duplicate": False}
 
     def interrupt(self, sid):
+        sid = self.session_id(sid)
         with self.lock:
             self.session(sid)
             self.reject_permissions(sid, "Lượt chạy đã dừng.", cancelled=True)
@@ -1383,7 +1775,9 @@ class ClaudeProcess:
 
     def __init__(self, bridge, session, model, resume):
         self.bridge, self.sid, self.model = bridge, session["id"], model
-        self.auth_signature = bridge.credentials.signature("claude")
+        account = bridge.account_for(session)
+        self.native_id = session.get("nativeId", self.sid.split(":")[-1])
+        self.auth_signature = bridge.account_credentials(account).signature("claude")
         self.status, self.last_used = "idle", time.monotonic()
         self.interrupted, self.stopping = False, False
         self.current, self.blocks, self.tools = None, {}, {}
@@ -1396,14 +1790,14 @@ class ClaudeProcess:
         command = [bridge.binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                    "--include-partial-messages", "--verbose", "--permission-prompt-tool", "mcp__rcbridge__approve",
                    "--mcp-config", str(self.config_path), "--strict-mcp-config",
-                   "--resume" if resume else "--session-id", self.sid]
+                   "--resume" if resume else "--session-id", self.native_id]
         if model:
             command += ["--model", model]
         try:
             self.process = subprocess.Popen(command, cwd=session["directory"], stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                             text=True, encoding="utf-8", bufsize=1, start_new_session=True,
-                                            env=bridge.credentials.environment("claude"))
+                                            env=bridge.account_environment(account))
         except (OSError, ValueError):
             raise ApiError(503, "claude_start_failed", "Không khởi động được Claude Code trong thư mục session.")
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -1416,7 +1810,7 @@ class ClaudeProcess:
         self.bridge.bus.emit(kind, self.sid, data, self.backend)
 
     def send(self, text, native_id):
-        self.process.stdin.write(encode({"type": "user", "uuid": native_id, "session_id": self.sid,
+        self.process.stdin.write(encode({"type": "user", "uuid": native_id, "session_id": self.native_id,
                                         "message": {"role": "user", "content": text}}) + "\n")
         self.process.stdin.flush()
 
@@ -2059,6 +2453,9 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             path = [unquote(part) for part in url.path.strip("/").split("/")]
             query = parse_qs(url.query)
+            if len(path) >= 2 and path[0] == "sessions" and not bridge.legacy_projects and re.fullmatch(
+                    r"[0-9a-fA-F-]{36}", path[1]):
+                path[1] = bridge.default_account + ":" + path[1]
             if self.command == "GET":
                 if path == ["events"]:
                     self.events()
@@ -2066,7 +2463,15 @@ class Handler(BaseHTTPRequestHandler):
                 if path == ["info"]:
                     result = bridge.info(check_auth=query.get("auth") != ["false"])
                 elif path == ["sessions"]:
-                    result = bridge.sessions(query.get("backend", [None])[0])
+                    try:
+                        limit = int(query.get("limit", ["200"])[0])
+                    except ValueError:
+                        raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–1000.")
+                    result, cursor = bridge.session_page(query.get("backend", [None])[0], limit,
+                        query.get("before", [None])[0], query.get("directory", [None])[0],
+                        query.get("account", [None])[0])
+                    self.respond(200, result, {"X-RC-Next-Cursor": cursor} if cursor else {})
+                    return
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "messages":
                     try:
                         limit = int(query.get("limit", ["100"])[0])
@@ -2217,9 +2622,10 @@ def main():
     parser.add_argument("--mcp-stdio", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--socket", help=argparse.SUPPRESS)
     parser.add_argument("--session", help=argparse.SUPPRESS)
-    parser.add_argument("--auth-action", choices=("status", "save", "login"), help=argparse.SUPPRESS)
+    parser.add_argument("--auth-action", choices=("status", "save", "login", "accounts"), help=argparse.SUPPRESS)
     parser.add_argument("--auth-backend", choices=("claude", "antigravity"), help=argparse.SUPPRESS)
     parser.add_argument("--auth-binary", help=argparse.SUPPRESS)
+    parser.add_argument("--auth-config-dir", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.auth_action:
         if not args.auth_backend:

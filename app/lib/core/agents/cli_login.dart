@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../bridge/bootstrap.dart';
+import '../bridge/models.dart';
 import '../opencode/bootstrap.dart';
 import '../ssh/ssh_connector.dart';
 import 'agent_backend.dart';
@@ -201,11 +202,18 @@ class LoginOutput {
 }
 
 class CliLoginService {
-  CliLoginService(this.ssh, {Future<String> Function()? loadScript})
-    : loadScript = loadScript ?? (() => rootBundle.loadString(rcBridgeAsset));
+  CliLoginService(
+    this.ssh, {
+    Future<String> Function()? loadScript,
+    this.configDir,
+  }) : loadScript = loadScript ?? (() => rootBundle.loadString(rcBridgeAsset));
   final SshConnection ssh;
+  final String? configDir;
   final Future<String> Function() loadScript;
   Future<void>? _prepared;
+
+  CliLoginService forConfigDir(String directory) =>
+      CliLoginService(ssh, loadScript: loadScript, configDir: directory);
 
   Future<void> prepare() => _prepared ??= _upload().catchError((Object error) {
     _prepared = null;
@@ -226,13 +234,17 @@ class CliLoginService {
     }
   }
 
-  String command(AgentBackendId id, String action, String binary) =>
-      OpencodeBootstrap.loginShellCommand(
-        '${action == 'login' ? 'stty -echo; exec ' : ''}'
-        'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" '
-        '--auth-action $action --auth-backend ${id.name} '
-        '--auth-binary ${shellQuote(binary)}',
-      );
+  String command(
+    AgentBackendId id,
+    String action,
+    String binary,
+  ) => OpencodeBootstrap.loginShellCommand(
+    '${action == 'login' ? 'stty -echo; exec ' : ''}'
+    'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" '
+    '--auth-action $action --auth-backend ${id.name} '
+    '--auth-binary ${shellQuote(binary)}'
+    '${configDir == null ? '' : ' --auth-config-dir ${shellQuote(configDir!)}'}',
+  );
 
   Future<(AgentLoginStatus, bool)> status(
     AgentBackendId id,
@@ -258,6 +270,18 @@ class CliLoginService {
       },
       decoded['method'] == 'apiKey',
     );
+  }
+
+  Future<List<BridgeAccount>> accounts(String binary) async {
+    await prepare();
+    final result = await ssh.exec(
+      command(AgentBackendId.claude, 'accounts', binary),
+      timeout: const Duration(seconds: 30),
+    );
+    if (result.exitCode != 0) {
+      throw StateError('Không kiểm tra được tài khoản Claude.');
+    }
+    return bridgeList(jsonDecode(result.stdout), BridgeAccount.fromJson);
   }
 
   Future<SshPtySession> open(AgentBackendId id, String binary) async {

@@ -22,10 +22,16 @@ class Lane {
     this.lastActivityAt,
     this.staleNotices = const [],
     this.backend = AgentBackendId.opencode,
+    this.accountId,
+    this.accountLabel,
+    this.terminalActive = false,
   });
 
   final String id;
   final AgentBackendId backend;
+  final String? accountId;
+  final String? accountLabel;
+  final bool terminalActive;
   String get key =>
       backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
       ? id
@@ -66,9 +72,15 @@ class Lane {
     DateTime? lastActivityAt,
     List<StaleLaneNotice>? staleNotices,
     AgentBackendId? backend,
+    String? accountId,
+    String? accountLabel,
+    bool? terminalActive,
   }) => Lane(
     id: id,
     backend: backend ?? this.backend,
+    accountId: accountId ?? this.accountId,
+    accountLabel: accountLabel ?? this.accountLabel,
+    terminalActive: terminalActive ?? this.terminalActive,
     title: title ?? this.title,
     directory: directory ?? this.directory,
     projectId: projectId ?? this.projectId,
