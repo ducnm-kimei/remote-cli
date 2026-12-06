@@ -228,7 +228,10 @@ void main() {
       await request.response.close();
     });
     final frames = await client.events.toList();
-    expect(frames.single.data['delta'], 'Việt');
+    expect(
+      frames.where((event) => event.backend.isNotEmpty).single.data['delta'],
+      'Việt',
+    );
   });
 
   test('SSE header timeout closes the pending connection', () async {
@@ -268,6 +271,7 @@ void main() {
     final seen = <BridgeEvent>[];
     final twice = Completer<void>();
     final subscription = client.events.listen((event) {
+      if (event.backend.isEmpty) return;
       seen.add(event);
       if (seen.length == 2) twice.complete();
     });
@@ -285,6 +289,49 @@ void main() {
     final result = client.info();
     await entered.future;
     await expectLater(result, throwsA(isA<TimeoutException>()));
+  });
+
+  test('SSE reports recovery when the initial connection attempt failed', () async {
+    await client.close();
+    client = RcBridgeClient(
+      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+      password: password,
+      retryDelay: (_) => const Duration(milliseconds: 5),
+    );
+    var opens = 0;
+    server.listen((request) async {
+      request.response.bufferOutput = false;
+      if (++opens == 1) {
+        respond(request, {
+          'error': {'code': 'temporary', 'message': 'Unavailable'},
+        }, status: 503);
+        return;
+      }
+      request.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+      );
+      request.response.write(': hb\n\n');
+      await request.response.flush();
+    });
+    final states = <String>[];
+    final errors = <Type>[];
+    final recovered = Completer<void>();
+    final subscription = client.events.listen((event) {
+      states.add(event.type);
+      if (event.type == 'reconnected') recovered.complete();
+    }, onError: (Object error) => errors.add(error.runtimeType));
+    await recovered.future.timeout(
+      const Duration(seconds: 2),
+      onTimeout: () {
+        fail(
+          'SSE recovery timed out: opens=$opens states=$states errors=$errors',
+        );
+      },
+    );
+    expect(states, ['reconnecting', 'reconnected']);
+    await client.close();
+    await subscription.cancel();
   });
 
   test(
@@ -318,13 +365,73 @@ void main() {
       });
       final errors = <Object>[];
       final done = Completer<void>();
+      final states = <String>[];
       client.events.listen(
-        (_) {},
+        (event) => states.add(event.type),
         onError: (Object error) => errors.add(error),
         onDone: done.complete,
       );
       await done.future.timeout(const Duration(seconds: 1));
       expect(errors.single, isA<TimeoutException>());
+      expect(states, contains('reconnecting'));
+    },
+  );
+
+  test(
+    'permissions skip a damaged record and tolerate absent optional fields',
+    () async {
+      server.listen(
+        (request) => respond(request, [
+          {
+            'id': 'bad',
+            'backend': 'claude',
+            'sessionId': 's1',
+            'tool': 'Edit',
+            'input': 'malformed',
+          },
+          {
+            'id': 'good',
+            'backend': 'claude',
+            'sessionId': 's1',
+            'tool': 'Bash',
+            'tool_use_id': 'tool-1',
+          },
+          {
+            'id': 'edit',
+            'backend': 'claude',
+            'sessionId': 's1',
+            'tool': 'Edit',
+            'input': {'file_path': 'sample.dart'},
+            'createdAt': 123,
+            'toolUseId': {},
+          },
+        ]),
+      );
+      final permissions = await client.permissions();
+      expect(permissions.map((request) => request.id), ['good', 'edit']);
+      expect(permissions.first.input, isEmpty);
+      expect(permissions.first.toolUseId, 'tool-1');
+      expect(permissions.last.toolUseId, isNull);
+    },
+  );
+
+  test(
+    'two failed REST requests report transport loss without logging bodies',
+    () async {
+      server.listen(
+        (request) => respond(request, {
+          'error': {'code': 'unavailable', 'message': 'Unavailable'},
+        }, status: 503),
+      );
+      var failures = 0;
+      client.onTransportFailure = () => failures++;
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          client.permissions(),
+          throwsA(isA<RcBridgeException>()),
+        );
+      }
+      expect(failures, 1);
     },
   );
 }

@@ -205,6 +205,93 @@ class BridgeTest(unittest.TestCase):
             frames.append(events.get_nowait())
         self.assertTrue(any(frame["type"] == "permission.resolved" and frame["data"]["decision"] == "reject" for frame in frames))
 
+    def restart_bridge(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        self.bridge.close()
+        self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects",
+                                binary=str(self.work / "claude"), agy_binary=False)
+        self.server = rc.BridgeHTTPServer(0, self.bridge)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def test_sse_gap_loses_event_but_pending_survives_and_restart_denies(self):
+        sid = self.create()
+        channel = self.bridge.bus.subscribe()
+        self.bridge.bus.unsubscribe(channel)  # Phone drops before Claude asks.
+        self.prompt(sid, "permission")
+        pending = wait_for(lambda: self.request("GET", "/permissions")[1])
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(channel.empty())
+        self.assertEqual(self.bridge.runtimes[sid].status, "busy")
+        self.assertEqual(self.prompt(sid)[0], 409)
+        self.restart_bridge()
+        self.assertEqual(json.loads((self.work / "permission.decision").read_text())["behavior"], "deny")
+        self.assertEqual(self.request("GET", "/permissions")[1], [])
+        self.assertEqual(self.request("GET", "/sessions/" + sid)[1]["status"], "idle")
+        self.assertEqual(self.request("POST", "/permissions/" + pending[0]["id"] + "/reply", {"decision": "once"})[0], 404)
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.idle(sid)
+        self.assertEqual(self.bridge.runtimes[sid].status, "idle")
+
+    def orphan_transcript(self, sid):
+        project = self.work / "projects/project"
+        project.mkdir(parents=True, exist_ok=True)
+        path = project / (sid + ".jsonl")
+        rows = [
+            {"type": "user", "uuid": "old-user", "cwd": str(self.work), "timestamp": rc.now(),
+             "message": {"content": [{"type": "text", "text": "Continue my work"}]}},
+            {"type": "assistant", "uuid": "old-assistant", "cwd": str(self.work), "timestamp": rc.now(),
+             "message": {"id": "old-assistant", "content": [
+                 {"type": "tool_use", "id": "orphan-1", "name": "Bash", "input": {"command": "private-placeholder"}}]}},
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return path
+
+    def test_orphan_preflight_keeps_history_and_recovers_without_editing_jsonl(self):
+        sid = self.create()
+        path = self.orphan_transcript(sid)
+        original = path.read_bytes()
+        status, body = self.prompt(sid)
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"]["code"], "claude_resume_incomplete")
+        self.assertTrue(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
+        self.assertEqual(len(self.request("GET", "/sessions/" + sid + "/messages")[1]), 2)
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/recover")[0], 200)
+        (self.work / "capture-recovery").touch()
+        self.assertEqual(self.prompt(sid, "next", "recovered-prompt")[0], 202)
+        self.idle(sid)
+        self.assertEqual(self.bridge.runtimes[sid].status, "idle")
+        received = json.loads((self.work / "received.json").read_text())
+        self.assertNotEqual(received["session_id"], sid)
+        self.assertIn("Continue my work", received["message"]["content"])
+        self.assertNotIn("private-placeholder", received["message"]["content"])
+        self.assertEqual(path.read_bytes(), original)
+        self.restart_bridge()
+        self.assertEqual(len(self.request("GET", "/sessions/" + sid + "/messages")[1]), 4)
+        older = self.request("GET", "/sessions/" + sid + "/messages?before=recovered-prompt")[1]
+        self.assertEqual([message["id"] for message in older], ["old-user", "old-assistant"])
+        self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.idle(sid)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertNotIn("private-placeholder", (self.state / "bridge.log").read_text())
+
+    def test_orphan_cli_400_is_caught_and_failed_prompt_can_retry_after_recovery(self):
+        sid = self.create()
+        self.orphan_transcript(sid)
+        # Bypass preflight to exercise a CLI version that detects the error later.
+        with mock.patch.object(self.bridge.files, "orphaned_tools", return_value=set()):
+            self.assertEqual(self.prompt(sid, "next", "retry-orphan")[0], 202)
+            self.idle(sid)
+        self.assertEqual(self.bridge.runtimes[sid].status, "error")
+        self.assertTrue(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/recover")[0], 200)
+        self.assertFalse(self.prompt(sid, "next", "retry-orphan")[1]["duplicate"])
+        self.idle(sid)
+        self.assertEqual(self.bridge.runtimes[sid].status, "idle")
+
     def test_log_is_private_and_never_contains_prompt_or_password(self):
         sid = self.create()
         text = "private-prompt-" + secrets.token_hex(24)

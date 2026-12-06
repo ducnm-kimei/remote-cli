@@ -47,6 +47,14 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   Future<List<BridgePermission>> _permissions() =>
       _permissionsSnapshot ??= bridge.permissions();
 
+  Future<BridgeSession> refreshSession(String id) async {
+    final session = await bridge.session(local(id));
+    normalizeSession(session);
+    return session;
+  }
+
+  Future<void> recoverSession(String id) => bridge.recoverSession(local(id));
+
   Future<List<OpencodeSession>> loadMore() {
     final generation = _refreshGeneration;
     return _loadingMore ??= _loadMore(generation).whenComplete(() {
@@ -393,7 +401,17 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     'id': scoped(request.id),
     'sessionID': scoped(request.sessionId),
     'permission': request.tool,
-    'patterns': [jsonEncode(request.input)],
+    'patterns': [
+      for (final key in [
+        'command',
+        'file_path',
+        'filePath',
+        'path',
+        'url',
+        'pattern',
+      ])
+        if (request.input[key] is String) request.input[key] as String,
+    ],
     'metadata': request.input,
   };
 
@@ -402,7 +420,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     required String directory,
   }) async => [
     if (capabilities.permissions)
-      for (final permission in await _permissions())
+      for (final permission in await bridge.permissions())
         if (permission.backend == backend.name)
           PermissionRequest.fromJson(permissionData(permission)),
   ];
@@ -437,6 +455,11 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   Iterable<OpencodeEvent> normalizeEvent(BridgeEvent event) sync* {
+    if (event.backend.isEmpty &&
+        const {'reconnecting', 'reconnected'}.contains(event.type)) {
+      yield OpencodeEvent(type: event.type, properties: const {});
+      return;
+    }
     if (event.backend != backend.name || !_seen.add(event.id)) return;
     if (_seen.length > 2048) _seen.remove(_seen.first);
     final id = scoped(event.sessionId);
@@ -508,10 +531,13 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         yield normalized('message.updated', {'info': info});
       case 'permission.requested':
         if (capabilities.permissions) {
-          yield normalized(
-            'permission.asked',
-            permissionData(BridgePermission.fromJson(data)),
-          );
+          final permissions = bridgePermissions([data]);
+          if (permissions.isNotEmpty) {
+            yield normalized(
+              'permission.asked',
+              permissionData(permissions.single),
+            );
+          }
         }
       case 'permission.resolved':
         yield normalized('permission.replied', {

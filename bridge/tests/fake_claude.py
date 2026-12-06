@@ -33,6 +33,18 @@ signal.signal(signal.SIGINT, interrupted)
 for line in sys.stdin:
     message = json.loads(line)
     text = message["message"]["content"]
+    transcript = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/project" / (sid + ".jsonl")
+    if "--resume" in sys.argv and transcript.exists():
+        blocks = [part for row in transcript.read_text().splitlines() for part in
+                  json.loads(row).get("message", {}).get("content", []) if isinstance(part, dict)]
+        tools = {part["id"] for part in blocks if part.get("type") == "tool_use"}
+        results = {part["tool_use_id"] for part in blocks if part.get("type") == "tool_result"}
+        if tools - results:
+            send({"type": "result", "is_error": True, "errors": [
+                "400: tool_use ids were found without tool_result blocks"]})
+            continue
+    if Path("capture-recovery").exists():
+        Path("received.json").write_text(json.dumps(message))
     with Path("prompts.count").open("a") as counter:
         counter.write("1\n")
     if text == "crash":

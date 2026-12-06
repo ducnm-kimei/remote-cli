@@ -31,6 +31,17 @@ class _FixtureClient extends BridgeSessionClient {
       );
   final List<Map<String, dynamic>> history;
   @override
+  Future<BridgeSession> refreshSession(String id) async =>
+      BridgeSession.fromJson({
+        'id': FakeBridge.sessionId,
+        'backend': 'claude',
+        'title': 'Rà soát đăng nhập',
+        'directory': FakeBridge.directory,
+        'status': 'busy',
+        'createdAt': '2026-12-05T10:00:00Z',
+        'updatedAt': '2026-12-05T10:02:00Z',
+      });
+  @override
   Future<MessagePage> messagePage(
     String sessionId, {
     required String directory,

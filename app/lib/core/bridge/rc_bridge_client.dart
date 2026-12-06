@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 
 import '../opencode/sse_client.dart' show parseSse;
@@ -12,9 +13,9 @@ class RcBridgeClient {
   RcBridgeClient({
     required this.baseUrl,
     required String password,
-    this.timeout = const Duration(seconds: 30),
+    this.timeout = const Duration(seconds: 10),
     Duration connectTimeout = const Duration(seconds: 5),
-    Duration idleTimeout = const Duration(seconds: 45),
+    Duration idleTimeout = const Duration(seconds: 20),
     bool reconnectAutomatically = true,
     Duration Function(int)? retryDelay,
   }) : _authorization = 'Basic ${base64Encode(utf8.encode('rc:$password'))}',
@@ -36,6 +37,7 @@ class RcBridgeClient {
   final TunnelHttpScope _scope;
   final _authFailures = <(String, String), BridgeEvent>{};
   late final _BridgeEvents _events;
+  int _requestFailures = 0;
 
   // After reconnecting, callers reload sessions, permissions and visible history.
   void Function()? onReconnect;
@@ -153,6 +155,14 @@ class RcBridgeClient {
 
   String _sessionPath(String id) => '/sessions/${Uri.encodeComponent(id)}';
 
+  Future<BridgeSession> session(String id) async => BridgeSession.fromJson(
+    bridgeObject(await request('GET', _sessionPath(id))),
+  );
+
+  Future<void> recoverSession(String id) async {
+    await request('POST', '${_sessionPath(id)}/recover');
+  }
+
   Future<List<BridgeMessage>> messages(
     String sessionId, {
     int limit = 100,
@@ -191,9 +201,10 @@ class RcBridgeClient {
     await request('POST', '${_sessionPath(sessionId)}/interrupt');
   }
 
-  Future<List<BridgePermission>> permissions() async => bridgeList(
+  Future<List<BridgePermission>> permissions() async => bridgePermissions(
     await request('GET', '/permissions'),
-    BridgePermission.fromJson,
+    onInvalid: () =>
+        developer.log('Skipped invalid permission record', name: 'rc-bridge'),
   );
 
   Future<void> replyPermission(
@@ -217,7 +228,7 @@ class RcBridgeClient {
   }) async {
     final operation = _scope.open();
     try {
-      return await operation
+      final result = await operation
           .bind(() async {
             final url = baseUrl
                 .resolve(path)
@@ -259,6 +270,18 @@ class RcBridgeClient {
             return raw.isEmpty ? null : jsonDecode(raw);
           }())
           .timeout(timeout);
+      _requestFailures = 0;
+      return result;
+    } catch (error) {
+      final transport =
+          error is TimeoutException ||
+          error is IOException ||
+          (error is RcBridgeException && (error.status ?? 0) >= 500);
+      if (transport && !_scope.closed && ++_requestFailures >= 2) {
+        _events.disconnected();
+        _events._operation?.close();
+      }
+      rethrow;
     } finally {
       operation.close();
     }
@@ -296,6 +319,29 @@ class _BridgeEvents {
   Timer? _retry;
   Completer<void>? _wake;
   bool _closed = false;
+  bool _lost = false;
+
+  void _signal(String type) {
+    if (_closed || _controller.isClosed) return;
+    final at = DateTime.now().toUtc();
+    _controller.add(
+      BridgeEvent.fromJson({
+        'id': 'transport-${at.microsecondsSinceEpoch}-$type',
+        'type': type,
+        'backend': '',
+        'sessionId': '',
+        'at': at.toIso8601String(),
+        'data': <String, dynamic>{},
+      }),
+    );
+  }
+
+  void disconnected() {
+    if (_closed || _lost) return;
+    _lost = true;
+    _signal('reconnecting');
+    client.onTransportFailure?.call();
+  }
 
   Future<void> _run() async {
     var attempt = 0;
@@ -332,13 +378,24 @@ class _BridgeEvents {
               status: response.statusCode,
             );
           }
-          if (reconnecting) {
-            client.onReconnect?.call();
-          } else {
-            client.onConnected?.call();
-          }
-          reconnecting = true;
-          await for (final frame in parseSse(response.timeout(idleTimeout))) {
+          var received = false;
+          final bytes = response.timeout(idleTimeout).map((chunk) {
+            if (!received) {
+              received = true;
+              final recovering = reconnecting || _lost;
+              _lost = false;
+              attempt = 0;
+              if (recovering) {
+                _signal('reconnected');
+                client.onReconnect?.call();
+              } else {
+                client.onConnected?.call();
+              }
+              reconnecting = true;
+            }
+            return chunk;
+          });
+          await for (final frame in parseSse(bytes)) {
             if (_closed) break;
             try {
               final event = BridgeEvent.fromJson(frame);
@@ -352,14 +409,14 @@ class _BridgeEvents {
             }
           }
           if (!_closed && !operation.superseded) {
-            client.onTransportFailure?.call();
+            disconnected();
           }
         } catch (error, stack) {
           if (!_closed &&
               !client._scope.closed &&
               operation?.superseded != true) {
             _controller.addError(error, stack);
-            client.onTransportFailure?.call();
+            disconnected();
           }
         } finally {
           operation?.close();

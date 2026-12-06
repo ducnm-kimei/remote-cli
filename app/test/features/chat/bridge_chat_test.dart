@@ -13,6 +13,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
+import 'package:remote_cli/features/chat/agent_timeline.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/settings/settings_controller.dart';
@@ -305,6 +306,108 @@ void main() {
       hasLength(1),
     );
   });
+
+  test('SSE gap recovers a missed permission at the tail and reconciles idle after restart', () async {
+    final controller = container.read(chatControllerProvider(key).notifier);
+    await fake.emit('session.status', {'status': 'busy'});
+    await until(() => chat.read().busy);
+    final transitions = <bool>[];
+    final subscription = container.listen(
+      chatControllerProvider(key),
+      (_, state) => transitions.add(state.connected),
+    );
+    addTearDown(subscription.close);
+    // Close SSE and create a request without publishing its event.
+    await fake.dropEvents();
+    fake.pending.add({
+      'id': 'missed',
+      'backend': 'claude',
+      'sessionId': FakeBridge.sessionId,
+      'tool': 'Bash',
+      'input': {'command': 'pwd'},
+    });
+    await until(() => transitions.contains(false));
+    await until(() => chat.read().canReply && chat.read().requests.isNotEmpty);
+    expect(chat.read().requests.single.sessionId, id);
+    expect(
+      chat
+          .read()
+          .agentTimeline
+          .items
+          .whereType<RequestTimelineItem>()
+          .single
+          .request
+          .id,
+      'claude:missed',
+    );
+    fake.pending.clear();
+    fake.status = 'idle';
+    await fake.dropEvents();
+    await until(
+      () =>
+          chat.read().canReply &&
+          chat.read().requests.isEmpty &&
+          !chat.read().busy,
+    );
+    expect(chat.read().requestNotice, 'Yêu cầu quyền đã kết thúc');
+    expect(chat.read().sessionError, isNull);
+    await controller.reload();
+    expect(chat.read().busy, isFalse);
+  });
+
+  test(
+    'permission 404 clears the spinner and resyncs instead of silently failing',
+    () async {
+      await fake.ask();
+      await until(() => chat.read().requests.isNotEmpty);
+      fake.replyStatus = 404;
+      await container
+          .read(chatControllerProvider(key).notifier)
+          .replyPermission(
+            chat.read().requests.single as PermissionRequest,
+            PermissionReply.once,
+          );
+      expect(chat.read().replying, isEmpty);
+      expect(chat.read().requestNotice, contains('hết hạn'));
+      await until(() => chat.read().requests.isEmpty);
+    },
+  );
+
+  test(
+    'permissions endpoint failure retains independently loaded history',
+    () async {
+      fake.permissionStatus = 400;
+      fake.history.add({
+        'id': 'new-history',
+        'role': 'assistant',
+        'createdAt': DateTime.now().toUtc().toIso8601String(),
+        'parts': [
+          {'id': 'new-text', 'type': 'text', 'text': 'Lịch sử vẫn đọc được'},
+        ],
+      });
+      await container.read(chatControllerProvider(key).notifier).reload();
+      expect(chat.read().messages.last.text, 'Lịch sử vẫn đọc được');
+      expect(chat.read().error, contains('GET /permission'));
+    },
+  );
+
+  test(
+    'recovery is offered from session snapshot and keeps existing history',
+    () async {
+      fake.needsRecovery = true;
+      final controller = container.read(chatControllerProvider(key).notifier);
+      await controller.reload();
+      expect(chat.read().resumeBlocked, isTrue);
+      final count = chat.read().messages.length;
+      await controller.recoverSession();
+      expect(chat.read().resumeBlocked, isFalse);
+      expect(chat.read().messages, hasLength(count));
+      expect(
+        fake.requests,
+        contains('POST /sessions/${FakeBridge.sessionId}/recover'),
+      );
+    },
+  );
 
   test(
     'HTTP auth_required reaches chat and retry keeps the durable outbox ID',

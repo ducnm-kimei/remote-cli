@@ -141,6 +141,9 @@ ChatState apply(ChatState state, OpencodeEvent event) {
     case 'session.error':
       return state.copyWith(
         status: 'error',
+        resumeBlocked:
+            jsonObject(properties['error'])['code'] ==
+            'claude_resume_incomplete',
         sessionError: opencodeError(properties['error']) ?? 'Agent gặp lỗi.',
         authRequired: const {
           'auth_required',

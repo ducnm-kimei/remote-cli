@@ -19,7 +19,7 @@ const permissionNames = <String, String>{
   'doom_loop': 'Agent lặp lại cùng thao tác',
 };
 
-String permissionName(String id) => permissionNames[id] ?? id;
+String permissionName(String id) => permissionNames[id.toLowerCase()] ?? id;
 
 /// Inline requests can scroll out of the transcript while still awaiting a
 /// reply. Retain selections and custom answers until the request is resolved.
@@ -122,9 +122,13 @@ class PermissionCard extends StatelessWidget {
     required this.request,
     required this.onReply,
     this.replying,
+    this.enabled = true,
+    this.disabledReason = 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
   });
   final PermissionRequest request;
   final String? replying;
+  final bool enabled;
+  final String disabledReason;
   final void Function(PermissionReply) onReply;
 
   @override
@@ -133,11 +137,19 @@ class PermissionCard extends StatelessWidget {
         jsonString(request.metadata['command']) ??
         jsonString(jsonObject(request.metadata['input'])['command']);
     final description = permissionName(request.permission);
+    final input = {
+      ...request.metadata,
+      ...jsonObject(request.metadata['input']),
+    };
+    final path =
+        jsonString(input['file_path']) ??
+        jsonString(input['filePath']) ??
+        jsonString(input['path']);
     final scope = request.patterns.join(', ');
     final alwaysScope =
         (request.always.isEmpty ? request.patterns : request.always).join(', ');
     return RequestFrame(
-      hint: 'Chạm một nút là gửi luôn',
+      hint: enabled ? 'Chạm một nút là gửi luôn' : disabledReason,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -191,6 +203,13 @@ class PermissionCard extends StatelessWidget {
               ),
             ),
           ],
+          if (path != null) ...[
+            const SizedBox(height: 8),
+            SelectableText(
+              path,
+              style: const TextStyle(fontFamily: 'Menlo', fontSize: 13),
+            ),
+          ],
           if (scope.isNotEmpty) ...[
             const SizedBox(height: 10),
             Text('Phạm vi: $scope', style: const TextStyle(fontSize: 13)),
@@ -198,8 +217,8 @@ class PermissionCard extends StatelessWidget {
           const SizedBox(height: 10),
           PrimaryButton(
             key: ValueKey('${request.id}-once'),
-            busy: replying == PermissionReply.once.name,
-            onPressed: replying != null
+            busy: enabled && replying == PermissionReply.once.name,
+            onPressed: !enabled || replying != null
                 ? null
                 : () => onReply(PermissionReply.once),
             child: const Text(
@@ -218,8 +237,10 @@ class PermissionCard extends StatelessWidget {
                 Expanded(
                   child: SecondaryButton(
                     key: ValueKey('${request.id}-${reply.name}'),
-                    onPressed: replying != null ? null : () => onReply(reply),
-                    child: replying == reply.name
+                    onPressed: !enabled || replying != null
+                        ? null
+                        : () => onReply(reply),
+                    child: enabled && replying == reply.name
                         ? const CupertinoActivityIndicator()
                         : Text(
                             label,
