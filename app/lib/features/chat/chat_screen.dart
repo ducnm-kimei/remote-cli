@@ -139,37 +139,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 
-  Future<void> _showPendingPermission() async {
-    final request = ref
-        .read(chatControllerProvider(_key))
-        .requests
-        .whereType<PermissionRequest>()
-        .firstOrNull;
-    if (request == null || !_scroll.hasClients) return;
-    _scroll.jumpTo(0);
-    await WidgetsBinding.instance.endOfFrame;
-    while (mounted && _scroll.hasClients) {
-      final context = _requestKeys[request.id]?.currentContext;
-      if (context != null && context.mounted) {
-        await Scrollable.ensureVisible(
-          context,
-          alignment: .5,
-          duration: const Duration(milliseconds: 220),
-        );
-        return;
-      }
-      final position = _scroll.position;
-      if (position.pixels >= position.maxScrollExtent) return;
-      _scroll.jumpTo(
-        (position.pixels + position.viewportDimension * .8).clamp(
-          0,
-          position.maxScrollExtent,
-        ),
-      );
-      await WidgetsBinding.instance.endOfFrame;
-    }
-  }
-
   Future<void> _perform(Future<void> Function() action) async {
     try {
       await action();
@@ -578,6 +547,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     AgentTimelineItem item,
     ChatState state,
     bool canRetry,
+    AgentTimeline transcript,
   ) => switch (item) {
     UserTimelineItem(:final message) =>
       isHandoffMessage(message)
@@ -608,8 +578,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       block: item,
       active:
           state.thinking &&
-          state.agentTimeline.activeBlockIndex ==
-              state.agentTimeline.indices[item.id],
+          transcript.activeBlockIndex == transcript.indices[item.id],
     ),
     ErrorTimelineItem() => Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -618,12 +587,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     SystemTimelineItem() => ProgressSystemLine(entry: item.entry),
     TurnFooter() => TurnFooterView(
       footer: item,
-      busy:
-          state.active && identical(item, state.agentTimeline.items.lastOrNull),
+      busy: state.active && identical(item, transcript.items.lastOrNull),
       thinking:
           state.thinking &&
-          identical(item, state.agentTimeline.items.lastOrNull) &&
-          state.agentTimeline.activeBlockIndex == null,
+          identical(item, transcript.items.lastOrNull) &&
+          transcript.activeBlockIndex == null,
     ),
     RequestTimelineItem(:final request) => RequestTimelineView(
       key: _requestKeys.putIfAbsent(request.id, GlobalKey.new),
@@ -658,6 +626,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
     final automationError = ref.watch(sessionAutomationProvider(_key)).error;
+    final permissionNotices = [?state.requestNotice, ?automationError];
     final login = state.authRequired
         ? ref.watch(cliAuthProvider(widget.serverId))[widget.lane.backend]
         : null;
@@ -665,7 +634,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ref.watch(laneClientProvider(widget.serverId)),
       widget.lane.id,
     );
-    final timeline = state.agentTimeline.items;
+    final permissions = state.requests.whereType<PermissionRequest>().toList();
+    // Excluding permissions before grouping also keeps activity blocks stable
+    // when a request is anchored between two tool calls.
+    final transcript = permissions.isEmpty
+        ? state.agentTimeline
+        : AgentTimeline.build(
+            state.messages,
+            requests: state.requests.whereType<QuestionRequest>().toList(),
+            progressEntries: state.progressEntries,
+            requestAnchors: state.requestAnchors,
+            progressAnchors: state.progressAnchors,
+          );
+    final timeline = transcript.items;
     final pendingIndicator =
         state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
@@ -726,6 +707,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
     ref.listen(chatControllerProvider(_key), (before, next) {
       if (before?.revision == next.revision) return;
+      final messagesChanged =
+          before == null ||
+          before.messages.length != next.messages.length ||
+          next.messages.indexed.any(
+            (entry) => !identical(entry.$2, before.messages[entry.$1]),
+          );
+      final progressChanged =
+          before == null ||
+          before.progressEntries.length != next.progressEntries.length ||
+          next.progressEntries.indexed.any(
+            (entry) => !identical(entry.$2, before.progressEntries[entry.$1]),
+          );
+      final oldQuestions =
+          before?.requests.whereType<QuestionRequest>().toList() ?? [];
+      final questions = next.requests.whereType<QuestionRequest>().toList();
+      final questionsChanged =
+          oldQuestions.length != questions.length ||
+          questions.indexed.any(
+            (entry) => oldQuestions[entry.$1].id != entry.$2.id,
+          );
+      if (!messagesChanged && !progressChanged && !questionsChanged) return;
       if (!_atBottom && !_newMessages) {
         setState(() => _newMessages = true);
       } else if (_atBottom && _newMessages) {
@@ -1010,21 +1012,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ),
                       if (state.connected && state.synchronizing)
                         const Text('Đang đồng bộ lại với server…'),
-                      if (state.requestNotice case final notice?)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Text(notice),
-                        ),
-                      if (state.requests
-                          .whereType<PermissionRequest>()
-                          .isNotEmpty)
-                        TextButton(
-                          key: const ValueKey('chat-pending-permission'),
-                          onPressed: _showPendingPermission,
-                          child: Text(
-                            'Đang chờ duyệt quyền (${state.requests.whereType<PermissionRequest>().length})',
-                          ),
-                        ),
                       if (state.resumeBlocked)
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1046,11 +1033,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           ),
                         ),
                       if (state.loading) const LinearProgressIndicator(),
-                      if (automationError != null)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Text(automationError),
-                        ),
                       if (state.error case final error?
                           when !state.authRequired)
                         Padding(
@@ -1138,9 +1120,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         if (key is! ValueKey<String>) {
                                           return null;
                                         }
-                                        final timelineIndex = state
-                                            .agentTimeline
-                                            .indices[key.value];
+                                        final timelineIndex =
+                                            transcript.indices[key.value];
                                         return timelineIndex == null
                                             ? null
                                             : timeline.length -
@@ -1186,6 +1167,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             state.connected &&
                                                 !transferring &&
                                                 outgoing == null,
+                                            transcript,
                                           ),
                                         );
                                       },
@@ -1208,6 +1190,49 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   key: const ValueKey('new-messages'),
                                   onPressed: _bottom,
                                   child: const Text('↓ Tin mới'),
+                                ),
+                              ),
+                            if (permissions.isEmpty &&
+                                permissionNotices.isNotEmpty)
+                              Positioned(
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 6,
+                                  ),
+                                  color: IosColors.resolve(
+                                    IosColors.groupedBackground,
+                                    context,
+                                  ),
+                                  child: Column(
+                                    children: [
+                                      for (final notice in permissionNotices)
+                                        Text(notice),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            if (permissions.isNotEmpty)
+                              Positioned.fill(
+                                child: PendingPermissionPanel(
+                                  requests: permissions,
+                                  notices: permissionNotices,
+                                  replying: state.replying,
+                                  enabled: state.canReply,
+                                  disabledReason: state.connected
+                                      ? 'Đang đồng bộ yêu cầu quyền với server…'
+                                      : 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
+                                  onReply: (request, reply) => unawaited(
+                                    _perform(
+                                      () => _controller.replyPermission(
+                                        request,
+                                        reply,
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
                           ],

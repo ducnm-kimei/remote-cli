@@ -870,24 +870,6 @@ class ChatController extends Notifier<ChatState> {
     ChatState snapshot,
     SessionAutomationState automation,
   ) {
-    final entries = [...snapshot.progressEntries];
-    final anchors = {...snapshot.progressAnchors};
-    for (final attempt in automation.attempts.values) {
-      if (attempt.status != AutoPermissionStatus.approved) continue;
-      final text = 'Đã tự duyệt: ${attempt.label}';
-      if (entries.any(
-        (entry) => entry.text == text && entry.at == attempt.at,
-      )) {
-        continue;
-      }
-      final entry = ProgressEntry(text: text, at: attempt.at);
-      entries.add(entry);
-      final message = snapshot.messages.lastOrNull;
-      anchors[entry] = (
-        messageId: message?.info.id ?? '',
-        partId: message?.parts.lastOrNull?.id ?? '',
-      );
-    }
     final requests = <String, ChatRequest>{
       for (final request in snapshot.requests)
         if (request is! PermissionRequest || !automation.hides(request.id))
@@ -903,14 +885,8 @@ class ChatController extends Notifier<ChatState> {
         nextRequests.indexed.every(
           (entry) => identical(entry.$2, snapshot.requests[entry.$1]),
         );
-    final addedEntries = entries.length != snapshot.progressEntries.length;
-    if (sameRequests && !addedEntries) return snapshot;
-    return snapshot.copyWith(
-      requests: sameRequests ? null : nextRequests,
-      progressEntries: addedEntries ? entries : null,
-      progressAnchors: addedEntries ? anchors : null,
-      revision: snapshot.revision + (addedEntries ? 1 : 0),
-    );
+    if (sameRequests) return snapshot;
+    return snapshot.copyWith(requests: nextRequests);
   }
 
   void _applyPage(

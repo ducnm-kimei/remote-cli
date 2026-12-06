@@ -3,6 +3,8 @@ import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/features/chat/permission_automation_policy.dart';
 import 'package:remote_cli/core/storage/session_policy_store.dart';
 
+import 'shell_command_fixture.dart';
+
 void main() {
   for (final command in [
     'git merge feature',
@@ -183,6 +185,73 @@ void main() {
   });
 
   final samples = <String, AutomatedPermissionKind>{
+    workshopInspectionCommand: AutomatedPermissionKind.access,
+    r'for f in *.txt; do wc -l "$f"; done': AutomatedPermissionKind.access,
+    r'while read -r l; do echo "$l"; done < file':
+        AutomatedPermissionKind.access,
+    'if [ -f a ]; then cat a; else echo no; fi': AutomatedPermissionKind.access,
+    'if test -f a; then cat a; elif test -f b; then cat b; else pwd; fi':
+        AutomatedPermissionKind.access,
+    r'case $x in a) ls;; *) pwd;; esac': AutomatedPermissionKind.access,
+    'case x in (a|b) ls;; c) pwd;& *) echo done; esac':
+        AutomatedPermissionKind.access,
+    'f() { ls; }; f': AutomatedPermissionKind.access,
+    r'function f() { local x=$(pwd); export X="git merge x"; ls; }; f':
+        AutomatedPermissionKind.access,
+    r'git worktree list | while IFS= read -r w; do git -C "$w" status --short; done':
+        AutomatedPermissionKind.access,
+    'until test -f a; do ls; done': AutomatedPermissionKind.access,
+    '{ ls; (pwd && cat a); }': AutomatedPermissionKind.access,
+    r'if [[ -f a && $x != "git merge" ]]; then cat a; fi':
+        AutomatedPermissionKind.access,
+    'read -r line': AutomatedPermissionKind.access,
+    r'while IFS= read -r token; do echo "$token"; done < file':
+        AutomatedPermissionKind.access,
+    r'cat file | while read -sp "Label" line; do echo "$line"; done':
+        AutomatedPermissionKind.access,
+    r'while read -s line; do echo "$line"; done <<< data':
+        AutomatedPermissionKind.access,
+    r'for b in a b; do git merge $b; done': AutomatedPermissionKind.merge,
+    'if true; then gh pr merge 1; fi': AutomatedPermissionKind.merge,
+    r'git worktree list | while read -r w; do git -C "$w" merge x; done':
+        AutomatedPermissionKind.merge,
+    'case x in a) git merge x;; *) pwd;; esac': AutomatedPermissionKind.merge,
+    'f() { git merge x; }; f': AutomatedPermissionKind.merge,
+    r'for f in $(git merge x); do echo "$f"; done':
+        AutomatedPermissionKind.merge,
+    r'for b in a b; do if [ -n "$b" ]; then git merge "$b"; fi; done':
+        AutomatedPermissionKind.merge,
+    'if false; then pwd; elif true; then gh pr merge 1; else ls; fi':
+        AutomatedPermissionKind.merge,
+    r'f() { local b=$(git merge x); }; f': AutomatedPermissionKind.merge,
+    r'export RESULT=$(gh pr merge 1)': AutomatedPermissionKind.merge,
+    r'while IFS= read -r w; do case "$w" in a) git merge-base a b;; *) git status;; esac; done < file':
+        AutomatedPermissionKind.access,
+    r'if true; then printf "%s" "$(for f in a; do pwd; done)"; fi':
+        AutomatedPermissionKind.access,
+    'echo "if then for do done"; echo "while"': AutomatedPermissionKind.access,
+    r'case "$x" in "git merge") echo ok;; esac': AutomatedPermissionKind.access,
+    'if true; then echo "git merge x"; fi': AutomatedPermissionKind.access,
+    'while true; do git merge-base --is-ancestor a b; git branch --merged; done':
+        AutomatedPermissionKind.access,
+    'read -p "Password: " p': AutomatedPermissionKind.manual,
+    'read -rs pw': AutomatedPermissionKind.manual,
+    'read token': AutomatedPermissionKind.manual,
+    'read -r api_key': AutomatedPermissionKind.manual,
+    'while true; do read -s x; done': AutomatedPermissionKind.manual,
+    'cat file | while read -s x < /dev/tty; do echo ok; done':
+        AutomatedPermissionKind.manual,
+    'while true; do ls': AutomatedPermissionKind.manual,
+    'if true; then ls': AutomatedPermissionKind.manual,
+    'for f in a; do ls; fi': AutomatedPermissionKind.manual,
+    'case x in a) ls;;': AutomatedPermissionKind.manual,
+    '{ ls;': AutomatedPermissionKind.manual,
+    'f() { ls;': AutomatedPermissionKind.manual,
+    r'$cmd arg': AutomatedPermissionKind.manual,
+    r'if true; then $cmd arg; fi': AutomatedPermissionKind.manual,
+    r'case x in a) echo $(read -s pw);; esac': AutomatedPermissionKind.manual,
+    'while true; do ls; done |': AutomatedPermissionKind.manual,
+    '(ls;': AutomatedPermissionKind.manual,
     'git commit -m "\$(cat <<\'EOF\'\nDocument git merge without running it\nEOF\n)"':
         AutomatedPermissionKind.access,
     "cat > f <<'EOF'\ngit merge x\n\$(git merge y)\nEOF":
@@ -251,6 +320,20 @@ void main() {
       }
     });
   }
+
+  test('unclosed control structures explain the shell syntax limitation', () {
+    final request = PermissionRequest(
+      id: 'p',
+      sessionId: 's',
+      permission: 'Bash',
+      metadata: {'command': 'while true; do ls'},
+    );
+    expect(permissionManualReason(request), PermissionManualReason.shellSyntax);
+    expect(
+      permissionManualReason(request)!.label,
+      'lệnh có cú pháp shell phức tạp chưa phân tích được an toàn',
+    );
+  });
 
   test('a compound merge and access request requires both modes', () {
     final mixed = PermissionRequest(

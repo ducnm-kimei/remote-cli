@@ -79,6 +79,51 @@ void main() {
     }
   });
 
+  testWidgets(
+    'forty-line commands start at four lines and expand only on demand',
+    (tester) async {
+      final command = List.generate(40, (i) => 'echo line-$i').join('\n');
+      await _pump(
+        tester,
+        PermissionCard(
+          request: PermissionRequest(
+            id: 'long',
+            sessionId: 's',
+            permission: 'Bash',
+            patterns: [command],
+            always: [command],
+            metadata: {'command': command},
+          ),
+          onReply: (_) {},
+        ),
+        Brightness.light,
+      );
+      final preview = tester.widget<Text>(
+        find.textContaining(r'$ echo line-0'),
+      );
+      expect(preview.maxLines, 4);
+      expect(preview.data!.split('\n'), hasLength(4));
+      expect(preview.data!.length, lessThanOrEqualTo(301));
+      expect(find.textContaining('line-39'), findsNothing);
+      final hint = tester.widget<Text>(
+        find.textContaining('“Luôn cho phép” áp dụng cho'),
+      );
+      expect(hint.maxLines, 1);
+      expect(hint.data!.contains('\n'), isFalse);
+      expect(hint.data!.length, lessThan(200));
+      await tester.tap(find.text('Xem đầy đủ'));
+      await tester.pumpAndSettle();
+      expect(find.text('\$ $command'), findsOneWidget);
+      final toggle = find.text('Thu gọn');
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('line-39'), findsNothing);
+      expect(find.text('Xem đầy đủ'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   for (final brightness in Brightness.values) {
     testWidgets('permission layout, scope and direct replies in $brightness', (
       tester,

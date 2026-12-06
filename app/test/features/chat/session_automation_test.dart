@@ -103,7 +103,7 @@ void main() {
                   .state(backend)
                   .progressEntries
                   .where((e) => e.text.startsWith('Đã tự duyệt:')),
-              hasLength(expected.length),
+              isEmpty,
             );
             for (var index = 0; index < 3; index++) {
               h.ask(read);
@@ -130,10 +130,7 @@ void main() {
               h.replies(backend).map((reply) => reply['id']),
               unorderedEquals(expected),
             );
-            expect(
-              h.state(backend).progressEntries,
-              hasLength(expected.length),
-            );
+            expect(h.state(backend).progressEntries, isEmpty);
           },
         );
       }
@@ -158,11 +155,8 @@ void main() {
     expect(h.state(oc).requests, isEmpty);
     h.opencode.replyGate!.complete();
     await h.automation(oc).settled(request.id);
-    expect(h.state(oc).progressEntries.single.text, 'Đã tự duyệt: Read');
-    expect(
-      h.state(oc).progressEntries.single.text,
-      isNot(contains('private-input')),
-    );
+    expect(h.state(oc).progressEntries, isEmpty);
+    expect(h.state(oc).progressAnchors, isEmpty);
   });
 
   test(
@@ -239,10 +233,7 @@ void main() {
     await flushAutomation();
     expect(restarted.opencode.replies, isEmpty);
     expect(restarted.state(oc).requests, isEmpty);
-    expect(
-      restarted.state(oc).progressEntries.single.text,
-      'Đã tự duyệt: Read',
-    );
+    expect(restarted.state(oc).progressEntries, isEmpty);
   });
 
   test('all backends with colliding raw request IDs remain isolated', () async {
