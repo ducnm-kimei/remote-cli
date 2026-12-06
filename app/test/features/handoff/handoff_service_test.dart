@@ -44,18 +44,92 @@ class TransferClient extends OpencodeClient {
   final prompts = <Map<String, dynamic>>[];
   List<ChatMessage> history = [];
   bool sourceBusy = false;
+  bool archiveSupported = true;
+  bool failArchive = false;
+  int archiveFailureStatus = 503;
+  bool loseArchiveResponse = false;
+  bool failReconciliation = false;
+  bool failCreate = false;
+  bool acceptFailedPrompt = false;
+  bool busyAfterMarker = false;
+  bool failMarker = false;
+  bool acceptFailedMarker = false;
+  bool deferMarker = false;
+  DateTime? archivedAt;
+  final permissions = <PendingRequest>[];
+  final questions = <PendingRequest>[];
+  final operations = <String>[];
+  final archives = <({String id, String directory})>[];
+  final receipts = <String, List<ChatMessage>>{};
+  @override
+  Future<List<OpencodeSession>> sessions(String directory) async {
+    operations.add('sessions:$directory');
+    if (failReconciliation && archivedAt != null) throw StateError('offline');
+    return [
+      OpencodeSession(
+        id: source.id,
+        title: source.title,
+        directory: source.directory,
+        archivedAt: archivedAt,
+        updatedAt: archivedAt,
+      ),
+    ];
+  }
+
+  @override
+  Future<bool> supportsSessionArchive() async => archiveSupported;
+  @override
+  Future<List<PendingRequest>> pendingPermissions({String? directory}) async =>
+      permissions;
+  @override
+  Future<List<PendingRequest>> pendingQuestions({String? directory}) async =>
+      questions;
+  @override
+  Future<OpencodeSession> updateSession(
+    String id, {
+    required String directory,
+    String? title,
+    DateTime? archivedAt,
+    bool restore = false,
+  }) async {
+    operations.add('archive:$id:$directory');
+    archives.add((id: id, directory: directory));
+    if (failArchive) {
+      throw OpencodeHttpException(
+        archiveFailureStatus,
+        'PATCH',
+        '/session/$id',
+      );
+    }
+    this.archivedAt = restore ? null : archivedAt;
+    if (loseArchiveResponse) throw TimeoutException('response lost');
+    return OpencodeSession(
+      id: id,
+      title: source.title,
+      directory: directory,
+      archivedAt: this.archivedAt,
+      updatedAt: this.archivedAt,
+    );
+  }
+
   @override
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
-  }) async => {
-    if (sourceBusy) 'old': const OpencodeSessionStatus(type: 'busy'),
-  };
+  }) async {
+    operations.add('status:$directory');
+    return {if (sourceBusy) 'old': const OpencodeSessionStatus(type: 'busy')};
+  }
+
   @override
   Future<List<ChatMessage>> messages(
     String sessionId, {
     required String directory,
     int? limit = 100,
-  }) async => history;
+  }) async {
+    operations.add('messages:$sessionId');
+    return [...history, ...?receipts[sessionId]];
+  }
+
   @override
   Future<OpencodeSession> createSession(
     String directory, {
@@ -63,6 +137,7 @@ class TransferClient extends OpencodeClient {
     bool askToolPermission = false,
   }) async {
     creates++;
+    if (failCreate) throw StateError('create failed');
     return OpencodeSession(id: 'new', directory: directory, title: title!);
   }
 
@@ -83,6 +158,7 @@ class TransferClient extends OpencodeClient {
     Map<String, bool>? tools,
     bool noReply = false,
   }) async {
+    operations.add(noReply ? 'marker:$sessionId' : 'prompt:$sessionId');
     prompts.add({
       'id': sessionId,
       'directory': directory,
@@ -92,7 +168,26 @@ class TransferClient extends OpencodeClient {
       'noReply': noReply,
       'messageId': messageId,
     });
-    if (failPrompt) throw TimeoutException('uncertain');
+    if (noReply && deferMarker) return;
+    if ((!failPrompt && !(noReply && failMarker)) ||
+        (!noReply && acceptFailedPrompt) ||
+        (noReply && acceptFailedMarker)) {
+      receipts
+          .putIfAbsent(sessionId, () => [])
+          .add(
+            ChatMessage(
+              info: MessageInfo(
+                id: messageId ?? 'marker',
+                sessionId: sessionId,
+                role: 'user',
+              ),
+            ),
+          );
+    }
+    if (noReply && busyAfterMarker) sourceBusy = true;
+    if (failPrompt || (noReply && failMarker)) {
+      throw TimeoutException('uncertain');
+    }
   }
 }
 
@@ -126,7 +221,13 @@ void main() {
     expect(runner.calls, 1);
     expect(runner.selected?.id, selectedModel.id);
     expect(saved.last.newTitle, 'Task (tiếp 3)');
-    expect(saved.map((l) => l.accepted), [false, true]);
+    expect(saved.map((l) => l.accepted), [false, true, true, true]);
+    expect(results.first.sourceArchive, SourceArchiveStatus.completed);
+    expect(client.archives, [(id: 'old', directory: '/project')]);
+    expect(
+      client.operations.indexOf('marker:old'),
+      lessThan(client.operations.indexOf('archive:old:/project')),
+    );
     expect(
       client.prompts[0]['text'],
       contains('### Yêu cầu đang dở\nnext task'),
@@ -182,6 +283,7 @@ void main() {
     expect(await transfer(), saved);
     expect(client.creates, 1);
     expect(client.prompts, hasLength(1));
+    expect(client.archives, isEmpty);
     client.failPrompt = false;
     final recovered = await HandoffService().resume(
       client: client,
