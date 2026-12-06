@@ -114,6 +114,14 @@ class BridgeTest(unittest.TestCase):
             status.assert_not_called()
         self.assertTrue(self.request("GET", "/info")[1]["backends"][0]["loggedIn"])
 
+    def test_info_includes_startup_session_and_keychain_in_cached_and_health_responses(self):
+        self.bridge.login_session = {"session": "Background", "keychain": False}
+        for endpoint in ("/info?auth=false", "/info", "/info", "/info?auth=false"):
+            code, body = self.request("GET", endpoint)
+            self.assertEqual(code, 200)
+            self.assertEqual(body["session"], "Background")
+            self.assertIs(body["keychain"], False)
+
     def test_sse_history_idempotency_and_second_turn(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         self.connections.append(connection)

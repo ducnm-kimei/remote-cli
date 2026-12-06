@@ -13,6 +13,7 @@ title="task $id: $(task_field "$spec" title)"
 [[ -n "$(git -C "$wt" log --oneline origin/main..HEAD)" ]] || die "nhánh $br không có commit mới"
 
 # Keep the branch up to date with main before shipping.
+preflight_git_auth "$wt"
 git -C "$wt" fetch -q origin main
 if ! git -C "$wt" rebase -q origin/main; then
   git -C "$wt" rebase --abort; die "rebase lên main bị xung đột — cần sửa"
@@ -28,6 +29,7 @@ git -C "$wt" push -q -f -u origin "$br"
   echo; echo "🤖 Generated with [Claude Code](https://claude.com/claude-code) + opencode"
 } >"$rd/pr-body.md"
 
+preflight_git_auth "$wt"
 if ! gh pr view "$br" --json number >/dev/null 2>&1; then
   gh pr create --base main --head "$br" --title "$title" --body-file "$rd/pr-body.md" >/dev/null
 fi

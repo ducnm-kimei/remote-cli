@@ -333,6 +333,9 @@ void main() {
     final temp = await Directory('test/core/bridge').createTemp('start-');
     try {
       final binary = File('${temp.path}/python3');
+      final uname = File('${temp.path}/uname');
+      await uname.writeAsString('#!/bin/sh\nprintf \'Linux\\n\'\n');
+      expect((await Process.run('chmod', ['700', uname.path])).exitCode, 0);
       await binary.writeAsString(
         '#!/bin/sh\nIFS= read -r rc_value || exit 1\nprintf "%s" "\$rc_value" > "\$RC_CAPTURE_PATH"\n',
       );
@@ -369,6 +372,328 @@ void main() {
     }
   });
 
+  for (final (platform, session) in [
+    ('Darwin', 'Background'),
+    ('Darwin', 'Unknown'),
+    ('Darwin', 'Aqua'),
+    ('Linux', null),
+  ]) {
+    test('$platform reuses unchanged $session bridge across reconnects', () async {
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged');
+        }
+        if (command == RcBridgeBootstrap.platformCommand) {
+          return execOutput(platform);
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            session == null
+                ? healthy
+                : healthy.replaceFirst(
+                    '"pid":42',
+                    '"pid":42,"session":"$session","keychain":${session == 'Aqua'}',
+                  ),
+          );
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'migration',
+        loadScript: () async => 'script',
+      );
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final info = await bootstrap.ensureServer();
+        expect(info.pid, 42);
+        expect(info.version, '1.1.0');
+        expect(
+          exec.commands,
+          isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+        );
+        expect(exec.commands, isNot(contains(RcBridgeBootstrap.startCommand)));
+      }
+    });
+  }
+
+  test(
+    'Darwin migrates a legacy daemon once and reuses its Background fallback',
+    () async {
+      var healthChecks = 0;
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged');
+        }
+        if (command == RcBridgeBootstrap.platformCommand) {
+          return execOutput('Darwin');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            healthChecks++ == 0
+                ? healthy
+                : healthy.replaceFirst(
+                    '"pid":42',
+                    '"pid":43,"session":"Background","keychain":false',
+                  ),
+          );
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'migration',
+        loadScript: () async => 'script',
+      );
+      expect((await bootstrap.ensureServer()).pid, 43);
+      expect((await bootstrap.ensureServer()).pid, 43);
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.stopListenerCommand),
+        hasLength(1),
+      );
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.startCommand),
+        hasLength(1),
+      );
+      expect(
+        exec.commands,
+        containsAllInOrder([
+          RcBridgeBootstrap.stopListenerCommand,
+          RcBridgeBootstrap.startCommand,
+        ]),
+      );
+    },
+  );
+
+  test(
+    'explicit forceRestart still restarts a known Background fallback',
+    () async {
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            healthy.replaceFirst(
+              '"pid":42',
+              '"pid":42,"session":"Background","keychain":false',
+            ),
+          );
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'manual',
+        loadScript: () async => 'script',
+      );
+      await bootstrap.ensureServer();
+      expect(
+        exec.commands,
+        isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+      );
+      await bootstrap.ensureServer(forceRestart: true);
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.stopListenerCommand),
+        hasLength(1),
+      );
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.startCommand),
+        hasLength(1),
+      );
+    },
+  );
+
+  test(
+    'each health response replaces metadata from the previous ensureServer',
+    () async {
+      var healthChecks = 0;
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged');
+        }
+        if (command == RcBridgeBootstrap.platformCommand) {
+          return execOutput('Darwin');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            healthChecks++ == 0
+                ? healthy.replaceFirst(
+                    '"pid":42',
+                    '"pid":42,"session":"Aqua","keychain":true',
+                  )
+                : healthy,
+          );
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'metadata',
+        loadScript: () async => 'script',
+      );
+      await bootstrap.ensureServer();
+      expect(
+        exec.commands,
+        isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+      );
+      await bootstrap.ensureServer();
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.stopListenerCommand),
+        hasLength(1),
+      );
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.startCommand),
+        hasLength(1),
+      );
+    },
+  );
+
+  test('Darwin builds a private secret-free plist and falls back if GUI bootstrap fails', () async {
+    final extracted = await Process.run('/bin/sh', [
+      '-c',
+      'set -- ${RcBridgeBootstrap.startCommand}; printf \'%s\' "\$3"',
+    ]);
+    for (final fail in [false, true]) {
+      final temp = await Directory('test/core/bridge')
+          .createTemp("Aqua home ' & ");
+      final home = temp.absolute.path;
+      try {
+        final script = File(
+          '$home/.local/share/remote-cli/bridge/rc_bridge.py',
+        );
+        await script.parent.create(recursive: true);
+        await script.writeAsString('''
+import os, pathlib, sys
+pathlib.Path(os.environ['HOME'], 'received').write_bytes(sys.stdin.buffer.readline())
+''');
+        final uname = File('$home/uname');
+        await uname.writeAsString('#!/bin/sh\nprintf \'Darwin\\n\'\n');
+        final launchctl = File('$home/launchctl');
+        await launchctl.writeAsString(r'''#!/usr/bin/env python3
+import json, os, pathlib, plistlib, subprocess, sys
+home = pathlib.Path(os.environ['HOME'])
+with (home / 'calls').open('a') as stream:
+    stream.write(json.dumps(sys.argv[1:]) + '\n')
+if sys.argv[1] == 'print':
+    sys.exit(1)
+if sys.argv[1] == 'bootstrap':
+    if os.environ['RC_TEST_FAIL'] == 'true':
+        sys.exit(1)
+    with open(sys.argv[3], 'rb') as stream:
+        config = plistlib.load(stream)
+    subprocess.Popen(config['ProgramArguments'], env=config['EnvironmentVariables'],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.exit(0)
+''');
+        for (final executable in [uname, launchctl]) {
+          expect(
+            (await Process.run('chmod', ['700', executable.path])).exitCode,
+            0,
+          );
+        }
+        final password = 'test-${DateTime.now().microsecondsSinceEpoch}';
+        final process = await Process.start(
+          '/bin/sh',
+          ['-c', extracted.stdout as String],
+          environment: {
+            'HOME': home,
+            'PATH': '$home:${Platform.environment['PATH']}',
+            'RC_TEST_FAIL': '$fail',
+          },
+        );
+        process.stdin.writeln(password);
+        await process.stdin.close();
+        final output = utf8.decoder.bind(process.stdout).join();
+        final errors = utf8.decoder.bind(process.stderr).join();
+        expect(await process.exitCode, 0, reason: await errors);
+        expect(await output, isEmpty);
+        expect(await errors, isEmpty);
+        final capture = File('$home/received');
+        for (
+          var attempt = 0;
+          attempt < 200 && !await capture.exists();
+          attempt++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(await capture.readAsString(), '$password\n');
+        final plist = File(
+          '$home/Library/LaunchAgents/dev.remotecli.bridge.plist',
+        );
+        expect((await plist.stat()).mode & 0x1ff, 0x180);
+        final xml = await plist.readAsString();
+        expect(xml, contains('<string>dev.remotecli.bridge</string>'));
+        expect(xml, contains('<key>SuccessfulExit</key>'));
+        expect(xml, contains('<key>RunAtLoad</key>'));
+        expect(xml, isNot(contains(password)));
+        expect(xml, isNot(contains('RC_TEST_FAIL')));
+        final decoded = await Process.run('python3', [
+          '-c',
+          '''
+import json, plistlib, sys
+with open(sys.argv[1], 'rb') as stream:
+    config = plistlib.load(stream)
+print(json.dumps(config))
+''',
+          plist.path,
+        ]);
+        expect(decoded.exitCode, 0);
+        final config =
+            jsonDecode(decoded.stdout as String) as Map<String, dynamic>;
+        expect(config['KeepAlive'], {'SuccessfulExit': false});
+        expect(config['LimitLoadToSessionType'], 'Aqua');
+        expect((config['ProgramArguments'] as List)[3], script.path);
+        expect(config['EnvironmentVariables'], {
+          'HOME': home,
+          'PATH': '$home:${Platform.environment['PATH']}',
+        });
+        final calls = (await File(
+          '$home/calls',
+        ).readAsLines()).map((line) => jsonDecode(line) as List).toList();
+        expect(
+          calls.any(
+            (call) =>
+                call[0] == 'bootstrap' &&
+                (call[1] as String).startsWith('gui/') &&
+                call[2] == plist.path,
+          ),
+          isTrue,
+        );
+        expect(calls.toString(), isNot(contains(password)));
+        final state = Directory('$home/.local/state/remote-cli');
+        expect(await state.list().isEmpty, isTrue);
+        final args = (config['ProgramArguments'] as List).cast<String>();
+        final retry = await Process.run(
+          args.first,
+          args.sublist(1),
+          environment: (config['EnvironmentVariables'] as Map)
+              .cast<String, String>(),
+        );
+        expect(retry.exitCode, 0);
+        expect(retry.stdout, isEmpty);
+        expect(retry.stderr, isEmpty);
+      } finally {
+        await temp.delete(recursive: true);
+      }
+    }
+  });
+
   test('opens port 4097 and checks health through the tunnel', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
@@ -384,7 +709,12 @@ void main() {
       if (command == RcBridgeBootstrap.uploadCommand) {
         return execOutput('unchanged');
       }
-      return execOutput(healthy);
+      return execOutput(
+        healthy.replaceFirst(
+          '"pid":42',
+          '"pid":42,"session":"Background","keychain":false',
+        ),
+      );
     });
     final tunnel = FakeBridgeForwarder(server.port);
     try {
@@ -396,6 +726,8 @@ void main() {
       ).connect(forwarder: tunnel);
       expect(tunnel.remotePort, 4097);
       expect(connection.info.pid, 42);
+      expect(connection.session, 'Background');
+      expect(connection.keychain, isFalse);
       await connection.close();
       expect(tunnel.closed, isTrue);
     } finally {

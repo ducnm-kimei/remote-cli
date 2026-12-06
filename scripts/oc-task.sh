@@ -10,6 +10,7 @@ spec="$(task_spec "$id")"
 wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"; br="$(branch "$id")"
 mkdir -p "$rd"
 
+preflight_git_auth
 git -C "$ROOT" fetch -q origin main
 for dep in $(task_field "$spec" depends | tr -d '[]",'); do
   [[ -n "$(git -C "$ROOT" log origin/main --oneline --fixed-strings --grep "task $dep:")" ]] \
