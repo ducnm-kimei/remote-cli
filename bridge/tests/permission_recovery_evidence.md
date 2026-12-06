@@ -13,6 +13,7 @@ trong thư mục tạm của worktree. Không gọi Claude API hay sửa JSONL c
 | Mất SSE khi busy, sau đó server idle và hết quyền | `bridge_chat_test.dart`, `permission_recovery_test.dart`: connected=false, không còn thinking, thẻ bị khoá; reconnect tự đọc quyền/trạng thái/lịch sử, bỏ thẻ cũ và về idle | Phù hợp bằng chứng người dùng cung cấp: server không chạy, app vẫn giữ busy/quyền cũ. |
 | Một quyền sai cấu trúc / lỗi GET permissions | `rc_bridge_client_test.dart`: bỏ riêng mục input sai, giữ mục hợp lệ, thiếu optional không ném; `bridge_chat_test.dart` và widget test vẫn hiện lịch sử khi đọc quyền lỗi | Parser cũ có thể làm hỏng phần đọc quyền; các endpoint lịch sử vốn độc lập và tiếp tục được giữ độc lập. |
 | Reply 404 / timeout / thiếu SSE acknowledgement | Test controller/widget: thông báo hết hạn hoặc mất kết nối; spinner được dọn; refresh bỏ thẻ cũ. HTTP thành công nhưng thiếu SSE vẫn đồng bộ lại sau 2 giây | Không để nút quay vô hạn hoặc lỗi im lặng. |
+| Auto access bật khi có quyền và SSE bị ngắt (040 × 019) | Hai test HTTP/SSE trong `bridge_chat_test.dart`: chặn kết nối SSE và snapshot quyền bằng gate; không POST khi offline hoặc khi snapshot chưa về; chỉ ID còn pending được trả lời `once` đúng một lần; 404 bị gỡ và replay sau reconnect không POST lại | Tự duyệt chờ đối chiếu quyền mới, giữ chống trùng và chỉ ghi “Đã tự duyệt” khi POST thành công. |
 
 Phân loại giả thuyết: A đúng ở phần mất sự kiện/cache quyền và trạng thái cũ;
 lọc session đã có namespace đúng, fallback anchor đã tồn tại. B đúng khi còn

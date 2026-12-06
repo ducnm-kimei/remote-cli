@@ -258,7 +258,9 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     _process();
   }
 
-  void snapshot(List<PermissionRequest> requests, String directory, {
+  void snapshot(
+    List<PermissionRequest> requests,
+    String directory, {
     bool synchronized = true,
   }) {
     final matching = requests
@@ -423,13 +425,16 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       if (ref.mounted) _refreshBadges();
     } catch (error) {
       if (!ref.mounted) return;
-      final expired = (error is OpencodeHttpException && error.statusCode == 404) ||
+      final expired =
+          (error is OpencodeHttpException && error.statusCode == 404) ||
           (error is RcBridgeException && error.status == 404);
       if (expired) {
-        state = state.copyWith(attempts: {
-          ...state.attempts,
-          id: state.attempts[id]!.withStatus(AutoPermissionStatus.failed),
-        });
+        state = state.copyWith(
+          attempts: {
+            ...state.attempts,
+            id: state.attempts[id]!.withStatus(AutoPermissionStatus.failed),
+          },
+        );
         resolve(id);
         try {
           await _persist();
@@ -515,13 +520,19 @@ class SessionAutomationHub {
       if (_awaitingSnapshots.contains(serverId) && next.isLoading) {
         _snapshotLoads.add(serverId);
       }
-      final synchronized = !_awaitingSnapshots.contains(serverId) ||
+      final synchronized =
+          !_awaitingSnapshots.contains(serverId) ||
           (_snapshotLoads.contains(serverId) &&
-              before?.isLoading == true && !next.isLoading && next.error == null);
+              before?.isLoading == true &&
+              !next.isLoading &&
+              next.error == null);
       scheduleMicrotask(() {
         if (!_disposed) {
-          _snapshot(serverId, ref.read(lanesControllerProvider(serverId)),
-              synchronized: synchronized);
+          _snapshot(
+            serverId,
+            ref.read(lanesControllerProvider(serverId)),
+            synchronized: synchronized,
+          );
         }
       });
     });
@@ -550,19 +561,21 @@ class SessionAutomationHub {
           final key = (serverId: serverId, sessionId: sessionId);
           if (event.type == 'permission.asked') {
             _keys.add(key);
-            final automation = ref.read(sessionAutomationProvider(key).notifier);
+            final automation = ref.read(
+              sessionAutomationProvider(key).notifier,
+            );
             if (_awaitingSnapshots.contains(serverId)) {
               automation.setConnected(false);
             }
             automation.observe(
-                  PermissionRequest.fromJson(event.properties),
-                  event.directory ??
-                      ref
-                          .read(lanesControllerProvider(serverId))
-                          .lanes[sessionId]
-                          ?.directory ??
-                      '',
-                );
+              PermissionRequest.fromJson(event.properties),
+              event.directory ??
+                  ref
+                      .read(lanesControllerProvider(serverId))
+                      .lanes[sessionId]
+                      ?.directory ??
+                  '',
+            );
           } else if (event.type == 'permission.replied') {
             _keys.add(key);
             ref
@@ -576,18 +589,27 @@ class SessionAutomationHub {
         });
     scheduleMicrotask(() {
       if (!_disposed) {
-        _snapshot(serverId, ref.read(lanesControllerProvider(serverId)),
-            synchronized: !_awaitingSnapshots.contains(serverId));
+        _snapshot(
+          serverId,
+          ref.read(lanesControllerProvider(serverId)),
+          synchronized: !_awaitingSnapshots.contains(serverId),
+        );
       }
     });
   }
 
-  void _snapshot(String serverId, LaneState snapshot, {required bool synchronized}) {
+  void _snapshot(
+    String serverId,
+    LaneState snapshot, {
+    required bool synchronized,
+  }) {
     if (!snapshot.hasSnapshot || snapshot.isLoading || snapshot.reconnecting) {
       return;
     }
     if (_awaitingSnapshots.contains(serverId) &&
-        (!synchronized || !_snapshotLoads.contains(serverId))) return;
+        (!synchronized || !_snapshotLoads.contains(serverId))) {
+      return;
+    }
     _awaitingSnapshots.remove(serverId);
     _snapshotLoads.remove(serverId);
     final sessions = {
@@ -599,11 +621,15 @@ class SessionAutomationHub {
       final key = (serverId: serverId, sessionId: sessionId);
       _keys.add(key);
       final automation = ref.read(sessionAutomationProvider(key).notifier);
-      automation.snapshot([
-        for (final entry in snapshot.permissionDetails.entries)
-          if (snapshot.permissions[entry.key] == sessionId)
-            PermissionRequest.fromJson(entry.value),
-      ], snapshot.lanes[sessionId]?.directory ?? '', synchronized: false);
+      automation.snapshot(
+        [
+          for (final entry in snapshot.permissionDetails.entries)
+            if (snapshot.permissions[entry.key] == sessionId)
+              PermissionRequest.fromJson(entry.value),
+        ],
+        snapshot.lanes[sessionId]?.directory ?? '',
+        synchronized: false,
+      );
       automation.setConnected(true);
       automation.completeSynchronization();
     }

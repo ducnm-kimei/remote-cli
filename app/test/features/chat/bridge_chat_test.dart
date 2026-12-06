@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
@@ -208,6 +210,117 @@ void main() {
     await container.read(lanesControllerProvider('server').notifier).refresh();
     expect(fake.decisions, ['once']);
     expect(chat.read().requests, isEmpty);
+  });
+
+  test('Auto access waits through SSE loss and approves only the fresh pending snapshot once', () async {
+    final automation = container.read(sessionAutomationProvider(key).notifier);
+    await automation.setAutoAccess(true);
+    container.read(automationForegroundProvider.notifier).set(false);
+    await fake.emit('session.status', {'status': 'busy'});
+    await fake.ask();
+    await fake.ask(id: 'expired-during-gap');
+    await until(() => chat.read().busy && chat.read().requests.length == 2);
+
+    fake.eventsGate = Completer<void>();
+    await fake.dropEvents();
+    await until(() => !chat.read().connected);
+    container.read(automationForegroundProvider.notifier).set(true);
+    await automation.settled('claude:permission-1');
+    await container.pump();
+    expect(fake.decisions, isEmpty);
+    expect(chat.read().thinking, isFalse);
+    expect(chat.read().requests, hasLength(2));
+    expect(chat.read().canReply, isFalse);
+
+    fake.pending.removeWhere((row) => row['id'] == 'expired-during-gap');
+    fake.permissionGate = Completer<void>();
+    final reads = fake.requests
+        .where((path) => path == 'GET /permissions')
+        .length;
+    fake.eventsGate!.complete();
+    await until(
+      () =>
+          chat.read().synchronizing &&
+          fake.requests.where((path) => path == 'GET /permissions').length >
+              reads,
+    );
+    await container.pump();
+    await automation.settled('claude:permission-1');
+    expect(fake.decisions, isEmpty);
+    expect(chat.read().canReply, isFalse);
+
+    fake.permissionGate!.complete();
+    await until(
+      () =>
+          fake.decisions.length == 1 &&
+          chat.read().canReply &&
+          chat.read().requests.isEmpty &&
+          chat.read().progressEntries.isNotEmpty,
+    );
+    await automation.settled('claude:permission-1');
+    expect(fake.decisions, ['once']);
+    expect(chat.read().progressEntries.single.text, 'Đã tự duyệt: Read');
+    expect(
+      fake.requests.where((path) => path.startsWith('POST /permissions/')),
+      ['POST /permissions/permission-1/reply'],
+    );
+    expect(container.read(sessionAutomationProvider(key)).attempts.keys, [
+      'claude:permission-1',
+    ]);
+
+    await fake.emit('permission.requested', {
+      'id': 'permission-1',
+      'backend': 'claude',
+      'sessionId': FakeBridge.sessionId,
+      'tool': 'Read',
+    });
+    await container.read(lanesControllerProvider('server').notifier).refresh();
+    await container.read(chatControllerProvider(key).notifier).reload();
+    expect(fake.decisions, ['once']);
+    expect(chat.read().requests, isEmpty);
+  });
+
+  test('Auto access removes a 404 request and never retries its replay after reconnect', () async {
+    final automation = container.read(sessionAutomationProvider(key).notifier);
+    await automation.setAutoAccess(true);
+    fake.replyStatus = 404;
+    await fake.ask();
+    await until(
+      () => container
+          .read(sessionAutomationProvider(key))
+          .resolved
+          .contains('claude:permission-1'),
+    );
+    await automation.settled('claude:permission-1');
+    expect(fake.decisions, ['once']);
+    expect(chat.read().requests, isEmpty);
+    expect(chat.read().replying, isEmpty);
+    expect(chat.read().progressEntries, isEmpty);
+
+    fake.eventsGate = Completer<void>();
+    await fake.dropEvents();
+    await until(() => !chat.read().connected);
+    fake.eventsGate!.complete();
+    await until(() => chat.read().canReply);
+    await fake.emit('permission.requested', {
+      'id': 'permission-1',
+      'backend': 'claude',
+      'sessionId': FakeBridge.sessionId,
+      'tool': 'Read',
+    });
+    await automation.setAutoAccess(false);
+    await automation.setAutoAccess(true);
+    await container.read(lanesControllerProvider('server').notifier).refresh();
+    await container.read(chatControllerProvider(key).notifier).reload();
+    await automation.settled('claude:permission-1');
+    expect(fake.decisions, ['once']);
+    expect(
+      fake.requests.where((path) => path.startsWith('POST /permissions/')),
+      ['POST /permissions/permission-1/reply'],
+    );
+    expect(chat.read().requests, isEmpty);
+    expect(chat.read().progressEntries, isEmpty);
+    expect(container.read(sessionAutomationProvider(key)).error, isNull);
   });
 
   test('once/always/reject replies use bridge IDs; stop interrupts; notifications deduplicate', () async {

@@ -60,6 +60,21 @@ class AutomationBridgeClient extends BridgeSessionClient {
     String? directory,
   }) async => {};
   @override
+  Future<BridgeSession> refreshSession(String sessionId) async {
+    final session = BridgeSession.fromJson({
+      'id': local(sessionId),
+      'backend': backend.name,
+      'title': 'Chat',
+      'directory': '/project',
+      'createdAt': '2026-01-01T00:00:00Z',
+      'updatedAt': '2026-01-01T00:00:00Z',
+      'status': 'idle',
+    });
+    normalizeSession(session);
+    return session;
+  }
+
+  @override
   Future<void> replyPermission(
     String requestId,
     PermissionReply reply, {

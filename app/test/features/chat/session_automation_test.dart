@@ -196,7 +196,7 @@ void main() {
     },
   );
 
-  test('background and disconnected requests wait until foreground and connection return', () async {
+  test('background and disconnected requests wait for foreground and a fresh pending snapshot', () async {
     final h = AutomationHarness();
     addTearDown(h.dispose);
     await h.open(oc);
@@ -211,6 +211,9 @@ void main() {
     await flushAutomation();
     expect(h.opencode.replies, isEmpty);
     h.automation(oc).setConnected(true);
+    await flushAutomation();
+    expect(h.opencode.replies, isEmpty);
+    h.automation(oc).snapshot([request], '/project');
     await h.automation(oc).settled(request.id);
     expect(h.opencode.replies.single['id'], request.id);
   });

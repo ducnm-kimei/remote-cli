@@ -87,6 +87,8 @@ class FakeBridge {
   bool needsRecovery = false;
   int permissionStatus = 200;
   int replyStatus = 200;
+  Completer<void>? eventsGate;
+  Completer<void>? permissionGate;
 
   Map<String, dynamic> get session => {
     'id': sessionId,
@@ -133,6 +135,7 @@ class FakeBridge {
     final path = request.uri.path;
     requests.add('${request.method} $path');
     if (path == '/events') {
+      await eventsGate?.future;
       request.response.bufferOutput = false;
       request.response.headers.contentType = ContentType(
         'text',
@@ -220,6 +223,7 @@ class FakeBridge {
       status = 'idle';
       await emit('session.status', {'status': 'idle'});
     } else if (path == '/permissions') {
+      await permissionGate?.future;
       request.response.statusCode = permissionStatus;
       result = permissionStatus == 200
           ? pending
@@ -272,9 +276,9 @@ class FakeBridge {
     }
   }
 
-  Future<void> ask() async {
+  Future<void> ask({String id = 'permission-1'}) async {
     final permission = <String, dynamic>{
-      'id': 'permission-1',
+      'id': id,
       'backend': 'claude',
       'sessionId': sessionId,
       'tool': 'Read',
@@ -286,6 +290,9 @@ class FakeBridge {
   }
 
   Future<void> close() async {
+    for (final gate in [eventsGate, permissionGate]) {
+      if (gate != null && !gate.isCompleted) gate.complete();
+    }
     await client.close();
     await server.close(force: true);
   }
