@@ -28,6 +28,7 @@ import 'reconnect_snapshot_diff.dart';
 import 'stale_lane_monitor.dart';
 import 'bridge_connection_provider.dart';
 import 'claude_accounts.dart';
+import 'session_preferences.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -308,6 +309,26 @@ class LanesController extends Notifier<LaneState> {
     _buffer?.add(event);
     final before = state;
     state = apply(state, event);
+    if (event.type == 'message.updated' &&
+        event.sessionID != null &&
+        backendForSession(event.sessionID!) != AgentBackendId.opencode) {
+      final info = jsonObject(event.properties['info']);
+      if (info['role'] == 'user') {
+        final at =
+            jsonTime(jsonObject(info['time'])['created']) ??
+            event.receivedAt ??
+            ref.read(staleLaneClockProvider)();
+        unawaited(
+          ref
+              .read(sessionPreferencesProvider.notifier)
+              .recordInteraction((
+                serverId: serverId,
+                sessionId: event.sessionID!,
+              ), at)
+              .catchError((Object _) {}),
+        );
+      }
+    }
     _transitions.add(
       LaneTransition(event: event, before: before, after: state),
     );

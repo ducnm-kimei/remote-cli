@@ -51,6 +51,8 @@ void main() {
     'createdAt': '2026-12-05T10:00:00Z',
     'updatedAt': '2026-12-05T10:00:00Z',
     'status': active && backend == 'claude' ? 'active' : 'idle',
+    'origin': 'terminal',
+    'state': active && backend == 'claude' ? 'running' : 'finished',
     if (backend == 'claude') ...{
       'account': 'account${i % 2}',
       'accountLabel': 'claude${i % 2 + 1}',
@@ -217,6 +219,14 @@ void main() {
     final snapshot = container.read(lanesControllerProvider('server'));
     expect(snapshot.lanes, hasLength(600));
     expect(snapshot.lanes['claude:account0:session0']!.accountLabel, 'claude1');
+    expect(
+      snapshot.lanes['claude:account0:session0']!.origin,
+      SessionOrigin.terminal,
+    );
+    expect(
+      snapshot.lanes['claude:account0:session0']!.sessionState,
+      AgentSessionState.finished,
+    );
     expect(lists, {'claude': 1, 'antigravity': 1});
     await container.read(lanesControllerProvider('server').notifier).refresh();
     expect(lists, {'claude': 2, 'antigravity': 2});

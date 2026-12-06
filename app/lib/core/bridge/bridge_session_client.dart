@@ -456,7 +456,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       case 'session.status':
         _statuses[event.sessionId] = data['status'] as String;
         yield normalized('session.status', {
-          'status': {'type': data['status']},
+          'status': {'type': data['status'], 'state': ?data['state']},
         });
       case 'session.error':
         yield normalized('session.error', {
@@ -540,5 +540,7 @@ class AccountSession extends OpencodeSession {
     'account': source.account,
     'accountLabel': source.accountLabel,
     'terminalActive': source.status == BridgeSessionStatus.active,
+    'origin': ?source.origin?.name,
+    'state': ?source.state?.name,
   };
 }

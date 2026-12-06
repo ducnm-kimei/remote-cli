@@ -1,5 +1,8 @@
 import 'dart:collection';
 
+import '../agents/session_classification.dart';
+export '../agents/session_classification.dart';
+
 Map<String, dynamic> bridgeObject(Object? value) {
   if (value is Map<String, dynamic>) return value;
   throw const FormatException('Phản hồi rc-bridge không hợp lệ.');
@@ -94,6 +97,8 @@ class BridgeSession {
       createdAt = DateTime.parse(json['createdAt'] as String),
       updatedAt = DateTime.parse(json['updatedAt'] as String),
       status = BridgeSessionStatus.values.byName(json['status'] as String),
+      origin = SessionOrigin.parse(json['origin']),
+      state = AgentSessionState.parse(json['state']),
       account = json['account'] as String?,
       accountLabel = json['accountLabel'] as String?,
       model = json['model'] as String?;
@@ -105,6 +110,8 @@ class BridgeSession {
   final DateTime createdAt;
   final DateTime updatedAt;
   final BridgeSessionStatus status;
+  final SessionOrigin? origin;
+  final AgentSessionState? state;
   final String? model;
   final String? account;
   final String? accountLabel;

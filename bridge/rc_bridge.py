@@ -424,7 +424,8 @@ def json_rows(path, reverse=False):
 
 
 def content_of(row):
-    content = row.get("message", {}).get("content", [])
+    message = row.get("message")
+    content = message.get("content", []) if isinstance(message, dict) else []
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     return [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
@@ -563,6 +564,58 @@ def terminal_claude_ids(excluded=()):
     return found
 
 
+def session_origin(entrypoint):
+    return {"cli": "terminal", "claude-desktop": "desktop", "sdk-cli": "background"}.get(
+        entrypoint if isinstance(entrypoint, str) else None, "terminal")
+
+
+class ClaudeTurnMetadata:
+    """Reduce only the already-read metadata window; never retain conversation text."""
+    def __init__(self):
+        self.pending = set()
+        self.state = "idle"
+
+    def consume(self, row):
+        if row.get("isSidechain") or row.get("parent_tool_use_id"):
+            return
+        kind = row.get("type")
+        message = row.get("message")
+        message = message if isinstance(message, dict) else {}
+        reason = message.get("stop_reason") or row.get("stopReason")
+        if (row.get("isApiErrorMessage") or row.get("is_error") or row.get("error") or
+                row.get("interrupted") or kind in ("interrupt", "interrupted", "error") or
+                row.get("subtype") in ("interrupt", "interrupted") or
+                str(row.get("subtype", "")).startswith("error") or
+                reason in ("interrupt", "interrupted", "cancelled", "error")):
+            self.state = "stopped"
+            return
+        if kind not in ("user", "assistant"):
+            return
+        parts = content_of(row)
+        if kind == "user" and any(p.get("type") == "text" and
+                p.get("text", "").startswith("[Request interrupted by user") for p in parts
+                if isinstance(p.get("text", ""), str)):
+            self.state = "stopped"
+            return
+        if row.get("isMeta"):
+            return
+        results = [p for p in parts if p.get("type") == "tool_result"]
+        if kind == "user":
+            if not results:
+                self.pending.clear()
+            for part in results:
+                self.pending.discard(part.get("tool_use_id"))
+            self.state = "stopped" if self.pending or any(p.get("is_error") for p in results) else "idle"
+        else:
+            for part in parts:
+                if part.get("type") == "tool_use":
+                    # Missing tool IDs still mean an unfinished call.
+                    self.pending.add(str(part.get("id", "unknown")))
+            answer = any(p.get("type") == "text" and p.get("text") for p in parts)
+            self.state = ("stopped" if self.pending else "finished" if answer and
+                          reason in (None, "end_turn", "stop_sequence") else "idle")
+
+
 class ClaudeFiles:
     def __init__(self, projects, db=None):
         self.projects = Path(projects)
@@ -618,33 +671,45 @@ class ClaudeFiles:
                                   (key, *signature)).fetchone()
             if row:
                 value = json.loads(row[0])
-                self.cache[key] = (signature, value)
-                return dict(value)
+                if "origin" in value and "state" in value:
+                    self.cache[key] = (signature, value)
+                    return dict(value)
         directory, title, created, model = "", "", None, None
+        entrypoint, turn = None, ClaudeTurnMetadata()
         with path.open("rb") as stream:
             head = stream.read(16384)
             tail = b""
             if info.st_size > 16384:
                 stream.seek(max(16384, info.st_size - 16384))
                 tail = stream.read(16384)
-        for raw in head.splitlines() + tail.splitlines():
-            try:
-                row = json.loads(raw)
-                if not isinstance(row, dict) or row.get("isSidechain"):
-                    continue
-                directory = directory or row.get("cwd", "")
-                created = created or row.get("timestamp")
-                if row.get("type") in ("summary", "custom-title"):
-                    title = row.get("customTitle") or row.get("summary") or title
-                elif row.get("type") == "user" and not title:
-                    title = next((p.get("text", "")[:120] for p in content_of(row)
-                                  if p.get("type") == "text"), "")
-                model = row.get("message", {}).get("model") or model
-            except (ValueError, UnicodeError, AttributeError):
-                pass
+        for index, window in enumerate((head, tail)):
+            if index and info.st_size > 32768:
+                turn = ClaudeTurnMetadata()  # A gap is not evidence about the last turn.
+            for raw in window.splitlines():
+                try:
+                    row = json.loads(raw)
+                    if not isinstance(row, dict) or row.get("isSidechain") or row.get("parent_tool_use_id"):
+                        continue
+                    directory = directory or row.get("cwd", "")
+                    created = created or row.get("timestamp")
+                    entrypoint = row.get("entrypoint") or entrypoint
+                    if row.get("type") in ("summary", "custom-title"):
+                        title = row.get("customTitle") or row.get("summary") or title
+                    elif row.get("type") == "user" and not title:
+                        title = next((p.get("text", "")[:120] for p in content_of(row)
+                                      if p.get("type") == "text"), "")
+                    turn.consume(row)
+                    message = row.get("message")
+                    if isinstance(message, dict):
+                        model = message.get("model") or model
+                except (ValueError, UnicodeError, AttributeError, TypeError):
+                    pass
+        if not (tail or head).endswith(b"\n"):
+            turn.state = "idle"  # An incomplete final record may still be streaming.
         session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code",
                    "directory": directory, "createdAt": created or timestamp(info.st_mtime),
-                   "updatedAt": timestamp(info.st_mtime), "status": "idle"}
+                   "updatedAt": timestamp(info.st_mtime), "status": "idle",
+                   "origin": session_origin(entrypoint), "state": turn.state}
         if model:
             session["model"] = model
         self.cache[key] = (signature, dict(session))
@@ -1111,7 +1176,12 @@ class AntigravityAdapter:
             modified = row.get("updatedAt") or now()
             result[sid] = {"id": sid, "backend": "antigravity", "directory": directory,
                            "title": row.get("title") or "Antigravity", "createdAt": modified,
-                           "updatedAt": modified, "status": "idle"}
+                           "updatedAt": modified,
+                           "status": row.get("status") if row.get("status") in ("busy", "active", "error") else "idle",
+                           "origin": row.get("origin") if row.get("origin") in ("terminal", "desktop", "background")
+                           else session_origin(row.get("entrypoint")),
+                           "state": row.get("state") if row.get("state") in
+                           ("running", "waiting", "finished", "stopped", "idle") else "idle"}
         return result
 
     def conversation(self, sid):
@@ -1364,6 +1434,24 @@ class Bridge:
     def sessions(self, backend=None, limit=200, before=None, directory=None, account=None):
         return self.session_page(backend, limit, before, directory, account)[0]
 
+    def classify_session(self, session, app_owned=False, waiting=False):
+        if app_owned:
+            session["origin"] = "app"
+        session.setdefault("origin", "terminal")
+        status = session.get("status")
+        session["state"] = ("waiting" if waiting else "running" if status in ("busy", "active")
+                            else "stopped" if status == "error" else session.get("state", "idle"))
+        return session
+
+    def save_turn_state(self, sid, state, status="idle"):
+        # Called under the shared lock. Store only metadata, not transcript content.
+        row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        if row:
+            value = json.loads(row[0])
+            value.update(origin="app", state=state, status=status, updatedAt=now())
+            self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
+            self.db.commit()
+
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None):
         if backend not in (None, "claude", "antigravity"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
@@ -1385,6 +1473,9 @@ class Bridge:
             self.check_open()
             self.update_terminal_ids()
             sessions, more = {}, False
+            app_ids = {self.session_id(row[0]) for row in self.db.execute(
+                "SELECT id FROM sessions UNION SELECT session FROM prompts")}
+            waiting_ids = {value["request"]["sessionId"] for value in self.pending.values()}
             boundaries = {}
             if backend != "antigravity":
                 for aid, files in self.file_accounts.items():
@@ -1418,6 +1509,8 @@ class Bridge:
                         continue
                 # Claude's mtime wins once a native transcript exists.
                 if sid in sessions:
+                    if stored["updatedAt"] < sessions[sid]["updatedAt"] or "state" not in stored:
+                        stored["state"] = sessions[sid].get("state", "idle")
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
                     if stored["title"] in ("Claude Code", "Antigravity"):
                         stored["title"] = sessions[sid]["title"]
@@ -1426,6 +1519,8 @@ class Bridge:
             for sid, runtime in self.runtimes.items():
                 if sid in sessions:
                     sessions[sid]["status"] = runtime.status
+            for sid, value in sessions.items():
+                self.classify_session(value, sid in app_ids, sid in waiting_ids)
             result = []
             for aid in list(self.accounts) + ["antigravity"]:
                 rows = sorted((row for row in sessions.values()
@@ -1456,6 +1551,8 @@ class Bridge:
             native = self.native_session(sid, aid)
             if native:
                 value = self.scoped_session(native[0], aid)
+                if session and (session["updatedAt"] < value["updatedAt"] or "state" not in session):
+                    session["state"] = value.get("state", "idle")
                 session = dict(value, **session) if session else value
                 session["status"] = native[0]["status"]
                 if value["nativeId"] in self.terminal_ids:
@@ -1469,7 +1566,11 @@ class Bridge:
             raise ApiError(404, "session_not_found", "Không tìm thấy session.")
         if sid in self.runtimes:
             session["status"] = self.runtimes[sid].status
-        return session
+        legacy_id = sid.split(":")[-1] if aid == self.default_account else sid
+        app_owned = stored is not None or self.db.execute(
+            "SELECT 1 FROM prompts WHERE session IN (?,?) LIMIT 1", (sid, legacy_id)).fetchone() is not None
+        waiting = any(value["request"]["sessionId"] == sid for value in self.pending.values())
+        return self.classify_session(session, app_owned, waiting)
 
     def create(self, body):
         backend = body.get("backend")
@@ -1484,7 +1585,7 @@ class Bridge:
         session = {"id": ("agy:bridge:" if backend == "antigravity" else "") + str(uuid.uuid4()),
                    "backend": backend, "directory": directory,
                    "title": body.get("title", "Claude Code" if backend == "claude" else "Antigravity"), "createdAt": now(),
-                   "updatedAt": now(), "status": "idle"}
+                   "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle"}
         if backend == "claude":
             aid = body.get("account", self.selected_account)
             if aid not in self.accounts:
@@ -1600,7 +1701,7 @@ class Bridge:
             user = {"id": pid, "role": "user", "createdAt": now(), "pending": True,
                     "parts": [{"id": pid + ":0", "type": "text", "text": text}]}
             self.store_message(sid, user)
-            session.update(updatedAt=now(), status="idle")
+            session.update(updatedAt=now(), status="idle", origin="app", state="idle")
             if session["title"] in ("Claude Code", "Antigravity"):
                 session["title"] = text[:120]
             if requested_model:
@@ -1818,7 +1919,9 @@ class ClaudeProcess:
         self.status = "busy"
         self.current, self.blocks, self.tools = None, {}, {}
         self.completed = set()
-        self.emit("session.status", {"status": "busy"})
+        # An interrupted daemon cannot leave a durable 'running' claim behind.
+        self.bridge.save_turn_state(self.sid, "idle")
+        self.emit("session.status", {"status": "busy", "state": "running"})
 
     def _message(self, mid):
         if self.current is None or self.current["id"] != mid:
@@ -1838,13 +1941,16 @@ class ClaudeProcess:
         kind = row.get("type")
         if row.get("parent_tool_use_id"):
             return  # Nested agent frames cannot mutate the main assistant message.
-        error_frame = (kind == "error" or row.get("error") or row.get("is_error") or
+        error_frame = (kind == "error" or row.get("error") or row.get("is_error") or row.get("isApiErrorMessage") or
                        str(row.get("subtype", "")).startswith("error") or
                        (kind == "stream_event" and row.get("event", {}).get("type") == "error"))
         if error_frame and auth_required(row, self.backend):
             self.reject_auth()
             return
         if self.status != "busy":
+            return
+        if row.get("isApiErrorMessage"):
+            self.fail("claude_error", "Claude Code không hoàn thành lượt chạy.")
             return
         if kind == "stream_event":
             event = row.get("event", {})
@@ -1935,6 +2041,7 @@ class ClaudeProcess:
             self.bridge.store_message(self.sid, pending)
             self.emit("message.created", pending)
             self.pending_user = None
+        unfinished = any(part["status"] in ("started", "running") for _, part in self.tools.values())
         if self.current:
             for message, part in self.tools.values():
                 if part["status"] in ("started", "running"):
@@ -1943,7 +2050,10 @@ class ClaudeProcess:
                     self.bridge.store_message(self.sid, message)
             self.complete_message(self.current, interrupted)
         self.status, self.last_used = "idle", time.monotonic()
-        self.emit("session.status", {"status": "idle"})
+        state = "stopped" if interrupted or unfinished else "finished" if self.current and any(
+            part.get("type") == "text" and part.get("text") for part in self.current["parts"]) else "idle"
+        self.bridge.save_turn_state(self.sid, state)
+        self.emit("session.status", {"status": "idle", "state": state})
 
     def fail(self, code, message):
         data = {"code": code, "message": message}
@@ -1965,7 +2075,8 @@ class ClaudeProcess:
             self.bridge.agy.auth_at = None
         self.finish(interrupted=True)
         self.status = "error"
-        self.emit("session.status", {"status": "error"})
+        self.bridge.save_turn_state(self.sid, "stopped", "error")
+        self.emit("session.status", {"status": "error", "state": "stopped"})
         self.emit("session.error", data)
         self.bridge.log.info("%s.error code=%s", self.backend, code)
 
