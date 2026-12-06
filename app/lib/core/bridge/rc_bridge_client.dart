@@ -180,6 +180,7 @@ class RcBridgeClient {
     String sessionId, {
     required String id,
     required String text,
+    List<BridgeAttachment> attachments = const [],
     String? model,
     bool confirmActive = false,
   }) async => BridgePromptReceipt.fromJson(
@@ -190,6 +191,8 @@ class RcBridgeClient {
         body: {
           'id': id,
           'text': text,
+          if (attachments.isNotEmpty)
+            'attachments': [for (final image in attachments) image.toJson()],
           'model': ?model,
           if (confirmActive) 'confirmActive': true,
         },

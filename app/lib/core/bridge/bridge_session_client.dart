@@ -7,6 +7,16 @@ import '../opencode/opencode_client.dart';
 import '../opencode/opencode_event.dart';
 import 'rc_bridge_client.dart';
 
+const maxClaudeImageBytes = 5000000;
+
+// Preserve HTTP retry classification while exposing only safe attachment errors.
+class BridgePromptException extends OpencodeHttpException {
+  BridgePromptException(int statusCode, this.userMessage)
+    : super(statusCode, 'POST', '/sessions/{id}/prompt');
+
+  final String userMessage;
+}
+
 // Adapter to the app's normalized session/message contract. Wire IDs stay local
 // to the daemon; all app identities include the backend, including permission IDs.
 class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
@@ -98,7 +108,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   @override
   bool get supportsDefaultModelUpdate => false;
   @override
-  bool get supportsImageInput => false;
+  bool get supportsImageInput => capabilities.imageInput;
 
   OpencodeSession normalizeSession(BridgeSession session) {
     _sessions[session.id] = session;
@@ -307,6 +317,14 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
+  }) => _prompt(sessionId, text: text, messageId: messageId, model: model);
+
+  Future<void> _prompt(
+    String sessionId, {
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    List<BridgeAttachment> attachments = const [],
   }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ gửi tin.');
     var confirmed = false;
@@ -334,6 +352,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           local(sessionId),
           id: promptId,
           text: text,
+          attachments: attachments,
           model: capabilities.models && model?.providerId == backend.name
               ? model?.modelId
               : null,
@@ -352,6 +371,17 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     } on RcBridgeException catch (error) {
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));
+      }
+      if (error.code == 'invalid_attachment' ||
+          error.code == 'image_input_unsupported') {
+        throw BridgePromptException(
+          error.status ?? 400,
+          error.message == 'Claude Code chỉ nhận ảnh tối đa 5 MB mỗi ảnh.'
+              ? error.message
+              : error.code == 'image_input_unsupported'
+              ? 'Backend này chưa hỗ trợ nhận ảnh. Hãy kết nối lại để cập nhật.'
+              : 'Ảnh đính kèm không hợp lệ. Hãy chọn lại ảnh rồi gửi.',
+        );
       }
       // Preserve the existing outbox's retryable HTTP classification.
       throw OpencodeHttpException(
@@ -374,20 +404,53 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
-  }) {
-    if (attachments.isNotEmpty) {
-      throw UnsupportedError('Backend này chưa hỗ trợ nhận ảnh.');
+  }) async {
+    if (attachments.isEmpty) {
+      return promptAsync(
+        sessionId,
+        directory: directory,
+        text: text,
+        messageId: messageId,
+        model: model,
+        agent: agent,
+        system: system,
+        tools: tools,
+        noReply: noReply,
+      );
     }
-    return promptAsync(
+    if (attachments.isNotEmpty && !capabilities.imageInput) {
+      throw BridgePromptException(400, 'Backend này chưa hỗ trợ nhận ảnh.');
+    }
+    if (backend == AgentBackendId.claude &&
+        attachments.any((image) => image.sizeBytes > maxClaudeImageBytes)) {
+      throw BridgePromptException(
+        400,
+        'Claude Code chỉ nhận ảnh tối đa 5 MB mỗi ảnh.',
+      );
+    }
+    final uploaded = <BridgeAttachment>[];
+    for (final image in attachments) {
+      final path = image.remotePath;
+      if (path == null || !path.startsWith('/')) {
+        throw BridgePromptException(
+          400,
+          'Ảnh chưa được tải lên server qua SSH.',
+        );
+      }
+      uploaded.add(
+        BridgeAttachment(
+          path: path,
+          mime: image.mimeType,
+          name: image.filename,
+        ),
+      );
+    }
+    return _prompt(
       sessionId,
-      directory: directory,
       text: text,
+      attachments: uploaded,
       messageId: messageId,
       model: model,
-      agent: agent,
-      system: system,
-      tools: tools,
-      noReply: noReply,
     );
   }
 

@@ -49,11 +49,11 @@ App ──SSH tunnel──► opencode serve :4096        (giữ nguyên: v1/v2 
 Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |
 |---|---|---|
-| GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"permissionMode":str?}}]}` |
+| GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"promptCapabilities"?:{"image":bool,...},"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"imageInput":bool,"imageInputReason"?:str,"permissionMode":str?}}]}` |
 | GET | `/sessions?backend=&limit=&before=&directory=&account=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error|active","model"?,"account"?,"accountLabel"?,"nativeId"?,"origin"?:"app|terminal|desktop|background","state"?:"running|waiting|stopped|finished|idle"}]`; `X-RC-Next-Cursor` khi còn trang |
 | POST | `/sessions` | `{"backend","directory","model"?,"title"?,"account"?}` → session |
 | GET | `/sessions/{id}/messages?limit=&before=` | lịch sử chuẩn hoá: `[{"id","role":"user|assistant","createdAt","parts":[{"id","type":"text|reasoning|tool","text"?,"tool"?,"input"?,"output"?,"status"?}]}]` |
-| POST | `/sessions/{id}/prompt` | `{"id","text","model"?,"confirmActive"?}` — `id` idempotent (gửi lại cùng id không tạo tin trùng) |
+| POST | `/sessions/{id}/prompt` | `{"id","text","attachments"?:[{"path","mime","name"}],"model"?,"confirmActive"?}` — `id` idempotent (gửi lại cùng id không tạo tin trùng); text rỗng được phép khi có ảnh |
 | POST | `/sessions/{id}/interrupt` | dừng lượt đang chạy |
 | GET | `/permissions` | yêu cầu quyền đang chờ |
 | POST | `/permissions/{id}/reply` | `{"decision":"once|always|reject","message"?}` |
@@ -74,7 +74,7 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 - `POST /sessions` trả HTTP 201. Prompt trả HTTP 202 với
   `{"id","accepted":true,"duplicate":bool}`; interrupt/reply trả `{"ok":true}`.
   ID prompt thuộc từng session, được lưu bền qua restart; gửi lại cùng ID/nội dung
-  không thực thi lại, đổi nội dung hoặc model với cùng ID trả 409 `id_conflict`.
+  không thực thi lại, đổi nội dung, model hoặc danh sách/bytes ảnh với cùng ID trả 409 `id_conflict`.
   Một session nhận một lượt tại một thời điểm (409 `session_busy` nếu đang chạy).
   Bridge ghi nhận ID trước khi chuyển stdin để bảo đảm không chạy trùng kể cả khi
   crash; retry ID đã nhận không tự chạy lại một lượt có kết quả giao nhận chưa rõ.
@@ -106,6 +106,63 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 - Khảo sát CLI thật: `claude --version` → `2.1.337`, `claude auth status --json`
   có boolean `loggedIn`; cờ `--permission-prompt-tool` được hỗ trợ nhưng ẩn khỏi
   help thông thường. Fixture và smoke dùng `--model haiku`, không bypass quyền.
+
+### Gửi ảnh qua SFTP và bridge (task 044, 2026-12-06)
+
+- HTTP chỉ chuyển metadata `attachments:[{path,mime,name}]`. File vẫn do outbox
+  038 tải qua SFTP, rename nguyên tử và tái sử dụng `remotePath` khi retry. Ảnh
+  nằm trong `<directory>/.remotecli-attachments/<base64url(id-app), bỏ dấu =>/`;
+  ID app gồm tiền tố `claude:` hoặc `antigravity:` trước ID wire (kể cả account
+  Claude và namespace `agy:`). Session cùng cwd cũng không dùng ảnh của nhau.
+- Giới hạn chung khớp 038: tối đa **5 ảnh, 20 MiB/ảnh, 30 MiB/tin**. Riêng
+  Claude chặn ở **5.000.000 byte/ảnh** để phù hợp giới hạn API 5 MB; picker và
+  client Dart kiểm tra sớm, server luôn kiểm tra độc lập và trả lỗi tiếng Việt.
+  Không nén, cắt hay tự chuyển ảnh vượt giới hạn.
+- Bridge kiểm tra đường dẫn tuyệt đối, không có `.`/`..`; pin cwd canonical và
+  mở từng thành phần bằng `openat` + `O_NOFOLLOW`. Mọi symlink dưới cwd, hardlink,
+  file không thường, sai chủ sở hữu, sai namespace, file trống hoặc quá lớn bị
+  từ chối trước khi đọc payload. Kiểm tra metadata **toàn bộ danh sách** trước
+  khi đọc; chỉ đọc header 12 byte để xác nhận magic PNG/JPEG/GIF/WebP khớp MIME.
+  `name` từ client không được dùng làm đường dẫn/nhãn lịch sử: nhãn lấy từ basename
+  file thực tế, lọc ký tự và giới hạn độ dài. Lỗi xác thực: HTTP **400
+  `invalid_attachment`**, thông báo không chứa đường dẫn.
+- Sau xác thực metadata, bridge đọc theo khối 48 KiB, tính SHA-256 và chụp vào
+  file tạm riêng quyền 600, đã unlink trong runtime dir; kiểm tra signature của
+  fd trước/sau để từ chối file đang đổi. Tổng snapshot tối đa 30 MiB. Cùng bản
+  chụp dùng cho digest và stdin, tránh đổi ảnh giữa kiểm tra/gửi. Base64 ghi
+  từng khối tối đa 64 KiB dưới lock gửi chung; không tạo danh sách base64 lớn,
+  không truyền ảnh vào worker, SQLite, SSE hay log. Đóng và thu hồi toàn bộ fd/
+  snapshot ngay sau flush, kể cả lỗi hoặc duplicate.
+- Claude nhận `message.content:[{type:"text",text}?,{type:"image",source:{
+  type:"base64",media_type,data}},…]`; tin không có ảnh giữ content chuỗi cũ.
+  `imageInput:true` được bật sau smoke thật điều phối cung cấp ở review 044 vòng 1:
+  haiku nhận đúng hình vuông đỏ bên trái, hình tròn xanh dương bên phải trên PNG
+  240 × 120, chi phí khoảng 0,001 USD trong ngân sách 0,05 USD.
+  Lịch sử user lưu dấu 📎 + tên file dưới ID outbox; ánh xạ UUID transcript giữ
+  nhãn ngay cả ở trang lịch sử cũ. Block ảnh native chỉ thành “Ảnh đính kèm”,
+  không trả source/base64. Reader lịch sử có giới hạn record riêng đủ chứa
+  30 MiB ảnh sau base64; giới hạn HTTP metadata vẫn là 4 MiB.
+- Antigravity đọc `agentCapabilities.promptCapabilities` từ ACP `initialize`,
+  lưu các boolean `image/audio/embeddedContext` ở `/info.promptCapabilities`.
+  Chỉ `image:true` bật `capabilities.imageInput`; thiếu ACP/thiếu cờ/false/lỗi
+  probe đều false kèm `imageInputReason`. Tiến trình live cũng phải quảng bá
+  image trước khi nhận prompt; gửi `session/prompt.prompt:[{type:"text",text}?,
+  {type:"image",mimeType,data},…]`. Không chuyển ảnh vào fallback headless.
+- App chỉ bật nút khi `/info` có `imageInput:true` rõ ràng; bridge cũ giữ disable.
+  Tooltip dùng lý do backend cung cấp. Lỗi ảnh 400 giữ nội dung và ảnh trong
+  outbox, Gửi lại giữ ID/file đã upload; Sửa tin phục hồi bản nháp cùng ảnh.
+  Phân loại retry HTTP, confirmation session active, quyền và Auto access giữ
+  luồng chung hiện có. Digest text-only giữ nguyên để tương thích SQLite cũ;
+  digest có ảnh bổ sung danh sách theo thứ tự gồm đường dẫn, MIME thật, basename
+  đã lọc và SHA-256 bytes. Thay `name` không đáng tin từ client không đổi digest.
+
+Smoke thật chạy sau verify bằng
+`zsh -lic 'python3 bridge/tests/image_smoke.py'`: một PNG hình khối nhỏ, câu hỏi
+không tiết lộ hình/màu, model phải mô tả dựa trên pixel. Mọi HOME/config/scratch
+nằm trong worktree, chỉ dùng auth có sẵn qua môi trường/keyring CLI; không sao
+chép credential hay đăng nhập mới. Claude dùng haiku, giới hạn chi phí 0,05 USD,
+tắt lưu transcript; agy chỉ gửi lượt khi đã đăng nhập và quảng bá image.
+Kết quả và quyết định bật/tắt phát hành được ghi trong `bridge/tests/image_smoke_evidence.md`.
 
 ### Antigravity — khảo sát task 030, 2026-12-05
 

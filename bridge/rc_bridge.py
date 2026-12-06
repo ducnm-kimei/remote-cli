@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from contextlib import ExitStack
 import datetime
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -32,6 +33,157 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 VERSION = "1.1.0"
 MAX_RECORD = 4 * 1024 * 1024
+MAX_IMAGE_COUNT = 5
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_TOTAL_BYTES = 30 * 1024 * 1024
+MAX_CLAUDE_IMAGE_BYTES = 5_000_000
+MAX_IMAGE_RECORD = MAX_RECORD + 4 * ((MAX_IMAGE_TOTAL_BYTES + 2) // 3)
+IMAGE_CHUNK = 48 * 1024  # Divisible by three, so streamed base64 needs no carry.
+# Real Claude image smoke confirmed by the coordinator (task 044, review 1).
+CLAUDE_IMAGE_INPUT = True
+
+
+def invalid_attachment(message="Ảnh đính kèm không hợp lệ. Hãy chọn lại ảnh rồi gửi."):
+    return ApiError(400, "invalid_attachment", message)
+
+
+def image_mime(header):
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+class PromptImages(ExitStack):
+    """Pin owned files with openat/no-follow, then snapshot in bounded memory.
+
+    No file payload is read until *all* metadata passes. Snapshots are private,
+    unlinked temporary files, keeping the digest and stdin identical even if SFTP
+    changes the original. Nothing containing image bytes survives this context.
+    """
+    def __init__(self, session, attachments, temporary_directory):
+        super().__init__()
+        self.images = []
+        try:
+            self.prepare(session, attachments, temporary_directory)
+        except BaseException:
+            self.close()
+            raise
+
+    def prepare(self, session, attachments, temporary_directory):
+        if not isinstance(attachments, list) or len(attachments) > MAX_IMAGE_COUNT:
+            raise invalid_attachment("Mỗi tin nhắn chỉ được đính kèm tối đa 5 ảnh.")
+        if not attachments:
+            return
+        app_id = session["backend"] + ":" + session["id"]
+        token = base64.urlsafe_b64encode(app_id.encode()).decode().rstrip("=")
+        root = Path(session["directory"]) / ".remotecli-attachments" / token
+        allowed = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+        candidates, total = [], 0
+        try:
+            # Resolve only the trusted session directory. Every component below
+            # it is opened relative to a pinned fd and may not be a symlink.
+            anchor = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+            self.callback(os.close, anchor)
+            for component in Path(os.path.realpath(session["directory"])).parts[1:]:
+                anchor = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=anchor)
+                self.callback(os.close, anchor)
+            for value in attachments:
+                if not isinstance(value, dict):
+                    raise invalid_attachment()
+                raw, mime = value.get("path"), value.get("mime")
+                if (not isinstance(raw, str) or not raw.startswith("/") or len(raw) > 4096
+                        or "\x00" in raw or any(p in (".", "..") for p in raw.split("/"))
+                        or not isinstance(mime, str) or mime not in allowed):
+                    raise invalid_attachment()
+                path = Path(raw)
+                try:
+                    relative = path.relative_to(root)
+                except ValueError:
+                    raise invalid_attachment("Ảnh phải nằm trong thư mục đính kèm của chính phiên chat này.")
+                if not relative.parts:
+                    raise invalid_attachment()
+                parent = anchor
+                for component in (".remotecli-attachments", token) + relative.parts[:-1]:
+                    parent = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                    self.callback(os.close, parent)
+                    if os.fstat(parent).st_uid != os.getuid():
+                        raise invalid_attachment()
+                info = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+                maximum = MAX_CLAUDE_IMAGE_BYTES if session["backend"] == "claude" else MAX_IMAGE_BYTES
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1):
+                    raise invalid_attachment()
+                if not 0 < info.st_size <= maximum:
+                    raise invalid_attachment("Claude Code chỉ nhận ảnh tối đa 5 MB mỗi ảnh."
+                        if session["backend"] == "claude" else "Mỗi ảnh phải có dung lượng tối đa 20 MiB.")
+                total += info.st_size
+                if total > MAX_IMAGE_TOTAL_BYTES:
+                    raise invalid_attachment("Tổng dung lượng ảnh trong một tin tối đa 30 MiB.")
+                fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                source = self.enter_context(os.fdopen(fd, "rb", buffering=0))
+                if self.signature(os.fstat(fd)) != self.signature(info):
+                    raise invalid_attachment()
+                # Never use the client's display name as a path or stored label.
+                name = re.sub(r"[^A-Za-z0-9._-]", "_", path.name).lstrip(".")[:255] or "image"
+                candidates.append((source, info, mime, name, str(path)))
+            for source, info, mime, name, path in candidates:
+                header = source.read(12)
+                if image_mime(header) != mime:
+                    raise invalid_attachment("Định dạng ảnh không khớp nội dung PNG, JPEG, GIF hoặc WebP.")
+                snapshot = self.enter_context(tempfile.TemporaryFile(dir=str(temporary_directory)))
+                digest = hashlib.sha256()
+                chunk, size = header, 0
+                while chunk:
+                    size += len(chunk)
+                    if size > info.st_size:
+                        raise invalid_attachment("Ảnh đã thay đổi trong lúc gửi. Hãy tải lại ảnh.")
+                    digest.update(chunk)
+                    snapshot.write(chunk)
+                    chunk = source.read(min(IMAGE_CHUNK, info.st_size - size + 1))
+                if size != info.st_size or self.signature(os.fstat(source.fileno())) != self.signature(info):
+                    raise invalid_attachment("Ảnh đã thay đổi trong lúc gửi. Hãy tải lại ảnh.")
+                snapshot.seek(0)
+                self.images.append({"stream": snapshot, "mime": mime, "name": name,
+                                    "path": path, "sha256": digest.hexdigest()})
+        except (OSError, ValueError):
+            raise invalid_attachment()
+
+    @staticmethod
+    def signature(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def close(self):
+        self.images.clear()
+        super().close()
+
+
+def write_prompt_content(stream, text, images, claude=False):
+    if claude and not images:
+        stream.write(encode(text))  # Preserve the original text-only Claude wire.
+        return
+    stream.write("[")
+    if text:
+        stream.write(encode({"type": "text", "text": text}))
+    for index, image in enumerate(images):
+        if text or index:
+            stream.write(",")
+        if claude:
+            stream.write('{"type":"image","source":{"type":"base64","media_type":' + encode(image["mime"]) + ',"data":"')
+        else:
+            stream.write('{"type":"image","mimeType":' + encode(image["mime"]) + ',"data":"')
+        while True:
+            chunk = image["stream"].read(IMAGE_CHUNK)
+            if not chunk:
+                break
+            stream.write(base64.b64encode(chunk).decode("ascii"))
+        stream.write('"}}' if claude else '"}')
+    stream.write("]")
 
 
 def now():
@@ -363,18 +515,18 @@ def make_logger(state):
     return logger
 
 
-def json_rows(path, reverse=False):
+def json_rows(path, reverse=False, max_record=MAX_RECORD):
     """Stream bounded records; reverse history needs only the requested tail page."""
     try:
         with Path(path).open("rb") as stream:
             if not reverse:
                 while True:
-                    line = stream.readline(MAX_RECORD + 1)
+                    line = stream.readline(max_record + 1)
                     if not line:
                         break
-                    if len(line) > MAX_RECORD:
+                    if len(line) > max_record:
                         while line and not line.endswith(b"\n"):
-                            line = stream.readline(MAX_RECORD + 1)
+                            line = stream.readline(max_record + 1)
                         continue
                     if not line.endswith(b"\n"):
                         continue
@@ -402,14 +554,14 @@ def json_rows(path, reverse=False):
                         if dropping:
                             dropping = False
                             continue
-                        if len(line) <= MAX_RECORD:
+                        if len(line) <= max_record:
                             try:
                                 value = json.loads(line)
                                 if isinstance(value, dict):
                                     yield value
                             except (ValueError, UnicodeError):
                                 pass
-                    if len(pending) > MAX_RECORD:
+                    if len(pending) > max_record:
                         pending = b""
                         dropping = True
                 if pending and not dropping:
@@ -451,6 +603,8 @@ def normal_message(row, outputs=None):
         if kind in ("text", "thinking"):
             part.update(type="reasoning" if kind == "thinking" else "text",
                         text=block.get("thinking" if kind == "thinking" else "text", ""))
+        elif kind == "image":
+            part.update(type="text", text="📎 Ảnh đính kèm")
         elif kind == "tool_use":
             tool_id = block.get("id", part["id"])
             result = (outputs or {}).get(tool_id)
@@ -761,7 +915,7 @@ class ClaudeFiles:
     def messages(self, path, limit, before=None):
         outputs, result, seen = {}, [], set()
         waiting = before is not None
-        for row in json_rows(path, reverse=True):
+        for row in json_rows(path, reverse=True, max_record=MAX_IMAGE_RECORD):
             for part in content_of(row):
                 if part.get("type") == "tool_result":
                     outputs[part.get("tool_use_id")] = part
@@ -878,6 +1032,7 @@ class EventBus:
 class AgyACP:
     """ACP transport; one caller reads replies while cancel can write concurrently."""
     def __init__(self, adapter, directory, timeout=10, interactive=False):
+        self.adapter = adapter
         self.deadline, self.sequence = time.monotonic() + timeout, 0
         self.rows = queue.Queue(1024)
         self.write_lock = threading.Lock()
@@ -904,10 +1059,10 @@ class AgyACP:
     def _read(self):
         try:
             while True:
-                line = self.process.stdout.readline(MAX_RECORD + 1)
+                line = self.process.stdout.readline(MAX_IMAGE_RECORD + 1)
                 if not line:
                     break
-                if len(line) > MAX_RECORD:
+                if len(line) > MAX_IMAGE_RECORD:
                     self.rows.put(ApiError(502, "agy_invalid_output", "Dữ liệu ACP quá lớn."))
                     break
                 try:
@@ -916,7 +1071,12 @@ class AgyACP:
                         if oauth_required(line):
                             self.rows.put(ApiError(401, "auth_required", auth_message("antigravity")))
                         else:
+                            content = row.get("params", {}).get("update", {}).get("content") if isinstance(row.get("params"), dict) and isinstance(row["params"].get("update"), dict) else None
+                            if isinstance(content, dict) and content.get("type") == "image":
+                                content.clear()
+                                content["type"] = "image"
                             self.rows.put(row)
+                    del line
                 except ValueError:
                     if auth_required(line, "antigravity"):
                         self.rows.put(ApiError(401, "auth_required", auth_message("antigravity")))
@@ -939,6 +1099,17 @@ class AgyACP:
         request_id = self.sequence
         self.write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         return request_id
+
+    def prompt(self, session_id, text, images):
+        self.sequence += 1
+        with self.write_lock:
+            stream = self.process.stdin
+            stream.write(encode({"jsonrpc": "2.0", "id": self.sequence, "method": "session/prompt",
+                                 "params": {"sessionId": session_id}})[:-2] + ',"prompt":')
+            write_prompt_content(stream, text, images)
+            stream.write("}}\n")
+            stream.flush()
+        return self.sequence
 
     def call(self, method, params, update=None, permission=None, live=False, request_id=None):
         try:
@@ -980,8 +1151,10 @@ class AgyACP:
             raise ApiError(503, "agy_acp_exited", "Không kết nối được Antigravity ACP.")
 
     def initialize(self):
-        return self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {},
-                                       "clientInfo": {"name": "rc-bridge", "version": VERSION}})
+        result = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+                                          "clientInfo": {"name": "rc-bridge", "version": VERSION}})
+        self.adapter.record_initialize(result)
+        return result
 
     def close(self):
         try:
@@ -1040,7 +1213,14 @@ class AgyHistory:
         kind = change.get("sessionUpdate")
         if kind in ("user_message_chunk", "agent_message_chunk", "agent_thought_chunk"):
             content = change.get("content", {})
-            if not isinstance(content, dict) or content.get("type") != "text" or not isinstance(content.get("text"), str):
+            if not isinstance(content, dict):
+                return
+            if content.get("type") == "image":
+                message = self.message("user" if kind == "user_message_chunk" else "assistant", change.get("messageId"))
+                message["parts"].append({"id": message["id"] + ":" + str(len(message["parts"])),
+                                         "type": "text", "text": "📎 Ảnh đính kèm"})
+                return
+            if content.get("type") != "text" or not isinstance(content.get("text"), str):
                 return
             message = self.message("user" if kind == "user_message_chunk" else "assistant", change.get("messageId"))
             ptype = "reasoning" if kind == "agent_thought_chunk" else "text"
@@ -1078,9 +1258,23 @@ class AntigravityAdapter:
         self.auth_at, self.auth_signature = None, None
         self.native = []
         self.acp, self.settings = False, False
+        self.prompt_capabilities = {}
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                              "stream": False, "resume": False, "permissions": False,
-                             "history": True, "permissionMode": "configured-rules"}
+                             "history": True, "permissionMode": "configured-rules", "imageInput": False,
+                             "imageInputReason": "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."}
+
+    def record_initialize(self, initialized):
+        caps = initialized.get("agentCapabilities", {})
+        prompt = caps.get("promptCapabilities", {}) if isinstance(caps, dict) else {}
+        self.prompt_capabilities = {key: prompt[key] for key in ("image", "audio", "embeddedContext")
+                                    if isinstance(prompt, dict) and isinstance(prompt.get(key), bool)}
+        self.capabilities["imageInput"] = self.prompt_capabilities.get("image") is True
+        if self.capabilities["imageInput"]:
+            self.capabilities.pop("imageInputReason", None)
+        else:
+            self.capabilities["imageInputReason"] = "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."
+        self.bridge.info_cache = None
 
     @property
     def env(self):
@@ -1104,6 +1298,8 @@ class AntigravityAdapter:
         if self.profile_at is not None and time.monotonic() - self.profile_at < 30:
             return
         self.profile_at = time.monotonic()
+        self.capabilities.update(imageInput=False, imageInputReason="Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
+        self.prompt_capabilities = {}
         if not self.binary and not self.disabled:
             self.binary = find_agy()
         if not self.binary:
@@ -1125,7 +1321,13 @@ class AntigravityAdapter:
                 self.capabilities.update(stream=True, resume=True)
             self.capabilities.update(permissions=self.acp,
                                      permissionMode="interactive" if self.acp else "configured-rules")
-        except (OSError, subprocess.TimeoutExpired):
+            if self.acp:
+                client = AgyACP(self, str(self.bridge.state.resolve()))
+                try:
+                    client.initialize()  # No session or model request; works before login.
+                finally:
+                    client.close()
+        except (ApiError, OSError, subprocess.TimeoutExpired):
             pass
 
     def require_safe_permissions(self):
@@ -1174,7 +1376,7 @@ class AntigravityAdapter:
         if check_auth:
             self.login_status()
         result = {"id": "antigravity", "installed": self.binary is not None,
-                  "capabilities": dict(self.capabilities)}
+                  "capabilities": dict(self.capabilities), "promptCapabilities": dict(self.prompt_capabilities)}
         if self.binary:
             result["binary"] = self.binary
         if self.version:
@@ -1417,7 +1619,10 @@ class Bridge:
             backend = {"id": "claude", "installed": self.binary is not None,
                        "capabilities": {"sessions": True, "prompt": True, "interrupt": True, "models": True,
                                         "stream": True, "resume": True, "permissions": True,
-                                        "history": True, "permissionMode": "interactive"}}
+                                        "history": True, "permissionMode": "interactive",
+                                        "imageInput": bool(self.binary) and CLAUDE_IMAGE_INPUT}}
+            if not backend["capabilities"]["imageInput"]:
+                backend["capabilities"]["imageInputReason"] = "Claude Code chưa được xác nhận đọc ảnh trên server này."
             if self.binary:
                 backend["binary"] = self.binary
                 try:
@@ -1678,7 +1883,7 @@ class Bridge:
                     cursor_at = json.loads(stored_cursor[0])["createdAt"]
                 else:
                     for path in paths:
-                        for row in json_rows(path, reverse=True):
+                        for row in json_rows(path, reverse=True, max_record=MAX_IMAGE_RECORD):
                             message = normal_message(row)
                             if message and message["id"] == native_before:
                                 cursor_at = message["createdAt"]
@@ -1697,6 +1902,10 @@ class Bridge:
                     row["id"] = mappings[row["id"]]
                     for index, part in enumerate(row["parts"]):
                         part["id"] = row["id"] + ":" + str(index)
+                    if row["role"] == "user":
+                        saved = self.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (sid, row["id"])).fetchone()
+                        if saved:
+                            row.update(json.loads(saved[0]))  # Includes safe image labels, never base64.
             merged = {row["id"]: row for row in rows}
             # Bounded durable overlay covers a fresh session and delayed jsonl flushes.
             stored = [json.loads(row[0]) for row in self.db.execute(
@@ -1745,89 +1954,110 @@ class Bridge:
     def prompt(self, sid, body):
         sid = self.session_id(sid)
         pid, text = body.get("id"), body.get("text")
-        if not isinstance(pid, str) or not pid or len(pid) > 256 or not isinstance(text, str) or not text.strip():
+        attachments = body.get("attachments", [])
+        if not isinstance(pid, str) or not pid or len(pid) > 256 or not isinstance(text, str):
             raise ApiError(400, "invalid_request", "Cần id và nội dung tin nhắn.")
+        if not isinstance(attachments, list) or len(attachments) > MAX_IMAGE_COUNT:
+            raise invalid_attachment("Mỗi tin nhắn chỉ được đính kèm tối đa 5 ảnh.")
+        if not text.strip() and not attachments:
+            raise ApiError(400, "invalid_request", "Cần nội dung tin nhắn hoặc ảnh đính kèm.")
         model = body.get("model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ApiError(400, "invalid_request", "Model không hợp lệ.")
-        digest = hashlib.sha256(encode([text, model]).encode()).hexdigest()
         with self.lock:
             session = self.session(sid)
-            previous = self.db.execute("SELECT digest,uuid FROM prompts WHERE session=? AND id=?", (sid, pid)).fetchone()
-            if previous:
-                if previous[0] != digest:
-                    raise ApiError(409, "id_conflict", "ID đã được dùng cho nội dung khác.")
-                if self.db.execute("SELECT 1 FROM auth_rejections WHERE session=? AND uuid=?", (sid, previous[1])).fetchone() is None:
-                    return {"id": pid, "accepted": True, "duplicate": True}
-            runtime = self.runtimes.get(sid)
-            if runtime and (runtime.status == "busy" or runtime.stopping):
-                raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
-            backend = session["backend"]
-            if (backend == "claude" and not self.legacy_projects and session["status"] == "active"
-                    and body.get("confirmActive") is not True):
-                raise ApiError(409, "session_active", "Session đang chạy ở terminal — vẫn gửi?")
+            with PromptImages(session, attachments, self.runtime_dir) as prepared:
+                return self._prompt(session, body, pid, text, model, prepared.images)
+
+    def _prompt(self, session, body, pid, text, model, images):
+        # The caller holds the bridge lock and owns all image snapshots until
+        # stdin has flushed; images never enter a runtime, worker, SSE or SQLite.
+        sid, backend = session["id"], session["backend"]
+        payload = [text, model]
+        if images:
+            payload.append([{key: image[key] for key in ("path", "mime", "name", "sha256")} for image in images])
+        digest = hashlib.sha256(encode(payload).encode()).hexdigest()
+        previous = self.db.execute("SELECT digest,uuid FROM prompts WHERE session=? AND id=?", (sid, pid)).fetchone()
+        if previous:
+            if previous[0] != digest:
+                raise ApiError(409, "id_conflict", "ID đã được dùng cho nội dung khác.")
+            if self.db.execute("SELECT 1 FROM auth_rejections WHERE session=? AND uuid=?", (sid, previous[1])).fetchone() is None:
+                return {"id": pid, "accepted": True, "duplicate": True}
+        runtime = self.runtimes.get(sid)
+        if runtime and (runtime.status == "busy" or runtime.stopping):
+            raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
+        if (backend == "claude" and not self.legacy_projects and session["status"] == "active"
+                and body.get("confirmActive") is not True):
+            raise ApiError(409, "session_active", "Session đang chạy ở terminal — vẫn gửi?")
+        if backend == "claude":
+            if not self.binary and not self.claude_disabled:
+                self.binary = find_claude()
+            if not self.binary:
+                raise ApiError(503, "claude_missing", "Không tìm thấy Claude Code; hãy cài claude 2.x.")
+            if images and not CLAUDE_IMAGE_INPUT:
+                raise ApiError(400, "image_input_unsupported", "Claude Code chưa được xác nhận đọc ảnh trên server này.")
+        else:
+            self.agy.profile()
+            if not self.agy.binary:
+                raise ApiError(503, "agy_missing", "Không tìm thấy Antigravity; hãy cài agy.")
+            self.agy.require_safe_permissions()
+            if images and not self.agy.capabilities["imageInput"]:
+                raise ApiError(400, "image_input_unsupported", "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
+            if self.agy.login_status() is False:
+                raise ApiError(401, "auth_required", auth_message("antigravity"))
+        requested_model = model or session.get("model")
+        if runtime and (runtime.process is None or runtime.process.poll() is not None or
+                        runtime.model != requested_model or not getattr(runtime, "reusable", True) or
+                        getattr(runtime, "auth_signature", None) !=
+                        (self.account_credentials(self.account_for(session)).signature("claude")
+                         if backend == "claude" else self.credentials.signature(backend))):
+            runtime.stop()
+            runtime = None
+        if runtime is None:
             if backend == "claude":
-                if not self.binary and not self.claude_disabled:
-                    self.binary = find_claude()
-                if not self.binary:
-                    raise ApiError(503, "claude_missing", "Không tìm thấy Claude Code; hãy cài claude 2.x.")
+                native = self.native_session(sid, self.account_for(session))
+                files = self.file_accounts[self.account_for(session)]
+                if session.get("needsRecovery") or (native and files.orphaned_tools(native[1])):
+                    raise ApiError(409, "claude_resume_incomplete",
+                                   "Lượt chờ quyền bị gián đoạn. Chọn Tiếp tục phiên (bỏ lượt chờ quyền).")
+                runtime = ClaudeProcess(self, session, requested_model, native is not None)
             else:
-                self.agy.profile()
-                if not self.agy.binary:
-                    raise ApiError(503, "agy_missing", "Không tìm thấy Antigravity; hãy cài agy.")
-                self.agy.require_safe_permissions()
-                if self.agy.login_status() is False:
-                    raise ApiError(401, "auth_required", auth_message("antigravity"))
-            requested_model = model or session.get("model")
-            if runtime and (runtime.process is None or runtime.process.poll() is not None or
-                            runtime.model != requested_model or not getattr(runtime, "reusable", True) or
-                             getattr(runtime, "auth_signature", None) !=
-                             (self.account_credentials(self.account_for(session)).signature("claude")
-                              if backend == "claude" else self.credentials.signature(backend))):
-                runtime.stop()
-                runtime = None
-            if runtime is None:
-                if backend == "claude":
-                    native = self.native_session(sid, self.account_for(session))
-                    files = self.file_accounts[self.account_for(session)]
-                    if session.get("needsRecovery") or (native and files.orphaned_tools(native[1])):
-                        raise ApiError(409, "claude_resume_incomplete",
-                                       "Lượt chờ quyền bị gián đoạn. Chọn Tiếp tục phiên (bỏ lượt chờ quyền).")
-                    runtime = ClaudeProcess(self, session, requested_model,
-                                            native is not None)
-                else:
-                    self.agy.prepare(session)
-                    runtime = (AntigravityACPProcess if self.agy.acp else AntigravityProcess)(self, session, requested_model)
-                self.runtimes[sid] = runtime
-            # Claude may deduplicate UUIDs from its failed transcript too. Keep
-            # the app's outbox ID, but use a fresh native UUID on an auth retry.
-            native_id = str(uuid.uuid4() if previous else uuid.uuid5(uuid.NAMESPACE_URL, sid + ":" + pid))
-            # Commit before writing to stdin: retries never execute the same prompt twice,
-            # including after a daemon crash between acceptance and delivery.
-            self.db.execute("INSERT OR REPLACE INTO prompts VALUES (?,?,?,?)", (sid, pid, digest, native_id))
-            user = {"id": pid, "role": "user", "createdAt": now(), "pending": True,
-                    "parts": [{"id": pid + ":0", "type": "text", "text": text}]}
-            self.store_message(sid, user)
-            session.update(updatedAt=now(), status="idle", origin="app", state="idle")
-            if session["title"] in ("Claude Code", "Antigravity"):
-                session["title"] = text[:120]
-            if requested_model:
-                session["model"] = requested_model
-            self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
-            self.db.commit()
-            self.bus.emit("session.updated", sid, session, backend)
-            # The outbox keeps this unconfirmed until the turn has passed auth.
-            runtime.pending_user = user
-            runtime.begin()
-            try:
-                context = session.pop("recoveryContext", None)
-                runtime.send((context + "\n\nNew user message:\n" + text) if context else text, native_id)
-                if context:
-                    self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(session), sid))
-                    self.db.commit()
-            except (OSError, ValueError):
-                runtime.fail(backend + "_unavailable", "Không gửi được tin nhắn cho CLI.")
-            return {"id": pid, "accepted": True, "duplicate": False}
+                self.agy.prepare(session)
+                runtime = (AntigravityACPProcess if self.agy.acp else AntigravityProcess)(self, session, requested_model)
+            self.runtimes[sid] = runtime
+        if images and backend == "antigravity" and not getattr(runtime, "image_input", False):
+            raise ApiError(400, "image_input_unsupported", "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
+        # Claude may deduplicate UUIDs from its failed transcript too. Keep
+        # the app's outbox ID, but use a fresh native UUID on an auth retry.
+        native_id = str(uuid.uuid4() if previous else uuid.uuid5(uuid.NAMESPACE_URL, sid + ":" + pid))
+        # Commit before writing to stdin: retries never execute the same prompt twice,
+        # including after a daemon crash between acceptance and delivery.
+        self.db.execute("INSERT OR REPLACE INTO prompts VALUES (?,?,?,?)", (sid, pid, digest, native_id))
+        parts = [{"id": pid + ":0", "type": "text", "text": text}] if text else []
+        for image in images:
+            parts.append({"id": pid + ":" + str(len(parts)), "type": "text", "text": "📎 Ảnh đính kèm: " + image["name"]})
+        user = {"id": pid, "role": "user", "createdAt": now(), "pending": True, "parts": parts}
+        self.store_message(sid, user)
+        session.update(updatedAt=now(), status="idle", origin="app", state="idle")
+        if session["title"] in ("Claude Code", "Antigravity"):
+            session["title"] = text[:120] or "Ảnh đính kèm"
+        if requested_model:
+            session["model"] = requested_model
+        self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
+        self.db.commit()
+        self.bus.emit("session.updated", sid, session, backend)
+        # The outbox keeps this unconfirmed until the turn has passed auth.
+        runtime.pending_user = user
+        runtime.begin()
+        try:
+            context = session.pop("recoveryContext", None)
+            runtime.send((context + "\n\nNew user message:\n" + text) if context else text, native_id, images)
+            if context:
+                self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(session), sid))
+                self.db.commit()
+        except (OSError, ValueError):
+            runtime.fail(backend + "_unavailable", "Không gửi được tin nhắn cho CLI.")
+        return {"id": pid, "accepted": True, "duplicate": False}
 
     def interrupt(self, sid):
         sid = self.session_id(sid)
@@ -2032,10 +2262,13 @@ class ClaudeProcess:
     def emit(self, kind, data):
         self.bridge.bus.emit(kind, self.sid, data, self.backend)
 
-    def send(self, text, native_id):
-        self.process.stdin.write(encode({"type": "user", "uuid": native_id, "session_id": self.native_id,
-                                        "message": {"role": "user", "content": text}}) + "\n")
-        self.process.stdin.flush()
+    def send(self, text, native_id, images=()):
+        stream = self.process.stdin
+        stream.write(encode({"type": "user", "uuid": native_id, "session_id": self.native_id,
+                             "message": {"role": "user"}})[:-2] + ',"content":')
+        write_prompt_content(stream, text, images, claude=True)
+        stream.write("}}\n")
+        stream.flush()
 
     def begin(self):
         self.status = "busy"
@@ -2303,6 +2536,7 @@ class AntigravityACPProcess(ClaudeProcess):
         self.process, self.reader = self.client.process, self.client.reader
         try:
             initialized = self.client.initialize()
+            self.image_input = bridge.agy.prompt_capabilities.get("image") is True
             params = {"cwd": session["directory"], "mcpServers": []}
             if self.native:
                 if initialized.get("agentCapabilities", {}).get("loadSession") is not True:
@@ -2334,14 +2568,13 @@ class AntigravityACPProcess(ClaudeProcess):
             self.client.close()
             raise
 
-    def send(self, text, native_id):
+    def send(self, text, native_id, images=()):
         self.turn_id = self.sid + ":" + native_id
         self.turn_done.clear()
         try:
             # Write while Bridge.prompt still owns the session lock: an immediate
             # interrupt must reach the agent after this prompt, never before it.
-            request_id = self.client.request("session/prompt", {"sessionId": self.native,
-                                              "prompt": [{"type": "text", "text": text}]})
+            request_id = self.client.prompt(self.native, text, images)
         except (OSError, ValueError):
             self.turn_done.set()
             raise
@@ -2487,7 +2720,9 @@ class AntigravityProcess(ClaudeProcess):
         self.steps, self.completed_steps = {}, set()
         self.interrupted = False
 
-    def send(self, text, native_id):
+    def send(self, text, native_id, images=()):
+        if images:
+            raise ApiError(400, "image_input_unsupported", "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
         self.turn_id = self.sid + ":" + native_id
         if self.reusable:
             self.process.stdin.write(encode({"event": "user", "message": {"content": text}}) + "\n")

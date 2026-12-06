@@ -32,7 +32,10 @@ def interrupted(signum, frame):
 signal.signal(signal.SIGINT, interrupted)
 for line in sys.stdin:
     message = json.loads(line)
-    text = message["message"]["content"]
+    content = message["message"]["content"]
+    text = "".join(part["text"] for part in content if part.get("type") == "text") if isinstance(content, list) else content
+    if isinstance(content, list):
+        Path("received-image.json").write_text(json.dumps(message))
     transcript = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/project" / (sid + ".jsonl")
     if "--resume" in sys.argv and transcript.exists():
         blocks = [part for row in transcript.read_text().splitlines() for part in

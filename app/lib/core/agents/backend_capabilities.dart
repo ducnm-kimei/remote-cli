@@ -13,6 +13,7 @@ class BackendCapabilities {
     this.rename = false,
     this.delete = false,
     this.imageInput = false,
+    this.imageInputReason,
   });
 
   const BackendCapabilities.opencode({this.imageInput = true})
@@ -25,7 +26,8 @@ class BackendCapabilities {
       agents = true,
       handoff = true,
       rename = true,
-      delete = true;
+      delete = true,
+      imageInputReason = null;
 
   factory BackendCapabilities.bridge(
     AgentBackendId backend,
@@ -40,13 +42,17 @@ class BackendCapabilities {
       interrupt: supported('interrupt'),
       permissions: supported('permissions'),
       models: supported('models'),
-      imageInput: false,
+      imageInput: values?['imageInput'] == true,
+      imageInputReason: values?['imageInputReason'] is String
+          ? values!['imageInputReason'] as String
+          : null,
     );
   }
 
   final bool sessions, history, prompt, interrupt, permissions, models;
   final bool agents, handoff, rename, delete;
   final bool imageInput;
+  final String? imageInputReason;
 }
 
 AgentBackendId backendForSession(String id) {

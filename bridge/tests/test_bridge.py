@@ -59,7 +59,10 @@ class BridgeTest(unittest.TestCase):
         self.temp.cleanup()
 
     def request(self, method, path, body=None, auth=True):
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        # Match the app's REST deadline: cold ACP capability/auth/session probes
+        # can exceed five seconds on a busy host. Timeout-specific tests keep
+        # their own short budgets.
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
         self.connections.append(connection)
         headers = {"Authorization": self.auth} if auth else {}
         connection.request(method, path, body=None if body is None else json.dumps(body), headers=headers)
@@ -88,6 +91,9 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["backends"][0]["version"], "2.1.337")
         self.assertTrue(body["backends"][0]["loggedIn"])
+        image_input = body["backends"][0]["capabilities"].pop("imageInput")
+        self.assertTrue(image_input)
+        self.assertNotIn("imageInputReason", body["backends"][0]["capabilities"])
         self.assertEqual(body["backends"][0]["capabilities"], {
             "sessions": True, "prompt": True, "interrupt": True, "models": True,
             "stream": True, "resume": True, "permissions": True, "history": True, "permissionMode": "interactive"})

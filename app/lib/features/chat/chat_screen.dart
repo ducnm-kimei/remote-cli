@@ -15,6 +15,7 @@ import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
+import '../../core/bridge/bridge_session_client.dart' show maxClaudeImageBytes;
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
@@ -269,8 +270,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           );
           return;
         }
-        if (size <= 0 || size > maxChatImageBytes) {
-          _showImageError('Mỗi ảnh phải có dung lượng tối đa 20 MB.');
+        final claude = widget.lane.backend == AgentBackendId.claude;
+        if (size <= 0 ||
+            size > (claude ? maxClaudeImageBytes : maxChatImageBytes)) {
+          _showImageError(
+            claude
+                ? 'Claude Code chỉ nhận ảnh tối đa 5 MB mỗi ảnh.'
+                : 'Mỗi ảnh phải có dung lượng tối đa 20 MB.',
+          );
           return;
         }
         additions.add((
@@ -1278,7 +1285,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   key: const ValueKey('chat-attach-image'),
                                   label: capabilities.imageInput
                                       ? 'Đính kèm ảnh'
-                                      : 'Backend này chưa hỗ trợ nhận ảnh',
+                                      : capabilities.imageInputReason ??
+                                            'Backend này chưa hỗ trợ nhận ảnh',
                                   icon: Icons.image_outlined,
                                   busy: _pickingImage,
                                   onPressed:
