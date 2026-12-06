@@ -723,6 +723,314 @@ def session_origin(entrypoint):
         entrypoint if isinstance(entrypoint, str) else None, "terminal")
 
 
+def process_started(pid):
+    """lstart has second precision on both Darwin and Linux; never inspect argv/env."""
+    try:
+        os.kill(pid, 0)
+        result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
+                                env=dict(os.environ, LC_ALL="C"), capture_output=True,
+                                text=True, timeout=1)
+        return time.mktime(time.strptime(result.stdout.strip(), "%a %b %d %H:%M:%S %Y")) if result.returncode == 0 else None
+    except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired):
+        return None
+
+
+def start_second(value):
+    try:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) or isinstance(value, str) and re.fullmatch(r"\d+(?:\.\d+)?", value):
+            number = float(value)
+            return int(number / 1000 if number > 100000000000 else number)
+        if isinstance(value, str):
+            try:
+                return int(datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                return int(time.mktime(time.strptime(value.strip(), "%a %b %d %H:%M:%S %Y")))
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def projected_json(stream, fields):
+    """Decode allowed top-level values only. Skip other values without retaining them.
+
+    In particular job output, tokens and socket/token fields never become Python
+    objects. Bound input and selected values even for a malformed/hostile file.
+    """
+    remaining = 1024 * 1024
+    def char():
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0:
+            raise ValueError()
+        return stream.read(1)
+    def nonspace():
+        c = char()
+        while c and c.isspace():
+            c = char()
+        return c
+    def value(c, keep):
+        text = [c] if keep else []
+        def advance():
+            c = char()
+            if keep:
+                if len(text) >= 8192:
+                    raise ValueError()
+                text.append(c)
+            return c
+        def spaces(c):
+            while c and c.isspace():
+                c = advance()
+            return c
+        def string(c):
+            if c != '"':
+                raise ValueError()
+            c = advance()
+            while c and c != '"':
+                if ord(c) < 32:
+                    raise ValueError()
+                if c == "\\":
+                    c = advance()
+                    if c == "u":
+                        for _ in range(4):
+                            c = advance()
+                            if c not in "0123456789abcdefABCDEF" or not c:
+                                raise ValueError()
+                    elif c not in '"\\/bfnrt' or not c:
+                        raise ValueError()
+                c = advance()
+            if c != '"':
+                raise ValueError()
+            return advance()
+        def parse(c, depth=0):
+            if depth > 64 or not c:
+                raise ValueError()
+            if c == '"':
+                return string(c)
+            if c in "[{":
+                closing, object_value = ("}", True) if c == "{" else ("]", False)
+                c = spaces(advance())
+                if c != closing:
+                    while True:
+                        if object_value:
+                            c = spaces(string(c))
+                            if c != ":":
+                                raise ValueError()
+                            c = spaces(advance())
+                        c = spaces(parse(c, depth + 1))
+                        if c == closing:
+                            break
+                        if c != ",":
+                            raise ValueError()
+                        c = spaces(advance())
+                return advance()
+            if c in "-0123456789":
+                number = []
+                while c and c not in " \t\r\n,]}":
+                    if len(number) > 64:
+                        raise ValueError()
+                    number.append(c)
+                    c = advance()
+                if not re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", "".join(number)):
+                    raise ValueError()
+                return c
+            literal = {"t": "true", "f": "false", "n": "null"}.get(c)
+            if literal:
+                for expected in literal:
+                    if c != expected:
+                        raise ValueError()
+                    c = advance()
+                return c
+            raise ValueError()
+        c = spaces(parse(c))
+        if c not in (",", "}"):
+            raise ValueError()
+        return json.loads("".join(text[:-1])) if keep else None, c
+    if nonspace() != "{":
+        raise ValueError()
+    result = {}
+    c = nonspace()
+    while c != "}":
+        if c != '"':
+            raise ValueError()
+        key = []
+        while True:
+            c = char()
+            if not c or len(key) > 128 or c == "\\":
+                raise ValueError()
+            if c == '"':
+                break
+            key.append(c)
+        key = "".join(key)
+        if nonspace() != ":":
+            raise ValueError()
+        selected, end = value(nonspace(), key in fields)
+        if key in fields:
+            if key in result:
+                raise ValueError()
+            result[key] = selected
+        if end == "}":
+            break
+        c = nonspace()
+        if c == "}":
+            raise ValueError()
+    if nonspace():
+        raise ValueError()
+    return result
+
+
+class ClaudeSignals:
+    """Read-only, per-known-config metadata index, independent of transcript count."""
+    SESSION_FIELDS = {"pid", "procStart", "sessionId", "status", "kind", "cwd", "entrypoint"}
+    # The two link identifiers are the only metadata needed besides job state.
+    JOB_FIELDS = {"sessionId", "linkScanPath", "state", "detail", "needs", "tempo"}
+
+    def __init__(self, config):
+        self.root = Path(config).resolve()
+        self.directories, self.records = {}, {}
+        self.live_sessions = {}
+
+    def directory(self, relative):
+        # Open every component relative to a trusted directory fd: no symlink
+        # traversal, including races between validation and open.
+        fd = os.open(str(self.root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in Path(relative).parts:
+                if part in ("..", ".") or os.path.isabs(part):
+                    raise ValueError()
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def names(self, fd, key):
+        info = os.fstat(fd)
+        signature = info.st_ino, info.st_mtime_ns
+        cached = self.directories.get(key)
+        if cached is None or cached[0] != signature:
+            cached = signature, os.listdir(fd)
+            self.directories[key] = cached
+        return cached[1]
+
+    def read(self, fd, name, key, fields):
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+                return {}
+            signature = info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns
+            cached = self.records.get(key)
+            if cached and cached[0] == signature:
+                return cached[1]
+            file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(file_fd, "r", encoding="utf-8") as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or opened.st_ino != info.st_ino:
+                    return {}
+                row = projected_json(stream, fields)
+            self.records[key] = signature, row
+            return row
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return {}
+
+    def snapshot(self, excluded=()):
+        live, jobs, available = {}, {}, False
+        self.live_sessions = {}
+        touched = set()
+        try:
+            fd = self.directory("sessions")
+            try:
+                names = self.names(fd, "sessions")
+                available = True
+                starts = {}
+                for name in names:
+                    if not re.fullmatch(r"[1-9]\d*\.json", name):
+                        continue  # Never open .key files.
+                    key = "sessions/" + name
+                    touched.add(key)
+                    row = self.read(fd, name, key, self.SESSION_FIELDS)
+                    sid, pid = row.get("sessionId"), row.get("pid")
+                    if (not isinstance(sid, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", sid)
+                            or type(pid) is not int or pid <= 0 or pid in excluded
+                            or str(pid) != name[:-5]):
+                        continue
+                    expected = start_second(row.get("procStart"))
+                    if expected is None:
+                        continue
+                    if pid not in starts:
+                        starts[pid] = process_started(pid)
+                    actual = starts[pid]
+                    if actual is None or int(actual) != expected:
+                        continue
+                    item = {"status": "active" if row.get("status") == "busy" else "idle",
+                            "state": "running" if row.get("status") == "busy" else "idle",
+                            "liveOnTerminal": True}
+                    kind = row.get("kind")
+                    if isinstance(kind, str) and re.fullmatch(r"[\w-]{1,40}", kind):
+                        item["liveKind"] = kind
+                    if sid not in live or item["state"] == "running":
+                        live[sid] = item
+                        directory = row.get("cwd")
+                        if isinstance(directory, str) and os.path.isabs(directory):
+                            modified = timestamp(self.records[key][0][1] / 1000000000)
+                            self.live_sessions[sid] = {
+                                "id": sid, "backend": "claude", "directory": directory,
+                                "title": "Claude Code", "createdAt": modified, "updatedAt": modified,
+                                "origin": session_origin(row.get("entrypoint")), **item}
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            pass  # Older CLI/unreadable registry: retain the legacy hint.
+        try:
+            fd = self.directory("jobs")
+            try:
+                for name in self.names(fd, "jobs"):
+                    if not re.fullmatch(r"[\w-]+", name):
+                        continue
+                    try:
+                        job_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                        try:
+                            key = "jobs/" + name
+                            touched.add(key)
+                            row = self.read(job_fd, "state.json", key, self.JOB_FIELDS)
+                            sid = row.get("sessionId")
+                            if not isinstance(sid, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", sid):
+                                link = row.get("linkScanPath")
+                                path = (self.root / link).resolve() if isinstance(link, str) else None
+                                sid = (path.stem if path and self.root in path.parents and path.suffix == ".jsonl"
+                                       and re.fullmatch(r"[0-9a-fA-F-]{36}", path.stem) else None)
+                            if sid:
+                                modified = os.stat("state.json", dir_fd=job_fd, follow_symlinks=False).st_mtime_ns
+                                if sid not in jobs or modified > jobs[sid][0]:
+                                    jobs[sid] = modified, row
+                        finally:
+                            os.close(job_fd)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            pass
+        self.records = {key: value for key, value in self.records.items() if key in touched}
+        return available, live, {sid: row for sid, (_, row) in jobs.items()}
+
+
+def safe_waiting_for(value):
+    if isinstance(value, list):
+        value = " · ".join(item for item in value if isinstance(item, str))
+    if not isinstance(value, str):
+        return None
+    value = re.sub(r"(?:\b[a-z][a-z0-9+.-]*://|www\.)[^\s<>]+", "[đã che]", value, flags=re.I)
+    value = re.sub(r"(?i)\b(?:bearer\s+|(?:token|api[_-]?key|password|secret)\s*[:=]\s*)[^\s,;]+",
+                   "[đã che]", value)
+    value = re.sub(r"[A-Za-z0-9_+/=-]{24,}", "[đã che]", value)
+    value = re.sub(r"\b(?:sk|ghp|github_pat|ya29)[_.-][A-Za-z0-9_.-]+", "[đã che]", value, flags=re.I)
+    return " ".join(value.split())[:200] or None
+
+
 class ClaudeTurnMetadata:
     """Reduce only the already-read metadata window; never retain conversation text."""
     def __init__(self):
@@ -1283,6 +1591,9 @@ class AntigravityAdapter:
         self.profile_at, self.native_at = None, None
         self.auth_at, self.auth_signature = None, None
         self.native = []
+        self.status_at, self.status_rows = None, {}
+        self.status_lock = threading.Lock()
+        self.status_refresh_requested = threading.Event()
         self.acp, self.settings = False, False
         self.prompt_capabilities = {}
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
@@ -1360,6 +1671,71 @@ class AntigravityAdapter:
         if not self.settings:
             raise ApiError(503, "agy_unsafe_permissions",
                            "Phiên bản Antigravity này không cho bridge kiểm soát quyền; hãy cập nhật agy")
+
+    @staticmethod
+    def parse_status_table(output):
+        lines = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output).splitlines()
+        for index, line in enumerate(lines):
+            columns = list(re.finditer(r"\b(?:ID|STATUS|SIZE|MODIFIED|TITLE)\b", line))
+            positions = {match.group(): (match.start(), columns[i + 1].start() if i + 1 < len(columns) else None)
+                         for i, match in enumerate(columns)}
+            if len(positions) != 5 or len(columns) != 5:
+                continue
+            rows = {}
+            for row in lines[index + 1:]:
+                if not row.strip() or re.fullmatch(r"[\s─━┌┐└┘├┤┬┴┼│+|=-]+", row):
+                    continue
+                start, end = positions["ID"]
+                sid = row[start:end].strip(" │|")
+                if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid):
+                    return None
+                start, end = positions["STATUS"]
+                status = row[start:end].strip(" │|")
+                if status not in ("active", "idle") or sid in rows:
+                    return None
+                rows[sid] = status
+            return rows
+        return None
+
+    def conversation_statuses(self):
+        # Invoked before Bridge.lock. Concurrent callers reuse the current result;
+        # a failure clears it so a stale `active` never becomes fresh evidence.
+        if (self.status_at is not None and time.monotonic() - self.status_at < 3
+                or not self.status_lock.acquire(blocking=False)):
+            return dict(self.status_rows)
+        rows = {}
+        try:
+            if self.binary and self.login_status() is True:
+                result = subprocess.run([self.binary, "conversations", "list", "--limit", "0"],
+                                        cwd=str(self.bridge.state.resolve()), env=self.env,
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+                if result.returncode == 0:
+                    rows = self.parse_status_table(result.stdout) or {}
+        except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+            pass  # Do not log output: it can include titles or OAuth diagnostics.
+        finally:
+            self.status_rows = rows
+            self.status_at = time.monotonic()
+            self.status_lock.release()
+        return dict(self.status_rows)
+
+    def cached_statuses(self):
+        snapshot = self.status_rows
+        if self.status_at is None:
+            # Cold discovery belongs to list_native/info/prompt. Starting it here
+            # could race the foreground capability/auth initialization.
+            return snapshot
+        if time.monotonic() - self.status_at >= 3:
+            if not self.status_refresh_requested.is_set():
+                self.status_refresh_requested.set()
+                def refresh():
+                    try:
+                        self.conversation_statuses()
+                    finally:
+                        self.status_refresh_requested.clear()
+                threading.Thread(target=refresh, daemon=True).start()
+            return snapshot
+        return self.status_rows
 
     def list_native(self):
         self.profile()
@@ -1480,7 +1856,7 @@ class AntigravityAdapter:
 
     def messages(self, session, limit, before):
         sid = session["id"]
-        if not self.managed(sid):
+        if not self.managed(sid) or session.get("liveOnTerminal"):
             rows = self.history(session)
             if before:
                 index = next((i for i, row in enumerate(rows) if row["id"] == before), 0)
@@ -1661,6 +2037,8 @@ class Bridge:
         self.file_accounts = {aid: ClaudeFiles(projects if projects is not None else
                                               Path(account["configDir"]) / "projects", self.db)
                               for aid, account in self.accounts.items()}
+        self.claude_signals = {aid: ClaudeSignals(account["configDir"]) for aid, account in self.accounts.items()}
+        self.signal_snapshots = {}
         self.default_account = next((aid for aid, account in self.accounts.items()
                                      if account["configDir"] == str((self.home / ".claude").resolve())),
                                     next(iter(self.accounts)))
@@ -1821,10 +2199,51 @@ class Bridge:
         if app_owned:
             session["origin"] = "app"
         session.setdefault("origin", "terminal")
+        sid = session["id"]
+        runtime = self.runtimes.get(sid)
+        session.pop("liveKind", None)
+        session.pop("waitingFor", None)
+        session["liveOnTerminal"] = False
+        if session.get("backend") == "claude":
+            available, live, jobs = self.signal_snapshots.get(self.account_for(session), (False, {}, {}))
+            native = session.get("nativeId", sid.split(":")[-1])
+            signal_row = live.get(native)
+            if signal_row:
+                session.update(signal_row)
+            elif available and not runtime:
+                session["status"] = "idle"
+                if session.get("state") in ("running", "waiting"):
+                    session["state"] = "idle"
+            job = jobs.get(native, {})
+            if not runtime or runtime.status != "busy":
+                if job.get("state") == "blocked" or job.get("needs"):
+                    waiting = True
+                    hint = safe_waiting_for(job.get("needs")) or safe_waiting_for(job.get("detail"))
+                    if hint:
+                        session["waitingFor"] = hint
+                elif not signal_row or signal_row["state"] != "running":
+                    job_state = job.get("state")
+                    state = {"done": "finished", "stopped": "stopped"}.get(job_state) if isinstance(job_state, str) else None
+                    if state:
+                        session.update(state=state, status="idle")
+        elif session.get("backend") == "antigravity":
+            native = self.agy.conversation(sid)
+            if self.agy.cached_statuses().get(native) == "active":
+                session.update(status="active", state="running", liveOnTerminal=True)
+        if runtime and (runtime.status == "busy" or not session["liveOnTerminal"]):
+            session["status"] = runtime.status
+            if runtime.status == "busy":
+                session["liveOnTerminal"] = False
         status = session.get("status")
         session["state"] = ("waiting" if waiting else "running" if status in ("busy", "active")
                             else "stopped" if status == "error" else session.get("state", "idle"))
         return session
+
+    def update_claude_signals(self, account=None):
+        excluded = {runtime.process.pid for runtime in self.runtimes.values() if runtime.process is not None}
+        for aid, signals in self.claude_signals.items():
+            if account is None or aid == account:
+                self.signal_snapshots[aid] = signals.snapshot(excluded)
 
     def save_turn_state(self, sid, state, status="idle"):
         # Called under the shared lock. Store only metadata, not transcript content.
@@ -1852,8 +2271,12 @@ class Bridge:
                 raise ApiError(400, "invalid_cursor", "Con trỏ danh sách session không hợp lệ.")
         if account is not None and account not in self.accounts:
             raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
+        if backend != "claude":
+            self.agy.conversation_statuses()
         with self.lock:
             self.check_open()
+            if backend != "antigravity":
+                self.update_claude_signals(account)
             self.update_terminal_ids()
             sessions, more = {}, False
             app_ids = {self.session_id(row[0]) for row in self.db.execute(
@@ -1871,6 +2294,10 @@ class Bridge:
                             value["status"] = "active"
                         value = self.scoped_session(value, aid)
                         sessions[value["id"]] = value
+                    # A newly opened CLI may not have written its first transcript.
+                    for value in self.claude_signals[aid].live_sessions.values():
+                        value = self.scoped_session(value, aid)
+                        sessions.setdefault(value["id"], value)
                     if files.more and files.boundary:
                         boundary = list(files.boundary)
                         if not self.legacy_projects:
@@ -1948,6 +2375,7 @@ class Bridge:
         sid = self.session_id(sid)
         self.check_open()
         self.update_terminal_ids()
+        self.update_claude_signals()
         stored = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
         session = json.loads(stored[0]) if stored else None
         aid = sid.split(":")[0] if ":" in sid else self.default_account
@@ -1966,6 +2394,8 @@ class Bridge:
             if session:
                 session.setdefault("account", aid)
                 session.setdefault("nativeId", sid.split(":")[-1])
+            elif sid.split(":")[-1] in self.claude_signals[aid].live_sessions:
+                session = self.scoped_session(self.claude_signals[aid].live_sessions[sid.split(":")[-1]], aid)
         if session is None and sid.startswith("agy:"):
             session = self.agy.sessions().get(sid)
         if session is None:
@@ -1974,7 +2404,11 @@ class Bridge:
             session["status"] = self.runtimes[sid].status
         elif stored and session["backend"] == "claude" and session["nativeId"] not in self.terminal_ids:
             session["status"] = "idle"
-        if check_recovery and session["backend"] == "claude" and session["status"] != "busy":
+        live = (session["backend"] == "claude" and session["nativeId"] in
+                self.signal_snapshots.get(self.account_for(session), (False, {}, {}))[1])
+        if live:
+            session["needsRecovery"] = False
+        if check_recovery and session["backend"] == "claude" and session["status"] != "busy" and not live:
             native = self.native_session(sid, self.account_for(session))
             session["needsRecovery"] = bool(session.get("needsRecovery") or
                 (native and self.file_accounts[self.account_for(session)].orphaned_tools(native[1])))
@@ -1991,7 +2425,7 @@ class Bridge:
             raise ApiError(400, "invalid_request", "Cần cờ archived đúng hoặc sai.")
         with self.lock:
             session = self.session(sid, check_recovery=False)
-            if body["archived"] and (session["state"] in ("running", "waiting") or
+            if body["archived"] and (session.get("liveOnTerminal") or session["state"] in ("running", "waiting") or
                                      session["status"] in ("busy", "active")):
                 raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ; không thể lưu trữ.")
             self.db.execute("INSERT OR REPLACE INTO session_flags VALUES (?,?)",
@@ -2126,7 +2560,8 @@ class Bridge:
                       "bytes": size, "protectedReason": reason, "title": title})
 
     def disk_protection(self, session, hours, opened, paths):
-        if session["state"] in ("running", "waiting") or session["status"] in ("busy", "active"):
+        if (session.get("liveOnTerminal") or session["state"] in ("running", "waiting") or
+                session["status"] in ("busy", "active")):
             return "Phiên đang chạy hoặc chờ."
         if session["state"] not in ("finished", "stopped"):
             return "Chưa xác định phiên đã xong hoặc dừng."
@@ -2396,7 +2831,8 @@ class Bridge:
         runtime = self.runtimes.get(sid)
         if runtime and (runtime.status == "busy" or runtime.stopping):
             raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
-        if (backend == "claude" and not self.legacy_projects and session["status"] == "active"
+        if ((session.get("liveOnTerminal") or
+             backend == "claude" and not self.legacy_projects and session["status"] == "active")
                 and body.get("confirmActive") is not True):
             raise ApiError(409, "session_active", "Session đang chạy ở terminal — vẫn gửi?")
         if backend == "claude":

@@ -195,6 +195,62 @@ void main() {
   );
 
   testWidgets(
+    'official live idle, waiting and finished have separate labels and counts',
+    (tester) async {
+      await setup(tester);
+      final controller = container.read(
+        lanesControllerProvider('server').notifier,
+      ) as FakeLanesController;
+      final original = container.read(lanesControllerProvider('server'));
+      final rows = [
+        lane(
+          'terminal-live',
+          origin: SessionOrigin.terminal,
+          state: AgentSessionState.running,
+        ).copyWith(liveOnTerminal: true),
+        lane(
+          'terminal-resting',
+          origin: SessionOrigin.terminal,
+          state: AgentSessionState.idle,
+        ).copyWith(liveOnTerminal: true),
+        lane(
+          'waiting',
+          origin: SessionOrigin.terminal,
+          state: AgentSessionState.waiting,
+        ).copyWith(liveOnTerminal: false, waitingFor: 'Duyệt tác vụ'),
+        lane(
+          'finished',
+          origin: SessionOrigin.terminal,
+        ).copyWith(liveOnTerminal: false),
+        lane(
+          'stopped',
+          origin: SessionOrigin.terminal,
+          state: AgentSessionState.stopped,
+        ).copyWith(liveOnTerminal: false),
+        lane(
+          'idle',
+          origin: SessionOrigin.terminal,
+          state: AgentSessionState.idle,
+        ).copyWith(liveOnTerminal: false),
+      ];
+      controller.emit(
+        original.copyWith(lanes: {for (final lane in rows) lane.key: lane}),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text('● Đã kết nối · 6 session · 1 đang chạy · 1 chờ bạn'),
+        findsOneWidget,
+      );
+      expect(find.text('Đang chạy ở terminal'), findsOneWidget);
+      expect(find.text('Đang chạy ở terminal · Đang nghỉ'), findsOneWidget);
+      expect(find.text('Chờ bạn: Duyệt tác vụ'), findsOneWidget);
+      expect(find.text('Đã hoàn tất'), findsOneWidget);
+      expect(find.text('Đang nghỉ'), findsOneWidget);
+      expect(find.text('Đã dừng'), findsWidgets);
+    },
+  );
+
+  testWidgets(
     'opening a completed session uses normal selection and persists recent interaction',
     (tester) async {
       await setup(tester, split: true);

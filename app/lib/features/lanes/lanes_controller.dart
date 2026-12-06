@@ -356,15 +356,16 @@ class LanesController extends Notifier<LaneState> {
     );
   }
 
-  Future<void> refresh() {
+  Future<void> refresh({bool silent = false}) {
     final client = _client;
     if (client == null) return Future.value();
     if (_refreshing case final current?) return current;
+    if (silent && state.isLoading) return Future.value();
     final generation = _generation;
     final buffer = <OpencodeEvent>[];
     _buffer = buffer;
-    state = state.copyWith(isLoading: true, clearError: true);
-    final operation = _loadSnapshot(client)
+    state = state.copyWith(isLoading: !silent, clearError: !silent);
+    final operation = _loadSnapshot(client, preservePages: silent)
         .then((snapshot) {
           if (!_current(generation)) return;
           for (final event in buffer) {
@@ -421,9 +422,16 @@ class LanesController extends Notifier<LaneState> {
     return operation;
   }
 
-  Future<LaneState> _loadSnapshot(OpencodeClient client) async {
-    if (client is MultiAgentClient) client.beginRefresh();
-    if (client is BridgeSessionClient) client.beginRefresh();
+  Future<LaneState> _loadSnapshot(
+    OpencodeClient client, {
+    bool preservePages = false,
+  }) async {
+    if (client is MultiAgentClient) {
+      client.beginRefresh(preservePages: preservePages);
+    }
+    if (client is BridgeSessionClient) {
+      client.beginRefresh(preservePages: preservePages);
+    }
     final projects = <OpencodeProject>[];
     final sessionMap = <String, OpencodeSession>{};
     final statuses = <String, OpencodeSessionStatus>{};
@@ -492,55 +500,60 @@ class LanesController extends Notifier<LaneState> {
     final sessions = sessionMap.values.toList();
     final activityAt = <String, DateTime>{};
     await Future.wait(
-      sessions.where((session) => statuses[session.id]?.isBusy == true).map((
-        session,
-      ) async {
-        try {
-          final directory = session.directory.isEmpty
-              ? projectForSession(projects, session).worktree
-              : session.directory;
-          final page = await client.messagePage(
-            session.id,
-            directory: directory,
-            limit: 1,
-          );
-          DateTime? latest;
-          void include(DateTime? value) {
-            if (value != null && (latest == null || value.isAfter(latest!))) {
-              latest = value;
-            }
-          }
+      sessions
+          .where(
+            (session) =>
+                (session is! AccountSession || !preservePages) &&
+                statuses[session.id]?.isBusy == true,
+          )
+          .map((session) async {
+            try {
+              final directory = session.directory.isEmpty
+                  ? projectForSession(projects, session).worktree
+                  : session.directory;
+              final page = await client.messagePage(
+                session.id,
+                directory: directory,
+                limit: 1,
+              );
+              DateTime? latest;
+              void include(DateTime? value) {
+                if (value != null &&
+                    (latest == null || value.isAfter(latest!))) {
+                  latest = value;
+                }
+              }
 
-          for (final message in page.messages) {
-            include(message.info.createdAt);
-            include(message.info.completedAt);
-            for (final part in message.parts) {
-              final time = jsonObject(part.data['time']);
-              include(jsonTime(time['created']));
-              include(jsonTime(time['updated']));
-              include(jsonTime(time['start']));
-              include(jsonTime(time['end']));
-              include(jsonTime(time['completed']));
-              final toolTime = jsonObject(part.toolState['time']);
-              include(jsonTime(toolTime['start']));
-              include(jsonTime(toolTime['end']));
+              for (final message in page.messages) {
+                include(message.info.createdAt);
+                include(message.info.completedAt);
+                for (final part in message.parts) {
+                  final time = jsonObject(part.data['time']);
+                  include(jsonTime(time['created']));
+                  include(jsonTime(time['updated']));
+                  include(jsonTime(time['start']));
+                  include(jsonTime(time['end']));
+                  include(jsonTime(time['completed']));
+                  final toolTime = jsonObject(part.toolState['time']);
+                  include(jsonTime(toolTime['start']));
+                  include(jsonTime(toolTime['end']));
+                }
+              }
+              if (latest != null) activityAt[session.id] = latest!;
+            } catch (_) {
+              // Preserve known activity; a session title timestamp is not activity.
             }
-          }
-          if (latest != null) activityAt[session.id] = latest!;
-        } catch (_) {
-          // Preserve known activity; a session title timestamp is not activity.
-        }
-        // Allow a full observation window when history has no timestamp. A
-        // session's updated time can reflect only a rename.
-        if (session.parentId == null) {
-          activityAt.putIfAbsent(
-            session.id,
-            () =>
-                state.lanes[session.id]?.lastActivityAt ??
-                ref.read(staleLaneClockProvider)(),
-          );
-        }
-      }),
+            // Allow a full observation window when history has no timestamp. A
+            // session's updated time can reflect only a rename.
+            if (session.parentId == null) {
+              activityAt.putIfAbsent(
+                session.id,
+                () =>
+                    state.lanes[session.id]?.lastActivityAt ??
+                    ref.read(staleLaneClockProvider)(),
+              );
+            }
+          }),
     );
     var snapshot = laneSnapshot(
       projects: projects,
@@ -687,6 +700,16 @@ class LanesController extends Notifier<LaneState> {
         );
       }
     }
+  }
+
+  void updateBridgeSession(OpencodeSession session) {
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.updated',
+        properties: {'info': session.toJson()},
+        directory: session.directory,
+      ),
+    );
   }
 
   Future<void> queueFirstMessage(

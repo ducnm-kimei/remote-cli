@@ -180,6 +180,9 @@ class ChatController extends Notifier<ChatState> {
         );
     return ChatState(
       sessionId: key.sessionId,
+      liveOnTerminal: lane?.liveOnTerminal ?? false,
+      liveKind: lane?.liveKind,
+      waitingFor: lane?.waitingFor,
       authRequired:
           backend != null &&
           backend != AgentBackendId.opencode &&
@@ -206,6 +209,7 @@ class ChatController extends Notifier<ChatState> {
       if (ref.mounted &&
           _client != null &&
           state.connected &&
+          !state.liveOnTerminal &&
           (state.busy || state.requests.isNotEmpty || state.synchronizing)) {
         unawaited(refresh());
       }
@@ -428,7 +432,7 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
-  Future<void> refresh() {
+  Future<void> refresh({bool silent = false}) {
     if (_refreshing case final operation?) return operation.done;
     final client = _client;
     if (client == null || _directory.isEmpty) return Future.value();
@@ -437,7 +441,9 @@ class ChatController extends Notifier<ChatState> {
     final directory = _directory;
     var permissionsSynced = false;
     var statusSynced = false;
-    return _runHistoryOperation(generation, older: false, (buffer) async {
+    return _runHistoryOperation(generation, older: false, silent: silent, (
+      buffer,
+    ) async {
       // Commit each endpoint independently, even while others are retrying.
       // A failure retains that endpoint's previous state and all live events.
       await Future.wait([
@@ -471,7 +477,16 @@ class ChatController extends Notifier<ChatState> {
             if (client is BridgeSessionClient) {
               final session = await client.refreshSession(key.sessionId);
               if (_current(generation)) {
-                state = state.copyWith(resumeBlocked: session.needsRecovery);
+                state = state.copyWith(
+                  resumeBlocked: session.needsRecovery,
+                  liveOnTerminal: session.liveOnTerminal ?? false,
+                  liveKind: session.liveKind,
+                  waitingFor: session.waitingFor,
+                  clearWaitingFor: session.waitingFor == null,
+                );
+                ref
+                    .read(lanesControllerProvider(key.serverId).notifier)
+                    .updateBridgeSession(client.normalizeSession(session));
               }
               return {
                 key.sessionId: OpencodeSessionStatus(type: session.status.name),
@@ -1007,12 +1022,13 @@ class ChatController extends Notifier<ChatState> {
     int generation,
     Future<void> Function(List<OpencodeEvent>) read, {
     required bool older,
+    bool silent = false,
   }) {
     assert(_refreshing == null);
     final operation = _HistoryOperation();
     // Reserve the slot before notifying listeners or starting any request.
     _refreshing = operation;
-    state = state.copyWith(loading: !older, loadingOlder: older);
+    state = state.copyWith(loading: !older && !silent, loadingOlder: older);
     unawaited(() async {
       try {
         await read(operation.events);
@@ -1224,7 +1240,15 @@ class ChatController extends Notifier<ChatState> {
             : 'Không gửi được yêu cầu. Vui lòng thử lại.',
       );
       if (offline) _disconnected(report: true);
-      if (_client != null && state.connected) unawaited(refresh());
+      if (_client != null && state.connected) {
+        // A poll already in flight may still contain the expired permission.
+        // Queue one fresh snapshot after it, sharing the same request slot.
+        if (_refreshing != null) {
+          _refreshAgain = true;
+        } else {
+          unawaited(refresh());
+        }
+      }
     }
   }
 

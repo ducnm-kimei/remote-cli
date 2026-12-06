@@ -23,6 +23,7 @@ bool cleanupEligible(
     !flags.pinned &&
     !hasOutbox &&
     !opened &&
+    lane.liveOnTerminal != true &&
     !lane.isRunning &&
     !lane.isWaiting &&
     lane.updatedAt.millisecondsSinceEpoch > 0 &&
@@ -63,7 +64,8 @@ class SessionCleanupService {
     if (outbox.items.any((item) => item.sessionId == key.sessionId)) {
       return 'Phiên còn tin chưa gửi.';
     }
-    if (lane != null && (lane.isRunning || lane.isWaiting)) {
+    if (lane != null &&
+        (lane.liveOnTerminal == true || lane.isRunning || lane.isWaiting)) {
       return 'Phiên đang chạy hoặc chờ.';
     }
     return null;
@@ -80,7 +82,9 @@ class SessionCleanupService {
     if (archived) {
       final reason = bulk
           ? protection(key, current)
-          : current.isRunning || current.isWaiting
+          : current.liveOnTerminal == true ||
+                current.isRunning ||
+                current.isWaiting
           ? 'Phiên đang chạy hoặc chờ.'
           : null;
       if (reason != null) throw StateError(reason);
@@ -121,7 +125,8 @@ class SessionCleanupService {
           ref.read(allBackendLanesProvider(key.serverId)).lanes[lane.key] ??
           current;
       if (archived &&
-          (fresh.isRunning ||
+          (fresh.liveOnTerminal == true ||
+              fresh.isRunning ||
               fresh.isWaiting ||
               (bulk && protection(key, fresh) != null))) {
         throw StateError('Phiên vừa hoạt động; đã bỏ qua.');

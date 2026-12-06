@@ -39,6 +39,7 @@ void main() {
   var active = false;
   var failList = false;
   var paging = false;
+  var archivePaging = false;
   Completer<void>? pageGate;
   Completer<void>? pageStarted;
   var becameActive = false;
@@ -67,6 +68,7 @@ void main() {
     active = false;
     failList = false;
     paging = false;
+    archivePaging = false;
     pageGate = null;
     pageStarted = null;
     becameActive = false;
@@ -98,13 +100,28 @@ void main() {
             },
           };
         } else if (paging) {
+          final archived =
+              archivePaging && request.uri.queryParameters['archived'] == '1';
           if (request.uri.queryParameters['before'] == null) {
-            request.response.headers.set('X-RC-Next-Cursor', 'page-two');
-            result = [row(0, backend)];
+            request.response.headers.set(
+              'X-RC-Next-Cursor',
+              archived ? 'archived-two' : 'page-two',
+            );
+            result = [
+              {
+                ...row(archived ? 2 : 0, backend),
+                if (archivePaging) 'archived': archived,
+              },
+            ];
           } else {
             pageStarted?.complete();
             await pageGate?.future;
-            result = [row(1, backend)];
+            result = [
+              {
+                ...row(archived ? 3 : 1, backend),
+                if (archivePaging) 'archived': archived,
+              },
+            ];
           }
         } else {
           result = [for (var i = 0; i < 300; i++) row(i, backend)];
@@ -230,6 +247,15 @@ void main() {
     expect(lists, {'claude': 1, 'antigravity': 1});
     await container.read(lanesControllerProvider('server').notifier).refresh();
     expect(lists, {'claude': 2, 'antigravity': 2});
+    final silent = container
+        .read(lanesControllerProvider('server').notifier)
+        .refresh(silent: true);
+    expect(
+      container.read(lanesControllerProvider('server')).isLoading,
+      isFalse,
+    );
+    await silent;
+    expect(lists, {'claude': 3, 'antigravity': 3});
     failList = true;
     await container.read(lanesControllerProvider('server').notifier).refresh();
     expect(
@@ -279,6 +305,17 @@ void main() {
       expect(await claude.sessions(''), hasLength(2));
       expect(queries.last['before'], 'page-two');
       expect(lists['claude'], 2);
+      claude.beginRefresh(preservePages: true);
+      final retained = await claude.sessions('');
+      expect(
+        retained.map((session) => session.id),
+        containsAll([first.single.id, second.single.id]),
+      );
+      expect(claude.hasMore, isFalse);
+      expect(lists['claude'], 3);
+      claude.beginRefresh();
+      expect(await claude.sessions(''), hasLength(1));
+      expect(claude.hasMore, isTrue);
       final created = await claude.createForAccount(
         '/project/0',
         account: 'account1',
@@ -316,6 +353,42 @@ void main() {
     );
     expect(command, contains('--auth-config-dir'));
     expect(command, contains('account with spaces'));
+  });
+
+  test('silent refresh retains ordinary and archived pages with independent cursors', () async {
+    paging = true;
+    archivePaging = true;
+    final client = BridgeSessionClient(
+      wire,
+      AgentBackendId.claude,
+      BridgeBackendInfo.fromJson({
+        'id': 'claude',
+        'installed': true,
+        'capabilities': {'sessions': true, 'archive': true},
+      }),
+    );
+    expect(await client.sessions(''), hasLength(2));
+    expect(lists['claude'], 2);
+    expect((await client.loadMore()).single.archivedAt, isNull);
+    expect(queries.last['before'], 'page-two');
+    client.beginRefresh(preservePages: true);
+    expect(await client.sessions(''), hasLength(3));
+    expect(lists['claude'], 5);
+    expect(client.hasMore, isTrue);
+    final archived = (await client.loadMore()).single;
+    expect(queries.last['archived'], '1');
+    expect(queries.last['before'], 'archived-two');
+    expect(archived.archivedAt, isNotNull);
+    expect((archived as AccountSession).source.archived, isTrue);
+    expect(client.hasMore, isFalse);
+    client.beginRefresh(preservePages: true);
+    final retained = await client.sessions('');
+    expect(retained, hasLength(4));
+    expect(retained.where((row) => row.archivedAt != null), hasLength(2));
+    expect(client.hasMore, isFalse);
+    client.beginRefresh();
+    expect(await client.sessions(''), hasLength(2));
+    expect(client.hasMore, isTrue);
   });
 
   test('concurrent load-more shares one request and stale pages cannot replace a refreshed snapshot', () async {

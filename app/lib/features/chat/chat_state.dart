@@ -21,6 +21,9 @@ class ChatState {
     this.connected = false,
     this.synchronizing = false,
     this.resumeBlocked = false,
+    this.liveOnTerminal = false,
+    this.liveKind,
+    this.waitingFor,
     this.requestNotice,
     this.stopping = false,
     this.error,
@@ -69,6 +72,9 @@ class ChatState {
   final bool connected;
   final bool synchronizing;
   final bool resumeBlocked;
+  final bool liveOnTerminal;
+  final String? liveKind;
+  final String? waitingFor;
   final String? requestNotice;
   bool get canReply => connected && !synchronizing;
   bool get active => connected && !synchronizing && busy;
@@ -147,6 +153,10 @@ class ChatState {
     bool? connected,
     bool? synchronizing,
     bool? resumeBlocked,
+    bool? liveOnTerminal,
+    String? liveKind,
+    String? waitingFor,
+    bool clearWaitingFor = false,
     String? requestNotice,
     bool? stopping,
     String? error,
@@ -178,6 +188,9 @@ class ChatState {
     connected: connected ?? this.connected,
     synchronizing: synchronizing ?? this.synchronizing,
     resumeBlocked: resumeBlocked ?? this.resumeBlocked,
+    liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
+    liveKind: liveKind ?? this.liveKind,
+    waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     requestNotice: requestNotice ?? this.requestNotice,
     stopping: stopping ?? this.stopping,
     error: clearError ? null : error ?? this.error,

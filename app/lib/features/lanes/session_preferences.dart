@@ -46,6 +46,7 @@ bool isCompletedSession(
       lane.origin == null ||
       lane.sessionState == null ||
       flags.pinned ||
+      lane.liveOnTerminal == true ||
       lane.isWaiting ||
       lane.isRunning ||
       completedAfter == null) {

@@ -50,7 +50,7 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |
 |---|---|---|
 | GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"promptCapabilities"?:{"image":bool,...},"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"imageInput":bool,"imageInputReason"?:str,"archive":bool,"diskCleanup"?:bool,"permissionMode":str?}}]}` |
-| GET | `/sessions?backend=&limit=&before=&directory=&account=&archived=1` | `[{"id","backend","title","directory","createdAt","updatedAt","archived":bool,"status":"idle|busy|error|active","model"?,"account"?,"accountLabel"?,"nativeId"?,"origin"?:"app|terminal|desktop|background","state"?:"running|waiting|stopped|finished|idle"}]`; mặc định chỉ phiên chưa lưu trữ, `archived=1` chỉ phiên đã lưu trữ; `X-RC-Next-Cursor` khi còn trang (kể cả trang lọc rỗng) |
+| GET | `/sessions?backend=&limit=&before=&directory=&account=&archived=1` | `[{"id","backend","title","directory","createdAt","updatedAt","archived":bool,"status":"idle|busy|error|active","model"?,"account"?,"accountLabel"?,"nativeId"?,"origin"?:"app|terminal|desktop|background","state"?:"running|waiting|stopped|finished|idle","liveOnTerminal"?:bool,"liveKind"?:str,"waitingFor"?:str}]`; mặc định chỉ phiên chưa lưu trữ, `archived=1` chỉ phiên đã lưu trữ; `X-RC-Next-Cursor` khi còn trang (kể cả trang lọc rỗng) |
 | PATCH | `/sessions/{id}` | `{"archived":true|false}` → session; metadata SQLite, không sửa transcript; 409 nếu lưu trữ phiên đang chạy/chờ |
 | GET | `/sessions/disk?olderThanHours=24&limit=100&before=&account=` | `{"items":[{"id","sessionId","account","kind","bytes","protectedReason","title"}],"sessions":[{"sessionId","diskBytes","incomplete"}],"nextCursor","jobsTruncated","freeBytes"}` |
 | POST | `/sessions/disk/delete` | `{"items":[previewId],"protectedSessionIds":[wireSessionId],"confirm":"delete-permanently"}` → `{"results":[{"id","deleted","freedBytes","error"}],"deletedCount","freedBytes","freeBytesBefore","freeBytesAfter"}` |
@@ -595,6 +595,84 @@ tả. Phân bố `entrypoint` 45 cli / 10 desktop / 7 sdk-cli / 1 thiếu là th
 đầu vào của task, không phải kết quả chạy mới và không thể thay cho phân bố
 `origin` sau khi đối chiếu `sessions`/`prompts`. Không suy đoán nội dung/nguồn
 của sáu phiên này và không truy cập checkout khác.
+
+### Trạng thái chính thức và tự làm mới (task 048, 2026-12-06)
+
+- Mỗi config Claude đã phát hiện ở 037 có index metadata riêng cho `sessions/`
+  và `jobs/`. Cache tên file theo inode/mtime thư mục; kiểm tra signature
+  inode/mtime/size/ctime của từng file để vẫn nhận cập nhật ghi tại chỗ. Số lần
+  đọc JSON trạng thái phụ thuộc số phiên sống/job, không phụ thuộc 10.000 transcript.
+  PID được kiểm tra lại ở mỗi snapshot bằng `kill(pid, 0)` và `ps -o lstart= -p`;
+  `LC_ALL=C` cố định định dạng. So sánh `procStart` ở độ chính xác một giây của
+  `lstart`, nhận epoch giây/millisecond, RFC 3339 hoặc chuỗi lstart. PID chết,
+  PID tái sử dụng, metadata hỏng hoặc thiếu thời điểm khởi động đều không là live.
+- Khi sổ `sessions/` đọc được, heuristic mtime/argv của 037 bị vô hiệu cho các
+  phiên không có bản ghi sống. Live `busy` → `status:active,state:running`, live
+  `idle` → `status:idle,state:idle`; cả hai có `liveOnTerminal:true` và `liveKind`
+  nếu CLI cung cấp. Phiên mới chưa có transcript vẫn hiện từ `cwd`/ID của sổ sống,
+  với tiêu đề mặc định Claude Code; không cần đọc hội thoại để phát hiện phiên đó.
+  Tiến trình do bridge sở hữu bị loại khỏi sổ terminal; runtime/quyền của bridge
+  tiếp tục là nguồn trạng thái cho lượt app. Chỉ khi thư mục thiếu/không đọc được
+  mới giữ phương án dự phòng mtime và hint `/proc` của CLI cũ.
+- Job chỉ được ghép khi có `sessionId` UUID rõ ràng hoặc `linkScanPath` trỏ tới
+  transcript UUID bên trong cùng config canonical. Không liên kết theo cwd, tiêu
+  đề hay suy đoán nội dung. Chỉ chiếu các field `state,detail,needs,tempo` cùng
+  hai định danh liên kết; không giải mã/lưu các giá trị output hay tokens. Nếu có
+  nhiều job cho một session, dùng file cập nhật gần nhất. `blocked` hoặc `needs`
+  thành `waiting`; `done/stopped` thành `finished/stopped` khi không có lượt live
+  busy/runtime busy mới hơn đang chạy. `waitingFor` lấy needs/detail, che URL mọi
+  scheme, chuỗi giống token, bearer/key/secret rồi giới hạn 200 ký tự. Không thêm
+  thẻ duyệt giả: yêu cầu của job cần xử lý tại CLI nơi nó đang chạy.
+- Antigravity lấy bổ sung trạng thái bằng cùng binary/env credential đang dùng:
+  `agy conversations list --limit 0`, stdin đóng, timeout 3 giây, cache 3 giây.
+  Chỉ chạy khi probe chung đã xác nhận `loggedIn:true`; unknown/false không gọi
+  lệnh list để tránh chờ OAuth. Lệnh chạy trước khóa chung của bridge, có khóa
+  riêng chống chạy trùng; GET session dùng cache và cập nhật nền ngoài khóa.
+  Parser xác nhận đủ năm cột ID/STATUS/SIZE/MODIFIED/TITLE và UUID đúng cột,
+  không tìm từ active/idle trong tiêu đề. Active → running/live; idle, timeout,
+  lỗi hoặc định dạng lạ giữ phân loại từ nguồn sẵn có. Không gửi prompt/model.
+  Phiên native từng được app tiếp quản mà đang live đọc lịch sử ACP mới thay vì
+  chỉ dùng snapshot cũ trong SQLite.
+- App dùng timer 15 giây khi tab Chat đang hiển thị và app foreground. Timer dừng
+  ở tab khác, khi offstage hoặc app xuống nền; cache Future 037 dùng chung một
+  request `/sessions`/backend cho mỗi tập thường/lưu trữ (045), bridge cũ chỉ một
+  tập. Vòng tiếp theo chỉ lên lịch sau khi request
+  xong; lỗi tăng khoảng chờ 30/60/120 giây và thành công quay về 15 giây. Refresh
+  nền giữ snapshot, vị trí cuộn, các trang đã tải thêm và cursor; không bật thanh
+  loading và không tải lịch sử từng phiên bridge để dựng danh sách.
+- Dòng live ghi “Đang chạy ở terminal”; phiên live idle có thêm “Đang nghỉ” và
+  không cộng vào số đang chạy. Chat có banner “Phiên đang chạy ở terminal — chỉ
+  xem”, poll lịch sử/trạng thái mỗi 4 giây trong cùng điều kiện hiển thị và
+  foreground, dừng ngay khi hết live/rời màn. Cơ chế merge lịch sử/phân trang hiện
+  có giữ các tin cũ và vị trí cuộn. Gửi vào phiên live, kể cả idle, vẫn qua
+  `confirmActive`; bridge kiểm tra lại trước nhận prompt. Không suy phiên live
+  đang dùng tool là phiên cần phục hồi lượt quyền bị gián đoạn.
+- Running/waiting/stopped/finished/idle có biểu tượng và nhãn riêng; waiting có
+  waitingFor nếu có. Bộ đếm chỉ cộng running và waiting vào từng nhóm tương ứng.
+  Live idle vẫn giữ ở danh sách chính; ngưỡng nhóm “Đã xong” và nhãn dự án của 045
+  còn hiệu lực. Refresh giữ cả hai cursor thường/lưu trữ và các trang đã tải.
+  Mọi phiên live, kể cả idle hoặc có job done, đều bị chặn khỏi lưu trữ/dọn dẹp
+  ở app và bridge; trước xoá kiểm tra lại tín hiệu sống, giữ các lớp bảo vệ 045.
+  Trường mới vắng mặt giữ hành vi server cũ, client cũ tiếp tục đọc status cũ.
+- Mọi nguồn trạng thái mới chỉ mở read-only từ config canonical đã biết, đi từng
+  thành phần qua directory fd và `O_NOFOLLOW`, kiểm tra regular file và giới hạn
+  kích thước. Bỏ qua symlink, file lỗi và metadata không hợp lệ. Không mở `*.key`,
+  không truy cập giá trị peerToken/messagingSocketPath, không log output CLI,
+  hội thoại hay nội dung job; không ghi/xóa trong sổ sessions/jobs của Claude.
+
+Kiểm thử 048 dùng config giả trong worktree, PID `sleep` thật và lstart thật,
+PID đã thoát/PID sai thời điểm, job có/không có liên kết, redaction/truncation,
+guard cấm mở `.key`, symlink thoát config, agy giả và timeout/chưa đăng nhập.
+Kiểm thử widget dùng thời gian giả để xác nhận lifecycle/tab, chống chồng request,
+backoff, banner/poll 4 giây, xác nhận gửi, nhãn và bộ đếm. Bài 10.000 transcript/4
+config của 037 vẫn qua ngưỡng (đo khi chạy song song test Dart: cold 1,207 s,
+warm 0,755 s, restart/SQLite 0,757 s; 800 metadata).
+
+**Giới hạn xác minh dữ liệu thật:** chỉ được truy cập file trong worktree 048 theo
+prompt và AGENTS.md. Không có snapshot `~/.claude/sessions`, jobs hay bảng agy thật
+trong worktree, nên không đọc HOME thật/Keychain, không chạy CLI có thể đọc các
+đường dẫn đó và không báo phân bố trạng thái Mac/PID Claude thật như kết quả đã
+đo. Cần lượt nghiệm thu có quyền đọc đúng các nguồn đó để bổ sung số liệu thực.
 
 ### Trạng thái đăng nhập và phục hồi auth (task 034, 2026-12-05)
 

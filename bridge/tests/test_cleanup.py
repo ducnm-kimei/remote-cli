@@ -169,6 +169,30 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(result["deletedCount"], 0)
         self.assertTrue((job / "tmp" / "image.png").exists())
 
+    def test_official_live_session_blocks_archive_and_rechecks_deletion_even_when_idle(self):
+        job = self.job()
+        (job / "state.json").write_text(json.dumps({"state": "done", "sessionId": self.sid}))
+        self.age(job / "state.json")
+        self.bridge.archive(self.scoped, {"archived": True})
+        registry = self.config / "sessions"
+        registry.mkdir()
+        started = rc.process_started(os.getpid())
+        self.assertIsNotNone(started)
+        for status in ("busy", "idle"):
+            with self.subTest(status=status):
+                preview = self.item("jobsTmp")
+                (registry / (str(os.getpid()) + ".json")).write_text(json.dumps({
+                    "sessionId": self.sid, "pid": os.getpid(), "procStart": started,
+                    "status": status, "kind": "interactive", "cwd": str(self.work)}))
+                with self.assertRaises(rc.ApiError) as error:
+                    self.bridge.archive(self.scoped, {"archived": True})
+                self.assertEqual(error.exception.code, "session_busy")
+                self.assertIn("đang chạy", self.item("jobsTmp")["protectedReason"])
+                result = self.delete([preview])
+                self.assertEqual(result["deletedCount"], 0)
+                self.assertEqual(result["results"][0]["error"]["code"], "session_protected")
+                self.assertTrue((job / "tmp" / "image.png").exists())
+
     def test_symlinks_traversal_and_partial_batch(self):
         job = self.job()
         child = self.artifact("projects/fixture/" + self.sid + "/subagents/result", 42)

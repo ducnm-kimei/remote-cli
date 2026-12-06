@@ -205,7 +205,7 @@ class FakeLanesController extends LanesController {
   void emit(LaneState next) => state = next;
 
   @override
-  Future<void> refresh() async => refreshCalls++;
+  Future<void> refresh({bool silent = false}) async => refreshCalls++;
 
   @override
   Future<OpencodeSession> createLane(

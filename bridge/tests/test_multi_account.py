@@ -257,6 +257,9 @@ class MultiAccountTest(unittest.TestCase):
         self.assertFalse((self.configs[0] / "remote-cli").exists())
 
     def test_10000_transcripts_http_budget_and_durable_sqlite_cache(self):
+        # The official registry must not add work proportional to transcript count.
+        for config in self.configs:
+            (config / "sessions").mkdir()
         for i in range(10000):
             self.transcript(self.configs[i % 4], str(uuid.UUID(int=i + 1)), age=i + 600,
                             size=5 * 1024 * 1024 if i % 197 == 0 else 8192 if i % 3 == 0 else 0)

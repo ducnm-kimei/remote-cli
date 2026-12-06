@@ -126,6 +126,11 @@ class BridgeSession {
       status = BridgeSessionStatus.values.byName(json['status'] as String),
       origin = SessionOrigin.parse(json['origin']),
       state = AgentSessionState.parse(json['state']),
+      liveOnTerminal = json['liveOnTerminal'] is bool
+          ? json['liveOnTerminal'] as bool
+          : null,
+      liveKind = json['liveKind'] as String?,
+      waitingFor = json['waitingFor'] as String?,
       account = json['account'] as String?,
       accountLabel = json['accountLabel'] as String?,
       needsRecovery = json['needsRecovery'] == true,
@@ -141,6 +146,9 @@ class BridgeSession {
   final BridgeSessionStatus status;
   final SessionOrigin? origin;
   final AgentSessionState? state;
+  final bool? liveOnTerminal;
+  final String? liveKind;
+  final String? waitingFor;
   final String? model;
   final String? account;
   final String? accountLabel;

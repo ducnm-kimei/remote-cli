@@ -116,6 +116,8 @@ void main() {
     for (final value in [
       old.copyWith(status: LaneStatus.busy),
       old.copyWith(terminalActive: true),
+      old.copyWith(liveOnTerminal: true),
+      old.copyWith(liveOnTerminal: true, sessionState: AgentSessionState.idle),
       old.copyWith(sessionState: AgentSessionState.waiting),
       old.copyWith(pendingPermission: 1),
     ]) {
