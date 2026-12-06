@@ -234,6 +234,7 @@ void main() {
     expect(restarted.opencode.replies, isEmpty);
     expect(restarted.state(oc).requests, isEmpty);
     expect(restarted.state(oc).progressEntries, isEmpty);
+    expect(restarted.state(oc).progressAnchors, isEmpty);
   });
 
   test('all backends with colliding raw request IDs remain isolated', () async {

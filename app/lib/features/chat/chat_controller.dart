@@ -375,7 +375,15 @@ class ChatController extends Notifier<ChatState> {
               '',
         );
       }
-      final updated = apply(state, event);
+      final automation = ref.read(sessionAutomationProvider(key));
+      final automaticRequest =
+          event.type == 'permission.asked' &&
+          const {
+            AutoPermissionStatus.reserved,
+            AutoPermissionStatus.approved,
+          }.contains(automation.attempts[event.properties['id']]?.status);
+      // Hidden automatic requests have no transcript row or scroll revision.
+      final updated = automaticRequest ? state : apply(state, event);
       state =
           event.type.startsWith('permission.') ||
               event.type.startsWith('question.')
@@ -1079,6 +1087,9 @@ class ChatController extends Notifier<ChatState> {
   );
 
   Future<void> reload() async {
+    // Progress listens to chat; invalidate the dependent view through the
+    // container without making chat depend on its own progress provider.
+    ref.container.invalidate(autoApprovalProgressProvider(key));
     final pending = _refreshing;
     if (pending != null) await pending.done;
     await refresh();
