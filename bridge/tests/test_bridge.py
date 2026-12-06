@@ -372,12 +372,28 @@ class HistoryTest(unittest.TestCase):
 
     def test_restart_command_identity_is_strict(self):
         script = "/home/user/.local/share/remote-cli/bridge/rc_bridge.py"
-        self.assertTrue(rc.is_bridge_command("python3 " + script + " --port 4097", script, 4097))
-        self.assertTrue(rc.is_bridge_command("/usr/bin/python3.9 " + script, script, 4097))
+        for interpreter in ("python3", "python3.9", "/usr/bin/python3", "python", "Python",
+                            "/opt/custom/bin/python", "/opt/custom/bin/python3.13",
+                            "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/"
+                            "Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"):
+            for options, port in ((" --port 4097", 4097), ("", 4097), (" --port 14097", 14097)):
+                with self.subTest(interpreter=interpreter, options=options):
+                    self.assertTrue(rc.is_bridge_command(interpreter + " " + script + options, script, port))
         for command in ("python3 other.py --port 4097", "sh -c 'python3 " + script + " --port 4097'",
                         "python3 " + script + " --port 4096", "python3 -c 'print(1)' " + script,
-                        "node " + script + " --port 4097", "python3 " + script + " --self-test"):
-            self.assertFalse(rc.is_bridge_command(command, script, 4097))
+                        "node " + script + " --port 4097", "python3 " + script + " --self-test",
+                        "vim " + script, "python3 " + script + " --port 4097 --verbose",
+                        "python3 " + script + " --port 4097 --port 4097",
+                        "python3 " + script + " --port=4097", "python3 " + script + ".old --port 4097",
+                        "python3 ./rc_bridge.py --port 4097", "python3 rc_bridge.py --port 4097",
+                        "python3.9-config " + script, "PythonHelper " + script,
+                        "python2 " + script, "python3 '" + script, "python3", ""):
+            with self.subTest(command=command):
+                self.assertFalse(rc.is_bridge_command(command, script, 4097))
+        self.assertFalse(rc.is_bridge_command("python3 rc_bridge.py", "rc_bridge.py", 4097))
+        self.assertFalse(rc.is_bridge_command("python3 " + script, script, 14097))
+        spaced = "/home/user/bridge folder/rc_bridge.py"
+        self.assertTrue(rc.is_bridge_command('"/opt/Python Tools/Python" "' + spaced + '" --port 4097', spaced, 4097))
 
     def test_fixture_contains_no_personal_paths_or_credentials(self):
         paths = list((ROOT / "bridge/tests/fixtures").glob("*.jsonl")) + list((ROOT / "bridge/tests/fixtures").glob("*.json"))
@@ -395,9 +411,34 @@ class HistoryTest(unittest.TestCase):
             kill.assert_not_called()
             valid = "python3 " + str(Path(rc.__file__).absolute()) + " --port 4097"
             probe.side_effect = [subprocess.CompletedProcess([], 0, valid, ""),
+                                 subprocess.CompletedProcess([], 0, "/usr/bin/python3\n", ""),
                                  subprocess.CompletedProcess([], 0, "python3 other.py", "")]
             self.assertEqual(rc.manage_listener(4097, True), 73)
             kill.assert_not_called()
+
+    def test_restart_requires_python_executable_as_well_as_strict_argv(self):
+        valid = "Python " + str(Path(rc.__file__).absolute()) + " --port 4097"
+        for executable, exit_code in (("vim", 0), ("sh", 0), ("", 0), ("Python", 1)):
+            with self.subTest(executable=executable, exit_code=exit_code):
+                with mock.patch.object(rc, "listener_pids", return_value=[123]), mock.patch.object(rc.subprocess, "run") as probe, mock.patch.object(rc.os, "kill") as kill:
+                    probe.side_effect = [subprocess.CompletedProcess([], 0, valid, ""),
+                                         subprocess.CompletedProcess([], exit_code, executable, "")]
+                    self.assertEqual(rc.manage_listener(4097, True), 73)
+                    kill.assert_not_called()
+
+    def test_check_and_stop_accept_macos_python_and_recheck_before_signalling(self):
+        executable = "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+        valid = executable + " " + str(Path(rc.__file__).absolute()) + " --port 4097"
+        def inspect(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, valid if command[-1] == "command=" else executable, "")
+        with mock.patch.object(rc, "listener_pids", return_value=[123]), mock.patch.object(rc.subprocess, "run", side_effect=inspect) as probe, mock.patch.object(rc.os, "kill") as kill:
+            self.assertEqual(rc.manage_listener(4097, False), 0)
+            kill.assert_not_called()
+            probe.reset_mock()
+            kill.side_effect = [None, ProcessLookupError()]
+            self.assertEqual(rc.manage_listener(4097, True), 0)
+            self.assertEqual(probe.call_count, 4)
+            self.assertEqual(kill.call_args_list, [mock.call(123, rc.signal.SIGTERM), mock.call(123, 0)])
 
 
 if __name__ == "__main__":
