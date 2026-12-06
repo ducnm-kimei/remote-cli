@@ -69,7 +69,11 @@ class ArchiveWire extends RcBridgeClient {
       final id = path.split('/').last;
       patches.add(id);
       rows[id]!['archived'] = body!['archived'];
-      rows[id]!['restoredAt'] = '2026-12-06T10:08:00Z';
+      if (body['archived'] == true) {
+        rows[id]!['archivedBy'] = 'manual';
+      } else {
+        rows[id]!['restoredAt'] = '2026-12-06T10:08:00Z';
+      }
       return rows[id];
     }
     if (path == '/sessions') {
@@ -219,6 +223,84 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     await Future<void>.delayed(Duration.zero);
     expect(wire.patches, ['auto', 'auto']);
+  });
+
+  test('manual archive stays pinned through PATCH, SSE and refresh', () async {
+    final wire = ArchiveWire();
+    wire.rows['manual']!['archived'] = false;
+    wire.rows['manual']!['archivedBy'] = 'auto';
+    final client = archiveClient(wire);
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        laneClientProvider('mac').overrideWithValue(
+          MultiAgentClient(
+            opencode: null,
+            backends: {AgentBackendId.claude: client},
+            bridge: wire,
+          ),
+        ),
+        staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, _) => _DormantTimer(),
+        ),
+      ],
+    );
+    addTearDown(() async {
+      container.dispose();
+      await wire.close();
+    });
+    await container.read(sessionPreferencesProvider.notifier).setFlags((
+      serverId: 'mac',
+      sessionId: 'claude:manual',
+    ), pinned: true);
+    final lanes = container.read(lanesControllerProvider('mac').notifier);
+    await Future<void>.delayed(Duration.zero);
+    await lanes.refresh();
+    await lanes.archiveLane(
+      container.read(lanesControllerProvider('mac')).lanes['claude:manual']!,
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(wire.patches, ['manual']);
+    expect(
+      container
+          .read(lanesControllerProvider('mac'))
+          .lanes['claude:manual']!
+          .archivedBy,
+      'manual',
+    );
+    wire.stream.add(
+      BridgeEvent.fromJson({
+        'id': 'manual-update',
+        'type': 'session.updated',
+        'backend': 'claude',
+        'sessionId': 'manual',
+        'at': '2026-12-06T10:09:00Z',
+        'data': {...wire.rows['manual']!, 'updatedAt': '2026-12-06T10:09:00Z'},
+      }),
+    );
+    await Future<void>.delayed(Duration.zero);
+    await lanes.refresh();
+    await Future<void>.delayed(Duration.zero);
+    expect(wire.patches, ['manual']);
+    expect(
+      container
+          .read(lanesControllerProvider('mac'))
+          .lanes['claude:manual']!
+          .remoteArchived,
+      true,
+    );
+    await lanes.archiveLane(
+      container.read(lanesControllerProvider('mac')).lanes['claude:manual']!,
+      restore: true,
+    );
+    expect(wire.patches, ['manual', 'manual']);
+    expect(
+      container
+          .read(lanesControllerProvider('mac'))
+          .lanes['claude:manual']!
+          .remoteArchived,
+      false,
+    );
   });
 
   testWidgets(
