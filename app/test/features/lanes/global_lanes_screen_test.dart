@@ -576,7 +576,7 @@ void main() {
     'rename and archive use PATCH; unsupported archive is hidden locally',
     (tester) async {
       await show(tester, location: '/chat?serverId=mac');
-      await openActions(tester, 'mac/question');
+      await openActions(tester, 'mac/idle');
       await tester.tap(find.text('Đổi tên'));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -589,14 +589,14 @@ void main() {
       expect(find.text('Tên mới'), findsOneWidget);
 
       mac.archiveSupported = false;
-      await openActions(tester, 'mac/question');
+      await openActions(tester, 'mac/idle');
       await tester.tap(find.text('Lưu trữ'));
       await tester.pumpAndSettle();
       expect(mac.updates, hasLength(1));
       expect(
         container.read(sessionPreferencesProvider).requireValue.flags((
           serverId: 'mac',
-          sessionId: 'question',
+          sessionId: 'idle',
         )).archived,
         isTrue,
       );
@@ -650,8 +650,10 @@ void main() {
       await openActions(tester, 'mac/running');
       await tester.tap(find.text('Lưu trữ'));
       await tester.pumpAndSettle();
-      expect(mac.updates.single.archivedAt, isNotNull);
+      expect(mac.updates, isEmpty);
 
+      await tester.tap(find.byTooltip('Đóng thông báo'));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('edit-sessions')));
       await tester.pumpAndSettle();
       for (final id in ['mac/question', 'mac/idle']) {
@@ -668,12 +670,14 @@ void main() {
             .read(visibleLanesProvider('mac'))
             .lanes['question']!
             .archivedAt,
-        isNotNull,
+        isNull,
       );
       expect(
         container.read(visibleLanesProvider('mac')).lanes['idle']!.archivedAt,
         isNotNull,
       );
+      await tester.tap(find.byTooltip('Đóng thông báo'));
+      await tester.pumpAndSettle();
     },
   );
 

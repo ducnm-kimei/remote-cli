@@ -31,7 +31,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MAX_RECORD = 4 * 1024 * 1024
 MAX_IMAGE_COUNT = 5
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -770,7 +770,15 @@ class ClaudeTurnMetadata:
                           reason in (None, "end_turn", "stop_sequence") else "idle")
 
 
+def real_user_title(text):
+    return isinstance(text, str) and bool(text.strip()) and not text.lstrip().startswith((
+        "<local-command-caveat>", "<command-name>", "<command-message>", "<command-args>",
+        "<local-command-stdout>", "[Request interrupted"))
+
+
 class ClaudeFiles:
+    METADATA_VERSION = 3
+
     def __init__(self, projects, db=None):
         self.projects = Path(projects)
         self.cache = {}
@@ -825,7 +833,8 @@ class ClaudeFiles:
                                   (key, *signature)).fetchone()
             if row:
                 value = json.loads(row[0])
-                if "origin" in value and "state" in value:
+                if (value.get("metadataVersion") == self.METADATA_VERSION and
+                        "origin" in value and "state" in value):
                     self.cache[key] = (signature, value)
                     return dict(value)
         directory, title, created, model = "", "", None, None
@@ -847,11 +856,11 @@ class ClaudeFiles:
                     directory = directory or row.get("cwd", "")
                     created = created or row.get("timestamp")
                     entrypoint = row.get("entrypoint") or entrypoint
-                    if row.get("type") in ("summary", "custom-title"):
-                        title = row.get("customTitle") or row.get("summary") or title
-                    elif row.get("type") == "user" and not title:
-                        title = next((p.get("text", "")[:120] for p in content_of(row)
-                                      if p.get("type") == "text"), "")
+                    if row.get("type") == "custom-title":
+                        title = row.get("customTitle") or title
+                    elif index == 0 and row.get("type") == "user" and not title and not row.get("isMeta"):
+                        title = next((p.get("text", "").strip()[:120] for p in content_of(row)
+                                      if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
                     message = row.get("message")
                     if isinstance(message, dict):
@@ -860,10 +869,27 @@ class ClaudeFiles:
                     pass
         if not (tail or head).endswith(b"\n"):
             turn.state = "idle"  # An incomplete final record may still be streaming.
-        session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code",
+        if not title and info.st_size > len(head):
+            # A long slash-command preamble can push the first real request out
+            # of the head window. Stream only until that request, once per cache
+            # version; ordinary lists retain their 32 KiB head/tail budget.
+            for row in json_rows(path):
+                if not row.get("isSidechain") and not row.get("parent_tool_use_id"):
+                    directory = directory or row.get("cwd", "")
+                    created = created or row.get("timestamp")
+                    entrypoint = entrypoint or row.get("entrypoint")
+                if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain") or
+                        row.get("parent_tool_use_id")):
+                    continue
+                title = next((part.get("text", "").strip()[:120] for part in content_of(row)
+                              if part.get("type") == "text" and real_user_title(part.get("text"))), "")
+                if title:
+                    break
+        session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code · " + (Path(directory).name or "/"),
                    "directory": directory, "createdAt": created or timestamp(info.st_mtime),
                    "updatedAt": timestamp(info.st_mtime), "status": "idle",
-                   "origin": session_origin(entrypoint), "state": turn.state}
+                    "origin": session_origin(entrypoint), "state": turn.state,
+                    "metadataVersion": self.METADATA_VERSION}
         if model:
             session["model"] = model
         self.cache[key] = (signature, dict(session))
@@ -1470,6 +1496,128 @@ class AntigravityAdapter:
             return list(reversed([json.loads(row[0]) for row in rows]))
 
 
+def safe_artifact(root, relative):
+    """Resolve known relative names without accepting any symlink component."""
+    root, relative = Path(root), Path(relative)
+    if relative.is_absolute() or ".." in relative.parts or root.is_symlink():
+        raise ApiError(409, "unsafe_path", "Đường dẫn không an toàn.")
+    if root.exists() and root.stat().st_uid != os.getuid():
+        raise ApiError(409, "unsafe_path", "Thư mục không thuộc tài khoản hiện tại.")
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ApiError(409, "unsafe_path", "Không dọn liên kết tượng trưng.")
+    if os.path.commonpath((str(root.resolve()), str(current.resolve()))) != str(root.resolve()):
+        raise ApiError(409, "unsafe_path", "Đường dẫn vượt khỏi tài khoản.")
+    return current
+
+
+def artifact_bytes(path, budget=None):
+    """Stat only; bound large artifact scans independently of transcript pagination."""
+    budget = [20000] if budget is None else budget
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ApiError(409, "scan_limit", "Tạo phẩm quá lớn để kiểm tra an toàn trong một lượt.")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 0
+    if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+        raise ApiError(409, "unsafe_path", "Tạo phẩm không thuộc tài khoản hoặc là liên kết.")
+    if stat.S_ISREG(info.st_mode):
+        return info.st_size
+    if not stat.S_ISDIR(info.st_mode):
+        raise ApiError(409, "unsafe_path", "Loại tạo phẩm không hỗ trợ.")
+    with os.scandir(path) as entries:
+        return sum(artifact_bytes(Path(entry.path), budget) for entry in entries)
+
+
+def remove_artifact(root, relative):
+    """Use dirfd + O_NOFOLLOW throughout; never follow a swapped directory link."""
+    safe_artifact(root, relative)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(str(root), flags)
+    def remove_at(fd, name):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if info.st_uid != os.getuid() or stat.S_ISLNK(info.st_mode):
+            raise ApiError(409, "unsafe_path", "Tạo phẩm đã thay đổi; hãy xem trước lại.")
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, flags, dir_fd=fd)
+            try:
+                with os.scandir(child) as entries:
+                    for entry in entries:
+                        remove_at(child, entry.name)
+            finally:
+                os.close(child)
+            os.rmdir(name, dir_fd=fd)
+        elif stat.S_ISREG(info.st_mode):
+            os.unlink(name, dir_fd=fd)
+        else:
+            raise ApiError(409, "unsafe_path", "Loại tạo phẩm không hỗ trợ.")
+    try:
+        parts = Path(relative).parts
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        remove_at(parent, parts[-1])
+    finally:
+        os.close(parent)
+
+
+def artifact_newest(path, budget=None):
+    budget = [20000] if budget is None else budget
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ApiError(409, "scan_limit", "Không kiểm tra hết được tạo phẩm.")
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+        raise ApiError(409, "unsafe_path", "Tạo phẩm không an toàn.")
+    newest = info.st_mtime
+    if stat.S_ISDIR(info.st_mode):
+        with os.scandir(path) as entries:
+            for entry in entries:
+                newest = max(newest, artifact_newest(Path(entry.path), budget))
+    return newest
+
+
+def claude_open_files():
+    """A failed process inspection must block deletion, never assume idle."""
+    if sys.platform == "darwin":
+        try:
+            # Inspect this user's open files, including CLI builds whose process
+            # name is a version number or node. Output is never logged/returned.
+            result = subprocess.run(["lsof", "-nP", "-Fpn", "-a", "-u", str(os.getuid())],
+                                    capture_output=True, text=True, timeout=5)
+            if result.returncode not in (0, 1) or (result.returncode == 1 and result.stderr):
+                return None
+            return {line[1:] for line in result.stdout.splitlines() if line.startswith("n/")}
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    found = set()
+    try:
+        with os.scandir("/proc") as processes:
+            for process in processes:
+                if not process.name.isdigit() or process.stat().st_uid != os.getuid():
+                    continue
+                try:
+                    args = (Path(process.path) / "cmdline").read_bytes()[:8192].split(b"\0")
+                    if not any(b"claude" in Path(os.fsdecode(arg)).name.encode() for arg in args[:2]):
+                        continue
+                    with os.scandir(Path(process.path) / "fd") as descriptors:
+                        for descriptor in descriptors:
+                            try:
+                                found.add(os.readlink(descriptor.path))
+                            except FileNotFoundError:
+                                pass
+                except FileNotFoundError:
+                    pass
+        return found
+    except OSError:
+        return None
+
+
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -1499,6 +1647,7 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS claude_metadata (path TEXT PRIMARY KEY, mtime INTEGER,
                     size INTEGER, directory TEXT, value TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS claude_metadata_directory ON claude_metadata(directory);
+                CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
             """)
             self.db.commit()
         self.legacy_projects = projects is not None
@@ -1542,6 +1691,8 @@ class Bridge:
         self.bus = EventBus()
         self.agy = AntigravityAdapter(self, agy_binary, agy_env)
         self.runtimes = {}
+        self.disk_previews = {}
+        self.disk_cache = {}
         self.terminal_ids, self.terminal_at = set(), 0
         self.pending = {}
         self.always = set()
@@ -1651,6 +1802,9 @@ class Bridge:
             if isinstance(default.get("loggedIn"), bool):
                 backend["loggedIn"] = default["loggedIn"]
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)]}
+            for item in result["backends"]:
+                item.setdefault("capabilities", {}).update(archive=True)
+            backend["capabilities"]["diskCleanup"] = True
             if not check_auth:
                 # SSH login flows perform their own background check. Health
                 # must not depend on a cold auth probe taking twenty seconds.
@@ -1660,8 +1814,8 @@ class Bridge:
             self.auth_signature = signature
             return self.info_cache
 
-    def sessions(self, backend=None, limit=200, before=None, directory=None, account=None):
-        return self.session_page(backend, limit, before, directory, account)[0]
+    def sessions(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
+        return self.session_page(backend, limit, before, directory, account, archived)[0]
 
     def classify_session(self, session, app_owned=False, waiting=False):
         if app_owned:
@@ -1681,7 +1835,7 @@ class Bridge:
             self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
 
-    def session_page(self, backend=None, limit=200, before=None, directory=None, account=None):
+    def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
         if backend not in (None, "claude", "antigravity"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         if not isinstance(limit, int) or not 1 <= limit <= 1000:
@@ -1755,7 +1909,7 @@ class Bridge:
                     if stored["updatedAt"] < sessions[sid]["updatedAt"] or "state" not in stored:
                         stored["state"] = sessions[sid].get("state", "idle")
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
-                    if stored["title"] in ("Claude Code", "Antigravity"):
+                    if stored["title"] in ("Claude Code", "Antigravity") or not real_user_title(stored["title"]):
                         stored["title"] = sessions[sid]["title"]
                     stored["status"] = sessions[sid]["status"]
                 if stored["backend"] == "claude" and sid not in self.runtimes:
@@ -1769,6 +1923,9 @@ class Bridge:
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids)
             result = []
+            flags = dict(self.db.execute("SELECT id,archived FROM session_flags"))
+            for sid, value in sessions.items():
+                value["archived"] = bool(flags.get(sid, 0))
             for aid in list(self.accounts) + ["antigravity"]:
                 rows = sorted((row for row in sessions.values()
                                if row.get("account", "antigravity") == aid
@@ -1781,13 +1938,13 @@ class Bridge:
                     more = True
                 if page:
                     cursors[aid] = [page[-1]["updatedAt"], page[-1]["id"]]
-                    result.extend(page)
+                    result.extend(row for row in page if archived is None or row["archived"] == archived)
                 if aid in boundaries and len(page) < limit:
                     cursors[aid] = boundaries[aid]
             cursor = base64.urlsafe_b64encode(encode(cursors).encode()).decode() if more else None
             return sorted(result, key=lambda item: (item["updatedAt"], item["id"]), reverse=True), cursor
 
-    def session(self, sid):
+    def session(self, sid, check_recovery=True):
         sid = self.session_id(sid)
         self.check_open()
         self.update_terminal_ids()
@@ -1801,6 +1958,8 @@ class Bridge:
                 if session and (session["updatedAt"] < value["updatedAt"] or "state" not in session):
                     session["state"] = value.get("state", "idle")
                 session = dict(value, **session) if session else value
+                if not real_user_title(session["title"]):
+                    session["title"] = value["title"]
                 session["status"] = native[0]["status"]
                 if value["nativeId"] in self.terminal_ids:
                     session["status"] = "active"
@@ -1815,7 +1974,7 @@ class Bridge:
             session["status"] = self.runtimes[sid].status
         elif stored and session["backend"] == "claude" and session["nativeId"] not in self.terminal_ids:
             session["status"] = "idle"
-        if session["backend"] == "claude" and session["status"] != "busy":
+        if check_recovery and session["backend"] == "claude" and session["status"] != "busy":
             native = self.native_session(sid, self.account_for(session))
             session["needsRecovery"] = bool(session.get("needsRecovery") or
                 (native and self.file_accounts[self.account_for(session)].orphaned_tools(native[1])))
@@ -1823,7 +1982,258 @@ class Bridge:
         app_owned = stored is not None or self.db.execute(
             "SELECT 1 FROM prompts WHERE session IN (?,?) LIMIT 1", (sid, legacy_id)).fetchone() is not None
         waiting = any(value["request"]["sessionId"] == sid for value in self.pending.values())
+        flag = self.db.execute("SELECT archived FROM session_flags WHERE id=?", (sid,)).fetchone()
+        session["archived"] = bool(flag and flag[0])
         return self.classify_session(session, app_owned, waiting)
+
+    def archive(self, sid, body):
+        if type(body.get("archived")) is not bool:
+            raise ApiError(400, "invalid_request", "Cần cờ archived đúng hoặc sai.")
+        with self.lock:
+            session = self.session(sid, check_recovery=False)
+            if body["archived"] and (session["state"] in ("running", "waiting") or
+                                     session["status"] in ("busy", "active")):
+                raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ; không thể lưu trữ.")
+            self.db.execute("INSERT OR REPLACE INTO session_flags VALUES (?,?)",
+                            (session["id"], int(body["archived"])))
+            self.db.commit()
+            session["archived"] = body["archived"]
+            self.bus.emit("session.updated", session["id"], session, session["backend"])
+            return session
+
+    def disk_page(self, hours=24, limit=100, before=None, account=None):
+        if not isinstance(hours, (int, float)) or not 0 <= hours <= 876000:
+            raise ApiError(400, "invalid_age", "Ngưỡng thời gian không hợp lệ.")
+        with self.lock:
+            # Consume one native page, including archived sessions, without walking
+            # artifact trees for the remaining thousands of transcripts.
+            rows, cursor = self.session_page("claude", limit, before, account=account, archived=None)
+            sessions = {row["id"]: row for row in rows}
+            opened = claude_open_files()
+            items, totals, jobs_truncated = [], [], False
+            expires = time.monotonic() + 600
+            self.disk_previews = {key: value for key, value in self.disk_previews.items() if value[0] > time.monotonic()}
+            for sid, session in sessions.items():
+                aid = self.account_for(session)
+                root = Path(self.accounts[aid]["configDir"])
+                native = self.native_session(sid, aid)
+                if not native:
+                    continue
+                path = native[1]
+                protected = self.disk_protection(session, hours, opened, [path])
+                children = path.parent / path.stem
+                groups = [("transcript", [path]), ("sessionChildren", [
+                    child for child in (children / "subagents", children / "tool-results") if child.exists()])]
+                support = [root / "file-history" / path.stem, root / "session-env" / path.stem]
+                # Only exact ID-based todo names; never use user-supplied globs.
+                todo_dir = root / "todos"
+                if todo_dir.is_dir() and not todo_dir.is_symlink():
+                    with os.scandir(todo_dir) as entries:
+                        support.extend(Path(entry.path) for entry in entries if entry.name == path.stem + ".json" or
+                                       re.fullmatch(re.escape(path.stem) + r"-agent-[\w-]+\.json", entry.name))
+                total, incomplete = 0, False
+                for kind, paths in groups + [("support", support)]:
+                    try:
+                        size = sum(self.disk_size(root, target) for target in paths)
+                        total += size
+                        if kind == "sessionChildren":
+                            # Unknown companion files count toward usage but are never deleted.
+                            total += max(0, self.disk_size(root, children) - size)
+                        if size and kind != "support":
+                            reason = protected
+                            if kind == "transcript" and not session["archived"]:
+                                reason = reason or "Cần lưu trữ phiên trước khi xoá transcript."
+                            self.disk_item(items, expires, aid, sid, kind, paths, size, reason, title=session["title"])
+                    except (OSError, ApiError, ValueError):
+                        incomplete = True
+                totals.append({"sessionId": sid, "diskBytes": total, "incomplete": incomplete})
+            # Jobs are separate from projects and may outlive their transcript.
+            # Include only jobs with an exact session link in bounded state metadata.
+            for aid in ([account] if account else self.accounts):
+                root = Path(self.accounts[aid]["configDir"])
+                jobs = safe_artifact(root, "jobs")
+                if not jobs.is_dir():
+                    continue
+                with os.scandir(jobs) as entries:
+                    job_entries = sorted((entry for entry in entries if entry.is_dir(follow_symlinks=False)),
+                                         key=lambda entry: entry.name)
+                jobs_truncated = jobs_truncated or len(job_entries) > 1000
+                for entry in job_entries[:1000]:
+                    job = Path(entry.path)
+                    state = self.job_state(root, job)
+                    native_id = (state.get("sessionId") or state.get("session_id") or
+                                 state.get("sessionID") or state.get("claudeSessionId"))
+                    if not isinstance(native_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native_id):
+                        if not before:
+                            try:
+                                size = self.disk_size(root, job / "tmp")
+                                if size:
+                                    unknown = "unlinked-job:" + hashlib.sha256(str(job).encode()).hexdigest()[:16]
+                                    self.disk_item(items, expires, aid, unknown, "jobsTmp", [job / "tmp"], size,
+                                                   "Chưa xác định được phiên của job; giữ lại để bảo vệ dữ liệu.", job,
+                                                   "Job chưa liên kết được với phiên")
+                            except (OSError, ApiError, ValueError):
+                                pass
+                        continue
+                    sid = native_id if self.legacy_projects else aid + ":" + native_id
+                    session = sessions.get(sid)
+                    if session is None:
+                        continue  # This session belongs to another disk page.
+                    target = job / "tmp"
+                    try:
+                        size = self.disk_size(root, target)
+                        if not size:
+                            continue
+                        reason = self.disk_protection(session, hours, opened, [job])
+                        if not self.job_finished(root, job):
+                            reason = reason or "Job đang chạy hoặc vừa hoạt động trong 2 phút."
+                        self.disk_item(items, expires, aid, sid, "jobsTmp", [target], size, reason, job, session["title"])
+                        next(row for row in totals if row["sessionId"] == sid)["diskBytes"] += size
+                    except (OSError, ApiError, ValueError):
+                        continue
+            return {"items": sorted(items, key=lambda item: item["bytes"], reverse=True),
+                    "sessions": totals, "nextCursor": cursor, "jobsTruncated": jobs_truncated,
+                    "freeBytes": shutil.disk_usage(self.state).free}
+
+    def disk_size(self, root, path):
+        relative = path.relative_to(root)
+        path = safe_artifact(root, relative)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return 0
+        key = str(path)
+        signature = (info.st_ino, info.st_mtime_ns, info.st_size)
+        cached = self.disk_cache.get(key)
+        if cached and cached[:2] == (signature, int(time.monotonic() // 30)):
+            return cached[2]
+        size = artifact_bytes(path)
+        if len(self.disk_cache) > 5000:
+            self.disk_cache.clear()
+        self.disk_cache[key] = (signature, int(time.monotonic() // 30), size)
+        return size
+
+    def disk_item(self, items, expires, aid, sid, kind, paths, size, reason, job=None, title=None):
+        token = uuid.uuid4().hex
+        root = Path(self.accounts[aid]["configDir"])
+        relatives = [str(path.relative_to(root)) for path in paths]
+        signatures = [(path.lstat().st_ino, path.lstat().st_mtime_ns) for path in paths if path.exists()]
+        self.disk_previews[token] = (expires, aid, sid, kind, relatives, signatures,
+                                     str(job.relative_to(root)) if job else None, size, time.time())
+        while len(self.disk_previews) > 10000:
+            self.disk_previews.pop(next(iter(self.disk_previews)))
+        items.append({"id": token, "sessionId": sid, "account": aid, "kind": kind,
+                      "bytes": size, "protectedReason": reason, "title": title})
+
+    def disk_protection(self, session, hours, opened, paths):
+        if session["state"] in ("running", "waiting") or session["status"] in ("busy", "active"):
+            return "Phiên đang chạy hoặc chờ."
+        if session["state"] not in ("finished", "stopped"):
+            return "Chưa xác định phiên đã xong hoặc dừng."
+        try:
+            updated = datetime.datetime.fromisoformat(session["updatedAt"].replace("Z", "+00:00")).timestamp()
+        except (ValueError, TypeError):
+            return "Chưa rõ thời gian hoạt động."
+        if time.time() - updated < hours * 3600:
+            return "Phiên chưa đủ cũ."
+        if opened is None:
+            return "Không kiểm tra được tệp đang mở; chưa thể xoá."
+        if any(name == str(path) or name.startswith(str(path) + "/") for name in opened for path in paths):
+            return "Claude đang mở tạo phẩm của phiên."
+        return None
+
+    def job_state(self, root, job):
+        try:
+            path = safe_artifact(root, (job / "state.json").relative_to(root))
+            if path.stat().st_size > 65536:
+                return {}
+            with path.open() as stream:
+                value = json.load(stream)
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError, ApiError):
+            return {}
+
+    def job_finished(self, root, job):
+        state = self.job_state(root, job)
+        try:
+            newest = max((job / "state.json").stat().st_mtime, job.stat().st_mtime,
+                         artifact_newest(safe_artifact(root, (job / "tmp").relative_to(root))))
+            return (state.get("status", state.get("state")) in
+                    ("completed", "finished", "stopped", "failed", "cancelled", "done") and
+                    time.time() - newest >= 120)
+        except (OSError, ApiError):
+            return False
+
+    def delete_disk(self, body):
+        tokens = body.get("items")
+        protected = body.get("protectedSessionIds", [])
+        if (body.get("confirm") != "delete-permanently" or not isinstance(tokens, list) or
+                not 1 <= len(tokens) <= 500 or not all(isinstance(token, str) for token in tokens) or
+                not isinstance(protected, list) or not all(isinstance(sid, str) for sid in protected)):
+            raise ApiError(400, "invalid_request", "Cần xác nhận xoá vĩnh viễn từng mục đã xem trước.")
+        results, freed = [], 0
+        with self.lock:
+            before = shutil.disk_usage(self.state).free
+            for token in dict.fromkeys(tokens):
+                remaining, measured, error = None, 0, None
+                paths = []
+                try:
+                    preview = self.disk_previews.pop(token, None)
+                    if not preview or preview[0] < time.monotonic():
+                        raise ApiError(409, "preview_expired", "Xem trước đã hết hạn; hãy quét lại.")
+                    _, aid, sid, kind, relatives, signatures, job, expected_bytes, preview_at = preview
+                    session = self.session(sid, check_recovery=False)
+                    root = Path(self.accounts[aid]["configDir"])
+                    paths = [safe_artifact(root, relative) for relative in relatives]
+                    native = self.native_session(sid, aid)
+                    checks = paths + ([native[1], native[1].parent / native[1].stem] if native else [])
+                    opened = claude_open_files()
+                    reason = self.disk_protection(session, 0, opened, checks)
+                    if sid in protected:
+                        reason = "Phiên được ghim, đang mở hoặc còn tin chưa gửi."
+                    if reason:
+                        raise ApiError(409, "session_protected", reason)
+                    if kind == "transcript" and not session["archived"]:
+                        raise ApiError(409, "archive_required", "Phải lưu trữ trước khi xoá transcript.")
+                    if job and not self.job_finished(root, safe_artifact(root, job)):
+                        raise ApiError(409, "job_running", "Job chưa kết thúc hoặc vừa hoạt động.")
+                    if signatures != [(path.lstat().st_ino, path.lstat().st_mtime_ns) for path in paths]:
+                        raise ApiError(409, "artifact_changed", "Tạo phẩm đã thay đổi; hãy xem trước lại.")
+                    current_bytes = sum(artifact_bytes(path) for path in paths)
+                    if (current_bytes != expected_bytes or
+                            any(artifact_newest(path) > preview_at for path in paths)):
+                        raise ApiError(409, "artifact_changed", "Tạo phẩm đã thay đổi; hãy xem trước lại.")
+                    measured = current_bytes
+                    for relative in relatives:
+                        remove_artifact(root, relative)
+                    if kind == "transcript":
+                        self.db.execute("DELETE FROM claude_metadata WHERE path=?", (str(paths[0]),))
+                        self.file_accounts[aid].cache.pop(str(paths[0]), None)
+                        self.file_accounts[aid].paths.pop(paths[0].stem, None)
+                        # The explicit transcript selection also removes the bridge's
+                        # durable copy; other sessions and their metadata stay intact.
+                        for table, column in (("messages", "session"), ("prompts", "session"),
+                                              ("auth_rejections", "session"), ("sessions", "id")):
+                            self.db.execute("DELETE FROM " + table + " WHERE " + column + "=?", (sid,))
+                        self.db.commit()
+                        self.bus.emit("session.deleted", sid, {"id": sid}, "claude")
+                except ApiError as failure:
+                    error = {"code": failure.code, "message": failure.message}
+                except Exception:
+                    error = {"code": "delete_failed", "message": "Không xoá được mục này; hãy quét lại."}
+                finally:
+                    if measured:
+                        try:
+                            remaining = sum(artifact_bytes(path) for path in paths)
+                        except (OSError, ApiError):
+                            remaining = measured
+                    actual = max(0, measured - (remaining or 0))
+                    freed += actual
+                    results.append({"id": token, "deleted": error is None, "freedBytes": actual, "error": error})
+            self.disk_cache.clear()
+            return {"results": results, "deletedCount": sum(row["deleted"] for row in results),
+                    "freedBytes": freed, "freeBytesBefore": before,
+                    "freeBytesAfter": shutil.disk_usage(self.state).free}
 
     def create(self, body):
         backend = body.get("backend")
@@ -2894,6 +3304,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.dispatch()
 
+    def do_PATCH(self):
+        self.dispatch()
+
     def send_error(self, code, message=None, explain=None):
         self.respond(code, {"error": {"code": "http_error", "message": "Yêu cầu HTTP không hợp lệ."}})
 
@@ -2951,9 +3364,17 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–1000.")
                     result, cursor = bridge.session_page(query.get("backend", [None])[0], limit,
                         query.get("before", [None])[0], query.get("directory", [None])[0],
-                        query.get("account", [None])[0])
+                        query.get("account", [None])[0], archived=query.get("archived") == ["1"])
                     self.respond(200, result, {"X-RC-Next-Cursor": cursor} if cursor else {})
                     return
+                elif path == ["sessions", "disk"]:
+                    try:
+                        hours = float(query.get("olderThanHours", ["24"])[0])
+                        limit = int(query.get("limit", ["100"])[0])
+                    except ValueError:
+                        raise ApiError(400, "invalid_request", "Ngưỡng hoặc phân trang không hợp lệ.")
+                    result = bridge.disk_page(hours, limit, query.get("before", [None])[0],
+                                              query.get("account", [None])[0])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "messages":
                     try:
                         limit = int(query.get("limit", ["100"])[0])
@@ -2970,9 +3391,15 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, result)
+            elif self.command == "PATCH":
+                if len(path) != 2 or path[0] != "sessions":
+                    raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
+                self.respond(200, bridge.archive(path[1], self.body()))
             else:
                 if path == ["sessions"]:
                     self.respond(201, bridge.create(self.body()))
+                elif path == ["sessions", "disk", "delete"]:
+                    self.respond(200, bridge.delete_disk(self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "prompt":
                     self.respond(202, bridge.prompt(path[1], self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "interrupt":

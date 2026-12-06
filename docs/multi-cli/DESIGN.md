@@ -49,8 +49,11 @@ App ──SSH tunnel──► opencode serve :4096        (giữ nguyên: v1/v2 
 Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |
 |---|---|---|
-| GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"promptCapabilities"?:{"image":bool,...},"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"imageInput":bool,"imageInputReason"?:str,"permissionMode":str?}}]}` |
-| GET | `/sessions?backend=&limit=&before=&directory=&account=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error|active","model"?,"account"?,"accountLabel"?,"nativeId"?,"origin"?:"app|terminal|desktop|background","state"?:"running|waiting|stopped|finished|idle"}]`; `X-RC-Next-Cursor` khi còn trang |
+| GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"promptCapabilities"?:{"image":bool,...},"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"imageInput":bool,"imageInputReason"?:str,"archive":bool,"diskCleanup"?:bool,"permissionMode":str?}}]}` |
+| GET | `/sessions?backend=&limit=&before=&directory=&account=&archived=1` | `[{"id","backend","title","directory","createdAt","updatedAt","archived":bool,"status":"idle|busy|error|active","model"?,"account"?,"accountLabel"?,"nativeId"?,"origin"?:"app|terminal|desktop|background","state"?:"running|waiting|stopped|finished|idle"}]`; mặc định chỉ phiên chưa lưu trữ, `archived=1` chỉ phiên đã lưu trữ; `X-RC-Next-Cursor` khi còn trang (kể cả trang lọc rỗng) |
+| PATCH | `/sessions/{id}` | `{"archived":true|false}` → session; metadata SQLite, không sửa transcript; 409 nếu lưu trữ phiên đang chạy/chờ |
+| GET | `/sessions/disk?olderThanHours=24&limit=100&before=&account=` | `{"items":[{"id","sessionId","account","kind","bytes","protectedReason","title"}],"sessions":[{"sessionId","diskBytes","incomplete"}],"nextCursor","jobsTruncated","freeBytes"}` |
+| POST | `/sessions/disk/delete` | `{"items":[previewId],"protectedSessionIds":[wireSessionId],"confirm":"delete-permanently"}` → `{"results":[{"id","deleted","freedBytes","error"}],"deletedCount","freedBytes","freeBytesBefore","freeBytesAfter"}` |
 | POST | `/sessions` | `{"backend","directory","model"?,"title"?,"account"?}` → session |
 | GET | `/sessions/{id}/messages?limit=&before=` | lịch sử chuẩn hoá: `[{"id","role":"user|assistant","createdAt","parts":[{"id","type":"text|reasoning|tool","text"?,"tool"?,"input"?,"output"?,"status"?}]}]` |
 | POST | `/sessions/{id}/prompt` | `{"id","text","attachments"?:[{"path","mime","name"}],"model"?,"confirmActive"?}` — `id` idempotent (gửi lại cùng id không tạo tin trùng); text rỗng được phép khi có ảnh |
@@ -441,7 +444,81 @@ Nghiệm thu tại worktree 037 ngày 2026-12-06: `scripts/verify.sh` xanh (Dart
 test qua, 1 skip; Python 70 test, 2 skip). `flutter build ios --simulator --debug`
 thành công, Xcode build 13,7 giây, kết quả `app/build/ios/iphonesimulator/Runner.app`.
 
+### Dọn dẹp và giải phóng dung lượng (task 045, 2026-12-06)
+
+- Bridge **1.2.0** công bố `capabilities.archive:true` cho Claude/Antigravity và
+  `diskCleanup:true` cho Claude. Bảng `session_flags` dùng ID đã namespace tài khoản;
+  lưu trữ không thêm phiên terminal vào bảng phiên do app sở hữu, không làm đổi
+  `origin`, mtime hoặc bytes transcript. SSE `session.updated` đồng bộ cờ giữa
+  các thiết bị. App đọc cả hai danh sách (cursor độc lập), dùng cờ server làm
+  nguồn sự thật; bridge cũ tiếp tục dùng cờ cục bộ. `Đã lưu trữ` xem/mở/khôi phục
+  được cho cả ba CLI. Không tự di chuyển cờ lưu trữ cũ trên thiết bị lên server.
+- Extractor metadata có `metadataVersion:3`. Cache SQLite thiếu/sai phiên bản
+  hoặc thiếu `origin/state` được tính lại. Tiêu đề bỏ các user record `isMeta`,
+  sidechain và các tiền tố `<local-command-caveat>`, `<command-name>`,
+  `<command-message>`, `<command-args>`, `<local-command-stdout>`,
+  `[Request interrupted`; dùng yêu cầu thật đầu tiên, hoặc
+  `Claude Code · <basename cwd>`. Giữ `custom-title` do người dùng đặt. Nếu preamble
+  dài hơn cửa sổ đầu 16 KiB, stream record có giới hạn kích thước đến yêu cầu thật
+  đầu tiên rồi cache; phân loại lượt cuối vẫn chỉ dùng cửa sổ đầu/cuối 16 KiB.
+- Trong Chat: `Sửa → Dọn dẹp`; khi lọc một server có nút trực tiếp. Màn lane/server
+  và `Sửa server` cũng có nút. Lọc mọi server/một server, CLI, quá 1/3/7 ngày
+  (mặc định 24 giờ). Xem trước số phiên trên **các trang đã tải**, có nút tải thêm;
+  chỉ phiên finished/stopped hoặc opencode idle/error có thời gian rõ ràng.
+  Loại phiên running/waiting/busy/active, ghim, đang mở trong app, outbox chưa gửi
+  hoặc chưa đọc được. Kiểm tra lại trước mỗi PATCH; opencode còn tải lại trạng thái
+  và yêu cầu quyền/câu hỏi. Server opencode cũ bị bỏ qua có giải thích. Kết quả
+  giữ danh sách thao tác thành công để **Hoàn tác**; lỗi không dừng cả lô.
+- Thay đổi quy tắc 042: finished/stopped không phải app, quá **24 giờ** vào nhóm
+  `Đã xong · N`; app chỉ sau 7 ngày. Phiên tương tác trong 7 ngày vẫn ở danh sách
+  chính. Cài đặt riêng từng server trong Dọn dẹp: 6 giờ/24 giờ/3 ngày/7 ngày/không
+  bao giờ. Đây chỉ là cách gom danh sách, không lưu trữ hay xoá tự động. Nhãn dự
+  án lấy từ directory của session; `/.worktrees/<id>` trả tên trước `.worktrees`,
+  thư mục thường trả basename, `/` giữ `/`.
+- `Giải phóng dung lượng` tách biệt lưu trữ. Quét một trang session/lần (100 mặc
+  định; tối đa 1000); tái sử dụng metadata đã có để bảo vệ trạng thái. Kích thước
+  chỉ `lstat/scandir`, không đọc nội dung tạo phẩm. `diskBytes` cộng transcript,
+  thư mục cùng UUID, `file-history/<UUID>`, `session-env/<UUID>`, todo đúng UUID và
+  `jobs/<job-id>/tmp` có liên kết UUID chính xác trong state metadata (tối đa 64 KiB).
+  Cache kích thước 30 giây theo inode/mtime/size; trước xoá luôn đo lại không cache.
+- UI nhóm theo dung lượng giảm dần: tạo phẩm `jobs/*/tmp`,
+  `subagents/tool-results`, transcript của phiên đã lưu trữ. Hiện số phiên, tổng
+  byte, từng mục nhận diện bằng tiêu đề/ID và lý do khoá. Mặc định chỉ chọn tạo
+  phẩm đủ điều kiện; transcript phải được lưu trữ và chọn rõ ràng. Xác nhận có
+  số mục, dung lượng và **không thể hoàn tác**. Bổ sung đặc tả về xoá có kiểm soát
+  được ưu tiên so với dòng ngoài phạm vi xoá transcript trong đặc tả ban đầu.
+  Không xoá file-history/session-env/todos hay worktree của agent; chỉ tính dung
+  lượng, vì chưa có đủ bằng chứng đây là dữ liệu tái sinh an toàn.
+- Phạm vi xoá được tạo từ metadata đúng config tài khoản 037, không nhận đường
+  dẫn từ client; token xem trước hết hạn sau 10 phút và mất khi restart. Từ chối
+  `..`, symlink (kể cả thành phần trung gian), tài khoản/chủ sở hữu khác, inode/
+  mtime/bytes đã đổi. Xoá qua directory fd với `O_NOFOLLOW`, từng file/từng thư mục
+  chính xác; không dùng shell hoặc glob xoá. Kiểm tra trạng thái/quyền ngay trước
+  xoá, file transcript/thư mục con đang được mở bởi CLI, ghim/outbox/phiên mở từ
+  client. macOS dùng `lsof` của đúng UID (bao gồm process tên node/version), Linux
+  kiểm tra fd của Claude thuộc UID; không kiểm tra được thì khoá thao tác.
+- Job chỉ xoá khi state đã completed/finished/stopped/failed/cancelled/done và
+  state/thư mục/tệp con không mới trong 2 phút. Job chưa liên kết session vẫn
+  hiện kích thước nhưng bị khoá. Mỗi trang quét tối đa 1000 job/account,
+  `jobsTruncated:true` báo danh sách chưa đầy đủ; cây tạo phẩm quá 20.000 entry bị
+  từ chối. Chưa đo/xoá tạo phẩm opencode/Antigravity vì chưa có ánh xạ rẻ, chắc chắn.
+- Mỗi kết quả gồm số mục thành công, byte file thực tế mất đi (đo trước/sau), lỗi
+  từng token không có đường dẫn/tên tệp; đo riêng ổ trống trước/sau bằng
+  `shutil.disk_usage` ngay trên server (không cần thêm SSH `df`). Dung lượng ổ trống
+  có thể khác tổng byte file do filesystem và tiến trình khác. Lưu trữ giữ nguyên
+  hội thoại; xoá thật đúng các mục đã xác nhận là không thể hoàn tác. Không log
+  tiêu đề/nội dung/đường dẫn của mục. Không bật tự lưu trữ hoặc tự xoá nền; hai tuỳ
+  chọn nhắc ổ đĩa/tự lưu trữ F chưa triển khai.
+- Phạm vi task chỉ app/bridge/test/thiết kế. `ship.sh`, `oc-archive.py --merged`,
+  `status.sh` và ghi chú merge tay trong `WORKFLOW.md` thuộc điều phối như đặc tả.
+  Dữ liệu thật ở ngoài worktree không được truy cập: chưa có phép đo mới số phiên
+  Mac theo CLI/trạng thái hoặc xác nhận trên 7 transcript thật. Các số 148 MB
+  transcript, 107 MB thư mục con, 9 MB file-history, 951 MB jobs (khoảng 1,2 GB)
+  là dữ liệu đầu vào người dùng cung cấp, **không phải kết quả thực thi task**.
+
 ### Phiên đáng quan tâm và nhóm Đã xong (task 042, 2026-12-06)
+
+Quy tắc gom và lưu trữ dưới đây là lịch sử 042; thay đổi hiện hành ở mục 045 trên.
 
 - `origin` ưu tiên **có ID trong bảng `sessions` hoặc `prompts` của bridge →
   `app`**, kể cả session terminal được app tiếp quản, sau restart và theo namespace

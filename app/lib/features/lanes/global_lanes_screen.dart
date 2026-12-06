@@ -2,13 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart'
-    show
-        Icons,
-        Dismissible,
-        DismissDirection,
-        LinearProgressIndicator,
-        ScaffoldMessenger,
-        SnackBar;
+    show Icons, Dismissible, DismissDirection, LinearProgressIndicator;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -38,6 +32,10 @@ import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
 import 'claude_accounts.dart';
 import '../../core/notify/notification_banner.dart';
+import '../../core/agents/project_label.dart';
+import '../../core/storage/cleanup_settings.dart';
+import 'cleanup_screen.dart';
+import 'session_cleanup.dart';
 
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -222,19 +220,26 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     entries.sort(compare);
     ref.watch(sessionListNowProvider);
     final now = ref.read(staleLaneClockProvider)();
+    final completedHours =
+        ref.watch(cleanupSettingsProvider).asData?.value ??
+        const <String, int>{};
+    bool folded(_SessionEntry entry) {
+      final hours = completedHours[entry.key.serverId] ?? 24;
+      return isCompletedSession(
+        entry.lane,
+        entry.flags,
+        now,
+        completedAfter: hours == 0 ? null : Duration(hours: hours),
+      );
+    }
+
     final unarchived = entries
-        .where(
-          (entry) => entry.lane.archivedAt == null && !entry.flags.archived,
-        )
+        .where((entry) => !isSessionArchived(entry.lane, entry.flags))
         .toList();
-    final active = unarchived
-        .where((entry) => !isCompletedSession(entry.lane, entry.flags, now))
-        .toList();
-    final completed = unarchived
-        .where((entry) => isCompletedSession(entry.lane, entry.flags, now))
-        .toList();
+    final active = unarchived.where((entry) => !folded(entry)).toList();
+    final completed = unarchived.where(folded).toList();
     final archived = entries
-        .where((entry) => entry.lane.archivedAt != null || entry.flags.archived)
+        .where((entry) => isSessionArchived(entry.lane, entry.flags))
         .toList();
     final visible = active;
     final staleEntries = active
@@ -270,6 +275,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ],
       ),
       children: [
+        if (_editing || selectedFilter != null)
+          CupertinoButton(
+            key: const ValueKey('cleanup-sessions'),
+            onPressed: () => openCleanup(context, serverId: selectedFilter),
+            child: const Text('Dọn dẹp'),
+          ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: CupertinoSearchTextField(
@@ -987,12 +998,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   }
 
   String _projectName(LaneState state, Lane lane) =>
-      state.projects
-          .where((project) => project.id == lane.projectId)
-          .firstOrNull
-          ?.name ??
-      lane.directory.split('/').where((part) => part.isNotEmpty).lastOrNull ??
-      lane.directory;
+      sessionProjectLabel(lane.directory);
 
   void _toggleSelection(String key) => setState(
     () => _selected.contains(key) ? _selected.remove(key) : _selected.add(key),
@@ -1101,7 +1107,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       detail:
           '${entry.server.profile.name} · ${_projectName(entry.server.state, lane)}',
       pinned: flags.pinned,
-      archived: lane.archivedAt != null || flags.archived,
+      archived: isSessionArchived(lane, flags),
       canRename: capabilities.rename,
       canSummarize: capabilities.handoff,
       canDelete: capabilities.delete,
@@ -1156,43 +1162,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   }
 
   Future<void> _archive(_SessionEntry entry) async {
-    final key = entry.key;
-    final localArchived = entry.flags.archived;
-    if (entry.lane.archivedAt != null || localArchived) {
-      try {
-        if (entry.lane.archivedAt != null) {
-          final supported = await ref.read(
-            sessionArchiveSupportProvider(key.serverId).future,
-          );
-          if (supported) {
-            await ref
-                .read(lanesControllerProvider(key.serverId).notifier)
-                .archiveLane(entry.lane, restore: true);
-          }
-        }
-        await ref
-            .read(sessionPreferencesProvider.notifier)
-            .setFlags(key, archived: false);
-      } catch (_) {
-        if (mounted) {
-          _message('Không bỏ lưu trữ được session.');
-        }
-      }
-      return;
-    }
     try {
-      final supported =
-          entry.lane.backend == AgentBackendId.opencode &&
-          await ref.read(sessionArchiveSupportProvider(key.serverId).future);
-      if (supported) {
-        await ref
-            .read(lanesControllerProvider(key.serverId).notifier)
-            .archiveLane(entry.lane);
-      } else {
-        await ref
-            .read(sessionPreferencesProvider.notifier)
-            .setFlags(key, archived: true);
-      }
+      await ref
+          .read(sessionCleanupProvider)
+          .setArchived(
+            entry.key,
+            entry.lane,
+            !isSessionArchived(entry.lane, entry.flags),
+          );
     } catch (_) {
       if (mounted) {
         _message('Không lưu trữ được session. Hãy thử lại.');
@@ -1222,16 +1199,20 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final connections = ref.read(connectionManagerProvider);
     final result = <_SessionEntry>[];
     for (final profile in profiles) {
-      final state = ref.read(visibleLanesProvider(profile.id));
+      final state = ref.read(allBackendLanesProvider(profile.id));
       for (final lane in state.lanes.values) {
-        if (_selected.contains('${profile.id}/${lane.id}')) {
+        if (_selected.contains('${profile.id}/${lane.key}')) {
           final connection =
               connections[profile.id] ?? const ServerConnection();
           result.add(
             _SessionEntry(
               _ServerLanes(profile, connection, state),
               lane,
-              const SessionFlags(),
+              ref.read(sessionPreferencesProvider).asData?.value.flags((
+                    serverId: profile.id,
+                    sessionId: lane.key,
+                  )) ??
+                  const SessionFlags(),
             ),
           );
         }
@@ -1241,10 +1222,22 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   }
 
   Future<void> _bulkArchive() async {
+    var skipped = 0;
     for (final entry in _selectedEntries) {
-      await _archive(entry);
+      try {
+        await ref
+            .read(sessionCleanupProvider)
+            .setArchived(entry.key, entry.lane, true, bulk: true);
+      } catch (_) {
+        skipped++;
+      }
     }
     if (mounted) {
+      if (skipped > 0) {
+        _message(
+          'Đã bỏ qua $skipped phiên được bảo vệ hoặc server chưa hỗ trợ lưu trữ.',
+        );
+      }
       setState(() {
         _selected.clear();
         _editing = false;
@@ -1276,8 +1269,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     }
   }
 
-  void _message(String text) =>
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  void _message(String text) => ref
+      .read(notificationBannerProvider.notifier)
+      .show(InAppNotice(title: text));
 
   Future<void> _newSession() async {
     final profiles =
@@ -1606,7 +1600,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                   _selectionRow(_directory!, selected: true, onTap: () {}),
                 for (final project in state.projects)
                   _selectionRow(
-                    project.name,
+                    sessionProjectLabel(project.worktree),
                     subtitle: project.worktree,
                     selected: _directory == project.worktree,
                     onTap: () {

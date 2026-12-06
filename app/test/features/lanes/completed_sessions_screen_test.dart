@@ -50,8 +50,8 @@ void main() {
       'server': const ServerConnection(status: ConnectionStatus.ready),
     })..clients['server'] = client;
     final lanes = [
-      lane('background-done'),
-      lane('background-stopped', state: AgentSessionState.stopped),
+      lane('background-done', days: 2),
+      lane('background-stopped', state: AgentSessionState.stopped, days: 2),
       lane('terminal-old', origin: SessionOrigin.terminal, days: 8),
       lane(
         'agy-old',

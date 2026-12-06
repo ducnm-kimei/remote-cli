@@ -50,7 +50,11 @@ void main() {
       AgentSessionState.stopped,
     ]) {
       expect(
-        isCompletedSession(lane(state: state), const SessionFlags(), now),
+        isCompletedSession(
+          lane(state: state, days: 2),
+          const SessionFlags(),
+          now,
+        ),
         isTrue,
       );
     }
@@ -107,11 +111,7 @@ void main() {
       SessionOrigin.app,
     ]) {
       expect(
-        isCompletedSession(
-          lane(origin: origin, days: 7),
-          const SessionFlags(),
-          now,
-        ),
+        isCompletedSession(lane(origin: origin), const SessionFlags(), now),
         isFalse,
       );
     }
@@ -273,7 +273,7 @@ void main() {
       isCompletedSession(
         snapshot.lanes[session.id]!,
         const SessionFlags(),
-        now,
+        now.add(const Duration(days: 2)),
       ),
       isTrue,
     );

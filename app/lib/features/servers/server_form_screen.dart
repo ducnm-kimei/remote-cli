@@ -11,6 +11,7 @@ import '../../core/agents/agent_backend_id.dart';
 import 'server_cli_settings.dart';
 import 'server_profile.dart';
 import 'server_repository.dart';
+import '../lanes/cleanup_screen.dart';
 
 class ServerFormScreen extends ConsumerStatefulWidget {
   const ServerFormScreen({super.key, this.serverId});
@@ -102,6 +103,13 @@ class _ServerFormScreenState extends ConsumerState<ServerFormScreen> {
       appBar: AppBar(
         title: Text(_isEditing ? 'Sửa server' : 'Thêm server'),
         actions: [
+          if (_original != null)
+            TextButton(
+              onPressed: _isSaving
+                  ? null
+                  : () => openCleanup(context, serverId: _original!.id),
+              child: const Text('Dọn dẹp'),
+            ),
           if (_original != null)
             TextButton(
               key: const ValueKey('server-cli-settings'),
