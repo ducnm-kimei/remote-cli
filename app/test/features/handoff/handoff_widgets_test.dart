@@ -110,6 +110,28 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('full handoff text'), findsOneWidget);
   });
+  testWidgets(
+    'successor banner separates pending source archive from successful handoff',
+    (tester) async {
+      var opened = false;
+      final pending = link.copyWith(sourceArchive: SourceArchiveStatus.failed);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LaneLinkBanner(
+              link: pending,
+              outgoing: false,
+              onOpen: () => opened = true,
+            ),
+          ),
+        ),
+      );
+      expect(find.text('← Tiếp nối từ Task'), findsOneWidget);
+      expect(find.text(pending.archiveMessage!), findsOneWidget);
+      await tester.tap(find.text('← Tiếp nối từ Task'));
+      expect(opened, true);
+    },
+  );
   testWidgets('transfer shows progress', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(home: Scaffold(body: HandoffProgress())),
