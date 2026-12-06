@@ -1233,10 +1233,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       }
     }
     if (mounted) {
-      if (skipped > 0)
+      if (skipped > 0) {
         _message(
           'Đã bỏ qua $skipped phiên được bảo vệ hoặc server chưa hỗ trợ lưu trữ.',
         );
+      }
       setState(() {
         _selected.clear();
         _editing = false;
