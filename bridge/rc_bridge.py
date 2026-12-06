@@ -2219,7 +2219,7 @@ class Bridge:
                         self.bus.emit("session.deleted", sid, {"id": sid}, "claude")
                 except ApiError as failure:
                     error = {"code": failure.code, "message": failure.message}
-                except (OSError, ValueError):
+                except Exception:
                     error = {"code": "delete_failed", "message": "Không xoá được mục này; hãy quét lại."}
                 finally:
                     if measured:

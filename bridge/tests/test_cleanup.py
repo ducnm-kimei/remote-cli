@@ -158,6 +158,17 @@ class CleanupTest(unittest.TestCase):
         os.utime(self.path, None)
         self.assertEqual(self.delete([item])["deletedCount"], 0)
 
+    def test_busy_session_cannot_delete_completed_job_artifacts(self):
+        job = self.job()
+        self.bridge.runtimes[self.scoped] = mock.Mock(status="busy")
+
+        item = self.item("jobsTmp")
+        self.assertIn("đang chạy", item["protectedReason"])
+        result = self.delete([item])
+
+        self.assertEqual(result["deletedCount"], 0)
+        self.assertTrue((job / "tmp" / "image.png").exists())
+
     def test_symlinks_traversal_and_partial_batch(self):
         job = self.job()
         child = self.artifact("projects/fixture/" + self.sid + "/subagents/result", 42)
@@ -171,7 +182,7 @@ class CleanupTest(unittest.TestCase):
         original_remove = rc.remove_artifact
         def remove(root, relative):
             if relative.startswith("jobs/"):
-                raise PermissionError("fixture failure")
+                raise RuntimeError("fixture failure")
             return original_remove(root, relative)
         with mock.patch.object(rc, "remove_artifact", side_effect=remove):
             result = self.delete(items)
