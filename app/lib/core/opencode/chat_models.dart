@@ -159,6 +159,7 @@ class MessageInfo {
     this.model,
     this.agent,
     this.error,
+    this.outcome,
     this.cost = 0,
     Map<String, dynamic> tokens = const {},
   }) : tokens = Map.unmodifiable(tokens);
@@ -171,6 +172,7 @@ class MessageInfo {
   final ChatModel? model;
   final String? agent;
   final String? error;
+  final String? outcome;
   final double cost;
   final Map<String, dynamic> tokens;
 
@@ -206,6 +208,7 @@ class MessageInfo {
       model: model['modelID'] is String ? ChatModel.fromJson(model) : null,
       agent: jsonString(json['agent']) ?? jsonString(json['mode']),
       error: opencodeError(json['error']),
+      outcome: jsonString(json['outcome']),
       cost: json['cost'] is num ? (json['cost'] as num).toDouble() : 0,
       tokens: jsonObject(json['tokens']),
     );

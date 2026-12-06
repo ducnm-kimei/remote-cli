@@ -97,7 +97,7 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(agy["capabilities"], {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                                                "stream": True, "resume": True, "permissions": True,
                                                "history": True, "permissionMode": "interactive", "imageInput": True,
-                                               "archive": True})
+                                                "archive": True, "complete": True})
         for auth, expected in (("false", False), ("unknown", None)):
             (self.work / "agy-auth").write_text(auth)
             self.refresh()

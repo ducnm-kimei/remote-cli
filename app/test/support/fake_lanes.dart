@@ -56,6 +56,14 @@ class FakeLaneClient extends OpencodeClient {
       sessionLists[directory] ?? [];
 
   @override
+  Future<MessagePage> messagePage(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+    String? before,
+  }) async => MessagePage(messages: const []);
+
+  @override
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
   }) async {

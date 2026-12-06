@@ -852,6 +852,32 @@ def process_started(pid):
         return None
 
 
+def process_start_ticks(pid):
+    """Linux field 22 identifies a process across PID reuse, even across time zones."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        raw = Path("/proc") / str(pid) / "stat"
+        value = raw.read_text()
+        # comm is parenthesized and may itself contain spaces or parentheses.
+        fields = value[value.rindex(")") + 2:].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def matches_process_start(pid, value, actual):
+    if actual is None:
+        return False
+    if type(value) is int or isinstance(value, str) and re.fullmatch(r"\d+", value):
+        ticks = process_start_ticks(pid)
+        if ticks is not None and int(value) == ticks:
+            return True
+    # Older Linux and macOS releases used epoch seconds/ms or lstart strings.
+    expected = {start_second(value), start_second(value, local=True)} - {None}
+    return any(abs(int(actual) - second) <= 2 for second in expected)
+
+
 def start_second(value, local=False):
     """Claude's timezone-free lstart is UTC; local is a legacy-format fallback."""
     try:
@@ -1003,7 +1029,7 @@ class ClaudeSignals:
     """Read-only, per-known-config metadata index, independent of transcript count."""
     SESSION_FIELDS = {"pid", "procStart", "sessionId", "status", "kind", "cwd", "entrypoint"}
     # The two link identifiers are the only metadata needed besides job state.
-    JOB_FIELDS = {"sessionId", "linkScanPath", "state", "detail", "needs", "tempo"}
+    JOB_FIELDS = {"sessionId", "linkScanPath", "state", "detail", "needs", "tempo", "inFlight"}
 
     def __init__(self, config):
         self.root = Path(config).resolve()
@@ -1084,14 +1110,13 @@ class ClaudeSignals:
                             or str(pid) != name[:-5]):
                         continue
                     value = row.get("procStart")
-                    expected = {start_second(value), start_second(value, local=True)} - {None}
                     if pid not in starts:
                         starts[pid] = (processes.get(pid, {}).get("started") if processes is not None
                                        else process_started(pid))
                     actual = starts[pid]
                     if actual is None:
                         continue
-                    if not any(abs(int(actual) - second) <= 2 for second in expected):
+                    if not matches_process_start(pid, value, actual):
                         mismatched.add(sid)
                         continue
                     item = {"status": "active" if row.get("status") == "busy" else "idle",
@@ -1171,6 +1196,7 @@ class ClaudeTurnMetadata:
         self.pending = set()
         self.state = "idle"
         self.ended = False
+        self.last_user_at = 0
 
     def consume(self, row):
         if row.get("isSidechain") or row.get("parent_tool_use_id"):
@@ -1178,7 +1204,7 @@ class ClaudeTurnMetadata:
         kind = row.get("type")
         message = row.get("message")
         message = message if isinstance(message, dict) else {}
-        reason = message.get("stop_reason") or row.get("stopReason")
+        reason = message.get("stop_reason") or row.get("stopReason") or row.get("stop_reason")
         if (row.get("isApiErrorMessage") or row.get("is_error") or row.get("error") or
                 row.get("interrupted") or kind in ("interrupt", "interrupted", "error") or
                 row.get("subtype") in ("interrupt", "interrupted") or
@@ -1188,8 +1214,8 @@ class ClaudeTurnMetadata:
             self.ended = True
             return
         if kind == "result":
-            self.state = "finished"
-            self.ended = True
+            self.state = "finished" if reason in (None, "end_turn", "stop_sequence") else "stopped"
+            self.ended = self.state == "finished"
             self.pending.clear()
             return
         if kind not in ("user", "assistant"):
@@ -1208,6 +1234,7 @@ class ClaudeTurnMetadata:
         if kind == "user":
             if not results:
                 self.pending.clear()
+                self.last_user_at = max(self.last_user_at, timestamp_seconds(row.get("timestamp")))
             for part in results:
                 self.pending.discard(part.get("tool_use_id"))
             self.state = "stopped" if self.pending or any(p.get("is_error") for p in results) else "idle"
@@ -1229,7 +1256,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 4
+    METADATA_VERSION = 5
 
     def __init__(self, projects, db=None):
         self.projects = Path(projects)
@@ -1296,7 +1323,7 @@ class ClaudeFiles:
                     self.cache[key] = (signature, value)
                     return dict(value)
         directory, title, created, model = "", "", None, None
-        entrypoint, turn = None, ClaudeTurnMetadata()
+        entrypoint, turn, last_user_at = None, ClaudeTurnMetadata(), 0
         with path.open("rb") as stream:
             head = stream.read(16384)
             tail = b""
@@ -1320,6 +1347,7 @@ class ClaudeFiles:
                         title = next((p.get("text", "").strip()[:120] for p in content_of(row)
                                       if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
+                    last_user_at = max(last_user_at, turn.last_user_at)
                     message = row.get("message")
                     if isinstance(message, dict):
                         model = message.get("model") or model
@@ -1348,6 +1376,7 @@ class ClaudeFiles:
                    "directory": directory, "createdAt": created or timestamp(info.st_mtime),
                    "updatedAt": timestamp(info.st_mtime), "status": "idle",
                      "origin": session_origin(entrypoint), "state": turn.state, "turnEnded": turn.ended,
+                     "lastUserAt": last_user_at,
                     "metadataVersion": self.METADATA_VERSION}
         if model:
             session["model"] = model
@@ -2224,7 +2253,7 @@ class Bridge:
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(session_flags)")}
             for name, kind in (("archived_by", "TEXT"), ("archived_at", "TEXT"), ("restored_at", "TEXT"),
                                ("activity_at", "REAL"), ("viewed_at", "REAL"), ("archive_activity", "REAL"),
-                               ("restore_hold", "REAL")):
+                               ("restore_hold", "REAL"), ("archive_reason", "TEXT")):
                 if name not in columns:
                     self.db.execute("ALTER TABLE session_flags ADD COLUMN " + name + " " + kind)
             self.db.execute("UPDATE session_flags SET archive_activity=? WHERE archived=1 AND archive_activity IS NULL",
@@ -2243,6 +2272,8 @@ class Bridge:
                                               Path(account["configDir"]) / "projects", self.db)
                               for aid, account in self.accounts.items()}
         self.claude_signals = {aid: ClaudeSignals(account["configDir"]) for aid, account in self.accounts.items()}
+        self.signals_lock = threading.Lock()
+        self.signals_at = 0
         self.signal_snapshots = {}
         self.default_account = next((aid for aid, account in self.accounts.items()
                                      if account["configDir"] == str((self.home / ".claude").resolve())),
@@ -2274,6 +2305,9 @@ class Bridge:
         self.bus = EventBus()
         self.agy = AntigravityAdapter(self, agy_binary, agy_env)
         self.runtimes = {}
+        self.completion_watch = {}
+        self.completion_closures = {}
+        self.opencode_watch = set()
         self.scan_condition = threading.Condition()
         self.scan_running = False
         self.scanned_at, self.scan_at = None, None
@@ -2343,6 +2377,7 @@ class Bridge:
                 return
             self.scan_running = True
         try:
+            observed_at = time.monotonic()
             processes = process_snapshot()
             with self.lock:
                 roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
@@ -2351,18 +2386,21 @@ class Bridge:
                     "SELECT session,conversation FROM agy_sessions"))
             excluded = excluded_processes(processes, roots)
             snapshots, registry, indexes = {}, dict(roots), {}
-            for aid, signals in self.claude_signals.items():
-                snapshots[aid] = signals.snapshot(excluded, processes=processes)
-                registry.update({pid: native if self.legacy_projects else aid + ":" + native
-                                 for pid, native in signals.pids.items()})
-                indexes[aid] = ClaudeFiles(self.file_accounts[aid].projects).entries()
+            with self.signals_lock:
+                for aid, signals in self.claude_signals.items():
+                    snapshots[aid] = signals.snapshot(excluded, processes=processes)
+                    registry.update({pid: native if self.legacy_projects else aid + ":" + native
+                                     for pid, native in signals.pids.items()})
+                    indexes[aid] = ClaudeFiles(self.file_accounts[aid].projects).entries()
             self.agy.conversation_statuses()
             self.agy.native = self.agy.list_native()
             live = self._process_signals(processes, excluded, indexes, registry, links)
             with self.lock:
                 self.check_open()
-                self.processes, self.process_live = processes, live
-                self.signal_snapshots = snapshots
+                if observed_at >= self.signals_at:
+                    self.processes, self.process_live = processes, live
+                    self.signal_snapshots = snapshots
+                    self.signals_at = observed_at
                 for aid, entries in indexes.items():
                     files = self.file_accounts[aid]
                     files.index = entries
@@ -2377,9 +2415,9 @@ class Bridge:
 
     def flag(self, sid):
         row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
-                              "archive_activity,restore_hold FROM session_flags WHERE id=?", (sid,)).fetchone()
+                              "archive_activity,restore_hold,archive_reason FROM session_flags WHERE id=?", (sid,)).fetchone()
         return dict(zip(("archived", "archivedBy", "archivedAt", "restoredAt", "activityAt", "viewedAt",
-                         "archiveActivity", "restoreHold"), row)) if row else {}
+                         "archiveActivity", "restoreHold", "archiveReason"), row)) if row else {}
 
     def activity_time(self, session, flag):
         modified = timestamp_seconds(session.get("updatedAt"))
@@ -2389,27 +2427,34 @@ class Bridge:
             modified = max(modified, timestamp_seconds(self.agy.status_modified.get(native)))
         return max(modified, flag.get("activityAt") or 0)
 
-    def set_archive(self, sid, archived, activity, manual=False):
+    def set_archive(self, sid, archived, activity, manual=False, reason=None):
         at = now()
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO session_flags(id) VALUES (?)", (sid,))
             if archived:
-                self.db.execute("UPDATE session_flags SET archived=1,archived_by=?,archived_at=?,archive_activity=? WHERE id=?",
-                                ("manual" if manual else "auto", at, activity, sid))
+                self.db.execute("UPDATE session_flags SET archived=1,archived_by=?,archived_at=?,archive_activity=?,archive_reason=? WHERE id=?",
+                                ("manual" if manual else "auto", at, activity, reason, sid))
             else:
                 self.db.execute("UPDATE session_flags SET archived=0,restored_at=?,restore_hold=? WHERE id=?",
                                 (at, time.time() if manual else None, sid))
 
-    def should_restore_archive(self, flag, activity):
+    def should_restore_archive(self, flag, activity, session=None):
         # Metadata changes and late CLI output must not undo an explicit archive.
         # Restore and new app prompts have their own explicit set_archive paths.
-        return bool(flag.get("archived") and flag.get("archivedBy") != "manual" and
-                    flag.get("archiveActivity") is not None and activity > flag["archiveActivity"])
+        newer = bool(flag.get("archived") and flag.get("archivedBy") != "manual" and
+                     flag.get("archiveActivity") is not None and activity > flag["archiveActivity"])
+        if not newer or flag.get("archiveReason") != "completed":
+            return newer
+        # A flushed summary/rename is still the same completed turn. A fresh
+        # prompt or observed live turn is evidence that the conversation resumed.
+        session = session or {}
+        return bool(session.get("lastUserAt", 0) > flag["archiveActivity"] or
+                    session.get("state") in ("running", "waiting"))
 
     def apply_flags(self, session, restore=True):
         flag = self.flag(session["id"])
         activity = self.activity_time(session, flag)
-        if restore and self.should_restore_archive(flag, activity) and not self.auto_archive_dry_run:
+        if restore and self.should_restore_archive(flag, activity, session) and not self.auto_archive_dry_run:
             self.set_archive(session["id"], False, activity)
             flag = self.flag(session["id"])
             session.update(archived=False)
@@ -2417,6 +2462,13 @@ class Bridge:
             self.bus.emit("session.updated", session["id"], session, session["backend"])
         session["archived"] = bool(flag.get("archived"))
         session.update({key: flag[key] for key in ("archivedBy", "archivedAt", "restoredAt") if flag.get(key)})
+        if session.get("backend") in ("claude", "antigravity"):
+            if flag.get("archivedBy") == "manual" and flag.get("archived"):
+                self.completion_watch.pop(session["id"], None)
+            elif session["id"] not in self.completion_watch:
+                if len(self.completion_watch) >= 1000:
+                    self.completion_watch.pop(next(iter(self.completion_watch)))
+                self.completion_watch[session["id"]] = None
         return session
 
     def record_activity(self, sid):
@@ -2447,6 +2499,16 @@ class Bridge:
             return True
         return (session.get("liveOnTerminal") or session.get("state") in ("running", "waiting") or
                 session.get("status") in ("busy", "active") or sid in self.process_live or
+                any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+
+    def completion_protected(self, session):
+        sid = session["id"]
+        # A resident terminal can be idle after a successful turn. Logical
+        # archive need not kill that terminal; a headless job must actually end.
+        return (session.get("state") != "finished" or session.get("status") != "idle" or
+                sid in self.process_live or
+                any(value.get("parentSessionId") in (sid, session["backend"] + ":" + sid)
+                    for value in self.process_live.values()) or
                 any(value["request"]["sessionId"] == sid for value in self.pending.values()))
 
     def auto_archive(self, indexes, apply=True):
@@ -2486,9 +2548,9 @@ class Bridge:
                 if source.get("status") in ("active", "busy") or source.get("state") in ("running", "waiting"):
                     sources[sid].update(status=source["status"], state=source["state"])
         with self.lock:
-            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt", "archiveActivity"), row[1:]))
+            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt", "archiveActivity", "archiveReason"), row[1:]))
                      for row in self.db.execute(
-                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity FROM session_flags")}
+                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity,archive_reason FROM session_flags")}
         if not apply:
             return 0
         cutoff = time.time() - self.auto_archive_minutes * 60
@@ -2497,6 +2559,8 @@ class Bridge:
             flag = flags.get(sid, {})
             latest = self.activity_time(source, flag)
             if (self.should_restore_archive(flag, latest) or
+                    flag.get("archived") and flag.get("archiveReason") == "completed" and
+                    latest > (flag.get("archiveActivity") or latest) or
                     not flag.get("archived") and self.auto_archive_minutes and latest and latest <= cutoff and
                     latest > (flag.get("restoreHold") or 0) and (flag.get("viewedAt") or 0) < cutoff):
                 candidates.append((sid, source))
@@ -2516,12 +2580,14 @@ class Bridge:
                     self.check_open()
                     flag = self.flag(sid)
                     activity = self.activity_time(source, flag)
-                    restore = self.should_restore_archive(flag, activity)
                     self.classify_session(source, sid in stored,
                                           any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+                    restore = self.should_restore_archive(flag, activity, source)
                     eligible = (not flag.get("archived") and self.auto_archive_minutes and activity and activity <= cutoff
                                 and activity > (flag.get("restoreHold") or 0) and (flag.get("viewedAt") or 0) < cutoff
                                 and not self.archive_protected(source) and getattr(self.processes, "available", True))
+                    if flag.get("archiveReason") == "completed" and flag.get("archived") and not restore:
+                        continue
                     if not restore and not eligible:
                         continue
                     if self.auto_archive_dry_run:
@@ -2619,6 +2685,7 @@ class Bridge:
         sid = self.session_id(sid)
         if not force and time.monotonic() - self.single_at.get(sid, -100) < 0.25:
             return
+        observed_at = time.monotonic()
         processes = process_snapshot()
         with self.lock:
             self.check_open()
@@ -2664,6 +2731,9 @@ class Bridge:
                 self.signal_snapshots[aid] = (available, old_live, old_jobs)
             self.process_live.pop(sid, None)
             self.process_live.update(live_processes)
+            if observed_at >= self.signals_at:
+                self.processes = processes
+                self.signals_at = observed_at
             self.single_at[sid] = time.monotonic()
 
     def native_session(self, sid, account):
@@ -2741,7 +2811,7 @@ class Bridge:
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
-                item.setdefault("capabilities", {}).update(archive=True)
+                item.setdefault("capabilities", {}).update(archive=True, complete=True)
             backend["capabilities"]["diskCleanup"] = True
             if not check_auth:
                 # SSH login flows perform their own background check. Health
@@ -2771,7 +2841,10 @@ class Bridge:
             native = session.get("nativeId", sid.split(":")[-1])
             signal_row = live.get(native)
             if signal_row:
+                ended = session.get("turnEnded") is True and session.get("state") == "finished"
                 session.update(signal_row)
+                if ended and signal_row["state"] == "idle":
+                    session["state"] = "finished"
                 if session["origin"] not in ("app", "desktop"):
                     session["origin"] = "terminal"
             elif not runtime and (session.get("turnEnded", session.get("state") in ("finished", "stopped"))):
@@ -2785,6 +2858,11 @@ class Bridge:
                     hint = safe_waiting_for(job.get("needs")) or safe_waiting_for(job.get("detail"))
                     if hint:
                         session["waitingFor"] = hint
+                elif job.get("state") in ("working", "running") or any(
+                        type(job.get("inFlight", {}).get(key)) is int and job["inFlight"][key] > 0
+                        for key in ("tasks", "queued", "drainableMonitors")
+                        if isinstance(job.get("inFlight"), dict)):
+                    session.update(state="running", status="active")
                 elif not signal_row or signal_row["state"] != "running":
                     job_state = job.get("state")
                     state = {"done": "finished", "stopped": "stopped"}.get(job_state) if isinstance(job_state, str) else None
@@ -2805,6 +2883,11 @@ class Bridge:
             session["status"] = runtime.status
             if runtime.status == "busy":
                 session["liveOnTerminal"] = False
+        if (runtime and session.get("backend") == "antigravity" and
+                getattr(runtime, "successful_completion", False) is True and runtime.turn_done.is_set()):
+            # The owned ACP server can remain listed as active until session/close.
+            # Its matching prompt response is stronger evidence about this turn.
+            session.update(status="idle", state="finished", liveOnTerminal=False)
         status = session.get("status")
         session["state"] = ("waiting" if waiting else "running" if status in ("busy", "active")
                             else "stopped" if status == "error" else session.get("state", "idle"))
@@ -2836,7 +2919,7 @@ class Bridge:
             self.missing_since.pop(sid, None)
         if row:
             value = json.loads(row[0])
-            value.update(origin="app", state=state, status=status, updatedAt=now())
+            value.update(origin="app", state=state, status=status, updatedAt=now(), turnEnded=state == "finished")
             self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
 
@@ -2861,6 +2944,8 @@ class Bridge:
         with self.lock:
             self.check_open()
             if backend == "opencode":
+                self.opencode_watch.update(sid for sid, value in self.process_live.items()
+                                           if value["backend"] == "opencode")
                 return [dict(value, id=sid, title="OpenCode", directory="", createdAt=self.scanned_at,
                              updatedAt=self.scanned_at, origin="workflow" if value["liveKind"] == "headless" else "terminal")
                         for sid, value in self.process_live.items() if value["backend"] == "opencode"], None
@@ -2966,6 +3051,8 @@ class Bridge:
     def _session(self, sid, check_recovery=True):
         self.check_open()
         if sid.startswith("ses_"):
+            if not getattr(self.processes, "available", True):
+                raise ApiError(503, "process_probe_unavailable", "Chưa xác minh được tiến trình CLI.")
             return dict(self.process_live.get(sid, {}), id=sid, backend="opencode", title="OpenCode",
                         directory="", createdAt=self.scanned_at or now(), updatedAt=self.scanned_at or now(),
                         **({} if sid in self.process_live else {"status": "idle", "state": "idle", "liveOnTerminal": False}))
@@ -2978,9 +3065,11 @@ class Bridge:
             native = self.native_session(sid, aid)
             if native:
                 value = self.scoped_session(native[0], aid)
+                last_user_at = max((session or {}).get("lastUserAt", 0), value.get("lastUserAt", 0))
                 if session and (session["updatedAt"] < value["updatedAt"] or "state" not in session):
                     session["state"] = value.get("state", "idle")
                 session = dict(value, **session) if session else value
+                session["lastUserAt"] = last_user_at
                 session["updatedAt"] = latest_timestamp(session["updatedAt"], value["updatedAt"])
                 if not real_user_title(session["title"]):
                     session["title"] = value["title"]
@@ -3024,6 +3113,11 @@ class Bridge:
     def archive(self, sid, body):
         if type(body.get("archived")) is not bool:
             raise ApiError(400, "invalid_request", "Cần cờ archived đúng hoặc sai.")
+        automatic = body.get("reason") == "completed"
+        if automatic:
+            if body["archived"] is not True or not timestamp_seconds(body.get("expectedUpdatedAt")):
+                raise ApiError(400, "invalid_request", "Cần phiên bản hoạt động khi tự lưu trữ phiên hoàn tất.")
+            return self.complete_session(sid, body.get("expectedUpdatedAt"))
         self.inspect_session(sid, force=True)
         with self.lock:
             session = self.session(sid, check_recovery=False)
@@ -3033,6 +3127,130 @@ class Bridge:
             self.apply_flags(session, restore=False)
             self.bus.emit("session.updated", session["id"], session, session["backend"])
             return session
+
+    def complete_session(self, sid, expected=None, fresh=False):
+        """Close an owned, successful turn and archive with an activity guard."""
+        if self.auto_archive_dry_run:
+            raise ApiError(409, "completion_dry_run", "Bridge đang chạy chế độ kiểm tra lưu trữ.")
+        if not fresh:
+            self.inspect_session(sid, force=True)
+            if sid.startswith("agy:"):
+                self.agy.conversation_statuses()
+        runtime = None
+        with self.lock:
+            if not getattr(self.processes, "available", True):
+                raise ApiError(503, "process_probe_unavailable", "Chưa xác minh được tiến trình CLI.")
+            session = self.session(sid, check_recovery=False)
+            sid = session["id"]
+            flag = self.flag(sid)
+            if flag.get("archived"):
+                return session
+            activity = self.activity_time(session, flag)
+            restore_hold = flag.get("restoreHold")
+            if (expected is not None and timestamp_seconds(expected) != timestamp_seconds(session["updatedAt"]) or
+                    activity <= (flag.get("restoreHold") or 0) or session.get("state") != "finished" or
+                    flag.get("restoreHold") and session.get("lastUserAt") and
+                    session["lastUserAt"] <= flag["restoreHold"] or
+                    session.get("status") != "idle"):
+                raise ApiError(409, "completion_changed", "Phiên chưa hoàn tất hoặc đã có hoạt động mới.")
+            runtime = self.runtimes.get(sid)
+            if runtime and (getattr(runtime, "successful_completion", False) is not True or
+                            runtime.stopping or not runtime.turn_done.is_set()):
+                raise ApiError(409, "session_busy", "Phiên vẫn còn lượt chạy đang chờ.")
+            if self.completion_protected(session):
+                raise ApiError(409, "session_busy", "Phiên vẫn còn tác vụ hoặc quyền đang chờ.")
+            if runtime:
+                # Keep ownership/stopping visible until graceful EOF has flushed.
+                runtime.stopping = True
+                self.completion_closures[sid] = threading.Event()
+        try:
+            if runtime:
+                runtime.stop()
+                if session["backend"] == "antigravity":
+                    self.agy.status_at = None
+                    self.agy.conversation_statuses()
+                self.inspect_session(sid, force=True)
+            with self.lock:
+                if runtime and self.runtimes.get(sid) is runtime:
+                    if runtime.process is not None and runtime.process.poll() is None:
+                        raise ApiError(409, "session_busy", "Tiến trình CLI chưa đóng.")
+                    self.runtimes.pop(sid)
+                current = self.session(sid, check_recovery=False)
+                flag = self.flag(sid)
+                if flag.get("archived"):
+                    return current  # A concurrent explicit archive keeps its provenance.
+                if (not getattr(self.processes, "available", True) or
+                        flag.get("restoreHold") != restore_hold or
+                        current.get("state") != "finished" or self.completion_protected(current) or
+                        current.get("lastUserAt", 0) > activity):
+                    raise ApiError(409, "completion_changed", "Phiên đã có lượt chạy mới.")
+                self.set_archive(sid, True, self.activity_time(current, flag), reason="completed")
+                self.apply_flags(current, restore=False)
+                self.bus.emit("session.updated", sid, current, current["backend"])
+                return current
+        finally:
+            if runtime:
+                with self.lock:
+                    ready = self.completion_closures.pop(sid, None)
+                if ready:
+                    ready.set()
+
+    def poll_completed_sessions(self):
+        """Observe known sessions without rescanning projects or launching model turns.
+
+        One process/registry snapshot serves the entire bounded batch. The native
+        metadata cache reads a transcript only when its size/mtime changed.
+        """
+        with self.lock:
+            if not self.completion_watch and not self.opencode_watch:
+                return
+            ids = list(self.completion_watch)[:32]
+            roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
+                     if runtime.process is not None}
+            indexes = {aid: list(files.index or []) for aid, files in self.file_accounts.items()}
+            links = dict((native, sid) for sid, native in self.db.execute("SELECT session,conversation FROM agy_sessions"))
+        observed_at = time.monotonic()
+        processes = process_snapshot()
+        if not getattr(processes, "available", True):
+            return
+        excluded = excluded_processes(processes, roots)
+        snapshots, registry = {}, dict(roots)
+        with self.signals_lock:
+            for aid, signals in self.claude_signals.items():
+                snapshots[aid] = signals.snapshot(excluded, processes)
+                registry.update({pid: native if self.legacy_projects else aid + ":" + native
+                                 for pid, native in signals.pids.items()})
+        if any(sid.startswith("agy:") for sid in ids):
+            self.agy.conversation_statuses()
+        live = self._process_signals(processes, excluded, indexes, registry, links)
+        with self.lock:
+            if self.closed.is_set() or observed_at < self.signals_at:
+                return
+            self.processes, self.process_live, self.signal_snapshots = processes, live, snapshots
+            self.signals_at = observed_at
+            for sid in list(self.opencode_watch):
+                if sid not in live:
+                    self.opencode_watch.remove(sid)
+                    self.bus.emit("session.status", sid, {"status": "idle", "state": "idle"}, "opencode")
+        for sid in ids:
+            try:
+                with self.lock:
+                    value = self.session(sid, check_recovery=False)
+                    signature = tuple(value.get(key) for key in
+                                      ("updatedAt", "state", "status", "archived", "liveOnTerminal", "waitingFor"))
+                    previous = self.completion_watch.pop(sid, None)
+                    self.completion_watch[sid] = signature  # Rotate fairly through large lists.
+                    if signature != previous:
+                        self.bus.emit("session.updated", sid, value, value["backend"])
+                    eligible = not value["archived"] and value.get("state") == "finished"
+                if eligible:
+                    self.complete_session(sid, value["updatedAt"], fresh=True)
+            except ApiError as error:
+                if error.status == 404:
+                    with self.lock:
+                        self.completion_watch.pop(sid, None)
+            except (OSError, ValueError):
+                pass
 
     def disk_page(self, hours=24, limit=100, before=None, account=None):
         if not isinstance(hours, (int, float)) or not 0 <= hours <= 876000:
@@ -3415,10 +3633,18 @@ class Bridge:
         model = body.get("model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ApiError(400, "invalid_request", "Model không hợp lệ.")
-        with self.lock:
-            session = self.session(sid)
-            with PromptImages(session, attachments, self.runtime_dir) as prepared:
-                return self._prompt(session, body, pid, text, model, prepared.images)
+        deadline = time.monotonic() + 8
+        while True:
+            with self.lock:
+                closing = self.completion_closures.get(sid)
+                if closing is None:
+                    session = self.session(sid)
+                    with PromptImages(session, attachments, self.runtime_dir) as prepared:
+                        return self._prompt(session, body, pid, text, model, prepared.images)
+            # A successful previous turn is closing, not busy doing more work.
+            # Wait outside the lock so the next prompt resumes without a false 409.
+            if not closing.wait(max(0, deadline - time.monotonic())):
+                raise ApiError(503, "session_closing", "CLI đang đóng lượt trước; hãy thử gửi lại.")
 
     def _prompt(self, session, body, pid, text, model, images):
         # The caller holds the bridge lock and owns all image snapshots until
@@ -3495,7 +3721,7 @@ class Bridge:
         if self.flag(sid).get("archived"):
             self.set_archive(sid, False, time.time())
         self.apply_flags(session, restore=False)
-        session.update(updatedAt=now(), status="idle", origin="app", state="idle")
+        session.update(updatedAt=now(), status="idle", origin="app", state="idle", lastUserAt=time.time())
         if session["title"] in ("Claude Code", "Antigravity"):
             session["title"] = text[:120] or "Ảnh đính kèm"
         if requested_model:
@@ -3636,12 +3862,16 @@ class Bridge:
             return pending["decision"]
 
     def _reap(self):
-        while not self.closed.wait(min(5, max(0.05, self.idle_seconds / 2))):
-            expired = []
+        while not self.closed.wait(min(2, max(0.05, self.idle_seconds / 2))):
+            expired, completed = [], []
             with self.lock:
                 for sid, runtime in list(self.runtimes.items()):
                     idle = min(self.idle_seconds, self.auto_archive_minutes * 60) if self.auto_archive_minutes else self.idle_seconds
                     done = getattr(runtime, "turn_done", None)
+                    if (getattr(runtime, "successful_completion", False) is True and
+                            not runtime.stopping and done is not None and done.is_set()):
+                        completed.append(sid)
+                        continue
                     if (runtime.status != "busy" and (done is None or done.is_set()) and
                             time.monotonic() - runtime.last_used >= idle):
                         # Keep ownership until the OS process has actually exited.
@@ -3654,6 +3884,15 @@ class Bridge:
                     if (self.runtimes.get(runtime.sid) is runtime and
                             (runtime.process is None or runtime.process.poll() is not None)):
                         self.runtimes.pop(runtime.sid)
+            for sid in completed:
+                try:
+                    self.complete_session(sid)
+                except (ApiError, OSError, ValueError):
+                    pass  # A resumed turn/pending request wins over completion.
+            try:
+                self.poll_completed_sessions()
+            except Exception:
+                pass  # Preserve the last known state after transient discovery failures.
 
     def close(self):
         with self.lock:
@@ -3739,6 +3978,7 @@ class ClaudeProcess:
 
     def begin(self):
         self.status = "busy"
+        self.successful_completion = False
         self.turn_done.clear()
         self.current, self.blocks, self.tools = None, {}, {}
         self.completed = set()
@@ -3860,7 +4100,7 @@ class ClaudeProcess:
             if row.get("is_error") or str(row.get("subtype", "")).startswith("error"):
                 self.fail("claude_error", "Claude Code không hoàn thành lượt chạy.")
             else:
-                self.finish()
+                self.finish(interrupted=row.get("stop_reason") not in (None, "end_turn", "stop_sequence"))
 
     def finish(self, interrupted=False):
         if self.status != "busy":
@@ -3884,6 +4124,7 @@ class ClaudeProcess:
         state = "stopped" if interrupted or unfinished else "finished" if self.current and any(
             part.get("type") == "text" and part.get("text") for part in self.current["parts"]) else "idle"
         self.bridge.save_turn_state(self.sid, state)
+        self.successful_completion = state == "finished"
         self.turn_done.set()
         self.emit("session.status", {"status": "idle", "state": state})
 
@@ -3955,6 +4196,12 @@ class ClaudeProcess:
         process = self.process
         if process is None:
             return
+        if not interrupt and getattr(self, "successful_completion", False) is True and process.stdin:
+            try:
+                process.stdin.close()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         if process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGINT if interrupt else signal.SIGTERM)
@@ -4003,6 +4250,7 @@ class AntigravityACPProcess(ClaudeProcess):
         self.process, self.reader = self.client.process, self.client.reader
         try:
             initialized = self.client.initialize()
+            self.supports_close = "close" in initialized.get("agentCapabilities", {}).get("sessionCapabilities", {})
             self.image_input = bridge.agy.prompt_capabilities.get("image") is True
             params = {"cwd": session["directory"], "mcpServers": []}
             if self.native:
@@ -4056,7 +4304,7 @@ class AntigravityACPProcess(ClaudeProcess):
                 if not self.stopping and not self.bridge.closed.is_set():
                     if not isinstance(result.get("stopReason"), str):
                         raise ValueError("Missing ACP stopReason")
-                    self.finish(interrupted=result["stopReason"] == "cancelled")
+                    self.finish(interrupted=result["stopReason"] != "end_turn")
         except (ApiError, ValueError, KeyError, TypeError, AttributeError) as error:
             with self.bridge.lock:
                 self.reusable = False
@@ -4126,6 +4374,12 @@ class AntigravityACPProcess(ClaudeProcess):
             except (OSError, ValueError):
                 pass
             self.turn_done.wait(timeout=2)
+        elif getattr(self, "supports_close", False) and getattr(self, "successful_completion", False) is True:
+            try:
+                self.client.deadline = time.monotonic() + 2
+                self.client.call("session/close", {"sessionId": self.native})
+            except (ApiError, OSError, ValueError):
+                pass  # Older ACP servers can still release the owned transport via EOF.
         self.client.close()
         if self.worker and threading.current_thread() is not self.worker:
             self.worker.join(timeout=3)

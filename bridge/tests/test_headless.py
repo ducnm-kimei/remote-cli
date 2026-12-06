@@ -220,7 +220,7 @@ class HeadlessTest(unittest.TestCase):
         self.open_bridge()
         self.scan(self.process(sid, headless=False))
         value = self.value(sid)
-        self.assertEqual((value["state"], value["liveOnTerminal"], value["liveKind"]), ("idle", True, "interactive"))
+        self.assertEqual((value["state"], value["liveOnTerminal"], value["liveKind"]), ("finished", True, "interactive"))
 
     def test_regular_http_reads_snapshot_header_without_process_agy_or_directory_scan(self):
         self.session_fixture()
