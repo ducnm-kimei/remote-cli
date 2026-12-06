@@ -69,6 +69,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   bool _atBottom = true;
   bool _newMessages = false;
   bool _pickingImage = false;
+  final _requestKeys = <String, GlobalKey>{};
   ChatKey get _key => (serverId: widget.serverId, sessionId: widget.lane.id);
   ChatController get _controller =>
       ref.read(chatControllerProvider(_key).notifier);
@@ -133,6 +134,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         curve: Curves.easeOutCubic,
       ),
     );
+  }
+
+  Future<void> _showPendingPermission() async {
+    final request = ref
+        .read(chatControllerProvider(_key))
+        .requests
+        .whereType<PermissionRequest>()
+        .firstOrNull;
+    if (request == null || !_scroll.hasClients) return;
+    _scroll.jumpTo(0);
+    await WidgetsBinding.instance.endOfFrame;
+    while (mounted && _scroll.hasClients) {
+      final context = _requestKeys[request.id]?.currentContext;
+      if (context != null && context.mounted) {
+        await Scrollable.ensureVisible(
+          context,
+          alignment: .5,
+          duration: const Duration(milliseconds: 220),
+        );
+        return;
+      }
+      final position = _scroll.position;
+      if (position.pixels >= position.maxScrollExtent) return;
+      _scroll.jumpTo(
+        (position.pixels + position.viewportDimension * .8).clamp(
+          0,
+          position.maxScrollExtent,
+        ),
+      );
+      await WidgetsBinding.instance.endOfFrame;
+    }
   }
 
   Future<void> _perform(Future<void> Function() action) async {
@@ -543,7 +575,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ? HandoffContextCard(text: message.text)
           : MessageView(
               message: message,
-              busy: state.busy,
+              busy: state.active,
               onEdit: () => unawaited(_editFailed(message.info.id)),
               onDiscard: () => unawaited(_discardFailed(message.info.id)),
               onRetry: canRetry
@@ -577,18 +609,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     SystemTimelineItem() => ProgressSystemLine(entry: item.entry),
     TurnFooter() => TurnFooterView(
       footer: item,
-      busy: state.busy && identical(item, state.agentTimeline.items.lastOrNull),
+      busy:
+          state.active && identical(item, state.agentTimeline.items.lastOrNull),
       thinking:
           state.thinking &&
           identical(item, state.agentTimeline.items.lastOrNull) &&
           state.agentTimeline.activeBlockIndex == null,
     ),
     RequestTimelineItem(:final request) => RequestTimelineView(
+      key: _requestKeys.putIfAbsent(request.id, GlobalKey.new),
       child: switch (request) {
         PermissionRequest() => PermissionCard(
           key: ValueKey(request.id),
           request: request,
           replying: state.replying[request.id],
+          enabled: state.canReply,
+          disabledReason: state.connected
+              ? 'Đang đồng bộ yêu cầu quyền với server…'
+              : 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
           onReply: (reply) => unawaited(
             _perform(() => _controller.replyPermission(request, reply)),
           ),
@@ -860,7 +898,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 ),
               ),
               if (state.todos.isNotEmpty)
-                ProgressCard(progress: state.progress, busy: state.busy),
+                ProgressCard(progress: state.progress, busy: state.active),
               Expanded(
                 child: LayoutBuilder(
                   builder: (context, constraints) => Column(
@@ -923,9 +961,60 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               .retryNow(widget.serverId),
                         ),
                       if (!state.connected)
-                        const Padding(
-                          padding: EdgeInsets.all(6),
-                          child: Text('Đang chờ kết nối với server…'),
+                        Padding(
+                          key: const ValueKey('chat-disconnected'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          child: Column(
+                            children: [
+                              const Text(
+                                'Mất kết nối server — có thể Claude đang chờ bạn duyệt quyền',
+                              ),
+                              TextButton(
+                                onPressed: _controller.reconnect,
+                                child: const Text('Kết nối lại'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (state.connected && state.synchronizing)
+                        const Text('Đang đồng bộ lại với server…'),
+                      if (state.requestNotice case final notice?)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Text(notice),
+                        ),
+                      if (state.requests
+                          .whereType<PermissionRequest>()
+                          .isNotEmpty)
+                        TextButton(
+                          key: const ValueKey('chat-pending-permission'),
+                          onPressed: _showPendingPermission,
+                          child: Text(
+                            'Đang chờ duyệt quyền (${state.requests.whereType<PermissionRequest>().length})',
+                          ),
+                        ),
+                      if (state.resumeBlocked)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Column(
+                            children: [
+                              const Text(
+                                'Lượt chờ quyền bị gián đoạn. Lịch sử vẫn được giữ. Tiếp tục sẽ bỏ lượt công cụ đó và dùng nội dung hội thoại làm ngữ cảnh.',
+                              ),
+                              TextButton(
+                                key: const ValueKey('chat-recover-session'),
+                                onPressed: state.canReply
+                                    ? () => _perform(_controller.recoverSession)
+                                    : null,
+                                child: const Text(
+                                  'Tiếp tục phiên (bỏ lượt chờ quyền)',
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       if (state.loading) const LinearProgressIndicator(),
                       if (automationError != null)

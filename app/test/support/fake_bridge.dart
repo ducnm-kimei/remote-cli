@@ -84,6 +84,11 @@ class FakeBridge {
   bool publishPrompts = true;
   int infoFailures = 0;
   bool authRequired = false;
+  bool needsRecovery = false;
+  int permissionStatus = 200;
+  int replyStatus = 200;
+  Completer<void>? eventsGate;
+  Completer<void>? permissionGate;
 
   Map<String, dynamic> get session => {
     'id': sessionId,
@@ -94,6 +99,7 @@ class FakeBridge {
     'updatedAt': '2026-12-05T10:01:50Z',
     'status': status,
     'model': 'haiku',
+    'needsRecovery': needsRecovery,
   };
   Map<String, dynamic> get info => {
     'version': '1.0.0',
@@ -129,6 +135,7 @@ class FakeBridge {
     final path = request.uri.path;
     requests.add('${request.method} $path');
     if (path == '/events') {
+      await eventsGate?.future;
       request.response.bufferOutput = false;
       request.response.headers.contentType = ContentType(
         'text',
@@ -161,6 +168,10 @@ class FakeBridge {
         request.response.statusCode = 201;
         await emit('session.created', session);
       }
+    } else if (path == '/sessions/$sessionId') {
+      result = session;
+    } else if (path.endsWith('/recover')) {
+      needsRecovery = false;
     } else if (path.endsWith('/messages')) {
       final before = request.uri.queryParameters['before'];
       final end = before == null
@@ -212,15 +223,31 @@ class FakeBridge {
       status = 'idle';
       await emit('session.status', {'status': 'idle'});
     } else if (path == '/permissions') {
-      result = pending;
+      await permissionGate?.future;
+      request.response.statusCode = permissionStatus;
+      result = permissionStatus == 200
+          ? pending
+          : {
+              'error': {'code': 'temporary', 'message': 'Unavailable'},
+            };
     } else if (path.endsWith('/reply')) {
       final id = request.uri.pathSegments[1];
       decisions.add(body['decision'] as String);
       pending.removeWhere((row) => row['id'] == id);
-      await emit('permission.resolved', {
-        'id': id,
-        'decision': body['decision'],
-      });
+      request.response.statusCode = replyStatus;
+      if (replyStatus == 200) {
+        await emit('permission.resolved', {
+          'id': id,
+          'decision': body['decision'],
+        });
+      } else {
+        result = {
+          'error': {
+            'code': 'permission_not_found',
+            'message': 'Yêu cầu quyền đã kết thúc.',
+          },
+        };
+      }
     } else {
       request.response.statusCode = 404;
     }
@@ -249,9 +276,9 @@ class FakeBridge {
     }
   }
 
-  Future<void> ask() async {
+  Future<void> ask({String id = 'permission-1'}) async {
     final permission = <String, dynamic>{
-      'id': 'permission-1',
+      'id': id,
       'backend': 'claude',
       'sessionId': sessionId,
       'tool': 'Read',
@@ -263,7 +290,18 @@ class FakeBridge {
   }
 
   Future<void> close() async {
+    for (final gate in [eventsGate, permissionGate]) {
+      if (gate != null && !gate.isCompleted) gate.complete();
+    }
     await client.close();
     await server.close(force: true);
+  }
+
+  Future<void> dropEvents() async {
+    final old = responses.toList();
+    responses.clear();
+    for (final response in old) {
+      await response.close();
+    }
   }
 }

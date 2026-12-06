@@ -122,6 +122,7 @@ void main() {
         ]) {
           final snapshot = ChatState(
             sessionId: chatKey.sessionId,
+            connected: true,
             status: status,
             messages: [
               textMessage('msg_user', 'Kiểm tra', role: 'user'),
@@ -143,6 +144,7 @@ void main() {
       () {
         final before = ChatState(
           sessionId: chatKey.sessionId,
+          connected: true,
           status: 'busy',
           messages: [textMessage('msg_user', 'Kiểm tra', role: 'user')],
         );
@@ -209,6 +211,7 @@ void main() {
     });
     ChatState snapshot(List<ChatPart> parts) => ChatState(
       sessionId: chatKey.sessionId,
+      connected: true,
       status: 'busy',
       messages: [completed.copyWith(parts: parts)],
     );

@@ -147,7 +147,7 @@ void main() {
   });
 
   test('thinking follows the current turn across reasoning, final streaming and repeated updates', () {
-    var state = ChatState(sessionId: chatKey.sessionId);
+    var state = ChatState(sessionId: chatKey.sessionId, connected: true);
     expect(state.thinking, isFalse);
     state = apply(
       state,

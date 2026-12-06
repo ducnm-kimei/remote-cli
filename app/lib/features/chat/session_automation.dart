@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/multi_agent_client.dart';
+import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
@@ -109,6 +110,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   final _operations = <String, Future<void>>{};
   final _manual = <String>{};
   bool _disconnected = false;
+  bool _awaitingSnapshot = false;
   bool _storageLoaded = false;
   bool _badgeRefreshQueued = false;
 
@@ -118,7 +120,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       _,
       next,
     ) {
-      _disconnected = next == null;
+      setConnected(next != null);
       scheduleMicrotask(() {
         if (ref.mounted) _process();
       });
@@ -256,7 +258,11 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     _process();
   }
 
-  void snapshot(List<PermissionRequest> requests, String directory) {
+  void snapshot(
+    List<PermissionRequest> requests,
+    String directory, {
+    bool synchronized = true,
+  }) {
     final matching = requests
         .where((request) => request.sessionId == key.sessionId)
         .toList();
@@ -270,6 +276,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     for (final request in matching) {
       observe(request, directory, fromSnapshot: true);
     }
+    if (synchronized) completeSynchronization();
   }
 
   void resolve(String id) {
@@ -313,7 +320,14 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
 
   void setConnected(bool value) {
     _disconnected = !value;
+    if (!value) _awaitingSnapshot = true;
     if (value) _process();
+  }
+
+  void completeSynchronization() {
+    if (_disconnected) return;
+    _awaitingSnapshot = false;
+    _process();
   }
 
   OpencodeClient? get _client =>
@@ -323,6 +337,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
 
   bool get _readyForNetwork =>
       !_disconnected &&
+      !_awaitingSnapshot &&
       ref.read(automationForegroundProvider) &&
       _client != null &&
       capabilitiesFor(
@@ -408,8 +423,27 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       await _persist();
       // Refresh badge counts even if the CLI delays its permission.replied SSE.
       if (ref.mounted) _refreshBadges();
-    } catch (_) {
+    } catch (error) {
       if (!ref.mounted) return;
+      final expired =
+          (error is OpencodeHttpException && error.statusCode == 404) ||
+          (error is RcBridgeException && error.status == 404);
+      if (expired) {
+        state = state.copyWith(
+          attempts: {
+            ...state.attempts,
+            id: state.attempts[id]!.withStatus(AutoPermissionStatus.failed),
+          },
+        );
+        resolve(id);
+        try {
+          await _persist();
+        } catch (_) {
+          /* The persisted reservation still prevents another automatic POST. */
+        }
+        if (ref.mounted) _refreshBadges();
+        return;
+      }
       // Keep a successful POST hidden if only the final journal write failed.
       final approved =
           state.attempts[id]?.status == AutoPermissionStatus.approved;
@@ -454,6 +488,8 @@ class SessionAutomationHub {
   final _lanes = <String, ProviderSubscription<LaneState>>{};
   final _events = <String, StreamSubscription<OpencodeEvent>>{};
   final _keys = <ChatKey>{};
+  final _awaitingSnapshots = <String>{};
+  final _snapshotLoads = <String>{};
   final _approvals = StreamController<AutoPermissionResolution>.broadcast(
     sync: true,
   );
@@ -478,12 +514,25 @@ class SessionAutomationHub {
   void attachServer(String serverId) {
     if (_lanes.containsKey(serverId) || _disposed) return;
     _lanes[serverId] = ref.container.listen(lanesControllerProvider(serverId), (
-      _,
+      before,
       next,
     ) {
+      if (_awaitingSnapshots.contains(serverId) && next.isLoading) {
+        _snapshotLoads.add(serverId);
+      }
+      final synchronized =
+          !_awaitingSnapshots.contains(serverId) ||
+          (_snapshotLoads.contains(serverId) &&
+              before?.isLoading == true &&
+              !next.isLoading &&
+              next.error == null);
       scheduleMicrotask(() {
         if (!_disposed) {
-          _snapshot(serverId, ref.read(lanesControllerProvider(serverId)));
+          _snapshot(
+            serverId,
+            ref.read(lanesControllerProvider(serverId)),
+            synchronized: synchronized,
+          );
         }
       });
     });
@@ -497,6 +546,10 @@ class SessionAutomationHub {
             'reconnected',
             'server.connected',
           }.contains(event.type)) {
+            if (event.type == 'reconnecting') {
+              _awaitingSnapshots.add(serverId);
+              _snapshotLoads.remove(serverId);
+            }
             for (final key in _keys.where((key) => key.serverId == serverId)) {
               ref
                   .read(sessionAutomationProvider(key).notifier)
@@ -508,17 +561,21 @@ class SessionAutomationHub {
           final key = (serverId: serverId, sessionId: sessionId);
           if (event.type == 'permission.asked') {
             _keys.add(key);
-            ref
-                .read(sessionAutomationProvider(key).notifier)
-                .observe(
-                  PermissionRequest.fromJson(event.properties),
-                  event.directory ??
-                      ref
-                          .read(lanesControllerProvider(serverId))
-                          .lanes[sessionId]
-                          ?.directory ??
-                      '',
-                );
+            final automation = ref.read(
+              sessionAutomationProvider(key).notifier,
+            );
+            if (_awaitingSnapshots.contains(serverId)) {
+              automation.setConnected(false);
+            }
+            automation.observe(
+              PermissionRequest.fromJson(event.properties),
+              event.directory ??
+                  ref
+                      .read(lanesControllerProvider(serverId))
+                      .lanes[sessionId]
+                      ?.directory ??
+                  '',
+            );
           } else if (event.type == 'permission.replied') {
             _keys.add(key);
             ref
@@ -532,15 +589,29 @@ class SessionAutomationHub {
         });
     scheduleMicrotask(() {
       if (!_disposed) {
-        _snapshot(serverId, ref.read(lanesControllerProvider(serverId)));
+        _snapshot(
+          serverId,
+          ref.read(lanesControllerProvider(serverId)),
+          synchronized: !_awaitingSnapshots.contains(serverId),
+        );
       }
     });
   }
 
-  void _snapshot(String serverId, LaneState snapshot) {
+  void _snapshot(
+    String serverId,
+    LaneState snapshot, {
+    required bool synchronized,
+  }) {
     if (!snapshot.hasSnapshot || snapshot.isLoading || snapshot.reconnecting) {
       return;
     }
+    if (_awaitingSnapshots.contains(serverId) &&
+        (!synchronized || !_snapshotLoads.contains(serverId))) {
+      return;
+    }
+    _awaitingSnapshots.remove(serverId);
+    _snapshotLoads.remove(serverId);
     final sessions = {
       ...snapshot.permissions.values,
       for (final key in _keys.where((key) => key.serverId == serverId))
@@ -550,11 +621,17 @@ class SessionAutomationHub {
       final key = (serverId: serverId, sessionId: sessionId);
       _keys.add(key);
       final automation = ref.read(sessionAutomationProvider(key).notifier);
-      automation.snapshot([
-        for (final entry in snapshot.permissionDetails.entries)
-          if (snapshot.permissions[entry.key] == sessionId)
-            PermissionRequest.fromJson(entry.value),
-      ], snapshot.lanes[sessionId]?.directory ?? '');
+      automation.snapshot(
+        [
+          for (final entry in snapshot.permissionDetails.entries)
+            if (snapshot.permissions[entry.key] == sessionId)
+              PermissionRequest.fromJson(entry.value),
+        ],
+        snapshot.lanes[sessionId]?.directory ?? '',
+        synchronized: false,
+      );
+      automation.setConnected(true);
+      automation.completeSynchronization();
     }
   }
 

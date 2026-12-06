@@ -15,6 +15,32 @@ List<T> bridgeList<T>(Object? value, T Function(Map<String, dynamic>) parse) {
   return value.map((row) => parse(bridgeObject(row))).toList();
 }
 
+String _permissionString(Map<String, dynamic> json, String key) {
+  final value = json[key];
+  if (value is String && value.isNotEmpty) return value;
+  throw const FormatException('Yêu cầu quyền rc-bridge không hợp lệ.');
+}
+
+List<BridgePermission> bridgePermissions(
+  Object? value, {
+  void Function()? onInvalid,
+}) {
+  if (value is! List) {
+    throw const FormatException('Danh sách quyền rc-bridge không hợp lệ.');
+  }
+  final result = <BridgePermission>[];
+  for (final row in value) {
+    try {
+      result.add(BridgePermission.fromJson(bridgeObject(row)));
+    } on FormatException {
+      onInvalid?.call();
+    } on TypeError {
+      onInvalid?.call();
+    }
+  }
+  return result;
+}
+
 enum BridgeSessionStatus { idle, busy, error, active }
 
 enum BridgePartType { text, reasoning, tool }
@@ -101,6 +127,7 @@ class BridgeSession {
       state = AgentSessionState.parse(json['state']),
       account = json['account'] as String?,
       accountLabel = json['accountLabel'] as String?,
+      needsRecovery = json['needsRecovery'] == true,
       model = json['model'] as String?;
 
   final String id;
@@ -115,6 +142,7 @@ class BridgeSession {
   final String? model;
   final String? account;
   final String? accountLabel;
+  final bool needsRecovery;
 }
 
 class BridgeSessionPage {
@@ -160,13 +188,21 @@ class BridgeMessage {
 
 class BridgePermission {
   BridgePermission.fromJson(Map<String, dynamic> json)
-    : id = json['id'] as String,
-      backend = json['backend'] as String,
-      sessionId = json['sessionId'] as String,
-      tool = json['tool'] as String,
-      input = bridgeObject(json['input']),
-      toolUseId = json['toolUseId'] as String?,
-      createdAt = DateTime.parse(json['createdAt'] as String);
+    : id = _permissionString(json, 'id'),
+      backend = _permissionString(json, 'backend'),
+      sessionId = _permissionString(json, 'sessionId'),
+      tool = _permissionString(json, 'tool'),
+      input = json['input'] == null ? {} : bridgeObject(json['input']),
+      toolUseId = switch (json['toolUseId'] ?? json['tool_use_id']) {
+        final String value => value,
+        _ => null,
+      },
+      createdAt = switch (json['createdAt']) {
+        final String value =>
+          DateTime.tryParse(value) ??
+              DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        _ => DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      };
 
   final String id;
   final String backend;

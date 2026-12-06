@@ -19,6 +19,9 @@ class ChatState {
     this.hasOlderMessages = false,
     this.olderCursor,
     this.connected = false,
+    this.synchronizing = false,
+    this.resumeBlocked = false,
+    this.requestNotice,
     this.stopping = false,
     this.error,
     this.sessionError,
@@ -64,6 +67,11 @@ class ChatState {
   final bool hasOlderMessages;
   final String? olderCursor;
   final bool connected;
+  final bool synchronizing;
+  final bool resumeBlocked;
+  final String? requestNotice;
+  bool get canReply => connected && !synchronizing;
+  bool get active => connected && !synchronizing && busy;
   final bool stopping;
   final String? error;
   final String? sessionError;
@@ -73,7 +81,7 @@ class ChatState {
   bool get busy => status == 'busy' || status == 'retry';
 
   bool get thinking {
-    if (!busy) return false;
+    if (!active) return false;
     final latest = messages.lastOrNull;
     if (latest == null || latest.info.role != 'assistant') return true;
     if (latest.info.error != null) return false;
@@ -137,6 +145,9 @@ class ChatState {
     String? olderCursor,
     bool clearOlderCursor = false,
     bool? connected,
+    bool? synchronizing,
+    bool? resumeBlocked,
+    String? requestNotice,
     bool? stopping,
     String? error,
     String? sessionError,
@@ -165,6 +176,9 @@ class ChatState {
     hasOlderMessages: hasOlderMessages ?? this.hasOlderMessages,
     olderCursor: clearOlderCursor ? null : olderCursor ?? this.olderCursor,
     connected: connected ?? this.connected,
+    synchronizing: synchronizing ?? this.synchronizing,
+    resumeBlocked: resumeBlocked ?? this.resumeBlocked,
+    requestNotice: requestNotice ?? this.requestNotice,
     stopping: stopping ?? this.stopping,
     error: clearError ? null : error ?? this.error,
     sessionError: clearSessionError ? null : sessionError ?? this.sessionError,

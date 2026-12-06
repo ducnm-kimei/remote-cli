@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
@@ -13,6 +15,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
+import 'package:remote_cli/features/chat/agent_timeline.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/settings/settings_controller.dart';
@@ -209,6 +212,117 @@ void main() {
     expect(chat.read().requests, isEmpty);
   });
 
+  test('Auto access waits through SSE loss and approves only the fresh pending snapshot once', () async {
+    final automation = container.read(sessionAutomationProvider(key).notifier);
+    await automation.setAutoAccess(true);
+    container.read(automationForegroundProvider.notifier).set(false);
+    await fake.emit('session.status', {'status': 'busy'});
+    await fake.ask();
+    await fake.ask(id: 'expired-during-gap');
+    await until(() => chat.read().busy && chat.read().requests.length == 2);
+
+    fake.eventsGate = Completer<void>();
+    await fake.dropEvents();
+    await until(() => !chat.read().connected);
+    container.read(automationForegroundProvider.notifier).set(true);
+    await automation.settled('claude:permission-1');
+    await container.pump();
+    expect(fake.decisions, isEmpty);
+    expect(chat.read().thinking, isFalse);
+    expect(chat.read().requests, hasLength(2));
+    expect(chat.read().canReply, isFalse);
+
+    fake.pending.removeWhere((row) => row['id'] == 'expired-during-gap');
+    fake.permissionGate = Completer<void>();
+    final reads = fake.requests
+        .where((path) => path == 'GET /permissions')
+        .length;
+    fake.eventsGate!.complete();
+    await until(
+      () =>
+          chat.read().synchronizing &&
+          fake.requests.where((path) => path == 'GET /permissions').length >
+              reads,
+    );
+    await container.pump();
+    await automation.settled('claude:permission-1');
+    expect(fake.decisions, isEmpty);
+    expect(chat.read().canReply, isFalse);
+
+    fake.permissionGate!.complete();
+    await until(
+      () =>
+          fake.decisions.length == 1 &&
+          chat.read().canReply &&
+          chat.read().requests.isEmpty &&
+          chat.read().progressEntries.isNotEmpty,
+    );
+    await automation.settled('claude:permission-1');
+    expect(fake.decisions, ['once']);
+    expect(chat.read().progressEntries.single.text, 'Đã tự duyệt: Read');
+    expect(
+      fake.requests.where((path) => path.startsWith('POST /permissions/')),
+      ['POST /permissions/permission-1/reply'],
+    );
+    expect(container.read(sessionAutomationProvider(key)).attempts.keys, [
+      'claude:permission-1',
+    ]);
+
+    await fake.emit('permission.requested', {
+      'id': 'permission-1',
+      'backend': 'claude',
+      'sessionId': FakeBridge.sessionId,
+      'tool': 'Read',
+    });
+    await container.read(lanesControllerProvider('server').notifier).refresh();
+    await container.read(chatControllerProvider(key).notifier).reload();
+    expect(fake.decisions, ['once']);
+    expect(chat.read().requests, isEmpty);
+  });
+
+  test('Auto access removes a 404 request and never retries its replay after reconnect', () async {
+    final automation = container.read(sessionAutomationProvider(key).notifier);
+    await automation.setAutoAccess(true);
+    fake.replyStatus = 404;
+    await fake.ask();
+    await until(
+      () => container
+          .read(sessionAutomationProvider(key))
+          .resolved
+          .contains('claude:permission-1'),
+    );
+    await automation.settled('claude:permission-1');
+    expect(fake.decisions, ['once']);
+    expect(chat.read().requests, isEmpty);
+    expect(chat.read().replying, isEmpty);
+    expect(chat.read().progressEntries, isEmpty);
+
+    fake.eventsGate = Completer<void>();
+    await fake.dropEvents();
+    await until(() => !chat.read().connected);
+    fake.eventsGate!.complete();
+    await until(() => chat.read().canReply);
+    await fake.emit('permission.requested', {
+      'id': 'permission-1',
+      'backend': 'claude',
+      'sessionId': FakeBridge.sessionId,
+      'tool': 'Read',
+    });
+    await automation.setAutoAccess(false);
+    await automation.setAutoAccess(true);
+    await container.read(lanesControllerProvider('server').notifier).refresh();
+    await container.read(chatControllerProvider(key).notifier).reload();
+    await automation.settled('claude:permission-1');
+    expect(fake.decisions, ['once']);
+    expect(
+      fake.requests.where((path) => path.startsWith('POST /permissions/')),
+      ['POST /permissions/permission-1/reply'],
+    );
+    expect(chat.read().requests, isEmpty);
+    expect(chat.read().progressEntries, isEmpty);
+    expect(container.read(sessionAutomationProvider(key)).error, isNull);
+  });
+
   test('once/always/reject replies use bridge IDs; stop interrupts; notifications deduplicate', () async {
     final notices = <NotificationIntent>[];
     final dedup = NotificationDeduplicator();
@@ -305,6 +419,108 @@ void main() {
       hasLength(1),
     );
   });
+
+  test('SSE gap recovers a missed permission at the tail and reconciles idle after restart', () async {
+    final controller = container.read(chatControllerProvider(key).notifier);
+    await fake.emit('session.status', {'status': 'busy'});
+    await until(() => chat.read().busy);
+    final transitions = <bool>[];
+    final subscription = container.listen(
+      chatControllerProvider(key),
+      (_, state) => transitions.add(state.connected),
+    );
+    addTearDown(subscription.close);
+    // Close SSE and create a request without publishing its event.
+    await fake.dropEvents();
+    fake.pending.add({
+      'id': 'missed',
+      'backend': 'claude',
+      'sessionId': FakeBridge.sessionId,
+      'tool': 'Bash',
+      'input': {'command': 'pwd'},
+    });
+    await until(() => transitions.contains(false));
+    await until(() => chat.read().canReply && chat.read().requests.isNotEmpty);
+    expect(chat.read().requests.single.sessionId, id);
+    expect(
+      chat
+          .read()
+          .agentTimeline
+          .items
+          .whereType<RequestTimelineItem>()
+          .single
+          .request
+          .id,
+      'claude:missed',
+    );
+    fake.pending.clear();
+    fake.status = 'idle';
+    await fake.dropEvents();
+    await until(
+      () =>
+          chat.read().canReply &&
+          chat.read().requests.isEmpty &&
+          !chat.read().busy,
+    );
+    expect(chat.read().requestNotice, 'Yêu cầu quyền đã kết thúc');
+    expect(chat.read().sessionError, isNull);
+    await controller.reload();
+    expect(chat.read().busy, isFalse);
+  });
+
+  test(
+    'permission 404 clears the spinner and resyncs instead of silently failing',
+    () async {
+      await fake.ask();
+      await until(() => chat.read().requests.isNotEmpty);
+      fake.replyStatus = 404;
+      await container
+          .read(chatControllerProvider(key).notifier)
+          .replyPermission(
+            chat.read().requests.single as PermissionRequest,
+            PermissionReply.once,
+          );
+      expect(chat.read().replying, isEmpty);
+      expect(chat.read().requestNotice, contains('hết hạn'));
+      await until(() => chat.read().requests.isEmpty);
+    },
+  );
+
+  test(
+    'permissions endpoint failure retains independently loaded history',
+    () async {
+      fake.permissionStatus = 400;
+      fake.history.add({
+        'id': 'new-history',
+        'role': 'assistant',
+        'createdAt': DateTime.now().toUtc().toIso8601String(),
+        'parts': [
+          {'id': 'new-text', 'type': 'text', 'text': 'Lịch sử vẫn đọc được'},
+        ],
+      });
+      await container.read(chatControllerProvider(key).notifier).reload();
+      expect(chat.read().messages.last.text, 'Lịch sử vẫn đọc được');
+      expect(chat.read().error, contains('GET /permission'));
+    },
+  );
+
+  test(
+    'recovery is offered from session snapshot and keeps existing history',
+    () async {
+      fake.needsRecovery = true;
+      final controller = container.read(chatControllerProvider(key).notifier);
+      await controller.reload();
+      expect(chat.read().resumeBlocked, isTrue);
+      final count = chat.read().messages.length;
+      await controller.recoverSession();
+      expect(chat.read().resumeBlocked, isFalse);
+      expect(chat.read().messages, hasLength(count));
+      expect(
+        fake.requests,
+        contains('POST /sessions/${FakeBridge.sessionId}/recover'),
+      );
+    },
+  );
 
   test(
     'HTTP auth_required reaches chat and retry keeps the durable outbox ID',

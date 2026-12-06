@@ -423,7 +423,7 @@ void main() {
       chatPermission(),
       PermissionReply.once,
     );
-    final replyFailure = expectLater(reply, throwsStateError);
+    final replyFailure = expectLater(reply, completes);
     await manager.disconnect('server');
     await flush();
     var current = recovering.read(chatControllerProvider(chatKey));
