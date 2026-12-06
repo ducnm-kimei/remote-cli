@@ -13,6 +13,7 @@ import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/storage/session_policy_store.dart';
 import '../lanes/lane_state.dart';
 import '../lanes/lanes_controller.dart';
+import 'chat_controller.dart';
 import 'chat_state.dart';
 import 'permission_automation_policy.dart';
 
@@ -160,6 +161,58 @@ class SessionAutomationState {
     synchronizing: synchronizing ?? this.synchronizing,
     error: clearError ? null : error ?? this.error,
   );
+}
+
+// Only live reserved -> approved transitions count. The durable journal is used
+// for idempotency, never to reconstruct progress after opening chat or reconnect.
+final autoApprovalProgressProvider = NotifierProvider.autoDispose
+    .family<AutoApprovalProgressController, int, ChatKey>(
+      AutoApprovalProgressController.new,
+    );
+
+class AutoApprovalProgressController extends Notifier<int> {
+  AutoApprovalProgressController(this.key);
+  final ChatKey key;
+  final _reserved = <String>{};
+  bool _running = false;
+
+  @override
+  int build() {
+    _reserved.clear();
+    _running = ref.read(chatControllerProvider(key)).thinking;
+    ref.listen(chatControllerProvider(key).select((chat) => chat.thinking), (
+      _,
+      running,
+    ) {
+      _running = running;
+      if (!running) {
+        _reserved.clear();
+        state = 0;
+      }
+    });
+    ref.listen(
+      sessionAutomationProvider(key)
+          .select((automation) => automation.attempts),
+      (before, next) {
+        _reserved.removeWhere((id) => !next.containsKey(id));
+        for (final entry in next.entries) {
+          final status = entry.value.status;
+          if (before?[entry.key]?.status == status) continue;
+          if (status == AutoPermissionStatus.reserved && _running) {
+            _reserved.add(entry.key);
+          } else {
+            final reserved = _reserved.remove(entry.key);
+            if (reserved &&
+                _running &&
+                status == AutoPermissionStatus.approved) {
+              state++;
+            }
+          }
+        }
+      },
+    );
+    return 0;
+  }
 }
 
 // Retained across route disposal and transport replacement. The durable attempt
@@ -578,6 +631,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
           id: state.attempts[id]!.withStatus(AutoPermissionStatus.approved),
         },
       );
+      _diagnose(id, 'approved');
       ref.read(sessionAutomationHubProvider).recordApproval((
         key: key,
         requestId: id,

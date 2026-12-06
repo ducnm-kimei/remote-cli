@@ -64,7 +64,7 @@ void main() {
   );
 
   testWidgets(
-    'auto reply never flashes a permission card or adds a transcript line',
+    'auto reply never flashes a permission card and uses one temporary status line',
     (tester) async {
       final h = AutomationHarness();
       addTearDown(h.dispose);
@@ -81,16 +81,130 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      h.setStatus(AgentBackendId.opencode, 'busy');
+      await tester.pump();
+      final slot = find.byKey(const ValueKey('chat-auto-approval-slot'));
+      final height = tester.getSize(slot).height;
       h.opencode.replyGate = Completer<void>();
       h.ask(h.request(AgentBackendId.opencode, 'p'));
       await tester.pump();
       expect(find.byType(PermissionCard), findsNothing);
       h.opencode.replyGate!.complete();
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(find.byType(PermissionCard), findsNothing);
       expect(find.textContaining('Đã tự duyệt:'), findsNothing);
-      expect(h.state(AgentBackendId.opencode).progressEntries, isEmpty);
+      expect(find.text('Đã tự duyệt 1 yêu cầu'), findsOneWidget);
+      expect(tester.getSize(slot).height, height);
       expect(find.textContaining('private-input'), findsNothing);
+      expect(h.state(AgentBackendId.opencode).progressEntries, isEmpty);
+      h.setStatus(AgentBackendId.opencode, 'idle');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Đã tự duyệt'), findsNothing);
+      expect(slot, findsNothing);
+      expect(h.state(AgentBackendId.opencode).progressEntries, isEmpty);
+    },
+  );
+
+  for (final readingOlder in [false, true]) {
+    testWidgets(
+      'ten approvals keep one fixed line and preserve scroll (readingOlder=$readingOlder)',
+      (tester) async {
+        const backend = AgentBackendId.opencode;
+        final h = AutomationHarness();
+        addTearDown(h.dispose);
+        h.opencode.history = [
+          for (var i = 0; i < 60; i++)
+            textMessage(
+              'message-$i',
+              'Nội dung tin nhắn số $i',
+              role: i.isEven ? 'user' : 'assistant',
+              created: i + 1,
+            ),
+        ];
+        await h.automation(backend).setAutoAccess(true);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              home: ChatScreen(
+                serverId: 'server',
+                lane: AutomationHarness.lane(backend),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        h.setStatus(backend, 'busy');
+        await tester.pump();
+        final list = find.byKey(const ValueKey('chat-messages'));
+        final scroll = tester.widget<ListView>(list).controller!;
+        if (readingOlder) {
+          await tester.drag(list, const Offset(0, 600));
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(scroll.offset, readingOlder ? greaterThan(48) : 0);
+        final offset = scroll.offset;
+        final slot = find.byKey(const ValueKey('chat-auto-approval-slot'));
+        final indicator = find.byKey(
+          const ValueKey('chat-auto-approval-indicator'),
+        );
+        final height = tester.getSize(slot).height;
+        for (var i = 1; i <= 10; i++) {
+          h.opencode.replyGate = Completer<void>();
+          h.ask(h.request(backend, 'scroll-$i'));
+          await tester.pump();
+          final transcript = tester.widget<ListView>(list);
+          final revision = h.state(backend).revision;
+          h.opencode.replyGate!.complete();
+          await tester.pump();
+          await tester.pump();
+          expect(indicator, findsOneWidget, reason: 'approval $i');
+          expect(find.text('Đã tự duyệt $i yêu cầu'), findsOneWidget);
+          expect(tester.getSize(slot).height, height);
+          expect(scroll.offset, closeTo(offset, .1));
+          expect(tester.widget<ListView>(list), same(transcript));
+          expect(h.state(backend).revision, revision);
+          expect(find.byKey(const ValueKey('new-messages')), findsNothing);
+        }
+        expect(find.descendant(of: list, matching: indicator), findsNothing);
+        h.setStatus(backend, 'idle');
+        await tester.pumpAndSettle();
+        expect(indicator, findsNothing);
+        expect(h.state(backend).progressEntries, isEmpty);
+      },
+    );
+  }
+
+  testWidgets(
+    'busy and approvals arriving before the next frame are all counted',
+    (tester) async {
+      const backend = AgentBackendId.opencode;
+      final h = AutomationHarness();
+      addTearDown(h.dispose);
+      await h.automation(backend).setAutoAccess(true);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            home: ChatScreen(
+              serverId: 'server',
+              lane: AutomationHarness.lane(backend),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      h.setStatus(backend, 'busy');
+      for (var i = 0; i < 10; i++) {
+        h.ask(h.request(backend, 'same-frame-$i'));
+      }
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Đã tự duyệt 10 yêu cầu'), findsOneWidget);
+      expect(h.state(backend).progressEntries, isEmpty);
+      h.setStatus(backend, 'idle');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Đã tự duyệt'), findsNothing);
     },
   );
 

@@ -388,11 +388,11 @@ class ActivityIndicatorRow extends StatelessWidget {
 class _ActivityLabel extends StatelessWidget {
   const _ActivityLabel({
     required this.label,
-    this.errors = 0,
+    this.failures = '',
     this.active = false,
   });
   final String label;
-  final int errors;
+  final String failures;
   final bool active;
 
   @override
@@ -422,12 +422,16 @@ class _ActivityLabel extends StatelessWidget {
             ),
           ),
         ),
-        if (errors > 0)
-          Text(
-            ' · $errors lỗi',
-            style: TextStyle(
-              fontSize: 13,
-              color: IosColors.resolve(IosColors.destructive, context),
+        if (failures.isNotEmpty)
+          Flexible(
+            child: Text(
+              ' · $failures',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13,
+                color: IosColors.resolve(IosColors.destructive, context),
+              ),
             ),
           ),
       ],
@@ -453,7 +457,7 @@ class ActivityBlockView extends StatelessWidget {
         label: active
             ? currentActivityLabel(block.current)
             : block.summary.label,
-        errors: block.summary.errors,
+        failures: block.summary.failureLabel,
         active: active,
       ),
       details: () => Padding(
@@ -597,6 +601,7 @@ class ToolCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final state = part.toolState;
     final input = part.input;
+    final failure = toolFailureKind(part);
     final editing = {
       'edit',
       'write',
@@ -646,6 +651,21 @@ class ToolCard extends StatelessWidget {
               ),
             ),
           ),
+          if (failure != null) ...[
+            const SizedBox(width: 6),
+            Text(
+              failure.label,
+              style: TextStyle(
+                fontSize: 12,
+                color: IosColors.resolve(
+                  failure == ToolFailureKind.error
+                      ? IosColors.destructive
+                      : IosColors.warningLabel,
+                  context,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
       details: () => Padding(

@@ -7,6 +7,7 @@ import 'package:remote_cli/core/bridge/bridge_session_client.dart';
 import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
+import 'package:remote_cli/core/opencode/opencode_diagnostics.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
@@ -44,6 +45,7 @@ class AutomationBridgeClient extends BridgeSessionClient {
   final prompts = <String>[];
   Completer<void>? replyGate;
   bool failReply = false;
+  String status = 'idle';
   @override
   Future<MessagePage> messagePage(
     String sessionId, {
@@ -68,7 +70,7 @@ class AutomationBridgeClient extends BridgeSessionClient {
       'directory': '/project',
       'createdAt': '2026-01-01T00:00:00Z',
       'updatedAt': '2026-01-01T00:00:00Z',
-      'status': 'idle',
+      'status': status,
     });
     normalizeSession(session);
     return session;
@@ -103,8 +105,10 @@ class AutomationBridgeClient extends BridgeSessionClient {
 }
 
 class AutomationHarness {
-  AutomationHarness({FakeSecureStore? storage})
-    : storage = storage ?? FakeSecureStore() {
+  AutomationHarness({
+    FakeSecureStore? storage,
+    void Function(OpencodeDiagnostic)? diagnostics,
+  }) : storage = storage ?? FakeSecureStore() {
     lanes = FakeLanesController(
       'server',
       LaneState(
@@ -127,6 +131,8 @@ class AutomationHarness {
         secureStoreProvider.overrideWithValue(this.storage),
         laneClientProvider('server').overrideWithValue(client),
         lanesControllerProvider('server').overrideWith(() => lanes),
+        if (diagnostics != null)
+          opencodeDiagnosticsProvider.overrideWithValue(diagnostics),
       ],
     );
   }
@@ -179,6 +185,25 @@ class AutomationHarness {
       },
     ),
   );
+  void setStatus(AgentBackendId backend, String value) {
+    if (backend == AgentBackendId.opencode) {
+      opencode.statuses = {
+        session(backend): OpencodeSessionStatus(type: value),
+      };
+    } else {
+      (backend == AgentBackendId.claude ? claude : antigravity).status = value;
+    }
+    lanes.emitEvent(
+      OpencodeEvent(
+        type: 'session.status',
+        properties: {
+          'sessionID': session(backend),
+          'status': {'type': value},
+        },
+      ),
+    );
+  }
+
   List<Map<String, dynamic>> replies(AgentBackendId backend) =>
       switch (backend) {
         AgentBackendId.opencode => opencode.replies,

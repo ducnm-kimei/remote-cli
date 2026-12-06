@@ -72,10 +72,78 @@ String currentActivityLabel(ChatPart? part) {
   return '$verb ${activityTitle(part)}…';
 }
 
+enum ToolFailureKind {
+  error('lỗi'),
+  permissionDenied('bị từ chối'),
+  permissionExpired('hết hạn quyền'),
+  permissionDisconnected('mất kết nối khi duyệt');
+
+  const ToolFailureKind(this.label);
+  final String label;
+}
+
+ToolFailureKind? toolFailureKind(ChatPart? part) {
+  if (part == null || part.type != 'tool' || part.toolStatus != 'error') {
+    return null;
+  }
+  final state = part.toolState;
+  final metadata = part.metadata;
+  final text = '${state['error'] ?? ''}\n${state['output'] ?? ''}'
+      .toLowerCase();
+  // An actual command failure takes precedence, even when stderr contains
+  // "permission denied" (for example, a filesystem error from Bash).
+  final exitCode =
+      metadata['exitCode'] ??
+      metadata['exit_code'] ??
+      metadata['exit'] ??
+      state['exitCode'] ??
+      state['exit_code'];
+  final outputExit = RegExp(
+    r'\bexit(?:ed)?(?:\s+with)?\s+(?:code|status)\s*[:=]?\s*(-?\d+)\b',
+  ).firstMatch(text)?.group(1);
+  if ((num.tryParse('$exitCode') ?? 0) != 0 ||
+      (int.tryParse(outputExit ?? '') ?? 0) != 0) {
+    return ToolFailureKind.error;
+  }
+  final code =
+      '${jsonObject(state['error'])['code'] ?? jsonObject(state['error'])['name'] ?? metadata['code'] ?? ''}'
+          .toLowerCase();
+  if (const {'permission_expired', 'permission_not_found'}.contains(code) ||
+      RegExp(
+        r'permission (?:request )?.{0,80}(?:expired|timed out|not found|404)|'
+        r'hết thời gian chờ duyệt quyền|yêu cầu quyền đã (?:hết hạn|kết thúc)|'
+        r'session không còn hoạt động\.',
+      ).hasMatch(text)) {
+    return ToolFailureKind.permissionExpired;
+  }
+  if (code == 'permission_disconnected' ||
+      RegExp(
+        r'permission (?:request )?.{0,80}(?:disconnect|connection lost)|'
+        r'mất kết nối.{0,50}(?:duyệt|quyền)|bridge đang đóng\.',
+      ).hasMatch(text)) {
+    return ToolFailureKind.permissionDisconnected;
+  }
+  if (const {
+        'permission_denied',
+        'permission_rejected',
+        'permissionrejectederror',
+        'rejectederror',
+      }.contains(code) ||
+      RegExp(
+        r'user (?:denied|rejected|refused).{0,80}(?:permission|tool)|'
+        r'permission to use.{0,120}(?:denied|rejected)|'
+        r"user doesn.t want to proceed with this tool use|"
+        r'người dùng từ chối quyền|yêu cầu quyền bị từ chối',
+      ).hasMatch(text)) {
+    return ToolFailureKind.permissionDenied;
+  }
+  return ToolFailureKind.error;
+}
+
 class ActivitySummary {
-  ActivitySummary._(this.counts, this.errors);
+  ActivitySummary._(this.counts, this.failures);
   factory ActivitySummary(Iterable<ChatPart> parts) {
-    var result = ActivitySummary._(const {}, 0);
+    var result = ActivitySummary._(const {}, const {});
     for (final part in parts) {
       result = result.change(null, part);
     }
@@ -83,7 +151,12 @@ class ActivitySummary {
   }
 
   final Map<ActivityKind, int> counts;
-  final int errors;
+  final Map<ToolFailureKind, int> failures;
+  int get errors => failures[ToolFailureKind.error] ?? 0;
+  String get failureLabel => [
+    for (final kind in ToolFailureKind.values)
+      if ((failures[kind] ?? 0) > 0) '${failures[kind]} ${kind.label}',
+  ].join(' · ');
 
   ActivitySummary change(ChatPart? before, ChatPart after) {
     final next = {...counts};
@@ -93,11 +166,18 @@ class ActivitySummary {
     }
     final kind = activityKind(after);
     next[kind] = (next[kind] ?? 0) + 1;
+    final nextFailures = {...failures};
+    final previousFailure = toolFailureKind(before);
+    final failure = toolFailureKind(after);
+    if (previousFailure != null) {
+      nextFailures[previousFailure] = (nextFailures[previousFailure] ?? 0) - 1;
+    }
+    if (failure != null) {
+      nextFailures[failure] = (nextFailures[failure] ?? 0) + 1;
+    }
     return ActivitySummary._(
       Map.unmodifiable(next),
-      errors -
-          (before?.toolStatus == 'error' ? 1 : 0) +
-          (after.type == 'tool' && after.toolStatus == 'error' ? 1 : 0),
+      Map.unmodifiable(nextFailures),
     );
   }
 

@@ -48,6 +48,44 @@ import 'session_automation_controls.dart';
 import 'permission_automation_policy.dart';
 import 'session_view_heartbeat.dart';
 
+class _AutoApprovalProgress extends ConsumerWidget {
+  const _AutoApprovalProgress({required this.chatKey});
+  final ChatKey chatKey;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final count = ref.watch(autoApprovalProgressProvider(chatKey));
+    final running = ref.watch(
+      chatControllerProvider(chatKey).select((chat) => chat.thinking),
+    );
+    if (!running) return const SizedBox.shrink();
+    // Reserve one line for the whole run so the first approval and subsequent
+    // counts cannot resize the transcript's viewport or move its scroll anchor.
+    return SizedBox(
+      key: const ValueKey('chat-auto-approval-slot'),
+      height: 22,
+      child: count == 0
+          ? null
+          : Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Đã tự duyệt $count yêu cầu',
+                  key: const ValueKey('chat-auto-approval-indicator'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: IosColors.resolve(IosColors.secondaryLabel, context),
+                  ),
+                ),
+              ),
+            ),
+    );
+  }
+}
+
 class ChatScreen extends ConsumerStatefulWidget {
   const ChatScreen({
     super.key,
@@ -625,7 +663,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
-    final automationError = ref.watch(sessionAutomationProvider(_key)).error;
+    final automationError = ref.watch(
+      sessionAutomationProvider(_key).select((automation) => automation.error),
+    );
     final permissionNotices = [?state.requestNotice, ?automationError];
     final login = state.authRequired
         ? ref.watch(cliAuthProvider(widget.serverId))[widget.lane.backend]
@@ -1238,6 +1278,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           ],
                         ),
                       ),
+                      _AutoApprovalProgress(chatKey: _key),
                       Container(
                         padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
                         decoration: BoxDecoration(

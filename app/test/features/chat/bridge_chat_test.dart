@@ -189,13 +189,21 @@ void main() {
     await automation.setAutoAccess(true);
     await fake.ask();
     await until(
-      () => fake.decisions.isNotEmpty && chat.read().requests.isEmpty,
+      () =>
+          fake.decisions.isNotEmpty &&
+          chat.read().requests.isEmpty &&
+          container
+                  .read(sessionAutomationProvider(key))
+                  .attempts['claude:permission-1']
+                  ?.status ==
+              AutoPermissionStatus.approved,
     );
     await automation.settled('claude:permission-1');
     expect(fake.decisions, ['once']);
     expect(fake.requests, contains('POST /permissions/permission-1/reply'));
     expect(chat.read().requests, isEmpty);
     expect(chat.read().progressEntries, isEmpty);
+    expect(chat.read().progressAnchors, isEmpty);
     await fake.emit('permission.requested', {
       'id': 'permission-1',
       'backend': 'claude',
@@ -254,11 +262,17 @@ void main() {
       () =>
           fake.decisions.length == 1 &&
           chat.read().canReply &&
-          chat.read().requests.isEmpty,
+          chat.read().requests.isEmpty &&
+          container
+                  .read(sessionAutomationProvider(key))
+                  .attempts['claude:permission-1']
+                  ?.status ==
+              AutoPermissionStatus.approved,
     );
     await automation.settled('claude:permission-1');
     expect(fake.decisions, ['once']);
     expect(chat.read().progressEntries, isEmpty);
+    expect(chat.read().progressAnchors, isEmpty);
     expect(
       fake.requests.where((path) => path.startsWith('POST /permissions/')),
       ['POST /permissions/permission-1/reply'],
@@ -277,6 +291,62 @@ void main() {
     await container.read(chatControllerProvider(key).notifier).reload();
     expect(fake.decisions, ['once']);
     expect(chat.read().requests, isEmpty);
+  });
+
+  test('temporary approval progress resets across a real SSE reconnect without replaying history', () async {
+    final progress = container.listen(
+      autoApprovalProgressProvider(key),
+      (_, _) {},
+    );
+    final automation = container.read(sessionAutomationProvider(key).notifier);
+    await automation.setAutoAccess(true);
+    await fake.emit('session.status', {'status': 'busy'});
+    final working = <String, dynamic>{
+      'id': 'working',
+      'role': 'assistant',
+      'createdAt': DateTime.now().toUtc().toIso8601String(),
+      'parts': [
+        {
+          'id': 'working-tool',
+          'type': 'tool',
+          'tool': 'Bash',
+          'status': 'running',
+          'input': {'command': 'pwd'},
+        },
+      ],
+    };
+    fake.history.add(working);
+    await fake.emit('message.created', working);
+    await until(() => chat.read().thinking);
+    await fake.ask();
+    await until(() => progress.read() == 1);
+    expect(chat.read().progressEntries, isEmpty);
+
+    fake.eventsGate = Completer<void>();
+    await fake.dropEvents();
+    await until(() => !chat.read().connected);
+    expect(progress.read(), 0);
+    fake.eventsGate!.complete();
+    await until(() => chat.read().canReply && chat.read().busy);
+    expect(progress.read(), 0);
+    await fake.emit('permission.requested', {
+      'id': 'permission-1',
+      'backend': 'claude',
+      'sessionId': FakeBridge.sessionId,
+      'tool': 'Read',
+    });
+    await automation.settled('claude:permission-1');
+    expect(progress.read(), 0);
+    await fake.ask(id: 'after-reconnect');
+    await until(() => progress.read() == 1);
+    await fake.emit('session.status', {'status': 'idle'});
+    await until(() => !chat.read().busy);
+    expect(progress.read(), 0);
+    await container.read(chatControllerProvider(key).notifier).reload();
+    expect(progress.read(), 0);
+    expect(chat.read().progressEntries, isEmpty);
+    expect(chat.read().progressAnchors, isEmpty);
+    expect(fake.decisions, ['once', 'once']);
   });
 
   test('Auto access removes a 404 request and never retries its replay after reconnect', () async {
