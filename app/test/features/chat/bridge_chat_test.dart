@@ -12,6 +12,7 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/settings/settings_controller.dart';
@@ -178,6 +179,34 @@ void main() {
     expect(answer.parts.first.type, 'reasoning');
     await fake.emit('session.status', {'status': 'idle'});
     await until(() => !chat.read().busy);
+  });
+
+  test('automatic bridge permission replies once with the local wire ID and ignores replay after resolution', () async {
+    await container
+        .read(sessionAutomationProvider(key).notifier)
+        .setAutoAccess(true);
+    await fake.ask();
+    await until(
+      () => fake.decisions.isNotEmpty && chat.read().progressEntries.isNotEmpty,
+    );
+    expect(fake.decisions, ['once']);
+    expect(fake.requests, contains('POST /permissions/permission-1/reply'));
+    expect(chat.read().requests, isEmpty);
+    expect(chat.read().progressEntries.single.text, 'Đã tự duyệt: Read');
+    await fake.emit('permission.requested', {
+      'id': 'permission-1',
+      'backend': 'claude',
+      'sessionId': FakeBridge.sessionId,
+      'tool': 'Read',
+      'input': {'file_path': '${FakeBridge.directory}/sample.txt'},
+      'createdAt': DateTime.now().toUtc().toIso8601String(),
+    });
+    await until(
+      () => !container.read(lanesControllerProvider('server')).isLoading,
+    );
+    await container.read(lanesControllerProvider('server').notifier).refresh();
+    expect(fake.decisions, ['once']);
+    expect(chat.read().requests, isEmpty);
   });
 
   test('once/always/reject replies use bridge IDs; stop interrupts; notifications deduplicate', () async {

@@ -41,6 +41,9 @@ import 'chat_state.dart';
 import 'message_view.dart';
 import 'model_picker.dart';
 import 'request_cards.dart';
+import 'session_automation.dart';
+import 'session_automation_controls.dart';
+import 'permission_automation_policy.dart';
 
 class ChatScreen extends ConsumerStatefulWidget {
   const ChatScreen({
@@ -170,7 +173,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             (message) =>
                 !priorIds.contains(message.info.id) &&
                 message.info.role == 'user' &&
-                message.text == text.trim(),
+                (message.text == text.trim() ||
+                    message.text == promptWithAutoMerge(text, enabled: true)),
           );
       if (!retained || ref.read(chatPreferencesProvider(_key)).draft == text) {
         _text.text = text;
@@ -457,6 +461,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       builder: (context) => CupertinoActionSheet(
         title: const Text('Thao tác với chat'),
         actions: [
+          SessionAutomationControls(chatKey: _key),
           for (final entry in const [
             ('reload', 'Tải lại chat'),
             ('install', 'Cài provider…'),
@@ -605,6 +610,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
+    final automationError = ref.watch(sessionAutomationProvider(_key)).error;
     final login = state.authRequired
         ? ref.watch(cliAuthProvider(widget.serverId))[widget.lane.backend]
         : null;
@@ -922,6 +928,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           child: Text('Đang chờ kết nối với server…'),
                         ),
                       if (state.loading) const LinearProgressIndicator(),
+                      if (automationError != null)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Text(automationError),
+                        ),
                       if (state.error case final error?
                           when !state.authRequired)
                         Padding(

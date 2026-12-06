@@ -16,6 +16,8 @@ import '../lanes/lanes_controller.dart';
 import '../progress/progress_state.dart';
 import 'chat_reducer.dart';
 import 'chat_state.dart';
+import 'permission_automation_policy.dart';
+import 'session_automation.dart';
 
 class ChatPreferences {
   const ChatPreferences({
@@ -102,10 +104,16 @@ class ChatController extends Notifier<ChatState> {
   final _unanchoredMessages = <String>{};
   Future<void>? _optionsLoading;
   String? _outboxError;
+  SessionAutomationController get _automation =>
+      ref.read(sessionAutomationProvider(key).notifier);
 
   @override
   ChatState build() {
     final lanes = ref.read(lanesControllerProvider(key.serverId).notifier);
+    ref.read(sessionAutomationHubProvider).attachServer(key.serverId);
+    ref.listen(sessionAutomationProvider(key), (_, next) {
+      state = _withAutomation(state, next);
+    });
     _directory =
         ref
             .read(lanesControllerProvider(key.serverId))
@@ -312,7 +320,22 @@ class ChatController extends Notifier<ChatState> {
       }
       final wasBusy = state.busy;
       _refreshing?.events.add(event);
-      state = apply(state, event);
+      if (event.type == 'permission.asked') {
+        _automation.observe(
+          PermissionRequest.fromJson(event.properties),
+          _directory,
+        );
+      } else if (event.type == 'permission.replied') {
+        _automation.resolve(
+          jsonString(event.properties['requestID']) ??
+              jsonString(event.properties['id']) ??
+              '',
+        );
+      }
+      final updated = apply(state, event);
+      state = event.type.startsWith('permission.')
+          ? _withAutomation(updated, ref.read(sessionAutomationProvider(key)))
+          : updated;
       if (event.type == 'message.updated') {
         final info = MessageInfo.fromJson(jsonObject(event.properties['info']));
         _trace('message.confirmed', messageId: info.id, model: info.model);
@@ -632,12 +655,65 @@ class ChatController extends Notifier<ChatState> {
     )) {
       snapshot = apply(snapshot, event);
     }
-    state = snapshot.copyWith(
-      replying: {
-        for (final entry in snapshot.replying.entries)
-          if (snapshot.requests.any((r) => r.id == entry.key))
-            entry.key: entry.value,
-      },
+    if (T == PermissionRequest) {
+      _automation.snapshot(
+        snapshot.requests.whereType<PermissionRequest>().toList(),
+        _directory,
+      );
+    }
+    state = _withAutomation(
+      snapshot.copyWith(
+        replying: {
+          for (final entry in snapshot.replying.entries)
+            if (snapshot.requests.any((r) => r.id == entry.key))
+              entry.key: entry.value,
+        },
+      ),
+      ref.read(sessionAutomationProvider(key)),
+    );
+  }
+
+  ChatState _withAutomation(
+    ChatState snapshot,
+    SessionAutomationState automation,
+  ) {
+    final entries = [...snapshot.progressEntries];
+    final anchors = {...snapshot.progressAnchors};
+    for (final attempt in automation.attempts.values) {
+      if (attempt.status != AutoPermissionStatus.approved) continue;
+      final text = 'Đã tự duyệt: ${attempt.label}';
+      if (entries.any(
+        (entry) => entry.text == text && entry.at == attempt.at,
+      )) {
+        continue;
+      }
+      final entry = ProgressEntry(text: text, at: attempt.at);
+      entries.add(entry);
+      final message = snapshot.messages.lastOrNull;
+      anchors[entry] = (
+        messageId: message?.info.id ?? '',
+        partId: message?.parts.lastOrNull?.id ?? '',
+      );
+    }
+    final requests = <String, ChatRequest>{
+      for (final request in snapshot.requests)
+        if (request is! PermissionRequest || !automation.hides(request.id))
+          request.id: request,
+      for (final request in automation.visibleRequests) request.id: request,
+    };
+    final nextRequests = requests.values.toList();
+    final sameRequests =
+        nextRequests.length == snapshot.requests.length &&
+        nextRequests.indexed.every(
+          (entry) => identical(entry.$2, snapshot.requests[entry.$1]),
+        );
+    final addedEntries = entries.length != snapshot.progressEntries.length;
+    if (sameRequests && !addedEntries) return snapshot;
+    return snapshot.copyWith(
+      requests: sameRequests ? null : nextRequests,
+      progressEntries: addedEntries ? entries : null,
+      progressAnchors: addedEntries ? anchors : null,
+      revision: snapshot.revision + (addedEntries ? 1 : 0),
     );
   }
 
@@ -850,22 +926,41 @@ class ChatController extends Notifier<ChatState> {
     final preferences = ref.read(chatPreferencesProvider(key));
     final drafts = ref.read(chatPreferencesProvider(key).notifier);
     final outbox = ref.read(outboxControllerProvider(key.serverId).notifier);
+    final automation = _automation;
+    final automationState = ref.read(sessionAutomationProvider(key));
+    final permissions = capabilitiesFor(
+      ref.read(laneClientProvider(key.serverId)),
+      key.sessionId,
+    ).permissions;
+    final directory = _directory;
+    final model =
+        preferences.model ?? state.lastModel ?? state.options.defaultModel;
+    final agent =
+        preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
     // Capture retained notifiers before returning. No continuation uses this
     // auto-disposed controller, including while storage or handoff is awaiting.
-    final queued = outbox.enqueue(
-      sessionId: key.sessionId,
-      directory: _directory,
-      text: text,
-      attachments: attachments,
-      model: preferences.model ?? state.lastModel ?? state.options.defaultModel,
-      agent: preferences.agent ?? state.lastAgent ?? state.options.defaultAgent,
-      onPersisted: () {
-        drafts.clearSentDraft(preferences.draft);
-        drafts.clearSentAttachments(attachments);
-        onPersisted?.call();
-      },
-    );
-    return queued.then(outbox.deliver).catchError((Object _) => false);
+    Future<bool> enqueue(bool autoMerge) {
+      final queued = outbox.enqueue(
+        sessionId: key.sessionId,
+        directory: directory,
+        text: promptWithAutoMerge(text, enabled: permissions && autoMerge),
+        attachments: attachments,
+        model: model,
+        agent: agent,
+        onPersisted: () {
+          drafts.clearSentDraft(preferences.draft);
+          drafts.clearSentAttachments(attachments);
+          onPersisted?.call();
+        },
+      );
+      return queued.then(outbox.deliver).catchError((Object _) => false);
+    }
+
+    return automationState.loaded
+        ? enqueue(automationState.policy.autoMerge)
+        : automation.restored.then(
+            (_) => enqueue(automation.currentPolicy.autoMerge),
+          );
   }
 
   Future<bool> retry(String id) =>
@@ -938,15 +1033,25 @@ class ChatController extends Notifier<ChatState> {
   Future<void> replyPermission(
     PermissionRequest request,
     PermissionReply reply,
-  ) => _reply(
-    request.id,
-    reply.name,
-    () => _requireClient().replyPermission(
-      request.id,
-      reply,
-      directory: _directory,
-    ),
-  );
+  ) {
+    if (request.sessionId != key.sessionId ||
+        state.replying.containsKey(request.id) ||
+        !_automation.beginManual(request.id)) {
+      return Future.value();
+    }
+    return _reply(request.id, reply.name, () async {
+      try {
+        await _requireClient().replyPermission(
+          request.id,
+          reply,
+          directory: _directory,
+        );
+      } catch (_) {
+        if (ref.mounted) _automation.manualFailed(request.id);
+        rethrow;
+      }
+    });
+  }
 
   Future<void> replyQuestion(
     QuestionRequest request,
