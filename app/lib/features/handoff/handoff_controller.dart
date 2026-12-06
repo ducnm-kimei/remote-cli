@@ -49,7 +49,12 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     return {};
   }
 
-  void _retryDeliveryLater() {
+  OpencodeClient? get _client {
+    final client = ref.read(laneClientProvider(serverId));
+    return client is MultiAgentClient ? client.opencode : client;
+  }
+
+  void _retryPendingLater() {
     if (!ref.mounted || _recoveryTimer?.isActive == true) return;
     _recoveryTimer = Timer(const Duration(seconds: 5), () {
       if (ref.mounted) unawaited(recoverPending());
@@ -63,6 +68,22 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
   void onEvent(OpencodeEvent event) {
     final id = event.sessionID;
     if (id == null || _transfers.containsKey(id)) return;
+    final outgoing = ref
+        .read(handoffRepositoryProvider)
+        .asData
+        ?.value
+        .outgoing(serverId, id);
+    if (outgoing?.needsSourceArchive == true &&
+        const {
+          'session.idle',
+          'session.status',
+          'permission.replied',
+          'question.replied',
+          'question.rejected',
+        }.contains(event.type)) {
+      unawaited(recoverPending());
+      return;
+    }
     final error = event.type == 'session.error'
         ? opencodeError(event.properties['error'])
         : event.type == 'message.updated'
@@ -99,7 +120,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     String id, {
     ChatModel? selectedModel,
   }) async {
-    final client = ref.read(laneClientProvider(serverId));
+    final client = _client;
     final lanes = ref.read(lanesControllerProvider(serverId));
     final lane = lanes.lanes[id];
     if (client == null ||
@@ -237,15 +258,22 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
   }
 
   Future<void> recoverPending() async {
-    final client = ref.read(laneClientProvider(serverId));
+    final client = _client;
     if (client == null) return;
     try {
       final data = await ref.read(handoffRepositoryProvider.future);
-      for (final link in data.links.where((l) => l.serverId == serverId)) {
+      for (final retained in data.links.where((l) => l.serverId == serverId)) {
+        final link =
+            ref
+                .read(handoffRepositoryProvider)
+                .asData
+                ?.value
+                .outgoing(serverId, retained.oldId) ??
+            retained;
         ref
             .read(ephemeralSessionRegistryProvider(serverId))
             .markHandoffTarget(link.newId);
-        if (link.accepted) continue;
+        if (link.accepted && !link.needsSourceArchive) continue;
         if (_transfers.containsKey(link.oldId)) continue;
         final operation = _recover(client, link);
         _transfers[link.oldId] = operation;
@@ -261,7 +289,17 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
   }
 
   Future<LaneLink?> _recover(OpencodeClient client, LaneLink link) async {
-    _put(link.oldId, const LaneHandoffState(transferring: true));
+    final previous = state[link.oldId];
+    final delivering = !link.accepted;
+    _put(
+      link.oldId,
+      LaneHandoffState(
+        decision: previous?.decision ?? const HandoffDecision(),
+        transferring: delivering,
+        link: previous?.link,
+        error: link.archiveMessage,
+      ),
+    );
     try {
       final recovered = await ref
           .read(handoffServiceProvider)
@@ -269,11 +307,24 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
             client: client,
             link: link,
             saveLink: ref.read(handoffRepositoryProvider.notifier).link,
+            onSourceArchived: ref
+                .read(lanesControllerProvider(serverId).notifier)
+                .handoffSourceArchived,
           );
-      _put(link.oldId, LaneHandoffState(link: recovered));
-      ref
-          .read(lanesControllerProvider(serverId).notifier)
-          .handoffCompleted(recovered);
+      _put(
+        link.oldId,
+        LaneHandoffState(
+          decision: previous?.decision ?? const HandoffDecision(),
+          link: delivering ? recovered : previous?.link,
+          error: recovered.archiveMessage,
+        ),
+      );
+      if (delivering && recovered.accepted) {
+        ref
+            .read(lanesControllerProvider(serverId).notifier)
+            .handoffCompleted(recovered);
+      }
+      if (recovered.retrySourceArchive) _retryPendingLater();
       return recovered;
     } catch (_) {
       _put(
@@ -282,7 +333,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
           error: 'Bàn giao đang chờ kết nối lại để gửi tiếp.',
         ),
       );
-      _retryDeliveryLater();
+      _retryPendingLater();
       return null;
     }
   }
@@ -294,7 +345,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     String? agent,
     required bool manual,
   }) async {
-    final client = ref.read(laneClientProvider(serverId));
+    final client = _client;
     final lanes = ref.read(lanesControllerProvider(serverId));
     final lane = lanes.lanes[id];
     if (client == null ||
@@ -306,7 +357,9 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
       return null;
     }
     final data = await ref.read(handoffRepositoryProvider.future);
-    if (data.outgoing(serverId, id) case final link?) return link;
+    if (data.outgoing(serverId, id) case final link?) {
+      return _recover(client, link);
+    }
     // Never abort an active agent, including when the user taps the manual action.
     if ((await client.sessionStatus(directory: lane.directory))[id]?.isBusy ==
         true) {
@@ -353,12 +406,23 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
             reason: manual ? 'Chuyển lane thủ công.' : decision.reason,
             saveLink: ref.read(handoffRepositoryProvider.notifier).link,
             writeMarker: true,
+            onSourceArchived: ref
+                .read(lanesControllerProvider(serverId).notifier)
+                .handoffSourceArchived,
           );
       await ref.read(lanesControllerProvider(serverId).notifier).refresh();
-      _put(id, LaneHandoffState(decision: decision, link: link));
+      _put(
+        id,
+        LaneHandoffState(
+          decision: decision,
+          link: link,
+          error: link.archiveMessage,
+        ),
+      );
       ref
           .read(lanesControllerProvider(serverId).notifier)
           .handoffCompleted(link);
+      if (link.retrySourceArchive) _retryPendingLater();
       return link;
     } catch (_) {
       _put(
@@ -368,7 +432,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
           error: 'Không hoàn tất chuyển lane. Kiểm tra kết nối; liên kết lane đã tạo được giữ lại.',
         ),
       );
-      _retryDeliveryLater();
+      _retryPendingLater();
       rethrow;
     }
   }

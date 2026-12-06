@@ -55,6 +55,7 @@ class LaneLinkBanner extends StatelessWidget {
             ? 'Lane này đã chuyển sang › ${link.newTitle}'
             : '← Tiếp nối từ ${link.oldTitle}',
       ),
+      subtitle: link.archiveMessage == null ? null : Text(link.archiveMessage!),
       trailing: const Icon(Icons.chevron_right),
     ),
   );

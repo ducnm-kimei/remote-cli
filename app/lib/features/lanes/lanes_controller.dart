@@ -120,6 +120,7 @@ class LanesController extends Notifier<LaneState> {
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
   final _restoringPinned = <String>{};
+  final _handoffArchives = <String, OpencodeSession>{};
 
   // Chat subscribers share the existing transport; no additional HTTP SSE stream.
   Stream<OpencodeEvent> get events => _events.stream;
@@ -343,6 +344,7 @@ class LanesController extends Notifier<LaneState> {
           false);
 
   void _onEvent(OpencodeEvent event) {
+    event = _protectHandoffArchive(event);
     _buffer?.add(event);
     final before = state;
     state = apply(state, event);
@@ -372,6 +374,56 @@ class LanesController extends Notifier<LaneState> {
     if (backendForSession(event.sessionID ?? '') == AgentBackendId.opencode) {
       ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
     }
+  }
+
+  OpencodeEvent _protectHandoffArchive(OpencodeEvent event) {
+    final archived = _handoffArchives[event.sessionID];
+    if (archived == null ||
+        !const {'session.created', 'session.updated'}.contains(event.type)) {
+      return event;
+    }
+    final info = jsonObject(event.properties['info']);
+    final time = jsonObject(info['time']);
+    final updated = jsonTime(time['updated']);
+    final boundary = archived.updatedAt ?? archived.archivedAt!;
+    if (updated != null && updated.isAfter(boundary)) {
+      // A later server update can be an explicit restore from another client.
+      if (time.containsKey('archived') &&
+          OpencodeSession.fromJson(info).archivedAt == null) {
+        _handoffArchives.remove(archived.id);
+      }
+      return event;
+    }
+    return OpencodeEvent(
+      type: event.type,
+      directory: event.directory,
+      receivedAt: event.receivedAt,
+      properties: {
+        ...event.properties,
+        'info': {
+          ...info,
+          'time': {
+            ...time,
+            'archived': archived.archivedAt!.millisecondsSinceEpoch,
+          },
+        },
+      },
+    );
+  }
+
+  void handoffSourceArchived(OpencodeSession session) {
+    if (!ref.mounted || session.archivedAt == null) return;
+    _handoffArchives[session.id] = session;
+    // Buffer the authoritative response too: a snapshot started before PATCH
+    // must replay it after loading, just like a session.updated SSE event.
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.updated',
+        directory: session.directory,
+        properties: {'info': session.toJson()},
+        receivedAt: DateTime.now().toUtc(),
+      ),
+    );
   }
 
   void handoffCompleted(LaneLink link) {
@@ -828,6 +880,7 @@ class LanesController extends Notifier<LaneState> {
       restore: restore,
     );
     if (!_current(generation)) return;
+    if (restore) _handoffArchives.remove(lane.id);
     _onEvent(
       OpencodeEvent(
         type: 'session.updated',
