@@ -2400,11 +2400,16 @@ class Bridge:
                 self.db.execute("UPDATE session_flags SET archived=0,restored_at=?,restore_hold=? WHERE id=?",
                                 (at, time.time() if manual else None, sid))
 
+    def should_restore_archive(self, flag, activity):
+        # Metadata changes and late CLI output must not undo an explicit archive.
+        # Restore and new app prompts have their own explicit set_archive paths.
+        return bool(flag.get("archived") and flag.get("archivedBy") != "manual" and
+                    flag.get("archiveActivity") is not None and activity > flag["archiveActivity"])
+
     def apply_flags(self, session, restore=True):
         flag = self.flag(session["id"])
         activity = self.activity_time(session, flag)
-        if (restore and flag.get("archived") and flag.get("archiveActivity") is not None and
-                activity > flag["archiveActivity"] and not self.auto_archive_dry_run):
+        if restore and self.should_restore_archive(flag, activity) and not self.auto_archive_dry_run:
             self.set_archive(session["id"], False, activity)
             flag = self.flag(session["id"])
             session.update(archived=False)
@@ -2481,19 +2486,19 @@ class Bridge:
                 if source.get("status") in ("active", "busy") or source.get("state") in ("running", "waiting"):
                     sources[sid].update(status=source["status"], state=source["state"])
         with self.lock:
-            flags = {sid: (archived, activity, hold, viewed, watermark)
-                     for sid, archived, activity, hold, viewed, watermark in self.db.execute(
-                         "SELECT id,archived,activity_at,restore_hold,viewed_at,archive_activity FROM session_flags")}
+            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt", "archiveActivity"), row[1:]))
+                     for row in self.db.execute(
+                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity FROM session_flags")}
         if not apply:
             return 0
         cutoff = time.time() - self.auto_archive_minutes * 60
         candidates = []
         for sid, source in sources.items():
-            archived, activity, hold, viewed, watermark = flags.get(sid, (0, 0, 0, 0, None))
-            latest = self.activity_time(source, {"activityAt": activity})
-            if (archived and watermark is not None and latest > watermark or
-                    not archived and self.auto_archive_minutes and latest and latest <= cutoff and
-                    latest > (hold or 0) and (viewed or 0) < cutoff):
+            flag = flags.get(sid, {})
+            latest = self.activity_time(source, flag)
+            if (self.should_restore_archive(flag, latest) or
+                    not flag.get("archived") and self.auto_archive_minutes and latest and latest <= cutoff and
+                    latest > (flag.get("restoreHold") or 0) and (flag.get("viewedAt") or 0) < cutoff):
                 candidates.append((sid, source))
         changed = 0
         for sid, source in candidates:
@@ -2511,8 +2516,7 @@ class Bridge:
                     self.check_open()
                     flag = self.flag(sid)
                     activity = self.activity_time(source, flag)
-                    restore = (flag.get("archived") and flag.get("archiveActivity") is not None and
-                               activity > flag["archiveActivity"])
+                    restore = self.should_restore_archive(flag, activity)
                     self.classify_session(source, sid in stored,
                                           any(value["request"]["sessionId"] == sid for value in self.pending.values()))
                     eligible = (not flag.get("archived") and self.auto_archive_minutes and activity and activity <= cutoff
