@@ -15,6 +15,7 @@ import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
 import '../../support/fake_secure_store.dart';
+import 'shell_command_fixture.dart';
 
 const _uuid = '7df7203c-3928-4c5d-a4e4-b9dbdee5899b';
 const _localSession = 'default:$_uuid';
@@ -281,6 +282,47 @@ void main() {
             !jsonEncode(d.toJson()).contains('sample.dart'),
       ),
       isTrue,
+    );
+  });
+
+  test('worktree inspection through permission.requested replies once without transcript changes', () async {
+    await automation.setAutoAccess(true);
+    final chat = container.listen(chatControllerProvider(_key), (_, _) {});
+    addTearDown(chat.close);
+    await container.pump();
+    await _until(
+      () =>
+          container.read(sessionAutomationProvider(_key)).activity ==
+          'Đang tự duyệt',
+    );
+    final before = chat.read();
+    await fake.ask(
+      'inspection',
+      tool: 'Bash',
+      input: {'command': workshopInspectionCommand},
+    );
+    await _until(() => fake.replies.isNotEmpty);
+    await automation.settled('claude:inspection');
+    await fake.emit('permission.requested', {
+      'id': 'inspection',
+      'backend': 'claude',
+      'sessionId': _localSession,
+      'tool': 'Bash',
+      'input': {'command': workshopInspectionCommand},
+    });
+    await container.read(lanesControllerProvider('server').notifier).refresh();
+    expect(fake.replies.single.path, '/permissions/inspection/reply');
+    expect(fake.replies.single.body, {'decision': 'once'});
+    expect(
+      container.read(sessionAutomationProvider(_key)).visibleRequests,
+      isEmpty,
+    );
+    expect(chat.read().requests, isEmpty);
+    expect(chat.read().messages, before.messages);
+    expect(chat.read().progressEntries, before.progressEntries);
+    expect(
+      chat.read().agentTimeline.items.map((item) => item.id),
+      before.agentTimeline.items.map((item) => item.id),
     );
   });
 

@@ -18,6 +18,7 @@ enum PermissionManualReason {
   question('cần bạn trả lời câu hỏi'),
   credentials('yêu cầu nhập mật khẩu/đăng nhập'),
   denied('yêu cầu có quyết định từ chối (deny)'),
+  shellSyntax('lệnh có cú pháp shell phức tạp chưa phân tích được an toàn'),
   unsafeCommand('không phân tích được lệnh một cách an toàn');
 
   const PermissionManualReason(this.label);
@@ -170,7 +171,7 @@ _ShellAnalysis _analyzeShell(String source, [int depth = 0]) {
   try {
     return _ShellParser(source, depth).parse();
   } on FormatException {
-    return _unsafeShell;
+    return const _ShellAnalysis(reason: PermissionManualReason.shellSyntax);
   }
 }
 
@@ -178,18 +179,34 @@ typedef _ShellWord = ({String text, bool dynamic});
 
 class _ShellCommand {
   final words = <_ShellWord>[];
+  final children = <_ShellCommand>[];
   final substitutions = <_ShellAnalysis>[];
   final documents = <({String body, bool expand})>[];
   _ShellCommand? pipedFrom;
   bool redirectedInput = false;
+  bool terminalInput = false;
+  bool readLoop = false;
 
-  _ShellAnalysis analyze(int depth) {
+  _ShellAnalysis analyze(
+    int depth, {
+    bool inReadLoop = false,
+    bool streamedInput = false,
+  }) {
+    final loop = inReadLoop || readLoop;
+    final streamed =
+        !terminalInput &&
+        (streamedInput || redirectedInput || pipedFrom != null);
+    final results = [
+      ...substitutions,
+      for (final child in children)
+        child.analyze(depth, inReadLoop: loop, streamedInput: streamed),
+    ];
     final text = words.map((w) => w.text).toList();
     final start = _commandStart(text);
     if (start < 0) return _unsafeShell;
     if (start >= words.length) {
       return _combine([
-        ...substitutions,
+        ...results,
         for (final document in documents.where((d) => d.expand))
           _ShellParser(document.body, depth + 1).expansions(),
       ]);
@@ -197,13 +214,7 @@ class _ShellCommand {
     if (words[start].dynamic) return _unsafeShell;
     final executable = text[start].split('/').last.toLowerCase();
     final args = words.sublist(start + 1);
-    if (const {
-          'read',
-          'login',
-          'signin',
-          'passwd',
-          'getpass',
-        }.contains(executable) ||
+    if (const {'login', 'signin', 'passwd', 'getpass'}.contains(executable) ||
         (const {
               'gh',
               'glab',
@@ -216,29 +227,25 @@ class _ShellCommand {
             }.contains(executable) &&
             args.any(
               (w) => const {'login', 'signin', 'sign-in'}.contains(w.text),
-            ))) {
+            )) ||
+        (executable == 'read' &&
+            _interactiveRead(args) &&
+            !(loop && streamed))) {
       return const _ShellAnalysis(reason: PermissionManualReason.credentials);
     }
-    // These constructs need a full shell grammar. Never guess executable positions.
+    // Declaration and test arguments are data, but their substitutions execute.
     if (const {
-      'if',
-      'then',
-      'else',
-      'fi',
-      'for',
-      'while',
-      'until',
-      'do',
-      'done',
-      'case',
-      'esac',
-      'function',
-      '{',
-      '}',
+      'local',
+      'export',
+      'readonly',
+      'declare',
+      'typeset',
+      '[',
+      '[[',
+      'test',
     }.contains(executable)) {
-      return _unsafeShell;
+      return _combine([...results, const _ShellAnalysis(onlyMerge: true)]);
     }
-    final results = [...substitutions];
     final shell = _shells.contains(executable);
     final evaluates = executable == 'eval';
     final sources = const {'source', '.'}.contains(executable);
@@ -321,6 +328,33 @@ class _ShellCommand {
   }
 }
 
+bool _interactiveRead(List<_ShellWord> args) {
+  const valueOptions = {'-a', '-d', '-i', '-n', '-N', '-t', '-u'};
+  var options = true;
+  for (var index = 0; index < args.length; index++) {
+    final arg = args[index].text;
+    if (options && arg == '--') {
+      options = false;
+    } else if (options && arg.startsWith('-')) {
+      // Flags can be combined, as in `read -rs` or `read -rp prompt line`.
+      final flags = arg.substring(1);
+      for (var flag = 0; flag < flags.length; flag++) {
+        if (flags[flag] == 's' || flags[flag] == 'p') return true;
+        if (valueOptions.contains('-${flags[flag]}')) {
+          if (flag == flags.length - 1) index++;
+          break;
+        }
+      }
+    } else if (RegExp(
+      r'pass|password|token|secret|key',
+      caseSensitive: false,
+    ).hasMatch(arg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 class _HereDocument {
   _HereDocument(this.command, this.delimiter, this.expand, this.stripTabs);
   final _ShellCommand command;
@@ -344,26 +378,17 @@ class _ShellParser {
   _ShellAnalysis parse({String? end}) {
     if (depth > 4) invalid();
     _end = end;
-    final commands = <_ShellCommand>[];
-    var command = _ShellCommand();
-    var needsCommand = false;
-    void finish() {
-      if (command.words.isNotEmpty ||
-          command.substitutions.isNotEmpty ||
-          command.redirectedInput) {
-        commands.add(command);
-      }
-      command = _ShellCommand();
+    final commands = _list(end: end, allowEmpty: true);
+    if (end != null) {
+      if (ended || char != end) invalid();
+      index++;
     }
+    return _combine(commands.map((c) => c.analyze(depth)).toList());
+  }
 
+  void _space() {
     while (!ended) {
-      if (char == end) {
-        if (_documents.isNotEmpty || needsCommand) invalid();
-        index++;
-        finish();
-        return _combine(commands.map((c) => c.analyze(depth)).toList());
-      }
-      if (char == ' ' || char == '\t' || char == '\r') {
+      if (' \t\r'.contains(char)) {
         index++;
       } else if (source.startsWith('\\\n', index)) {
         index += 2;
@@ -371,37 +396,265 @@ class _ShellParser {
         while (!ended && char != '\n') {
           index++;
         }
-      } else if (char == '\n') {
-        index++;
-        if (!needsCommand) finish();
-        _readDocuments();
-      } else if (';|&'.contains(char)) {
-        final separator = char;
-        if (command.words.isEmpty && command.substitutions.isEmpty) invalid();
-        final previous = command;
-        index++;
-        final doubled = !ended && char == separator;
-        if (doubled) index++;
-        needsCommand = separator == '|' || (separator == '&' && doubled);
-        finish();
-        if (separator == '|' && !doubled) command.pipedFrom = previous;
-      } else if (char == '(') {
-        final nested = _ShellParser(source, depth + 1, index + 1);
-        command.substitutions.add(nested.parse(end: ')'));
-        index = nested.index;
-        needsCommand = false;
-      } else if (char == ')') {
-        invalid();
-      } else if (char == '<' || char == '>') {
-        _redirect(command);
       } else {
-        command.words.add(_word(command));
-        needsCommand = false;
+        break;
       }
     }
-    if (end != null || needsCommand || _documents.isNotEmpty) invalid();
-    finish();
-    return _combine(commands.map((c) => c.analyze(depth)).toList());
+  }
+
+  void _lines() {
+    _space();
+    while (!ended && char == '\n') {
+      index++;
+      _readDocuments();
+      _space();
+    }
+  }
+
+  bool _at(String word) {
+    if (!source.startsWith(word, index)) return false;
+    if (const {')', ';;', ';&', ';;&'}.contains(word)) return true;
+    final next = index + word.length;
+    return next == source.length ||
+        source[next] == _end ||
+        ' \t\r\n;|&()<>'.contains(source[next]);
+  }
+
+  void _expect(String word) {
+    _space();
+    if (!_at(word)) invalid();
+    index += word.length;
+  }
+
+  List<_ShellCommand> _list({
+    Set<String> stops = const {},
+    String? end,
+    int nesting = 0,
+    bool allowEmpty = false,
+  }) {
+    final commands = <_ShellCommand>[];
+    var needsCommand = false;
+    var afterCommand = false;
+    _ShellCommand? pipedFrom;
+    while (true) {
+      _space();
+      if (!ended && char == '\n') {
+        index++;
+        _readDocuments();
+        if (!needsCommand) afterCommand = false;
+        continue;
+      }
+      final stop = stops.where(_at).firstOrNull;
+      if (ended || char == end || stop != null) {
+        if (needsCommand ||
+            _documents.isNotEmpty ||
+            (commands.isEmpty && !allowEmpty) ||
+            (afterCommand &&
+                stop != null &&
+                !const {';;', ';&', ';;&'}.contains(stop))) {
+          invalid();
+        }
+        return commands;
+      }
+      if (afterCommand) {
+        if (!';|&'.contains(char)) invalid();
+        final separator = char;
+        index++;
+        final doubled = !ended && char == separator;
+        if (separator == ';' && doubled) invalid();
+        if (doubled) index++;
+        needsCommand = separator == '|' || (separator == '&' && doubled);
+        if (separator == '|' && !doubled) pipedFrom = commands.last;
+        afterCommand = false;
+        continue;
+      }
+      final command = _command(nesting);
+      command.pipedFrom = pipedFrom;
+      pipedFrom = null;
+      commands.add(command);
+      needsCommand = false;
+      afterCommand = true;
+    }
+  }
+
+  _ShellCommand _command(int nesting) {
+    if (nesting > 64) invalid();
+    _space();
+    if (ended || ';|&)'.contains(char) || char == _end) invalid();
+    final command = _ShellCommand();
+    if (_at('!')) {
+      index++;
+      command.children.add(_command(nesting + 1));
+    } else if (_at('if')) {
+      index += 2;
+      while (true) {
+        command.children.addAll(_list(stops: {'then'}, nesting: nesting + 1));
+        _expect('then');
+        command.children.addAll(
+          _list(stops: {'elif', 'else', 'fi'}, nesting: nesting + 1),
+        );
+        if (!_at('elif')) break;
+        index += 4;
+      }
+      if (_at('else')) {
+        index += 4;
+        command.children.addAll(_list(stops: {'fi'}, nesting: nesting + 1));
+      }
+      _expect('fi');
+    } else if (_at('while') || _at('until')) {
+      command.readLoop = true;
+      index += 5;
+      command.children.addAll(_list(stops: {'do'}, nesting: nesting + 1));
+      _expect('do');
+      command.children.addAll(_list(stops: {'done'}, nesting: nesting + 1));
+      _expect('done');
+    } else if (_at('for')) {
+      index += 3;
+      _space();
+      final variable = _word(command);
+      if (variable.dynamic ||
+          !RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(variable.text)) {
+        invalid();
+      }
+      _space();
+      if (_at('in')) {
+        index += 2;
+        while (true) {
+          _space();
+          if (ended || char == ';' || char == '\n') break;
+          if ('|&()<>'.contains(char)) invalid();
+          _word(command); // Iteration values are data; substitutions execute.
+        }
+      }
+      if (ended || (char != ';' && char != '\n')) invalid();
+      index++;
+      _readDocuments();
+      _lines();
+      _expect('do');
+      command.children.addAll(_list(stops: {'done'}, nesting: nesting + 1));
+      _expect('done');
+    } else if (_at('case')) {
+      index += 4;
+      _space();
+      _word(command);
+      _lines();
+      _expect('in');
+      _lines();
+      while (!_at('esac')) {
+        if (ended) invalid();
+        if (char == '(') index++;
+        while (true) {
+          _space();
+          _word(command); // Patterns are not executable positions.
+          _space();
+          if (ended) invalid();
+          if (char != '|') break;
+          index++;
+        }
+        _expect(')');
+        command.children.addAll(
+          _list(
+            stops: {';;', ';&', ';;&', 'esac'},
+            nesting: nesting + 1,
+            allowEmpty: true,
+          ),
+        );
+        if (_at('esac')) break;
+        final separator = [';;&', ';;', ';&'].where(_at).firstOrNull;
+        if (separator == null) invalid();
+        index += separator.length;
+        _lines();
+      }
+      _expect('esac');
+    } else if (_at('{') || char == '(') {
+      final brace = char == '{';
+      index++;
+      command.children.addAll(
+        _list(
+          stops: brace ? {'}'} : const {},
+          end: brace ? null : ')',
+          nesting: nesting + 1,
+        ),
+      );
+      _expect(brace ? '}' : ')');
+    } else if (_at('function') ||
+        RegExp(r'[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)')
+                .matchAsPrefix(source, index) !=
+            null) {
+      final keyword = _at('function');
+      if (keyword) index += 8;
+      _space();
+      final name = _word(command);
+      if (name.dynamic ||
+          !RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(name.text)) {
+        invalid();
+      }
+      _space();
+      if (!ended && char == '(') {
+        index++;
+        _expect(')');
+      } else if (!keyword) {
+        invalid();
+      }
+      _lines();
+      if (ended || (!_at('{') && char != '(')) invalid();
+      command.children.add(_command(nesting + 1));
+    } else if (_at('[[')) {
+      index += 2;
+      command.words.add((text: '[[', dynamic: false));
+      while (true) {
+        _lines();
+        if (ended) invalid();
+        if (_at(']]')) {
+          index += 2;
+          break;
+        }
+        if ('()<>|&!'.contains(char)) {
+          index++;
+        } else {
+          _word(command);
+        }
+      }
+    } else {
+      if (const {
+        'then',
+        'elif',
+        'else',
+        'fi',
+        'do',
+        'done',
+        'in',
+        'esac',
+        '}',
+      }.any(_at)) {
+        invalid();
+      }
+      while (true) {
+        _space();
+        if (ended || char == _end || '\n;|&()'.contains(char)) break;
+        if (char == '<' || char == '>') {
+          _redirect(command);
+        } else {
+          command.words.add(_word(command));
+        }
+      }
+      if (command.words.isEmpty &&
+          !command.redirectedInput &&
+          command.substitutions.isEmpty) {
+        invalid();
+      }
+      if (command.words.firstOrNull?.text == '[' &&
+          command.words.last.text != ']') {
+        invalid();
+      }
+      return command;
+    }
+    _space();
+    while (!ended && (char == '<' || char == '>')) {
+      _redirect(command);
+      _space();
+    }
+    return command;
   }
 
   _ShellWord _word(_ShellCommand command) {
@@ -500,6 +753,10 @@ class _ShellParser {
     }
     final start = index;
     final target = _word(command);
+    if (input) {
+      command.terminalInput =
+          target.text == '/dev/tty' || target.text.startsWith('/dev/pts/');
+    }
     if (heredoc) {
       if (target.dynamic || target.text.isEmpty) invalid();
       final raw = source.substring(start, index);

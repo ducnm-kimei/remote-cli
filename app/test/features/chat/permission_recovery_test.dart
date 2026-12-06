@@ -165,7 +165,7 @@ void main() {
   );
 
   testWidgets(
-    'pending indicator scrolls to an anchored card outside the viewport',
+    'pending indicator toggles the fixed card without scrolling to its old anchor',
     (tester) async {
       client.history = [textMessage('anchor', 'Trước khi xin quyền')];
       await showChat(tester);
@@ -201,8 +201,15 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('per_1-once')).hitTestable(),
-        findsNothing,
+        findsOneWidget,
       );
+      final list = find.byKey(const ValueKey('chat-messages'));
+      final scroll = tester.widget<ListView>(list).controller!;
+      final offset = scroll.offset;
+      await tester.tap(find.byKey(const ValueKey('chat-pending-permission')));
+      await tester.pumpAndSettle();
+      expect(find.byType(PermissionCard), findsNothing);
+      expect(scroll.offset, offset);
       await tester.tap(find.byKey(const ValueKey('chat-pending-permission')));
       await tester.pumpAndSettle();
       expect(

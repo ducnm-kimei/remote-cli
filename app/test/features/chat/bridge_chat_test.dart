@@ -185,17 +185,17 @@ void main() {
   });
 
   test('automatic bridge permission replies once with the local wire ID and ignores replay after resolution', () async {
-    await container
-        .read(sessionAutomationProvider(key).notifier)
-        .setAutoAccess(true);
+    final automation = container.read(sessionAutomationProvider(key).notifier);
+    await automation.setAutoAccess(true);
     await fake.ask();
     await until(
-      () => fake.decisions.isNotEmpty && chat.read().progressEntries.isNotEmpty,
+      () => fake.decisions.isNotEmpty && chat.read().requests.isEmpty,
     );
+    await automation.settled('claude:permission-1');
     expect(fake.decisions, ['once']);
     expect(fake.requests, contains('POST /permissions/permission-1/reply'));
     expect(chat.read().requests, isEmpty);
-    expect(chat.read().progressEntries.single.text, 'Đã tự duyệt: Read');
+    expect(chat.read().progressEntries, isEmpty);
     await fake.emit('permission.requested', {
       'id': 'permission-1',
       'backend': 'claude',
@@ -254,12 +254,11 @@ void main() {
       () =>
           fake.decisions.length == 1 &&
           chat.read().canReply &&
-          chat.read().requests.isEmpty &&
-          chat.read().progressEntries.isNotEmpty,
+          chat.read().requests.isEmpty,
     );
     await automation.settled('claude:permission-1');
     expect(fake.decisions, ['once']);
-    expect(chat.read().progressEntries.single.text, 'Đã tự duyệt: Read');
+    expect(chat.read().progressEntries, isEmpty);
     expect(
       fake.requests.where((path) => path.startsWith('POST /permissions/')),
       ['POST /permissions/permission-1/reply'],

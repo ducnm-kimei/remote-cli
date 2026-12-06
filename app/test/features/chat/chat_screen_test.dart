@@ -580,37 +580,37 @@ void main() {
     },
   );
 
-  testWidgets('oldest pending request is closest to the editable composer', (
-    tester,
-  ) async {
-    client.permissionList = [
-      chatPermission('per_old'),
-      chatPermission('per_new'),
-    ];
-    await showChat(tester);
-    final old = find.byKey(const ValueKey('per_old-once'));
-    final recent = find.byKey(const ValueKey('per_new-once'));
-    expect(
-      tester.getTopLeft(old).dy,
-      greaterThan(tester.getTopLeft(recent).dy),
-    );
-    expect(
-      tester.getBottomLeft(old).dy,
-      lessThan(tester.getTopLeft(find.byKey(const ValueKey('chat-input'))).dy),
-    );
-    await tester.enterText(
-      find.byKey(const ValueKey('chat-input')),
-      'Vẫn nhập được',
-    );
-    expect(
-      container.read(chatPreferencesProvider(chatKey)).draft,
-      'Vẫn nhập được',
-    );
-    await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('chat-send')));
-    await tester.pumpAndSettle();
-    expect(client.prompts.single['text'], 'Vẫn nhập được');
-  });
+  testWidgets(
+    'fixed permission queue shows the oldest first and keeps the composer editable',
+    (tester) async {
+      client.permissionList = [
+        chatPermission('per_old'),
+        chatPermission('per_new'),
+      ];
+      await showChat(tester);
+      final old = find.byKey(const ValueKey('per_old-once'));
+      final recent = find.byKey(const ValueKey('per_new-once'));
+      expect(tester.getTopLeft(old).dy, lessThan(tester.getTopLeft(recent).dy));
+      expect(
+        tester.getBottomLeft(old).dy,
+        lessThan(
+          tester.getTopLeft(find.byKey(const ValueKey('chat-input'))).dy,
+        ),
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('chat-input')),
+        'Vẫn nhập được',
+      );
+      expect(
+        container.read(chatPreferencesProvider(chatKey)).draft,
+        'Vẫn nhập được',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('chat-send')));
+      await tester.pumpAndSettle();
+      expect(client.prompts.single['text'], 'Vẫn nhập được');
+    },
+  );
 
   testWidgets(
     'draft survives leaving chat and model/agent menus control next prompt',

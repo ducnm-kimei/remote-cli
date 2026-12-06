@@ -17,8 +17,10 @@ import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
 import '../../support/fake_lanes.dart';
+import '../../support/fake_chat.dart';
 import '../../support/fake_secure_store.dart';
 import 'automation_test_support.dart';
+import 'shell_command_fixture.dart';
 
 void main() {
   testWidgets(
@@ -62,7 +64,7 @@ void main() {
   );
 
   testWidgets(
-    'auto reply never flashes a permission card and adds only a small timeline line',
+    'auto reply never flashes a permission card or adds a transcript line',
     (tester) async {
       final h = AutomationHarness();
       addTearDown(h.dispose);
@@ -86,7 +88,8 @@ void main() {
       h.opencode.replyGate!.complete();
       await tester.pumpAndSettle();
       expect(find.byType(PermissionCard), findsNothing);
-      expect(find.text('Đã tự duyệt: Read'), findsOneWidget);
+      expect(find.textContaining('Đã tự duyệt:'), findsNothing);
+      expect(h.state(AgentBackendId.opencode).progressEntries, isEmpty);
       expect(find.textContaining('private-input'), findsNothing);
     },
   );
@@ -234,6 +237,11 @@ void main() {
       metadata: <String, dynamic>{'decision': 'deny'},
       reason: 'yêu cầu có quyết định từ chối (deny)',
     ),
+    (
+      tool: 'Bash',
+      metadata: <String, dynamic>{'command': 'while true; do ls'},
+      reason: 'lệnh có cú pháp shell phức tạp chưa phân tích được an toàn',
+    ),
   ]) {
     testWidgets('chat card explains ${sample.reason}', (tester) async {
       final h = AutomationHarness();
@@ -261,6 +269,12 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Chưa tự duyệt: ${sample.reason}'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('Chưa tự duyệt: ${sample.reason}')).dy,
+        lessThan(
+          tester.getTopLeft(find.byKey(const ValueKey('blocked-once'))).dy,
+        ),
+      );
       expect(h.opencode.replies, isEmpty);
     });
   }
@@ -310,6 +324,132 @@ void main() {
         findsOneWidget,
       );
       expect(h.opencode.replies, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'permission panels and automatic replies preserve transcript pixels while reading above',
+    (tester) async {
+      tester.view.physicalSize = const Size(430, 1100);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final h = AutomationHarness();
+      addTearDown(h.dispose);
+      const backend = AgentBackendId.opencode;
+      h.opencode.history = List.generate(
+        32,
+        (i) => textMessage(
+          'm$i',
+          'Đang đọc tin $i\n${'nội dung\n' * 4}',
+          role: 'user',
+          created: i,
+        ),
+      );
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            home: ChatScreen(
+              serverId: 'server',
+              lane: AutomationHarness.lane(backend),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final list = find.byKey(const ValueKey('chat-messages'));
+      final scroll = tester.widget<ListView>(list).controller!;
+      await tester.drag(list, const Offset(0, 600));
+      await tester.pumpAndSettle();
+      final offset = scroll.offset;
+      final viewport = tester.getRect(list);
+      final anchor = find.byKey(const ValueKey('m28'));
+      final anchorPosition = tester.getTopLeft(anchor);
+      expect(offset, greaterThan(48));
+      void expectStable() {
+        expect(scroll.offset, closeTo(offset, .1));
+        expect(tester.getRect(list), viewport);
+        expect(tester.getTopLeft(anchor), anchorPosition);
+        expect(find.byKey(const ValueKey('new-messages')), findsNothing);
+      }
+
+      final longCommand = List.generate(40, (i) => 'echo line-$i').join('\n');
+      h.ask(
+        PermissionRequest(
+          id: 'long',
+          sessionId: AutomationHarness.session(backend),
+          permission: 'Bash',
+          patterns: [longCommand],
+          always: [longCommand],
+          metadata: {'command': longCommand},
+        ),
+      );
+      await tester.pumpAndSettle();
+      expectStable();
+      expect(
+        find.descendant(of: list, matching: find.byType(PermissionCard)),
+        findsNothing,
+      );
+      await tester.tap(find.text('Xem đầy đủ'));
+      await tester.pumpAndSettle();
+      expectStable();
+      final panelScroll = tester
+          .state<ScrollableState>(
+            find
+                .descendant(
+                  of: find.byKey(const ValueKey('pending-permission-cards')),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          )
+          .position;
+      panelScroll.jumpTo(panelScroll.maxScrollExtent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Thu gọn'));
+      await tester.pumpAndSettle();
+      expectStable();
+      await tester.tap(find.byKey(const ValueKey('chat-pending-permission')));
+      await tester.pumpAndSettle();
+      expectStable();
+      await tester.tap(find.byKey(const ValueKey('chat-pending-permission')));
+      await tester.pumpAndSettle();
+      expectStable();
+
+      h.ask(h.request(backend, 'second'));
+      await tester.pumpAndSettle();
+      expect(find.text('Đang chờ duyệt quyền (2)'), findsOneWidget);
+      expectStable();
+      await h.automation(backend).setAutoAccess(true);
+      await tester.pumpAndSettle();
+      expectStable();
+      expect(find.byType(PermissionCard), findsNothing);
+      expect(h.opencode.replies, hasLength(2));
+
+      h.ask(
+        PermissionRequest(
+          id: 'inspection',
+          sessionId: AutomationHarness.session(backend),
+          permission: 'Bash',
+          metadata: {'command': workshopInspectionCommand},
+        ),
+      );
+      await tester.pumpAndSettle();
+      expectStable();
+      expect(h.opencode.replies, hasLength(3));
+      expect(h.state(backend).progressEntries, isEmpty);
+      expect(h.state(backend).messages, hasLength(32));
+      expect(find.textContaining('worktree list --porcelain'), findsNothing);
+      expect(find.textContaining('Đã tự duyệt:'), findsNothing);
+      await h.automation(backend).setAutoAccess(false);
+      h.ask(h.request(backend, 'ended'));
+      await tester.pumpAndSettle();
+      expectStable();
+      await h.chat(backend).refresh();
+      await tester.pumpAndSettle();
+      expect(find.text('Yêu cầu quyền đã kết thúc'), findsOneWidget);
+      expectStable();
+      expect(tester.takeException(), isNull);
     },
   );
 

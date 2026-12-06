@@ -16,13 +16,20 @@ class _AutomationReason extends StatelessWidget {
   Widget build(BuildContext context) => reason == null
       ? const SizedBox.shrink()
       : Padding(
-          padding: const EdgeInsets.only(top: 8, bottom: 4),
-          child: Text(
-            'Chưa tự duyệt: $reason',
-            style: TextStyle(
-              fontSize: 12,
-              height: 1.4,
-              color: IosColors.resolve(IosColors.secondaryLabel, context),
+          padding: const EdgeInsets.only(top: 8, bottom: 8),
+          child: Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: IosColors.warning.withValues(alpha: .12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              'Chưa tự duyệt: $reason',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: IosColors.resolve(IosColors.warningLabel, context),
+              ),
             ),
           ),
         );
@@ -41,6 +48,194 @@ const permissionNames = <String, String>{
 };
 
 String permissionName(String id) => permissionNames[id.toLowerCase()] ?? id;
+
+String _permissionPreview(String text, [int limit = 96]) {
+  final line = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return line.length <= limit ? line : '${line.substring(0, limit)}…';
+}
+
+class _PermissionDetails extends StatefulWidget {
+  const _PermissionDetails({
+    super.key,
+    required this.text,
+    this.command = false,
+  });
+  final String text;
+  final bool command;
+
+  @override
+  State<_PermissionDetails> createState() => _PermissionDetailsState();
+}
+
+class _PermissionDetailsState extends State<_PermissionDetails> {
+  bool _expanded = false;
+
+  @override
+  void didUpdateWidget(_PermissionDetails oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) _expanded = false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final text = '${widget.command ? '\$ ' : ''}${widget.text}';
+    final lines = text.split('\n');
+    var preview = lines.take(4).join('\n');
+    if (preview.length > 300) preview = preview.substring(0, 300);
+    if (preview.length < text.length) preview = '$preview…';
+    final style = TextStyle(
+      fontFamily: widget.command ? 'Menlo' : null,
+      fontSize: 13,
+      height: 1.4,
+      color: widget.command ? const Color(0xFFF2F2F7) : null,
+    );
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: widget.command
+          ? const EdgeInsets.symmetric(horizontal: 12, vertical: 10)
+          : EdgeInsets.zero,
+      decoration: widget.command
+          ? BoxDecoration(
+              color: const Color(0xFF1C1C1E),
+              borderRadius: BorderRadius.circular(10),
+            )
+          : null,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final painter = TextPainter(
+            text: TextSpan(text: text, style: style),
+            textDirection: Directionality.of(context),
+            textScaler: MediaQuery.textScalerOf(context),
+            maxLines: 4,
+          )..layout(maxWidth: constraints.maxWidth);
+          final long = preview != text || painter.didExceedMaxLines;
+          painter.dispose();
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (_expanded)
+                SelectableText(text, style: style)
+              else
+                Text(
+                  preview,
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: style,
+                ),
+              if (long)
+                CupertinoButton(
+                  padding: const EdgeInsets.only(top: 6),
+                  minimumSize: const Size(44, 32),
+                  alignment: Alignment.centerLeft,
+                  onPressed: () => setState(() => _expanded = !_expanded),
+                  child: Text(
+                    _expanded ? 'Thu gọn' : 'Xem đầy đủ',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: widget.command ? CupertinoColors.activeBlue : null,
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// The panel overlays the transcript so card changes never resize its viewport.
+class PendingPermissionPanel extends StatefulWidget {
+  const PendingPermissionPanel({
+    super.key,
+    required this.requests,
+    required this.replying,
+    required this.enabled,
+    required this.disabledReason,
+    required this.onReply,
+    this.notices = const [],
+  });
+  final List<PermissionRequest> requests;
+  final Map<String, String> replying;
+  final bool enabled;
+  final String disabledReason;
+  final void Function(PermissionRequest, PermissionReply) onReply;
+  final List<String> notices;
+
+  @override
+  State<PendingPermissionPanel> createState() => _PendingPermissionPanelState();
+}
+
+class _PendingPermissionPanelState extends State<PendingPermissionPanel> {
+  bool _expanded = true;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) => Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: constraints.maxHeight * .85),
+        child: Container(
+          decoration: BoxDecoration(
+            color: IosColors.resolve(IosColors.groupedBackground, context),
+            boxShadow: const [
+              BoxShadow(color: Color(0x18000000), blurRadius: 8),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final notice in widget.notices)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 4,
+                  ),
+                  child: Text(notice),
+                ),
+              TextButton(
+                key: const ValueKey('chat-pending-permission'),
+                onPressed: () => setState(() => _expanded = !_expanded),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        'Đang chờ duyệt quyền (${widget.requests.length})',
+                      ),
+                    ),
+                    Icon(_expanded ? Icons.expand_less : Icons.expand_more),
+                  ],
+                ),
+              ),
+              if (_expanded)
+                Flexible(
+                  child: SingleChildScrollView(
+                    key: const ValueKey('pending-permission-cards'),
+                    primary: false,
+                    child: Column(
+                      children: [
+                        for (final request in widget.requests)
+                          PermissionCard(
+                            key: ValueKey(request.id),
+                            request: request,
+                            replying: widget.replying[request.id],
+                            enabled: widget.enabled,
+                            disabledReason: widget.disabledReason,
+                            onReply: (reply) => widget.onReply(request, reply),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
 
 /// Inline requests can scroll out of the transcript while still awaiting a
 /// reply. Retain selections and custom answers until the request is resolved.
@@ -154,14 +349,21 @@ class PermissionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final command =
-        jsonString(request.metadata['command']) ??
-        jsonString(jsonObject(request.metadata['input'])['command']);
     final description = permissionName(request.permission);
     final input = {
       ...request.metadata,
       ...jsonObject(request.metadata['input']),
     };
+    final command = [
+      for (final key in [
+        'command',
+        'cmd',
+        'command_line',
+        'CommandLine',
+        'commandLine',
+      ])
+        ?jsonString(input[key]),
+    ].firstOrNull;
     final path =
         jsonString(input['file_path']) ??
         jsonString(input['filePath']) ??
@@ -175,8 +377,6 @@ class PermissionCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const _RequestHeading('AGENT XIN QUYỀN', Icons.shield_outlined),
-          if (request case ExplainedPermissionRequest(:final reason))
-            _AutomationReason(reason),
           CupertinoButton(
             padding: EdgeInsets.zero,
             alignment: Alignment.centerLeft,
@@ -200,6 +400,8 @@ class PermissionCard extends StatelessWidget {
             ),
             child: Text(
               description,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 17,
                 fontWeight: FontWeight.w600,
@@ -207,37 +409,22 @@ class PermissionCard extends StatelessWidget {
               ),
             ),
           ),
-          if (command != null) ...[
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: const Color(0xFF1C1C1E),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: SelectableText(
-                '\$ $command',
-                style: const TextStyle(
-                  fontFamily: 'Menlo',
-                  fontSize: 13,
-                  height: 1.4,
-                  color: Color(0xFFF2F2F7),
-                ),
-              ),
+          if (command != null)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-command'),
+              text: command,
+              command: true,
             ),
-          ],
-          if (path != null) ...[
-            const SizedBox(height: 8),
-            SelectableText(
-              path,
-              style: const TextStyle(fontFamily: 'Menlo', fontSize: 13),
+          if (path != null)
+            _PermissionDetails(key: ValueKey('${request.id}-path'), text: path),
+          if (scope.isNotEmpty && scope != command && scope != path)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-scope'),
+              text: 'Phạm vi: $scope',
             ),
-          ],
-          if (scope.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text('Phạm vi: $scope', style: const TextStyle(fontSize: 13)),
-          ],
           const SizedBox(height: 10),
+          if (request case ExplainedPermissionRequest(:final reason))
+            _AutomationReason(reason),
           PrimaryButton(
             key: ValueKey('${request.id}-once'),
             busy: enabled && replying == PermissionReply.once.name,
@@ -286,7 +473,9 @@ class PermissionCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           Text(
-            '“Luôn cho phép” áp dụng cho ${alwaysScope.isEmpty ? 'quyền này' : alwaysScope} đến khi server khởi động lại.',
+            '“Luôn cho phép” áp dụng cho ${alwaysScope.isEmpty ? 'quyền này' : _permissionPreview(alwaysScope)} đến khi server khởi động lại.',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 12,
               height: 1.4,
