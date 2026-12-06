@@ -1,8 +1,12 @@
+import 'dart:async';
+
+import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_registry.dart';
@@ -13,14 +17,17 @@ import 'package:remote_cli/features/handoff/handoff_service.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_screen.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
 
 import '../../support/fake_connection_manager.dart';
+import '../../support/fake_chat.dart';
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
+import 'refresh_bridge_fixture.dart';
 
 void main() {
   final server = testServer();
@@ -124,6 +131,154 @@ void main() {
       lanes: {for (final lane in list) lane.id: lane},
     );
   }
+
+  Future<({FakeChatClient client, RefreshBridgeClient bridge})> showLiveScreen(
+    WidgetTester tester, {
+    Completer<List<OpencodeProject>>? initialLoad,
+  }) async {
+    tester.view.physicalSize = const Size(393, 852);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final client = FakeChatClient()
+      ..projectList = projects
+      ..nextProjects = initialLoad
+      ..sessionLists = {
+        '/workspace/backend': [
+          const OpencodeSession(
+            id: 'existing',
+            title: 'Lane hiện tại',
+            directory: '/workspace/backend',
+            projectId: 'p',
+          ),
+        ],
+      };
+    final bridge = RefreshBridgeClient();
+    final manager =
+        FakeConnectionManager({
+            server.id: const ServerConnection(status: ConnectionStatus.ready),
+          })
+          ..clients[server.id] = MultiAgentClient(
+            opencode: client,
+            backends: {},
+            bridge: bridge,
+          );
+    container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        connectionManagerProvider.overrideWith(() => manager),
+        sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
+        staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, _) => DormantRefreshTimer(),
+        ),
+      ],
+    );
+    addTearDown(() async {
+      container.dispose();
+      await bridge.close();
+    });
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(server, secret: testPasswordSecret);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(home: LanesScreen(serverId: server.id)),
+      ),
+    );
+    await tester.pump();
+    return (client: client, bridge: bridge);
+  }
+
+  testWidgets('pull keeps one loader through scan, snapshot, error and retry', (
+    tester,
+  ) async {
+    final fixture = await showLiveScreen(tester);
+    await tester.pumpAndSettle();
+    final scroll = find.byKey(const ValueKey('lane-list'));
+    final loaders = find.byWidgetPredicate(
+      (widget) =>
+          widget is ProgressIndicator || widget is CupertinoActivityIndicator,
+    );
+    Future<void> pull() async {
+      await tester.drag(scroll, const Offset(0, 500));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    for (final fail in [false, true, false]) {
+      final scan = Completer<void>();
+      final snapshot = Completer<List<OpencodeProject>>();
+      fixture.bridge.nextScan = scan;
+      fixture.client.nextProjects = snapshot;
+      final scansBefore = fixture.bridge.scans;
+      final snapshotsBefore = fixture.client.snapshots;
+      await pull();
+      expect(fixture.bridge.scans, scansBefore + 1);
+      expect(fixture.client.snapshots, snapshotsBefore);
+      expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+      expect(loaders, findsOneWidget);
+      expect(find.text('Lane hiện tại'), findsOneWidget);
+      await pull();
+      await tester
+          .widget<RefreshIndicator>(find.byType(RefreshIndicator))
+          .onRefresh();
+      expect(fixture.bridge.scans, scansBefore + 1);
+      scan.complete();
+      await tester.pump();
+      expect(fixture.client.snapshots, snapshotsBefore + 1);
+      expect(
+        container.read(lanesControllerProvider(server.id)).isLoading,
+        isTrue,
+      );
+      expect(loaders, findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(find.text('Lane hiện tại'), findsOneWidget);
+      if (fail) {
+        snapshot.completeError(StateError('Fixture snapshot failed'));
+      } else {
+        snapshot.complete(projects);
+      }
+      await tester.pumpAndSettle();
+      expect(loaders, findsNothing);
+      expect(find.text('Lane hiện tại'), findsOneWidget);
+      expect(
+        find.text('Không tải được danh sách lane. Kéo xuống để thử lại.'),
+        fail ? findsOneWidget : findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    }
+    expect(fixture.bridge.scans, 3);
+  });
+
+  testWidgets('initial load and independent refresh keep their loading bar', (
+    tester,
+  ) async {
+    final initial = Completer<List<OpencodeProject>>();
+    final fixture = await showLiveScreen(tester, initialLoad: initial);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.byType(RefreshProgressIndicator), findsNothing);
+    expect(find.text('Lane hiện tại'), findsNothing);
+    initial.complete(projects);
+    await tester.pumpAndSettle();
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(find.text('Lane hiện tại'), findsOneWidget);
+
+    final pending = Completer<List<OpencodeProject>>();
+    fixture.client.nextProjects = pending;
+    final refreshing = container
+        .read(lanesControllerProvider(server.id).notifier)
+        .refresh();
+    await tester.pump();
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.byType(RefreshProgressIndicator), findsNothing);
+    expect(find.text('Lane hiện tại'), findsOneWidget);
+    pending.complete(projects);
+    await refreshing;
+    await tester.pumpAndSettle();
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(fixture.bridge.scans, 0);
+  });
 
   testWidgets(
     'ready screen groups projects, shows priority badges and sorted lanes',

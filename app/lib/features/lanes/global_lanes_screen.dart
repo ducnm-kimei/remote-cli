@@ -43,7 +43,6 @@ import '../../core/agents/project_label.dart';
 import '../../core/storage/cleanup_settings.dart';
 import 'cleanup_screen.dart';
 import 'session_cleanup.dart';
-import 'auto_archive_server_info.dart';
 
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -284,20 +283,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ],
       ),
       children: [
-        if (selectedFilter != null)
-          AutoArchiveServerInfo(serverId: selectedFilter),
-        if (_scanning)
-          const Padding(
-            padding: EdgeInsets.all(8),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                CupertinoActivityIndicator(),
-                SizedBox(width: 8),
-                Text('Đang quét…'),
-              ],
-            ),
-          ),
         if (_editing || selectedFilter != null)
           CupertinoButton(
             key: const ValueKey('cleanup-sessions'),
@@ -594,7 +579,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         key: const ValueKey('refresh-sessions'),
         onRefresh: () async {
           if (_scanning) return;
-          setState(() => _scanning = true);
+          _scanning = true;
           try {
             await Future.wait([
               for (final server in servers)
@@ -606,7 +591,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                       .scanAndRefresh(),
             ]);
           } finally {
-            if (mounted) setState(() => _scanning = false);
+            _scanning = false;
           }
         },
         child: ScrollConfiguration(

@@ -19,7 +19,6 @@ import 'lane_state.dart';
 import 'lanes_controller.dart';
 import 'stale_lane_monitor.dart';
 import 'cleanup_screen.dart';
-import 'auto_archive_server_info.dart';
 import 'bridge_keychain_warning.dart';
 import '../../core/agents/project_label.dart';
 
@@ -50,6 +49,7 @@ class LanesScreen extends ConsumerStatefulWidget {
 
 class _LanesScreenState extends ConsumerState<LanesScreen> {
   Timer? _clock;
+  bool _refreshing = false;
 
   @override
   void initState() {
@@ -175,7 +175,6 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         child: Column(
           children: [
             if (!chatOnly) BridgeKeychainWarning(serverId: widget.serverId),
-            if (!chatOnly) AutoArchiveServerInfo(serverId: widget.serverId),
             if (!chatOnly)
               FreeModelBanner(
                 key: ValueKey('models-${widget.serverId}'),
@@ -234,7 +233,8 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                     .read(lanesControllerProvider(widget.serverId).notifier)
                     .refresh(),
               ),
-            if (state.isLoading) const LinearProgressIndicator(),
+            if (state.isLoading && !_refreshing)
+              const LinearProgressIndicator(),
             Expanded(
               child: wide
                   ? Row(
@@ -287,9 +287,17 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         ),
     ].where((g) => g.lanes.isNotEmpty).toList();
     return RefreshIndicator(
-      onRefresh: () => ref
-          .read(lanesControllerProvider(widget.serverId).notifier)
-          .scanAndRefresh(),
+      onRefresh: () async {
+        if (_refreshing) return;
+        setState(() => _refreshing = true);
+        try {
+          await ref
+              .read(lanesControllerProvider(widget.serverId).notifier)
+              .scanAndRefresh();
+        } finally {
+          if (mounted) setState(() => _refreshing = false);
+        }
+      },
       child: CustomScrollView(
         key: const ValueKey('lane-list'),
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
