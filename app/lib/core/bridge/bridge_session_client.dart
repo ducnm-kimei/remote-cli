@@ -22,6 +22,8 @@ class BridgePromptException extends OpencodeHttpException {
 class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   BridgeSessionClient(this.bridge, this.backend, BridgeBackendInfo info)
     : accounts = info.accounts,
+      serverArchive = info.capabilities?['archive'] == true,
+      diskCleanup = info.capabilities?['diskCleanup'] == true,
       capabilities = BackendCapabilities.bridge(backend, info.capabilities),
       super(baseUrl: bridge.baseUrl, timeout: bridge.timeout);
 
@@ -29,13 +31,16 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final AgentBackendId backend;
   final BackendCapabilities capabilities;
   final List<BridgeAccount> accounts;
+  final bool serverArchive;
+  final bool diskCleanup;
   Future<bool> Function(String sessionId)? confirmActiveSend;
   Future<List<BridgeSession>>? _snapshot;
   Future<List<BridgePermission>>? _permissionsSnapshot;
   Future<List<OpencodeSession>>? _loadingMore;
   int _refreshGeneration = 0;
   String? _nextCursor;
-  bool get hasMore => _nextCursor != null;
+  String? _archivedCursor;
+  bool get hasMore => _nextCursor != null || _archivedCursor != null;
 
   void beginRefresh() {
     _refreshGeneration++;
@@ -43,6 +48,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     _permissionsSnapshot = null;
     _loadingMore = null;
     _nextCursor = null;
+    _archivedCursor = null;
   }
 
   Future<List<BridgeSession>> _list() {
@@ -50,7 +56,15 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     return _snapshot ??= () async {
       final page = await bridge.sessionPage(backend: backend.name);
       if (generation == _refreshGeneration) _nextCursor = page.nextCursor;
-      return page.sessions;
+      if (!serverArchive) return page.sessions;
+      final archived = await bridge.sessionPage(
+        backend: backend.name,
+        archived: true,
+      );
+      if (generation == _refreshGeneration) {
+        _archivedCursor = archived.nextCursor;
+      }
+      return [...page.sessions, ...archived.sessions];
     }();
   }
 
@@ -75,13 +89,22 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   Future<List<OpencodeSession>> _loadMore(int generation) async {
     final previous = await _list();
     final cursor = _nextCursor;
-    if (cursor == null || generation != _refreshGeneration) return const [];
+    final archivedCursor = _archivedCursor;
+    if ((cursor == null && archivedCursor == null) ||
+        generation != _refreshGeneration) {
+      return const [];
+    }
     final page = await bridge.sessionPage(
       backend: backend.name,
-      before: cursor,
+      before: cursor ?? archivedCursor,
+      archived: cursor == null,
     );
     if (generation != _refreshGeneration) return const [];
-    _nextCursor = page.nextCursor;
+    if (cursor != null) {
+      _nextCursor = page.nextCursor;
+    } else {
+      _archivedCursor = page.nextCursor;
+    }
     _snapshot = Future.value(
       {
         for (final row in [...previous, ...page.sessions]) row.id: row,
@@ -121,7 +144,29 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       projectId: 'bridge:${session.directory}',
       title: session.title,
       updatedAt: session.updatedAt,
+      archivedAt: session.archived == true ? session.createdAt : null,
     );
+  }
+
+  @override
+  Future<bool> supportsSessionArchive() async => serverArchive;
+
+  @override
+  Future<OpencodeSession> updateSession(
+    String id, {
+    required String directory,
+    String? title,
+    DateTime? archivedAt,
+    bool restore = false,
+  }) async {
+    if (!serverArchive || title != null) {
+      throw StateError('Bridge chưa hỗ trợ thao tác này.');
+    }
+    final session = normalizeSession(
+      await bridge.archiveSession(local(id), !restore),
+    );
+    _snapshot = null;
+    return session;
   }
 
   @override
@@ -535,6 +580,11 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           receivedAt: event.at,
         );
     switch (event.type) {
+      case 'session.deleted':
+        _sessions.remove(event.sessionId);
+        yield normalized('session.deleted', {
+          'info': {'id': id},
+        });
       case 'session.created':
       case 'session.updated':
         final session = normalizeSession(BridgeSession.fromJson(data));
@@ -620,6 +670,7 @@ class AccountSession extends OpencodeSession {
     required super.projectId,
     required super.title,
     super.updatedAt,
+    super.archivedAt,
   });
   final BridgeSession source;
 
@@ -631,5 +682,13 @@ class AccountSession extends OpencodeSession {
     'terminalActive': source.status == BridgeSessionStatus.active,
     'origin': ?source.origin?.name,
     'state': ?source.state?.name,
+    'remoteArchived': ?source.archived,
+    'time': {
+      ...jsonObject(super.toJson()['time']),
+      if (source.archived != null)
+        'archived': source.archived!
+            ? source.createdAt.millisecondsSinceEpoch
+            : 0,
+    },
   };
 }

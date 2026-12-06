@@ -11,6 +11,7 @@ import 'stale_lane_monitor.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
 import '../../ui/shell/session_selection.dart';
+import '../../core/storage/cleanup_settings.dart';
 
 typedef SessionKey = ({String serverId, String sessionId});
 
@@ -31,25 +32,34 @@ class SessionFlags {
 
 const sessionRecency = Duration(days: 7);
 
-bool isCompletedSession(Lane lane, SessionFlags flags, DateTime now) {
+bool isSessionArchived(Lane lane, SessionFlags flags) =>
+    lane.remoteArchived ?? (lane.archivedAt != null || flags.archived);
+
+bool isCompletedSession(
+  Lane lane,
+  SessionFlags flags,
+  DateTime now, {
+  Duration? completedAfter = const Duration(hours: 24),
+}) {
   // Old daemons keep their original list behavior, including unknown timestamps.
   if (lane.backend == AgentBackendId.opencode ||
       lane.origin == null ||
       lane.sessionState == null ||
       flags.pinned ||
       lane.isWaiting ||
-      lane.isRunning) {
+      lane.isRunning ||
+      completedAfter == null) {
     return false;
   }
   if (flags.lastInteractedAt != null &&
       now.difference(flags.lastInteractedAt!) <= sessionRecency) {
     return false;
   }
-  if (lane.updatedAt.millisecondsSinceEpoch > 0 &&
-      now.difference(lane.updatedAt) > sessionRecency) {
-    return true;
-  }
-  return lane.origin == SessionOrigin.background &&
+  final threshold = lane.origin == SessionOrigin.app
+      ? sessionRecency
+      : completedAfter;
+  return lane.updatedAt.millisecondsSinceEpoch > 0 &&
+      now.difference(lane.updatedAt) > threshold &&
       (lane.sessionState == AgentSessionState.finished ||
           lane.sessionState == AgentSessionState.stopped);
 }
@@ -185,18 +195,22 @@ final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
   final preferences = ref.watch(sessionPreferencesProvider).asData?.value;
   ref.watch(sessionListNowProvider);
   final now = ref.read(staleLaneClockProvider)();
+  final hours = ref.watch(cleanupSettingsProvider).asData?.value[id] ?? 24;
   return state.lanes.values
       .where(
         (lane) =>
             !state.childSessionIds.contains(lane.key) &&
-            lane.archivedAt == null &&
-            preferences?.flags((serverId: id, sessionId: lane.key)).archived !=
-                true &&
+            !isSessionArchived(
+              lane,
+              preferences?.flags((serverId: id, sessionId: lane.key)) ??
+                  const SessionFlags(),
+            ) &&
             !isCompletedSession(
               lane,
               preferences?.flags((serverId: id, sessionId: lane.key)) ??
                   const SessionFlags(),
               now,
+              completedAfter: hours == 0 ? null : Duration(hours: hours),
             ),
       )
       .toList();

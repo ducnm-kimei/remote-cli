@@ -29,6 +29,7 @@ class Lane {
     this.terminalActive = false,
     this.origin,
     this.sessionState,
+    this.remoteArchived,
   });
 
   final String id;
@@ -38,6 +39,7 @@ class Lane {
   final bool terminalActive;
   final SessionOrigin? origin;
   final AgentSessionState? sessionState;
+  final bool? remoteArchived;
   String get key =>
       backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
       ? id
@@ -95,6 +97,7 @@ class Lane {
     bool? terminalActive,
     SessionOrigin? origin,
     AgentSessionState? sessionState,
+    bool? remoteArchived,
   }) => Lane(
     id: id,
     backend: backend ?? this.backend,
@@ -103,6 +106,7 @@ class Lane {
     terminalActive: terminalActive ?? this.terminalActive,
     origin: origin ?? this.origin,
     sessionState: sessionState ?? this.sessionState,
+    remoteArchived: remoteArchived ?? this.remoteArchived,
     title: title ?? this.title,
     directory: directory ?? this.directory,
     projectId: projectId ?? this.projectId,

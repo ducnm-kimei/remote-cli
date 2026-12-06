@@ -129,6 +129,7 @@ class BridgeSession {
       account = json['account'] as String?,
       accountLabel = json['accountLabel'] as String?,
       needsRecovery = json['needsRecovery'] == true,
+      archived = json['archived'] as bool?,
       model = json['model'] as String?;
 
   final String id;
@@ -144,6 +145,7 @@ class BridgeSession {
   final String? account;
   final String? accountLabel;
   final bool needsRecovery;
+  final bool? archived;
 }
 
 class BridgeSessionPage {

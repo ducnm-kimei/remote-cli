@@ -18,6 +18,8 @@ import '../handoff/handoff_repository.dart';
 import 'lane_state.dart';
 import 'lanes_controller.dart';
 import 'stale_lane_monitor.dart';
+import 'cleanup_screen.dart';
+import '../../core/agents/project_label.dart';
 
 String relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -114,6 +116,11 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
           icon: const Icon(Icons.arrow_back),
         ),
         actions: [
+          IconButton(
+            tooltip: 'Dọn dẹp',
+            onPressed: () => openCleanup(context, serverId: widget.serverId),
+            icon: const Icon(Icons.cleaning_services_outlined),
+          ),
           IconButton(
             tooltip: 'Sửa server',
             onPressed: () => context.push('$_serverPath/edit'),
@@ -318,7 +325,10 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
                 child: Text(
-                  group.project.name,
+                  sessionProjectLabel(
+                    group.lanes.firstOrNull?.directory ??
+                        group.project.worktree,
+                  ),
                   key: ValueKey('project-${group.project.id}'),
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
@@ -590,7 +600,7 @@ class _NewLaneDialogState extends State<_NewLaneDialog> {
                 for (final project in widget.projects)
                   DropdownMenuItem(
                     value: project.worktree,
-                    child: Text(project.name),
+                    child: Text(sessionProjectLabel(project.worktree)),
                   ),
               ],
               onChanged: _saving

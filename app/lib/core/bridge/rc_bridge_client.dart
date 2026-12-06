@@ -109,6 +109,7 @@ class RcBridgeClient {
     String? before,
     String? directory,
     String? account,
+    bool archived = false,
   }) async {
     String? cursor;
     final result = await request(
@@ -120,6 +121,7 @@ class RcBridgeClient {
         'before': ?before,
         'directory': ?directory,
         'account': ?account,
+        if (archived) 'archived': '1',
       },
       onResponse: (headers) {
         cursor = headers.value('x-rc-next-cursor');
@@ -161,6 +163,81 @@ class RcBridgeClient {
 
   Future<void> recoverSession(String id) async {
     await request('POST', '${_sessionPath(id)}/recover');
+  }
+
+  Future<BridgeSession> archiveSession(String id, bool archived) async =>
+      BridgeSession.fromJson(
+        bridgeObject(
+          await request(
+            'PATCH',
+            _sessionPath(id),
+            body: {'archived': archived},
+          ),
+        ),
+      );
+
+  Future<Map<String, dynamic>> diskPage({
+    int hours = 24,
+    String? before,
+  }) async => bridgeObject(
+    await request(
+      'GET',
+      '/sessions/disk',
+      query: {'olderThanHours': '$hours', 'limit': '100', 'before': ?before},
+    ),
+  );
+
+  Future<Map<String, dynamic>> deleteDisk(
+    List<String> items,
+    List<String> protected,
+  ) async {
+    final results = <Map<String, dynamic>>[];
+    var count = 0;
+    var freed = 0;
+    int? freeBefore;
+    int? freeAfter;
+    for (var offset = 0; offset < items.length; offset += 50) {
+      final batch = items.sublist(offset, (offset + 50).clamp(0, items.length));
+      try {
+        final result = bridgeObject(
+          await request(
+            'POST',
+            '/sessions/disk/delete',
+            body: {
+              'items': batch,
+              'protectedSessionIds': protected,
+              'confirm': 'delete-permanently',
+            },
+          ),
+        );
+        results.addAll(bridgeList(result['results'], (row) => row));
+        count += result['deletedCount'] as int;
+        freed += result['freedBytes'] as int;
+        freeBefore ??= result['freeBytesBefore'] as int?;
+        freeAfter = result['freeBytesAfter'] as int?;
+      } catch (_) {
+        results.addAll(
+          batch.map(
+            (id) => <String, dynamic>{
+              'id': id,
+              'deleted': false,
+              'freedBytes': 0,
+              'error': {
+                'code': 'result_unknown',
+                'message': 'Chưa xác nhận được kết quả một mục; hãy quét lại trước khi thử tiếp.',
+              },
+            },
+          ),
+        );
+      }
+    }
+    return {
+      'results': results,
+      'deletedCount': count,
+      'freedBytes': freed,
+      'freeBytesBefore': freeBefore,
+      'freeBytesAfter': freeAfter,
+    };
   }
 
   Future<List<BridgeMessage>> messages(
