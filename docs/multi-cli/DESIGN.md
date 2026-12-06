@@ -50,7 +50,7 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |
 |---|---|---|
 | GET | `/info` | `{"version","pid","backends":[{"id","installed":bool,"version":str?,"loggedIn":bool?,"binary":str?,"capabilities":{"sessions":bool,"prompt":bool,"interrupt":bool,"models":bool,"stream":bool,"resume":bool,"permissions":bool,"history":bool,"permissionMode":str?}}]}` |
-| GET | `/sessions?backend=&limit=&before=&directory=&account=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error|active","model"?,"account"?,"accountLabel"?,"nativeId"?}]`; `X-RC-Next-Cursor` khi còn trang |
+| GET | `/sessions?backend=&limit=&before=&directory=&account=` | `[{"id","backend","title","directory","createdAt","updatedAt","status":"idle|busy|error|active","model"?,"account"?,"accountLabel"?,"nativeId"?,"origin"?:"app|terminal|desktop|background","state"?:"running|waiting|stopped|finished|idle"}]`; `X-RC-Next-Cursor` khi còn trang |
 | POST | `/sessions` | `{"backend","directory","model"?,"title"?,"account"?}` → session |
 | GET | `/sessions/{id}/messages?limit=&before=` | lịch sử chuẩn hoá: `[{"id","role":"user|assistant","createdAt","parts":[{"id","type":"text|reasoning|tool","text"?,"tool"?,"input"?,"output"?,"status"?}]}]` |
 | POST | `/sessions/{id}/prompt` | `{"id","text","model"?,"confirmActive"?}` — `id` idempotent (gửi lại cùng id không tạo tin trùng) |
@@ -329,6 +329,84 @@ Chạy lại số đo bằng `python3 -m unittest discover -s bridge/tests -p te
 Nghiệm thu tại worktree 037 ngày 2026-12-06: `scripts/verify.sh` xanh (Dart 773
 test qua, 1 skip; Python 70 test, 2 skip). `flutter build ios --simulator --debug`
 thành công, Xcode build 13,7 giây, kết quả `app/build/ios/iphonesimulator/Runner.app`.
+
+### Phiên đáng quan tâm và nhóm Đã xong (task 042, 2026-12-06)
+
+- `origin` ưu tiên **có ID trong bảng `sessions` hoặc `prompts` của bridge →
+  `app`**, kể cả session terminal được app tiếp quản, sau restart và theo namespace
+  tài khoản 037. Bridge chạy `claude -p` nên chính session người dùng tạo trong app
+  cũng ghi `entrypoint:sdk-cli`; chỉ nhìn `entrypoint` sẽ phân loại sai.
+  Transcript chưa từng tương tác qua app mới suy từ `entrypoint`: `cli` →
+  `terminal`, `claude-desktop` → `desktop`, `sdk-cli` → `background`, thiếu/khác →
+  `terminal`. `background` mô tả nguồn headless, không khẳng định công việc đã xong.
+- `state` ưu tiên yêu cầu quyền đang chờ → `waiting`, rồi runtime `busy` hoặc
+  hint `active` 037 → `running`, bridge `error` → `stopped`. Khi không có các dấu
+  hiệu đó, metadata lượt cuối xác định: `tool_use` chưa có `tool_result`,
+  `isApiErrorMessage`, lỗi hoặc interrupt rõ ràng → `stopped`; assistant có text
+  kết thúc bình thường, không còn tool chưa trả kết quả → `finished`; user mới,
+  reasoning đơn thuần, tool đã trả kết quả nhưng chưa có câu trả lời cuối hoặc
+  dữ liệu không đủ → `idle`. Nhận marker chuẩn `[Request interrupted by user…]`,
+  không dò từ khoá trong câu trả lời hay nội dung tool để đoán lỗi.
+- Phân loại chỉ dùng **cùng đầu 16 KiB + cuối 16 KiB** 037 đã đọc. Không mở thêm
+  lịch sử khi liệt kê, không vượt khoảng đọc để tìm bằng chứng. Khoảng trống
+  giữa đầu/cuối reset bộ suy trạng thái; record cuối chưa ghi xong trả `idle`.
+  Bỏ subagent/sidechain. Hint `active` giữ nguyên giới hạn của 037: phiên vừa đóng
+  vẫn có thể báo `running` tối đa hai phút trên macOS.
+- `claude_metadata.value` lưu thêm hai field theo signature cũ `(mtime_ns,size)`.
+  Cache 037 thiếu field được đọc lại một lần trong ngân sách của trang; từ lần
+  sau/restart dùng SQLite bình thường. Bridge lưu trạng thái hoàn tất/dừng/lỗi
+  của lượt app vào metadata `sessions`, để reaper/restart không mất dấu. Bắt đầu
+  lượt mới xoá kết luận lượt cũ; không lưu một khẳng định `running` bền khi daemon
+  không còn sống. SSE `session.status.data` thêm `state`, tương thích client cũ.
+- Antigravity dùng nguồn/trạng thái nếu summary ACP cung cấp metadata rõ ràng;
+  không có nguồn thì `terminal`, không có bằng chứng kết thúc thì `idle`.
+  Session thuộc bridge vẫn là `app`, trạng thái lấy runtime/quyền/kết quả lượt
+  đã lưu. Không gọi `session/load` hay giải mã database native để phân loại.
+- Màn Chat giữ `running`/`waiting`, phiên được ghim, phiên app còn mới, phiên
+  `terminal`/`desktop` còn mới, và phiên người dùng vừa mở/gửi tin trong **7 ngày**
+  ở danh sách chính. `background` đã `finished`/`stopped` và mọi phiên không hoạt
+  động **quá 7 ngày** vào nhóm mặc định thu gọn **“Đã xong · N”**. Background
+  `idle` còn mới giữ ở danh sách chính vì thiếu bằng chứng đã xong. Ghim hoặc mở
+  lại phiên trong nhóm đưa nó ra danh sách chính; bỏ ghim khi hết thời gian gần
+  đây có thể đưa phiên trở lại nhóm. Không đặt cờ lưu trữ tự động.
+- Tìm kiếm áp dụng trước khi chia nhóm và tự mở các kết quả trong “Đã xong”;
+  lọc server/CLI/tài khoản áp dụng cho cả hai nhóm. “Tải thêm” giữ nguyên cursor
+  và chỉ nạp một trang khi người dùng yêu cầu; N là số phiên đã nạp và khớp bộ lọc.
+  `origin`/`state` đi qua model, snapshot, SSE và trang nạp thêm. Server cũ thiếu
+  một trong hai field giữ danh sách như trước; enum mới chưa biết được bỏ qua.
+- Cờ ghim/lưu trữ cục bộ hiện có được giữ; `lastInteractedAt` bổ sung vào cùng
+  secure storage theo `(serverId, backend/sessionId)`, chỉ chứa thời gian mở/chấp
+  nhận tin người dùng, không có text. Việc chọn phiên từ deep link cũng cập nhật
+  mốc này. Lưu trữ thủ công chuyển vào nhóm lưu trữ riêng. Bộ đếm session chính
+  loại nhóm “Đã xong”; số đang chạy tính cả `active`, phiên bridge chờ quyền chỉ
+  tính vào “chờ bạn”. Hành vi lưu trữ/phân loại và cách đếm opencode giữ nguyên.
+
+Đo cùng bài kiểm thử HTTP Basic của 037, 10.000 transcript/4 config dir, trang đầu
+800 metadata, có 51 file khoảng 5 MiB, dữ liệu thật được ghi trong HOME tạm của
+worktree (không phải phép đo cold disk cache):
+
+| `/sessions` | Trước 042 | Sau 042 |
+|---|---:|---:|
+| Lần đầu | 0,184 s | 0,191 s |
+| RAM cache | 0,143 s | 0,137 s |
+| Restart/SQLite cache | 0,184 s | 0,183 s |
+
+Ngưỡng kiểm thử 037 được giữ: lần đầu <5 s, RAM cache và restart <1 s. Test restart
+cấm mở transcript và xác nhận 800 metadata trong SQLite; kiểm thử Dart 300 thư mục
+vẫn xác nhận một GET `/sessions`/backend/refresh.
+Nghiệm thu worktree 042: `scripts/verify.sh` xanh, Dart **806 test qua, 1 skip**;
+Python **79 test, 3 skip** (các smoke opt-in không chạy).
+`flutter build ios --simulator --debug` thành công trong một lượt, Xcode build
+**61,3 giây**, kết quả `app/build/ios/iphonesimulator/Runner.app`.
+
+**Giới hạn kiểm tra máy thật trong task 042:** mọi truy cập file bị giới hạn vào
+worktree 042, trong đó không có snapshot metadata của `~/.claude/projects` hay DB
+bridge thật. Vì vậy chưa đo phân bố `origin`/`state` trên Mac và chưa xác định
+thư mục/thời điểm của sáu phiên `sdk-cli` ngoài phiên app đã được mô tả trong đặc
+tả. Phân bố `entrypoint` 45 cli / 10 desktop / 7 sdk-cli / 1 thiếu là thông tin
+đầu vào của task, không phải kết quả chạy mới và không thể thay cho phân bố
+`origin` sau khi đối chiếu `sessions`/`prompts`. Không suy đoán nội dung/nguồn
+của sáu phiên này và không truy cập checkout khác.
 
 ### Trạng thái đăng nhập và phục hồi auth (task 034, 2026-12-05)
 

@@ -120,6 +120,8 @@ LaneState laneSnapshot({
           ? session.source.accountLabel
           : null,
       terminalActive: statuses[session.id]?.type == 'active',
+      origin: session is AccountSession ? session.source.origin : null,
+      sessionState: session is AccountSession ? session.source.state : null,
       title: session.title,
       directory: session.directory.isEmpty
           ? project.worktree
@@ -261,6 +263,8 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       accountLabel: jsonString(info['accountLabel']) ?? old?.accountLabel,
       terminalActive:
           info['terminalActive'] as bool? ?? old?.terminalActive ?? false,
+      origin: SessionOrigin.parse(info['origin']) ?? old?.origin,
+      sessionState: AgentSessionState.parse(info['state']) ?? old?.sessionState,
       title: jsonString(info['title']) ?? old?.title ?? session.title,
       directory: session.directory.isEmpty
           ? project.worktree
@@ -354,6 +358,18 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           : {
               ...state.lanes,
               id: old.copyWith(
+                sessionState: old.sessionState == null
+                    ? null
+                    : asked ||
+                          requests.values.contains(id) ||
+                          (isPermission
+                                  ? old.pendingQuestion
+                                  : old.pendingPermission) >
+                              0
+                    ? AgentSessionState.waiting
+                    : old.isRunning
+                    ? AgentSessionState.running
+                    : AgentSessionState.idle,
                 pendingPermission: isPermission
                     ? requests.values
                           .where((sessionId) => sessionId == id)
@@ -430,6 +446,14 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         );
       } else if (status.type == 'active') {
         lane = old.copyWith(terminalActive: true);
+      } else if (status.type == 'error') {
+        lane = old.copyWith(status: LaneStatus.error, terminalActive: false);
+      }
+      final sessionState = AgentSessionState.parse(
+        jsonObject(properties['status'])['state'],
+      );
+      if (sessionState != null) {
+        lane = (lane ?? old).copyWith(sessionState: sessionState);
       }
     case 'session.idle':
       lane = old.copyWith(

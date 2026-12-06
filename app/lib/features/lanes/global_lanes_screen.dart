@@ -80,6 +80,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   String? _accountFilter;
   bool _editing = false;
   bool _showArchived = false;
+  bool _showCompleted = false;
   final Set<String> _selected = {};
   Timer? _clock;
 
@@ -88,7 +89,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     super.initState();
     _filter = widget.initialServerId;
     _clock = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (mounted) setState(() {});
+      if (mounted) {
+        ref.invalidate(sessionListNowProvider);
+        setState(() {});
+      }
     });
   }
 
@@ -216,16 +220,23 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     }
 
     entries.sort(compare);
-    final active = entries
+    ref.watch(sessionListNowProvider);
+    final now = ref.read(staleLaneClockProvider)();
+    final unarchived = entries
         .where(
           (entry) => entry.lane.archivedAt == null && !entry.flags.archived,
         )
+        .toList();
+    final active = unarchived
+        .where((entry) => !isCompletedSession(entry.lane, entry.flags, now))
+        .toList();
+    final completed = unarchived
+        .where((entry) => isCompletedSession(entry.lane, entry.flags, now))
         .toList();
     final archived = entries
         .where((entry) => entry.lane.archivedAt != null || entry.flags.archived)
         .toList();
     final visible = active;
-    final now = ref.read(staleLaneClockProvider)();
     final staleEntries = active
         .where(
           (entry) =>
@@ -409,13 +420,40 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           GroupedSection(
             children: [for (final entry in visible) _sessionRow(entry)],
           ),
-        if (active.isEmpty && servers.isNotEmpty)
+        if (active.isEmpty && completed.isEmpty && servers.isNotEmpty)
           Padding(
             padding: const EdgeInsets.all(32),
             child: Text(
               query.isEmpty ? 'Chưa có session nào' : 'Không tìm thấy session.',
               textAlign: TextAlign.center,
             ),
+          ),
+        if (completed.isNotEmpty)
+          GroupedSection(
+            children: [
+              CupertinoButton(
+                key: const ValueKey('completed-sessions'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                onPressed: () =>
+                    setState(() => _showCompleted = !_showCompleted),
+                child: Row(
+                  children: [
+                    Expanded(child: Text('Đã xong · ${completed.length}')),
+                    Icon(
+                      _showCompleted || query.isNotEmpty
+                          ? Icons.expand_less
+                          : Icons.expand_more,
+                      size: 20,
+                    ),
+                  ],
+                ),
+              ),
+              if (_showCompleted || query.isNotEmpty)
+                for (final entry in completed) _sessionRow(entry),
+            ],
           ),
         if (archived.isNotEmpty)
           GroupedSection(
@@ -527,10 +565,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   Widget _connectionSummary(_ServerLanes server) {
     final ready = server.connection.status == ConnectionStatus.ready;
     final sessions = ref.watch(activeSessionsProvider(server.profile.id));
-    final running = sessions
-        .where((lane) => lane.status == LaneStatus.busy)
-        .length;
-    final waiting = sessions.where((lane) => lane.needsAttention).length;
+    final running = sessions.where((lane) => lane.countsAsRunning).length;
+    final waiting = sessions.where((lane) => lane.isWaiting).length;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
       child: CupertinoButton(
@@ -676,12 +712,23 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     ];
     if (entry.flags.pinned) sub.add('Đã ghim');
     final activity =
-        (lane.terminalActive ? 'Đang chạy ở terminal' : null) ??
+        (lane.isWaiting && !lane.needsAttention ? 'Chờ bạn' : null) ??
+        (lane.terminalActive
+            ? switch (lane.origin) {
+                SessionOrigin.background => 'Đang chạy',
+                SessionOrigin.desktop => 'Đang chạy trên Desktop',
+                _ => 'Đang chạy ở terminal',
+              }
+            : null) ??
         unresponsive ??
         (lane.needsAttention
             ? lane.pendingQuestion > 0
                   ? 'Agent hỏi cần bạn trả lời'
                   : 'Xin quyền cần bạn duyệt'
+            : lane.sessionState == AgentSessionState.stopped
+            ? 'Đã dừng'
+            : lane.sessionState == AgentSessionState.running
+            ? lane.activity ?? 'Đang chạy'
             : lane.activity ??
                   switch (lane.status) {
                     LaneStatus.busy => 'Đang chạy',
@@ -811,6 +858,21 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                             ),
                           ],
                         ),
+                        if (lane.origin == SessionOrigin.background ||
+                            lane.sessionState == AgentSessionState.stopped)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 3),
+                            child: Wrap(
+                              spacing: 6,
+                              children: [
+                                if (lane.origin == SessionOrigin.background)
+                                  const Pill(label: 'Chạy nền'),
+                                if (lane.sessionState ==
+                                    AgentSessionState.stopped)
+                                  const Pill(label: 'Đã dừng'),
+                              ],
+                            ),
+                          ),
                         const SizedBox(height: 2),
                         Text(
                           sub.join(' · '),
@@ -829,22 +891,22 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                             Icon(
                               lane.terminalActive
                                   ? Icons.circle
-                                  : lane.needsAttention
+                                  : lane.isWaiting
                                   ? Icons.help_outline
                                   : unresponsive != null
                                   ? Icons.warning_amber_rounded
-                                  : lane.status == LaneStatus.busy
+                                  : lane.isRunning
                                   ? Icons.autorenew
                                   : lane.status == LaneStatus.error
                                   ? Icons.error_outline
                                   : Icons.check_circle_outline,
                               size: 15,
                               color: IosColors.resolve(
-                                lane.needsAttention
+                                lane.isWaiting
                                     ? IosColors.warningLabel
                                     : unresponsive != null
                                     ? IosColors.warningLabel
-                                    : lane.status == LaneStatus.busy
+                                    : lane.isRunning
                                     ? IosColors.accent
                                     : lane.status == LaneStatus.error
                                     ? IosColors.destructive
@@ -860,11 +922,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                                 overflow: TextOverflow.ellipsis,
                                 style: IosTypography.caption.copyWith(
                                   color: IosColors.resolve(
-                                    lane.needsAttention
+                                    lane.isWaiting
                                         ? IosColors.warningLabel
                                         : unresponsive != null
                                         ? IosColors.warningLabel
-                                        : lane.status == LaneStatus.busy
+                                        : lane.isRunning
                                         ? IosColors.accent
                                         : IosColors.secondaryLabel,
                                     context,
@@ -1001,6 +1063,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   }
 
   Future<void> _open(_SessionEntry entry) async {
+    if (entry.lane.backend != AgentBackendId.opencode) {
+      unawaited(
+        ref
+            .read(sessionPreferencesProvider.notifier)
+            .recordInteraction(entry.key, ref.read(staleLaneClockProvider)())
+            .catchError((Object _) {}),
+      );
+    }
     if (entry.lane.accountId != null) {
       unawaited(
         ref

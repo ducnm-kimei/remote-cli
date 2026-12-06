@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,6 +7,10 @@ import '../../core/storage/secure_store.dart';
 import 'lanes_controller.dart';
 import 'lane_state.dart';
 import 'backend_lanes.dart';
+import 'stale_lane_monitor.dart';
+import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/backend_capabilities.dart';
+import '../../ui/shell/session_selection.dart';
 
 typedef SessionKey = ({String serverId, String sessionId});
 
@@ -13,11 +18,45 @@ String sessionStorageKey(SessionKey key) =>
     jsonEncode([key.serverId, key.sessionId]);
 
 class SessionFlags {
-  const SessionFlags({this.pinned = false, this.archived = false});
+  const SessionFlags({
+    this.pinned = false,
+    this.archived = false,
+    this.lastInteractedAt,
+  });
 
   final bool pinned;
   final bool archived;
+  final DateTime? lastInteractedAt;
 }
+
+const sessionRecency = Duration(days: 7);
+
+bool isCompletedSession(Lane lane, SessionFlags flags, DateTime now) {
+  // Old daemons keep their original list behavior, including unknown timestamps.
+  if (lane.backend == AgentBackendId.opencode ||
+      lane.origin == null ||
+      lane.sessionState == null ||
+      flags.pinned ||
+      lane.isWaiting ||
+      lane.isRunning) {
+    return false;
+  }
+  if (flags.lastInteractedAt != null &&
+      now.difference(flags.lastInteractedAt!) <= sessionRecency) {
+    return false;
+  }
+  if (lane.updatedAt.millisecondsSinceEpoch > 0 &&
+      now.difference(lane.updatedAt) > sessionRecency) {
+    return true;
+  }
+  return lane.origin == SessionOrigin.background &&
+      (lane.sessionState == AgentSessionState.finished ||
+          lane.sessionState == AgentSessionState.stopped);
+}
+
+final sessionListNowProvider = Provider<DateTime>(
+  (ref) => ref.watch(staleLaneClockProvider)(),
+);
 
 class SessionPreferences {
   const SessionPreferences([this.entries = const {}]);
@@ -40,6 +79,18 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
 
   @override
   Future<SessionPreferences> build() async {
+    ref.listen(selectedSessionProvider, (_, key) {
+      if (key == null ||
+          backendForSession(key.sessionId) == AgentBackendId.opencode) {
+        return;
+      }
+      final at = ref.read(staleLaneClockProvider)();
+      scheduleMicrotask(() {
+        if (ref.mounted) {
+          unawaited(recordInteraction(key, at).catchError((Object _) {}));
+        }
+      });
+    });
     final raw = await ref.read(secureStoreProvider).read(storageKey);
     if (raw == null) return const SessionPreferences();
     final decoded = jsonDecode(raw) as Map<String, dynamic>;
@@ -52,6 +103,9 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
             SessionFlags(
               pinned: flags['pinned'] == true,
               archived: flags['archived'] == true,
+              lastInteractedAt: DateTime.tryParse(
+                flags['lastInteractedAt'] as String? ?? '',
+              ),
             ),
           );
         }),
@@ -59,10 +113,19 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
     );
   }
 
+  Future<void> recordInteraction(SessionKey key, DateTime at) async {
+    final previous = state.asData?.value ?? await future;
+    final old = previous.flags(key).lastInteractedAt;
+    if (old == null || at.isAfter(old)) {
+      await setFlags(key, lastInteractedAt: at);
+    }
+  }
+
   Future<void> setFlags(
     SessionKey key, {
     bool? pinned,
     bool? archived,
+    DateTime? lastInteractedAt,
     bool remove = false,
   }) {
     final operation = _tail.then((_) async {
@@ -72,8 +135,14 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
       final next = SessionFlags(
         pinned: pinned ?? old.pinned,
         archived: archived ?? old.archived,
+        lastInteractedAt:
+            lastInteractedAt == null ||
+                (old.lastInteractedAt?.isAfter(lastInteractedAt) ?? false)
+            ? old.lastInteractedAt
+            : lastInteractedAt,
       );
-      if (remove || (!next.pinned && !next.archived)) {
+      if (remove ||
+          (!next.pinned && !next.archived && next.lastInteractedAt == null)) {
         entries.remove(sessionStorageKey(key));
       } else {
         entries[sessionStorageKey(key)] = next;
@@ -87,6 +156,9 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
                 entry.key: {
                   'pinned': entry.value.pinned,
                   'archived': entry.value.archived,
+                  'lastInteractedAt': ?entry.value.lastInteractedAt
+                      ?.toUtc()
+                      .toIso8601String(),
                 },
             }),
           );
@@ -111,13 +183,21 @@ final sessionArchiveSupportProvider = FutureProvider.family<bool, String>((
 final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
   final state = ref.watch(allBackendLanesProvider(id));
   final preferences = ref.watch(sessionPreferencesProvider).asData?.value;
+  ref.watch(sessionListNowProvider);
+  final now = ref.read(staleLaneClockProvider)();
   return state.lanes.values
       .where(
         (lane) =>
             !state.childSessionIds.contains(lane.key) &&
             lane.archivedAt == null &&
             preferences?.flags((serverId: id, sessionId: lane.key)).archived !=
-                true,
+                true &&
+            !isCompletedSession(
+              lane,
+              preferences?.flags((serverId: id, sessionId: lane.key)) ??
+                  const SessionFlags(),
+              now,
+            ),
       )
       .toList();
 });

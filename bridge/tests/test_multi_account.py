@@ -343,6 +343,165 @@ class MultiAccountTest(unittest.TestCase):
                 break
         self.assertEqual(len(seen), 9)
 
+    def classified_transcript(self, rows, entrypoint="cli", sid=None, age=600):
+        sid = sid or str(uuid.uuid4())
+        path = self.transcript(self.configs[0], sid, age=age)
+        header = {"type": "user", "uuid": "fixture-user", "cwd": str(self.work),
+                  "entrypoint": entrypoint, "message": {"content": "Fixture"}}
+        path.write_text("".join(json.dumps(row) + "\n" for row in [header, *rows]))
+        modified = time.time() - age
+        os.utime(path, (modified, modified))
+        return sid, path
+
+    def test_origins_prioritize_app_sessions_and_prompts_over_sdk_cli_after_restart(self):
+        self.open_bridge()
+        for entrypoint, expected in (("cli", "terminal"), ("claude-desktop", "desktop"),
+                                     ("sdk-cli", "background"), (None, "terminal"), ("other", "terminal")):
+            sid, _ = self.classified_transcript([], entrypoint)
+            wire_id = self.bridge.default_account + ":" + sid
+            self.assertEqual(self.bridge.session(wire_id)["origin"], expected)
+        created = self.bridge.create({"backend": "claude", "directory": str(self.work)})
+        self.classified_transcript([], "sdk-cli", sid=created["nativeId"])
+        sid, _ = self.classified_transcript([], "sdk-cli")
+        prompted = self.bridge.default_account + ":" + sid
+        with self.bridge.lock:
+            # A durable prompt alone must identify app interaction too.
+            self.bridge.db.execute("INSERT INTO prompts VALUES (?,?,?,?)", (prompted, "p", "digest", "uuid"))
+            self.bridge.db.commit()
+        self.stop_bridge()
+        self.open_bridge()
+        rows = {row["id"]: row for row in self.bridge.sessions("claude")}
+        for sid in (created["id"], prompted):
+            self.assertEqual(rows[sid]["origin"], "app")
+            self.assertEqual(self.bridge.session(sid)["origin"], "app")
+        # Taking over an external SDK session changes its origin immediately.
+        external = next(row for row in rows.values() if row["origin"] == "background")
+        self.bridge.prompt(external["id"], {"id": "takeover", "text": "pong"})
+        wait_for(lambda: self.bridge.runtimes[external["id"]].status == "idle")
+        self.assertEqual(self.bridge.session(external["id"])["origin"], "app")
+
+    def test_last_turn_classification_uses_bounded_metadata_and_tolerates_missing_fields(self):
+        answer = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixture answer"}],
+                                                    "stop_reason": "end_turn"}}
+        tool = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t"}]}}
+        result = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]}}
+        cases = [([answer], "finished"), ([tool], "stopped"),
+                 ([tool, result], "idle"), ([tool, result, answer], "finished"),
+                 ([answer, {"type": "assistant", "isApiErrorMessage": True, "message": {}}], "stopped"),
+                 ([answer, {"type": "assistant", "isApiErrorMessage": True, "message": None}], "stopped"),
+                 ([answer, {"type": "system", "subtype": "interrupt"}], "stopped"),
+                 ([answer, {"type": "user", "message": {"content": "[Request interrupted by user]"}}], "stopped"),
+                 ([answer, {"type": "user", "message": {"content": "Next turn"}}], "idle"),
+                 ([answer, {"type": "progress"}], "finished"),
+                 ([{"type": "assistant", "message": {"content": [{"type": "thinking"}]}}], "idle"),
+                 ([{}, {"type": "assistant", "message": None}], "idle")]
+        self.open_bridge()
+        for rows, expected in cases:
+            with self.subTest(expected=expected, rows=rows):
+                sid, _ = self.classified_transcript(rows)
+                value = self.bridge.session(self.bridge.default_account + ":" + sid)
+                self.assertEqual(value["state"], expected)
+        sid, path = self.classified_transcript([answer, {"type": "progress", "data": "x" * 50000}])
+        # An answer only in the head is not evidence about the unknown tail.
+        self.assertEqual(self.bridge.session(self.bridge.default_account + ":" + sid)["state"], "idle")
+        with path.open("a") as stream:
+            stream.write(json.dumps(answer) + "\n")
+        modified = time.time() - 600
+        os.utime(path, (modified, modified))
+        files = self.bridge.files
+        original_open, reads = Path.open, []
+        def bounded_open(target, *args, **kwargs):
+            stream = original_open(target, *args, **kwargs)
+            if target == path:
+                reads.append(stream)
+                original_read = stream.read
+                def read(size=-1):
+                    self.assertGreaterEqual(size, 0)
+                    self.assertLessEqual(size, 16384)
+                    return original_read(size)
+                stream.read = read
+            return stream
+        with mock.patch.object(Path, "open", bounded_open):
+            self.assertEqual(files.find(sid)[0]["state"], "finished")
+        self.assertEqual(len(reads), 1)
+
+    def test_live_busy_waiting_finish_interrupt_and_error_states_are_durable(self):
+        self.open_bridge()
+        session = self.bridge.create({"backend": "claude", "directory": str(self.work)})
+        sid = session["id"]
+        self.assertEqual(session["state"], "idle")
+        self.bridge.prompt(sid, {"id": "permission", "text": "permission"})
+        wait_for(self.bridge.permissions)
+        self.assertEqual(self.bridge.sessions("claude")[0]["state"], "waiting")
+        request = self.bridge.permissions()[0]
+        self.bridge.reply(request["id"], {"decision": "once"})
+        wait_for(lambda: self.bridge.runtimes[sid].status == "idle")
+        self.assertEqual(self.bridge.session(sid)["state"], "finished")
+        self.bridge.prompt(sid, {"id": "wait", "text": "wait"})
+        self.assertEqual(self.bridge.session(sid)["state"], "running")
+        self.bridge.interrupt(sid)
+        self.assertEqual(self.bridge.session(sid)["state"], "stopped")
+        self.stop_bridge()
+        self.open_bridge()
+        self.assertEqual(self.bridge.sessions("claude")[0]["state"], "stopped")
+        self.bridge.prompt(sid, {"id": "crash", "text": "crash"})
+        wait_for(lambda: self.bridge.runtimes[sid].status == "error")
+        self.assertEqual(self.bridge.session(sid)["state"], "stopped")
+        self.stop_bridge()
+        self.open_bridge()
+        self.assertEqual(self.bridge.sessions("claude")[0]["state"], "stopped")
+
+    def test_runtime_orphan_tool_and_api_error_remain_stopped_without_native_history(self):
+        self.open_bridge()
+        session = self.bridge.create({"backend": "claude", "directory": str(self.work)})
+        sid = session["id"]
+        self.bridge.prompt(sid, {"id": "first", "text": "pong"})
+        wait_for(lambda: self.bridge.runtimes[sid].status == "idle")
+        runtime = self.bridge.runtimes[sid]
+        with self.bridge.lock:
+            runtime.begin()
+            runtime.consume({"type": "assistant", "message": {"id": "orphan", "content": [
+                {"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}})
+            runtime.finish()
+            self.assertEqual(self.bridge.session(sid)["state"], "stopped")
+            runtime.begin()
+            runtime.consume({"type": "assistant", "isApiErrorMessage": True, "message": {}})
+            self.assertEqual(self.bridge.session(sid)["state"], "stopped")
+
+    def test_active_hint_wins_and_old_metadata_cache_is_upgraded_once(self):
+        sid, path = self.classified_transcript([], "sdk-cli", age=1)
+        self.open_bridge()
+        value = self.bridge.sessions("claude")[0]
+        self.assertEqual((value["origin"], value["state"]), ("background", "running"))
+        with self.bridge.lock:
+            raw = self.bridge.db.execute("SELECT value FROM claude_metadata WHERE path=?", (str(path),)).fetchone()[0]
+            legacy = json.loads(raw)
+            legacy.pop("origin")
+            legacy.pop("state")
+            self.bridge.db.execute("UPDATE claude_metadata SET value=? WHERE path=?", (json.dumps(legacy), str(path)))
+            self.bridge.db.commit()
+        self.stop_bridge()
+        self.open_bridge()
+        self.assertEqual(self.bridge.sessions("claude")[0]["origin"], "background")
+        self.stop_bridge()
+        self.open_bridge()
+        with mock.patch.object(Path, "open", side_effect=AssertionError("Unexpected transcript read")):
+            self.assertEqual(self.bridge.sessions("claude")[0]["state"], "running")
+
+    def test_antigravity_classifies_only_available_summary_metadata_without_history(self):
+        self.open_bridge()
+        rows = [{"sessionId": "unknown", "cwd": str(self.work)},
+                {"sessionId": "bg", "cwd": str(self.work), "origin": "background", "state": "finished"},
+                {"sessionId": "live", "cwd": str(self.work), "status": "active"},
+                {"sessionId": "wait", "cwd": str(self.work), "state": "waiting"}]
+        with mock.patch.object(self.bridge.agy, "list_native", return_value=rows), mock.patch.object(
+                self.bridge.agy, "history", side_effect=AssertionError("List loaded history")):
+            result = {row["id"]: row for row in self.bridge.sessions("antigravity")}
+        self.assertEqual((result["agy:unknown"]["origin"], result["agy:unknown"]["state"]), ("terminal", "idle"))
+        self.assertEqual((result["agy:bg"]["origin"], result["agy:bg"]["state"]), ("background", "finished"))
+        self.assertEqual(result["agy:live"]["state"], "running")
+        self.assertEqual(result["agy:wait"]["state"], "waiting")
+
 
 if __name__ == "__main__":
     unittest.main()

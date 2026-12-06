@@ -1,4 +1,6 @@
 import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/session_classification.dart';
+export '../../core/agents/session_classification.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/todo.dart';
 
@@ -25,6 +27,8 @@ class Lane {
     this.accountId,
     this.accountLabel,
     this.terminalActive = false,
+    this.origin,
+    this.sessionState,
   });
 
   final String id;
@@ -32,6 +36,8 @@ class Lane {
   final String? accountId;
   final String? accountLabel;
   final bool terminalActive;
+  final SessionOrigin? origin;
+  final AgentSessionState? sessionState;
   String get key =>
       backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
       ? id
@@ -52,6 +58,18 @@ class Lane {
   final List<StaleLaneNotice> staleNotices;
 
   bool get needsAttention => pendingPermission > 0 || pendingQuestion > 0;
+  bool get isWaiting =>
+      needsAttention || sessionState == AgentSessionState.waiting;
+  bool get isRunning =>
+      status == LaneStatus.busy ||
+      terminalActive ||
+      sessionState == AgentSessionState.running;
+  bool get countsAsRunning =>
+      backend == AgentBackendId.opencode ||
+          origin == null ||
+          sessionState == null
+      ? status == LaneStatus.busy
+      : isRunning && !isWaiting;
 
   Lane copyWith({
     String? title,
@@ -75,12 +93,16 @@ class Lane {
     String? accountId,
     String? accountLabel,
     bool? terminalActive,
+    SessionOrigin? origin,
+    AgentSessionState? sessionState,
   }) => Lane(
     id: id,
     backend: backend ?? this.backend,
     accountId: accountId ?? this.accountId,
     accountLabel: accountLabel ?? this.accountLabel,
     terminalActive: terminalActive ?? this.terminalActive,
+    origin: origin ?? this.origin,
+    sessionState: sessionState ?? this.sessionState,
     title: title ?? this.title,
     directory: directory ?? this.directory,
     projectId: projectId ?? this.projectId,
