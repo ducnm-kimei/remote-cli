@@ -92,8 +92,8 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(body["backends"][0]["version"], "2.1.337")
         self.assertTrue(body["backends"][0]["loggedIn"])
         image_input = body["backends"][0]["capabilities"].pop("imageInput")
-        self.assertEqual(image_input, rc.CLAUDE_IMAGE_INPUT)
-        body["backends"][0]["capabilities"].pop("imageInputReason", None)
+        self.assertTrue(image_input)
+        self.assertNotIn("imageInputReason", body["backends"][0]["capabilities"])
         self.assertEqual(body["backends"][0]["capabilities"], {
             "sessions": True, "prompt": True, "interrupt": True, "models": True,
             "stream": True, "resume": True, "permissions": True, "history": True, "permissionMode": "interactive"})

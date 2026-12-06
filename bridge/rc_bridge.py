@@ -39,8 +39,8 @@ MAX_IMAGE_TOTAL_BYTES = 30 * 1024 * 1024
 MAX_CLAUDE_IMAGE_BYTES = 5_000_000
 MAX_IMAGE_RECORD = MAX_RECORD + 4 * ((MAX_IMAGE_TOTAL_BYTES + 2) // 3)
 IMAGE_CHUNK = 48 * 1024  # Divisible by three, so streamed base64 needs no carry.
-# Enabled only after the real CLI image smoke has passed (task 044).
-CLAUDE_IMAGE_INPUT = False
+# Real Claude image smoke confirmed by the coordinator (task 044, review 1).
+CLAUDE_IMAGE_INPUT = True
 
 
 def invalid_attachment(message="Ảnh đính kèm không hợp lệ. Hãy chọn lại ảnh rồi gửi."):

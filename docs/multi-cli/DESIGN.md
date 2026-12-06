@@ -135,6 +135,9 @@ Mọi response JSON; lỗi `{"error":{"code","message"}}`.
   snapshot ngay sau flush, kể cả lỗi hoặc duplicate.
 - Claude nhận `message.content:[{type:"text",text}?,{type:"image",source:{
   type:"base64",media_type,data}},…]`; tin không có ảnh giữ content chuỗi cũ.
+  `imageInput:true` được bật sau smoke thật điều phối cung cấp ở review 044 vòng 1:
+  haiku nhận đúng hình vuông đỏ bên trái, hình tròn xanh dương bên phải trên PNG
+  240 × 120, chi phí khoảng 0,001 USD trong ngân sách 0,05 USD.
   Lịch sử user lưu dấu 📎 + tên file dưới ID outbox; ánh xạ UUID transcript giữ
   nhãn ngay cả ở trang lịch sử cũ. Block ảnh native chỉ thành “Ảnh đính kèm”,
   không trả source/base64. Reader lịch sử có giới hạn record riêng đủ chứa

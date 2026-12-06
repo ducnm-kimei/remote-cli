@@ -1,6 +1,42 @@
 # Task 044 — kiểm tra ảnh thật, 2026-12-06
 
-Worktree: `044`. Chạy một lượt:
+## Claude — smoke thật đã xác nhận, review vòng 1
+
+Điều phối cung cấp kết quả smoke chạy **ngoài sandbox** bằng tài khoản Claude
+sẵn có, model **haiku**, ngân sách **0,05 USD**, chi phí thực tế khoảng
+**0,001 USD**. Lệnh CLI:
+
+```sh
+claude -p --input-format stream-json --output-format stream-json --verbose --model haiku --tools ''
+```
+
+Tin user có `message.content` là danh sách `[text, image]`, block ảnh đúng cấu
+trúc bridge đang gửi:
+
+```json
+{"type":"image","source":{"type":"base64","media_type":"image/png","data":"…"}}
+```
+
+Ảnh PNG **240 × 120** có hình vuông đỏ bên trái, hình tròn xanh dương bên phải,
+nền trắng. Claude trả lời đúng:
+
+> hình vuông màu đỏ bên trái, hình tròn màu xanh dương bên phải, nền trắng
+
+Kết quả xác nhận Claude thực sự đọc nội dung ảnh và định dạng block ảnh của
+bridge hoạt động. Bật `CLAUDE_IMAGE_INPUT = True`; `/info` quảng bá
+`capabilities.imageInput:true` khi Claude đã cài, app bật nút ảnh theo cờ này.
+
+## Antigravity — capability từ initialize
+
+**Chưa xác nhận đọc ảnh thật.** Theo bằng chứng điều phối cung cấp, `agy acp`
+`initialize` thật đã trả `promptCapabilities.image:true`. Giữ cờ theo
+`promptCapabilities.image` từ `initialize`: chỉ `image:true` bật
+`capabilities.imageInput`; thiếu cờ, false hoặc probe lỗi thì disable. Không
+coi initialize thành công là bằng chứng model đã nhận diện nội dung ảnh.
+
+## Lần thử trong worktree trước review
+
+Worktree: `044`. Đã chạy một lượt:
 
 ```sh
 zsh -lic 'python3 bridge/tests/image_smoke.py'
@@ -19,15 +55,15 @@ tắt tool và lưu transcript, giới hạn ngân sách **0,05 USD**.
 
 | Backend | Kết quả thật | Quyết định capability |
 |---|---|---|
-| Claude Code **2.1.337** | Đã gửi request ảnh qua bridge thật; CLI trả `auth_required`. `loggedIn:false` trong HOME/config giới hạn ở worktree; không có câu trả lời, chưa xác nhận đọc ảnh. | Giữ `CLAUDE_IMAGE_INPUT = False`; `/info.capabilities.imageInput:false` kèm lý do chưa xác nhận. |
+| Claude Code **2.1.337** | Đã gửi request ảnh qua bridge thật; CLI trả `auth_required`. `loggedIn:false` trong HOME/config giới hạn ở worktree; không có câu trả lời. | Lần thử này bị chặn xác thực; quyết định bật cờ dựa trên smoke thành công điều phối cung cấp ở trên. |
 | Antigravity | CLI tìm được qua PATH, nhưng trong môi trường HOME tạm không nhận được version/initialize/đăng nhập hợp lệ (`version:null`, `loggedIn:null`, `imageInput:false`). **Chưa gửi prompt ảnh/model.** | Giữ cơ chế đọc `promptCapabilities.image` khi khởi tạo; không đặt cờ false cố định cho agy. Probe không trả `image:true` thì disable. |
 
-**Chưa có backend nào được xác nhận đọc nội dung ảnh thật trong lượt này.**
-Không coi lỗi xác thực/probe trong HOME giới hạn là bằng chứng CLI không hỗ trợ
-giao thức ảnh. Không bật Claude khi chưa có bằng chứng smoke. Tài khoản/cấu hình
-nằm ngoài worktree không được mở để khắc phục giới hạn này.
+Lần thử giới hạn HOME này không xác nhận đọc ảnh; kết quả Claude đã được bổ sung
+bằng smoke thành công ngoài sandbox ở review vòng 1. Tài khoản/cấu hình nằm
+ngoài worktree không được agent mở để khắc phục giới hạn này.
 
-Không có lượt model thành công; Antigravity không gửi prompt. CLI không trả
+Trong lần thử giới hạn HOME, không có lượt model thành công; Antigravity không
+gửi prompt. CLI không trả
 usage/cost cho lượt bị chặn xác thực; ngân sách tối đa của lần thử Claude là
 0,05 USD, không có số tiền thực tế để báo cáo.
 
