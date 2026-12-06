@@ -8,6 +8,7 @@ import 'package:remote_cli/core/agents/cli_login.dart';
 import 'package:remote_cli/core/ssh/ssh_connector.dart';
 
 import '../../support/fake_ssh.dart';
+import '../../support/login_url_fixtures.dart';
 
 class LoginPty implements SshPtySession {
   final controller = StreamController<List<int>>();
@@ -38,6 +39,7 @@ class LoginSsh extends FakeSshConnection implements SshPtyConnection {
   String? injectedError;
   final commands = <String>[];
   final ptys = <LoginPty>[];
+  final ptyWidths = <int>[];
   Completer<SshPtySession>? openGate;
   Completer<ExecResult>? statusGate;
 
@@ -78,8 +80,9 @@ class LoginSsh extends FakeSshConnection implements SshPtyConnection {
   }
 
   @override
-  Future<SshPtySession> openPty(String command) async {
+  Future<SshPtySession> openPty(String command, {int width = 120}) async {
     commands.add(command);
+    ptyWidths.add(width);
     if (openGate case final gate?) return gate.future;
     final pty = LoginPty();
     ptys.add(pty);
@@ -172,13 +175,15 @@ void main() {
     await flow.start();
     final pty = ssh.ptys.single;
     pty.emit('\x1b[3');
-    pty.emit('2mOpen https://claude.ai/oauth/');
+    pty.emit('2mOpen ${claudeLoginUrl.substring(0, 31)}');
     await flushLogin();
     expect(flow.state.url, isNull);
-    pty.emit('authorize?state=fixture\x1b[0m\nPaste code: ');
+    pty.emit('${claudeLoginUrl.substring(31)}\x1b[0m\nPaste code: ');
     await flushLogin();
     expect(flow.state.url?.host, 'claude.ai');
     expect(flow.state.url?.queryParameters['state'], 'fixture');
+    expect(flow.state.canOpenUrl, isTrue);
+    expect(ssh.ptyWidths.single, 1000);
     expect(flow.state.awaitingCode, isTrue);
     expect(flow.state.output, isNot(contains('\x1b')));
     expect(flow.state.output, isNot(contains('state=fixture')));
@@ -294,10 +299,174 @@ void main() {
       expect(output.url, isNull);
     }
     output.add(
-      '\x1b]0;hidden title\x07https://accounts.google.com/o/oauth2/auth\n',
+      '\x1b]0;hidden title\x07https://accounts.google.com/o/oauth2/auth\n\n',
     );
     expect(output.url?.host, 'accounts.google.com');
     expect(output.display, isNot(contains('hidden title')));
+  });
+
+  test('reassembles five 119-column agy URL rows including response_type on row three', () {
+    final expected = googleLoginUrl();
+    final rows = loginUrlLines(expected);
+    expect(rows, hasLength(5));
+    expect(rows.take(4).every((line) => line.length == 119), isTrue);
+    expect(rows[2], contains('response_type=code'));
+    for (final width in [120, CliLoginService.ptyWidth]) {
+      final output = LoginOutput(ptyWidth: width);
+      output.add(wrappedLoginUrl(expected));
+      expect(output.url.toString(), expected);
+      expect(output.url!.queryParameters['response_type'], 'code');
+      expect(isCompleteLoginUrl(output.url!), isTrue);
+      expect(output.awaitingCode, isTrue);
+      expect(output.display, contains('Then paste the authorization'));
+      expect(output.display, isNot(contains('response_type')));
+      expect(output.display, isNot(contains('fixture-state')));
+      expect(output.display, isNot(contains('code_challenge')));
+    }
+  });
+
+  test('wrapped URL and split CRLF/ANSI stay private and pending across SSH packets', () {
+    final expected = googleLoginUrl();
+    final text = loginUrlLines(expected)
+        .map((line) => '  \x1b[36m$line\x1b[0m  \r\n')
+        .join();
+    final output = LoginOutput();
+    for (var offset = 0; offset < text.length; offset += 7) {
+      output.add(text.substring(offset, (offset + 7).clamp(0, text.length)));
+      expect(output.url == null || output.url.toString() == expected, isTrue);
+      expect(output.display, isNot(contains('fixture-state')));
+      expect(output.display, isNot(contains('response_type')));
+    }
+    output.add('\r\nThen paste the authorization code: ');
+    expect(output.url.toString(), expected);
+    expect(output.display, isNot(contains('\x1b')));
+    expect(output.url.toString(), isNot(contains('Then')));
+  });
+
+  test(
+    'even a prefix with all mandatory OAuth parameters waits for wrapped state',
+    () {
+      final expected = '$claudeLoginUrl&extra=${'s' * 360}';
+      final rows = loginUrlLines(expected);
+      final output = LoginOutput();
+      for (final row in rows.take(rows.length - 1)) {
+        output.add('$row\n');
+        expect(output.url, isNull);
+      }
+      output.add(rows.last.substring(0, 3));
+      expect(output.url, isNull);
+      output.add('${rows.last.substring(3)}\n\n');
+      expect(output.url.toString(), expected);
+    },
+  );
+
+  test('single-line agy ACP and Claude URLs stop before instructions or another URL', () {
+    for (final expected in [googleLoginUrl(), claudeLoginUrl]) {
+      final output = LoginOutput();
+      output.add('$expected\nThen paste the authorization code: ');
+      expect(output.url.toString(), expected);
+      expect(isCompleteLoginUrl(output.url!), isTrue);
+    }
+    final output = LoginOutput();
+    output.add('$claudeLoginUrl\n${googleLoginUrl()}\n\n');
+    expect(output.url.toString(), googleLoginUrl());
+  });
+
+  test('blank rows, whitespace and sentence endings stop continuation', () {
+    for (final separator in ['\n\n', '\nThen paste the code: ', ').\n']) {
+      final output = LoginOutput();
+      output.add('$claudeLoginUrl${separator}instructions\n\n');
+      expect(output.url.toString(), claudeLoginUrl);
+    }
+  });
+
+  test(
+    'wrapping preserves encoded characters and stops after the short final row',
+    () {
+      final expected = '${googleLoginUrl()}&extra=a%2Fb%2B%3D~_-.';
+      final output = LoginOutput();
+      output.add('${loginUrlLines(expected).join('\n')}\nContinue\n');
+      expect(output.url.toString(), expected);
+      expect(output.url!.queryParameters['extra'], 'a/b+=~_-.');
+    },
+  );
+
+  test(
+    'untrusted wrapped hosts and URLs above 4096 characters are rejected',
+    () {
+      final output = LoginOutput();
+      for (final value in [
+        googleLoginUrl().replaceFirst(
+          'accounts.google.com',
+          'accounts.google.com.evil.invalid',
+        ),
+        '${googleLoginUrl()}&padding=${'a' * 4096}',
+      ]) {
+        output.clear();
+        output.add(wrappedLoginUrl(value));
+        expect(output.url, isNull);
+        expect(output.display, isNot(contains('fixture-state')));
+      }
+    },
+  );
+
+  test(
+    'required OAuth fields are checked for each allowed authorization host',
+    () {
+      for (final host in [
+        'claude.ai',
+        'console.anthropic.com',
+        'platform.claude.com',
+        'accounts.google.com',
+        'antigravity.google',
+        'auth.openai.com',
+      ]) {
+        final original = Uri.parse(claudeLoginUrl).replace(host: host);
+        expect(isCompleteLoginUrl(original), isTrue);
+        for (final field in ['client_id', 'response_type', 'redirect_uri']) {
+          for (final empty in [false, true]) {
+            final parameters = {...original.queryParameters};
+            if (empty) {
+              parameters[field] = '';
+            } else {
+              parameters.remove(field);
+            }
+            expect(
+              isCompleteLoginUrl(original.replace(queryParameters: parameters)),
+              isFalse,
+            );
+          }
+        }
+      }
+      expect(
+        isCompleteLoginUrl(Uri.parse('https://auth.openai.com/codex/device')),
+        isTrue,
+      );
+      expect(
+        isCompleteLoginUrl(Uri.parse('https://claude.ai/oauth/authorize')),
+        isFalse,
+      );
+    },
+  );
+
+  test('missing response_type keeps the assembled URL for copying and prevents opening', () async {
+    final uri = Uri.parse(googleLoginUrl());
+    final parameters = {...uri.queryParameters}..remove('response_type');
+    final expected = uri.replace(queryParameters: parameters).toString();
+    await flow.start();
+    ssh.ptys.single.emit(wrappedLoginUrl(expected));
+    await flushLogin();
+    expect(flow.state.phase, CliLoginPhase.running);
+    expect(flow.state.url.toString(), expected);
+    expect(flow.state.canOpenUrl, isFalse);
+    expect(flow.state.urlError, truncatedLoginLinkError);
+    expect(flow.state.output, isNot(contains('fixture-state')));
+    flow.chooseLogin();
+    await flow.start();
+    ssh.ptys.last.emit(wrappedLoginUrl(googleLoginUrl()));
+    await flushLogin();
+    expect(flow.state.canOpenUrl, isTrue);
+    expect(flow.state.urlError, isNull);
   });
 
   test(

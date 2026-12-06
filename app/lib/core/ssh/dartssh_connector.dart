@@ -293,12 +293,13 @@ class _DartSshConnection
   Future<RemoteSftp> openSftp() async => _DartRemoteSftp(await _client.sftp());
 
   @override
-  Future<SshPtySession> openPty(String command) async => _DartSshPtySession(
-    await _client.execute(
-      command,
-      pty: const SSHPtyConfig(width: 120, height: 40),
-    ),
-  );
+  Future<SshPtySession> openPty(String command, {int width = 120}) async =>
+      _DartSshPtySession(
+        await _client.execute(
+          command,
+          pty: SSHPtyConfig(width: width, height: 40),
+        ),
+      );
 
   @override
   Future<SshForwardChannel> forwardLocal(String host, int port) async =>

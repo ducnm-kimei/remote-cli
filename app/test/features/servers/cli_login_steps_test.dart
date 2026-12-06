@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -15,6 +16,7 @@ import 'package:remote_cli/features/servers/server_repository.dart';
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
+import '../../support/login_url_fixtures.dart';
 
 import '../../core/agents/cli_login_test.dart'
     show LoginSsh, generatedCredential;
@@ -279,9 +281,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('login-account-claude')));
       await tester.pump();
       await tester.pump();
-      ssh.ptys.single.emit(
-        '\x1b[32mhttps://claude.ai/oauth/authorize?state=fixture\x1b[0m\nPaste code: ',
-      );
+      ssh.ptys.single.emit('\x1b[32m$claudeLoginUrl\x1b[0m\nPaste code: ');
       await tester.pump();
       await tester.ensureVisible(
         find.byKey(const ValueKey('login-browser-claude')),
@@ -307,6 +307,100 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final missingResponseType in [false, true]) {
+    testWidgets(
+      'wrapped agy URL opens/copies in a narrow card; missing response_type=$missingResponseType',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final ssh = LoginSsh();
+        final flow = CliLoginFlow(
+          AgentBackendId.antigravity,
+          '/remote/agy',
+          CliLoginService(ssh, loadScript: () async => '# fixture'),
+        );
+        addTearDown(flow.dispose);
+        Uri? opened;
+        String? copied;
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              copied = (call.arguments as Map)['text'] as String;
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: CliLoginCard(
+                  flow: flow,
+                  openBrowser: (_, uri) async {
+                    opened = uri;
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await flow.start();
+        var expected = googleLoginUrl();
+        if (missingResponseType) {
+          final uri = Uri.parse(expected);
+          final parameters = {...uri.queryParameters}..remove('response_type');
+          expected = uri.replace(queryParameters: parameters).toString();
+        }
+        ssh.ptys.single.emit('${'─' * 1000}\r\n${wrappedLoginUrl(expected)}');
+        await tester.pump();
+        final browser = find.byKey(const ValueKey('login-browser-antigravity'));
+        await tester.ensureVisible(browser);
+        expect(
+          tester.widget<OutlinedButton>(browser).onPressed == null,
+          missingResponseType,
+        );
+        await tester.tap(browser);
+        await tester.pump();
+        if (missingResponseType) {
+          expect(opened, isNull);
+          expect(find.text(truncatedLoginLinkError), findsOneWidget);
+        } else {
+          expect(opened.toString(), expected);
+          expect(find.text(truncatedLoginLinkError), findsNothing);
+        }
+        final copy = find.byKey(const ValueKey('login-copy-antigravity'));
+        await tester.ensureVisible(copy);
+        await tester.tap(copy);
+        await tester.pump();
+        expect(copied, expected);
+        expect(find.text('Sao chép liên kết đầy đủ'), findsOneWidget);
+        expect(find.textContaining('fixture-state'), findsNothing);
+        if (missingResponseType) {
+          final retry = find.byKey(const ValueKey('login-retry-antigravity'));
+          await tester.ensureVisible(retry);
+          await tester.tap(retry);
+          await tester.pump();
+          await tester.pump();
+          expect(ssh.ptys, hasLength(2));
+          expect(ssh.ptys.first.closed, isTrue);
+          expect(find.text(truncatedLoginLinkError), findsNothing);
+        }
+        expect(tester.takeException(), isNull);
+        flow.skip();
+        await tester.pump();
+      },
+    );
+  }
 
   testWidgets(
     'API key input is obscured, cleared after submission, and skip offers login again',
