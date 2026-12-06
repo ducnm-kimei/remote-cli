@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/backend_capabilities.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 
 void main() {
@@ -35,6 +36,21 @@ void main() {
       model: const ChatModel(providerId: 'provider', modelId: 'model'),
       agent: 'build',
     );
+    await client.promptWithAttachments(
+      'ses_1',
+      directory: directory,
+      text: 'Mô tả ảnh này',
+      messageId: 'msg_image',
+      attachments: const [
+        ChatImageAttachment(
+          localPath: '/device/image.png',
+          filename: 'image.png',
+          mimeType: 'image/png',
+          sizeBytes: 12,
+          remotePath: '/project/.remotecli-attachments/session/image one.png',
+        ),
+      ],
+    );
     for (final reply in PermissionReply.values) {
       await client.replyPermission('per_1', reply, directory: directory);
     }
@@ -58,22 +74,41 @@ void main() {
       'model': {'providerID': 'provider', 'modelID': 'model'},
       'agent': 'build',
     });
-    expect(requests.sublist(1, 4).map((r) => r.body), [
+    expect(requests[1].body, {
+      'messageID': 'msg_image',
+      'parts': [
+        {'type': 'text', 'text': 'Mô tả ảnh này'},
+        {
+          'type': 'file',
+          'mime': 'image/png',
+          'url':
+              'file:///project/.remotecli-attachments/session/image%20one.png',
+          'filename': 'image.png',
+        },
+      ],
+    });
+    expect(client.supportsImageInput, isTrue);
+    expect(const BackendCapabilities.opencode().imageInput, isTrue);
+    expect(
+      const BackendCapabilities.opencode(imageInput: false).imageInput,
+      isFalse,
+    );
+    expect(requests.sublist(2, 5).map((r) => r.body), [
       {'reply': 'once'},
       {'reply': 'always'},
       {'reply': 'reject'},
     ]);
-    expect(requests[4].body, {'reply': 'reject', 'message': 'Lý do'});
-    expect(requests[5].path, '/question/que_1/reply');
-    expect(requests[5].body, {
+    expect(requests[5].body, {'reply': 'reject', 'message': 'Lý do'});
+    expect(requests[6].path, '/question/que_1/reply');
+    expect(requests[6].body, {
       'answers': [
         ['A', 'B'],
         ['Nhãn tự nhập'],
       ],
     });
-    expect(requests[6].path, '/question/que_1/reject');
-    expect(requests[7].path, '/session/ses_1/abort');
-    expect(requests[7].body, isNull);
+    expect(requests[7].path, '/question/que_1/reject');
+    expect(requests[8].path, '/session/ses_1/abort');
+    expect(requests[8].body, isNull);
   });
 
   test('history limit, pending payloads and configured models/visible primary agents', () async {

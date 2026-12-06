@@ -89,6 +89,8 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   bool get supportsProviderLogin => false;
   @override
   bool get supportsDefaultModelUpdate => false;
+  @override
+  bool get supportsImageInput => false;
 
   OpencodeSession normalizeSession(BridgeSession session) {
     _sessions[session.id] = session;
@@ -350,6 +352,35 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         '/sessions/{id}/prompt',
       );
     }
+  }
+
+  @override
+  Future<void> promptWithAttachments(
+    String sessionId, {
+    required String directory,
+    required String text,
+    List<ChatImageAttachment> attachments = const [],
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) {
+    if (attachments.isNotEmpty) {
+      throw UnsupportedError('Backend này chưa hỗ trợ nhận ảnh.');
+    }
+    return promptAsync(
+      sessionId,
+      directory: directory,
+      text: text,
+      messageId: messageId,
+      model: model,
+      agent: agent,
+      system: system,
+      tools: tools,
+      noReply: noReply,
+    );
   }
 
   @override

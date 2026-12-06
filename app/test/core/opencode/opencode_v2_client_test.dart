@@ -14,12 +14,16 @@ void main() {
   late String infoMode;
   late String password;
   late String authorization;
+  Map<String, dynamic>? promptBody;
+  String? promptMethod;
   final authorizationHeaders = <String?>[];
 
   setUp(() async {
     infoMode = 'json';
     password = _testPassword();
     authorization = 'Basic ${base64Encode(utf8.encode('opencode:$password'))}';
+    promptBody = null;
+    promptMethod = null;
     authorizationHeaders.clear();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     unawaited(() async {
@@ -103,6 +107,13 @@ void main() {
               'data: {"id":"evt_1","type":"server.connected","location":{"directory":"/workspace"},"data":{"stream":"s1"}}\n\n'
               'data: {"id":"evt_2","type":"session.created","location":{"directory":"/workspace"},"data":{"sessionID":"ses_live","title":"Live lane","projectID":"project-1"}}\n\n',
             );
+          case '/api/session/ses_image/prompt':
+            promptMethod = request.method;
+            promptBody = jsonDecode(
+              await utf8.decoder.bind(request).join(),
+            ) as Map<String, dynamic>;
+            request.response.headers.contentType = ContentType.json;
+            request.response.write('{}');
           default:
             request.response.statusCode = HttpStatus.notFound;
         }
@@ -233,6 +244,46 @@ void main() {
       expect(authorizationHeaders, everyElement(authorization));
     },
   );
+
+  test('v2 HTTP wire sends server file URIs as files, not v1 parts', () async {
+    final client = OpencodeV2Client(
+      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+      password: password,
+    );
+    addTearDown(client.close);
+    expect(client.supportsImageInput, isTrue);
+    await client.promptWithAttachments(
+      'ses_image',
+      directory: '/workspace',
+      text: 'Mô tả ảnh',
+      messageId: 'msg_image',
+      noReply: true,
+      attachments: [
+        ChatImageAttachment(
+          localPath: '/private/device/image.png',
+          remotePath: '/workspace/.remotecli-attachments/ses_image/image.png',
+          filename: 'image.png',
+          mimeType: 'image/png',
+          sizeBytes: 64,
+        ),
+      ],
+    );
+
+    expect(promptMethod, 'POST');
+    expect(promptBody, {
+      'id': 'msg_image',
+      'text': 'Mô tả ảnh',
+      'files': [
+        {
+          'uri': 'file:///workspace/.remotecli-attachments/ses_image/image.png',
+          'name': 'image.png',
+        },
+      ],
+      'resume': false,
+    });
+    expect(promptBody, isNot(contains('parts')));
+    expect(authorizationHeaders.last, authorization);
+  });
 }
 
 String _testPassword() =>

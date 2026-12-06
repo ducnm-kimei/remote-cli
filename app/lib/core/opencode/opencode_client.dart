@@ -67,6 +67,7 @@ class OpencodeClient {
   final Duration timeout;
 
   OpencodeProtocol get protocol => OpencodeProtocol.v1;
+  bool get supportsImageInput => protocol == OpencodeProtocol.v1;
   Map<String, String> get requestHeaders => const {};
   String get eventPath => '/global/event';
   bool get supportsTodos => true;
@@ -382,7 +383,33 @@ class OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
+  }) => promptWithAttachments(
+    sessionId,
+    directory: directory,
+    text: text,
+    messageId: messageId,
+    model: model,
+    agent: agent,
+    system: system,
+    tools: tools,
+    noReply: noReply,
+  );
+
+  Future<void> promptWithAttachments(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+    List<ChatImageAttachment> attachments = const [],
   }) async {
+    if (attachments.isNotEmpty && !supportsImageInput) {
+      throw UnsupportedError('Backend chưa hỗ trợ nhận ảnh.');
+    }
     await _request(
       'POST',
       '/session/${Uri.encodeComponent(sessionId)}/prompt_async',
@@ -390,7 +417,8 @@ class OpencodeClient {
       body: {
         'messageID': ?messageId,
         'parts': [
-          {'type': 'text', 'text': text},
+          if (text.isNotEmpty) {'type': 'text', 'text': text},
+          for (final attachment in attachments) attachment.toPromptPart(),
         ],
         if (model != null) 'model': model.toJson(),
         'agent': ?agent,

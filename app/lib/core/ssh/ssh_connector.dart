@@ -62,6 +62,7 @@ abstract interface class RemoteSftp {
   Future<bool> exists(String path);
   Future<String> readText(String path);
   Future<void> writeText(String path, String value, {int mode = 0x180});
+  Future<void> writeBytes(String path, List<int> value, {int mode = 0x180});
   Future<void> createDirectory(String path, {bool recursive = true});
   Future<void> rename(String oldPath, String newPath);
   Future<void> delete(String path);

@@ -406,6 +406,27 @@ class _DartRemoteSftp implements RemoteSftp {
   }
 
   @override
+  Future<void> writeBytes(
+    String path,
+    List<int> value, {
+    int mode = 0x180,
+  }) async {
+    final file = await _client.open(
+      path,
+      mode:
+          SftpFileOpenMode.write |
+          SftpFileOpenMode.create |
+          SftpFileOpenMode.truncate,
+    );
+    try {
+      await file.setStat(SftpFileAttrs(mode: SftpFileMode.value(mode)));
+      await file.writeBytes(Uint8List.fromList(value));
+    } finally {
+      await file.close();
+    }
+  }
+
+  @override
   Future<void> createDirectory(String path, {bool recursive = true}) async {
     final parts = path.split('/').where((part) => part.isNotEmpty).toList();
     if (!recursive) {

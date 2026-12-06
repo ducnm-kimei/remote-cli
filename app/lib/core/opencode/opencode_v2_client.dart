@@ -25,6 +25,8 @@ class OpencodeV2Client extends OpencodeClient {
   bool get supportsProviderLogin => false;
   @override
   bool get supportsDefaultModelUpdate => false;
+  @override
+  bool get supportsImageInput => true;
 
   @override
   OpencodeProtocol get protocol => OpencodeProtocol.v2;
@@ -281,7 +283,44 @@ class OpencodeV2Client extends OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
+    List<ChatImageAttachment> attachments = const [],
+  }) => promptWithAttachments(
+    sessionId,
+    directory: directory,
+    text: text,
+    messageId: messageId,
+    model: model,
+    agent: agent,
+    system: system,
+    tools: tools,
+    noReply: noReply,
+    attachments: attachments,
+  );
+
+  @override
+  Future<void> promptWithAttachments(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+    List<ChatImageAttachment> attachments = const [],
   }) async {
+    if (attachments.length > maxChatImageCount ||
+        attachments.any(
+          (attachment) =>
+              !attachment.uploaded ||
+              attachment.sizeBytes <= 0 ||
+              attachment.sizeBytes > maxChatImageBytes,
+        ) ||
+        attachments.fold<int>(0, (size, image) => size + image.sizeBytes) >
+            maxChatImageTotalBytes) {
+      throw ArgumentError('Ảnh vượt quá giới hạn gửi cho opencode v2.');
+    }
     // Allocate once, before any request, so every prompt has an app-owned ID.
     final id = messageId ?? newMessageId();
     if (agent != null) await switchAgent(sessionId, agent);
@@ -317,11 +356,30 @@ class OpencodeV2Client extends OpencodeClient {
         },
       );
     }
-    await request(
-      'POST',
-      '${_sessionPath(sessionId)}/prompt',
-      body: {'id': id, 'text': text, if (noReply) 'resume': false},
-    );
+    final Map<String, dynamic> body = {
+      'id': id,
+      'text': text,
+      if (attachments.isNotEmpty)
+        'files': [
+          for (final attachment in attachments)
+            {
+              'uri': Uri.file(attachment.remotePath!).toString(),
+              'name': _safeFileName(attachment.filename),
+            },
+        ],
+      if (noReply) 'resume': false,
+    };
+    if (utf8.encode(jsonEncode(body)).length > maxChatImageTotalBytes) {
+      throw ArgumentError('Nội dung gửi vượt quá giới hạn API opencode v2.');
+    }
+    await request('POST', '${_sessionPath(sessionId)}/prompt', body: body);
+  }
+
+  String _safeFileName(String filename) {
+    final leaf = filename.split(RegExp(r'[/\\]')).last;
+    final cleaned = leaf.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final safe = cleaned.replaceAll(RegExp(r'^\.+'), '');
+    return safe.isEmpty ? 'image' : safe;
   }
 
   @override

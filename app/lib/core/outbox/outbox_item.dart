@@ -1,10 +1,10 @@
 import '../opencode/chat_models.dart';
 import '../opencode/models.dart';
 
-enum OutboxStatus { queued, sending, accepted, failed, uncertain }
+enum OutboxStatus { queued, sending, uploading, accepted, failed, uncertain }
 
 class OutboxItem {
-  const OutboxItem({
+  OutboxItem({
     required this.serverId,
     required this.sessionId,
     required this.messageId,
@@ -17,7 +17,8 @@ class OutboxItem {
     this.attempts = 0,
     this.lastError,
     this.acceptedAt,
-  });
+    List<ChatImageAttachment> attachments = const [],
+  }) : attachments = List.unmodifiable(attachments);
 
   final String serverId;
   final String sessionId;
@@ -32,6 +33,7 @@ class OutboxItem {
   final int attempts;
   final String? lastError;
   final DateTime? acceptedAt;
+  final List<ChatImageAttachment> attachments;
 
   OutboxItem copyWith({
     OutboxStatus? status,
@@ -41,6 +43,7 @@ class OutboxItem {
     String? lastError,
     bool clearError = false,
     DateTime? acceptedAt,
+    List<ChatImageAttachment>? attachments,
   }) => OutboxItem(
     serverId: serverId,
     sessionId: sessionId,
@@ -54,6 +57,7 @@ class OutboxItem {
     attempts: attempts ?? this.attempts,
     lastError: clearError ? null : lastError ?? this.lastError,
     acceptedAt: acceptedAt ?? this.acceptedAt,
+    attachments: attachments ?? this.attachments,
   );
 
   ChatMessage get message => ChatMessage(
@@ -66,17 +70,30 @@ class OutboxItem {
       agent: agent,
     ),
     parts: [
-      ChatPart({
-        'id': 'prt_$messageId',
-        'messageID': messageId,
-        'sessionID': sessionId,
-        'type': 'text',
-        'text': text,
-        '_optimistic': true,
-      }),
+      if (text.isNotEmpty)
+        ChatPart({
+          'id': 'prt_$messageId',
+          'messageID': messageId,
+          'sessionID': sessionId,
+          'type': 'text',
+          'text': text,
+          '_optimistic': true,
+        }),
+      for (final (index, attachment) in attachments.indexed)
+        ChatPart({
+          'id': 'file_$messageId$index',
+          'messageID': messageId,
+          'sessionID': sessionId,
+          'type': 'file',
+          'filename': attachment.filename,
+          'mime': attachment.mimeType,
+          if (attachment.remotePath != null)
+            'url': Uri.file(attachment.remotePath!).toString(),
+        }),
     ],
     delivery: switch (status) {
       OutboxStatus.queued || OutboxStatus.sending => MessageDelivery.sending,
+      OutboxStatus.uploading => MessageDelivery.uploading,
       OutboxStatus.accepted => MessageDelivery.accepted,
       OutboxStatus.failed => MessageDelivery.failed,
       OutboxStatus.uncertain => MessageDelivery.uncertain,
@@ -96,6 +113,7 @@ class OutboxItem {
     'attempts': attempts,
     'lastError': ?lastError,
     'acceptedAt': ?acceptedAt?.millisecondsSinceEpoch,
+    'attachments': [for (final attachment in attachments) attachment.toJson()],
   };
 
   factory OutboxItem.fromJson(Map<String, dynamic> json) => OutboxItem(
@@ -113,6 +131,9 @@ class OutboxItem {
     attempts: json['attempts'] as int? ?? 0,
     lastError: json['lastError'] as String?,
     acceptedAt: jsonTime(json['acceptedAt']),
+    attachments: jsonObjects(json['attachments'])
+        .map(ChatImageAttachment.fromJson)
+        .toList(),
   );
 }
 

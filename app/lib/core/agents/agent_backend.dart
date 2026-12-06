@@ -66,6 +66,18 @@ abstract interface class AgentSessionClient {
     ChatModel? model,
     String? agent,
   });
+  Future<void> promptWithAttachments(
+    String id, {
+    required String directory,
+    required String text,
+    List<ChatImageAttachment> attachments = const [],
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  });
   Future<void> abort(String id, {required String directory});
   Future<void> replyPermission(
     String id,

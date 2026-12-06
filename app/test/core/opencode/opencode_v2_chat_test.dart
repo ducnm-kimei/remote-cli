@@ -358,6 +358,62 @@ void main() {
   });
 
   test(
+    'v2 image prompt uses file URI attachments and enforces size caps',
+    () async {
+      final client = _FixtureClient();
+      expect(client.supportsImageInput, isTrue);
+      final image = ChatImageAttachment(
+        localPath: '/device/private/image.png',
+        remotePath:
+            '/home/user/workspace/.remotecli-attachments/session/image.png',
+        filename: 'image.png',
+        mimeType: 'image/png',
+        sizeBytes: 128,
+      );
+      await client.promptAsync(
+        client.sessionId,
+        directory: '/home/user/workspace',
+        text: 'Mô tả ảnh',
+        messageId: 'msg_image',
+        attachments: [image],
+      );
+      final prompt = client.calls.singleWhere(
+        (call) => call.path.endsWith('/prompt'),
+      );
+      expect(prompt.path, '/session/${client.sessionId}/prompt');
+      expect(prompt.body, {
+        'id': 'msg_image',
+        'text': 'Mô tả ảnh',
+        'files': [
+          {
+            'uri': 'file:///home/user/workspace/.remotecli-attachments/session/image.png',
+            'name': 'image.png',
+          },
+        ],
+      });
+      expect(prompt.body, isNot(contains('parts')));
+
+      await expectLater(
+        client.promptAsync(
+          client.sessionId,
+          directory: '/home/user/workspace',
+          text: 'too large',
+          attachments: [
+            ChatImageAttachment(
+              localPath: image.localPath,
+              remotePath: image.remotePath,
+              filename: image.filename,
+              mimeType: image.mimeType,
+              sizeBytes: maxChatImageBytes + 1,
+            ),
+          ],
+        ),
+        throwsArgumentError,
+      );
+    },
+  );
+
+  test(
     'permissions resolve an SSE-only request owner and send decision',
     () async {
       final client = _FixtureClient();

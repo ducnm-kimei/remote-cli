@@ -18,10 +18,16 @@ import 'chat_reducer.dart';
 import 'chat_state.dart';
 
 class ChatPreferences {
-  const ChatPreferences({this.draft = '', this.model, this.agent});
+  const ChatPreferences({
+    this.draft = '',
+    this.model,
+    this.agent,
+    this.attachments = const [],
+  });
   final String draft;
   final ChatModel? model;
   final String? agent;
+  final List<ChatImageAttachment> attachments;
 }
 
 final chatPreferencesProvider =
@@ -40,7 +46,18 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
     draft: value,
     model: state.model,
     agent: state.agent,
+    attachments: state.attachments,
   );
+  void attachments(List<ChatImageAttachment> value) => state = ChatPreferences(
+    draft: state.draft,
+    model: state.model,
+    agent: state.agent,
+    attachments: value,
+  );
+  void clearSentAttachments(List<ChatImageAttachment> sent) => attachments([
+    for (final attachment in state.attachments)
+      if (!sent.contains(attachment)) attachment,
+  ]);
   void clearSentDraft(String sentDraft) {
     if (ref.mounted && state.draft == sentDraft) draft('');
   }
@@ -49,11 +66,13 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
     draft: state.draft,
     model: value,
     agent: state.agent,
+    attachments: state.attachments,
   );
   void agent(String value) => state = ChatPreferences(
     draft: state.draft,
     model: state.model,
     agent: value,
+    attachments: state.attachments,
   );
 }
 
@@ -76,6 +95,7 @@ class ChatController extends Notifier<ChatState> {
   Completer<void>? _olderPending;
   bool _refreshAgain = false;
   bool _historyInitialized = false;
+  bool _containsImagePrompt = false;
   int _historyLimit = 100;
   final _seenCursors = <String>{};
   final _failures = <String, OpencodeRequestFailure>{};
@@ -129,15 +149,24 @@ class ChatController extends Notifier<ChatState> {
         .read(lanesControllerProvider(key.serverId))
         .lanes[key.sessionId];
     final backend = AgentBackendId.parse(key.sessionId.split(':').first);
+    final outbox = ref.read(outboxControllerProvider(key.serverId));
+    _containsImagePrompt =
+        outbox.items.any(
+          (item) =>
+              item.sessionId == key.sessionId && item.attachments.isNotEmpty,
+        ) ||
+        outbox.confirmed.any(
+          (message) =>
+              message.info.sessionId == key.sessionId &&
+              message.parts.any((part) => part.type == 'file'),
+        );
     return ChatState(
       sessionId: key.sessionId,
       authRequired:
           backend != null &&
           backend != AgentBackendId.opencode &&
           ref.read(cliAuthProvider(key.serverId).notifier).needsLogin(backend),
-      messages: _outboxMessages(
-        ref.read(outboxControllerProvider(key.serverId)),
-      ),
+      messages: _outboxMessages(outbox),
       progressEntries: [
         for (final notice in lane?.staleNotices ?? const [])
           ProgressEntry(text: notice.text, at: notice.at),
@@ -155,6 +184,17 @@ class ChatController extends Notifier<ChatState> {
 
   void _mergeOutbox(OutboxState outbox) {
     if (!ref.mounted) return;
+    if (outbox.items.any(
+          (item) =>
+              item.sessionId == key.sessionId && item.attachments.isNotEmpty,
+        ) ||
+        outbox.confirmed.any(
+          (message) =>
+              message.info.sessionId == key.sessionId &&
+              message.parts.any((part) => part.type == 'file'),
+        )) {
+      _containsImagePrompt = true;
+    }
     final failure = outbox.items
         .where(
           (item) => item.sessionId == key.sessionId && item.lastError != null,
@@ -644,6 +684,11 @@ class ChatController extends Notifier<ChatState> {
       olderCursor: updateCursor ? page.nextCursor : null,
       clearOlderCursor: updateCursor && page.nextCursor == null,
     );
+    if (page.messages.any(
+      (message) => message.parts.any((part) => part.type == 'file'),
+    )) {
+      _containsImagePrompt = true;
+    }
     _historyInitialized = true;
     ref
         .read(outboxControllerProvider(key.serverId).notifier)
@@ -774,7 +819,7 @@ class ChatController extends Notifier<ChatState> {
       event: event,
       serverId: key.serverId,
       sessionId: key.sessionId,
-      directory: _directory,
+      directory: _containsImagePrompt ? '' : _directory,
       endpoint: endpoint,
       messageId: messageId,
       messageIds: messageIds,
@@ -793,8 +838,15 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
-  Future<bool> send(String text) {
-    if (text.trim().isEmpty || _directory.isEmpty) return Future.value(false);
+  Future<bool> send(
+    String text, {
+    List<ChatImageAttachment> attachments = const [],
+    void Function()? onPersisted,
+  }) {
+    if ((text.trim().isEmpty && attachments.isEmpty) || _directory.isEmpty) {
+      return Future.value(false);
+    }
+    if (attachments.isNotEmpty) _containsImagePrompt = true;
     final preferences = ref.read(chatPreferencesProvider(key));
     final drafts = ref.read(chatPreferencesProvider(key).notifier);
     final outbox = ref.read(outboxControllerProvider(key.serverId).notifier);
@@ -804,9 +856,14 @@ class ChatController extends Notifier<ChatState> {
       sessionId: key.sessionId,
       directory: _directory,
       text: text,
+      attachments: attachments,
       model: preferences.model ?? state.lastModel ?? state.options.defaultModel,
       agent: preferences.agent ?? state.lastAgent ?? state.options.defaultAgent,
-      onPersisted: () => drafts.clearSentDraft(preferences.draft),
+      onPersisted: () {
+        drafts.clearSentDraft(preferences.draft);
+        drafts.clearSentAttachments(attachments);
+        onPersisted?.call();
+      },
     );
     return queued.then(outbox.deliver).catchError((Object _) => false);
   }
@@ -819,13 +876,22 @@ class ChatController extends Notifier<ChatState> {
     final item = outbox.item(id);
     if (item == null || item.status != OutboxStatus.failed) return;
     final drafts = ref.read(chatPreferencesProvider(key).notifier);
-    final draft = ref.read(chatPreferencesProvider(key)).draft;
-    drafts.draft(
-      draft.isEmpty || draft.trim() == item.text
-          ? item.text
-          : '$draft\n\n${item.text}',
-    );
-    await outbox.discard(id);
+    final preferences = ref.read(chatPreferencesProvider(key));
+    final draft = preferences.draft;
+    if (item.text.isNotEmpty) {
+      drafts.draft(
+        draft.isEmpty || draft.trim() == item.text
+            ? item.text
+            : '$draft\n\n${item.text}',
+      );
+    }
+    final localPaths = <String>{};
+    drafts.attachments([
+      for (final image in [...preferences.attachments, ...item.attachments])
+        if (localPaths.add(image.localPath)) image,
+    ]);
+    // The composer now owns these files, including already-uploaded metadata.
+    await outbox.discard(id, preserveAttachments: true);
   }
 
   Future<void> discardFailed(String id) =>
