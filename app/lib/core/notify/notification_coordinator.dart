@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/lanes/lane_transition.dart';
 import '../../features/lanes/lanes_controller.dart';
+import '../../features/chat/chat_state.dart';
+import '../../features/chat/session_automation.dart';
 import '../../features/settings/app_settings.dart';
 import '../../features/settings/settings_controller.dart';
 import '../../features/progress/progress_state.dart';
@@ -30,6 +32,7 @@ final notificationCoordinatorProvider = Provider<NotificationCoordinator>((
   ref,
 ) {
   final coordinator = NotificationCoordinator(ref);
+  ref.read(sessionAutomationHubProvider).start();
   ref.onDispose(coordinator.dispose);
   return coordinator;
 });
@@ -45,6 +48,8 @@ class NotificationCoordinator {
   final _progressTargets = <String, NotificationPayload>{};
   final _progress = ProgressNotifications();
   final _deduplicator = NotificationDeduplicator();
+  final _permissionDecisions = <ChatKey, Future<void>>{};
+  StreamSubscription<AutoPermissionResolution>? _autoApprovals;
   Set<String> _readyServers = {};
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
   ProviderSubscription<AsyncValue<AppSettings>>? _settingsSubscription;
@@ -53,7 +58,12 @@ class NotificationCoordinator {
   AppSettings _settings = const AppSettings();
   bool _started = false;
   bool _disposed = false;
-  bool foreground = true;
+  bool _foreground = true;
+  bool get foreground => _foreground;
+  set foreground(bool value) {
+    _foreground = value;
+    ref.read(automationForegroundProvider.notifier).set(value);
+  }
 
   NotificationGateway get _gateway => ref.read(notificationGatewayProvider);
   ConnectionManager get _manager =>
@@ -63,6 +73,11 @@ class NotificationCoordinator {
     if (_started || !_gateway.supported) return;
     _started = true;
     try {
+      _autoApprovals = ref.read(sessionAutomationHubProvider).approvals.listen((
+        resolution,
+      ) {
+        unawaited(_clearAutomaticPermissionNotice(resolution));
+      });
       final queue = PendingActionQueue(ref.read(secureStoreProvider));
       _dispatcher = NotificationActionDispatcher(
         queue: queue,
@@ -241,6 +256,32 @@ class NotificationCoordinator {
   void _onTransition(String serverId, LaneTransition transition) {
     if (_disposed) return;
     final event = transition.event;
+    final ChatKey key = (serverId: serverId, sessionId: event.sessionID ?? '');
+    if (event.type == 'permission.asked') {
+      final previous = _permissionDecisions[key] ?? Future<void>.value();
+      final decision = previous.then((_) async {
+        if (!_disposed) await _permissionTransition(serverId, transition);
+      });
+      _permissionDecisions[key] = decision;
+      unawaited(
+        decision.whenComplete(() {
+          if (identical(_permissionDecisions[key], decision)) {
+            _permissionDecisions.remove(key);
+          }
+        }),
+      );
+      return;
+    }
+    if (_permissionDecisions[key] case final pending?) {
+      // Preserve this lane's notification order while a permission decision is
+      // loading or being submitted. Other lanes keep delivering independently.
+      unawaited(
+        pending.then((_) {
+          if (!_disposed) _onTransition(serverId, transition);
+        }),
+      );
+      return;
+    }
     final id = event.sessionID;
     final registry = ref.read(ephemeralSessionRegistryProvider(serverId));
     final lane = transition.after.lanes[id] ?? transition.before.lanes[id];
@@ -261,6 +302,58 @@ class NotificationCoordinator {
           if (!_disposed) _evaluateTransition(serverId, transition);
         }),
       );
+      return;
+    }
+    _evaluateTransition(serverId, transition);
+  }
+
+  Future<void> _clearAutomaticPermissionNotice(
+    AutoPermissionResolution resolution,
+  ) async {
+    if (_disposed) return;
+    final banner = ref.read(notificationBannerProvider);
+    if (banner?.kind == NotificationKind.permission &&
+        banner?.requestId == resolution.requestId &&
+        banner?.target?.serverId == resolution.key.serverId &&
+        banner?.target?.laneId == resolution.key.sessionId) {
+      ref.read(notificationBannerProvider.notifier).dismiss();
+    }
+    try {
+      await _gateway.cancelAction(
+        PendingNotificationAction(
+          target: NotificationPayload(
+            serverId: resolution.key.serverId,
+            sessionId: resolution.key.sessionId,
+            backend: backendForSession(resolution.key.sessionId),
+          ),
+          kind: NotificationKind.permission,
+          requestId: resolution.requestId,
+          directory: resolution.directory,
+          value: 'once',
+        ),
+      );
+    } catch (_) {
+      // Cleanup must not create another alert for an already approved request.
+    }
+  }
+
+  Future<void> _permissionTransition(
+    String serverId,
+    LaneTransition transition,
+  ) async {
+    final request = PermissionRequest.fromJson(transition.event.properties);
+    final ChatKey key = (serverId: serverId, sessionId: request.sessionId);
+    final automation = ref.read(sessionAutomationProvider(key).notifier);
+    automation.observe(
+      request,
+      transition.after.lanes[request.sessionId]?.directory ??
+          transition.event.directory ??
+          '',
+    );
+    await automation.settled(request.id);
+    if (_disposed) return;
+    final result = ref.read(sessionAutomationProvider(key));
+    if (result.attempts.containsKey(request.id) && result.hides(request.id)) {
       return;
     }
     _evaluateTransition(serverId, transition);
@@ -462,6 +555,8 @@ class NotificationCoordinator {
 
   void dispose() {
     _disposed = true;
+    unawaited(_autoApprovals?.cancel());
+    _permissionDecisions.clear();
     _connections?.close();
     _settingsSubscription?.close();
     for (final timer in _pendingCreated.values) {

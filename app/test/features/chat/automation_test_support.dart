@@ -1,0 +1,193 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
+import 'package:remote_cli/core/bridge/bridge_session_client.dart';
+import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/opencode/opencode_event.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/chat/chat_controller.dart';
+import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/chat/session_automation.dart';
+import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+
+import '../../support/fake_chat.dart';
+import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
+
+Future<void> flushAutomation() async {
+  for (var index = 0; index < 12; index++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
+class AutomationBridgeClient extends BridgeSessionClient {
+  AutomationBridgeClient(AgentBackendId backend, {bool permissions = true})
+    : super(
+        RcBridgeClient(baseUrl: Uri.parse('http://127.0.0.1:1'), password: ''),
+        backend,
+        BridgeBackendInfo.fromJson({
+          'id': backend.name,
+          'installed': true,
+          'capabilities': {
+            'permissions': permissions,
+            'prompt': true,
+            'history': true,
+          },
+        }),
+      );
+  List<PermissionRequest> pending = [];
+  final replies = <Map<String, dynamic>>[];
+  final prompts = <String>[];
+  Completer<void>? replyGate;
+  bool failReply = false;
+  @override
+  Future<MessagePage> messagePage(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+    String? before,
+  }) async => MessagePage(messages: const [], limit: null);
+  @override
+  Future<List<PermissionRequest>> permissionRequests({
+    required String directory,
+  }) async => pending;
+  @override
+  Future<Map<String, OpencodeSessionStatus>> sessionStatus({
+    String? directory,
+  }) async => {};
+  @override
+  Future<void> replyPermission(
+    String requestId,
+    PermissionReply reply, {
+    required String directory,
+    String? message,
+  }) async {
+    replies.add({'id': requestId, 'reply': reply.name, 'directory': directory});
+    await replyGate?.future;
+    if (failReply) throw StateError('Reply failed');
+  }
+
+  @override
+  Future<void> promptAsync(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+  }) async {
+    prompts.add(text);
+  }
+}
+
+class AutomationHarness {
+  AutomationHarness({FakeSecureStore? storage})
+    : storage = storage ?? FakeSecureStore() {
+    lanes = FakeLanesController(
+      'server',
+      LaneState(
+        lanes: {
+          for (final backend in AgentBackendId.values)
+            session(backend): lane(backend),
+        },
+      ),
+    );
+    client = MultiAgentClient(
+      opencode: opencode,
+      backends: {
+        AgentBackendId.claude: claude,
+        AgentBackendId.antigravity: antigravity,
+      },
+      bridge: claude.bridge,
+    );
+    container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(this.storage),
+        laneClientProvider('server').overrideWithValue(client),
+        lanesControllerProvider('server').overrideWith(() => lanes),
+      ],
+    );
+  }
+  final FakeSecureStore storage;
+  final opencode = FakeChatClient();
+  final claude = AutomationBridgeClient(AgentBackendId.claude);
+  final antigravity = AutomationBridgeClient(AgentBackendId.antigravity);
+  late final MultiAgentClient client;
+  late final FakeLanesController lanes;
+  late final ProviderContainer container;
+
+  static String session(AgentBackendId backend) =>
+      backend == AgentBackendId.opencode
+      ? 'ses_chat'
+      : '${backend.name}:ses_chat';
+  static ChatKey key(AgentBackendId backend) =>
+      (serverId: 'server', sessionId: session(backend));
+  static Lane lane(AgentBackendId backend) => Lane(
+    id: session(backend),
+    title: 'Chat',
+    directory: '/project',
+    projectId: 'p',
+    updatedAt: DateTime.utc(2026),
+    backend: backend,
+  );
+  String requestId(AgentBackendId backend, String id) =>
+      backend == AgentBackendId.opencode ? id : '${backend.name}:$id';
+  PermissionRequest request(
+    AgentBackendId backend,
+    String id, {
+    bool merge = false,
+  }) => PermissionRequest(
+    id: requestId(backend, id),
+    sessionId: session(backend),
+    permission: merge ? 'Bash' : 'Read',
+    metadata: merge
+        ? {'command': 'git merge feature'}
+        : {'file_path': '/project/private-input'},
+  );
+  void ask(PermissionRequest request) => lanes.emitEvent(
+    OpencodeEvent(
+      type: 'permission.asked',
+      directory: '/project',
+      properties: {
+        'id': request.id,
+        'sessionID': request.sessionId,
+        'permission': request.permission,
+        'metadata': request.metadata,
+        'patterns': request.patterns,
+      },
+    ),
+  );
+  List<Map<String, dynamic>> replies(AgentBackendId backend) =>
+      switch (backend) {
+        AgentBackendId.opencode => opencode.replies,
+        AgentBackendId.claude => claude.replies,
+        AgentBackendId.antigravity => antigravity.replies,
+      };
+  SessionAutomationController automation(AgentBackendId backend) =>
+      container.read(sessionAutomationProvider(key(backend)).notifier);
+  ChatController chat(AgentBackendId backend) =>
+      container.read(chatControllerProvider(key(backend)).notifier);
+  ChatState state(AgentBackendId backend) =>
+      container.read(chatControllerProvider(key(backend)));
+  Future<ProviderSubscription<ChatState>> open(AgentBackendId backend) async {
+    final subscription = container.listen(
+      chatControllerProvider(key(backend)),
+      (_, _) {},
+    );
+    await flushAutomation();
+    return subscription;
+  }
+
+  Future<void> dispose() async {
+    container.dispose();
+    await claude.bridge.close();
+    await antigravity.bridge.close();
+  }
+}

@@ -12,6 +12,8 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/storage/chat_image_store.dart';
 import 'package:remote_cli/core/storage/outbox_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
+import 'package:remote_cli/features/chat/session_automation.dart';
+import 'package:remote_cli/features/chat/permission_automation_policy.dart';
 import 'package:remote_cli/features/handoff/handoff_controller.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
@@ -191,6 +193,43 @@ void main() {
   ChatController chat() =>
       container.read(chatControllerProvider(chatKey).notifier);
   OutboxState outbox() => container.read(outboxControllerProvider('server'));
+
+  test(
+    'Auto merge guidance preserves image-only and text/image prompts',
+    () async {
+      container.listen(chatControllerProvider(chatKey), (_, _) {});
+      await _flush();
+      final automation = container.read(
+        sessionAutomationProvider(chatKey).notifier,
+      );
+      await automation.setAutoMerge(true);
+      final attachment = ChatImageAttachment(
+        localPath: imageFile.path,
+        filename: 'screen.png',
+        mimeType: 'image/png',
+        sizeBytes: 8,
+      );
+      expect(await chat().send('', attachments: [attachment]), isTrue);
+      expect(client.imagePrompts.single['text'], autoMergeInstruction);
+      expect(
+        (client.imagePrompts.single['attachments'] as List<ChatImageAttachment>)
+            .single
+            .uploaded,
+        isTrue,
+      );
+      expect(handoff.calls, 0);
+      await automation.setAutoMerge(false);
+      expect(await chat().send('Xem ảnh', attachments: [attachment]), isTrue);
+      expect(client.imagePrompts.last['text'], 'Xem ảnh');
+      expect(
+        (client.imagePrompts.last['attachments'] as List<ChatImageAttachment>)
+            .single
+            .uploaded,
+        isTrue,
+      );
+      expect(handoff.calls, 0);
+    },
+  );
 
   ChatImageAttachment image({
     String filename = 'screen.png',

@@ -7,15 +7,25 @@ import 'notification_intent.dart';
 import '../agents/cli_logo.dart';
 
 class InAppNotice {
-  const InAppNotice({required this.title, this.body = '', this.target});
+  const InAppNotice({
+    required this.title,
+    this.body = '',
+    this.target,
+    this.kind,
+    this.requestId,
+  });
   final String title;
   final String body;
   final NotificationPayload? target;
+  final NotificationKind? kind;
+  final String? requestId;
 
   factory InAppNotice.fromIntent(NotificationIntent intent) => InAppNotice(
     title: intent.title,
     body: intent.body,
     target: intent.target,
+    kind: intent.kind,
+    requestId: intent.requestId,
   );
 }
 

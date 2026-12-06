@@ -18,6 +18,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/handoff/handoff_controller.dart';
 import 'package:remote_cli/features/handoff/handoff_service.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/onboarding/temporary_prompt.dart';
 import 'package:remote_cli/features/settings/settings_controller.dart';
 import 'package:remote_cli/router.dart';
@@ -110,6 +111,7 @@ class TestNotifyClient extends FakeLaneClient {
   @override
   Uri get baseUrl => url;
   final replies = <String>[];
+  bool failReply = false;
   List<ChatMessage>? history;
   Completer<List<ChatMessage>>? pendingHistory;
   @override
@@ -140,7 +142,10 @@ class TestNotifyClient extends FakeLaneClient {
     PermissionReply reply, {
     required String directory,
     String? message,
-  }) async => replies.add('$requestId:${reply.name}:$directory');
+  }) async {
+    replies.add('$requestId:${reply.name}:$directory');
+    if (failReply) throw StateError('Reply failed');
+  }
 }
 
 class HandoffNotifyClient extends TestNotifyClient {
@@ -327,6 +332,125 @@ void main() {
 
   void ready(String id) =>
       manager.emit(id, const ServerConnection(status: ConnectionStatus.ready));
+
+  test('successful automatic permission reply suppresses waiting notification and clears badge', () async {
+    await coordinator.start();
+    ready('a');
+    await flush();
+    const key = (serverId: 'a', sessionId: 'lane');
+    await container
+        .read(sessionAutomationProvider(key).notifier)
+        .setAutoAccess(true);
+    streams[11001]!.emit(
+      const OpencodeEvent(
+        type: 'permission.asked',
+        directory: '/project',
+        properties: {
+          'id': 'automatic',
+          'sessionID': 'lane',
+          'permission': 'read',
+        },
+      ),
+    );
+    await flush();
+    expect((manager.clients['a'] as TestNotifyClient).replies, [
+      'automatic:once:/project',
+    ]);
+    expect(container.read(notificationBannerProvider), isNull);
+    expect(gateway.shown, isEmpty);
+    expect(
+      container
+          .read(lanesControllerProvider('a'))
+          .lanes['lane']!
+          .pendingPermission,
+      0,
+    );
+    streams[11001]!.emit(
+      const OpencodeEvent(
+        type: 'permission.asked',
+        directory: '/project',
+        properties: {
+          'id': 'automatic',
+          'sessionID': 'lane',
+          'permission': 'read',
+        },
+      ),
+    );
+    await flush();
+    expect((manager.clients['a'] as TestNotifyClient).replies, hasLength(1));
+    expect(
+      container
+          .read(lanesControllerProvider('a'))
+          .lanes['lane']!
+          .pendingPermission,
+      0,
+    );
+  });
+
+  test(
+    'failed automatic reply still delivers a waiting notification',
+    () async {
+      await coordinator.start();
+      ready('a');
+      await flush();
+      const key = (serverId: 'a', sessionId: 'lane');
+      await container
+          .read(sessionAutomationProvider(key).notifier)
+          .setAutoAccess(true);
+      (manager.clients['a'] as TestNotifyClient).failReply = true;
+      streams[11001]!.emit(
+        const OpencodeEvent(
+          type: 'permission.asked',
+          directory: '/project',
+          properties: {
+            'id': 'failed-automatic',
+            'sessionID': 'lane',
+            'permission': 'read',
+          },
+        ),
+      );
+      await flush();
+      expect(container.read(notificationBannerProvider), isNotNull);
+      expect(
+        container
+            .read(lanesControllerProvider('a'))
+            .lanes['lane']!
+            .pendingPermission,
+        1,
+      );
+    },
+  );
+
+  test('enabling Auto access dismisses the waiting banner and cancels its system notification', () async {
+    await coordinator.start();
+    ready('a');
+    await flush();
+    streams[11001]!.emit(
+      const OpencodeEvent(
+        type: 'permission.asked',
+        directory: '/project',
+        properties: {
+          'id': 'already-waiting',
+          'sessionID': 'lane',
+          'permission': 'read',
+        },
+      ),
+    );
+    await flush();
+    expect(
+      container.read(notificationBannerProvider)?.requestId,
+      'already-waiting',
+    );
+    await container
+        .read(
+          sessionAutomationProvider((serverId: 'a', sessionId: 'lane'))
+              .notifier,
+        )
+        .setAutoAccess(true);
+    await flush();
+    expect(container.read(notificationBannerProvider), isNull);
+    expect(gateway.cancelled.single.requestId, 'already-waiting');
+  });
   OpencodeEvent permission() => const OpencodeEvent(
     type: 'permission.asked',
     directory: '/project',
