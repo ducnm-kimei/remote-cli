@@ -1222,11 +1222,22 @@ class ChatController extends Notifier<ChatState> {
         ),
       );
     } catch (error) {
-      if (ref.mounted) _automation.manualFailed(request.id);
-      if (!_current(generation)) return;
       final expired =
           (error is RcBridgeException && error.status == 404) ||
           (error is OpencodeHttpException && error.statusCode == 404);
+      if (ref.mounted) {
+        if (expired) {
+          // A 404 is authoritative even if a lane snapshot still contains the
+          // request. Keep metadata refreshes from restoring that stale card.
+          _automation.resolve(request.id);
+        } else {
+          if (_isTransportFailure(error) || !state.connected) {
+            _automation.setConnected(false);
+          }
+          _automation.manualFailed(request.id);
+        }
+      }
+      if (!_current(generation)) return;
       final offline = _isTransportFailure(error) || !state.connected;
       if (!expired && !offline) {
         unawaited(refresh());
@@ -1241,6 +1252,12 @@ class ChatController extends Notifier<ChatState> {
       );
       if (offline) _disconnected(report: true);
       if (_client != null && state.connected) {
+        if (expired) {
+          // The shared pending snapshot also drives badges and Auto access.
+          unawaited(
+            ref.read(lanesControllerProvider(key.serverId).notifier).refresh(),
+          );
+        }
         // A poll already in flight may still contain the expired permission.
         // Queue one fresh snapshot after it, sharing the same request slot.
         if (_refreshing != null) {

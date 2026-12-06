@@ -486,6 +486,52 @@ void main() {
     },
   );
 
+  test('manual 404 stays resolved through metadata refresh and Auto access only approves remaining requests', () async {
+    await fake.ask();
+    await fake.ask(id: 'still-pending');
+    await until(() => chat.read().requests.length == 2);
+    final controller = container.read(chatControllerProvider(key).notifier);
+    final expired = chat.read().requests.firstWhere(
+      (request) => request.id == 'claude:permission-1',
+    ) as PermissionRequest;
+    fake.replyStatus = 404;
+    await controller.replyPermission(expired, PermissionReply.once);
+    await until(() {
+      final lanes = container.read(lanesControllerProvider('server'));
+      return !lanes.isLoading &&
+          lanes.permissions.keys.toList().singleOrNull ==
+              'claude:still-pending';
+    });
+    await controller.reload();
+    await container.pump();
+    expect(chat.read().replying, isEmpty);
+    expect(chat.read().requests.map((request) => request.id), [
+      'claude:still-pending',
+    ]);
+    expect(
+      container
+          .read(lanesControllerProvider('server'))
+          .lanes[id]!
+          .pendingPermission,
+      1,
+    );
+    fake.replyStatus = 200;
+    await container
+        .read(sessionAutomationProvider(key).notifier)
+        .setAutoAccess(true);
+    await container
+        .read(sessionAutomationProvider(key).notifier)
+        .settled('claude:still-pending');
+    await until(() => chat.read().requests.isEmpty);
+    expect(
+      fake.requests.where((path) => path.startsWith('POST /permissions/')),
+      [
+        'POST /permissions/permission-1/reply',
+        'POST /permissions/still-pending/reply',
+      ],
+    );
+  });
+
   test(
     'permissions endpoint failure retains independently loaded history',
     () async {

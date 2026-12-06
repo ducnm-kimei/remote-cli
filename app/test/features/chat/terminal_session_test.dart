@@ -51,6 +51,7 @@ class _MetadataBridge extends RcBridgeClient {
     String? before,
     String? directory,
     String? account,
+    bool archived = false,
   }) async {
     sessionLists++;
     return BridgeSessionPage([row], null);
@@ -73,6 +74,7 @@ class _MetadataBridge extends RcBridgeClient {
     String sessionId, {
     required String id,
     required String text,
+    List<BridgeAttachment> attachments = const [],
     String? model,
     bool confirmActive = false,
   }) async {
