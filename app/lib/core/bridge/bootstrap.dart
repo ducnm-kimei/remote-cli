@@ -149,7 +149,16 @@ print('unchanged' if same else 'changed')
     if (checked.exitCode != 0) {
       throw const RcBridgeException(
         'port_occupied',
-        'Không xác minh được tiến trình python3 rc_bridge.py trên cổng 4097.',
+        'Không thể xác nhận rc-bridge trên cổng 4097 để khởi động lại an toàn. '
+            'Có thể cổng bị ứng dụng khác chiếm, bridge chạy từ đường dẫn/lệnh khác, '
+            'hoặc server thiếu công cụ/quyền kiểm tra tiến trình. '
+            'Trên server, chạy "lsof -nP -iTCP:4097 -sTCP:LISTEN", '
+            'rồi "ps -p <PID> -ww -o command=" để kiểm tra PID đang nghe. '
+            'Chỉ khi xác nhận đó là Python chạy đúng '
+            '"\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" '
+            'và đã kết thúc các lượt đang chạy, dùng "kill -TERM <PID>" '
+            '(thay <PID> bằng PID vừa kiểm tra). '
+            'Nếu là ứng dụng khác, hãy đổi cổng của ứng dụng đó. Sau đó kết nối lại.',
       );
     }
     final stopped = await _exec(stopListenerCommand);

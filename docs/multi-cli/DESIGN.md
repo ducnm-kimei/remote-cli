@@ -15,6 +15,36 @@ App ──SSH tunnel──► opencode serve :4096        (giữ nguyên: v1/v2 
 - Xác thực bridge giống opencode v2: HTTP Basic user `rc`, mật khẩu riêng mỗi server (secure storage), truyền vào daemon qua **stdin**, chỉ nghe `127.0.0.1:4097`.
 - Trong app: một giao diện `AgentBackend` chung (`opencode`, `claude`, `antigravity`). `Lane` có thêm trường `backend`; danh sách lane gộp session của mọi backend đang bật trên server.
 
+### Khởi động lại bridge an toàn trên macOS/Linux (task 041)
+
+- `/usr/bin/python3` của Xcode/Command Line Tools trên macOS có thể **re-exec**
+  sang `Python.app/Contents/MacOS/Python`. Khi đó `ps -o command=` ghi interpreter
+  là `Python`, dù lệnh khởi chạy ban đầu dùng `python3`. Chỉ chấp nhận tên
+  `python3` sẽ từ chối chính bridge cũ với exit 73, khiến app không thể thay daemon
+  bằng mã mới đã upload (kể cả các sửa đăng nhập Claude).
+- Helper nhận basename interpreter `python3`, `python3.N`, `python`, `Python`
+  ở mọi đường dẫn; đối số thứ hai vẫn phải **khớp chính xác đường dẫn tuyệt đối
+  của script helper đang chạy**. Chỉ chấp nhận phần còn lại là `--port <port>`;
+  được bỏ trống khi cổng là 4097. Shell wrapper, editor, script/cổng khác hoặc
+  đối số thừa đều bị từ chối. Không chuẩn hoá đường dẫn script để chấp nhận
+  alias/symlink khác; cwd giống nhau không đủ xác nhận cùng bridge.
+- PID lấy từ listener TCP bằng `lsof`/`ss`, sau đó kiểm tra cả argv và tên
+  executable do `ps -o comm=` cung cấp. Kiểm tra executable là điều kiện bổ sung,
+  không thay thế đối chiếu script/cổng. Không dùng PID file hay `pkill` theo mẫu;
+  xác minh lại trước SIGTERM và trước SIGKILL nếu hết thời gian chờ. Thiếu bằng
+  chứng nhận diện trả 73 và không gửi tín hiệu đến tiến trình chưa xác minh.
+- Kết nối lại vẫn upload theo checksum, thay file nguyên tử → xác minh/dừng bridge
+  cũ → khởi chạy bằng mật khẩu qua stdin → kiểm tra `/info?auth=false`. Nội dung
+  script thay đổi buộc restart kể cả daemon cùng phiên bản **1.1.0**; giao thức
+  không đổi. Khi nhận exit 73 ở bước restart, app hướng dẫn dùng `lsof` và `ps`
+  kiểm tra cổng 4097/PID/đường dẫn script; chỉ dừng đúng PID bridge đã xác nhận sau
+  khi kết thúc lượt đang chạy, rồi kết nối lại.
+- Smoke macOS dùng HOME ngắn trong worktree và cổng ngẫu nhiên khác 4097, chạy
+  bằng `/usr/bin/python3`: tái hiện helper cũ trả 73 sau re-exec, upload bản sửa
+  cùng đường dẫn, xác nhận check/stop trả 0 rồi restart và health HTTP 200.
+  Chạy sau verify bằng
+  `RC_BRIDGE_LISTENER_SMOKE=1 python3 -m unittest discover -s bridge/tests -p test_listener_smoke.py -v`.
+
 ## Giao thức rc-bridge (v1) — nguồn sự thật cho task 028/030/031
 Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |

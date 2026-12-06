@@ -2563,12 +2563,17 @@ def listener_pids(port):
     raise ValueError("lsof or ss required")
 
 
+def is_python_interpreter(executable):
+    # macOS /usr/bin/python3 can re-exec as Python.app/Contents/MacOS/Python.
+    return re.fullmatch(r"python(?:3(?:\.\d+)?)?|Python", Path(executable).name) is not None
+
+
 def is_bridge_command(command, script, port):
     try:
         args = shlex.split(command)
-        if len(args) < 2 or not re.fullmatch(r"python3(?:\.\d+)?", Path(args[0]).name):
+        if len(args) < 2 or not is_python_interpreter(args[0]):
             return False
-        if args[1] != script:
+        if not Path(script).is_absolute() or args[1] != str(script):
             return False
         options = args[2:]
         return options == ["--port", str(port)] or (port == 4097 and not options)
@@ -2584,7 +2589,13 @@ def manage_listener(port, stop):
         def verified(pid):
             probe = subprocess.run(["ps", "-p", str(pid), "-ww", "-o", "command="],
                                    capture_output=True, text=True, timeout=3)
-            return probe.returncode == 0 and is_bridge_command(probe.stdout.strip(), script, port)
+            if probe.returncode or not is_bridge_command(probe.stdout.strip(), script, port):
+                return False
+            # Corroborate argv with the OS-reported executable, including re-exec.
+            # This is an additional condition, never a fallback for invalid argv.
+            executable = subprocess.run(["ps", "-p", str(pid), "-ww", "-o", "comm="],
+                                        capture_output=True, text=True, timeout=3)
+            return executable.returncode == 0 and is_python_interpreter(executable.stdout.strip())
         if not pids:
             return 0 if stop else 73
         if not all(verified(pid) for pid in pids):

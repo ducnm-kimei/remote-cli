@@ -140,9 +140,12 @@ void main() {
       expect(
         exec.commands,
         containsAllInOrder([
+          RcBridgeBootstrap.uploadCommand,
+          RcBridgeBootstrap.healthCommand,
           RcBridgeBootstrap.checkListenerCommand,
           RcBridgeBootstrap.stopListenerCommand,
           RcBridgeBootstrap.startCommand,
+          RcBridgeBootstrap.healthCommand,
         ]),
       );
       final index = exec.streamedCommands.indexOf(
@@ -156,6 +159,72 @@ void main() {
         exec.commands.join('\n'),
         isNot(contains(store.values.values.single)),
       );
+    },
+  );
+
+  test(
+    'restartSafely explains exit 73 and never stops an unverified PID',
+    () async {
+      final exec = FakeExecutor((_) => execOutput('', exitCode: 73));
+      await expectLater(
+        RcBridgeBootstrap(
+          exec,
+          secureStore: MemorySecrets(),
+          serverId: 'mac',
+        ).restartSafely(),
+        throwsA(
+          isA<RcBridgeException>()
+              .having((e) => e.code, 'code', 'port_occupied')
+              .having((e) => e.message, 'port', contains('4097'))
+              .having(
+                (e) => e.message,
+                'possible cause',
+                contains('ứng dụng khác'),
+              )
+              .having(
+                (e) => e.message,
+                'inspect listener',
+                contains('lsof -nP -iTCP:4097 -sTCP:LISTEN'),
+              )
+              .having(
+                (e) => e.message,
+                'inspect command',
+                contains('ps -p <PID> -ww -o command='),
+              )
+              .having(
+                (e) => e.message,
+                'verify exact script',
+                contains(r'$HOME/.local/share/remote-cli/bridge/rc_bridge.py'),
+              )
+              .having(
+                (e) => e.message,
+                'finish active turns',
+                contains('đã kết thúc các lượt đang chạy'),
+              )
+              .having(
+                (e) => e.message,
+                'stop only verified PID',
+                contains('kill -TERM <PID>'),
+              ),
+        ),
+      );
+      expect(exec.commands, [RcBridgeBootstrap.checkListenerCommand]);
+    },
+  );
+
+  test(
+    'restartSafely stops the verified listener when the check exits 0',
+    () async {
+      final exec = FakeExecutor((_) => execOutput(''));
+      await RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'mac',
+      ).restartSafely();
+      expect(exec.commands, [
+        RcBridgeBootstrap.checkListenerCommand,
+        RcBridgeBootstrap.stopListenerCommand,
+      ]);
     },
   );
 
