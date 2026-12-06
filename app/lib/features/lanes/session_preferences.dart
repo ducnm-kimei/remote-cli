@@ -23,11 +23,15 @@ class SessionFlags {
     this.pinned = false,
     this.archived = false,
     this.lastInteractedAt,
+    this.completionHoldAt,
+    this.autoArchived = false,
   });
 
   final bool pinned;
   final bool archived;
   final DateTime? lastInteractedAt;
+  final DateTime? completionHoldAt;
+  final bool autoArchived;
 }
 
 const sessionRecency = Duration(days: 7);
@@ -117,6 +121,10 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
               lastInteractedAt: DateTime.tryParse(
                 flags['lastInteractedAt'] as String? ?? '',
               ),
+              completionHoldAt: DateTime.tryParse(
+                flags['completionHoldAt'] as String? ?? '',
+              ),
+              autoArchived: flags['autoArchived'] == true,
             ),
           );
         }),
@@ -137,6 +145,8 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
     bool? pinned,
     bool? archived,
     DateTime? lastInteractedAt,
+    DateTime? completionHoldAt,
+    bool? autoArchived,
     bool remove = false,
   }) {
     final operation = _tail.then((_) async {
@@ -146,6 +156,8 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
       final next = SessionFlags(
         pinned: pinned ?? old.pinned,
         archived: archived ?? old.archived,
+        completionHoldAt: completionHoldAt ?? old.completionHoldAt,
+        autoArchived: autoArchived ?? old.autoArchived,
         lastInteractedAt:
             lastInteractedAt == null ||
                 (old.lastInteractedAt?.isAfter(lastInteractedAt) ?? false)
@@ -153,7 +165,11 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
             : lastInteractedAt,
       );
       if (remove ||
-          (!next.pinned && !next.archived && next.lastInteractedAt == null)) {
+          (!next.pinned &&
+              !next.archived &&
+              !next.autoArchived &&
+              next.completionHoldAt == null &&
+              next.lastInteractedAt == null)) {
         entries.remove(sessionStorageKey(key));
       } else {
         entries[sessionStorageKey(key)] = next;
@@ -167,6 +183,10 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
                 entry.key: {
                   'pinned': entry.value.pinned,
                   'archived': entry.value.archived,
+                  'autoArchived': entry.value.autoArchived,
+                  'completionHoldAt': ?entry.value.completionHoldAt
+                      ?.toUtc()
+                      .toIso8601String(),
                   'lastInteractedAt': ?entry.value.lastInteractedAt
                       ?.toUtc()
                       .toIso8601String(),

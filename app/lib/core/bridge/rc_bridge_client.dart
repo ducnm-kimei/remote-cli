@@ -200,6 +200,23 @@ class RcBridgeClient {
         ),
       );
 
+  Future<BridgeSession> completeSession(
+    String id,
+    DateTime expectedUpdatedAt,
+  ) async => BridgeSession.fromJson(
+    bridgeObject(
+      await request(
+        'PATCH',
+        _sessionPath(id),
+        body: {
+          'archived': true,
+          'reason': 'completed',
+          'expectedUpdatedAt': expectedUpdatedAt.toUtc().toIso8601String(),
+        },
+      ),
+    ),
+  );
+
   Future<Map<String, dynamic>> diskPage({
     int hours = 24,
     String? before,

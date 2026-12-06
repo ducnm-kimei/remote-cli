@@ -61,8 +61,30 @@ class MultiAgentClient extends OpencodeClient {
         if (session == null || session.backend != AgentBackendId.opencode) {
           continue;
         }
+        final headless = signal.liveKind == 'headless';
+        final nativeStatus = statuses[signal.id];
+        final busy = headless || nativeStatus?.isBusy == true;
+        // Process discovery does not own native archive metadata.
+        final source = BridgeSession.fromJson({
+          'id': signal.id,
+          'backend': 'opencode',
+          'title': signal.title,
+          'directory': signal.directory,
+          'createdAt': signal.createdAt.toIso8601String(),
+          'updatedAt': signal.updatedAt.toIso8601String(),
+          'status': !headless && nativeStatus?.type == 'error'
+              ? 'error'
+              : busy
+              ? 'active'
+              : 'idle',
+          'state': busy ? 'running' : 'idle',
+          'origin': signal.origin?.name,
+          'liveKind': signal.liveKind,
+          'liveOnTerminal': signal.liveOnTerminal,
+          'parentSessionId': signal.parentSessionId,
+        });
         sessions[session.id] = AccountSession(
-          source: signal,
+          source: source,
           id: session.id,
           backend: session.backend,
           projectId: session.projectId,
@@ -72,7 +94,11 @@ class MultiAgentClient extends OpencodeClient {
           archivedAt: session.archivedAt,
           parentId: session.parentId,
         );
-        statuses[session.id] = const OpencodeSessionStatus(type: 'busy');
+        // A TUI is allowed to remain open while its turn is complete. Native
+        // status plus final-message metadata determine completion in that case.
+        if (headless) {
+          statuses[session.id] = const OpencodeSessionStatus(type: 'busy');
+        }
       }
     } catch (_) {
       // Older bridges keep the native OpenCode server's status behavior.
@@ -91,9 +117,17 @@ class MultiAgentClient extends OpencodeClient {
       ? opencode ?? (throw StateError('opencode chưa sẵn sàng.'))
       : backends[id] ?? (throw StateError('${id.label} chưa sẵn sàng.'));
 
-  Stream<OpencodeEvent> get events => bridge.events.expand(
-    (event) => backends.values.expand((client) => client.normalizeEvent(event)),
-  );
+  Stream<OpencodeEvent> get events => bridge.events.expand((event) sync* {
+    if (event.backend == 'opencode' && event.type == 'session.status') {
+      yield OpencodeEvent(
+        type: 'session.status',
+        properties: {'sessionID': event.sessionId, 'status': event.data},
+        receivedAt: event.at,
+      );
+    } else {
+      yield* backends.values.expand((client) => client.normalizeEvent(event));
+    }
+  });
 
   @override
   OpencodeProtocol get protocol => opencode?.protocol ?? OpencodeProtocol.v2;

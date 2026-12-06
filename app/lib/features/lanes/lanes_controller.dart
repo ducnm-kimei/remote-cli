@@ -29,6 +29,7 @@ import 'stale_lane_monitor.dart';
 import 'bridge_connection_provider.dart';
 import 'claude_accounts.dart';
 import 'session_preferences.dart';
+import 'session_completion.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -62,6 +63,9 @@ final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
   (ref) =>
       (uri) => SseClient(baseUrl: uri, reconnectAutomatically: false),
 );
+
+final sessionCompletionSchedulerProvider =
+    Provider<void Function(void Function())>((ref) => scheduleMicrotask);
 
 // One retained controller/SSE stream per server, also while visiting another route.
 final lanesControllerProvider =
@@ -120,6 +124,11 @@ class LanesController extends Notifier<LaneState> {
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
   final _restoringPinned = <String>{};
+  final _completionChecks = <String, String>{};
+  final _archiveSupport = <OpencodeClient, Future<bool>>{};
+  bool _completionScheduled = false;
+  bool _completing = false;
+  final _resumingCompleted = <String>{};
 
   // Chat subscribers share the existing transport; no additional HTTP SSE stream.
   Stream<OpencodeEvent> get events => _events.stream;
@@ -128,10 +137,30 @@ class LanesController extends Notifier<LaneState> {
   @override
   LaneState build() {
     void restorePinned() => scheduleMicrotask(() {
-      if (ref.mounted) unawaited(_restorePinnedArchives());
+      if (ref.mounted) {
+        unawaited(_restorePinnedArchives());
+        for (final lane in state.lanes.values) {
+          if (lane.backend == AgentBackendId.opencode &&
+              lane.archivedAt != null &&
+              lane.isRunning &&
+              ref.read(sessionPreferencesProvider).asData?.value.flags((
+                    serverId: serverId,
+                    sessionId: lane.key,
+                  )).autoArchived ==
+                  true) {
+            unawaited(_resumeCompletedSession(lane));
+          }
+        }
+      }
     });
-    ref.listen(sessionPreferencesProvider, (_, _) => restorePinned());
-    listenSelf((_, _) => restorePinned());
+    ref.listen(sessionPreferencesProvider, (_, _) {
+      restorePinned();
+      _scheduleCompletion();
+    });
+    listenSelf((_, _) {
+      restorePinned();
+      _scheduleCompletion();
+    });
     // Keep connection cleanup active even when Riverpod pauses an offscreen route.
     final connectionSubscription = ref.container.listen(
       laneClientProvider(serverId),
@@ -161,6 +190,247 @@ class LanesController extends Notifier<LaneState> {
       }
     });
     return LaneState();
+  }
+
+  bool _completionEligible(Lane lane) {
+    final preferences = ref.read(sessionPreferencesProvider).asData?.value;
+    if (_client == null ||
+        !state.hasSnapshot ||
+        state.isLoading ||
+        state.reconnecting ||
+        state.error != null ||
+        preferences == null ||
+        state.childSessionIds.contains(lane.id) ||
+        ref
+            .read(outboxControllerProvider(serverId))
+            .items
+            .any((item) => item.sessionId == lane.id) ||
+        ref
+            .read(ephemeralSessionRegistryProvider(serverId))
+            .isEphemeral(lane.id, title: lane.title) ||
+        ref.read(handoffControllerProvider(serverId))[lane.id]?.transferring ==
+            true) {
+      return false;
+    }
+    return canAutoCompleteSession(
+      lane,
+      preferences.flags((serverId: serverId, sessionId: lane.key)),
+    );
+  }
+
+  String _completionVersion(Lane lane) =>
+      '${lane.updatedAt.microsecondsSinceEpoch}/${lane.lastActivityAt?.microsecondsSinceEpoch}/${lane.sessionState}';
+
+  void _scheduleCompletion() {
+    if (_completionScheduled || _completing || !ref.mounted) return;
+    _completionScheduled = true;
+    // Run after the current event batch. CLI checks, not a quiet timer, decide
+    // success. No route-bound timer or extra SSE connection is needed.
+    ref.read(sessionCompletionSchedulerProvider)(() {
+      _completionScheduled = false;
+      if (ref.mounted) unawaited(_completeSessions());
+    });
+  }
+
+  Future<void> _completeSessions() async {
+    if (_completing || _client == null) return;
+    _completing = true;
+    final generation = _generation;
+    var more = false;
+    try {
+      final candidates = state.sortedLanes.where(
+        (lane) =>
+            _completionEligible(lane) &&
+            _completionChecks[lane.id] != _completionVersion(lane),
+      );
+      for (final lane in candidates.take(4).toList()) {
+        if (!_current(generation)) return;
+        final version = _completionVersion(lane);
+        final previousCheck = _completionChecks[lane.id];
+        try {
+          await _completeSession(lane, generation, version);
+        } catch (_) {
+          // A fresh event/snapshot retries. Never spin on an unavailable CLI.
+        } finally {
+          if (_current(generation) &&
+              _completionChecks[lane.id] == previousCheck) {
+            _completionChecks[lane.id] = version;
+          }
+        }
+      }
+      if (!_current(generation)) return;
+      more = state.lanes.values.any(
+        (lane) =>
+            _completionEligible(lane) &&
+            _completionChecks[lane.id] != _completionVersion(lane),
+      );
+    } finally {
+      _completing = false;
+      if (_current(generation) && more) _scheduleCompletion();
+    }
+  }
+
+  Future<void> _completeSession(
+    Lane lane,
+    int generation,
+    String version,
+  ) async {
+    final selected = sessionClient(_client, lane.id);
+    if (selected == null) return;
+    bool current() =>
+        _current(generation) &&
+        state.lanes[lane.id] != null &&
+        _completionVersion(state.lanes[lane.id]!) == version &&
+        _completionEligible(state.lanes[lane.id]!);
+    if (selected is BridgeSessionClient) {
+      if (!selected.serverCompletion) return;
+      final fresh = await selected.refreshSession(lane.id);
+      if (!current()) return;
+      if (fresh.archived == true) {
+        updateBridgeSession(selected.normalizeSession(fresh));
+        return;
+      }
+      if (fresh.state != AgentSessionState.finished ||
+          fresh.status != BridgeSessionStatus.idle) {
+        updateBridgeSession(selected.normalizeSession(fresh));
+        return;
+      }
+      final archived = await selected.completeSession(lane.id, fresh.updatedAt);
+      if (_current(generation)) updateBridgeSession(archived);
+      return;
+    }
+    final shared = _client;
+    if (shared is MultiAgentClient && shared.bridge.processSignals) {
+      final signal = await shared.bridge.session(lane.id);
+      if (!current() || signal.liveKind == 'headless') return;
+    }
+    if (!await (_archiveSupport[selected] ??= selected
+        .supportsSessionArchive())) {
+      return;
+    }
+    final messages = await selected.messagePage(
+      lane.id,
+      directory: lane.directory,
+      limit: 32,
+    );
+    final finalMessage = successfulSessionTurn(messages.messages);
+    if (finalMessage == null || !current()) return;
+    final flags = ref.read(sessionPreferencesProvider).asData!.value.flags((
+      serverId: serverId,
+      sessionId: lane.key,
+    ));
+    if (flags.completionHoldAt != null &&
+        !finalMessage.info.completedAt!.isAfter(flags.completionHoldAt!)) {
+      return;
+    }
+    final permissions = await selected.pendingPermissions(
+      directory: lane.directory,
+    );
+    final questions = await selected.pendingQuestions(
+      directory: lane.directory,
+    );
+    final todos = selected.supportsTodos
+        ? await selected.todos(lane.id, directory: lane.directory)
+        : <OpencodeTodo>[];
+    final statuses = await selected.sessionStatus(directory: lane.directory);
+    if (!current() ||
+        permissions.any(
+          (row) =>
+              belongsToSession(lane.id, row.sessionId, state.sessionParents),
+        ) ||
+        questions.any(
+          (row) =>
+              belongsToSession(lane.id, row.sessionId, state.sessionParents),
+        ) ||
+        todos.any(
+          (todo) => const {
+            TodoStatus.pending,
+            TodoStatus.inProgress,
+          }.contains(todo.status),
+        ) ||
+        statuses[lane.id]?.isBusy == true ||
+        statuses.entries.any(
+          (entry) =>
+              entry.value.isBusy &&
+              belongsToSession(lane.id, entry.key, state.sessionParents),
+        )) {
+      return;
+    }
+    final archived = await selected.updateSession(
+      lane.id,
+      directory: lane.directory,
+      archivedAt: ref.read(staleLaneClockProvider)(),
+    );
+    // Native v1 has no compare-and-set archive API. Compensate immediately if
+    // another prompt raced the PATCH, including prompts from another client.
+    var safe = false;
+    try {
+      final after = await selected.messagePage(
+        lane.id,
+        directory: lane.directory,
+        limit: 32,
+      );
+      final afterStatuses = await selected.sessionStatus(
+        directory: lane.directory,
+      );
+      final latest = _current(generation) ? state.lanes[lane.id] : null;
+      // The archive's own SSE frame can change updatedAt/archivedAt. Check
+      // actual turn identity and work status rather than rejecting that frame.
+      safe =
+          latest != null &&
+          _completionEligible(
+            latest.copyWith(restore: true, remoteArchived: false),
+          ) &&
+          afterStatuses[lane.id]?.isBusy != true &&
+          successfulSessionTurn(after.messages)?.info.id ==
+              finalMessage.info.id;
+    } catch (_) {
+      safe = false;
+    }
+    if (!safe) {
+      final restored = await selected.updateSession(
+        lane.id,
+        directory: lane.directory,
+        restore: true,
+      );
+      if (_current(generation)) {
+        _completionUpdate(restored, restore: true);
+        _completionChecks[lane.id] = _completionVersion(state.lanes[lane.id]!);
+      }
+      return;
+    }
+    await ref.read(sessionPreferencesProvider.notifier).setFlags((
+      serverId: serverId,
+      sessionId: lane.key,
+    ), autoArchived: true);
+    if (!_current(generation)) return;
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.updated',
+        directory: lane.directory,
+        properties: {
+          'info': {...archived.toJson(), 'archivedBy': 'auto'},
+        },
+      ),
+    );
+  }
+
+  void _completionUpdate(OpencodeSession session, {bool restore = false}) {
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.updated',
+        directory: session.directory,
+        properties: {
+          'info': {
+            ...session.toJson(),
+            if (restore) ...{
+              'archivedBy': null,
+              'time': {...jsonObject(session.toJson()['time']), 'archived': 0},
+            },
+          },
+        },
+      ),
+    );
   }
 
   Future<void> _restorePinnedArchives() async {
@@ -202,6 +472,8 @@ class LanesController extends Notifier<LaneState> {
     _refreshing = null;
     _buffer = null;
     _refreshAgain = false;
+    _completionChecks.clear();
+    _archiveSupport.clear();
     state = state.copyWith(
       isLoading: false,
       hasSnapshot: false,
@@ -346,6 +618,35 @@ class LanesController extends Notifier<LaneState> {
     _buffer?.add(event);
     final before = state;
     state = apply(state, event);
+    final updated = state.lanes[event.sessionID];
+    if (updated?.backend == AgentBackendId.opencode &&
+        updated?.liveKind != 'headless' &&
+        (event.type == 'session.idle' ||
+            event.type == 'session.status' &&
+                jsonObject(event.properties['status'])['type'] == 'idle')) {
+      state = state.copyWith(
+        lanes: {
+          ...state.lanes,
+          updated!.id: updated.copyWith(sessionState: AgentSessionState.idle),
+        },
+      );
+    }
+    final completed = before.lanes[event.sessionID];
+    if (completed != null &&
+        completed.backend == AgentBackendId.opencode &&
+        completed.archivedAt != null &&
+        (completed.archivedBy == 'auto' ||
+            ref.read(sessionPreferencesProvider).asData?.value.flags((
+                  serverId: serverId,
+                  sessionId: completed.key,
+                )).autoArchived ==
+                true) &&
+        ((event.type == 'message.updated' &&
+                jsonObject(event.properties['info'])['role'] == 'user') ||
+            (event.type == 'session.status' &&
+                jsonObject(event.properties['status'])['type'] == 'busy'))) {
+      unawaited(_resumeCompletedSession(completed));
+    }
     if (event.type == 'message.updated' &&
         event.sessionID != null &&
         backendForSession(event.sessionID!) != AgentBackendId.opencode) {
@@ -371,6 +672,30 @@ class LanesController extends Notifier<LaneState> {
     );
     if (backendForSession(event.sessionID ?? '') == AgentBackendId.opencode) {
       ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
+    }
+  }
+
+  Future<void> _resumeCompletedSession(Lane lane) async {
+    if (!_resumingCompleted.add(lane.id)) return;
+    final generation = _generation;
+    final selected = sessionClient(_client, lane.id);
+    try {
+      if (selected == null) return;
+      final restored = await selected.updateSession(
+        lane.id,
+        directory: lane.directory,
+        restore: true,
+      );
+      if (!_current(generation)) return;
+      await ref.read(sessionPreferencesProvider.notifier).setFlags((
+        serverId: serverId,
+        sessionId: lane.key,
+      ), autoArchived: false);
+      if (_current(generation)) _completionUpdate(restored, restore: true);
+    } catch (_) {
+      // A new snapshot/reconnect can observe and restore the resumed session.
+    } finally {
+      _resumingCompleted.remove(lane.id);
     }
   }
 
@@ -417,6 +742,7 @@ class LanesController extends Notifier<LaneState> {
     if (client == null) return Future.value();
     if (_refreshing case final current?) return current;
     if (silent && state.isLoading) return Future.value();
+    _completionChecks.clear();
     final generation = _generation;
     final buffer = <OpencodeEvent>[];
     _buffer = buffer;
@@ -667,7 +993,22 @@ class LanesController extends Notifier<LaneState> {
             }
           }),
     );
-    return snapshot;
+    final preferences = ref.read(sessionPreferencesProvider).asData?.value;
+    return snapshot.copyWith(
+      lanes: {
+        for (final lane in snapshot.lanes.values)
+          lane.id:
+              lane.backend == AgentBackendId.opencode &&
+                  lane.archivedAt != null &&
+                  preferences?.flags((
+                        serverId: serverId,
+                        sessionId: lane.key,
+                      )).autoArchived ==
+                      true
+              ? lane.copyWith(archivedBy: 'auto')
+              : lane,
+      },
+    );
   }
 
   Future<OpencodeSession> createLane(
@@ -805,11 +1146,21 @@ class LanesController extends Notifier<LaneState> {
   Future<void> renameLane(Lane lane, String title) =>
       _updateLane(lane, title: title);
 
-  Future<void> archiveLane(Lane lane, {bool restore = false}) => _updateLane(
-    lane,
-    archivedAt: restore ? null : DateTime.now().toUtc(),
-    restore: restore,
-  );
+  Future<void> archiveLane(Lane lane, {bool restore = false}) async {
+    await ref
+        .read(sessionPreferencesProvider.notifier)
+        .setFlags(
+          (serverId: serverId, sessionId: lane.key),
+          autoArchived: false,
+          completionHoldAt: restore ? DateTime.now().toUtc() : null,
+        );
+    if (!ref.mounted) return;
+    await _updateLane(
+      lane,
+      archivedAt: restore ? null : DateTime.now().toUtc(),
+      restore: restore,
+    );
+  }
 
   Future<void> _updateLane(
     Lane lane, {
@@ -838,6 +1189,9 @@ class LanesController extends Notifier<LaneState> {
             'id': lane.id,
             'directory': lane.directory,
             'projectID': lane.projectId,
+            if (lane.backend == AgentBackendId.opencode &&
+                (archivedAt != null || restore))
+              'archivedBy': restore ? null : 'manual',
             if (title != null) 'title': title.trim(),
             'time': {
               'updated':

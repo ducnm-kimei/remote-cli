@@ -23,6 +23,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   BridgeSessionClient(this.bridge, this.backend, BridgeBackendInfo info)
     : accounts = info.accounts,
       serverArchive = info.capabilities?['archive'] == true,
+      serverCompletion = info.capabilities?['complete'] == true,
       diskCleanup = info.capabilities?['diskCleanup'] == true,
       capabilities = BackendCapabilities.bridge(backend, info.capabilities),
       super(baseUrl: bridge.baseUrl, timeout: bridge.timeout);
@@ -32,6 +33,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final BackendCapabilities capabilities;
   final List<BridgeAccount> accounts;
   final bool serverArchive;
+  final bool serverCompletion;
   final bool diskCleanup;
   Future<bool> Function(String sessionId)? confirmActiveSend;
   String? confirmationLiveKind;
@@ -90,6 +92,17 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   Future<void> recoverSession(String id) => bridge.recoverSession(local(id));
+
+  Future<OpencodeSession> completeSession(
+    String id,
+    DateTime expectedUpdatedAt,
+  ) async {
+    final session = normalizeSession(
+      await bridge.completeSession(local(id), expectedUpdatedAt),
+    );
+    _snapshot = null;
+    return session;
+  }
 
   Future<List<OpencodeSession>> loadMore() {
     final generation = _refreshGeneration;
