@@ -1,0 +1,277 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
+import 'package:remote_cli/core/bridge/bridge_session_client.dart';
+import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/lanes/global_lanes_screen.dart';
+import 'package:remote_cli/features/lanes/auto_archive_server_info.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/session_preferences.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
+import 'package:remote_cli/features/servers/server_repository.dart';
+
+import '../../support/fake_connection_manager.dart';
+import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
+import '../../support/server_fixtures.dart';
+
+class _DormantTimer implements Timer {
+  @override
+  bool get isActive => false;
+  @override
+  int get tick => 0;
+  @override
+  void cancel() {}
+}
+
+class ArchiveWire extends RcBridgeClient {
+  ArchiveWire()
+    : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'fixture');
+
+  final patches = <String>[];
+  final rows = <String, Map<String, dynamic>>{
+    for (final id in ['auto', 'manual', 'legacy'])
+      id: {
+        'id': id,
+        'backend': 'claude',
+        'title': 'Phiên $id',
+        'directory': '/fixture',
+        'createdAt': '2026-12-06T10:00:00Z',
+        'updatedAt': '2026-12-06T10:01:00Z',
+        'archivedAt': '2026-12-06T10:06:00Z',
+        'status': 'idle',
+        'state': 'finished',
+        'origin': 'terminal',
+        'archived': true,
+        if (id != 'legacy') 'archivedBy': id,
+      },
+  };
+  final stream = StreamController<BridgeEvent>.broadcast();
+  @override
+  Stream<BridgeEvent> get events => stream.stream;
+
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    if (method == 'PATCH') {
+      final id = path.split('/').last;
+      patches.add(id);
+      rows[id]!['archived'] = body!['archived'];
+      rows[id]!['restoredAt'] = '2026-12-06T10:08:00Z';
+      return rows[id];
+    }
+    if (path == '/sessions') {
+      return rows.values
+          .where((row) => row['archived'] == (query['archived'] == '1'))
+          .toList();
+    }
+    return <Object>[];
+  }
+
+  @override
+  Future<void> close() async {
+    await stream.close();
+    await super.close();
+  }
+}
+
+BridgeSessionClient archiveClient(ArchiveWire wire) => BridgeSessionClient(
+  wire,
+  AgentBackendId.claude,
+  BridgeBackendInfo.fromJson({
+    'id': 'claude',
+    'installed': true,
+    'capabilities': {'archive': true, 'sessions': true},
+  }),
+);
+
+void main() {
+  testWidgets('server archive setting is read only and absent on old bridges', (
+    tester,
+  ) async {
+    for (final minutes in <int?>[null, 0, 5]) {
+      await tester.pumpWidget(
+        ProviderScope(
+          key: ValueKey(minutes),
+          overrides: [
+            autoArchiveMinutesProvider('mac').overrideWithValue(minutes),
+          ],
+          child: const MaterialApp(
+            home: AutoArchiveServerInfo(serverId: 'mac'),
+          ),
+        ),
+      );
+      expect(
+        find.text('Tự lưu trữ sau 5 phút không hoạt động'),
+        minutes == 5 ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.text('Tự lưu trữ đang tắt'),
+        minutes == 0 ? findsOneWidget : findsNothing,
+      );
+      expect(find.byType(TextField), findsNothing);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test(
+    'archive metadata and legacy defaults survive normalization and restore',
+    () async {
+      final wire = ArchiveWire();
+      addTearDown(wire.close);
+      final client = archiveClient(wire);
+      final sessions = await client.sessions('');
+      final automatic = sessions.firstWhere((row) => row.id == 'claude:auto');
+      expect(automatic.archivedAt, DateTime.utc(2026, 12, 6, 10, 6));
+      expect(automatic.toJson()['archivedBy'], 'auto');
+      final legacy = sessions.firstWhere((row) => row.id == 'claude:legacy');
+      expect(legacy.toJson()['archivedBy'], isNull);
+      final restored = await client.updateSession(
+        'claude:auto',
+        directory: '/fixture',
+        restore: true,
+      );
+      expect(restored.archivedAt, isNull);
+      expect(restored.toJson()['remoteArchived'], false);
+      expect(restored.toJson()['restoredAt'], isNotNull);
+      expect(
+        BridgeInfo.fromJson({'version': '1', 'pid': 1, 'backends': []})
+            .autoArchiveMinutes,
+        isNull,
+      );
+      expect(
+        BridgeInfo.fromJson({
+          'version': '1',
+          'pid': 1,
+          'backends': [],
+          'autoArchiveMinutes': 5,
+        }).autoArchiveMinutes,
+        5,
+      );
+    },
+  );
+
+  test('pinned automatic archive restores on snapshot and SSE, manual archive stays', () async {
+    final wire = ArchiveWire();
+    final client = archiveClient(wire);
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        laneClientProvider('mac').overrideWithValue(
+          MultiAgentClient(
+            opencode: null,
+            backends: {AgentBackendId.claude: client},
+            bridge: wire,
+          ),
+        ),
+        staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, _) => _DormantTimer(),
+        ),
+        sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
+      ],
+    );
+    addTearDown(() async {
+      container.dispose();
+      await wire.close();
+    });
+    final preferences = container.read(sessionPreferencesProvider.notifier);
+    for (final id in ['auto', 'manual', 'legacy']) {
+      await preferences.setFlags((
+        serverId: 'mac',
+        sessionId: 'claude:$id',
+      ), pinned: true);
+    }
+    final lanes = container.read(lanesControllerProvider('mac').notifier);
+    await Future<void>.delayed(Duration.zero);
+    await lanes.refresh();
+    await Future<void>.delayed(Duration.zero);
+    expect(wire.patches, ['auto']);
+    expect(
+      container
+          .read(lanesControllerProvider('mac'))
+          .lanes['claude:auto']!
+          .remoteArchived,
+      false,
+    );
+    wire.rows['auto']!['archived'] = true;
+    wire.stream.add(
+      BridgeEvent.fromJson({
+        'id': 'again',
+        'type': 'session.updated',
+        'backend': 'claude',
+        'sessionId': 'auto',
+        'at': '2026-12-06T10:09:00Z',
+        'data': wire.rows['auto'],
+      }),
+    );
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    expect(wire.patches, ['auto', 'auto']);
+  });
+
+  testWidgets(
+    'archived rows distinguish auto/manual/legacy and restore inline',
+    (tester) async {
+      final wire = ArchiveWire();
+      final client = archiveClient(wire);
+      final manager = FakeConnectionManager({
+        'mac': const ServerConnection(status: ConnectionStatus.ready),
+      })..clients['mac'] = client;
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(FakeSecureStore()),
+          connectionManagerProvider.overrideWith(() => manager),
+          laneClientProvider('mac').overrideWithValue(client),
+          staleLaneTimerFactoryProvider.overrideWithValue(
+            (_, _) => _DormantTimer(),
+          ),
+          sseClientFactoryProvider.overrideWithValue(
+            (uri) => FakeSseClient(uri),
+          ),
+        ],
+      );
+      addTearDown(() async {
+        container.dispose();
+        await wire.close();
+      });
+      await container
+          .read(serverRepositoryProvider.notifier)
+          .save(
+            testServer(id: 'mac').withBackends({AgentBackendId.claude}),
+            secret: testPasswordSecret,
+          );
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: GlobalLanesScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('archived-sessions')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Tự lưu trữ lúc'), findsOneWidget);
+      expect(find.text('Do bạn lưu trữ'), findsNWidgets(2));
+      expect(find.text('Khôi phục'), findsNWidgets(3));
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('restore-mac/claude:auto')),
+      );
+      await tester.tap(find.byKey(const ValueKey('restore-mac/claude:auto')));
+      await tester.pumpAndSettle();
+      expect(wire.patches, ['auto']);
+      expect(find.textContaining('Tự lưu trữ lúc'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+}

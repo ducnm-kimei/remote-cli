@@ -119,6 +119,7 @@ class LanesController extends Notifier<LaneState> {
   StaleLaneMonitor? _staleMonitor;
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
+  final _restoringPinned = <String>{};
 
   // Chat subscribers share the existing transport; no additional HTTP SSE stream.
   Stream<OpencodeEvent> get events => _events.stream;
@@ -126,6 +127,11 @@ class LanesController extends Notifier<LaneState> {
 
   @override
   LaneState build() {
+    void restorePinned() => scheduleMicrotask(() {
+      if (ref.mounted) unawaited(_restorePinnedArchives());
+    });
+    ref.listen(sessionPreferencesProvider, (_, _) => restorePinned());
+    listenSelf((_, _) => restorePinned());
     // Keep connection cleanup active even when Riverpod pauses an offscreen route.
     final connectionSubscription = ref.container.listen(
       laneClientProvider(serverId),
@@ -155,6 +161,31 @@ class LanesController extends Notifier<LaneState> {
       }
     });
     return LaneState();
+  }
+
+  Future<void> _restorePinnedArchives() async {
+    final preferences = ref.read(sessionPreferencesProvider).asData?.value;
+    if (_client == null || preferences == null) return;
+    for (final lane in state.lanes.values.toList()) {
+      if (!ref.mounted) return;
+      if (lane.backend == AgentBackendId.opencode ||
+          lane.remoteArchived != true ||
+          lane.archivedBy != 'auto' ||
+          !preferences.flags((
+            serverId: serverId,
+            sessionId: lane.key,
+          )).pinned ||
+          !_restoringPinned.add(lane.key)) {
+        continue;
+      }
+      try {
+        await archiveLane(lane, restore: true);
+      } catch (_) {
+        // Retry on the next snapshot; keep the server flag authoritative.
+      } finally {
+        _restoringPinned.remove(lane.key);
+      }
+    }
   }
 
   void _setClient(OpencodeClient? client) {

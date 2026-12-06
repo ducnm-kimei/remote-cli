@@ -40,6 +40,7 @@ class RcBridgeClient {
   int _requestFailures = 0;
   DateTime? scannedAt;
   bool processSignals = false;
+  int? autoArchiveMinutes;
   Future<void>? _scanning;
 
   Future<void> scanSessions() =>
@@ -95,7 +96,9 @@ class RcBridgeClient {
       await request('GET', '/info', query: {'auth': '$checkAuth'}),
     );
     processSignals = json['processSignals'] == true;
-    return BridgeInfo.fromJson(json);
+    final info = BridgeInfo.fromJson(json);
+    autoArchiveMinutes = info.autoArchiveMinutes;
+    return info;
   }
 
   Future<List<BridgeSession>> sessions({
@@ -178,6 +181,12 @@ class RcBridgeClient {
 
   Future<void> recoverSession(String id) async {
     await request('POST', '${_sessionPath(id)}/recover');
+  }
+
+  Future<void> viewSession(String id) async {
+    // Older bridges do not advertise the heartbeat endpoint.
+    if (autoArchiveMinutes == null || autoArchiveMinutes == 0) return;
+    await request('POST', '${_sessionPath(id)}/view');
   }
 
   Future<BridgeSession> archiveSession(String id, bool archived) async =>

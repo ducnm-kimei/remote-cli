@@ -43,6 +43,7 @@ import '../../core/agents/project_label.dart';
 import '../../core/storage/cleanup_settings.dart';
 import 'cleanup_screen.dart';
 import 'session_cleanup.dart';
+import 'auto_archive_server_info.dart';
 
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -283,6 +284,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ],
       ),
       children: [
+        if (selectedFilter != null)
+          AutoArchiveServerInfo(serverId: selectedFilter),
         if (_scanning)
           const Padding(
             padding: EdgeInsets.all(8),
@@ -781,6 +784,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
   Widget _sessionRow(_SessionEntry entry) {
     final lane = entry.lane;
+    final archived = isSessionArchived(lane, entry.flags);
     final key = '${entry.server.profile.id}/${lane.key}';
     final unresponsive = staleLaneLabel(
       lane,
@@ -1010,6 +1014,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                           ),
                         ),
                         const SizedBox(height: 4),
+                        if (archived && lane.backend != AgentBackendId.opencode)
+                          Text(
+                            '${lane.archivedBy == 'auto' ? 'Tự lưu trữ' : 'Do bạn lưu trữ'}${lane.archivedBy == 'auto' && lane.archivedAt != null ? ' lúc ${_archiveTime(lane.archivedAt!)}' : ''}',
+                            style: IosTypography.caption,
+                          ),
                         Row(
                           children: [
                             Icon(
@@ -1066,7 +1075,17 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                       ],
                     ),
                   ),
-                  if (request != null && !_editing)
+                  if (archived && !_editing)
+                    CupertinoButton(
+                      key: ValueKey('restore-$key'),
+                      padding: const EdgeInsets.only(left: 8),
+                      onPressed: () => _archive(entry),
+                      child: const Text(
+                        'Khôi phục',
+                        style: TextStyle(fontSize: 14),
+                      ),
+                    )
+                  else if (request != null && !_editing)
                     Padding(
                       padding: const EdgeInsets.only(left: 8),
                       child: CupertinoButton.filled(
@@ -1115,6 +1134,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
   String _projectName(LaneState state, Lane lane) =>
       sessionProjectLabel(lane.directory);
+
+  String _archiveTime(DateTime at) {
+    final local = at.toLocal();
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${two(local.hour)}:${two(local.minute)} ${two(local.day)}/${two(local.month)}';
+  }
 
   void _toggleSelection(String key) => setState(
     () => _selected.contains(key) ? _selected.remove(key) : _selected.add(key),

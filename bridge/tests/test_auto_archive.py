@@ -1,0 +1,348 @@
+"""057: metadata-only archiving, using a fake clock and worktree-only data."""
+import base64
+import http.client
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from unittest import mock
+
+from test_bridge import ROOT, rc
+
+
+class AutoArchiveTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="aa-", dir=ROOT / "bridge")
+        self.work = Path(self.temp.name)
+        self.home = self.work / "home"
+        self.config = self.home / ".claude"
+        self.project = self.config / "projects" / "fixture"
+        self.project.mkdir(parents=True)
+        self.clock = 1800000000.125
+        self.bridge = None
+        self.ps = {}
+        for patch in (mock.patch.object(rc.time, "time", side_effect=lambda: self.clock),
+                      mock.patch.object(rc, "now", side_effect=lambda: rc.timestamp(self.clock)),
+                      mock.patch.object(rc, "process_snapshot", side_effect=lambda: self.ps)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(lambda: self.bridge and self.bridge.close())
+        self.open()
+
+    def open(self, **options):
+        self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
+                                alias_output="", binary=False, agy_binary=False, **options)
+
+    def transcript(self, age=600, sid=None):
+        native = sid or str(uuid.uuid4())
+        path = self.project / (native + ".jsonl")
+        path.write_text(json.dumps({"type": "user", "cwd": str(self.work),
+                                    "message": {"content": "PRIVATE TITLE"}}) + '\n{"type":"result"}\n')
+        os.utime(path, (self.clock - age, self.clock - age))
+        return self.bridge.default_account + ":" + native, path
+
+    def scan(self):
+        self.bridge.scan_at = None
+        self.bridge.refresh_snapshot(refresh=True)
+
+    def flag(self, sid):
+        with self.bridge.lock:
+            return self.bridge.flag(sid)
+
+    def value(self, sid):
+        with self.bridge.lock:
+            return self.bridge.session(sid, check_recovery=False)
+
+    def test_boundary_batch_idempotence_bytes_and_private_logs(self):
+        old, path = self.transcript(age=300)
+        recent, _ = self.transcript(age=299)
+        original = path.read_bytes(), path.stat().st_mtime_ns
+        self.scan()
+        self.assertTrue(self.flag(old)["archived"])
+        self.assertEqual(self.flag(old)["archivedBy"], "auto")
+        at = self.flag(old)["archivedAt"]
+        self.assertFalse(self.flag(recent).get("archived", False))
+        self.scan()
+        self.assertEqual(self.flag(old)["archivedAt"], at)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original)
+        self.assertEqual(self.bridge.sessions(archived=True)[0]["archivedBy"], "auto")
+        for log in (self.work / "state").glob("*.log*"):
+            text = log.read_text()
+            self.assertIn("sessions.auto_archive count=1", text)
+            self.assertNotIn("PRIVATE TITLE", text)
+
+    def test_live_registry_headless_runtime_turn_and_waiting_protect(self):
+        registry, _ = self.transcript(age=5000)
+        headless, _ = self.transcript(age=5000)
+        busy, _ = self.transcript(age=5000)
+        idle, _ = self.transcript(age=5000)
+        held, _ = self.transcript(age=5000)
+        waiting, _ = self.transcript(age=5000)
+        jobs, _ = self.transcript(age=5000)
+        sessions = self.config / "sessions"
+        sessions.mkdir()
+        (sessions / "123.json").write_text(json.dumps({"pid": 123, "sessionId": registry.split(":")[-1],
+            "procStart": 100, "status": "idle", "cwd": str(self.work)}))
+        self.ps = {123: {"ppid": 1, "started": 100}, 124: {"ppid": 1, "started": 100,
+            "backend": "claude", "nativeId": headless.split(":")[-1], "headless": True}}
+        for sid, status, alive, turn in ((busy, "busy", False, True), (idle, "idle", True, True),
+                                         (held, "idle", False, False)):
+            runtime = mock.Mock(status=status, stopping=False)
+            runtime.process = mock.Mock(pid=200)
+            runtime.process.poll.return_value = None if alive else 0
+            runtime.turn_done.is_set.return_value = turn
+            self.bridge.runtimes[sid] = runtime
+        self.bridge.pending["p"] = {"request": {"sessionId": waiting}}
+        job = self.config / "jobs" / "j"
+        job.mkdir(parents=True)
+        (job / "state.json").write_text(json.dumps({"sessionId": jobs.split(":")[-1], "state": "blocked"}))
+        try:
+            self.scan()
+            for sid in (registry, headless, busy, idle, held, waiting, jobs):
+                self.assertFalse(self.flag(sid).get("archived", False), sid)
+            with self.assertRaises(rc.ApiError):
+                self.bridge.archive(idle, {"archived": True})
+        finally:
+            self.bridge.runtimes.clear()
+            self.bridge.pending.clear()
+
+    def test_manual_restore_hold_survives_restart_until_new_activity_then_quiet(self):
+        sid, path = self.transcript()
+        self.scan()
+        self.bridge.archive(sid, {"archived": False})
+        restored = self.flag(sid)["restoredAt"]
+        self.clock += 1000
+        self.scan()
+        self.assertFalse(self.flag(sid)["archived"])
+        self.bridge.close()
+        self.open()
+        self.scan()
+        self.assertEqual(self.flag(sid)["restoredAt"], restored)
+        self.assertFalse(self.flag(sid)["archived"])
+        os.utime(path, (self.clock, self.clock))
+        self.scan()
+        self.assertFalse(self.flag(sid)["archived"])
+        self.clock += 300
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+
+    def test_resume_mtime_unarchives_manual_and_automatic_and_rearchives_after_quiet(self):
+        for manual in (False, True):
+            sid, path = self.transcript()
+            if manual:
+                self.bridge.archive(sid, {"archived": True})
+            else:
+                self.scan()
+            self.clock += 1
+            os.utime(path, (self.clock, self.clock))
+            # Direct lookup also detects a resume before the next full scan.
+            self.assertFalse(self.value(sid)["archived"])
+            self.assertIsNotNone(self.flag(sid)["restoredAt"])
+            self.clock += 300
+            self.scan()
+            self.assertTrue(self.flag(sid)["archived"])
+
+    def test_app_message_receipt_unarchives_and_last_activity_wins(self):
+        sid, _ = self.transcript()
+        self.scan()
+        self.clock += 1
+        self.bridge.store_message(sid, {"id": "new", "role": "assistant", "createdAt": rc.now(), "parts": []})
+        self.assertFalse(self.value(sid)["archived"])
+        self.clock += 299
+        self.scan()
+        self.assertFalse(self.flag(sid)["archived"])
+        self.clock += 1
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+
+    def test_view_heartbeat_get_session_and_messages_protect_without_becoming_activity(self):
+        sid, _ = self.transcript()
+        server = rc.BridgeHTTPServer(0, self.bridge)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for method, suffix in (("POST", "/view"), ("GET", ""), ("GET", "/messages")):
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+                connection.request(method, "/sessions/" + sid + suffix, headers={
+                    "Authorization": "Basic " + base64.b64encode(b"rc:fixture").decode()})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200, response.read())
+                response.read()
+                connection.close()
+                self.scan()
+                self.assertFalse(self.flag(sid).get("archived", False))
+                self.assertIsNone(self.flag(sid)["activityAt"])
+                self.clock += 120
+            self.clock += 300
+            self.scan()
+            self.assertTrue(self.flag(sid)["archived"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_disabled_and_dry_run_leave_flags_alone(self):
+        sid, _ = self.transcript()
+        self.bridge.auto_archive_minutes = 0
+        self.scan()
+        self.assertEqual(self.flag(sid), {})
+        self.assertEqual(self.bridge.info(False)["autoArchiveMinutes"], 0)
+        self.bridge.auto_archive_minutes = 5
+        self.bridge.auto_archive_dry_run = True
+        self.scan()
+        self.assertEqual(self.flag(sid), {})
+        self.bridge.auto_archive_dry_run = False
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+
+    def test_failed_process_probe_does_not_archive(self):
+        sid, _ = self.transcript()
+        self.ps = rc.ProcessSnapshot()
+        self.ps.available = False
+        self.scan()
+        self.assertFalse(self.flag(sid).get("archived", False))
+
+    def test_one_session_failure_does_not_abort_batch(self):
+        bad, _ = self.transcript()
+        good, _ = self.transcript()
+        original = self.bridge.set_archive
+        def archive(sid, *args, **kwargs):
+            if sid == bad:
+                raise sqlite3.OperationalError("PRIVATE TITLE")
+            return original(sid, *args, **kwargs)
+        with mock.patch.object(self.bridge, "set_archive", side_effect=archive):
+            self.scan()
+        self.assertFalse(self.flag(bad).get("archived", False))
+        self.assertTrue(self.flag(good)["archived"])
+
+    def test_agy_modified_metadata_postpones_archive_and_new_modified_restores(self):
+        sid = str(uuid.uuid4())
+        rows = [{"sessionId": sid, "cwd": str(self.work), "updatedAt": rc.timestamp(self.clock - 600)}]
+        self.bridge.agy.native = rows
+        header = "ID                                    STATUS  SIZE  MODIFIED             TITLE"
+        modified = {}
+        self.assertEqual(self.bridge.agy.parse_status_table(header + "\n" + sid +
+            "  idle    123   1m ago               PRIVATE TITLE", modified), {sid: "idle"})
+        self.bridge.agy.status_modified = modified
+        with mock.patch.object(self.bridge.agy, "conversation_statuses"), mock.patch.object(
+                self.bridge.agy, "list_native", return_value=rows):
+            self.scan()
+            self.assertFalse(self.flag("agy:" + sid).get("archived", False))
+            self.clock += 301
+            rounded = {}
+            self.bridge.agy.parse_status_table(header + "\n" + sid +
+                "  idle    123   6m ago               PRIVATE TITLE", rounded, modified)
+            self.assertEqual(rounded, modified)
+            self.bridge.agy.status_modified = rounded
+            self.scan()
+            self.assertTrue(self.flag("agy:" + sid)["archived"])
+            self.bridge.agy.status_modified[sid] = rc.timestamp(self.clock)
+            self.scan()
+            self.assertFalse(self.flag("agy:" + sid)["archived"])
+
+    def test_listener_identity_accepts_only_valid_archive_options(self):
+        script = str(ROOT / "bridge/rc_bridge.py")
+        for options in (" --auto-archive-minutes 5", " --port 4097 --auto-archive-minutes 0",
+                        " --auto-archive-minutes 5 --auto-archive-dry-run --port 4097"):
+            self.assertTrue(rc.is_bridge_command("python3 " + script + options, script, 4097))
+        for options in (" --auto-archive-minutes -1", " --auto-archive-minutes 5 --auto-archive-minutes 0",
+                        " --auto-archive-minutes nope", " --auto-archive-dry-run --other"):
+            self.assertFalse(rc.is_bridge_command("python3 " + script + options, script, 4097))
+
+    def test_reaper_keeps_process_owned_and_archive_protected_until_exit(self):
+        sid, _ = self.transcript()
+        runtime = mock.Mock(sid=sid, status="idle", stopping=False, last_used=time.monotonic() - 600)
+        runtime.process.poll.return_value = None
+        runtime.turn_done.is_set.return_value = True
+        self.bridge.runtimes[sid] = runtime
+        def stop():
+            self.assertFalse(self.bridge.lock._is_owned())
+            self.assertIs(self.bridge.runtimes[sid], runtime)
+            self.assertTrue(self.bridge.archive_protected({"id": sid}))
+            runtime.process.poll.return_value = 0
+        runtime.stop.side_effect = stop
+        closed = mock.Mock()
+        closed.wait.side_effect = [False, True]
+        try:
+            with mock.patch.object(self.bridge, "closed", closed):
+                self.bridge._reap()
+            self.assertNotIn(sid, self.bridge.runtimes)
+            runtime.stop.assert_called_once()
+        finally:
+            self.bridge.runtimes.clear()
+
+    def test_agy_native_active_busy_waiting_and_process_protection(self):
+        rows = []
+        for state, status in (("finished", "idle"), ("running", "active"), ("waiting", "idle"), ("idle", "busy")):
+            native = str(uuid.uuid4())
+            rows.append({"sessionId": native, "cwd": str(self.work), "updatedAt": rc.timestamp(self.clock - 600),
+                         "status": status, "state": state})
+        self.bridge.agy.native = rows
+        with mock.patch.object(self.bridge.agy, "conversation_statuses"), mock.patch.object(
+                self.bridge.agy, "list_native", return_value=rows):
+            self.scan()
+        self.assertTrue(self.flag("agy:" + rows[0]["sessionId"])["archived"])
+        for row in rows[1:]:
+            self.assertFalse(self.flag("agy:" + row["sessionId"]).get("archived", False))
+
+    def test_agy_missing_time_neither_archives_nor_restores_without_new_metadata(self):
+        native = str(uuid.uuid4())
+        sid = "agy:" + native
+        rows = [{"sessionId": native, "cwd": str(self.work)}]
+        self.bridge.agy.native = rows
+        with mock.patch.object(self.bridge.agy, "conversation_statuses"), mock.patch.object(
+                self.bridge.agy, "list_native", return_value=rows):
+            self.scan()
+            self.assertFalse(self.flag(sid).get("archived", False))
+            self.bridge.archive(sid, {"archived": True})
+            self.clock += 600
+            self.scan()
+            self.assertTrue(self.value(sid)["archived"])
+            rows[0]["updatedAt"] = rc.now()
+            self.scan()
+            self.assertFalse(self.flag(sid)["archived"])
+
+    def test_legacy_schema_migrates_without_losing_flags(self):
+        sid, _ = self.transcript()
+        self.bridge.close()
+        self.bridge = None
+        db = sqlite3.connect(self.work / "state/bridge.sqlite3")
+        db.executescript("DROP TABLE session_flags; CREATE TABLE session_flags(id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);")
+        db.execute("INSERT INTO session_flags VALUES (?,1)", (sid,))
+        db.commit()
+        db.close()
+        self.open()
+        self.scan()
+        self.assertTrue(self.value(sid)["archived"])
+        self.assertIsNone(self.flag(sid)["archivedBy"])
+
+    def test_10000_metadata_entries_batch_200_without_opening_transcripts(self):
+        for i in range(10000):
+            self.transcript(sid=str(uuid.UUID(int=i + 1)))
+        original_open = Path.open
+        def metadata_only(path, *args, **kwargs):
+            if path.suffix == ".jsonl":
+                raise AssertionError("Auto archive opened a transcript")
+            return original_open(path, *args, **kwargs)
+        with mock.patch.object(Path, "open", metadata_only):
+            start = time.perf_counter()
+            self.scan()
+            cold = time.perf_counter() - start
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 200)
+            start = time.perf_counter()
+            self.scan()
+            warm = time.perf_counter() - start
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 400)
+        self.assertLess(cold, 5)
+        self.assertLess(warm, 1)
+        print("10k auto archive metadata: cold=%.3fs warm=%.3fs batch=200" % (cold, warm))
+
+
+if __name__ == "__main__":
+    unittest.main()

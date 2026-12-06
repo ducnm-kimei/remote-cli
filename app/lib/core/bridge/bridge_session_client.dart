@@ -157,7 +157,9 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       projectId: 'bridge:${session.directory}',
       title: session.title,
       updatedAt: session.updatedAt,
-      archivedAt: session.archived == true ? session.createdAt : null,
+      archivedAt: session.archived == true
+          ? session.archivedAt ?? session.createdAt
+          : null,
     );
   }
 
@@ -711,11 +713,13 @@ class AccountSession extends OpencodeSession {
     'origin': ?source.origin?.name,
     'state': ?source.state?.name,
     'remoteArchived': ?source.archived,
+    'archivedBy': source.archivedBy,
+    'restoredAt': source.restoredAt?.toIso8601String(),
     'time': {
       ...jsonObject(super.toJson()['time']),
       if (source.archived != null)
         'archived': source.archived!
-            ? source.createdAt.millisecondsSinceEpoch
+            ? (source.archivedAt ?? source.createdAt).millisecondsSinceEpoch
             : 0,
     },
     'liveOnTerminal': ?source.liveOnTerminal,

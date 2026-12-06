@@ -507,14 +507,78 @@ thành công, Xcode build 13,7 giây, kết quả `app/build/ios/iphonesimulator
   `shutil.disk_usage` ngay trên server (không cần thêm SSH `df`). Dung lượng ổ trống
   có thể khác tổng byte file do filesystem và tiến trình khác. Lưu trữ giữ nguyên
   hội thoại; xoá thật đúng các mục đã xác nhận là không thể hoàn tác. Không log
-  tiêu đề/nội dung/đường dẫn của mục. Không bật tự lưu trữ hoặc tự xoá nền; hai tuỳ
-  chọn nhắc ổ đĩa/tự lưu trữ F chưa triển khai.
+  tiêu đề/nội dung/đường dẫn của mục. Task 045 chưa bật tự lưu trữ hoặc tự xoá nền;
+  tự lưu trữ theo thời gian được bổ sung bởi 057 bên dưới. Không tự xoá nền.
 - Phạm vi task chỉ app/bridge/test/thiết kế. `ship.sh`, `oc-archive.py --merged`,
   `status.sh` và ghi chú merge tay trong `WORKFLOW.md` thuộc điều phối như đặc tả.
   Dữ liệu thật ở ngoài worktree không được truy cập: chưa có phép đo mới số phiên
   Mac theo CLI/trạng thái hoặc xác nhận trên 7 transcript thật. Các số 148 MB
   transcript, 107 MB thư mục con, 9 MB file-history, 951 MB jobs (khoảng 1,2 GB)
   là dữ liệu đầu vào người dùng cung cấp, **không phải kết quả thực thi task**.
+
+### Tự lưu trữ Claude/Antigravity sau thời gian im lặng (task 057, 2026-12-06)
+
+- Bridge nhận `--auto-archive-minutes N`, mặc định **5**, **0** tắt. `/info` thêm
+  `autoArchiveMinutes`. Không có kho cài đặt bridge chung nên cấu hình bằng cờ
+  dòng lệnh; không thêm `/settings`. `--auto-archive-dry-run` chỉ đếm ứng viên,
+  không đổi cờ archive/restore. Helper nhận diện listener chấp nhận đúng các cờ
+  mới hợp lệ, vẫn từ chối đối số lạ, lặp, script hoặc cổng khác.
+- Bộ tự lưu trữ chạy cùng `refresh_snapshot(refresh=True)` của tick **300 giây**
+  056 và kéo làm mới `refresh=1` (giữ coalescing/throttle 3 giây). Cold list chỉ
+  tạo snapshot, để Chat kịp gửi heartbeat trước lượt tự lưu trữ đầu tiên. Không
+  thêm thread/timer phía bridge. Tái sử dụng danh sách `(ID,mtime)` và snapshot
+  tiến trình/sổ phiên/job 048/056; không gọi extractor metadata hoặc đọc transcript.
+  Mỗi lô đổi tối đa **200** phiên, giao dịch riêng từng phiên dưới khoá ngắn;
+  kiểm lại mtime ứng viên bằng stat, lỗi một phiên bỏ qua. Log một dòng tổng số
+  thay đổi và chế độ dry-run, không có tiêu đề, ID, nội dung, argv/env/token.
+- Chỉ xét Claude/Antigravity không còn bất kỳ tín hiệu sống nào: sổ phiên còn
+  PID/procStart hợp lệ (kể cả interactive idle), headless, `agy active`, runtime
+  còn tiến trình hoặc giữ lượt/busy/stopping, pending permission/job waiting.
+  Không lưu trữ nếu probe tiến trình thất bại. Archive thủ công dùng cùng chặn
+  runtime, ngoài chặn 045 đã có. Tiến trình bridge **đã rảnh** được reaper cũ đóng
+  sau `min(idle_seconds, N phút)` khi bật tự lưu trữ; không đóng lượt busy.
+  Do đó phiên hết hoạt động thường được lưu trữ trong khoảng 5–10 phút; phiên
+  còn tiến trình ngoài bridge luôn được giữ dù không ghi transcript.
+- Hoạt động cuối là max mtime Claude / `updatedAt` ACP và cột `MODIFIED` agy /
+  `updatedAt` bridge / thời điểm bridge nhận tin mới hoặc chấp nhận tin gửi.
+  Mốc thực nhận tin được giữ trong `session_flags.activity_at`; đọc lại lịch sử
+  và heartbeat không tạo hoạt động mới. Summary agy thiếu thời gian giữ mốc chưa
+  biết (epoch 0), không tự coi mỗi lần đọc là tin mới hoặc lưu trữ khi thiếu mốc.
+  `session_flags` migrate thêm `archived_by`,
+  `archived_at`, `restored_at`, `archive_activity`, `restore_hold`, `viewed_at`.
+  Các cờ cũ được giữ; watermark cho cờ archive cũ lấy thời điểm migration.
+- Lưu trữ tự động trả `archivedBy:"auto"`, thủ công trả `"manual"`, cùng
+  `archivedAt`. `PATCH archived:false` ghi `restoredAt` và giữ phiên cho tới khi
+  có hoạt động mới **sau thời điểm khôi phục**, rồi lại im lặng đủ N phút. Mốc này
+  bền qua restart. Prompt mới vào phiên archived tự khôi phục ngay; workflow
+  `--resume` đổi mtime/agy MODIFIED cũng tự khôi phục trong scan hoặc lần đọc
+  phiên tiếp theo. Khôi phục tự động ghi `restoredAt`, không đặt hold thủ công.
+  Mọi thao tác chỉ ghi SQLite bridge; không sửa/xoá/di chuyển transcript.
+- `POST /sessions/{id}/view` chỉ nhận ID từ URL, trả `{ok:true}`. Chat gửi khi mở,
+  khi trở lại foreground và mỗi **2 phút** còn đang xem; ngừng khi rời Chat,
+  TickerMode ẩn hoặc app vào nền. GET phiên/messages cũng gia hạn viewed_at;
+  lần xem cách hiện tại **≤ N phút** loại khỏi tự lưu trữ. Bridge cũ không có
+  `autoArchiveMinutes` thì app không gọi endpoint mới.
+- App giữ nhãn/thời điểm archive qua snapshot, SSE và phân trang, hiện **“Tự
+  lưu trữ lúc …”** / **“Do bạn lưu trữ”** và nút **Khôi phục** trên mỗi dòng.
+  Cờ ghim chỉ ở thiết bị nên chọn cách ít thay đổi: controller gặp phiên ghim
+  có `archivedBy:auto` trong snapshot/SSE thì PATCH khôi phục, kể cả khi preference
+  ghim tải xong muộn hơn danh sách. Không khôi phục cờ manual hoặc thiếu nguồn.
+  Khi thiết bị chưa kết nối, bridge chưa biết ghim; phiên sẽ trở lại khi app
+  nhận trang chứa nó. Màn server `/servers/{id}` và danh sách lọc một server hiện
+  cấu hình đọc-chỉ **“Tự lưu trữ sau 5 phút không hoạt động”** (hoặc “đang tắt”).
+  Giữ Dọn dẹp 045 cho phiên cũ/lô chưa xử lý và chức năng dung lượng; giữ nhóm
+  Đã xong 042 làm lưới an toàn khi tắt tự động hoặc bridge cũ.
+- OpenCode giữ cơ chế archive theo task khi `ship.sh → oc-archive.py`; Claude/
+  Antigravity archive theo thời gian im lặng. Ghi chú tương ứng trong WORKFLOW.md
+  thuộc điều phối, ngoài phạm vi file của agent 057.
+- Test dùng đồng hồ giả, không sleep để chờ 5 phút; xác nhận bytes/mtime transcript
+  không đổi, chặn mọi lần mở `.jsonl` trong scan, 10.000 transcript với lô 200,
+  restart/migration/khôi phục/heartbeat/cấu hình 0/lỗi cục bộ và log không có nội
+  dung. Dữ liệu CLI thật của người dùng nằm ngoài worktree được cho phép nên
+  **không truy cập hoặc bật archive trên dữ liệu đó trong task này**; nghiệm thu
+  số phiên trước/sau và PID Claude hiện tại cần điều phối thực hiện trong phạm vi
+  dữ liệu thật được cấp quyền riêng.
 
 ### Phiên đáng quan tâm và nhóm Đã xong (task 042, 2026-12-06)
 

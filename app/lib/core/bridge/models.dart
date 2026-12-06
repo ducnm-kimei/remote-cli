@@ -108,10 +108,14 @@ class BridgeInfo {
   BridgeInfo.fromJson(Map<String, dynamic> json)
     : version = json['version'] as String,
       pid = json['pid'] as int,
+      autoArchiveMinutes = json['autoArchiveMinutes'] is int
+          ? json['autoArchiveMinutes'] as int
+          : null,
       backends = bridgeList(json['backends'], BridgeBackendInfo.fromJson);
 
   final String version;
   final int pid;
+  final int? autoArchiveMinutes;
   final List<BridgeBackendInfo> backends;
 }
 
@@ -136,6 +140,9 @@ class BridgeSession {
       accountLabel = json['accountLabel'] as String?,
       needsRecovery = json['needsRecovery'] == true,
       archived = json['archived'] as bool?,
+      archivedBy = json['archivedBy'] as String?,
+      archivedAt = DateTime.tryParse(json['archivedAt'] as String? ?? ''),
+      restoredAt = DateTime.tryParse(json['restoredAt'] as String? ?? ''),
       model = json['model'] as String?;
 
   final String id;
@@ -156,6 +163,9 @@ class BridgeSession {
   final String? accountLabel;
   final bool needsRecovery;
   final bool? archived;
+  final String? archivedBy;
+  final DateTime? archivedAt;
+  final DateTime? restoredAt;
 }
 
 class BridgeSessionPage {
