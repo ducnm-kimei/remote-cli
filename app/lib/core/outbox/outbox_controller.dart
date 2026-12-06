@@ -677,12 +677,16 @@ class OutboxController extends Notifier<OutboxState> {
     }
   }
 
-  Future<void> discard(String id) async {
+  Future<void> discard(String id, {bool preserveAttachments = false}) async {
     if (item(id)?.status != OutboxStatus.failed) return;
-    await _remove(id, 'discarded');
+    await _remove(id, 'discarded', preserveAttachments: preserveAttachments);
   }
 
-  Future<void> _remove(String id, String event) async {
+  Future<void> _remove(
+    String id,
+    String event, {
+    bool preserveAttachments = false,
+  }) async {
     final pending = item(id);
     if (pending == null) return;
     state = state.copyWith(
@@ -690,7 +694,9 @@ class OutboxController extends Notifier<OutboxState> {
     );
     try {
       await _persist();
-      await _deleteLocalAttachments(pending.attachments);
+      if (!preserveAttachments) {
+        await _deleteLocalAttachments(pending.attachments);
+      }
       _durable.remove(id);
       _reconcile.remove(id);
       _log(pending, event, from: pending.status);

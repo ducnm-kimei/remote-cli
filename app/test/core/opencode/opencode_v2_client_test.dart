@@ -252,7 +252,7 @@ void main() {
     );
     addTearDown(client.close);
     expect(client.supportsImageInput, isTrue);
-    await client.promptAsync(
+    await client.promptWithAttachments(
       'ses_image',
       directory: '/workspace',
       text: 'Mô tả ảnh',

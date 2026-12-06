@@ -876,13 +876,22 @@ class ChatController extends Notifier<ChatState> {
     final item = outbox.item(id);
     if (item == null || item.status != OutboxStatus.failed) return;
     final drafts = ref.read(chatPreferencesProvider(key).notifier);
-    final draft = ref.read(chatPreferencesProvider(key)).draft;
-    drafts.draft(
-      draft.isEmpty || draft.trim() == item.text
-          ? item.text
-          : '$draft\n\n${item.text}',
-    );
-    await outbox.discard(id);
+    final preferences = ref.read(chatPreferencesProvider(key));
+    final draft = preferences.draft;
+    if (item.text.isNotEmpty) {
+      drafts.draft(
+        draft.isEmpty || draft.trim() == item.text
+            ? item.text
+            : '$draft\n\n${item.text}',
+      );
+    }
+    final localPaths = <String>{};
+    drafts.attachments([
+      for (final image in [...preferences.attachments, ...item.attachments])
+        if (localPaths.add(image.localPath)) image,
+    ]);
+    // The composer now owns these files, including already-uploaded metadata.
+    await outbox.discard(id, preserveAttachments: true);
   }
 
   Future<void> discardFailed(String id) =>

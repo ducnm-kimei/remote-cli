@@ -284,6 +284,31 @@ class OpencodeV2Client extends OpencodeClient {
     Map<String, bool>? tools,
     bool noReply = false,
     List<ChatImageAttachment> attachments = const [],
+  }) => promptWithAttachments(
+    sessionId,
+    directory: directory,
+    text: text,
+    messageId: messageId,
+    model: model,
+    agent: agent,
+    system: system,
+    tools: tools,
+    noReply: noReply,
+    attachments: attachments,
+  );
+
+  @override
+  Future<void> promptWithAttachments(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+    List<ChatImageAttachment> attachments = const [],
   }) async {
     if (attachments.length > maxChatImageCount ||
         attachments.any(

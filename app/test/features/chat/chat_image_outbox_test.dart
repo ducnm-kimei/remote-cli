@@ -158,7 +158,7 @@ void main() {
   );
 
   setUp(() async {
-    imageSupport = await Directory.systemTemp.createTemp('remote-cli-images-');
+    imageSupport = await Directory('test/fixtures').createTemp('chat-images-');
     client = _ImageClient();
     handoff = _Handoff();
     lanes = FakeLanesController(
@@ -377,6 +377,133 @@ void main() {
         remote,
       );
       expect(await File(durablePath).exists(), isTrue);
+    },
+  );
+
+  for (final caption in ['', 'Mô tả ảnh']) {
+    for (final existingDraft in [false, true]) {
+      test(
+        'edit failed ${caption.isEmpty ? 'image-only' : 'image-caption'} preserves files and ${existingDraft ? 'existing' : 'empty'} draft without duplicates',
+        () async {
+          final subscription = container.listen(
+            chatControllerProvider(chatKey),
+            (_, _) {},
+          );
+          addTearDown(subscription.close);
+          await _flush();
+          final store = container.read(chatImageStoreProvider);
+          final durablePath = await store.persist(
+            await imageFile.readAsBytes(),
+            filename: 'screen.png',
+          );
+          final original = image(localPath: durablePath);
+          final preferences = container.read(
+            chatPreferencesProvider(chatKey).notifier,
+          );
+          preferences.draft(caption);
+          preferences.attachments([original]);
+          client.failNextPrompt = true;
+          expect(await chat().send(caption, attachments: [original]), isFalse);
+          final failed = outbox().items.single;
+          expect(failed.status, OutboxStatus.failed);
+          expect(
+            container.read(chatPreferencesProvider(chatKey)).attachments,
+            isEmpty,
+          );
+
+          String? otherPath;
+          if (existingDraft) {
+            otherPath = await store.persist([
+              1,
+              2,
+              3,
+              4,
+            ], filename: 'other.png');
+            preferences.draft('Bản nháp mới');
+            preferences.attachments([
+              image(filename: 'other.png', localPath: otherPath),
+              // Same file restored from metadata, not the same Dart object.
+              ChatImageAttachment.fromJson(failed.attachments.single.toJson()),
+            ]);
+          }
+          await chat().editFailed(failed.messageId);
+          await chat().editFailed(failed.messageId);
+
+          final restored = container.read(chatPreferencesProvider(chatKey));
+          final expectedText = existingDraft
+              ? caption.isEmpty
+                    ? 'Bản nháp mới'
+                    : 'Bản nháp mới\n\n$caption'
+              : caption;
+          expect(restored.draft, expectedText);
+          expect(restored.attachments.map((image) => image.localPath), [
+            if (otherPath != null) otherPath,
+            durablePath,
+          ]);
+          expect(
+            restored.attachments.last.remotePath,
+            failed.attachments.single.remotePath,
+          );
+          expect(outbox().items, isEmpty);
+          expect(await OutboxStore(secureStore).read('server'), isEmpty);
+          for (final image in restored.attachments) {
+            expect(await File(image.localPath).exists(), isTrue);
+          }
+
+          expect(
+            await chat().send(
+              restored.draft,
+              attachments: restored.attachments,
+            ),
+            isTrue,
+          );
+          final sent = outbox().items.single;
+          expect(sent.messageId, isNot(failed.messageId));
+          expect(sent.text, expectedText);
+          expect(sent.attachments, hasLength(existingDraft ? 2 : 1));
+          expect(sent.status, OutboxStatus.accepted);
+          expect(sftp.byteWrites, hasLength(existingDraft ? 2 : 1));
+          expect(client.imagePrompts.last['text'], expectedText);
+          expect(client.imagePrompts.last['attachments'], sent.attachments);
+          expect(
+            container.read(chatPreferencesProvider(chatKey)).attachments,
+            isEmpty,
+          );
+          expect(
+            container.read(chatPreferencesProvider(chatKey)).draft,
+            isEmpty,
+          );
+        },
+      );
+    }
+  }
+
+  test(
+    'discarding a failed image still cleans up its local durable file',
+    () async {
+      final subscription = container.listen(
+        chatControllerProvider(chatKey),
+        (_, _) {},
+      );
+      addTearDown(subscription.close);
+      await _flush();
+      final store = container.read(chatImageStoreProvider);
+      final durablePath = await store.persist(
+        await imageFile.readAsBytes(),
+        filename: 'screen.png',
+      );
+      client.failNextPrompt = true;
+      expect(
+        await chat().send('', attachments: [image(localPath: durablePath)]),
+        isFalse,
+      );
+      final failed = outbox().items.single;
+
+      await chat().discardFailed(failed.messageId);
+
+      expect(outbox().items, isEmpty);
+      expect(await File(durablePath).exists(), isFalse);
+      expect(sftp.binaryFiles, isNotEmpty);
     },
   );
 }
