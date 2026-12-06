@@ -247,6 +247,8 @@ print('unchanged' if same else 'changed')
   }
 
   Future<(BridgeInfo?, int?)> _health() async {
+    _session = null;
+    _keychain = null;
     try {
       final result = await _stdin(healthCommand, 'user = "rc:$_password"\n');
       if (result.exitCode != 0) return (null, null);
@@ -328,10 +330,10 @@ print('unchanged' if same else 'changed')
         compareSemver(initial.$1!.version, '1.1.0') >= 0 &&
         !forceRestart &&
         uploaded.stdout.trim() == 'unchanged') {
-      // Old nohup daemons lack session metadata. Only Darwin needs migration;
-      // a failed GUI handoff is retried on the next connection/restart.
+      // Migrate only legacy daemons without session metadata. A known fallback
+      // stays alive across reconnects until the user explicitly restarts it.
       final needsAqua =
-          _session != 'Aqua' &&
+          _session == null &&
           (await _exec(platformCommand)).stdout.trim() == 'Darwin';
       if (!needsAqua) return initial.$1!;
     }

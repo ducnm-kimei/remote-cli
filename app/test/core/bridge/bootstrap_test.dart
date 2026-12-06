@@ -372,8 +372,13 @@ void main() {
     }
   });
 
-  test('Darwin migrates an unchanged legacy/background daemon, but reuses Aqua', () async {
-    for (final session in [null, 'Background', 'Aqua']) {
+  for (final (platform, session) in [
+    ('Darwin', 'Background'),
+    ('Darwin', 'Unknown'),
+    ('Darwin', 'Aqua'),
+    ('Linux', null),
+  ]) {
+    test('$platform reuses unchanged $session bridge across reconnects', () async {
       final exec = FakeExecutor((command) {
         if (command == RcBridgeBootstrap.pythonCommand) {
           return execOutput('Python 3.12.1');
@@ -382,7 +387,7 @@ void main() {
           return execOutput('unchanged');
         }
         if (command == RcBridgeBootstrap.platformCommand) {
-          return execOutput('Darwin');
+          return execOutput(platform);
         }
         if (command == RcBridgeBootstrap.healthCommand) {
           return execOutput(
@@ -396,22 +401,168 @@ void main() {
         }
         return execOutput('');
       });
-      await RcBridgeBootstrap(
+      final bootstrap = RcBridgeBootstrap(
         exec,
         secureStore: MemorySecrets(),
         serverId: 'migration',
         loadScript: () async => 'script',
-      ).ensureServer();
+      );
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final info = await bootstrap.ensureServer();
+        expect(info.pid, 42);
+        expect(info.version, '1.1.0');
+        expect(
+          exec.commands,
+          isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+        );
+        expect(exec.commands, isNot(contains(RcBridgeBootstrap.startCommand)));
+      }
+    });
+  }
+
+  test(
+    'Darwin migrates a legacy daemon once and reuses its Background fallback',
+    () async {
+      var healthChecks = 0;
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged');
+        }
+        if (command == RcBridgeBootstrap.platformCommand) {
+          return execOutput('Darwin');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            healthChecks++ == 0
+                ? healthy
+                : healthy.replaceFirst(
+                    '"pid":42',
+                    '"pid":43,"session":"Background","keychain":false',
+                  ),
+          );
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'migration',
+        loadScript: () async => 'script',
+      );
+      expect((await bootstrap.ensureServer()).pid, 43);
+      expect((await bootstrap.ensureServer()).pid, 43);
       expect(
-        exec.commands.contains(RcBridgeBootstrap.stopListenerCommand),
-        session != 'Aqua',
+        exec.commands.where((c) => c == RcBridgeBootstrap.stopListenerCommand),
+        hasLength(1),
       );
       expect(
-        exec.commands.contains(RcBridgeBootstrap.startCommand),
-        session != 'Aqua',
+        exec.commands.where((c) => c == RcBridgeBootstrap.startCommand),
+        hasLength(1),
       );
-    }
-  });
+      expect(
+        exec.commands,
+        containsAllInOrder([
+          RcBridgeBootstrap.stopListenerCommand,
+          RcBridgeBootstrap.startCommand,
+        ]),
+      );
+    },
+  );
+
+  test(
+    'explicit forceRestart still restarts a known Background fallback',
+    () async {
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            healthy.replaceFirst(
+              '"pid":42',
+              '"pid":42,"session":"Background","keychain":false',
+            ),
+          );
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'manual',
+        loadScript: () async => 'script',
+      );
+      await bootstrap.ensureServer();
+      expect(
+        exec.commands,
+        isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+      );
+      await bootstrap.ensureServer(forceRestart: true);
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.stopListenerCommand),
+        hasLength(1),
+      );
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.startCommand),
+        hasLength(1),
+      );
+    },
+  );
+
+  test(
+    'each health response replaces metadata from the previous ensureServer',
+    () async {
+      var healthChecks = 0;
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged');
+        }
+        if (command == RcBridgeBootstrap.platformCommand) {
+          return execOutput('Darwin');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            healthChecks++ == 0
+                ? healthy.replaceFirst(
+                    '"pid":42',
+                    '"pid":42,"session":"Aqua","keychain":true',
+                  )
+                : healthy,
+          );
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'metadata',
+        loadScript: () async => 'script',
+      );
+      await bootstrap.ensureServer();
+      expect(
+        exec.commands,
+        isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+      );
+      await bootstrap.ensureServer();
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.stopListenerCommand),
+        hasLength(1),
+      );
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.startCommand),
+        hasLength(1),
+      );
+    },
+  );
 
   test('Darwin builds a private secret-free plist and falls back if GUI bootstrap fails', () async {
     final extracted = await Process.run('/bin/sh', [
