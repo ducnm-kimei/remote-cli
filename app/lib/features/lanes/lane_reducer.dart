@@ -1,4 +1,5 @@
 import '../../core/opencode/models.dart';
+import '../../core/agents/agent_backend_id.dart';
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/chat_models.dart';
@@ -125,6 +126,11 @@ LaneState laneSnapshot({
       remoteArchived: session is AccountSession
           ? session.source.archived
           : null,
+      liveOnTerminal: session is AccountSession
+          ? session.source.liveOnTerminal
+          : null,
+      liveKind: session is AccountSession ? session.source.liveKind : null,
+      waitingFor: session is AccountSession ? session.source.waitingFor : null,
       title: session.title,
       directory: session.directory.isEmpty
           ? project.worktree
@@ -269,12 +275,22 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       origin: SessionOrigin.parse(info['origin']) ?? old?.origin,
       sessionState: AgentSessionState.parse(info['state']) ?? old?.sessionState,
       remoteArchived: info['remoteArchived'] as bool? ?? old?.remoteArchived,
+      liveOnTerminal: info['liveOnTerminal'] as bool? ?? old?.liveOnTerminal,
+      liveKind: jsonString(info['liveKind']) ?? old?.liveKind,
+      waitingFor: info.containsKey('waitingFor')
+          ? jsonString(info['waitingFor'])
+          : old?.waitingFor,
       title: jsonString(info['title']) ?? old?.title ?? session.title,
       directory: session.directory.isEmpty
           ? project.worktree
           : session.directory,
       projectId: project.id,
-      status: old?.status ?? LaneStatus.idle,
+      status: switch (info['bridgeStatus']) {
+        'busy' => LaneStatus.busy,
+        'error' => LaneStatus.error,
+        'idle' || 'active' => LaneStatus.idle,
+        _ => old?.status ?? LaneStatus.idle,
+      },
       lastError: old?.lastError,
       busySince: old?.busySince,
       archivedAt: jsonObject(info['time']).containsKey('archived')
@@ -458,6 +474,9 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       );
       if (sessionState != null) {
         lane = (lane ?? old).copyWith(sessionState: sessionState);
+      }
+      if (lane != null && old.backend != AgentBackendId.opencode) {
+        lane = lane.copyWith(liveOnTerminal: false, clearWaitingFor: true);
       }
     case 'session.idle':
       lane = old.copyWith(

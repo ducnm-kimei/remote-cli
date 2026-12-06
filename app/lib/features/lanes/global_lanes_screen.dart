@@ -31,6 +31,7 @@ import 'session_preferences.dart';
 import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
 import 'claude_accounts.dart';
+import 'session_polling.dart';
 import '../../core/notify/notification_banner.dart';
 import '../../core/agents/project_label.dart';
 import '../../core/storage/cleanup_settings.dart';
@@ -250,7 +251,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         )
         .toList();
 
-    return GroupedPage(
+    final page = GroupedPage(
       title: 'Chat',
       scrollKey: const PageStorageKey('global-lanes-scroll'),
       trailing: Row(
@@ -547,6 +548,27 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         const SizedBox(height: 24),
       ],
     );
+    return SessionPolling(
+      onPoll: () async {
+        final ids = ref
+            .read(connectionManagerProvider)
+            .entries
+            .where((entry) => entry.value.status == ConnectionStatus.ready)
+            .map((entry) => entry.key)
+            .toList();
+        await Future.wait([
+          for (final id in ids)
+            ref
+                .read(lanesControllerProvider(id).notifier)
+                .refresh(silent: true),
+        ]);
+        return mounted &&
+            ids.every(
+              (id) => ref.read(lanesControllerProvider(id)).error == null,
+            );
+      },
+      child: page,
+    );
   }
 
   Widget _filterChip(String label, String? id, bool selected) => Padding(
@@ -723,7 +745,16 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     ];
     if (entry.flags.pinned) sub.add('Đã ghim');
     final activity =
-        (lane.isWaiting && !lane.needsAttention ? 'Chờ bạn' : null) ??
+        (lane.liveOnTerminal == true
+            ? 'Đang chạy ở terminal${lane.isWaiting
+                  ? ' · Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
+                  : lane.sessionState == AgentSessionState.idle
+                  ? ' · Đang nghỉ'
+                  : ''}'
+            : null) ??
+        (lane.isWaiting && !lane.needsAttention
+            ? 'Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
+            : null) ??
         (lane.terminalActive
             ? switch (lane.origin) {
                 SessionOrigin.background => 'Đang chạy',
@@ -740,6 +771,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             ? 'Đã dừng'
             : lane.sessionState == AgentSessionState.running
             ? lane.activity ?? 'Đang chạy'
+            : lane.sessionState == AgentSessionState.finished
+            ? 'Đã hoàn tất'
+            : lane.sessionState == AgentSessionState.idle
+            ? 'Đang nghỉ'
             : lane.activity ??
                   switch (lane.status) {
                     LaneStatus.busy => 'Đang chạy',
@@ -900,10 +935,13 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                         Row(
                           children: [
                             Icon(
-                              lane.terminalActive
-                                  ? Icons.circle
-                                  : lane.isWaiting
+                              lane.isWaiting
                                   ? Icons.help_outline
+                                  : lane.sessionState ==
+                                        AgentSessionState.stopped
+                                  ? Icons.stop_circle_outlined
+                                  : lane.sessionState == AgentSessionState.idle
+                                  ? Icons.pause_circle_outline
                                   : unresponsive != null
                                   ? Icons.warning_amber_rounded
                                   : lane.isRunning

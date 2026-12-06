@@ -28,6 +28,7 @@ import '../servers/cli_login_steps.dart';
 import '../lanes/lane_state.dart';
 import '../lanes/lanes_controller.dart';
 import '../lanes/stale_lane_monitor.dart';
+import '../lanes/session_polling.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_policy.dart';
 import '../handoff/handoff_repository.dart';
@@ -743,7 +744,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         );
       }
     });
-    return Scaffold(
+    final page = Scaffold(
       body: CupertinoPageScaffold(
         backgroundColor: IosColors.resolve(
           IosColors.groupedBackground,
@@ -813,6 +814,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           top: false,
           child: Column(
             children: [
+              if (state.liveOnTerminal)
+                const Padding(
+                  key: ValueKey('terminal-live-banner'),
+                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Text('Phiên đang chạy ở terminal — chỉ xem'),
+                ),
+              if (state.waitingFor != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 4,
+                  ),
+                  child: Text('Chờ bạn: ${state.waitingFor}'),
+                ),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 decoration: BoxDecoration(
@@ -1419,6 +1434,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ),
         ),
       ),
+    );
+    return SessionPolling(
+      interval: const Duration(seconds: 4),
+      enabled: state.liveOnTerminal,
+      onPoll: () async {
+        await _controller.refresh(silent: true);
+        return mounted && ref.read(chatControllerProvider(_key)).error == null;
+      },
+      child: page,
     );
   }
 }

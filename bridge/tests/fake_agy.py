@@ -43,6 +43,17 @@ if "--help" in sys.argv:
         print("acp Start the Agent Client Protocol stdio server")
     sys.exit(0)
 
+if sys.argv[1:3] == ["conversations", "list"]:
+    print("ID                                    STATUS  SIZE  MODIFIED  TITLE")
+    native = json.loads((root / "agy-native.json").read_text()) if (root / "agy-native.json").exists() else []
+    for row in native:
+        try:
+            sid = str(uuid.UUID(row["sessionId"]))
+        except (KeyError, ValueError, TypeError):
+            continue
+        print(sid + "  " + row.get("officialStatus", "idle").ljust(8) + "1     now       Fixture")
+    sys.exit(0)
+
 def record(name, value):
     with (root / name).open("a") as stream:
         stream.write(json.dumps(value) + "\n")

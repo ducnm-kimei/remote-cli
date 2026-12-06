@@ -40,31 +40,42 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   int _refreshGeneration = 0;
   String? _nextCursor;
   String? _archivedCursor;
+  Future<List<BridgeSession>>? _retainedSnapshot;
+  bool _hasLoadedMore = false;
   bool get hasMore => _nextCursor != null || _archivedCursor != null;
 
-  void beginRefresh() {
+  void beginRefresh({bool preservePages = false}) {
     _refreshGeneration++;
+    _retainedSnapshot = preservePages && _hasLoadedMore ? _snapshot : null;
     _snapshot = null;
     _permissionsSnapshot = null;
     _loadingMore = null;
-    _nextCursor = null;
-    _archivedCursor = null;
+    if (_retainedSnapshot == null) {
+      _nextCursor = null;
+      _archivedCursor = null;
+      _hasLoadedMore = false;
+    }
   }
 
   Future<List<BridgeSession>> _list() {
     final generation = _refreshGeneration;
+    final retained = _retainedSnapshot;
     return _snapshot ??= () async {
       final page = await bridge.sessionPage(backend: backend.name);
-      if (generation == _refreshGeneration) _nextCursor = page.nextCursor;
-      if (!serverArchive) return page.sessions;
-      final archived = await bridge.sessionPage(
-        backend: backend.name,
-        archived: true,
-      );
-      if (generation == _refreshGeneration) {
-        _archivedCursor = archived.nextCursor;
+      final archived = serverArchive
+          ? await bridge.sessionPage(backend: backend.name, archived: true)
+          : null;
+      if (generation == _refreshGeneration && retained == null) {
+        _nextCursor = page.nextCursor;
+        _archivedCursor = archived?.nextCursor;
       }
-      return [...page.sessions, ...archived.sessions];
+      final rows = [...page.sessions, ...?archived?.sessions];
+      if (retained == null) return rows;
+      final previous = await retained;
+      return {
+        for (final row in previous) row.id: row,
+        for (final row in rows) row.id: row,
+      }.values.toList();
     }();
   }
 
@@ -100,6 +111,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       archived: cursor == null,
     );
     if (generation != _refreshGeneration) return const [];
+    _hasLoadedMore = true;
     if (cursor != null) {
       _nextCursor = page.nextCursor;
     } else {
@@ -382,7 +394,8 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         DateTime.now().isBefore(deadline);
     final promptId = messageId ?? newMessageId();
     try {
-      if (_statuses[local(sessionId)] == 'active') {
+      if (_sessions[local(sessionId)]?.liveOnTerminal ??
+          (_statuses[local(sessionId)] == 'active')) {
         confirmed = await confirm();
         if (!confirmed) {
           throw const RcBridgeException(
@@ -680,6 +693,7 @@ class AccountSession extends OpencodeSession {
     'account': source.account,
     'accountLabel': source.accountLabel,
     'terminalActive': source.status == BridgeSessionStatus.active,
+    'bridgeStatus': source.status.name,
     'origin': ?source.origin?.name,
     'state': ?source.state?.name,
     'remoteArchived': ?source.archived,
@@ -690,5 +704,8 @@ class AccountSession extends OpencodeSession {
             ? source.createdAt.millisecondsSinceEpoch
             : 0,
     },
+    'liveOnTerminal': ?source.liveOnTerminal,
+    'liveKind': ?source.liveKind,
+    'waitingFor': source.waitingFor,
   };
 }

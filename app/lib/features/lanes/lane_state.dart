@@ -30,6 +30,9 @@ class Lane {
     this.origin,
     this.sessionState,
     this.remoteArchived,
+    this.liveOnTerminal,
+    this.liveKind,
+    this.waitingFor,
   });
 
   final String id;
@@ -40,6 +43,9 @@ class Lane {
   final SessionOrigin? origin;
   final AgentSessionState? sessionState;
   final bool? remoteArchived;
+  final bool? liveOnTerminal;
+  final String? liveKind;
+  final String? waitingFor;
   String get key =>
       backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
       ? id
@@ -62,10 +68,11 @@ class Lane {
   bool get needsAttention => pendingPermission > 0 || pendingQuestion > 0;
   bool get isWaiting =>
       needsAttention || sessionState == AgentSessionState.waiting;
-  bool get isRunning =>
-      status == LaneStatus.busy ||
-      terminalActive ||
-      sessionState == AgentSessionState.running;
+  bool get isRunning => liveOnTerminal != null && sessionState != null
+      ? sessionState == AgentSessionState.running
+      : status == LaneStatus.busy ||
+            terminalActive ||
+            sessionState == AgentSessionState.running;
   bool get countsAsRunning =>
       backend == AgentBackendId.opencode ||
           origin == null ||
@@ -98,6 +105,10 @@ class Lane {
     SessionOrigin? origin,
     AgentSessionState? sessionState,
     bool? remoteArchived,
+    bool? liveOnTerminal,
+    String? liveKind,
+    String? waitingFor,
+    bool clearWaitingFor = false,
   }) => Lane(
     id: id,
     backend: backend ?? this.backend,
@@ -107,6 +118,9 @@ class Lane {
     origin: origin ?? this.origin,
     sessionState: sessionState ?? this.sessionState,
     remoteArchived: remoteArchived ?? this.remoteArchived,
+    liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
+    liveKind: liveKind ?? this.liveKind,
+    waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     title: title ?? this.title,
     directory: directory ?? this.directory,
     projectId: projectId ?? this.projectId,

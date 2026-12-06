@@ -186,6 +186,46 @@ void main() {
     return (lighter + .05) / (darker + .05);
   }
 
+  testWidgets(
+    'Chat discovers external sessions after 15s without loading flicker and pauses on another tab',
+    (tester) async {
+      await show(tester);
+      final before = mac.snapshots;
+      mac.sessionLists['/workspace/web']!.add(
+        const OpencodeSession(
+          id: 'external',
+          projectId: 'web',
+          directory: '/workspace/web',
+          title: 'Phiên mới ở terminal',
+        ),
+      );
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pump();
+      expect(mac.snapshots, before + 1);
+      expect(
+        find.byKey(const ValueKey('session-row-mac/external')),
+        findsOneWidget,
+      );
+      final pending = Completer<List<OpencodeProject>>();
+      mac.nextProjects = pending;
+      await tester.pump(const Duration(seconds: 15));
+      expect(container.read(lanesControllerProvider('mac')).isLoading, isFalse);
+      expect(
+        find.byKey(const ValueKey('session-row-mac/external')),
+        findsOneWidget,
+      );
+      await tester.pump(const Duration(seconds: 45));
+      expect(mac.snapshots, before + 2);
+      pending.complete(mac.projectList);
+      await tester.pump();
+      container.read(routerProvider).go('/usage');
+      await tester.pumpAndSettle();
+      final stopped = mac.snapshots;
+      await tester.pump(const Duration(seconds: 30));
+      expect(mac.snapshots, stopped);
+    },
+  );
+
   for (final brightness in Brightness.values) {
     testWidgets('server filter colors are readable in $brightness mode', (
       tester,

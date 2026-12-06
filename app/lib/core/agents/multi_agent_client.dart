@@ -24,9 +24,9 @@ class MultiAgentClient extends OpencodeClient {
   final Map<AgentBackendId, BridgeSessionClient> backends;
   final RcBridgeClient bridge;
 
-  void beginRefresh() {
+  void beginRefresh({bool preservePages = false}) {
     for (final client in backends.values) {
-      client.beginRefresh();
+      client.beginRefresh(preservePages: preservePages);
     }
   }
 
