@@ -105,14 +105,14 @@ abstract interface class SshPtySession {
 }
 
 abstract interface class SshPtyConnection {
-  Future<SshPtySession> openPty(String command);
+  Future<SshPtySession> openPty(String command, {int width = 120});
 }
 
 extension SshPtyAccess on SshConnection {
-  Future<SshPtySession> openInteractive(String command) {
+  Future<SshPtySession> openInteractive(String command, {int width = 120}) {
     final connection = this;
     if (connection is SshPtyConnection) {
-      return (connection as SshPtyConnection).openPty(command);
+      return (connection as SshPtyConnection).openPty(command, width: width);
     }
     throw UnsupportedError('Kết nối SSH không hỗ trợ đăng nhập tương tác.');
   }

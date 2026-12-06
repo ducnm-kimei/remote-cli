@@ -224,6 +224,7 @@ class _CliLoginCardState extends State<CliLoginCard> {
       _code.clear();
       _key.clear();
       _apiKey = false;
+      _browserError = null;
     }
   }
 
@@ -248,12 +249,24 @@ class _CliLoginCardState extends State<CliLoginCard> {
     unawaited(widget.flow.saveKey(value));
   }
 
+  void _startLogin() {
+    _key.clear();
+    _code.clear();
+    setState(() {
+      _apiKey = false;
+      _browserError = null;
+    });
+    widget.flow.chooseLogin();
+    unawaited(widget.flow.start());
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.flow,
     builder: (context, _) {
       final flow = widget.flow;
       final state = flow.state;
+      final error = state.error ?? state.urlError;
       final id = flow.id;
       final running = state.phase == CliLoginPhase.running;
       if (state.phase == CliLoginPhase.loggedIn) {
@@ -313,10 +326,10 @@ class _CliLoginCardState extends State<CliLoginCard> {
               ],
               if (state.phase == CliLoginPhase.verifying)
                 const Text('Đang kiểm tra lại đăng nhập trên server…'),
-              if (state.error != null) ...[
+              if (error != null) ...[
                 const SizedBox(height: 8),
                 Text(
-                  state.error!,
+                  error,
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
                 if (state.detail != null)
@@ -340,28 +353,46 @@ class _CliLoginCardState extends State<CliLoginCard> {
                 if (state.url case final url?)
                   OutlinedButton.icon(
                     key: ValueKey('login-browser-${id.name}'),
-                    onPressed: () async {
-                      setState(() => _browserError = null);
-                      try {
-                        await widget.openBrowser(context, url);
-                      } catch (_) {
-                        if (mounted) {
-                          setState(
-                            () => _browserError = 'Không mở được trình duyệt. Hãy sao chép liên kết để mở trong Safari.',
-                          );
-                        }
-                      }
-                    },
+                    onPressed: !state.canOpenUrl
+                        ? null
+                        : () async {
+                            final current = flow.state;
+                            if (!current.canOpenUrl) return;
+                            setState(() => _browserError = null);
+                            try {
+                              await widget.openBrowser(context, current.url!);
+                            } catch (_) {
+                              if (mounted) {
+                                setState(
+                                  () => _browserError = 'Không mở được trình duyệt. Hãy sao chép liên kết để mở trong Safari.',
+                                );
+                              }
+                            }
+                          },
                     icon: const Icon(Icons.open_in_browser),
                     label: Text('Mở trình duyệt · ${url.host}'),
                   ),
                 if (_browserError != null) Text(_browserError!),
                 if (state.url != null)
                   TextButton(
-                    onPressed: () => Clipboard.setData(
-                      ClipboardData(text: state.url.toString()),
-                    ),
-                    child: const Text('Sao chép liên kết để mở trong Safari'),
+                    key: ValueKey('login-copy-${id.name}'),
+                    onPressed: () {
+                      final url = flow.state.url;
+                      if (url != null) {
+                        unawaited(
+                          Clipboard.setData(
+                            ClipboardData(text: url.toString()),
+                          ),
+                        );
+                      }
+                    },
+                    child: const Text('Sao chép liên kết đầy đủ'),
+                  ),
+                if (state.urlError != null)
+                  TextButton(
+                    key: ValueKey('login-retry-${id.name}'),
+                    onPressed: _startLogin,
+                    child: const Text('Thử lại'),
                   ),
                 TextField(
                   key: ValueKey('login-code-${id.name}'),
@@ -409,12 +440,7 @@ class _CliLoginCardState extends State<CliLoginCard> {
                   ),
                 TextButton.icon(
                   key: ValueKey('login-account-${id.name}'),
-                  onPressed: () {
-                    _key.clear();
-                    _code.clear();
-                    setState(() => _apiKey = false);
-                    unawaited(flow.start());
-                  },
+                  onPressed: _startLogin,
                   icon: const Icon(Icons.person_outline),
                   label: Text(
                     state.canContinue

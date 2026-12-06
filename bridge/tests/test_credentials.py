@@ -82,6 +82,7 @@ class CredentialTest(unittest.TestCase):
 
     def test_account_commands_and_agy_status_never_treat_unknown_as_success(self):
         self.assertEqual(self.credentials.command("claude", "claude", login=True), ["claude", "auth", "login"])
+        self.assertEqual(self.credentials.command("antigravity", "agy", login=True), ["agy"])
         with mock.patch.object(rc, "agy_login_status", return_value=None):
             self.assertIsNone(self.credentials.status("antigravity", "agy")["loggedIn"])
         with mock.patch.object(rc, "agy_login_status", return_value=True):

@@ -61,7 +61,7 @@ class BridgeTest(unittest.TestCase):
     def request(self, method, path, body=None, auth=True):
         # Match the app's REST deadline: cold ACP capability/auth/session probes
         # can exceed five seconds on a busy host. Timeout-specific tests keep
-        # their own short budgets.
+        # their own short budgets. Auth probes may take 20 seconds.
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
         self.connections.append(connection)
         headers = {"Authorization": self.auth} if auth else {}

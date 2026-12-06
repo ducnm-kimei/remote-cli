@@ -287,6 +287,60 @@ Kết quả và quyết định bật/tắt phát hành được ghi trong `brid
   không giải mã DB native trực tiếp. Test quyền/live ACP dùng fake theo chuẩn,
   chưa xác minh lượt model/duyệt quyền bằng tài khoản thật.
 
+### URL đăng nhập qua PTY (task 046, 2026-12-06)
+
+- `agy` tương tác ngắt cứng URL OAuth ở gần chiều rộng terminal. App ghép các
+  dòng chỉ chứa ký tự URL, trim hai đầu từng dòng và bỏ ANSI/control trước khi
+  ghép; giữ nguyên ký tự/percent encoding trong URL. CRLF chỉ tính là một xuống
+  dòng. Dừng ở dòng trống, hướng dẫn có khoảng trắng, dấu kết thúc câu, hoặc sau
+  mảnh cuối ngắn rõ rệt. Chờ ranh giới cuối thay vì công bố URL khi mới nhận một
+  phần qua SSH, kể cả phần đầu đã chứa đủ ba tham số bắt buộc. Giới hạn 4096 ký tự
+  và giữ nguyên danh sách host HTTPS cho phép của 029, không nhận userinfo/cổng lạ.
+- Chỉ luồng đăng nhập yêu cầu PTY **1000 × 40**; các PTY khác mặc định 120 cột.
+  `display` che cả các mảnh URL đang ghép, trim padding, giới hạn 240 ký tự/dòng
+  và 16 dòng cuối. Widget vẫn cuộn dọc trong vùng cao tối đa 180; kiểm thử ở màn
+  rộng 320 với dòng trang trí 1000 ký tự để phát hiện tràn bố cục.
+- Trước khi mở trình duyệt, URL authorize Google/Claude/OpenAI phải có
+  `client_id`, `response_type`, `redirect_uri` không rỗng, không lặp; redirect phải
+  có scheme. Link xác nhận thiết bị OpenAI chính xác
+  `https://auth.openai.com/codex/device` không dùng query OAuth và được nhận riêng.
+  Thiếu tham số → vô hiệu hoá nút mở, hiện **“Liên kết đăng nhập bị cắt, hãy thử
+  lại”**, **“Sao chép liên kết đầy đủ”** và **“Thử lại”**. Clipboard luôn lấy URI
+  đã ghép hiện tại. Thử lại đóng phiên cũ, xoá link cũ và mở PTY mới.
+- **Giữ `BackendCredentials.command("antigravity", login=True) → [binary]`.**
+  `agy acp --login` in URL một dòng và có lời nhắc dán mã/URL, nhưng chưa chứng
+  minh được việc đổi mã thành credential keyring mà probe `status` nhận sau đó.
+  Fake CLI tự ghi cờ loggedIn không chứng minh hành vi keyring của CLI thật; do
+  task không hoàn tất OAuth bằng tài khoản người dùng, không đổi lệnh bridge.
+  Giải pháp ghép/kiểm tra URL và PTY rộng xử lý lỗi độc lập với lựa chọn này.
+- Test Dart dùng dữ liệu giả: URL 5 dòng 119 ký tự, `response_type` ở dòng thứ
+  ba; nhận từng gói, CRLF/ANSI tách gói; ACP/Claude một dòng; hướng dẫn không bị
+  nối; host lạ/URL quá dài; thiếu tham số; mở/copy/retry qua widget. Smoke thật:
+  `python3 bridge/tests/survey_login_url.py` tải agy theo manifest SHA-512, chạy
+  lệnh bridge trong HOME tạm **nằm trong worktree** với PTY 120 và 1000 cột,
+  chặn Keychain, không mở trình duyệt/không gửi mã. Chỉ lưu URL đã thay giá trị
+  nhạy cảm bằng ký tự giả, giữ độ dài/ranh giới dòng, trong thư mục survey bị git
+  bỏ qua. Từ `app/`, chạy
+  `RC_LOGIN_URL_CAPTURE=../bridge/.agy-survey/login-url.json flutter test test/core/agents/cli_login_capture_test.dart`
+  để kiểm tra capture bằng parser sản phẩm. Output auth/URL/code/token thật không
+  được ghi log hay fixture.
+
+Kiểm chứng thực tế tại worktree 046: agy **1.5.25**, URL **704 ký tự**;
+PTY 120 cột ngắt thành **118 / 118 / 118 / 118 / 118 / 114** ký tự, PTY 1000 cột
+in một dòng **704** ký tự. Cả hai capture đã thay giá trị nhạy cảm bằng dữ liệu
+giả và qua parser Dart với từng gói 13 ký tự; URI ghép khớp đầy đủ và có
+`client_id`, `response_type=code`, `redirect_uri`. HOME mới có menu khởi tạo;
+script dùng Enter như app để chọn mặc định, chỉ trả lời truy vấn terminal sau đó,
+không mở trình duyệt và không gửi mã OAuth. Fixture 5 dòng 119 ký tự dùng cùng
+thứ tự tham số thật, bớt hai scope để giữ đúng số dòng được yêu cầu.
+`flutter build ios --simulator --debug` thành công, Xcode build **259,2 giây**,
+kết quả `app/build/ios/iphonesimulator/Runner.app`.
+
+Helper HTTP của test bridge dùng timeout 30 giây như client app, thay vì 5 giây
+ngắn hơn ngân sách probe auth 20 giây. Lượt verify trên máy bận đã gặp timeout ở
+`/info` và `/info?auth=false`; điều chỉnh chỉ ngân sách vận chuyển của test,
+giữ các assertion trạng thái/nội dung và kiểm tra health không gọi auth probe.
+
 ## Cài đặt CLI (chạy qua SSH, có tiến trình hiển thị)
 
 ### Nhiều tài khoản Claude và danh sách lớn (task 037, 2026-12-06)

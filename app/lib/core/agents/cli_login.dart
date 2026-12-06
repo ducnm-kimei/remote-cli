@@ -21,6 +21,51 @@ enum CliLoginPhase {
   skipped,
 }
 
+const truncatedLoginLinkError = 'Liên kết đăng nhập bị cắt, hãy thử lại';
+const _maxLoginUrlLength = 4096;
+
+bool _allowedLoginUri(Uri uri) {
+  if (uri.scheme != 'https' ||
+      uri.userInfo.isNotEmpty ||
+      uri.port != 443 ||
+      uri.toString().length > _maxLoginUrlLength) {
+    return false;
+  }
+  final host = uri.host.toLowerCase();
+  return host == 'claude.ai' ||
+      host.endsWith('.claude.ai') ||
+      host == 'console.anthropic.com' ||
+      host == 'platform.claude.com' ||
+      host == 'accounts.google.com' ||
+      host == 'antigravity.google' ||
+      host.endsWith('.antigravity.google') ||
+      host == 'auth.openai.com';
+}
+
+/// Device verification has no authorization query; authorization URLs do.
+bool isCompleteLoginUrl(Uri uri) {
+  if (!_allowedLoginUri(uri) || uri.hasFragment) return false;
+  if (uri.host == 'auth.openai.com' &&
+      uri.path == '/codex/device' &&
+      !uri.hasQuery) {
+    return true;
+  }
+  try {
+    final parameters = uri.queryParametersAll;
+    for (final name in ['client_id', 'response_type', 'redirect_uri']) {
+      final values = parameters[name];
+      if (values == null ||
+          values.length != 1 ||
+          values.single.trim().isEmpty) {
+        return false;
+      }
+    }
+    return Uri.tryParse(parameters['redirect_uri']!.single)?.hasScheme == true;
+  } on FormatException {
+    return false;
+  }
+}
+
 class CliLoginState {
   const CliLoginState({
     this.phase = CliLoginPhase.checking,
@@ -41,6 +86,10 @@ class CliLoginState {
   final String? detail;
   final bool apiKey;
   final bool rechecking;
+
+  bool get canOpenUrl => url != null && isCompleteLoginUrl(url!);
+  String? get urlError =>
+      url != null && !canOpenUrl ? truncatedLoginLinkError : null;
 
   bool get busy =>
       rechecking ||
@@ -65,10 +114,17 @@ class CliLoginState {
 /// A streaming terminal parser: OSC/CSI sequences may span SSH packets. Raw
 /// output never leaves this short-lived buffer and is never a diagnostic log.
 class LoginOutput {
-  LoginOutput({this.onTerminalQuery});
+  LoginOutput({this.onTerminalQuery, this.ptyWidth = 120});
   final void Function(String response)? onTerminalQuery;
+  final int ptyWidth;
   String _escape = '';
   String _plain = '';
+  bool _afterCr = false;
+  final _urlSpans = <(int, int)>[];
+  static final _urlToken = RegExp(r'''https://[^\s<>"\x1b]+''');
+  static final _urlFragment = RegExp(
+    r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$",
+  );
   final _known = <String>[];
   Uri? url;
   bool awaitingCode = false;
@@ -114,35 +170,17 @@ class LoginOutput {
             : '\x1b]';
       } else if (c == '\b' || rune == 127) {
         if (_plain.isNotEmpty) _plain = _plain.substring(0, _plain.length - 1);
-      } else if (c == '\r' || c == '\n' || c == '\t' || rune >= 32) {
-        _plain += c == '\r' ? '\n' : c;
+      } else if (c == '\r' || c == '\n') {
+        // A PTY normally emits CRLF. It is one boundary, not a blank line.
+        if (c != '\n' || !_afterCr) _plain += '\n';
+        _afterCr = c == '\r';
+      } else if (c == '\t' || (rune >= 32 && (rune < 0x80 || rune > 0x9f))) {
+        _afterCr = false;
+        _plain += c;
       }
     }
     if (_plain.length > 32768) _plain = _plain.substring(_plain.length - 32768);
-    // Wait for a delimiter so a URL split across packets is never opened early.
-    final matches = RegExp(r'''https://[^\s<>"\x1b]+(?=[\s<>"\x1b])''')
-        .allMatches(_plain);
-    for (final match in matches) {
-      final candidate = Uri.tryParse(
-        match.group(0)!.replaceFirst(RegExp(r'[).,;]+$'), ''),
-      );
-      if (candidate == null ||
-          candidate.userInfo.isNotEmpty ||
-          candidate.port != 443) {
-        continue;
-      }
-      final host = candidate.host.toLowerCase();
-      if (host == 'claude.ai' ||
-          host.endsWith('.claude.ai') ||
-          host == 'console.anthropic.com' ||
-          host == 'platform.claude.com' ||
-          host == 'accounts.google.com' ||
-          host == 'antigravity.google' ||
-          host.endsWith('.antigravity.google') ||
-          host == 'auth.openai.com') {
-        url = candidate;
-      }
-    }
+    _findUrls();
     awaitingCode = RegExp(
       r'(?:paste|enter|dán|nhập)[^\n]{0,80}(?:code|mã|url)|(?:code|mã)[^\n]{0,40}:',
       caseSensitive: false,
@@ -157,8 +195,78 @@ class LoginOutput {
     ).hasMatch(_plain);
   }
 
+  void _findUrls() {
+    url = null;
+    _urlSpans.clear();
+    final lines = _plain.split('\n');
+    var offset = 0;
+    var covered = 0;
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      for (final match in _urlToken.allMatches(line)) {
+        final start = offset + match.start;
+        if (start < covered) continue;
+        var text = match.group(0)!;
+        var end = offset + match.end;
+        var row = i;
+        var rowEnd = offset + line.length;
+        var width = line.trimRight().length;
+        var complete = match.end < line.trimRight().length;
+        while (!complete && row < lines.length - 1) {
+          final next = lines[row + 1].trim();
+          final rowLength = lines[row].trimRight().length;
+          final nearEdge = rowLength >= ptyWidth - 3 && rowLength <= ptyWidth;
+          final midToken = !RegExp(r'[).,;!]$').hasMatch(text);
+          if ((!nearEdge && !midToken) ||
+              (next.isEmpty && row + 1 < lines.length - 1) ||
+              (next.isNotEmpty &&
+                  (!_urlFragment.hasMatch(next) ||
+                      next.startsWith('https://')))) {
+            complete = true;
+            break;
+          }
+          // An empty last row or an unfinished fragment may just be the end of
+          // this SSH packet. Do not publish a prefix, even if it has OAuth keys.
+          if (next.isEmpty) break;
+          row++;
+          rowEnd += 1 + lines[row].length;
+          end = rowEnd;
+          text += next;
+          if (row == lines.length - 1) break;
+          final rowWidth = lines[row].trimRight().length;
+          if (rowWidth < width - 3) {
+            complete = true;
+          } else if (rowWidth > width) {
+            width = rowWidth;
+          }
+        }
+        _urlSpans.add((start, end));
+        covered = end;
+        if (!complete || text.length > _maxLoginUrlLength) continue;
+        // Strip a closing prose wrapper only when it has no opening partner.
+        // Dots, commas and semicolons can be part of an OAuth parameter value.
+        final suffix = RegExp(r'\)[).,;]*$').firstMatch(text);
+        if (suffix != null &&
+            ')'.allMatches(text).length > '('.allMatches(text).length) {
+          text = text.substring(0, suffix.start);
+        }
+        if (!_urlFragment.hasMatch(text) ||
+            RegExp(r'%(?![A-Fa-f0-9]{2})').hasMatch(text)) {
+          continue;
+        }
+        final candidate = Uri.tryParse(text);
+        if (candidate != null && _allowedLoginUri(candidate)) url = candidate;
+      }
+      offset += line.length + 1;
+    }
+  }
+
   String get display {
     var safe = _plain;
+    // Hide every fragment, including an incomplete URL or an untrusted host.
+    for (final (start, end) in _urlSpans.reversed) {
+      safe = safe.replaceRange(start, end, '[Liên kết đăng nhập]');
+    }
     // Do not publish partial echoed values, including short authorization codes.
     for (final value in _known) {
       safe = safe.replaceAll(value, '[đã ẩn]');
@@ -184,7 +292,9 @@ class LoginOutput {
     safe = safe.replaceAll(RegExp(r'[A-Za-z0-9_./+~#=-]{20,}'), '[đã ẩn]');
     return safe
         .split('\n')
+        .map((line) => line.trimRight())
         .where((line) => line.trim().isNotEmpty)
+        .map((line) => line.length > 240 ? '${line.substring(0, 240)}…' : line)
         .toList()
         .reversed
         .take(16)
@@ -196,12 +306,19 @@ class LoginOutput {
   void clear() {
     _plain = '';
     _escape = '';
+    _afterCr = false;
+    _urlSpans.clear();
     _known.clear();
     url = null;
+    awaitingCode = false;
+    succeeded = false;
+    failed = false;
   }
 }
 
 class CliLoginService {
+  static const ptyWidth = 1000;
+
   CliLoginService(
     this.ssh, {
     Future<String> Function()? loadScript,
@@ -286,7 +403,7 @@ class CliLoginService {
 
   Future<SshPtySession> open(AgentBackendId id, String binary) async {
     await prepare();
-    return ssh.openInteractive(command(id, 'login', binary));
+    return ssh.openInteractive(command(id, 'login', binary), width: ptyWidth);
   }
 
   Future<void> saveKey(AgentBackendId id, String binary, String key) async {
@@ -389,6 +506,7 @@ class CliLoginFlow extends ChangeNotifier {
     final generation = ++_generation;
     _output.clear();
     _output = LoginOutput(
+      ptyWidth: CliLoginService.ptyWidth,
       onTerminalQuery: (response) {
         final pty = _pty;
         if (pty != null && generation == _generation && !_verifying) {
