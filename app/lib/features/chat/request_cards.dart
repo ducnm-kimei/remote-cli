@@ -6,6 +6,27 @@ import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_v2_adapter.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/widgets.dart';
+import 'session_automation.dart';
+
+class _AutomationReason extends StatelessWidget {
+  const _AutomationReason(this.reason);
+  final String? reason;
+
+  @override
+  Widget build(BuildContext context) => reason == null
+      ? const SizedBox.shrink()
+      : Padding(
+          padding: const EdgeInsets.only(top: 8, bottom: 4),
+          child: Text(
+            'Chưa tự duyệt: $reason',
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.4,
+              color: IosColors.resolve(IosColors.secondaryLabel, context),
+            ),
+          ),
+        );
+}
 
 const permissionNames = <String, String>{
   'bash': 'Chạy lệnh',
@@ -154,6 +175,8 @@ class PermissionCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const _RequestHeading('AGENT XIN QUYỀN', Icons.shield_outlined),
+          if (request case ExplainedPermissionRequest(:final reason))
+            _AutomationReason(reason),
           CupertinoButton(
             padding: EdgeInsets.zero,
             alignment: Alignment.centerLeft,
@@ -371,6 +394,8 @@ class _QuestionCardState extends State<QuestionCard> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const _RequestHeading('AGENT HỎI', Icons.question_mark_rounded),
+        if (widget.request case ExplainedQuestionRequest(:final reason))
+          _AutomationReason(reason),
         for (var index = 0; index < widget.request.questions.length; index++)
           if (_visible(index)) ...[
             Padding(

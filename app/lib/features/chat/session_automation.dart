@@ -4,10 +4,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/multi_agent_client.dart';
+import '../../core/bridge/bridge_session_client.dart';
 import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
+import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/storage/session_policy_store.dart';
 import '../lanes/lane_state.dart';
 import '../lanes/lanes_controller.dart';
@@ -39,6 +41,29 @@ class AutomationForeground extends Notifier<bool> {
 
 typedef PendingAutoPermission = ({PermissionRequest request, String directory});
 
+class ExplainedPermissionRequest extends PermissionRequest {
+  ExplainedPermissionRequest(PermissionRequest request, this.reason)
+    : super(
+        id: request.id,
+        sessionId: request.sessionId,
+        permission: request.permission,
+        patterns: request.patterns,
+        always: request.always,
+        metadata: request.metadata,
+      );
+  final String? reason;
+}
+
+class ExplainedQuestionRequest extends QuestionRequest {
+  ExplainedQuestionRequest(QuestionRequest request, this.reason)
+    : super(
+        id: request.id,
+        sessionId: request.sessionId,
+        questions: request.questions,
+      );
+  final String? reason;
+}
+
 class SessionAutomationState {
   const SessionAutomationState({
     this.loaded = false,
@@ -47,6 +72,10 @@ class SessionAutomationState {
     this.pending = const {},
     this.attempts = const {},
     this.resolved = const {},
+    this.reasons = const {},
+    this.foreground = true,
+    this.connected = true,
+    this.synchronizing = false,
     this.error,
   });
   final bool loaded;
@@ -55,7 +84,39 @@ class SessionAutomationState {
   final Map<String, PendingAutoPermission> pending;
   final Map<String, AutoPermissionAttempt> attempts;
   final Set<String> resolved;
+  final Map<String, String> reasons;
+  final bool foreground, connected, synchronizing;
   final String? error;
+
+  bool get enabled => policy.autoAccess || policy.autoMerge;
+
+  String get activity {
+    if (!foreground) return 'Tạm dừng: app ở nền';
+    if (!connected) return 'Tạm dừng: mất kết nối';
+    if (synchronizing) return 'Tạm dừng: đang đồng bộ lại sau mất kết nối';
+    final count = visibleRequests.length;
+    if (count > 0) return 'Bật nhưng chưa duyệt $count yêu cầu (xem lý do)';
+    return 'Đang tự duyệt';
+  }
+
+  ChatRequest explain(ChatRequest request) {
+    if (request is QuestionRequest) {
+      final reason = enabled ? PermissionManualReason.question.label : null;
+      if (request is ExplainedQuestionRequest && request.reason == reason) {
+        return request;
+      }
+      return ExplainedQuestionRequest(request, reason);
+    }
+    final permission = request as PermissionRequest;
+    final reason =
+        reasons[request.id] ??
+        'không tìm thấy bộ tự duyệt cho yêu cầu của session này';
+    if (permission is ExplainedPermissionRequest &&
+        permission.reason == reason) {
+      return permission;
+    }
+    return ExplainedPermissionRequest(permission, reason);
+  }
 
   bool hides(String id) =>
       !loaded ||
@@ -80,6 +141,10 @@ class SessionAutomationState {
     Map<String, PendingAutoPermission>? pending,
     Map<String, AutoPermissionAttempt>? attempts,
     Set<String>? resolved,
+    Map<String, String>? reasons,
+    bool? foreground,
+    bool? connected,
+    bool? synchronizing,
     String? error,
     bool clearError = false,
   }) => SessionAutomationState(
@@ -89,6 +154,10 @@ class SessionAutomationState {
     pending: Map.unmodifiable(pending ?? this.pending),
     attempts: Map.unmodifiable(attempts ?? this.attempts),
     resolved: Set.unmodifiable(resolved ?? this.resolved),
+    reasons: Map.unmodifiable(reasons ?? this.reasons),
+    foreground: foreground ?? this.foreground,
+    connected: connected ?? this.connected,
+    synchronizing: synchronizing ?? this.synchronizing,
     error: clearError ? null : error ?? this.error,
   );
 }
@@ -109,6 +178,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   Future<void> _writes = Future.value();
   final _operations = <String, Future<void>>{};
   final _manual = <String>{};
+  final _diagnosed = <(String, String)>{};
   bool _disconnected = false;
   bool _awaitingSnapshot = false;
   bool _storageLoaded = false;
@@ -129,11 +199,9 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       _,
       next,
     ) {
-      if (next) {
-        scheduleMicrotask(() {
-          if (ref.mounted) _process();
-        });
-      }
+      scheduleMicrotask(() {
+        if (ref.mounted) _process();
+      });
     });
     ref.onDispose(() {
       client.close();
@@ -171,6 +239,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
           loaded: true,
           error: 'Không đọc được chế độ tự duyệt. Hãy duyệt quyền bằng tay.',
         );
+        _process();
       }
     }
   }
@@ -204,6 +273,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
           policy: before,
           error: 'Không lưu được chế độ tự duyệt. Hãy thử lại.',
         );
+        _process();
       }
     }
   }
@@ -229,6 +299,13 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     if (request.id.isEmpty ||
         request.sessionId != key.sessionId ||
         backendForSession(request.id) != backendForSession(key.sessionId)) {
+      _diagnose(request.id, 'session_mismatch');
+      state = state.copyWith(
+        reasons: {
+          ...state.reasons,
+          request.id: 'yêu cầu không khớp session/backend của bộ tự duyệt',
+        },
+      );
       return;
     }
     if (state.resolved.contains(request.id)) {
@@ -291,6 +368,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
             (id) => state.attempts[id]?.status == AutoPermissionStatus.failed,
           ),
     );
+    _process();
   }
 
   void _refreshBadges() {
@@ -313,15 +391,31 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   bool beginManual(String id) {
     if (state.hides(id) || _manual.contains(id)) return false;
     _manual.add(id);
+    _process();
     return true;
   }
 
-  void manualFailed(String id) => _manual.remove(id);
+  void manualFailed(String id) {
+    _manual.remove(id);
+    _process();
+  }
 
   void setConnected(bool value) {
     _disconnected = !value;
     if (!value) _awaitingSnapshot = true;
-    if (value) _process();
+    _process();
+    if (!value &&
+        _client is BridgeSessionClient &&
+        (ref
+                    .read(lanesControllerProvider(key.serverId))
+                    .lanes[key.sessionId]
+                    ?.directory ??
+                '')
+            .isEmpty) {
+      // Chat cannot load its directory-scoped snapshot yet. Let the shared hub
+      // refresh bridge permissions, which do not need a working directory.
+      ref.read(sessionAutomationHubProvider).synchronizeBridge(key);
+    }
   }
 
   void completeSynchronization() {
@@ -345,11 +439,80 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
         key.sessionId,
       ).permissions;
 
+  void _diagnose(String id, String reason) {
+    if (!_diagnosed.add((id, reason))) return;
+    ref.read(opencodeDiagnosticsProvider)(
+      OpencodeDiagnostic(
+        event: 'permission.automation.$reason',
+        serverId: key.serverId,
+        sessionId: key.sessionId,
+        directory: '',
+        messageId: id,
+      ),
+    );
+  }
+
+  void diagnoseUnrouted(ChatRequest request) {
+    if (request is PermissionRequest &&
+        state.loaded &&
+        !state.pending.containsKey(request.id) &&
+        !state.hides(request.id)) {
+      _diagnose(request.id, 'controller_missing');
+    }
+  }
+
+  String? _blockReason(PendingAutoPermission pending) {
+    final request = pending.request;
+    if (!state.loaded) return 'đang tải cờ tự duyệt của session';
+    if (!_storageLoaded) return 'không đọc được cờ tự duyệt của session';
+    if (!state.enabled) {
+      _diagnose(request.id, 'policy_disabled');
+      return 'Auto access và Auto merge đang tắt cho session này';
+    }
+    if (state.attempts[request.id]?.status == AutoPermissionStatus.failed) {
+      return 'lần tự duyệt trước chưa thành công; cần duyệt bằng tay để tránh gửi trùng';
+    }
+    final manualReason = permissionManualReason(request);
+    if (manualReason != null) return manualReason.label;
+    if (!shouldAutoApprove(state.policy, request)) {
+      return permissionKind(request) == AutomatedPermissionKind.merge &&
+              !state.policy.autoMerge
+          ? 'lệnh merge — Auto merge đang tắt'
+          : 'yêu cầu truy cập — Auto access đang tắt';
+    }
+    if (!ref.read(automationForegroundProvider)) return 'app đang ở nền';
+    if (_disconnected || _client == null) {
+      return 'mất kết nối tới backend của session';
+    }
+    if (_awaitingSnapshot) return 'đang đồng bộ lại sau mất kết nối';
+    if (!capabilitiesFor(
+      ref.read(laneClientProvider(key.serverId)),
+      key.sessionId,
+    ).permissions) {
+      return 'CLI này chưa hỗ trợ yêu cầu quyền';
+    }
+    if (_client is! BridgeSessionClient && pending.directory.isEmpty) {
+      return 'thiếu thư mục làm việc';
+    }
+    if (state.saving) return 'đang lưu cờ tự duyệt của session';
+    if (_manual.contains(request.id)) return 'đang gửi câu trả lời duyệt tay';
+    return null;
+  }
+
   void _process() {
+    state = state.copyWith(
+      foreground: ref.read(automationForegroundProvider),
+      connected: !_disconnected && _client != null,
+      synchronizing: _awaitingSnapshot,
+      reasons: {
+        for (final pending in state.pending.values)
+          pending.request.id: ?_blockReason(pending),
+      },
+    );
     if (!_canProcess) return;
     for (final pending in state.pending.values.toList()) {
       final request = pending.request;
-      if (pending.directory.isEmpty ||
+      if (state.reasons.containsKey(request.id) ||
           _manual.contains(request.id) ||
           state.attempts.containsKey(request.id) ||
           state.resolved.contains(request.id) ||
@@ -462,6 +625,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
         } catch (_) {
           /* Keep the manual card available. */
         }
+        _process();
       }
     }
   }
@@ -489,6 +653,7 @@ class SessionAutomationHub {
   final _events = <String, StreamSubscription<OpencodeEvent>>{};
   final _keys = <ChatKey>{};
   final _awaitingSnapshots = <String>{};
+  final _disconnectedServers = <String>{};
   final _snapshotLoads = <String>{};
   final _approvals = StreamController<AutoPermissionResolution>.broadcast(
     sync: true,
@@ -498,6 +663,20 @@ class SessionAutomationHub {
   Stream<AutoPermissionResolution> get approvals => _approvals.stream;
   void recordApproval(AutoPermissionResolution resolution) {
     if (!_disposed) _approvals.add(resolution);
+  }
+
+  void synchronizeBridge(ChatKey key) {
+    _keys.add(key);
+    scheduleMicrotask(() {
+      if (_disposed ||
+          _awaitingSnapshots.contains(key.serverId) ||
+          _disconnectedServers.contains(key.serverId)) {
+        return;
+      }
+      unawaited(
+        ref.read(lanesControllerProvider(key.serverId).notifier).refresh(),
+      );
+    });
   }
 
   void start() {
@@ -547,7 +726,10 @@ class SessionAutomationHub {
             'server.connected',
           }.contains(event.type)) {
             if (event.type == 'reconnecting') {
+              _disconnectedServers.add(serverId);
               _awaitingSnapshots.add(serverId);
+              _snapshotLoads.remove(serverId);
+            } else if (_disconnectedServers.remove(serverId)) {
               _snapshotLoads.remove(serverId);
             }
             for (final key in _keys.where((key) => key.serverId == serverId)) {
@@ -603,7 +785,10 @@ class SessionAutomationHub {
     LaneState snapshot, {
     required bool synchronized,
   }) {
-    if (!snapshot.hasSnapshot || snapshot.isLoading || snapshot.reconnecting) {
+    if (_disconnectedServers.contains(serverId) ||
+        !snapshot.hasSnapshot ||
+        snapshot.isLoading ||
+        snapshot.reconnecting) {
       return;
     }
     if (_awaitingSnapshots.contains(serverId) &&

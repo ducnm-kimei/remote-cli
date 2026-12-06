@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
+import 'package:remote_cli/core/opencode/opencode_diagnostics.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/chat/permission_automation_policy.dart';
@@ -342,6 +343,141 @@ void main() {
           .read(sessionAutomationProvider(AutomationHarness.key(oc)))
           .error,
       contains('Không lưu được'),
+    );
+  });
+
+  test(
+    'empty directory blocks opencode and does not block either bridge backend',
+    () async {
+      final h = AutomationHarness();
+      addTearDown(h.dispose);
+      for (final backend in AgentBackendId.values) {
+        await h.automation(backend).setAutoAccess(true);
+        final request = h.request(backend, 'empty-directory');
+        h.automation(backend).observe(request, '');
+        await h.automation(backend).settled(request.id);
+        final state = h.container.read(
+          sessionAutomationProvider(AutomationHarness.key(backend)),
+        );
+        if (backend == oc) {
+          expect(h.replies(backend), isEmpty);
+          expect(state.reasons[request.id], 'thiếu thư mục làm việc');
+        } else {
+          expect(h.replies(backend).single['reply'], 'once');
+          expect(h.replies(backend).single['directory'], '');
+          expect(state.visibleRequests, isEmpty);
+        }
+      }
+    },
+  );
+
+  test('every blocked permission has a reason and runtime state follows foreground/reconnect', () async {
+    final h = AutomationHarness();
+    addTearDown(h.dispose);
+    await h.open(oc);
+    final automation = h.automation(oc);
+    await automation.setAutoAccess(true);
+    final request = h.request(oc, 'runtime');
+    SessionAutomationState state() =>
+        h.container.read(sessionAutomationProvider(AutomationHarness.key(oc)));
+    h.container.read(automationForegroundProvider.notifier).set(false);
+    h.ask(request);
+    expect(state().reasons[request.id], 'app đang ở nền');
+    expect(state().activity, 'Tạm dừng: app ở nền');
+    automation.setConnected(false);
+    h.container.read(automationForegroundProvider.notifier).set(true);
+    await flushAutomation();
+    expect(state().reasons[request.id], contains('mất kết nối'));
+    expect(state().activity, 'Tạm dừng: mất kết nối');
+    automation.setConnected(true);
+    expect(state().reasons[request.id], 'đang đồng bộ lại sau mất kết nối');
+    expect(h.replies(oc), isEmpty);
+    automation.snapshot([], '/project');
+    expect(state().activity, 'Đang tự duyệt');
+    final cases = [
+      (
+        tool: 'Bash',
+        command: 'git merge x',
+        reason: 'lệnh merge — Auto merge đang tắt',
+      ),
+      (tool: 'AskUserQuestion', command: '', reason: 'cần bạn trả lời câu hỏi'),
+      (
+        tool: 'Bash',
+        command: 'read -s pw',
+        reason: 'yêu cầu nhập mật khẩu/đăng nhập',
+      ),
+      (
+        tool: 'Bash',
+        command: r'eval "$VAR"',
+        reason: 'không phân tích được lệnh một cách an toàn',
+      ),
+    ];
+    for (final entry in cases.indexed) {
+      final request = PermissionRequest(
+        id: 'reason-${entry.$1}',
+        sessionId: AutomationHarness.session(oc),
+        permission: entry.$2.tool,
+        metadata: {'command': entry.$2.command},
+      );
+      h.ask(request);
+      expect(state().reasons[request.id], entry.$2.reason);
+      expect(
+        state().explain(request),
+        isA<ExplainedPermissionRequest>().having(
+          (r) => r.reason,
+          'reason',
+          entry.$2.reason,
+        ),
+      );
+    }
+    expect(state().activity, 'Bật nhưng chưa duyệt 4 yêu cầu (xem lý do)');
+    expect(h.replies(oc), isEmpty);
+  });
+
+  test('unsupported permissions and unrouted requests explain and log without input', () async {
+    final client = AutomationBridgeClient(
+      AgentBackendId.antigravity,
+      permissions: false,
+    );
+    final logs = <OpencodeDiagnostic>[];
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        laneClientProvider('server').overrideWithValue(client),
+        opencodeDiagnosticsProvider.overrideWithValue(logs.add),
+      ],
+    );
+    addTearDown(container.dispose);
+    addTearDown(client.bridge.close);
+    const key = (serverId: 'server', sessionId: 'antigravity:s');
+    final automation = container.read(sessionAutomationProvider(key).notifier);
+    await automation.setAutoAccess(true);
+    final request = PermissionRequest(
+      id: 'antigravity:p',
+      sessionId: key.sessionId,
+      permission: 'Read',
+      metadata: {'file_path': 'private-input'},
+    );
+    automation.observe(request, '');
+    expect(
+      container.read(sessionAutomationProvider(key)).reasons[request.id],
+      'CLI này chưa hỗ trợ yêu cầu quyền',
+    );
+    final missing = PermissionRequest(
+      id: 'antigravity:missing',
+      sessionId: key.sessionId,
+      permission: 'Read',
+    );
+    automation.diagnoseUnrouted(missing);
+    automation.diagnoseUnrouted(missing);
+    expect(logs.single.event, 'permission.automation.controller_missing');
+    expect(logs.single.directory, isEmpty);
+    expect(logs.single.toJson().toString(), isNot(contains('private-input')));
+    expect(
+      (container.read(sessionAutomationProvider(key)).explain(missing)
+              as ExplainedPermissionRequest)
+          .reason,
+      contains('không tìm thấy bộ tự duyệt'),
     );
   });
 

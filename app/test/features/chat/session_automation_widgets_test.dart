@@ -6,9 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/request_cards.dart';
+import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/chat/session_automation_controls.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
@@ -202,6 +205,155 @@ void main() {
         );
       }
       expect(find.text('CLI này chưa hỗ trợ yêu cầu quyền'), findsOneWidget);
+    },
+  );
+
+  for (final sample in [
+    (
+      tool: 'Bash',
+      metadata: <String, dynamic>{'command': 'git merge x'},
+      reason: 'lệnh merge — Auto merge đang tắt',
+    ),
+    (
+      tool: 'AskUserQuestion',
+      metadata: <String, dynamic>{},
+      reason: 'cần bạn trả lời câu hỏi',
+    ),
+    (
+      tool: 'Bash',
+      metadata: <String, dynamic>{'command': 'gh auth login'},
+      reason: 'yêu cầu nhập mật khẩu/đăng nhập',
+    ),
+    (
+      tool: 'Bash',
+      metadata: <String, dynamic>{'command': r'eval "$VAR"'},
+      reason: 'không phân tích được lệnh một cách an toàn',
+    ),
+    (
+      tool: 'Edit',
+      metadata: <String, dynamic>{'decision': 'deny'},
+      reason: 'yêu cầu có quyết định từ chối (deny)',
+    ),
+  ]) {
+    testWidgets('chat card explains ${sample.reason}', (tester) async {
+      final h = AutomationHarness();
+      addTearDown(h.dispose);
+      await h.automation(AgentBackendId.opencode).setAutoAccess(true);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            home: ChatScreen(
+              serverId: 'server',
+              lane: AutomationHarness.lane(AgentBackendId.opencode),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      h.ask(
+        PermissionRequest(
+          id: 'blocked',
+          sessionId: AutomationHarness.session(AgentBackendId.opencode),
+          permission: sample.tool,
+          metadata: sample.metadata,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Chưa tự duyệt: ${sample.reason}'), findsOneWidget);
+      expect(h.opencode.replies, isEmpty);
+    });
+  }
+
+  testWidgets(
+    'controls and card update live through background, loss, synchronization and approval',
+    (tester) async {
+      final h = AutomationHarness();
+      addTearDown(h.dispose);
+      const backend = AgentBackendId.opencode;
+      final automation = h.automation(backend);
+      await automation.setAutoAccess(true);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: SessionAutomationControls(
+                chatKey: (serverId: 'server', sessionId: 'ses_chat'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Đang tự duyệt'), findsOneWidget);
+      h.container.read(automationForegroundProvider.notifier).set(false);
+      final request = h.request(backend, 'paused');
+      automation.observe(request, '/project');
+      await tester.pumpAndSettle();
+      expect(find.text('Tạm dừng: app ở nền'), findsOneWidget);
+      automation.setConnected(false);
+      h.container.read(automationForegroundProvider.notifier).set(true);
+      await tester.pumpAndSettle();
+      expect(find.text('Tạm dừng: mất kết nối'), findsOneWidget);
+      automation.setConnected(true);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Tạm dừng: đang đồng bộ lại sau mất kết nối'),
+        findsOneWidget,
+      );
+      automation.snapshot([], '/project');
+      automation.observe(h.request(backend, 'merge', merge: true), '/project');
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Bật nhưng chưa duyệt 1 yêu cầu (xem lý do)'),
+        findsOneWidget,
+      );
+      expect(h.opencode.replies, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'background card shows a reason and native question keeps its manual explanation',
+    (tester) async {
+      final h = AutomationHarness();
+      addTearDown(h.dispose);
+      const backend = AgentBackendId.opencode;
+      await h.automation(backend).setAutoAccess(true);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            home: ChatScreen(
+              serverId: 'server',
+              lane: AutomationHarness.lane(backend),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      h.container.read(automationForegroundProvider.notifier).set(false);
+      h.ask(h.request(backend, 'background'));
+      await tester.pumpAndSettle();
+      expect(find.text('Chưa tự duyệt: app đang ở nền'), findsOneWidget);
+      h.automation(backend).resolve(h.requestId(backend, 'background'));
+      h.lanes.emitEvent(
+        OpencodeEvent(
+          type: 'question.asked',
+          properties: {
+            'id': 'native-question',
+            'sessionID': AutomationHarness.session(backend),
+            'questions': [
+              {'question': 'Chọn cách nào?', 'options': []},
+            ],
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Chưa tự duyệt: cần bạn trả lời câu hỏi'),
+        findsOneWidget,
+      );
     },
   );
 }

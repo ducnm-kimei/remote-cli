@@ -371,7 +371,9 @@ class ChatController extends Notifier<ChatState> {
         );
       }
       final updated = apply(state, event);
-      state = event.type.startsWith('permission.')
+      state =
+          event.type.startsWith('permission.') ||
+              event.type.startsWith('question.')
           ? _withAutomation(updated, ref.read(sessionAutomationProvider(key)))
           : updated;
       if (const {
@@ -849,7 +851,10 @@ class ChatController extends Notifier<ChatState> {
           request.id: request,
       for (final request in automation.visibleRequests) request.id: request,
     };
-    final nextRequests = requests.values.toList();
+    final nextRequests = requests.values.map((request) {
+      _automation.diagnoseUnrouted(request);
+      return automation.explain(request);
+    }).toList();
     final sameRequests =
         nextRequests.length == snapshot.requests.length &&
         nextRequests.indexed.every(
