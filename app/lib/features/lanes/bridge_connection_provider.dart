@@ -85,10 +85,11 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
         state?.status == ConnectionStatus.ready,
         available(AgentBackendId.claude),
         available(AgentBackendId.antigravity),
+        state?.enabledBackends.contains(AgentBackendId.opencode) == true,
       );
     }),
   );
-  if (!config.$1 || (!config.$2 && !config.$3)) return null;
+  if (!config.$1 || (!config.$2 && !config.$3 && !config.$4)) return null;
   final backends = ref.read(connectionManagerProvider)[serverId]?.backends;
   final expected = {
     for (final id in [
@@ -133,9 +134,13 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
         .firstOrNull;
     if (backendInfo == null) continue;
     final client = BridgeSessionClient(connection.client, id, backendInfo);
-    client.confirmActiveSend = (sessionId) => ref.mounted
-        ? ref.read(activeSessionConfirmationProvider)(sessionId)
-        : Future.value(false);
+    client.confirmActiveSend = (sessionId) async {
+      if (!ref.mounted) return false;
+      if (client.confirmationLiveKind != 'headless') {
+        return ref.read(activeSessionConfirmationProvider)(sessionId);
+      }
+      return ref.read(workflowSessionConfirmationProvider)(sessionId);
+    };
     if (client.capabilities.sessions) clients[id] = client;
   }
   return BridgeBackends(connection, clients);

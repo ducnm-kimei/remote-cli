@@ -45,11 +45,16 @@ final laneClientProvider = Provider.family<OpencodeClient?, String>((
     () async => ref.mounted ? ref.read(progressPromptProvider.future) : null,
   );
   final bridge = ref.watch(bridgeBackendsProvider(serverId)).asData?.value;
-  if (bridge == null || bridge.clients.isEmpty) return client;
+  if (bridge == null) return client;
   return MultiAgentClient(
     opencode: client,
     backends: bridge.clients,
     bridge: bridge.connection.client,
+    confirmExternalSend: (id, headless) => ref.read(
+      headless
+          ? workflowSessionConfirmationProvider
+          : activeSessionConfirmationProvider,
+    )(id),
   );
 });
 
@@ -259,6 +264,7 @@ class LanesController extends Notifier<LaneState> {
       enabled: () => _canAutoStopStaleLanes,
       thresholdMinutes: () => settings()?.staleLaneThresholdMinutes ?? 60,
       isExcluded: (lane) =>
+          lane.liveKind == 'headless' ||
           !capabilitiesFor(_client, lane.id).interrupt ||
           state.childSessionIds.contains(lane.id) ||
           lane.archivedAt != null ||
@@ -354,6 +360,25 @@ class LanesController extends Notifier<LaneState> {
         after: state,
       ),
     );
+  }
+
+  Future<void> scanAndRefresh() async {
+    final client = _client;
+    try {
+      if (client is MultiAgentClient) {
+        await client.bridge.scanSessions();
+      } else if (client is BridgeSessionClient) {
+        await client.bridge.scanSessions();
+      }
+      await refresh();
+    } catch (_) {
+      if (ref.mounted) {
+        state = state.copyWith(
+          isLoading: false,
+          error: 'Không quét được danh sách. Kéo xuống để thử lại.',
+        );
+      }
+    }
   }
 
   Future<void> refresh({bool silent = false}) {
@@ -497,13 +522,16 @@ class LanesController extends Notifier<LaneState> {
         );
       }),
     );
+    if (client is MultiAgentClient && client.opencode != null) {
+      await client.applyProcessSnapshot(sessionMap, statuses);
+    }
     final sessions = sessionMap.values.toList();
     final activityAt = <String, DateTime>{};
     await Future.wait(
       sessions
           .where(
             (session) =>
-                (session is! AccountSession || !preservePages) &&
+                session is! AccountSession &&
                 statuses[session.id]?.isBusy == true,
           )
           .map((session) async {
@@ -563,6 +591,20 @@ class LanesController extends Notifier<LaneState> {
       questions: questions,
       previous: ref.mounted ? state : LaneState(),
       activityAt: activityAt,
+    );
+    // A new session may not appear in native storage until its first prompt
+    // flushes. Keep the row while the durable outbox still owns that prompt.
+    final sending = ref
+        .read(outboxControllerProvider(serverId))
+        .items
+        .map((item) => item.sessionId)
+        .toSet();
+    snapshot = snapshot.copyWith(
+      lanes: {
+        for (final entry in state.lanes.entries)
+          if (sending.contains(entry.key)) entry.key: entry.value,
+        ...snapshot.lanes,
+      },
     );
     // Restore progress for running lanes and those whose final todo may have
     // changed while disconnected, without requesting every archived session.
@@ -800,6 +842,7 @@ class LanesController extends Notifier<LaneState> {
   }
 
   Future<void> abortLane(Lane lane) async {
+    if (lane.liveKind == 'headless') return;
     final client = _client;
     final generation = _generation;
     if (client == null) throw StateError('Máy chưa sẵn sàng.');

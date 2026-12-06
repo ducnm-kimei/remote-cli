@@ -11,6 +11,7 @@ import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/lanes/lane_reducer.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/claude_accounts.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 import '../../support/fake_lanes.dart';
@@ -22,6 +23,7 @@ class _MetadataBridge extends RcBridgeClient {
   bool? live = true;
   String state = 'running';
   String status = 'active';
+  String? kind = 'interactive';
   int reads = 0;
   int sessionLists = 0;
   final confirmed = <bool>[];
@@ -35,10 +37,10 @@ class _MetadataBridge extends RcBridgeClient {
     'updatedAt': '2026-12-06T00:00:00Z',
     'status': status,
     if (live != null) ...{
-      'origin': 'terminal',
+      'origin': kind == 'headless' ? 'workflow' : 'terminal',
       'state': state,
       'liveOnTerminal': live,
-      'liveKind': 'interactive',
+      'liveKind': kind,
       if (state == 'waiting') 'waitingFor': 'Duyệt tác vụ',
     },
   });
@@ -52,6 +54,7 @@ class _MetadataBridge extends RcBridgeClient {
     String? directory,
     String? account,
     bool archived = false,
+    bool refresh = false,
   }) async {
     sessionLists++;
     return BridgeSessionPage([row], null);
@@ -175,77 +178,156 @@ void main() {
     await bridge.close();
   });
 
-  testWidgets(
-    'live chat banner polls history every 4s, updates text, stops after exit and navigation',
-    (tester) async {
-      final bridge = _MetadataBridge();
+  test(
+    'headless counts as running and sends only after workflow confirmation',
+    () async {
+      final bridge = _MetadataBridge()
+        ..live = false
+        ..kind = 'headless';
       final client = _client(bridge);
-      final lane = _lane(client, bridge);
-      final lanes = FakeLanesController(
-        'server',
-        LaneState(lanes: {lane.id: lane}),
+      expect(_lane(client, bridge).countsAsRunning, isTrue);
+      client.normalizeSession(bridge.row);
+      client.confirmActiveSend = (_) async => false;
+      await expectLater(
+        client.promptAsync(
+          'claude:native',
+          directory: '/project',
+          text: 'fixture',
+        ),
+        throwsA(isA<OpencodeHttpException>()),
       );
-      final container = ProviderContainer(
-        overrides: [
-          secureStoreProvider.overrideWithValue(FakeSecureStore()),
-          laneClientProvider('server').overrideWithValue(client),
-          lanesControllerProvider('server').overrideWith(() => lanes),
-        ],
+      expect(bridge.confirmed, isEmpty);
+      expect(client.confirmationLiveKind, 'headless');
+      client.confirmActiveSend = (_) async => true;
+      await client.promptAsync(
+        'claude:native',
+        directory: '/project',
+        text: 'fixture',
       );
-      addTearDown(container.dispose);
-      addTearDown(bridge.close);
-      const key = (serverId: 'server', sessionId: 'claude:native');
+      expect(bridge.confirmed, [true]);
+      await bridge.close();
+    },
+  );
+
+  testWidgets(
+    'workflow warning names transcript conflict and waits for explicit choice',
+    (tester) async {
+      bool? confirmed;
       await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: MaterialApp(
-            theme: IosTheme.material(Brightness.light),
-            home: ChatScreen(serverId: 'server', lane: lane),
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () async => confirmed =
+                  await confirmExternalSessionSend(context, headless: true),
+              child: const Text('Open'),
+            ),
           ),
         ),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(find.text('Phiên đang chạy ở terminal — chỉ xem'), findsOneWidget);
-      final reads = bridge.reads;
-      bridge.history.add(
-        BridgeMessage.fromJson({
-          'id': 'new',
-          'role': 'assistant',
-          'createdAt': '2026-12-06T00:00:01Z',
-          'parts': [
-            {'id': 'text', 'type': 'text', 'text': 'Tin mới từ terminal'},
-          ],
-        }),
-      );
-      await tester.pump(const Duration(seconds: 4));
-      await tester.pump();
-      expect(bridge.reads, reads + 1);
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
       expect(
-        container.read(chatControllerProvider(key)).messages.last.text,
-        'Tin mới từ terminal',
+        find.text('Phiên đang do workflow điều khiển — vẫn gửi?'),
+        findsOneWidget,
       );
-      expect(container.read(chatControllerProvider(key)).loading, isFalse);
-      bridge.live = false;
-      bridge.status = 'idle';
-      bridge.state = 'finished';
-      await tester.pump(const Duration(seconds: 4));
-      await tester.pump();
-      expect(find.byKey(const ValueKey('terminal-live-banner')), findsNothing);
-      final stopped = bridge.reads;
-      await tester.pump(const Duration(seconds: 20));
-      expect(bridge.reads, stopped);
-      expect(bridge.sessionLists, 0);
-      bridge.live = true;
-      await container
-          .read(chatControllerProvider(key).notifier)
-          .refresh(silent: true);
-      await tester.pump();
-      final beforeLeaving = bridge.reads;
-      await tester.pumpWidget(const SizedBox());
-      await tester.pump();
-      await tester.pump(const Duration(seconds: 20));
-      expect(bridge.reads, beforeLeaving);
+      expect(find.textContaining('ghi chồng transcript'), findsOneWidget);
+      expect(confirmed, isNull);
+      await tester.tap(find.text('Huỷ'));
+      await tester.pumpAndSettle();
+      expect(confirmed, isFalse);
     },
   );
+
+  for (final headless in [false, true]) {
+    testWidgets(
+      'live chat headless=$headless polls only its history every 4s and stops after exit/navigation',
+      (tester) async {
+        final bridge = _MetadataBridge()
+          ..live = !headless
+          ..kind = headless ? 'headless' : 'interactive';
+        final client = _client(bridge);
+        final lane = _lane(client, bridge);
+        final lanes = FakeLanesController(
+          'server',
+          LaneState(lanes: {lane.id: lane}),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            laneClientProvider('server').overrideWithValue(client),
+            lanesControllerProvider('server').overrideWith(() => lanes),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(bridge.close);
+        const key = (serverId: 'server', sessionId: 'claude:native');
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: ChatScreen(serverId: 'server', lane: lane),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.text(
+            headless
+                ? 'Phiên đang do workflow điều khiển — chỉ xem'
+                : 'Phiên đang chạy ở terminal — chỉ xem',
+          ),
+          findsOneWidget,
+        );
+        final reads = bridge.reads;
+        bridge.history.add(
+          BridgeMessage.fromJson({
+            'id': 'new',
+            'role': 'assistant',
+            'createdAt': '2026-12-06T00:00:01Z',
+            'parts': [
+              {'id': 'text', 'type': 'text', 'text': 'Tin mới từ terminal'},
+            ],
+          }),
+        );
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump();
+        expect(bridge.reads, reads + 1);
+        expect(
+          container.read(chatControllerProvider(key)).messages.last.text,
+          'Tin mới từ terminal',
+        );
+        expect(container.read(chatControllerProvider(key)).loading, isFalse);
+        bridge.live = false;
+        bridge.kind = null;
+        bridge.status = 'idle';
+        bridge.state = 'finished';
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('terminal-live-banner')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('workflow-live-banner')),
+          findsNothing,
+        );
+        final stopped = bridge.reads;
+        await tester.pump(const Duration(seconds: 20));
+        expect(bridge.reads, stopped);
+        expect(bridge.sessionLists, 0);
+        bridge.live = true;
+        await container
+            .read(chatControllerProvider(key).notifier)
+            .refresh(silent: true);
+        await tester.pump();
+        final beforeLeaving = bridge.reads;
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 20));
+        expect(bridge.reads, beforeLeaving);
+      },
+    );
+  }
 }

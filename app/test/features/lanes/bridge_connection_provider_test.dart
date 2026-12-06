@@ -109,13 +109,16 @@ void main() {
     expect(tunnel.closed, isTrue);
   });
 
-  test('disabled backend never opens bridge; late bootstrap closes after disconnect', () async {
+  test('no selected backend never opens bridge; late bootstrap closes after disconnect', () async {
     final fake = FakeBridge();
     await fake.start();
     final tunnel = _Tunnel();
     final gate = Completer<RcBridgeConnection>();
     final manager = FakeConnectionManager({
-      'server': const ServerConnection(status: ConnectionStatus.ready),
+      'server': const ServerConnection(
+        status: ConnectionStatus.ready,
+        enabledBackends: {},
+      ),
     })..sshConnections['server'] = FakeSshConnection();
     var opens = 0;
     final container = ProviderContainer(
@@ -145,6 +148,37 @@ void main() {
     );
     await Future<void>.delayed(const Duration(milliseconds: 10));
     expect(tunnel.closed, isTrue);
+  });
+
+  test('opencode-only connection opens shared process discovery without Claude or agy adapters', () async {
+    final fake = FakeBridge();
+    await fake.start();
+    final tunnel = _Tunnel();
+    final manager = FakeConnectionManager({
+      'server': const ServerConnection(status: ConnectionStatus.ready),
+    })..sshConnections['server'] = FakeSshConnection();
+    var opens = 0;
+    final container = ProviderContainer(
+      overrides: [
+        connectionManagerProvider.overrideWith(() => manager),
+        openBridgeProvider.overrideWithValue((_, _) async {
+          opens++;
+          return RcBridgeConnection(
+            fake.client,
+            tunnel,
+            BridgeInfo.fromJson(fake.info),
+          );
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+    addTearDown(fake.close);
+    final discovery = await container.read(
+      bridgeBackendsProvider('server').future,
+    );
+    expect(discovery, isNotNull);
+    expect(discovery!.clients, isEmpty);
+    expect(opens, 1);
   });
 
   test('installing an additional backend refreshes info and keeps the active bridge tunnel', () async {

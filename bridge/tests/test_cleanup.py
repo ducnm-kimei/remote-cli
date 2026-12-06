@@ -117,6 +117,8 @@ class CleanupTest(unittest.TestCase):
         self.assertTrue(self.bridge.sessions(archived=True)[0]["archived"])
         self.bridge.archive(self.scoped, {"archived": False})
         self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), original)
+        with self.path.open("a") as stream:
+            stream.write('{"type":"user","message":{"content":"Next unfinished turn"}}\n')
         os.utime(self.path, None)
         with self.assertRaises(rc.ApiError) as error:
             self.bridge.archive(self.scoped, {"archived": True})
@@ -155,6 +157,8 @@ class CleanupTest(unittest.TestCase):
             self.assertEqual(self.delete([item])["deletedCount"], 0)
         self.assertEqual(self.delete([self.item("jobsTmp")], protectedSessionIds=[self.scoped])["deletedCount"], 0)
         item = self.item("jobsTmp")
+        with self.path.open("a") as stream:
+            stream.write('{"type":"user","message":{"content":"Next unfinished turn"}}\n')
         os.utime(self.path, None)
         self.assertEqual(self.delete([item])["deletedCount"], 0)
 

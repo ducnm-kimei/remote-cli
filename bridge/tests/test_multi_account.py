@@ -195,8 +195,12 @@ class MultiAccountTest(unittest.TestCase):
         with path.open("a") as stream:
             stream.write('{"type":"custom-title","customTitle":"Changed fixture title"}\n')
         os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.bridge.scan_at = None
+        self.bridge.refresh_snapshot(True)
         self.assertEqual(self.bridge.sessions("claude")[0]["title"], "Changed fixture title")
         os.utime(path, (original.st_mtime + 1, original.st_mtime + 1))
+        self.bridge.scan_at = None
+        self.bridge.refresh_snapshot(True)
         original_open, reads = Path.open, []
         def record_open(target, *args, **kwargs):
             reads.append(target)
@@ -317,7 +321,9 @@ class MultiAccountTest(unittest.TestCase):
         sid = str(uuid.uuid4())
         self.transcript(self.configs[0], sid, age=900)
         self.open_bridge()
-        with mock.patch.object(rc, "terminal_claude_ids", return_value={sid}):
+        processes = {123: {"ppid": 1, "started": int(time.time()), "backend": "claude",
+                           "nativeId": sid, "headless": True}}
+        with mock.patch.object(rc, "process_snapshot", return_value=processes):
             page = self.bridge.sessions("claude")
             self.assertEqual(page[0]["status"], "active")
         self.assertEqual(self.bridge.session(page[0]["id"])["status"], "active")
@@ -325,6 +331,8 @@ class MultiAccountTest(unittest.TestCase):
         for i in range(25):
             path = project / (str(uuid.uuid4()) + ".jsonl")
             path.write_text('{"unfinished":')
+        self.bridge.scan_at = None
+        self.bridge.refresh_snapshot(True)
         files = self.bridge.file_accounts[self.bridge.default_account]
         with mock.patch.object(files, "metadata", wraps=files.metadata) as read:
             first, cursor = self.bridge.session_page("claude", limit=3)
@@ -359,7 +367,7 @@ class MultiAccountTest(unittest.TestCase):
     def test_origins_prioritize_app_sessions_and_prompts_over_sdk_cli_after_restart(self):
         self.open_bridge()
         for entrypoint, expected in (("cli", "terminal"), ("claude-desktop", "desktop"),
-                                     ("sdk-cli", "background"), (None, "terminal"), ("other", "terminal")):
+                                     ("sdk-cli", "workflow"), (None, "terminal"), ("other", "terminal")):
             sid, _ = self.classified_transcript([], entrypoint)
             wire_id = self.bridge.default_account + ":" + sid
             self.assertEqual(self.bridge.session(wire_id)["origin"], expected)
@@ -378,7 +386,7 @@ class MultiAccountTest(unittest.TestCase):
             self.assertEqual(rows[sid]["origin"], "app")
             self.assertEqual(self.bridge.session(sid)["origin"], "app")
         # Taking over an external SDK session changes its origin immediately.
-        external = next(row for row in rows.values() if row["origin"] == "background")
+        external = next(row for row in rows.values() if row["origin"] == "workflow")
         self.bridge.prompt(external["id"], {"id": "takeover", "text": "pong"})
         wait_for(lambda: self.bridge.runtimes[external["id"]].status == "idle")
         self.assertEqual(self.bridge.session(external["id"])["origin"], "app")
@@ -475,7 +483,7 @@ class MultiAccountTest(unittest.TestCase):
         sid, path = self.classified_transcript([], "sdk-cli", age=1)
         self.open_bridge()
         value = self.bridge.sessions("claude")[0]
-        self.assertEqual((value["origin"], value["state"]), ("background", "running"))
+        self.assertEqual((value["origin"], value["state"]), ("workflow", "running"))
         with self.bridge.lock:
             raw = self.bridge.db.execute("SELECT value FROM claude_metadata WHERE path=?", (str(path),)).fetchone()[0]
             legacy = json.loads(raw)
@@ -485,7 +493,7 @@ class MultiAccountTest(unittest.TestCase):
             self.bridge.db.commit()
         self.stop_bridge()
         self.open_bridge()
-        self.assertEqual(self.bridge.sessions("claude")[0]["origin"], "background")
+        self.assertEqual(self.bridge.sessions("claude")[0]["origin"], "workflow")
         self.stop_bridge()
         self.open_bridge()
         with mock.patch.object(Path, "open", side_effect=AssertionError("Unexpected transcript read")):

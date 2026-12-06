@@ -130,6 +130,9 @@ LaneState laneSnapshot({
           ? session.source.liveOnTerminal
           : null,
       liveKind: session is AccountSession ? session.source.liveKind : null,
+      parentSessionId: session is AccountSession
+          ? jsonString(session.toJson()['parentSessionId'])
+          : null,
       waitingFor: session is AccountSession ? session.source.waitingFor : null,
       title: session.title,
       directory: session.directory.isEmpty
@@ -276,7 +279,12 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       sessionState: AgentSessionState.parse(info['state']) ?? old?.sessionState,
       remoteArchived: info['remoteArchived'] as bool? ?? old?.remoteArchived,
       liveOnTerminal: info['liveOnTerminal'] as bool? ?? old?.liveOnTerminal,
-      liveKind: jsonString(info['liveKind']) ?? old?.liveKind,
+      liveKind: info.containsKey('liveKind')
+          ? jsonString(info['liveKind'])
+          : old?.liveKind,
+      parentSessionId: info.containsKey('parentSessionId')
+          ? jsonString(info['parentSessionId'])
+          : old?.parentSessionId,
       waitingFor: info.containsKey('waitingFor')
           ? jsonString(info['waitingFor'])
           : old?.waitingFor,

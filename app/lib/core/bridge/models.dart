@@ -130,6 +130,7 @@ class BridgeSession {
           ? json['liveOnTerminal'] as bool
           : null,
       liveKind = json['liveKind'] as String?,
+      parentSessionId = json['parentSessionId'] as String?,
       waitingFor = json['waitingFor'] as String?,
       account = json['account'] as String?,
       accountLabel = json['accountLabel'] as String?,
@@ -148,6 +149,7 @@ class BridgeSession {
   final AgentSessionState? state;
   final bool? liveOnTerminal;
   final String? liveKind;
+  final String? parentSessionId;
   final String? waitingFor;
   final String? model;
   final String? account;
@@ -157,10 +159,11 @@ class BridgeSession {
 }
 
 class BridgeSessionPage {
-  const BridgeSessionPage(this.sessions, this.nextCursor);
+  const BridgeSessionPage(this.sessions, this.nextCursor, {this.scannedAt});
 
   final List<BridgeSession> sessions;
   final String? nextCursor;
+  final DateTime? scannedAt;
 }
 
 class BridgePart {

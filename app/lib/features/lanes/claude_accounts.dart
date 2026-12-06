@@ -72,7 +72,32 @@ final activeSessionConfirmationProvider =
       };
     });
 
+final workflowSessionConfirmationProvider =
+    Provider<Future<bool> Function(String)>((ref) {
+      return (_) async {
+        final context = ref
+            .read(routerProvider)
+            .routerDelegate
+            .navigatorKey
+            .currentContext;
+        if (context == null ||
+            !context.mounted ||
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.paused) {
+          return false;
+        }
+        return confirmExternalSessionSend(context, headless: true);
+      };
+    });
+
 Future<bool> confirmTerminalSessionSend(BuildContext context) async {
+  return confirmExternalSessionSend(context);
+}
+
+Future<bool> confirmExternalSessionSend(
+  BuildContext context, {
+  bool headless = false,
+}) async {
   Timer? deadline;
   final result = await showCupertinoDialog<bool>(
     context: context,
@@ -81,9 +106,15 @@ Future<bool> confirmTerminalSessionSend(BuildContext context) async {
         if (context.mounted) Navigator.of(context).pop(false);
       });
       return CupertinoAlertDialog(
-        title: const Text('Session đang chạy ở terminal — vẫn gửi?'),
-        content: const Text(
-          'Gửi đồng thời có thể làm gián đoạn công việc đang mở trên server.',
+        title: Text(
+          headless
+              ? 'Phiên đang do workflow điều khiển — vẫn gửi?'
+              : 'Session đang chạy ở terminal — vẫn gửi?',
+        ),
+        content: Text(
+          headless
+              ? 'Gửi có thể ghi chồng transcript. Hãy chờ workflow hoặc tiến trình cũ tự thoát trước khi gửi.'
+              : 'Gửi đồng thời có thể làm gián đoạn công việc đang mở trên server.',
         ),
         actions: [
           CupertinoDialogAction(

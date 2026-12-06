@@ -38,6 +38,14 @@ class RcBridgeClient {
   final _authFailures = <(String, String), BridgeEvent>{};
   late final _BridgeEvents _events;
   int _requestFailures = 0;
+  DateTime? scannedAt;
+  bool processSignals = false;
+  Future<void>? _scanning;
+
+  Future<void> scanSessions() =>
+      _scanning ??= sessionPage(refresh: true)
+          .then<void>((_) {})
+          .whenComplete(() => _scanning = null);
 
   // After reconnecting, callers reload sessions, permissions and visible history.
   void Function()? onReconnect;
@@ -82,12 +90,13 @@ class RcBridgeClient {
     _events._controller.add(event);
   }
 
-  Future<BridgeInfo> info({bool checkAuth = false}) async =>
-      BridgeInfo.fromJson(
-        bridgeObject(
-          await request('GET', '/info', query: {'auth': '$checkAuth'}),
-        ),
-      );
+  Future<BridgeInfo> info({bool checkAuth = false}) async {
+    final json = bridgeObject(
+      await request('GET', '/info', query: {'auth': '$checkAuth'}),
+    );
+    processSignals = json['processSignals'] == true;
+    return BridgeInfo.fromJson(json);
+  }
 
   Future<List<BridgeSession>> sessions({
     String? backend,
@@ -110,6 +119,7 @@ class RcBridgeClient {
     String? directory,
     String? account,
     bool archived = false,
+    bool refresh = false,
   }) async {
     String? cursor;
     final result = await request(
@@ -122,14 +132,19 @@ class RcBridgeClient {
         'directory': ?directory,
         'account': ?account,
         if (archived) 'archived': '1',
+        if (refresh) 'refresh': '1',
       },
       onResponse: (headers) {
         cursor = headers.value('x-rc-next-cursor');
+        scannedAt =
+            DateTime.tryParse(headers.value('x-rc-scanned-at') ?? '') ??
+            scannedAt;
       },
     );
     return BridgeSessionPage(
       bridgeList(result, BridgeSession.fromJson),
       cursor,
+      scannedAt: scannedAt,
     );
   }
 

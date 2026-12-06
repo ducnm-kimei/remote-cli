@@ -34,6 +34,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final bool serverArchive;
   final bool diskCleanup;
   Future<bool> Function(String sessionId)? confirmActiveSend;
+  String? confirmationLiveKind;
   Future<List<BridgeSession>>? _snapshot;
   Future<List<BridgePermission>>? _permissionsSnapshot;
   Future<List<OpencodeSession>>? _loadingMore;
@@ -394,8 +395,11 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         DateTime.now().isBefore(deadline);
     final promptId = messageId ?? newMessageId();
     try {
-      if (_sessions[local(sessionId)]?.liveOnTerminal ??
-          (_statuses[local(sessionId)] == 'active')) {
+      final session = _sessions[local(sessionId)];
+      confirmationLiveKind = session?.liveKind;
+      if (session?.liveKind == 'headless' ||
+          (session?.liveOnTerminal ??
+              (_statuses[local(sessionId)] == 'active'))) {
         confirmed = await confirm();
         if (!confirmed) {
           throw const RcBridgeException(
@@ -422,6 +426,15 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         await send();
       } on RcBridgeException catch (error) {
         if (error.code != 'session_active' || confirmed) rethrow;
+        // A workflow can start after the list snapshot. Fetch just this session
+        // so the existing confirmation callback receives the correct warning.
+        try {
+          confirmationLiveKind = (await refreshSession(sessionId)).liveKind;
+        } catch (_) {
+          confirmationLiveKind = error.message.contains('workflow')
+              ? 'headless'
+              : null;
+        }
         confirmed = await confirm();
         if (!confirmed) rethrow;
         await send();
@@ -682,6 +695,7 @@ class AccountSession extends OpencodeSession {
     required super.directory,
     required super.projectId,
     required super.title,
+    super.parentId,
     super.updatedAt,
     super.archivedAt,
   });
@@ -705,7 +719,18 @@ class AccountSession extends OpencodeSession {
             : 0,
     },
     'liveOnTerminal': ?source.liveOnTerminal,
-    'liveKind': ?source.liveKind,
+    'liveKind': source.liveKind,
+    'parentSessionId': source.parentSessionId == null
+        ? null
+        : source.parentSessionId!.startsWith('opencode:')
+        ? bridgeLocalId(source.parentSessionId!)
+        : source.parentSessionId!.startsWith('ses_')
+        ? source.parentSessionId
+        : (source.parentSessionId!.startsWith('claude:') ||
+                  source.parentSessionId!.startsWith('antigravity:') ||
+                  source.parentSessionId!.startsWith('opencode:')
+              ? source.parentSessionId
+              : backendSessionId(backend, source.parentSessionId!)),
     'waitingFor': source.waitingFor,
   };
 }

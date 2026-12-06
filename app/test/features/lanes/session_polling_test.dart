@@ -15,6 +15,7 @@ void main() {
         routes: [
           ShellRoute(
             builder: (_, _, child) => SessionPolling(
+              interval: const Duration(seconds: 15),
               onPoll: () async {
                 calls++;
                 return true;
@@ -66,7 +67,11 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: SessionPolling(onPoll: poll, child: const SizedBox()),
+          home: SessionPolling(
+            interval: const Duration(seconds: 15),
+            onPoll: poll,
+            child: const SizedBox(),
+          ),
         ),
       );
       await tester.pump(const Duration(seconds: 15));
