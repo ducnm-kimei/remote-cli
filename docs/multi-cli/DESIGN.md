@@ -45,6 +45,24 @@ App ──SSH tunnel──► opencode serve :4096        (giữ nguyên: v1/v2 
   Chạy sau verify bằng
   `RC_BRIDGE_LISTENER_SMOKE=1 python3 -m unittest discover -s bridge/tests -p test_listener_smoke.py -v`.
 
+### Phiên Aqua và GitHub keychain (task 065, 2026-12-06)
+
+macOS khởi động bridge qua LaunchAgent `dev.remotecli.bridge` trong domain
+`gui/$(id -u)`, plist ghi nguyên tử quyền 0600, HOME/PATH lấy từ login shell.
+SSH/nohup và `setsid` vẫn thuộc Background nên không dùng được keychain như CLI
+trong terminal. Bridge cũ được xác minh/dừng bằng helper hiện có rồi thay bằng
+LaunchAgent khi app kết nối lại; restart giữ cơ chế lưu prompt/lịch sử và phục hồi
+lượt bị gián đoạn, không tự gửi lại prompt. Mật khẩu Basic chỉ đi qua stdin và
+Unix socket tạm riêng, không ghi secret vào plist, môi trường hay log. RunAtLoad
+và KeepAlive chỉ khi thoát lỗi; không có handoff sống thì launcher thoát thành công
+để tránh vòng lặp khi cổng bận. Sau logout/reboot cần app kết nối để cấp lại mật
+khẩu trong bộ nhớ. Linux giữ nohup. Không vào được gui domain thì fallback nohup;
+`/info.session` đo managername, `/info.keychain` chỉ true khi Aqua và kiểm tra
+metadata login keychain thành công. App hiện cảnh báo kèm nút khởi động lại khi
+false; không tự mở khoá keychain hoặc nhúng token. Token hết hạn/keychain khoá
+vẫn cần người dùng xử lý. Workflow tắt prompt Git và preflight `ls-remote` trước
+fetch/PR để báo lỗi xác thực rõ ràng.
+
 ## Giao thức rc-bridge (v1) — nguồn sự thật cho task 028/030/031
 Mọi response JSON; lỗi `{"error":{"code","message"}}`.
 | Method | Path | Mô tả |

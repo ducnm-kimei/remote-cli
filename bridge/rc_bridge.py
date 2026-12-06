@@ -2162,6 +2162,30 @@ def claude_open_files():
         return None
 
 
+def login_session_info(home):
+    """Probe metadata only, once at startup; never read or log keychain items."""
+    if sys.platform != "darwin":
+        return {"session": sys.platform, "keychain": True}
+    session = "Unknown"
+    try:
+        manager = subprocess.run(["launchctl", "managername"], capture_output=True,
+                                 text=True, timeout=2)
+        # Return only a manager name, never arbitrary subprocess output.
+        if manager.returncode == 0 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", manager.stdout.strip()):
+            session = manager.stdout.strip()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    keychain = False
+    try:
+        status = subprocess.run(["security", "show-keychain-info",
+                                 str(Path(home) / "Library/Keychains/login.keychain-db")],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        keychain = session == "Aqua" and status.returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return {"session": session, "keychain": keychain}
+
+
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -2208,6 +2232,7 @@ class Bridge:
             self.db.commit()
         self.legacy_projects = projects is not None
         self.home = Path(home or Path.home())
+        self.login_session = login_session_info(self.home)
         if projects is not None:
             config = str(Path(projects).resolve().parent)
             aid = hashlib.sha256(config.encode()).hexdigest()[:16]
@@ -2708,6 +2733,7 @@ class Bridge:
             if isinstance(default.get("loggedIn"), bool):
                 backend["loggedIn"] = default["loggedIn"]
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)],
+                      **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:

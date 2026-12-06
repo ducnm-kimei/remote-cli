@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shared helpers for the orchestration scripts. Source, don't execute.
 set -euo pipefail
+export GIT_TERMINAL_PROMPT=0
 
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 # When called from inside a worktree, ROOT must still be the main checkout.
@@ -15,6 +16,11 @@ MAX_FIX_ROUNDS="${MAX_FIX_ROUNDS:-3}"
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { printf '\033[1;31m[lỗi]\033[0m %s\n' "$*" >&2; exit 1; }
+
+preflight_git_auth() {
+  GIT_TERMINAL_PROMPT=0 git -C "${1:-$ROOT}" ls-remote --exit-code origin HEAD >/dev/null 2>&1 \
+    || die "Không xác thực được với GitHub (thường do chạy ngoài phiên Aqua của macOS hoặc token hết hạn). Chạy \`gh auth status\`; nếu từ app thì khởi động lại bridge."
+}
 
 # task_spec <id> -> path of tasks/<id>-*.md
 task_spec() {

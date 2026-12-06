@@ -11,6 +11,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/bridge_keychain_warning.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/servers/cli_login_steps.dart';
 
@@ -67,6 +68,7 @@ void main() {
         final container = ProviderContainer(
           overrides: [
             secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            bridgeKeychainProvider('server').overrideWithValue(null),
             connectionManagerProvider.overrideWith(() => manager),
             cliLoginServiceProvider.overrideWithValue(
               (connection) => CliLoginService(

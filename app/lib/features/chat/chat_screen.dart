@@ -26,6 +26,7 @@ import '../../ui/shell/session_selection.dart';
 import '../servers/server_repository.dart';
 import '../servers/cli_login_steps.dart';
 import '../lanes/lane_state.dart';
+import '../lanes/bridge_keychain_warning.dart';
 import '../lanes/lanes_controller.dart';
 import '../lanes/stale_lane_monitor.dart';
 import '../lanes/session_polling.dart';
@@ -974,6 +975,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 child: LayoutBuilder(
                   builder: (context, constraints) => Column(
                     children: [
+                      if (widget.lane.backend != AgentBackendId.opencode)
+                        BridgeKeychainWarning(serverId: widget.serverId),
                       if (outgoing != null)
                         LaneLinkBanner(
                           link: outgoing,

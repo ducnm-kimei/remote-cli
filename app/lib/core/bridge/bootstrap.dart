@@ -17,11 +17,19 @@ String _quote(String value) => "'${value.replaceAll("'", "'\"'\"'")}'";
 String _login(String command) => r'${SHELL:-/bin/sh} -lc ' + _quote(command);
 
 class RcBridgeConnection {
-  RcBridgeConnection(this.client, this.forwarder, this.info);
+  RcBridgeConnection(
+    this.client,
+    this.forwarder,
+    this.info, {
+    this.session,
+    this.keychain,
+  });
 
   final RcBridgeClient client;
   final PortForwarder forwarder;
   final BridgeInfo info;
+  final String? session;
+  final bool? keychain;
 
   Future<void> close() async {
     await client.close();
@@ -48,6 +56,8 @@ class RcBridgeBootstrap {
   final Duration pollInterval;
   final ConnectionCancellation? cancellation;
   String? _password;
+  String? _session;
+  bool? _keychain;
 
   static String get pythonCommand => _login('python3 --version');
   static String get uploadCommand =>
@@ -55,18 +65,137 @@ class RcBridgeBootstrap {
   static String get checkListenerCommand => _login(
     'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --check-listener --port 4097',
   );
-  static String get stopListenerCommand => _login(
-    'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --stop-listener --port 4097',
-  );
+  static String get stopListenerCommand => _login(r'''
+set -eu
+python3 "$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --stop-listener --port 4097
+if [ "$(uname -s)" = Darwin ]; then
+  rc_service="gui/$(id -u)/dev.remotecli.bridge"
+  if launchctl print "$rc_service" >/dev/null 2>&1; then
+    launchctl bootout "$rc_service" >/dev/null 2>&1 || exit 1
+  fi
+fi
+''');
+  static String get platformCommand => _login('uname -s');
   static String get healthCommand => _login(
     "curl -sS --connect-timeout 2 --max-time 3 --config - -w '\\n%{http_code}' 'http://127.0.0.1:4097/info?auth=false'",
   );
 
-  static String get startCommand => _login(r'''
+  static String get startCommand => _login('''
 set -eu
 exec 3<&0
-nohup python3 "$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --port 4097 <&3 3<&- >/dev/null 2>&1 &
+if [ "\$(uname -s)" = Darwin ]; then
+  python3 -c ${_quote(launchAgentScript)} <&3 3<&-
+else
+  nohup python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --port 4097 <&3 3<&- >/dev/null 2>&1 &
+fi
 ''');
+
+  // launchd cannot inherit SSH stdin. Hand the bridge password over a private,
+  // one-shot socket; neither the plist nor the filesystem stores its bytes.
+  static const launchAgentScript = r'''
+import os, pathlib, plistlib, shutil, socket, subprocess, sys, tempfile
+password = sys.stdin.buffer.readline(4098)
+if not password.endswith(b'\n') or not 1 < len(password) <= 4097:
+    sys.exit(1)
+home = pathlib.Path.home()
+script = str(home / '.local/share/remote-cli/bridge/rc_bridge.py')
+label = 'dev.remotecli.bridge'
+domain = 'gui/' + str(os.getuid())
+service = domain + '/' + label
+launcher = """
+import os, socket, sys
+try:
+    os.chdir(sys.argv[2])
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.settimeout(3)
+        channel.connect('s')
+        password = b''
+        while not password.endswith(b'\\n') and len(password) <= 4096:
+            chunk = channel.recv(4098 - len(password))
+            if not chunk:
+                break
+            password += chunk
+    if not password.endswith(b'\\n') or not 1 < len(password) <= 4097:
+        sys.exit(0)
+    reader, writer = os.pipe()
+    os.write(writer, password)
+    os.close(writer)
+    os.dup2(reader, 0)
+    os.close(reader)
+    os.chdir(os.path.dirname(sys.argv[1]))
+    os.execv(sys.executable, [sys.executable, sys.argv[1], '--port', '4097'])
+except (OSError, ValueError):
+    # A crash may trigger one launchd retry. No live handoff means a clean exit,
+    # so an occupied port cannot turn into an endless KeepAlive restart loop.
+    sys.exit(0)
+"""
+def launchctl(*args):
+    return subprocess.run(['launchctl', *args], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=2).returncode
+broker = None
+runtime = None
+started = False
+try:
+    os.umask(0o077)
+    state = home / '.local/state/remote-cli'
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    runtime = tempfile.mkdtemp(prefix='launch-', dir=str(state))
+    # Relative socket names also work with long HOME paths on macOS.
+    os.chdir(runtime)
+    broker = socket.socket(socket.AF_UNIX)
+    broker.bind('s')
+    os.chmod('s', 0o600)
+    broker.listen(1)
+    broker.settimeout(3)
+    agents = home / 'Library/LaunchAgents'
+    agents.mkdir(parents=True, exist_ok=True)
+    target = agents / (label + '.plist')
+    plist = {'Label': label, 'ProgramArguments': [sys.executable, '-c', launcher, script, runtime],
+             'RunAtLoad': True, 'KeepAlive': {'SuccessfulExit': False},
+             'LimitLoadToSessionType': 'Aqua',
+             'EnvironmentVariables': {'HOME': str(home), 'PATH': os.environ.get('PATH', '')},
+             'StandardOutPath': '/dev/null', 'StandardErrorPath': '/dev/null'}
+    fd, name = tempfile.mkstemp(dir=str(agents))
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            plistlib.dump(plist, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, str(target))
+    finally:
+        if os.path.exists(name): os.unlink(name)
+    # Reload the definition, including its new one-shot handoff address.
+    if launchctl('print', service) == 0 and launchctl('bootout', service) != 0:
+        raise OSError('service stop failed')
+    if launchctl('bootstrap', domain, str(target)) != 0:
+        raise OSError('GUI domain unavailable')
+    channel, _ = broker.accept()
+    with channel:
+        channel.settimeout(2)
+        channel.sendall(password)
+    started = True
+except (OSError, ValueError, subprocess.TimeoutExpired):
+    # Background SSH sessions and machines without a GUI login still work.
+    # All diagnostics, including command output, remain private.
+    pass
+finally:
+    if broker is not None: broker.close()
+    if runtime is not None:
+        os.chdir(str(home))
+        shutil.rmtree(runtime, ignore_errors=True)
+if not started:
+    try:
+        launchctl('bootout', service)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    child = subprocess.Popen(['nohup', sys.executable, script, '--port', '4097'],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    child.stdin.write(password)
+    child.stdin.close()
+''';
 
   // Hash both byte streams on the remote host without a new Dart dependency.
   // Only differing content reaches disk, via a private atomic replacement.
@@ -125,9 +254,10 @@ print('unchanged' if same else 'changed')
       if (split < 0) return (null, null);
       final status = int.tryParse(result.stdout.substring(split + 1).trim());
       if (status != 200) return (null, status);
-      final info = BridgeInfo.fromJson(
-        bridgeObject(jsonDecode(result.stdout.substring(0, split))),
-      );
+      final json = bridgeObject(jsonDecode(result.stdout.substring(0, split)));
+      final info = BridgeInfo.fromJson(json);
+      _session = json['session'] is String ? json['session'] as String : null;
+      _keychain = json['keychain'] is bool ? json['keychain'] as bool : null;
       if (info.version.split('.').first != '1') {
         throw const RcBridgeException(
           'protocol_mismatch',
@@ -198,7 +328,12 @@ print('unchanged' if same else 'changed')
         compareSemver(initial.$1!.version, '1.1.0') >= 0 &&
         !forceRestart &&
         uploaded.stdout.trim() == 'unchanged') {
-      return initial.$1!;
+      // Old nohup daemons lack session metadata. Only Darwin needs migration;
+      // a failed GUI handoff is retried on the next connection/restart.
+      final needsAqua =
+          _session != 'Aqua' &&
+          (await _exec(platformCommand)).stdout.trim() == 'Darwin';
+      if (!needsAqua) return initial.$1!;
     }
     if (initial.$1 != null ||
         initial.$2 == 401 ||
@@ -241,7 +376,13 @@ print('unchanged' if same else 'changed')
         password: _password!,
       );
       final info = await _bind(client.info());
-      return RcBridgeConnection(client, tunnel, info);
+      return RcBridgeConnection(
+        client,
+        tunnel,
+        info,
+        session: _session,
+        keychain: _keychain,
+      );
     } catch (_) {
       await client?.close();
       await tunnel.close();

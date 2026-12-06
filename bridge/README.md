@@ -11,6 +11,45 @@ secure storage, and passes it through SSH stdin. The Flutter bundle references
 `../bridge/rc_bridge.py` directly: there is one canonical script. A Dart test
 compares its bundled bytes with the server source.
 
+## macOS startup and keychain (task 065)
+
+The app starts macOS bridges in the logged-in user's Aqua session through
+`launchctl bootstrap gui/$(id -u)` and the atomically written, mode-0600
+`~/Library/LaunchAgents/dev.remotecli.bridge.plist`. HOME and PATH come from the
+SSH login shell. Linux keeps the existing `nohup` startup. An old macOS `nohup`
+bridge migrates on the next connection, using the existing command/executable
+validation and `--stop-listener` before unloading/replacing the LaunchAgent.
+Restart preserves the existing durable prompt/history recovery behavior; an
+in-flight turn is interrupted and is not automatically submitted a second time.
+
+The bridge's own Basic password travels from SSH stdin through a one-shot Unix
+socket in a private directory, then back to the daemon's stdin. Socket paths and
+HOME/PATH are the only handoff data written to the plist; no password or GitHub
+token is placed in argv, plist, logs, app configuration or environment variables.
+`RunAtLoad` and `KeepAlive.SuccessfulExit=false` allow a crash retry, but a launcher
+without a live handoff exits successfully. This bounds restart attempts even if
+the port is busy. A reboot/logout requires a new app connection to provide the
+in-memory password; the LaunchAgent cannot start unattended without it.
+
+At daemon startup, `/info` records `session` from `launchctl managername` and
+`keychain` only when the session is Aqua and
+`security show-keychain-info ~/Library/Keychains/login.keychain-db` succeeds.
+Only the exit status is inspected; no keychain items are read. Non-macOS hosts
+report their platform and `keychain:true` (the macOS restriction is inapplicable).
+These are startup diagnostics, not a guarantee that a token remains valid.
+
+If the GUI domain is unavailable (for example, nobody has logged into macOS),
+startup falls back to `nohup`. The server/lane list and Claude/Antigravity chat
+show a Vietnamese warning when `keychain:false`, with a restart button. Log in
+to macOS on that machine, then restart from the app. Locked/unavailable keychains
+are also reported conservatively; the app never unlocks a keychain or copies a
+GitHub token. Old servers without the field show no warning.
+
+After merging, verify on the real Mac from a Claude session opened in the app:
+`launchctl managername` must print `Aqua`, `gh auth status` must succeed, and
+`scripts/oc-task.sh` must pass its Git authentication preflight and `git fetch`.
+This real GUI/keychain check is separate from mocked automated tests.
+
 State lives in `~/.local/state/remote-cli/`: private rotating `bridge.log`, a
 private SQLite database for session metadata, message overlays and durable prompt
 IDs, and temporary private MCP sockets/configuration. Logs contain lifecycle/error
