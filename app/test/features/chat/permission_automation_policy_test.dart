@@ -106,11 +106,7 @@ void main() {
         isFalse,
       );
     }
-    for (final command in [
-      'gh auth login',
-      'read -s password',
-      'eval "git merge main"',
-    ]) {
+    for (final command in ['gh auth login', 'read -s password']) {
       expect(
         permissionKind(
           PermissionRequest(
@@ -160,6 +156,101 @@ void main() {
       'Read',
     );
   });
+
+  test('deny always takes precedence, including nested command input', () {
+    for (final key in ['effect', 'decision']) {
+      for (final nested in [false, true]) {
+        final metadata = <String, dynamic>{
+          key: 'deny',
+          'command': 'git merge x',
+        };
+        final request = PermissionRequest(
+          id: 'p',
+          sessionId: 's',
+          permission: 'Bash',
+          metadata: nested ? {'input': metadata} : metadata,
+        );
+        expect(permissionManualReason(request), PermissionManualReason.denied);
+        expect(
+          shouldAutoApprove(
+            const SessionPermissionPolicy(autoAccess: true, autoMerge: true),
+            request,
+          ),
+          isFalse,
+        );
+      }
+    }
+  });
+
+  final samples = <String, AutomatedPermissionKind>{
+    'git commit -m "\$(cat <<\'EOF\'\nDocument git merge without running it\nEOF\n)"':
+        AutomatedPermissionKind.access,
+    "cat > f <<'EOF'\ngit merge x\n\$(git merge y)\nEOF":
+        AutomatedPermissionKind.access,
+    "tee f <<'EOF'\ngh pr merge 12\nEOF": AutomatedPermissionKind.access,
+    'echo "\$(date)"': AutomatedPermissionKind.access,
+    'ls `pwd`': AutomatedPermissionKind.access,
+    'ls -la': AutomatedPermissionKind.access,
+    'npm test': AutomatedPermissionKind.access,
+    r'cd "$HOME" && npm test 2>&1 | tee results':
+        AutomatedPermissionKind.access,
+    "eval 'npm test'": AutomatedPermissionKind.access,
+    'git merge x': AutomatedPermissionKind.merge,
+    'echo \$(git merge x)': AutomatedPermissionKind.merge,
+    'echo `gh pr merge 12`': AutomatedPermissionKind.merge,
+    "bash <<'EOF'\ngit merge x\nEOF": AutomatedPermissionKind.merge,
+    "sh <<'EOF'\nscripts/ship.sh 047\nEOF": AutomatedPermissionKind.merge,
+    "source /dev/stdin <<'EOF'\ngh pr merge 12\nEOF":
+        AutomatedPermissionKind.merge,
+    "cat <<'EOF' | bash\ngit merge x\nEOF": AutomatedPermissionKind.merge,
+    'cat <<EOF\n\$(git merge x)\nEOF': AutomatedPermissionKind.merge,
+    'eval "git merge x"': AutomatedPermissionKind.merge,
+    'time -p git merge x': AutomatedPermissionKind.merge,
+    '! git merge x': AutomatedPermissionKind.merge,
+    'git -C 2 > /dev/null merge x': AutomatedPermissionKind.merge,
+    'env -S "git merge x"': AutomatedPermissionKind.manual,
+    r'eval "$VAR"': AutomatedPermissionKind.manual,
+    r'bash -c "$VAR"': AutomatedPermissionKind.manual,
+    'read -s pw': AutomatedPermissionKind.manual,
+    'echo \$(read -s pw)': AutomatedPermissionKind.manual,
+    "bash <<'EOF'\ngh auth login\nEOF": AutomatedPermissionKind.manual,
+    'echo "unterminated': AutomatedPermissionKind.manual,
+    'echo \$(git status': AutomatedPermissionKind.manual,
+    "cat <<'EOF'\nmissing terminator": AutomatedPermissionKind.manual,
+    'npm test &&': AutomatedPermissionKind.manual,
+    'echo \$(echo \$(echo \$(echo \$(echo \$(date)))))':
+        AutomatedPermissionKind.manual,
+  };
+  for (final sample in samples.entries) {
+    test('shell analysis: ${sample.key}', () {
+      final request = PermissionRequest(
+        id: 'p',
+        sessionId: 's',
+        permission: 'Bash',
+        metadata: {
+          'input': {'command': sample.key},
+        },
+      );
+      expect(permissionKind(request), sample.value);
+      expect(
+        shouldAutoApprove(
+          const SessionPermissionPolicy(autoAccess: true),
+          request,
+        ),
+        sample.value == AutomatedPermissionKind.access,
+      );
+      expect(
+        shouldAutoApprove(
+          const SessionPermissionPolicy(autoAccess: true, autoMerge: true),
+          request,
+        ),
+        sample.value != AutomatedPermissionKind.manual,
+      );
+      if (sample.value == AutomatedPermissionKind.manual) {
+        expect(permissionManualReason(request), isNotNull);
+      }
+    });
+  }
 
   test('a compound merge and access request requires both modes', () {
     final mixed = PermissionRequest(

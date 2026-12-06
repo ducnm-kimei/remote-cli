@@ -120,6 +120,12 @@ void main() {
       expect(find.byType(ActivityBlockView), findsAtLeastNWidgets(1));
       expect(find.byType(ActivityStep), findsNothing);
       expect(find.byType(PermissionCard), findsOneWidget);
+      expect(
+        find.text(
+          'Chưa tự duyệt: Auto access và Auto merge đang tắt cho session này',
+        ),
+        findsOneWidget,
+      );
       expect(find.byTooltip('Chọn agent'), findsNothing);
       expect(find.byTooltip('Chọn model'), findsOneWidget);
       await expectLater(

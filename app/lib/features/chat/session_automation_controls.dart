@@ -69,9 +69,11 @@ class SessionAutomationControls extends ConsumerWidget {
             ],
           ),
           Text(
-            supported
-                ? 'Chỉ tự duyệt khi app đang mở'
-                : 'CLI này chưa hỗ trợ yêu cầu quyền',
+            !supported
+                ? 'CLI này chưa hỗ trợ yêu cầu quyền'
+                : state.enabled
+                ? state.activity
+                : 'Chỉ tự duyệt khi app đang mở',
             style: TextStyle(
               fontSize: 12,
               color: IosColors.resolve(IosColors.secondaryLabel, context),
