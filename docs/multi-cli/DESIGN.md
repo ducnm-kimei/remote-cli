@@ -603,8 +603,9 @@ của sáu phiên này và không truy cập checkout khác.
   inode/mtime/size/ctime của từng file để vẫn nhận cập nhật ghi tại chỗ. Số lần
   đọc JSON trạng thái phụ thuộc số phiên sống/job, không phụ thuộc 10.000 transcript.
   PID được kiểm tra lại ở mỗi snapshot bằng `kill(pid, 0)` và `ps -o lstart= -p`;
-  `LC_ALL=C` cố định định dạng. So sánh `procStart` ở độ chính xác một giây của
-  `lstart`, nhận epoch giây/millisecond, RFC 3339 hoặc chuỗi lstart. PID chết,
+  `LC_ALL=C` cố định định dạng. So sánh `procStart` theo epoch, sai số tối đa hai
+  giây; nhận epoch giây/millisecond, RFC 3339 hoặc chuỗi lstart (quy tắc múi giờ
+  cập nhật ở mục 052 dưới đây). PID chết,
   PID tái sử dụng, metadata hỏng hoặc thiếu thời điểm khởi động đều không là live.
 - Khi sổ `sessions/` đọc được, heuristic mtime/argv của 037 bị vô hiệu cho các
   phiên không có bản ghi sống. Live `busy` → `status:active,state:running`, live
@@ -672,7 +673,50 @@ warm 0,755 s, restart/SQLite 0,757 s; 800 metadata).
 prompt và AGENTS.md. Không có snapshot `~/.claude/sessions`, jobs hay bảng agy thật
 trong worktree, nên không đọc HOME thật/Keychain, không chạy CLI có thể đọc các
 đường dẫn đó và không báo phân bố trạng thái Mac/PID Claude thật như kết quả đã
-đo. Cần lượt nghiệm thu có quyền đọc đúng các nguồn đó để bổ sung số liệu thực.
+  đo. Cần lượt nghiệm thu có quyền đọc đúng các nguồn đó để bổ sung số liệu thực.
+
+### Múi giờ procStart của Claude (task 052, 2026-12-06)
+
+- `procStart` dạng `%a %b %d %H:%M:%S %Y` trong sổ Claude là **UTC**, dù chuỗi
+  không ghi múi giờ. Kiểm chứng trên **Claude Code 2.1.337, macOS, UTC+7
+  (Asia/Saigon)** do điều phối cung cấp: pid 9085 ghi
+  `Sun Dec  6 01:14:22 2026`, còn `LC_ALL=C ps -o lstart= -p 9085` in
+  `Sun Dec  6 08:14:22 2026`. Đây là hai cách biểu diễn cùng thời điểm, chênh bảy
+  giờ trên mặt đồng hồ; không phải bằng chứng PID tái sử dụng.
+- Bridge phân tích chuỗi trong sổ bằng `calendar.timegm` (UTC), còn `ps` dùng
+  `time.mktime` (giờ địa phương). Để tương thích phiên bản Claude/hệ điều hành
+  khác, chấp nhận nếu cách hiểu UTC **hoặc** địa phương của `procStart` cách
+  epoch thật của PID không quá **2 giây**. Từng cách chuyển đổi được bảo vệ lỗi
+  riêng, nên giờ địa phương ở biên DST không làm mất ứng viên UTC. Epoch giây/ms
+  và ISO 8601 có `Z`/offset giữ cách phân tích cũ, không bị diễn giải lại múi giờ.
+  PID chết hoặc cả hai ứng viên sai thời điểm vẫn không là live.
+- Mỗi `ClaudeSignals` giữ `proc_start_mismatches`: số session bị bỏ qua vì lệch
+  `procStart` ở snapshot gần nhất, chỉ xét ID hợp lệ và PID sống có thời điểm
+  khởi động đọc được. Giá trị thiếu/hỏng cũng tính khi PID sống; bỏ PID do bridge
+  quản lý, ID hỏng và session có PID khác đã xác minh sống. Reset mỗi snapshot,
+  không cộng lặp khi poll. `/info` và `/info?auth=false` trả tổng các config ở
+  `diagnostics.claudeProcStartMismatches`, kể cả khi cache auth còn hiệu lực;
+  trước snapshot đầu tiên là 0. Chẩn đoán có thể hiện “n phiên bị bỏ qua vì
+  procStart lệch”. Đọc `/info` không quét lại sổ, không gọi thêm `ps` và không log
+  nội dung bản ghi.
+- Test đặt `TZ` và gọi `time.tzset()` cho `Asia/Saigon`, `America/Los_Angeles`,
+  `UTC`, `Asia/Kolkata` (+5:30), khôi phục TZ sau mỗi lượt. Bao gồm chuỗi UTC/
+  địa phương, ngưỡng ±2/±3 giây, PID tái sử dụng, epoch/ISO có offset, giờ DST
+  thiếu/lặp, lỗi chuyển đổi địa phương, PID `sleep` thật với chuỗi UTC đúng định
+  dạng Claude, và số đếm `/info` qua cache. Mọi sổ test nằm trong worktree.
+- Giới hạn nghiệm thu 052: prompt giới hạn mọi truy cập file trong worktree nên
+  chưa đọc `~/.claude/sessions` thật và chưa có số phiên Claude thật được nhận
+  live. Bằng chứng pid 9085 ở trên là dữ liệu đầu vào của task; bài PID `sleep`
+  thật xác minh đường xử lý mới nhưng không thay cho phép đo sổ người dùng.
+  Đối chiếu bổ sung chỉ đọc qua `ps` tại worktree 052 xác nhận cả pid **9085** và
+  **31415** vẫn sống, thời điểm thật đều khớp `procStart` do task cung cấp qua
+  phép so mới. Đây là kiểm tra hai mẫu đầu vào với tiến trình thật, chưa phải
+  quét/đếm sổ phiên thật.
+
+Nghiệm thu tại worktree 052: `scripts/verify.sh` xanh trong một lượt, Flutter
+analyze sạch; Dart **985 test qua, 2 skip**, Python **127 test, 3 skip**.
+`flutter build ios --simulator --debug` thành công trong một lượt, Xcode build
+**39,8 giây**, kết quả `app/build/ios/iphonesimulator/Runner.app`.
 
 ### Trạng thái đăng nhập và phục hồi auth (task 034, 2026-12-05)
 
