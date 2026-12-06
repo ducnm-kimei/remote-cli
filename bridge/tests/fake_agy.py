@@ -96,6 +96,8 @@ if "acp" in sys.argv:
             continue
         if method == "initialize":
             result = fixture("antigravity_acp_init.json")["result"]
+            if not (root / "agy-no-image").exists() and not (live and (root / "agy-live-no-image").exists()):
+                result["agentCapabilities"]["promptCapabilities"] = {"image": True, "audio": False, "embeddedContext": True}
         else:
             auth = (root / "agy-auth").read_text() if (root / "agy-auth").exists() else "true"
             if auth != "true":
@@ -131,7 +133,7 @@ if "acp" in sys.argv:
             elif method == "session/prompt":
                 assert live
                 assert request["params"]["sessionId"] == conversation
-                text = request["params"]["prompt"][0]["text"]
+                text = "".join(part["text"] for part in request["params"]["prompt"] if part.get("type") == "text")
                 record("agy-prompts.jsonl", {"text": text, "conversation_id": conversation})
                 if text.startswith("auth-") and not (root / "auth-enabled").exists():
                     if text == "auth-oauth":

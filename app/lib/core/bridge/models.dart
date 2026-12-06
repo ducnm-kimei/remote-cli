@@ -59,6 +59,7 @@ class BridgeCapabilities extends UnmodifiableMapView<String, dynamic> {
   bool get resume => this['resume'] == true;
   bool get permissions => this['permissions'] == true;
   bool get history => this['history'] == true;
+  bool get imageInput => this['imageInput'] == true;
   String? get permissionMode => this['permissionMode'] as String?;
 }
 
@@ -222,6 +223,20 @@ class BridgePromptReceipt {
   final String id;
   final bool accepted;
   final bool duplicate;
+}
+
+class BridgeAttachment {
+  const BridgeAttachment({
+    required this.path,
+    required this.mime,
+    required this.name,
+  });
+
+  final String path;
+  final String mime;
+  final String name;
+
+  Map<String, dynamic> toJson() => {'path': path, 'mime': mime, 'name': name};
 }
 
 class BridgeEvent {
