@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import calendar
 from contextlib import ExitStack
 import datetime
 from concurrent.futures import ThreadPoolExecutor
@@ -735,7 +736,8 @@ def process_started(pid):
         return None
 
 
-def start_second(value):
+def start_second(value, local=False):
+    """Claude's timezone-free lstart is UTC; local is a legacy-format fallback."""
     try:
         if isinstance(value, bool):
             return None
@@ -746,7 +748,8 @@ def start_second(value):
             try:
                 return int(datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
             except ValueError:
-                return int(time.mktime(time.strptime(value.strip(), "%a %b %d %H:%M:%S %Y")))
+                parsed = time.strptime(value.strip(), "%a %b %d %H:%M:%S %Y")
+                return int(time.mktime(parsed)) if local else calendar.timegm(parsed)
     except (ValueError, OverflowError, OSError):
         pass
     return None
@@ -890,6 +893,7 @@ class ClaudeSignals:
         self.root = Path(config).resolve()
         self.directories, self.records = {}, {}
         self.live_sessions = {}
+        self.proc_start_mismatches = 0
 
     def directory(self, relative):
         # Open every component relative to a trusted directory fd: no symlink
@@ -939,6 +943,8 @@ class ClaudeSignals:
     def snapshot(self, excluded=()):
         live, jobs, available = {}, {}, False
         self.live_sessions = {}
+        self.proc_start_mismatches = 0
+        mismatched = set()
         touched = set()
         try:
             fd = self.directory("sessions")
@@ -957,13 +963,15 @@ class ClaudeSignals:
                             or type(pid) is not int or pid <= 0 or pid in excluded
                             or str(pid) != name[:-5]):
                         continue
-                    expected = start_second(row.get("procStart"))
-                    if expected is None:
-                        continue
+                    value = row.get("procStart")
+                    expected = {start_second(value), start_second(value, local=True)} - {None}
                     if pid not in starts:
                         starts[pid] = process_started(pid)
                     actual = starts[pid]
-                    if actual is None or int(actual) != expected:
+                    if actual is None:
+                        continue
+                    if not any(abs(int(actual) - second) <= 2 for second in expected):
+                        mismatched.add(sid)
                         continue
                     item = {"status": "active" if row.get("status") == "busy" else "idle",
                             "state": "running" if row.get("status") == "busy" else "idle",
@@ -984,6 +992,8 @@ class ClaudeSignals:
                 os.close(fd)
         except (OSError, ValueError):
             pass  # Older CLI/unreadable registry: retain the legacy hint.
+        # Count ignored sessions in this snapshot, not failures across refreshes.
+        self.proc_start_mismatches = len(mismatched - live.keys())
         try:
             fd = self.directory("jobs")
             try:
@@ -2138,11 +2148,13 @@ class Bridge:
 
     def info(self, check_auth=True):
         with self.lock:
+            diagnostics = {"claudeProcStartMismatches": sum(
+                signals.proc_start_mismatches for signals in self.claude_signals.values())}
             signature = (tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity")),
                          tuple(self.account_credentials(aid).signature("claude") for aid in self.accounts))
             if (self.info_cache is not None and time.monotonic() - self.info_at < 30
                     and signature == self.auth_signature):
-                return self.info_cache
+                return dict(self.info_cache, diagnostics=diagnostics)
             if not self.claude_disabled:
                 self.binary = self.binary or find_claude()
             backend = {"id": "claude", "installed": self.binary is not None,
@@ -2179,7 +2191,8 @@ class Bridge:
             default = next(account for account in accounts if account["id"] == self.selected_account)
             if isinstance(default.get("loggedIn"), bool):
                 backend["loggedIn"] = default["loggedIn"]
-            result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)]}
+            result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)],
+                      "diagnostics": diagnostics}
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(archive=True)
             backend["capabilities"]["diskCleanup"] = True

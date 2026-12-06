@@ -20,6 +20,7 @@ class OfficialStateTest(unittest.TestCase):
     open_bridge = accounts.MultiAccountTest.open_bridge
     stop_bridge = accounts.MultiAccountTest.stop_bridge
     transcript = accounts.MultiAccountTest.transcript
+    request = accounts.MultiAccountTest.request
 
     def test_projection_rejects_malformed_ignored_values_without_decoding_output(self):
         for text in ('{"state":"done","output":invalid}',
@@ -98,6 +99,27 @@ class OfficialStateTest(unittest.TestCase):
         with mock.patch.object(rc, "terminal_claude_ids", return_value={sid}):
             self.bridge.terminal_at = 0
             self.assertEqual(self.bridge.sessions("claude")[0]["state"], "idle")
+
+    def test_info_reports_snapshot_mismatches_without_rescanning_or_reprobing_auth(self):
+        child, started = self.sleeper()
+        sid = str(uuid.uuid4())
+        paths = [self.registry(config, sid, child.pid, started - 60) for config in self.configs[:2]]
+        self.open_bridge()
+        self.assertEqual(self.request("/info")[1]["diagnostics"], {"claudeProcStartMismatches": 0})
+        cached_at = self.bridge.info_at
+        for remaining in (2, 1, 0):
+            self.request("/sessions?backend=claude")
+            with mock.patch.object(rc.ClaudeSignals, "snapshot", side_effect=AssertionError("Info rescanned registry")), mock.patch.object(
+                    self.bridge.credentials, "status", side_effect=AssertionError("Info bypassed auth cache")):
+                for endpoint in ("/info", "/info?auth=false"):
+                    code, info, _ = self.request(endpoint)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(info["diagnostics"], {"claudeProcStartMismatches": remaining})
+                    self.assertEqual(self.bridge.info_at, cached_at)
+            if remaining == 2:
+                self.registry(self.configs[0], sid, child.pid, started)
+            elif remaining == 1:
+                paths[1].unlink()
 
     def job(self, name, sid=None, **fields):
         directory = self.configs[0] / "jobs" / name
