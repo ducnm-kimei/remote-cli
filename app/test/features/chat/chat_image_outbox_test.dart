@@ -437,7 +437,7 @@ void main() {
               : caption;
           expect(restored.draft, expectedText);
           expect(restored.attachments.map((image) => image.localPath), [
-            if (otherPath != null) otherPath,
+            ?otherPath,
             durablePath,
           ]);
           expect(

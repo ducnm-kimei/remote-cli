@@ -59,8 +59,8 @@ void main() {
           final authorization =
               'Basic ${base64Encode(utf8.encode('opencode:$password'))}';
           final requests = <_Request>[];
-          const sessionPath = '/api/session/${chatKey.sessionId}';
-          const instructionsPath =
+          final sessionPath = '/api/session/${chatKey.sessionId}';
+          final instructionsPath =
               '/api/experimental/session/${chatKey.sessionId}/instructions/entries/remote-cli-system';
           var failNextPrompt = true;
           unawaited(() async {
