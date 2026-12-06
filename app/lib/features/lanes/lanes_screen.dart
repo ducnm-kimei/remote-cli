@@ -283,8 +283,9 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         ),
     ].where((g) => g.lanes.isNotEmpty).toList();
     return RefreshIndicator(
-      onRefresh: () =>
-          ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
+      onRefresh: () => ref
+          .read(lanesControllerProvider(widget.serverId).notifier)
+          .scanAndRefresh(),
       child: CustomScrollView(
         key: const ValueKey('lane-list'),
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,

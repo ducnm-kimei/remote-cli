@@ -43,6 +43,7 @@ void main() {
   Completer<void>? pageGate;
   Completer<void>? pageStarted;
   var becameActive = false;
+  var workflow = false;
   final sseResponses = <HttpResponse>[];
   Map<String, dynamic> row(int i, String backend) => {
     'id': backend == 'claude' ? 'account${i % 2}:session$i' : 'agy:session$i',
@@ -54,6 +55,14 @@ void main() {
     'status': active && backend == 'claude' ? 'active' : 'idle',
     'origin': 'terminal',
     'state': active && backend == 'claude' ? 'running' : 'finished',
+    if (workflow && backend == 'opencode') ...{
+      'id': 'ses_workflow',
+      'origin': 'workflow',
+      'state': 'running',
+      'status': 'active',
+      'liveKind': 'headless',
+      'liveOnTerminal': false,
+    },
     if (backend == 'claude') ...{
       'account': 'account${i % 2}',
       'accountLabel': 'claude${i % 2 + 1}',
@@ -72,6 +81,7 @@ void main() {
     pageGate = null;
     pageStarted = null;
     becameActive = false;
+    workflow = false;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       final path = request.uri.path;
@@ -89,6 +99,7 @@ void main() {
         return;
       }
       if (path == '/sessions' && request.method == 'GET') {
+        request.response.headers.set('X-RC-Scanned-At', '2026-12-06T08:09:00Z');
         lists.update(backend, (count) => count + 1, ifAbsent: () => 1);
         queries.add(request.uri.queryParameters);
         if (failList) {
@@ -214,6 +225,40 @@ void main() {
     expect(lists, {'claude': 2, 'antigravity': 2});
   });
 
+  test(
+    'manual scan sends refresh=1, coalesces callers and remembers scannedAt',
+    () async {
+      await Future.wait([wire.scanSessions(), wire.scanSessions()]);
+      expect(queries.where((query) => query['refresh'] == '1'), hasLength(1));
+      expect(wire.scannedAt, DateTime.utc(2026, 12, 6, 8, 9));
+    },
+  );
+
+  test('opencode run process overrides an idle native server until process disappears', () async {
+    workflow = true;
+    wire.processSignals = true;
+    final sessions = <String, OpencodeSession>{
+      'ses_workflow': const OpencodeSession(
+        id: 'ses_workflow',
+        title: 'Native title',
+        directory: '/project',
+      ),
+    };
+    final statuses = <String, OpencodeSessionStatus>{};
+    await multi.applyProcessSnapshot(sessions, statuses);
+    expect(statuses['ses_workflow']!.type, 'busy');
+    expect(
+      (sessions['ses_workflow'] as AccountSession).source.liveKind,
+      'headless',
+    );
+    expect(sessions['ses_workflow']!.title, 'Native title');
+    workflow = false;
+    multi.beginRefresh();
+    statuses.clear();
+    await multi.applyProcessSnapshot(sessions, statuses);
+    expect(statuses, isEmpty);
+  });
+
   test('LanesController v1 refresh with 300 directories sends one list/backend and surfaces bridge errors', () async {
     final manager = FakeConnectionManager({
       'server': const ServerConnection(status: ConnectionStatus.ready),
@@ -244,9 +289,9 @@ void main() {
       snapshot.lanes['claude:account0:session0']!.sessionState,
       AgentSessionState.finished,
     );
-    expect(lists, {'claude': 1, 'antigravity': 1});
+    expect(lists, {'claude': 1, 'antigravity': 1, 'opencode': 1});
     await container.read(lanesControllerProvider('server').notifier).refresh();
-    expect(lists, {'claude': 2, 'antigravity': 2});
+    expect(lists, {'claude': 2, 'antigravity': 2, 'opencode': 2});
     final silent = container
         .read(lanesControllerProvider('server').notifier)
         .refresh(silent: true);
@@ -255,7 +300,7 @@ void main() {
       isFalse,
     );
     await silent;
-    expect(lists, {'claude': 3, 'antigravity': 3});
+    expect(lists, {'claude': 3, 'antigravity': 3, 'opencode': 3});
     failList = true;
     await container.read(lanesControllerProvider('server').notifier).refresh();
     expect(

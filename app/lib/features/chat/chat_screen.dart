@@ -820,6 +820,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   child: Text('Phiên đang chạy ở terminal — chỉ xem'),
                 ),
+              if (state.liveKind == 'headless')
+                const Padding(
+                  key: ValueKey('workflow-live-banner'),
+                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Text('Phiên đang do workflow điều khiển — chỉ xem'),
+                ),
               if (state.waitingFor != null)
                 Padding(
                   padding: const EdgeInsets.symmetric(
@@ -1437,7 +1443,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
     return SessionPolling(
       interval: const Duration(seconds: 4),
-      enabled: state.liveOnTerminal,
+      enabled: state.liveOnTerminal || state.liveKind == 'headless',
       onPoll: () async {
         await _controller.refresh(silent: true);
         return mounted && ref.read(chatControllerProvider(_key)).error == null;

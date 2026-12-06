@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/core/opencode/todo.dart';
@@ -48,6 +49,28 @@ class _ServerChatClient extends FakeChatClient {
 
   @override
   Uri get baseUrl => Uri.parse('http://127.0.0.1:$port');
+}
+
+class _WorkflowFixtureSession extends OpencodeSession {
+  _WorkflowFixtureSession(this.nativeId)
+    : super(
+        id: 'claude:$nativeId',
+        title: 'Workflow $nativeId',
+        directory: '/workspace/backend',
+        projectId: 'backend',
+      );
+  final String nativeId;
+  @override
+  Map<String, dynamic> toJson() => {
+    ...super.toJson(),
+    'backend': 'claude',
+    'origin': 'workflow',
+    'state': 'running',
+    'bridgeStatus': 'active',
+    'liveOnTerminal': false,
+    'liveKind': 'headless',
+    if (nativeId == 'child') 'parentSessionId': 'claude:parent',
+  };
 }
 
 void main() {
@@ -187,7 +210,7 @@ void main() {
   }
 
   testWidgets(
-    'Chat discovers external sessions after 15s without loading flicker and pauses on another tab',
+    'Chat only reloads on pull or tab entry and keeps rows during a slow scan',
     (tester) async {
       await show(tester);
       final before = mac.snapshots;
@@ -201,15 +224,21 @@ void main() {
       );
       await tester.pump(const Duration(seconds: 15));
       await tester.pump();
-      expect(mac.snapshots, before + 1);
+      expect(mac.snapshots, before);
+      final refresh = tester.widget<RefreshIndicator>(
+        find.byKey(const ValueKey('refresh-sessions')),
+      );
+      await refresh.onRefresh();
+      await tester.pump();
       expect(
         find.byKey(const ValueKey('session-row-mac/external')),
         findsOneWidget,
       );
       final pending = Completer<List<OpencodeProject>>();
       mac.nextProjects = pending;
-      await tester.pump(const Duration(seconds: 15));
-      expect(container.read(lanesControllerProvider('mac')).isLoading, isFalse);
+      final scanning = refresh.onRefresh();
+      await tester.pump();
+      expect(find.text('Đang quét…'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('session-row-mac/external')),
         findsOneWidget,
@@ -217,12 +246,58 @@ void main() {
       await tester.pump(const Duration(seconds: 45));
       expect(mac.snapshots, before + 2);
       pending.complete(mac.projectList);
+      await scanning;
       await tester.pump();
+      final failed = Completer<List<OpencodeProject>>();
+      mac.nextProjects = failed;
+      final failedScan = refresh.onRefresh();
+      await tester.pump();
+      failed.completeError(StateError('Fixture scan failed'));
+      await failedScan;
+      await tester.pump();
+      expect(container.read(lanesControllerProvider('mac')).error, isNotNull);
+      expect(
+        find.byKey(const ValueKey('session-row-mac/external')),
+        findsOneWidget,
+      );
       container.read(routerProvider).go('/usage');
       await tester.pumpAndSettle();
       final stopped = mac.snapshots;
       await tester.pump(const Duration(seconds: 30));
       expect(mac.snapshots, stopped);
+      container.read(routerProvider).go('/chat');
+      await tester.pumpAndSettle();
+      expect(mac.snapshots, stopped + 1);
+    },
+  );
+
+  testWidgets(
+    'workflow source, count and parent label survive the session event',
+    (tester) async {
+      await show(
+        tester,
+        location: '/chat?serverId=mac',
+        emptyMacSessions: true,
+      );
+      await container
+          .read(serverRepositoryProvider.notifier)
+          .save(
+            testServer(
+              id: 'mac',
+              name: 'Mac mini',
+            ).withBackends({AgentBackendId.opencode, AgentBackendId.claude}),
+          );
+      final controller = container.read(
+        lanesControllerProvider('mac').notifier,
+      );
+      for (final id in ['parent', 'child']) {
+        controller.updateBridgeSession(_WorkflowFixtureSession(id));
+      }
+      await tester.pumpAndSettle();
+      expect(find.textContaining('2 đang chạy'), findsOneWidget);
+      expect(find.text('Đang chạy (workflow)'), findsNWidgets(2));
+      expect(find.textContaining('con của Workflow parent'), findsOneWidget);
+      expect(find.textContaining('Workflow'), findsWidgets);
     },
   );
 

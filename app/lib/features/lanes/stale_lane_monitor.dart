@@ -34,6 +34,7 @@ Duration? staleLaneAge(Lane lane, DateTime now) {
 }
 
 String? staleLaneLabel(Lane lane, DateTime now) {
+  if (lane.liveKind == 'headless') return null;
   final age = staleLaneAge(lane, now);
   return age == null ? null : 'Không phản hồi ${age.inMinutes} phút';
 }

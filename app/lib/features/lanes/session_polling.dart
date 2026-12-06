@@ -10,13 +10,14 @@ class SessionPolling extends StatefulWidget {
     super.key,
     required this.child,
     required this.onPoll,
-    this.interval = const Duration(seconds: 15),
+    this.interval = const Duration(seconds: 4),
     this.enabled = true,
   });
 
   final Widget child;
   final Future<bool> Function() onPoll;
-  final Duration interval;
+  // null loads once when the tab becomes visible; it never starts a list timer.
+  final Duration? interval;
   final bool enabled;
 
   @override
@@ -75,12 +76,24 @@ class _SessionPollingState extends State<SessionPolling>
     _active = active;
     _timer?.cancel();
     _timer = null;
-    if (active && !_running) _schedule();
+    if (active && !_running) {
+      if (widget.interval == null) {
+        scheduleMicrotask(_poll);
+      } else {
+        _schedule();
+      }
+    }
   }
 
   void _schedule() {
-    if (!mounted || !_active || _running || _timer != null) return;
-    final seconds = (widget.interval.inSeconds * (1 << _failures.clamp(0, 4)))
+    if (!mounted ||
+        !_active ||
+        _running ||
+        _timer != null ||
+        widget.interval == null) {
+      return;
+    }
+    final seconds = (widget.interval!.inSeconds * (1 << _failures.clamp(0, 4)))
         .clamp(1, 120);
     _timer = Timer(Duration(seconds: seconds), _poll);
   }

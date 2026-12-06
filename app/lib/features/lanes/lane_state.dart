@@ -32,6 +32,7 @@ class Lane {
     this.remoteArchived,
     this.liveOnTerminal,
     this.liveKind,
+    this.parentSessionId,
     this.waitingFor,
   });
 
@@ -45,6 +46,7 @@ class Lane {
   final bool? remoteArchived;
   final bool? liveOnTerminal;
   final String? liveKind;
+  final String? parentSessionId;
   final String? waitingFor;
   String get key =>
       backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
@@ -107,6 +109,7 @@ class Lane {
     bool? remoteArchived,
     bool? liveOnTerminal,
     String? liveKind,
+    String? parentSessionId,
     String? waitingFor,
     bool clearWaitingFor = false,
   }) => Lane(
@@ -120,6 +123,7 @@ class Lane {
     remoteArchived: remoteArchived ?? this.remoteArchived,
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
     liveKind: liveKind ?? this.liveKind,
+    parentSessionId: parentSessionId ?? this.parentSessionId,
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     title: title ?? this.title,
     directory: directory ?? this.directory,

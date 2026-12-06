@@ -210,6 +210,7 @@ class ChatController extends Notifier<ChatState> {
           _client != null &&
           state.connected &&
           !state.liveOnTerminal &&
+          state.liveKind != 'headless' &&
           (state.busy || state.requests.isNotEmpty || state.synchronizing)) {
         unawaited(refresh());
       }
@@ -481,6 +482,7 @@ class ChatController extends Notifier<ChatState> {
                   resumeBlocked: session.needsRecovery,
                   liveOnTerminal: session.liveOnTerminal ?? false,
                   liveKind: session.liveKind,
+                  clearLiveKind: session.liveKind == null,
                   waitingFor: session.waitingFor,
                   clearWaitingFor: session.waitingFor == null,
                 );
@@ -492,7 +494,33 @@ class ChatController extends Notifier<ChatState> {
                 key.sessionId: OpencodeSessionStatus(type: session.status.name),
               };
             }
-            return client.sessionStatus(directory: directory);
+            final statuses = await client.sessionStatus(directory: directory);
+            final shared = ref.read(laneClientProvider(key.serverId));
+            if (shared is MultiAgentClient &&
+                key.sessionId.startsWith('ses_') &&
+                (shared.bridge.processSignals ||
+                    shared.bridge.scannedAt != null)) {
+              try {
+                final signal = await shared.bridge.session(key.sessionId);
+                if (_current(generation)) {
+                  state = state.copyWith(
+                    liveKind: signal.liveKind,
+                    clearLiveKind: signal.liveKind == null,
+                    liveOnTerminal: signal.liveOnTerminal ?? false,
+                  );
+                }
+                if (signal.liveKind == 'headless' ||
+                    signal.liveOnTerminal == true) {
+                  return {
+                    ...statuses,
+                    key.sessionId: const OpencodeSessionStatus(type: 'active'),
+                  };
+                }
+              } catch (_) {
+                // A bridge predating process discovery keeps native status.
+              }
+            }
+            return statuses;
           },
           (statuses) {
             statusSynced = true;

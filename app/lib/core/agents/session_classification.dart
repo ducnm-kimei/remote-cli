@@ -2,6 +2,7 @@ enum SessionOrigin {
   app,
   terminal,
   desktop,
+  workflow,
   background;
 
   static SessionOrigin? parse(Object? value) =>

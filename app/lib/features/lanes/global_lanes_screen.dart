@@ -2,7 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart'
-    show Icons, Dismissible, DismissDirection, LinearProgressIndicator;
+    show
+        Icons,
+        Dismissible,
+        DismissDirection,
+        LinearProgressIndicator,
+        RefreshIndicator;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -10,6 +15,7 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/cli_logo.dart';
 import '../../core/agents/multi_agent_client.dart';
+import '../../core/bridge/bridge_session_client.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../ui/shell/session_selection.dart';
@@ -80,6 +86,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   bool _editing = false;
   bool _showArchived = false;
   bool _showCompleted = false;
+  bool _scanning = false;
   final Set<String> _selected = {};
   Timer? _clock;
 
@@ -276,6 +283,18 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ],
       ),
       children: [
+        if (_scanning)
+          const Padding(
+            padding: EdgeInsets.all(8),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                CupertinoActivityIndicator(),
+                SizedBox(width: 8),
+                Text('Đang quét…'),
+              ],
+            ),
+          ),
         if (_editing || selectedFilter != null)
           CupertinoButton(
             key: const ValueKey('cleanup-sessions'),
@@ -549,6 +568,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       ],
     );
     return SessionPolling(
+      interval: null,
       onPoll: () async {
         final ids = ref
             .read(connectionManagerProvider)
@@ -567,7 +587,34 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               (id) => ref.read(lanesControllerProvider(id)).error == null,
             );
       },
-      child: page,
+      child: RefreshIndicator(
+        key: const ValueKey('refresh-sessions'),
+        onRefresh: () async {
+          if (_scanning) return;
+          setState(() => _scanning = true);
+          try {
+            await Future.wait([
+              for (final server in servers)
+                if (server.connection.status == ConnectionStatus.ready &&
+                    (selectedFilter == null ||
+                        server.profile.id == selectedFilter))
+                  ref
+                      .read(lanesControllerProvider(server.profile.id).notifier)
+                      .scanAndRefresh(),
+            ]);
+          } finally {
+            if (mounted) setState(() => _scanning = false);
+          }
+        },
+        child: ScrollConfiguration(
+          behavior: const ScrollBehavior().copyWith(
+            physics: const AlwaysScrollableScrollPhysics(
+              parent: BouncingScrollPhysics(),
+            ),
+          ),
+          child: page,
+        ),
+      ),
     );
   }
 
@@ -600,6 +647,17 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final sessions = ref.watch(activeSessionsProvider(server.profile.id));
     final running = sessions.where((lane) => lane.countsAsRunning).length;
     final waiting = sessions.where((lane) => lane.isWaiting).length;
+    final client = ref.watch(laneClientProvider(server.profile.id));
+    final scannedAt =
+        (client is MultiAgentClient
+                ? client.bridge.scannedAt
+                : client is BridgeSessionClient
+                ? client.bridge.scannedAt
+                : null)
+            ?.toLocal();
+    final updated = scannedAt == null
+        ? ''
+        : '\nCập nhật lúc ${scannedAt.hour.toString().padLeft(2, '0')}:${scannedAt.minute.toString().padLeft(2, '0')}';
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
       child: CupertinoButton(
@@ -613,7 +671,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               ),
         child: Text(
           ready
-              ? '● Đã kết nối · ${sessions.length} session · $running đang chạy · $waiting chờ bạn'
+              ? '● Đã kết nối · ${sessions.length} session · $running đang chạy · $waiting chờ bạn$updated'
               : '○ Chưa kết nối — Kết nối',
           style: IosTypography.caption.copyWith(
             color: IosColors.resolve(
@@ -742,9 +800,18 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       entry.server.profile.name,
       _projectName(entry.server.state, lane),
       _relativeUpdatedAt(lane.updatedAt, ref.read(staleLaneClockProvider)()),
+      if (lane.origin != null)
+        switch (lane.origin!) {
+          SessionOrigin.app => 'App',
+          SessionOrigin.terminal => 'Terminal',
+          SessionOrigin.desktop => 'Desktop',
+          SessionOrigin.workflow => 'Workflow',
+          SessionOrigin.background => 'Chạy nền',
+        },
     ];
     if (entry.flags.pinned) sub.add('Đã ghim');
     final activity =
+        (lane.liveKind == 'headless' ? 'Đang chạy (workflow)' : null) ??
         (lane.liveOnTerminal == true
             ? 'Đang chạy ở terminal${lane.isWaiting
                   ? ' · Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
@@ -758,6 +825,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         (lane.terminalActive
             ? switch (lane.origin) {
                 SessionOrigin.background => 'Đang chạy',
+                SessionOrigin.workflow => 'Đang chạy (workflow)',
                 SessionOrigin.desktop => 'Đang chạy trên Desktop',
                 _ => 'Đang chạy ở terminal',
               }
@@ -904,6 +972,16 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                             ),
                           ],
                         ),
+                        if (lane.parentSessionId != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 3),
+                            child: Text(
+                              'con của ${entry.server.state.lanes[lane.parentSessionId]?.title ?? lane.parentSessionId}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: IosTypography.caption,
+                            ),
+                          ),
                         if (lane.origin == SessionOrigin.background ||
                             lane.sessionState == AgentSessionState.stopped)
                           Padding(

@@ -16,6 +16,7 @@ class MultiAgentClient extends OpencodeClient {
     required this.opencode,
     required this.backends,
     required this.bridge,
+    this.confirmExternalSend,
   }) : super(
          baseUrl: opencode?.baseUrl ?? bridge.baseUrl,
          timeout: bridge.timeout,
@@ -23,8 +24,63 @@ class MultiAgentClient extends OpencodeClient {
   final OpencodeClient? opencode;
   final Map<AgentBackendId, BridgeSessionClient> backends;
   final RcBridgeClient bridge;
+  final Future<bool> Function(String sessionId, bool headless)?
+  confirmExternalSend;
+
+  Future<void> _confirmOpencode(String id) async {
+    if (backendForSession(id) != AgentBackendId.opencode) return;
+    if (!bridge.processSignals && bridge.scannedAt == null) return;
+    BridgeSession signal;
+    try {
+      signal = await bridge.session(id);
+    } catch (_) {
+      return; // The native server remains usable with an older bridge.
+    }
+    if ((signal.liveKind == 'headless' || signal.liveOnTerminal == true) &&
+        await confirmExternalSend
+                ?.call(id, signal.liveKind == 'headless')
+                .timeout(const Duration(seconds: 20), onTimeout: () => false) !=
+            true) {
+      throw OpencodeHttpException(409, 'POST', '/session/{id}/prompt');
+    }
+  }
+
+  Future<List<BridgeSession>>? _processSnapshot;
+
+  Future<void> applyProcessSnapshot(
+    Map<String, OpencodeSession> sessions,
+    Map<String, OpencodeSessionStatus> statuses,
+  ) async {
+    if (!bridge.processSignals && bridge.scannedAt == null) return;
+    try {
+      final live = await (_processSnapshot ??= bridge.sessions(
+        backend: 'opencode',
+      ));
+      for (final signal in live) {
+        final session = sessions[signal.id];
+        if (session == null || session.backend != AgentBackendId.opencode) {
+          continue;
+        }
+        sessions[session.id] = AccountSession(
+          source: signal,
+          id: session.id,
+          backend: session.backend,
+          projectId: session.projectId,
+          directory: session.directory,
+          title: session.title,
+          updatedAt: session.updatedAt,
+          archivedAt: session.archivedAt,
+          parentId: session.parentId,
+        );
+        statuses[session.id] = const OpencodeSessionStatus(type: 'busy');
+      }
+    } catch (_) {
+      // Older bridges keep the native OpenCode server's status behavior.
+    }
+  }
 
   void beginRefresh({bool preservePages = false}) {
+    _processSnapshot = null;
     for (final client in backends.values) {
       client.beginRefresh(preservePages: preservePages);
     }
@@ -131,17 +187,20 @@ class MultiAgentClient extends OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
-  }) => forSession(sessionId).promptAsync(
-    sessionId,
-    directory: directory,
-    text: text,
-    messageId: messageId,
-    model: model,
-    agent: agent,
-    system: system,
-    tools: tools,
-    noReply: noReply,
-  );
+  }) async {
+    await _confirmOpencode(sessionId);
+    return forSession(sessionId).promptAsync(
+      sessionId,
+      directory: directory,
+      text: text,
+      messageId: messageId,
+      model: model,
+      agent: agent,
+      system: system,
+      tools: tools,
+      noReply: noReply,
+    );
+  }
 
   @override
   Future<void> promptWithAttachments(
@@ -155,18 +214,22 @@ class MultiAgentClient extends OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
-  }) => forSession(sessionId).promptWithAttachments(
-    sessionId,
-    directory: directory,
-    text: text,
-    attachments: attachments,
-    messageId: messageId,
-    model: model,
-    agent: agent,
-    system: system,
-    tools: tools,
-    noReply: noReply,
-  );
+  }) async {
+    await _confirmOpencode(sessionId);
+    return forSession(sessionId).promptWithAttachments(
+      sessionId,
+      directory: directory,
+      text: text,
+      attachments: attachments,
+      messageId: messageId,
+      model: model,
+      agent: agent,
+      system: system,
+      tools: tools,
+      noReply: noReply,
+    );
+  }
+
   @override
   Future<void> abort(String sessionId, {required String directory}) =>
       forSession(sessionId).abort(sessionId, directory: directory);

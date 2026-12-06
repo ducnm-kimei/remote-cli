@@ -596,6 +596,62 @@ tả. Phân bố `entrypoint` 45 cli / 10 desktop / 7 sdk-cli / 1 thiếu là th
 `origin` sau khi đối chiếu `sessions`/`prompts`. Không suy đoán nội dung/nguồn
 của sáu phiên này và không truy cập checkout khác.
 
+### Phiên workflow và quét nhẹ (task 056, 2026-12-06)
+
+- Quy tắc này thay chính sách quét mỗi request và timer danh sách 15 giây của
+  048. Bridge giữ chỉ mục transcript và snapshot sổ sống/jobs/tiến trình/agy.
+  Lần GET danh sách đầu tiên khởi tạo snapshot; một thread nền duy nhất làm mới
+  mỗi 300 giây. `GET /sessions?refresh=1` chờ quét xong, gộp các yêu cầu đồng thời,
+  cách hai lượt quét thật ít nhất 3 giây. GET thường đọc snapshot, không gọi
+  `ps`, agy hay duyệt thư mục. Phân trang vẫn đọc metadata lười theo ngân sách
+  037 và cache SQLite; `X-RC-Scanned-At` và `/info.scannedAt` là thời điểm quét UTC.
+  `/info.processSignals:true` quảng bá nhận diện tiến trình cho client mới;
+  server thiếu cờ/header tiếp tục dùng trạng thái và đường gửi OpenCode native.
+- Mỗi lượt quét chỉ gọi một `ps` của UID hiện tại (Darwin/Linux, timeout 2 giây,
+  `LC_ALL=C`); thời điểm khởi động đó cũng xác minh `procStart` theo 052. Chỉ giữ
+  pid/ppid/start/backend/cờ headless và ID sát cờ `--session-id/--resume/-r`,
+  `agy --conversation`, hoặc `opencode run --session/-s`. Không giữ/log/trả raw
+  argv, prompt, env hoặc output lỗi. Với Claude mới chưa có ID, chỉ ghép khi cwd
+  từ `lsof` và transcript ghi sau lstart là duy nhất; trường hợp mơ hồ bỏ qua.
+- PID runtime app và toàn bộ cây con của chúng bị loại khỏi tín hiệu ngoài app.
+  Runtime busy vẫn `session_busy`; runtime idle vẫn gửi được. Workflow resume
+  đúng phiên app giữ `origin:app` và thêm `liveKind:headless`. Mồ côi sau restart
+  được coi là workflow. Ancestor gần nhất có phiên chắc chắn thành
+  `parentSessionId`; app ghi “con của <tiêu đề cha>”, không trộn với subagent ẩn.
+- Sổ interactive và tiến trình gắn ID ưu tiên hơn transcript. Mtime dưới hai
+  phút chỉ là dự phòng nếu lượt cuối chưa kết thúc rõ ràng, kể cả khi sổ
+  interactive tồn tại nhưng rỗng. Metadata v4 nhận `result`, assistant kết thúc
+  bình thường, lỗi và interrupt; không coi kết quả vừa ghi là đang chạy. Giữ
+  trạng thái 7 giây khi mất tín hiệu sống để tránh nháy lúc chuyển bên điều khiển;
+  kết quả/dừng do chính runtime app xác nhận kết thúc ngay. Giữ ngữ nghĩa job
+  blocked/waiting và origin app bền của 042/045.
+- Tab Chat tải snapshot khi vào tab/kết nối lại; kéo xuống gọi `refresh=1`, có
+  spinner và “Đang quét…”, thời điểm “Cập nhật lúc HH:mm”. Lỗi giữ danh sách cũ.
+  Chỉ phiên đang mở đọc lại lịch sử/trạng thái mỗi 4 giây khi live, dừng khi hết
+  live/rời màn/background. GET riêng phiên kiểm tra tiến trình/sổ của phiên đó
+  ngoài khóa chung và không khởi chạy `--resume` để xem. Bridge cũ thiếu trường
+  mới vẫn dùng trạng thái cũ và tải lại khi kéo xuống.
+- Nhãn “Đang chạy (workflow)” và nguồn workflow bổ sung terminal/desktop/app;
+  giữ nguyên “Đang chạy ở terminal”, banner chỉ xem và xác nhận terminal.
+  Headless dùng cùng `confirmActiveSend/confirmActive` với cảnh báo ghi chồng
+  transcript, gợi ý chờ tiến trình cũ tự thoát. OpenCode bổ sung tín hiệu tiến
+  trình vào phiên lấy từ server native, cả cấu hình chỉ OpenCode; `--continue`
+  không có ID chắc chắn và tiến trình đã thoát dùng trạng thái server native.
+  Không dừng headless ngoài bridge, kể cả qua bộ tự dừng lane không phản hồi.
+- Cowork-local là tùy chọn chưa bật: giới hạn file của task chỉ cho phép worktree,
+  không thể xác minh cấu trúc HOME thật. Không mở `local_*.json`, thông tin tài
+  khoản Cowork, credential, env tiến trình hay peerToken. Smoke haiku riêng ở
+  `bridge/tests/headless_smoke.py` dùng HOME/config tạm trong worktree, một lượt
+  `sleep 20`, ngân sách 0,05 USD và timeout cứng 60 giây; không sao chép credential
+  hay in output CLI. Kết quả chỉ báo số trạng thái của phiên thử trong HOME đó,
+  không đại diện cho toàn bộ phiên trên Mac.
+
+Nghiệm thu worktree 056: verify xanh (992 Dart qua/2 skip, 144 Python/3 skip),
+build iOS simulator debug thành công (Xcode 46,8 giây). Bài 10.000 transcript:
+cold 0,380 s, snapshot 0,011 s, restart 0,378 s. Smoke haiku chưa chạy được vì
+`claude` không có trong PATH môi trường thực thi; wrapper CLI giả có PID thật
+đã qua chuyển `running → finished`. Chi tiết: `bridge/tests/headless_smoke_evidence.md`.
+
 ### Trạng thái chính thức và tự làm mới (task 048, 2026-12-06)
 
 - Mỗi config Claude đã phát hiện ở 037 có index metadata riêng cho `sessions/`

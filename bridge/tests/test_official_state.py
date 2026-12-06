@@ -22,6 +22,10 @@ class OfficialStateTest(unittest.TestCase):
     transcript = accounts.MultiAccountTest.transcript
     request = accounts.MultiAccountTest.request
 
+    def current(self, sid):
+        self.bridge.single_at.clear()
+        return self.bridge.session(sid)
+
     def test_projection_rejects_malformed_ignored_values_without_decoding_output(self):
         for text in ('{"state":"done","output":invalid}',
                      '{"state":"done","output":[1,]}',
@@ -55,7 +59,7 @@ class OfficialStateTest(unittest.TestCase):
         child, started = self.sleeper()
         sid = str(uuid.uuid4())
         for config in self.configs:
-            self.transcript(config, sid, age=0)
+            self.transcript(config, sid, age=600)
             (config / "sessions").mkdir()
         path = self.registry(self.configs[0], sid, child.pid, started * 1000)
         self.registry(self.configs[1], sid, child.pid, started - 60)
@@ -76,18 +80,21 @@ class OfficialStateTest(unittest.TestCase):
         directory_mtime = path.parent.stat().st_mtime_ns
         self.registry(self.configs[0], sid, child.pid, started, "idle")
         self.assertEqual(path.parent.stat().st_mtime_ns, directory_mtime)
-        value = self.bridge.session(live["id"])
+        value = self.current(live["id"])
         self.assertEqual((value["state"], value["status"], value["liveOnTerminal"]), ("idle", "idle", True))
         # Idle but live still needs takeover confirmation.
         with self.assertRaises(rc.ApiError):
             self.bridge.prompt(live["id"], {"id": "unconfirmed", "text": "fixture"})
         child.terminate()
         child.wait(timeout=3)
-        value = self.bridge.session(live["id"])
+        value = self.current(live["id"])
         self.assertFalse(value["liveOnTerminal"])
+        # The short handoff grace period preserves running until it expires.
+        self.bridge.missing_since[live["id"]] = rc.time.monotonic() - 8
+        value = self.current(live["id"])
         self.assertNotEqual(value["status"], "active")
 
-    def test_legacy_fallback_only_if_registry_missing_or_unreadable(self):
+    def test_recent_unfinished_fallback_is_independent_of_registry_availability(self):
         sid = str(uuid.uuid4())
         self.transcript(self.configs[0], sid, age=0)
         self.open_bridge()
@@ -96,9 +103,8 @@ class OfficialStateTest(unittest.TestCase):
         with mock.patch.object(signals, "directory", side_effect=PermissionError):
             self.assertEqual(self.bridge.sessions("claude")[0]["status"], "active")
         (self.configs[0] / "sessions").mkdir()
-        with mock.patch.object(rc, "terminal_claude_ids", return_value={sid}):
-            self.bridge.terminal_at = 0
-            self.assertEqual(self.bridge.sessions("claude")[0]["state"], "idle")
+        self.bridge.scan_at = None
+        self.assertEqual(self.bridge.sessions("claude")[0]["state"], "running")
 
     def test_info_reports_snapshot_mismatches_without_rescanning_or_reprobing_auth(self):
         child, started = self.sleeper()
@@ -108,6 +114,7 @@ class OfficialStateTest(unittest.TestCase):
         self.assertEqual(self.request("/info")[1]["diagnostics"], {"claudeProcStartMismatches": 0})
         cached_at = self.bridge.info_at
         for remaining in (2, 1, 0):
+            self.bridge.scan_at = None
             self.request("/sessions?backend=claude")
             with mock.patch.object(rc.ClaudeSignals, "snapshot", side_effect=AssertionError("Info rescanned registry")), mock.patch.object(
                     self.bridge.credentials, "status", side_effect=AssertionError("Info bypassed auth cache")):
@@ -139,23 +146,23 @@ class OfficialStateTest(unittest.TestCase):
         marker = uuid.uuid4().hex + uuid.uuid4().hex
         for state, expected in (("done", "finished"), ("stopped", "stopped"), ("blocked", "waiting")):
             self.job("linked", sid, state=state, detail="Review", tokens={"output": marker})
-            self.assertEqual(self.bridge.session(wire)["state"], expected)
+            self.assertEqual(self.current(wire)["state"], expected)
         self.job("linked", state="busy", linkScanPath=str(transcript),
                  needs="Review https://example.test/" + marker + " token=" + marker + " " + "x" * 300)
-        value = self.bridge.session(wire)
+        value = self.current(wire)
         self.assertEqual(value["state"], "waiting")
         self.assertLessEqual(len(value["waitingFor"]), 200)
         self.assertNotIn(marker, json.dumps(value))
         self.assertNotIn("https://", value["waitingFor"])
         self.assertIn("[đã che]", value["waitingFor"])
         self.job("linked", sid, state="blocked", needs="Cần bạn kiểm tra tác vụ và xác nhận. " * 12)
-        self.assertEqual(len(self.bridge.session(wire)["waitingFor"]), 200)
+        self.assertEqual(len(self.current(wire)["waitingFor"]), 200)
         self.job("linked", sid, state=["malformed"])
-        self.assertEqual(self.bridge.session(wire)["state"], "idle")
+        self.assertEqual(self.current(wire)["state"], "running")
         # A job without an explicit link cannot change any session.
         self.job("linked", state="done")
         self.job("unlinked", state="blocked", detail="Review")
-        self.assertEqual(self.bridge.session(wire)["state"], "idle")
+        self.assertEqual(self.current(wire)["state"], "running")
         decoded = []
         original = rc.json.loads
         def loads(text, *args, **kwargs):
@@ -220,7 +227,7 @@ class OfficialStateTest(unittest.TestCase):
 
 
 class AgyOfficialStateTest(unittest.TestCase):
-    def test_expired_cache_keeps_live_status_during_background_refresh(self):
+    def test_reading_aged_cache_never_starts_background_cli_probe(self):
         adapter = rc.AntigravityAdapter(mock.Mock(), "fixture-agy", {})
         with mock.patch.object(adapter, "conversation_statuses") as cold_probe:
             self.assertEqual(adapter.cached_statuses(), {})
@@ -228,21 +235,9 @@ class AgyOfficialStateTest(unittest.TestCase):
         sid = str(uuid.uuid4())
         adapter.status_rows = {sid: "active"}
         adapter.status_at = rc.time.monotonic() - 4
-        entered, release = threading.Event(), threading.Event()
-        def refresh():
-            entered.set()
-            release.wait(2)
-            adapter.status_rows = {sid: "idle"}
-            adapter.status_at = rc.time.monotonic()
-        with mock.patch.object(adapter, "conversation_statuses", side_effect=refresh):
-            try:
-                self.assertEqual(adapter.cached_statuses(), {sid: "active"})
-                self.assertTrue(entered.wait(1))
-                self.assertEqual(adapter.cached_statuses(), {sid: "active"})
-            finally:
-                release.set()
-                wait_for(lambda: not adapter.status_refresh_requested.is_set())
-        self.assertEqual(adapter.cached_statuses(), {sid: "idle"})
+        with mock.patch.object(adapter, "conversation_statuses") as probe:
+            self.assertEqual(adapter.cached_statuses(), {sid: "active"})
+            probe.assert_not_called()
 
     def test_fake_binary_active_idle_and_invalid_format(self):
         fixture = accounts.MultiAccountTest()
