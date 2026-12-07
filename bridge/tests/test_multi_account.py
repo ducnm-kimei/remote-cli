@@ -208,7 +208,7 @@ class MultiAccountTest(unittest.TestCase):
             return original_open(target, *args, **kwargs)
         with mock.patch.object(Path, "open", record_open):
             self.assertEqual(self.bridge.sessions("claude")[0]["title"], "Changed fixture title")
-        self.assertEqual(reads, [path])
+        self.assertEqual(reads, [path, path])  # Metadata window and one recovery scan per signature.
         self.assertEqual(self.bridge.session(sid)["id"], first["id"])
         self.assertEqual(len(self.bridge.messages(sid, 100, None)), 1)
         self.bridge.prompt(sid, {"id": "old-link", "text": "pong"})

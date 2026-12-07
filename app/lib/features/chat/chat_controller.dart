@@ -488,6 +488,8 @@ class ChatController extends Notifier<ChatState> {
               if (_current(generation)) {
                 state = state.copyWith(
                   resumeBlocked: session.needsRecovery,
+                  clearSessionError:
+                      state.resumeBlocked && !session.needsRecovery,
                   liveOnTerminal: session.liveOnTerminal ?? false,
                   liveKind: session.liveKind,
                   clearLiveKind: session.liveKind == null,

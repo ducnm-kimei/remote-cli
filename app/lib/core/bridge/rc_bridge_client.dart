@@ -91,6 +91,25 @@ class RcBridgeClient {
     _events._controller.add(event);
   }
 
+  void reportRecoveryRequired(String backend, String sessionId) {
+    if (_events._closed || _events._controller.isClosed) return;
+    final at = DateTime.now().toUtc();
+    _events._controller.add(
+      BridgeEvent.fromJson({
+        'id': 'recovery-${at.microsecondsSinceEpoch}-$backend',
+        'type': 'session.error',
+        'backend': backend,
+        'sessionId': sessionId,
+        'at': at.toIso8601String(),
+        'data': {
+          'code': 'claude_resume_incomplete',
+          'message':
+              'Lượt chờ quyền bị gián đoạn. Hãy gửi lại hoặc tiếp tục phiên.',
+        },
+      }),
+    );
+  }
+
   Future<BridgeInfo> info({bool checkAuth = false}) async {
     final json = bridgeObject(
       await request('GET', '/info', query: {'auth': '$checkAuth'}),

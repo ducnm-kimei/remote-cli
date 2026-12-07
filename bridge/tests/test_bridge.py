@@ -268,12 +268,10 @@ class BridgeTest(unittest.TestCase):
         sid = self.create()
         path = self.orphan_transcript(sid)
         original = path.read_bytes()
-        status, body = self.prompt(sid)
-        self.assertEqual(status, 409)
-        self.assertEqual(body["error"]["code"], "claude_resume_incomplete")
         self.assertTrue(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
         self.assertEqual(len(self.request("GET", "/sessions/" + sid + "/messages")[1]), 2)
-        self.assertEqual(self.request("POST", "/sessions/" + sid + "/recover")[0], 200)
+        with self.bridge.lock:
+            self.assertNotIn("needsRecovery", self.stored_session(sid))
         (self.work / "capture-recovery").touch()
         self.assertEqual(self.prompt(sid, "next", "recovered-prompt")[0], 202)
         self.idle(sid)
@@ -282,6 +280,12 @@ class BridgeTest(unittest.TestCase):
         self.assertNotEqual(received["session_id"], sid)
         self.assertIn("Continue my work", received["message"]["content"])
         self.assertNotIn("private-placeholder", received["message"]["content"])
+        self.assertIsInstance(received["message"]["content"], str)
+        self.assertNotIn("tool_use", received["message"]["content"])
+        native_id = self.stored_session(sid)["nativeId"]
+        self.assertTrue(self.prompt(sid, "next", "recovered-prompt")[1]["duplicate"])
+        self.assertEqual(self.stored_session(sid)["nativeId"], native_id)
+        self.assertEqual((self.work / "prompts.count").read_text().splitlines(), ["1"])
         self.assertEqual(path.read_bytes(), original)
         self.restart_bridge()
         self.assertEqual(len(self.request("GET", "/sessions/" + sid + "/messages")[1]), 4)
@@ -297,15 +301,169 @@ class BridgeTest(unittest.TestCase):
         sid = self.create()
         self.orphan_transcript(sid)
         # Bypass preflight to exercise a CLI version that detects the error later.
-        with mock.patch.object(self.bridge.files, "orphaned_tools", return_value=set()):
+        with mock.patch.object(self.bridge.files, "orphaned_tools", side_effect=[set(), set(), {"orphan-1"}]):
             self.assertEqual(self.prompt(sid, "next", "retry-orphan")[0], 202)
             self.idle(sid)
         self.assertEqual(self.bridge.runtimes[sid].status, "error")
         self.assertTrue(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
-        self.assertEqual(self.request("POST", "/sessions/" + sid + "/recover")[0], 200)
         self.assertFalse(self.prompt(sid, "next", "retry-orphan")[1]["duplicate"])
         self.idle(sid)
         self.assertEqual(self.bridge.runtimes[sid].status, "idle")
+        self.assertTrue(self.prompt(sid, "next", "retry-orphan")[1]["duplicate"])
+
+    def stored_session(self, sid):
+        with self.bridge.lock:
+            return json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+
+    def recovery_hint(self, sid, **values):
+        with self.bridge.lock:
+            session = self.stored_session(sid)
+            session.update(needsRecovery=True, **values)
+            self.bridge.db.execute("UPDATE sessions SET value=? WHERE id=?", (json.dumps(session), sid))
+            self.bridge.db.commit()
+
+    def resolve_orphan(self, path):
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "orphan-1", "content": "denied", "is_error": True}]}}) + "\n")
+
+    def test_clean_transcript_clears_stale_hint_for_send_get_and_list(self):
+        for operation in ("send", "get", "list"):
+            with self.subTest(operation=operation):
+                sid = self.create()
+                path = self.orphan_transcript(sid)
+                self.resolve_orphan(path)
+                self.recovery_hint(sid)
+                if operation == "send":
+                    self.assertEqual(self.prompt(sid)[0], 202)
+                    self.idle(sid)
+                elif operation == "get":
+                    self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
+                else:
+                    values = self.request("GET", "/sessions")[1]
+                    self.assertFalse(next(value for value in values if value["id"] == sid)["needsRecovery"])
+                self.assertFalse(self.stored_session(sid)["needsRecovery"])
+                self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
+                self.assertFalse(next(value for value in self.request("GET", "/sessions")[1]
+                                      if value["id"] == sid)["needsRecovery"])
+                log = (self.state / "bridge.log").read_text()
+                self.assertIn("claude.recovery_flag_cleared session=" + sid[:8], log)
+                self.assertNotIn("session=" + sid, log)
+
+    def test_orphan_auto_recovery_preserves_live_and_busy_safety_blocks(self):
+        sid = self.create()
+        self.orphan_transcript(sid)
+        for live in ({"liveOnTerminal": True, "liveKind": "interactive"},
+                     {"liveOnTerminal": False, "liveKind": "headless"}):
+            with self.subTest(live=live), self.bridge.lock:
+                session = dict(self.bridge.session(sid), **live)
+                for confirmed, code in ((False, "session_active"), (True, "claude_resume_incomplete")):
+                    with self.assertRaises(rc.ApiError) as error:
+                        self.bridge._prompt(session, {"confirmActive": confirmed}, "blocked", "next", None, [])
+                    self.assertEqual((error.exception.status, error.exception.code), (409, code))
+                self.assertEqual(self.stored_session(sid)["nativeId"], sid)
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM prompts").fetchone()[0], 0)
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.idle(sid)
+        self.assertEqual(self.prompt(sid, "wait")[0], 202)
+        wait_for(lambda: len((self.work / "prompts.count").read_text().splitlines()) == 2)
+        self.assertEqual(self.prompt(sid)[1]["error"]["code"], "session_busy")
+
+    def test_manual_recovery_remains_available_to_older_clients(self):
+        sid = self.create()
+        self.orphan_transcript(sid)
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/recover")[0], 200)
+        self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.idle(sid)
+
+    def test_tool_in_flight_never_persists_a_derived_recovery_flag(self):
+        sid = self.create()
+        self.assertEqual(self.prompt(sid, "wait")[0], 202)
+        wait_for(lambda: (self.work / "prompts.count").exists())
+        path = self.orphan_transcript(sid)
+        self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
+        self.assertFalse(next(value for value in self.request("GET", "/sessions")[1]
+                              if value["id"] == sid)["needsRecovery"])
+        self.assertFalse(self.stored_session(sid).get("needsRecovery", False))
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/recover")[1]["error"]["code"], "session_busy")
+        self.resolve_orphan(path)
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/interrupt")[0], 200)
+        self.assertFalse(self.bridge.session(sid)["needsRecovery"])
+        self.assertNotIn("recoveryHistory", self.stored_session(sid))
+
+    def test_only_pairing_api_error_with_remaining_orphan_sets_hint(self):
+        rows = [
+            {"type": "result", "is_error": True, "errors": ["400: tool_use ids were found without tool_result blocks"]},
+            {"type": "assistant", "isApiErrorMessage": True, "message": {"content": [
+                {"type": "text", "text": "unexpected `tool_use_id` found in `tool_result` blocks"}]}},
+            {"type": "stream_event", "event": {"type": "error", "error": {
+                "message": "tool_use ids were found without tool_result blocks"}}},
+            {"type": "error", "message": "Network failed while reading tool_use and tool_result counters"},
+            {"type": "error", "message": "Network failed", "input": {
+                "text": "tool_use ids were found without tool_result blocks"}},
+        ]
+        for orphan in (False, True):
+            for index, row in enumerate(rows):
+                with self.subTest(orphan=orphan, row=index):
+                    sid = self.create()
+                    path = self.orphan_transcript(sid)
+                    if not orphan:
+                        self.resolve_orphan(path)
+                    runtime = rc.ClaudeProcess.__new__(rc.ClaudeProcess)
+                    runtime.bridge, runtime.sid, runtime.status = self.bridge, sid, "busy"
+                    runtime.reusable = True
+                    with self.bridge.lock, mock.patch.object(runtime, "finish"):
+                        runtime.consume(row)
+                    expected = orphan and index < 3
+                    self.assertEqual(self.stored_session(sid).get("needsRecovery", False), expected)
+                    self.assertEqual(runtime.reusable, not expected)
+                    self.assertEqual(runtime.status, "error")
+                    self.assertEqual(self.bridge.session(sid)["needsRecovery"], orphan)
+
+    def test_startup_clears_only_clean_inactive_hints(self):
+        clean, missing, orphan, busy, live = [self.create() for _ in range(5)]
+        for sid in (clean, orphan, busy, live):
+            path = self.orphan_transcript(sid)
+            if sid != orphan:
+                self.resolve_orphan(path)
+        for sid in (clean, missing, orphan, busy, live):
+            self.recovery_hint(sid)
+        self.recovery_hint(busy, status="busy", state="running")
+        processes = {987654: {"ppid": 1, "started": int(time.time()), "backend": "claude",
+                              "nativeId": live, "headless": True}}
+        with mock.patch.object(rc, "process_snapshot", return_value=processes):
+            self.restart_bridge()
+        for sid in (clean, missing):
+            self.assertFalse(self.stored_session(sid)["needsRecovery"])
+        for sid in (orphan, busy, live):
+            self.assertTrue(self.stored_session(sid)["needsRecovery"])
+        log = (self.state / "bridge.log").read_text()
+        self.assertIn("sessions.recovery_flags_cleared count=2", log)
+        self.assertNotIn("private-placeholder", log)
+
+    def test_recovery_cache_reuses_signature_for_get_list_and_send_and_invalidates(self):
+        sid = self.create()
+        path = self.orphan_transcript(sid)
+        self.bridge.refresh_snapshot()
+        self.assertTrue(self.bridge.session(sid)["needsRecovery"])
+        with mock.patch.object(rc, "json_rows", side_effect=AssertionError("Unchanged transcript reread")):
+            self.assertTrue(self.bridge.session(sid)["needsRecovery"])
+            self.assertTrue(next(value for value in self.bridge.sessions() if value["id"] == sid)["needsRecovery"])
+        original = path.stat()
+        self.resolve_orphan(path)
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertFalse(self.bridge.session(sid)["needsRecovery"])
+        with mock.patch.object(rc, "json_rows", side_effect=AssertionError("Unchanged transcript reread")):
+            self.assertEqual(self.prompt(sid)[0], 202)
+            self.idle(sid)
+        self.bridge.files.orphan_cache.clear()
+        with mock.patch.object(rc, "json_rows", side_effect=AssertionError("Durable cache missed")):
+            self.assertFalse(self.bridge.files.orphaned_tools(path))
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns + 1000000))
+        with mock.patch.object(rc, "json_rows", wraps=rc.json_rows) as scan:
+            self.assertFalse(self.bridge.files.orphaned_tools(path))
+            self.assertEqual(scan.call_count, 1)
 
     def test_log_is_private_and_never_contains_prompt_or_password(self):
         sid = self.create()

@@ -85,6 +85,8 @@ class FakeBridge {
   int infoFailures = 0;
   bool authRequired = false;
   bool needsRecovery = false;
+  bool autoRecover = false;
+  bool reportsRecovery = true;
   int permissionStatus = 200;
   int replyStatus = 200;
   Completer<void>? eventsGate;
@@ -99,7 +101,7 @@ class FakeBridge {
     'updatedAt': '2026-12-05T10:01:50Z',
     'status': status,
     'model': 'haiku',
-    'needsRecovery': needsRecovery,
+    if (reportsRecovery) 'needsRecovery': needsRecovery,
   };
   Map<String, dynamic> get info => {
     'version': '1.0.0',
@@ -194,6 +196,24 @@ class FakeBridge {
         );
         await request.response.close();
         return;
+      }
+      if (needsRecovery) {
+        if (!autoRecover) {
+          request.response.statusCode = 409;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'error': {
+                'code': 'claude_resume_incomplete',
+                'message': 'Lượt chờ quyền bị gián đoạn.',
+              },
+            }),
+          );
+          await request.response.close();
+          return;
+        }
+        needsRecovery = false;
+        await emit('session.updated', session);
       }
       final duplicate = !accepted.add(body['id'] as String);
       if (!duplicate) executions++;

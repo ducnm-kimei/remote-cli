@@ -1369,6 +1369,7 @@ class ClaudeFiles:
             path = Path(name)
             try:
                 session = self.metadata(path, info)
+                self.paths[path.stem] = path
                 if not session["directory"] or (directory and directory != session["directory"]):
                     continue
                 session["status"] = "active" if time.time() - info.st_mtime < 120 else "idle"
@@ -1441,13 +1442,23 @@ class ClaudeFiles:
 
     def orphaned_tools(self, path):
         # Inspect IDs only. Tool arguments must never enter diagnostics.
-        signature = (path.stat().st_mtime_ns, path.stat().st_size)
+        info = path.stat()
+        signature = (info.st_mtime_ns, info.st_size)
         cached = getattr(self, "orphan_cache", {}).get(path)
         if cached and cached[0] == signature:
             return cached[1]
+        if self.db:
+            row = self.db.execute("SELECT value FROM claude_recovery WHERE path=? AND mtime=? AND size=?",
+                                  (str(path), *signature)).fetchone()
+            if row:
+                orphaned = set(json.loads(row[0]))
+                if not hasattr(self, "orphan_cache"):
+                    self.orphan_cache = {}
+                self.orphan_cache[path] = (signature, orphaned)
+                return orphaned
         resolved, orphaned = set(), set()
         for row in json_rows(path, reverse=True):
-            if row.get("isSidechain"):
+            if row.get("isSidechain") or row.get("parent_tool_use_id"):
                 continue
             for part in content_of(row):
                 if part.get("type") == "tool_result":
@@ -1458,6 +1469,10 @@ class ClaudeFiles:
         if not hasattr(self, "orphan_cache"):
             self.orphan_cache = {}
         self.orphan_cache[path] = (signature, orphaned)
+        if self.db:
+            self.db.execute("INSERT OR REPLACE INTO claude_recovery VALUES (?,?,?,?)",
+                            (str(path), *signature, encode(sorted(orphaned))))
+            self.db.commit()
         return orphaned
 
 
@@ -2219,6 +2234,8 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS claude_metadata (path TEXT PRIMARY KEY, mtime INTEGER,
                     size INTEGER, directory TEXT, value TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS claude_metadata_directory ON claude_metadata(directory);
+                CREATE TABLE IF NOT EXISTS claude_recovery (path TEXT PRIMARY KEY, mtime INTEGER,
+                    size INTEGER, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
             """)
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(session_flags)")}
@@ -2288,6 +2305,7 @@ class Bridge:
         self.always = set()
         self.idle_seconds, self.permission_seconds = idle_seconds, permission_seconds
         self.heartbeat_seconds = heartbeat_seconds
+        self.clear_recovery_flags()
         self.runtime_dir = Path(tempfile.mkdtemp(prefix="m-", dir=str(self.state)))
         self.socket_path = str(self.runtime_dir / "s")
         self.mcp = PermissionServer(self.socket_path, self)
@@ -2836,6 +2854,70 @@ class Bridge:
             self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
 
+    def recovery_protected(self, session):
+        sid = session["id"]
+        runtime = self.runtimes.get(sid)
+        return bool(session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
+                    session.get("status") == "busy" or sid in self.process_live or
+                    session.get("nativeId", sid.split(":")[-1]) in
+                    self.signal_snapshots.get(self.account_for(session), (False, {}, {}))[1] or
+                    runtime and (runtime.status == "busy" or runtime.stopping or not runtime.turn_done.is_set()) or
+                    any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+
+    def recovery_tools(self, session):
+        files = self.file_accounts[self.account_for(session)]
+        native_id = session.get("nativeId", session["id"].split(":")[-1])
+        path = files.paths.get(native_id)
+        if path is None:
+            native = files.find(native_id)
+            path = native[1] if native else None
+        return files.orphaned_tools(path) if path else set()
+
+    def clear_recovery_flag(self, sid):
+        # Update only the durable hint, never persist a transient transcript scan.
+        row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not row:
+            return False
+        stored = json.loads(row[0])
+        if not stored.get("needsRecovery"):
+            return False
+        stored["needsRecovery"] = False
+        self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(stored), sid))
+        self.db.commit()
+        self.log.info("claude.recovery_flag_cleared session=%s", sid.split(":")[-1][:8])
+        return True
+
+    def refresh_recovery(self, session):
+        if session.get("backend") != "claude":
+            return
+        if self.recovery_protected(session):
+            session["needsRecovery"] = False
+            return
+        session["needsRecovery"] = bool(self.recovery_tools(session))
+        if not session["needsRecovery"]:
+            self.clear_recovery_flag(session["id"])
+
+    def clear_recovery_flags(self):
+        cleared = 0
+        with self.lock:
+            rows = self.db.execute("SELECT id,value FROM sessions").fetchall()
+        for sid, raw in rows:
+            stored = json.loads(raw)
+            if stored.get("backend") != "claude" or not stored.get("needsRecovery"):
+                continue
+            try:
+                if (stored.get("status") in ("busy", "active") or
+                        stored.get("state") in ("running", "waiting")):
+                    continue
+                self.inspect_session(sid, force=True)
+                with self.lock:
+                    session = self.classify_session(dict(stored), app_owned=True)
+                    if not self.recovery_protected(session) and not self.recovery_tools(session):
+                        cleared += self.clear_recovery_flag(sid)
+            except (OSError, ApiError):
+                continue  # A missing account/unreadable transcript is not proof of safety.
+        self.log.info("sessions.recovery_flags_cleared count=%d", cleared)
+
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False):
         if backend not in (None, "claude", "antigravity", "opencode"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
@@ -2931,6 +3013,7 @@ class Bridge:
                     sessions[sid]["status"] = runtime.status
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids)
+                self.refresh_recovery(value)
             result = []
             for sid, value in sessions.items():
                 self.apply_flags(value)
@@ -3003,19 +3086,14 @@ class Bridge:
             session["status"] = self.runtimes[sid].status
         elif stored and session["backend"] == "claude" and session["nativeId"] not in self.terminal_ids:
             session["status"] = "idle"
-        live = (sid in self.process_live or session["backend"] == "claude" and session["nativeId"] in
-                self.signal_snapshots.get(self.account_for(session), (False, {}, {}))[1])
-        if live:
-            session["needsRecovery"] = False
-        if check_recovery and session["backend"] == "claude" and session["status"] != "busy" and not live:
-            native = self.native_session(sid, self.account_for(session))
-            session["needsRecovery"] = bool(session.get("needsRecovery") or
-                (native and self.file_accounts[self.account_for(session)].orphaned_tools(native[1])))
         legacy_id = sid.split(":")[-1] if aid == self.default_account else sid
         app_owned = stored is not None or self.db.execute(
             "SELECT 1 FROM prompts WHERE session IN (?,?) LIMIT 1", (sid, legacy_id)).fetchone() is not None
         waiting = any(value["request"]["sessionId"] == sid for value in self.pending.values())
-        return self.apply_flags(self.classify_session(session, app_owned, waiting))
+        self.classify_session(session, app_owned, waiting)
+        if check_recovery:
+            self.refresh_recovery(session)
+        return self.apply_flags(session)
 
     def archive(self, sid, body):
         if type(body.get("archived")) is not bool:
@@ -3369,6 +3447,7 @@ class Bridge:
 
     def recover(self, sid):
         sid = self.session_id(sid)
+        self.inspect_session(sid, force=True)
         with self.lock:
             session = self.session(sid)
             if session["backend"] != "claude":
@@ -3376,26 +3455,32 @@ class Bridge:
             runtime = self.runtimes.get(sid)
             if runtime and runtime.status == "busy":
                 raise ApiError(409, "session_busy", "Hãy dừng lượt đang chạy trước khi tiếp tục phiên.")
-            if runtime:
-                runtime.stopping = True
-                self.runtimes.pop(sid)
-            history = self.messages(sid, 100, None)
-            # Replay text as quoted context, never replay tool calls or their inputs.
-            context = []
-            for message in history:
-                text = "\n".join(part.get("text", "") for part in message["parts"] if part["type"] == "text")
-                if text:
-                    context.append(message["role"] + ": " + text)
-            session["recoveryContext"] = ("Previous conversation (reference only; the interrupted tool was denied):\n"
-                                          + "\n\n".join(context))[-48000:]
-            session["recoveryHistory"] = list(dict.fromkeys(session.get("recoveryHistory", []) + [session["nativeId"]]))
-            session.update(nativeId=str(uuid.uuid4()), status="idle", updatedAt=now(), needsRecovery=False)
-            self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
-            self.db.commit()
-            self.bus.emit("session.status", sid, {"status": "idle"})
-        if runtime:
-            runtime.stop()
+            self._recover(session)
         return {"ok": True}
+
+    def _recover(self, session):
+        # Shared by explicit recovery and send, under the same idempotency lock.
+        sid = session["id"]
+        if self.recovery_protected(session):
+            raise ApiError(409, "claude_resume_incomplete",
+                           "Phiên vẫn đang chạy hoặc chờ quyền. Hãy dừng lượt hiện tại trước khi tiếp tục phiên.")
+        history = self.messages(sid, 100, None)
+        context = []
+        for message in history:
+            text = "\n".join(part.get("text", "") for part in message["parts"] if part["type"] == "text")
+            if text:
+                context.append(message["role"] + ": " + text)
+        runtime = self.runtimes.pop(sid, None)
+        if runtime:
+            runtime.stopping = True
+            runtime.stop()
+        session["recoveryContext"] = ("Previous conversation (reference only; the interrupted tool was denied):\n"
+                                      + "\n\n".join(context))[-48000:]
+        session["recoveryHistory"] = list(dict.fromkeys(session.get("recoveryHistory", []) + [session["nativeId"]]))
+        session.update(nativeId=str(uuid.uuid4()), status="idle", state="idle", updatedAt=now(), needsRecovery=False)
+        self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
+        self.db.commit()
+        self.bus.emit("session.status", sid, {"status": "idle"})
 
     def prompt(self, sid, body):
         sid = self.session_id(sid)
@@ -3456,6 +3541,16 @@ class Bridge:
             if self.agy.login_status() is False:
                 raise ApiError(401, "auth_required", auth_message("antigravity"))
         requested_model = model or session.get("model")
+        if backend == "claude":
+            # A live runtime can also have an interrupted transcript. Inspect it
+            # before reuse, but never rotate a conversation owned by another CLI.
+            orphaned = self.recovery_tools(session)
+            if orphaned:
+                self._recover(session)
+                runtime = None
+            else:
+                session["needsRecovery"] = False
+                self.clear_recovery_flag(sid)
         if runtime and (runtime.process is None or runtime.process.poll() is not None or
                         runtime.model != requested_model or not getattr(runtime, "reusable", True) or
                         getattr(runtime, "auth_signature", None) !=
@@ -3466,10 +3561,6 @@ class Bridge:
         if runtime is None:
             if backend == "claude":
                 native = self.native_session(sid, self.account_for(session))
-                files = self.file_accounts[self.account_for(session)]
-                if session.get("needsRecovery") or (native and files.orphaned_tools(native[1])):
-                    raise ApiError(409, "claude_resume_incomplete",
-                                   "Lượt chờ quyền bị gián đoạn. Chọn Tiếp tục phiên (bỏ lượt chờ quyền).")
                 runtime = ClaudeProcess(self, session, requested_model, native is not None)
             else:
                 self.agy.prepare(session)
@@ -3684,6 +3775,27 @@ class Bridge:
             self.log.removeHandler(handler)
 
 
+def claude_tool_pairing_error(row):
+    # Match API diagnostics only, not serialized tool arguments or arbitrary
+    # frames which happen to mention both protocol field names.
+    def messages(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                yield from messages(item)
+        elif isinstance(value, dict):
+            if value.get("type") in ("tool_use", "tool_result", "thinking"):
+                return
+            for key in ("error", "errors", "message", "content", "text", "result"):
+                yield from messages(value.get(key))
+    values = list(messages(row)) + list(messages(row.get("event", {}).get("error")))
+    pattern = (r"\btool_use\b[`'\"]?\s+ids?\b[^\n]{0,200}\bwithout\b[^\n]{0,100}\btool_result\b|"
+               r"\btool_use\b[^\n]{0,100}(?:must be followed by|did not have)[^\n]{0,100}\btool_result\b|"
+               r"\bunexpected\s+[`'\"]?tool_use_id\b")
+    return any(re.search(pattern, value, re.I) for value in values)
+
+
 class ClaudeProcess:
     backend = "claude"
 
@@ -3763,20 +3875,22 @@ class ClaudeProcess:
         error_frame = (kind == "error" or row.get("error") or row.get("is_error") or row.get("isApiErrorMessage") or
                        str(row.get("subtype", "")).startswith("error") or
                        (kind == "stream_event" and row.get("event", {}).get("type") == "error"))
-        if error_frame and re.search(r"tool_use.*tool_result|tool_result.*tool_use", encode(row), re.I | re.S):
-            session = self.bridge.session(self.sid)
-            session["needsRecovery"] = True
-            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (self.sid, encode(session)))
-            self.bridge.db.commit()
-            self.reusable = False
-            self.fail("claude_resume_incomplete", "Lượt chờ quyền bị gián đoạn. Chọn Tiếp tục phiên (bỏ lượt chờ quyền).")
-            return
+        if error_frame and claude_tool_pairing_error(row):
+            session = self.bridge.session(self.sid, check_recovery=False)
+            if self.bridge.recovery_tools(session):
+                stored = self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (self.sid,)).fetchone()
+                value = json.loads(stored[0]) if stored else session
+                value["needsRecovery"] = True
+                self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (self.sid, encode(value)))
+                self.bridge.db.commit()
+                self.fail("claude_resume_incomplete", "Lượt chờ quyền bị gián đoạn. Chọn Gửi lại hoặc Tiếp tục phiên (bỏ lượt chờ quyền).")
+                return
         if error_frame and auth_required(row, self.backend):
             self.reject_auth()
             return
         if self.status != "busy":
             return
-        if row.get("isApiErrorMessage"):
+        if error_frame:
             self.fail("claude_error", "Claude Code không hoàn thành lượt chạy.")
             return
         if kind == "stream_event":

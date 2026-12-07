@@ -445,6 +445,9 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));
       }
+      if (error.status == 409 && error.code == 'claude_resume_incomplete') {
+        bridge.reportRecoveryRequired(backend.name, local(sessionId));
+      }
       if (error.code == 'invalid_attachment' ||
           error.code == 'image_input_unsupported') {
         throw BridgePromptException(
@@ -736,5 +739,6 @@ class AccountSession extends OpencodeSession {
               ? source.parentSessionId
               : backendSessionId(backend, source.parentSessionId!)),
     'waitingFor': source.waitingFor,
+    'needsRecovery': source.needsRecovery,
   };
 }

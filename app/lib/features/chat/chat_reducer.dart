@@ -135,6 +135,14 @@ ChatState apply(ChatState state, OpencodeEvent event) {
         clearStatusMessage: status['message'] == null,
         clearSessionError: true,
         authRequired: status['type'] == 'busy' ? false : null,
+        resumeBlocked: status['type'] == 'busy' ? false : null,
+      );
+    case 'session.updated':
+      final needsRecovery = jsonObject(properties['info'])['needsRecovery'];
+      if (needsRecovery is! bool) return state;
+      return state.copyWith(
+        resumeBlocked: needsRecovery,
+        clearSessionError: state.resumeBlocked && !needsRecovery,
       );
     case 'session.idle':
       return state.copyWith(status: 'idle', clearStatusMessage: true);
