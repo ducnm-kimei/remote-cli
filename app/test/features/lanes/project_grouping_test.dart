@@ -160,41 +160,42 @@ void main() {
     }
   });
 
-  test(
-    'project order uses attention then latest activity across the whole group',
-    () {
-      Lane lane(
-        String id,
-        String directory,
-        int minute, {
-        LaneStatus status = LaneStatus.idle,
-        int questions = 0,
-      }) => Lane(
+  test('project order uses the latest response while badges retain state', () {
+    Lane lane(
+      String id,
+      String directory,
+      int minute, {
+      LaneStatus status = LaneStatus.idle,
+      int questions = 0,
+    }) => Lane(
+      id: id,
+      title: id,
+      directory: directory,
+      projectId: '',
+      updatedAt: DateTime.utc(2026, 12, 7, 1, minute),
+      lastAssistantResponse: AssistantResponse(
         id: id,
-        title: id,
-        directory: directory,
-        projectId: '',
-        updatedAt: DateTime.utc(2026, 12, 7, 1, minute),
-        status: status,
-        pendingQuestion: questions,
-      );
-      final lanes = [
-        lane('old-waiting', '/old', 1, questions: 1),
-        lane('new-idle', '/new', 30),
-        lane('busy', '/busy', 2, status: LaneStatus.busy),
-        lane('recent', '/busy', 40),
-      ];
-      final groups = LaneState(lanes: {for (final lane in lanes) lane.id: lane})
-          .groups;
-      expect(groups.map((group) => group.project.worktree), [
-        '/old',
-        '/busy',
-        '/new',
-      ]);
-      expect(groups.first.waitingCount, 1);
-      expect(groups[1].runningCount, 1);
-    },
-  );
+        at: DateTime.utc(2026, 12, 7, 1, minute),
+      ),
+      status: status,
+      pendingQuestion: questions,
+    );
+    final lanes = [
+      lane('old-waiting', '/old', 1, questions: 1),
+      lane('new-idle', '/new', 30),
+      lane('busy', '/busy', 2, status: LaneStatus.busy),
+      lane('recent', '/busy', 40),
+    ];
+    final groups = LaneState(lanes: {for (final lane in lanes) lane.id: lane})
+        .groups;
+    expect(groups.map((group) => group.project.worktree), [
+      '/busy',
+      '/new',
+      '/old',
+    ]);
+    expect(groups.last.waitingCount, 1);
+    expect(groups.first.runningCount, 1);
+  });
 
   test(
     'explicit root metadata survives snapshots, partial SSE and serialization',

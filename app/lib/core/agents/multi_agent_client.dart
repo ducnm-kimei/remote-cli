@@ -437,6 +437,8 @@ class MultiAgentClient extends OpencodeClient {
           directory: session.directory,
           title: session.title,
           updatedAt: session.updatedAt,
+          createdAt: session.createdAt,
+          lastAssistantResponse: session.lastAssistantResponse,
           archivedAt: session.archivedAt,
           parentId: session.parentId,
         );

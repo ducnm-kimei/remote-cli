@@ -166,6 +166,18 @@ class BridgeSession {
       directory = json['directory'] as String,
       createdAt = DateTime.parse(json['createdAt'] as String),
       updatedAt = DateTime.parse(json['updatedAt'] as String),
+      createdAtTrusted = json['createdAtTrusted'] == true,
+      lastAssistantResponseAt = DateTime.tryParse(
+        json['lastAssistantResponseAt'] as String? ?? '',
+      ),
+      lastAssistantResponseId = json['lastAssistantResponseId'] as String?,
+      assistantResponseIds = json['assistantResponseIds'] is List
+          ? List.unmodifiable(
+              (json['assistantResponseIds'] as List).whereType<String>().take(
+                64,
+              ),
+            )
+          : const [],
       status = BridgeSessionStatus.values.byName(json['status'] as String),
       origin = SessionOrigin.parse(json['origin']),
       state = AgentSessionState.parse(json['state']),
@@ -195,6 +207,10 @@ class BridgeSession {
   final String directory;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final bool createdAtTrusted;
+  final DateTime? lastAssistantResponseAt;
+  final String? lastAssistantResponseId;
+  final List<String> assistantResponseIds;
   final BridgeSessionStatus status;
   final SessionOrigin? origin;
   final AgentSessionState? state;
@@ -254,12 +270,20 @@ class BridgeMessage {
       role = json['role'] as String,
       pending = json['pending'] == true,
       createdAt = DateTime.parse(json['createdAt'] as String),
+      completedAt = DateTime.tryParse(json['completedAt'] as String? ?? ''),
+      turnComplete = json['turnComplete'] == true,
+      interrupted = json['interrupted'] == true,
+      finish = json['finish'] as String?,
       parts = bridgeList(json['parts'], BridgePart.fromJson);
 
   final String id;
   final String role;
   final bool pending;
   final DateTime createdAt;
+  final DateTime? completedAt;
+  final bool turnComplete;
+  final bool interrupted;
+  final String? finish;
   final List<BridgePart> parts;
 }
 

@@ -233,7 +233,10 @@ void main() {
         BridgePermissionDecision.once,
         message: 'OK',
       );
-      expect(calls, contains('GET /sessions?backend=claude'));
+      expect(
+        calls,
+        contains('GET /sessions?backend=claude&order=assistant_response'),
+      );
       expect(
         calls.any((call) => call.contains('before=cursor+%2B%2F')),
         isTrue,

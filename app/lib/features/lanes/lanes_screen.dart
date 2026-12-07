@@ -303,7 +303,8 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
             }),
         ),
     ].where((g) => g.lanes.isNotEmpty).toList();
-    final pins = groups.expand((group) => group.lanes).where(pinned).toList();
+    final pins = groups.expand((group) => group.lanes).where(pinned).toList()
+      ..sort(compareLanes);
     return RefreshIndicator(
       onRefresh: () async {
         if (_refreshing) return;

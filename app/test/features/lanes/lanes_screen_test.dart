@@ -380,7 +380,7 @@ void main() {
       ]) {
         expect(find.text(badge), findsOneWidget);
       }
-      final ids = ['question', 'permission', 'busy', 'idle'];
+      final ids = ['busy', 'idle', 'permission', 'question'];
       for (var index = 1; index < ids.length; index++) {
         expect(
           tester.getTopLeft(find.byKey(ValueKey('lane-${ids[index - 1]}'))).dy,

@@ -343,49 +343,51 @@ void main() {
     expect(state.groups.single.project.name, 'renamed');
   });
 
-  test(
-    'sorting: attention, busy, then most recently updated with stable ties',
-    () {
-      Lane lane(
-        String id,
-        int minutes, {
-        LaneStatus status = LaneStatus.idle,
-        int permission = 0,
-        int question = 0,
-      }) => Lane(
-        id: id,
-        title: id,
-        directory: '/workspace/backend',
-        projectId: 'p',
-        updatedAt: time.add(Duration(minutes: minutes)),
-        status: status,
-        pendingPermission: permission,
-        pendingQuestion: question,
-      );
-      final lanes = [
-        lane('idle-old', 0),
-        lane('busy', 1, status: LaneStatus.busy),
-        lane('permission', 2, permission: 1),
-        lane('question', 3, question: 1),
-        lane('idle-new', 10),
-        lane('error', 5, status: LaneStatus.error),
-      ];
-      final state = LaneState(
-        projects: [project],
-        lanes: {for (final lane in lanes) lane.id: lane},
-      );
-      expect(state.sortedLanes.map((lane) => lane.id), [
-        'question',
-        'permission',
-        'busy',
-        'idle-new',
-        'error',
-        'idle-old',
-      ]);
-      expect(compareLanes(lane('a', 1), lane('b', 1)), lessThan(0));
-      expect(() => state.lanes.clear(), throwsUnsupportedError);
-      expect(() => state.projects.clear(), throwsUnsupportedError);
-      expect(() => state.groups.single.lanes.clear(), throwsUnsupportedError);
-    },
-  );
+  test('sorting uses only response/creation time and stable identity ties', () {
+    Lane lane(
+      String id,
+      int minutes, {
+      LaneStatus status = LaneStatus.idle,
+      int permission = 0,
+      int question = 0,
+    }) => Lane(
+      id: id,
+      title: id,
+      directory: '/workspace/backend',
+      projectId: 'p',
+      updatedAt: time.add(Duration(minutes: minutes)),
+      createdAt: time,
+      lastAssistantResponse: AssistantResponse(
+        id: '$id-response',
+        at: time.add(Duration(minutes: minutes)),
+      ),
+      status: status,
+      pendingPermission: permission,
+      pendingQuestion: question,
+    );
+    final lanes = [
+      lane('idle-old', 0),
+      lane('busy', 1, status: LaneStatus.busy),
+      lane('permission', 2, permission: 1),
+      lane('question', 3, question: 1),
+      lane('idle-new', 10),
+      lane('error', 5, status: LaneStatus.error),
+    ];
+    final state = LaneState(
+      projects: [project],
+      lanes: {for (final lane in lanes) lane.id: lane},
+    );
+    expect(state.sortedLanes.map((lane) => lane.id), [
+      'idle-new',
+      'error',
+      'question',
+      'permission',
+      'busy',
+      'idle-old',
+    ]);
+    expect(compareLanes(lane('a', 1), lane('b', 1)), lessThan(0));
+    expect(() => state.lanes.clear(), throwsUnsupportedError);
+    expect(() => state.projects.clear(), throwsUnsupportedError);
+    expect(() => state.groups.single.lanes.clear(), throwsUnsupportedError);
+  });
 }

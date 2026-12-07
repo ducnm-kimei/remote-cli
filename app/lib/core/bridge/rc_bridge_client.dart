@@ -262,6 +262,7 @@ class RcBridgeClient {
         'before': ?before,
         'directory': ?directory,
         'account': ?account,
+        if (backend != 'opencode') 'order': 'assistant_response',
         if (archived) 'archived': '1',
         if (refresh) 'refresh': '1',
       },

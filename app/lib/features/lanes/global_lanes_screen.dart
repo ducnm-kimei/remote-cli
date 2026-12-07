@@ -215,16 +215,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     int compare(_SessionEntry a, _SessionEntry b) {
       final pinned = (b.flags.pinned ? 1 : 0).compareTo(a.flags.pinned ? 1 : 0);
       if (pinned != 0) return pinned;
-      final recent = b.lane.updatedAt.compareTo(a.lane.updatedAt);
-      if (recent != 0) return recent;
-      final attention = (b.lane.needsAttention ? 1 : 0).compareTo(
-        a.lane.needsAttention ? 1 : 0,
-      );
-      if (attention != 0) return attention;
-      final busy = (b.lane.status == LaneStatus.busy ? 1 : 0).compareTo(
-        a.lane.status == LaneStatus.busy ? 1 : 0,
-      );
-      if (busy != 0) return busy;
+      final response = compareLanes(a.lane, b.lane);
+      if (response != 0) return response;
       return '${a.server.profile.id}/${a.lane.key}'.compareTo(
         '${b.server.profile.id}/${b.lane.key}',
       );
@@ -791,8 +783,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         );
         return order != 0
             ? order
-            : projectGroupStorageKey(a.key)
-                  .compareTo(projectGroupStorageKey(b.key));
+            : a.key.directory != b.key.directory
+            ? a.key.directory.compareTo(b.key.directory)
+            : a.key.serverId.compareTo(b.key.serverId);
       });
     return [
       for (final group in groups)

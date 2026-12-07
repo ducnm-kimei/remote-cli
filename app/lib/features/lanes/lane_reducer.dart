@@ -5,6 +5,7 @@ import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/chat_models.dart';
 import '../progress/progress_state.dart';
 import 'lane_state.dart';
+import 'assistant_response.dart';
 
 DateTime _latest(DateTime a, DateTime? b) => b != null && b.isAfter(a) ? b : a;
 
@@ -156,6 +157,11 @@ LaneState laneSnapshot({
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         old?.updatedAt,
       ),
+      createdAt: old?.createdAt ?? session.createdAt,
+      lastAssistantResponse:
+          old?.lastAssistantResponse?.advance(session.lastAssistantResponse) ??
+          session.lastAssistantResponse,
+      responseEvidence: old?.responseEvidence ?? const {},
       status: statuses[session.id]?.type == 'error'
           ? LaneStatus.error
           : busy
@@ -331,6 +337,11 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         old?.updatedAt ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         session.updatedAt ?? event.receivedAt,
       ),
+      createdAt: old?.createdAt ?? session.createdAt,
+      lastAssistantResponse:
+          old?.lastAssistantResponse?.advance(session.lastAssistantResponse) ??
+          session.lastAssistantResponse,
+      responseEvidence: old?.responseEvidence ?? const {},
       pendingPermission: state.permissions.values
           .where((sessionId) => sessionId == id)
           .length,
@@ -440,6 +451,16 @@ LaneState apply(LaneState state, OpencodeEvent event) {
     );
   }
   if (old == null) return state;
+  if (event.type == 'session.response') {
+    return state.copyWith(
+      lanes: {
+        ...state.lanes,
+        id: old.copyWith(
+          lastAssistantResponse: AssistantResponse.fromJson(properties),
+        ),
+      },
+    );
+  }
   Lane? lane;
   switch (event.type) {
     case 'todo.updated':
@@ -535,7 +556,31 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       ),
     );
   }
+  if (lane == null &&
+      (event.type == 'message.updated' ||
+          event.type == 'message.part.updated')) {
+    lane = old;
+  }
   if (lane == null) return state;
+  if (event.type == 'message.updated' || event.type == 'message.part.updated') {
+    final messageId = event.type == 'message.updated'
+        ? jsonString(jsonObject(properties['info'])['id'])
+        : jsonString(jsonObject(properties['part'])['messageID']);
+    if (messageId != null) {
+      final evidence =
+          (lane.responseEvidence[messageId] ?? const ResponseEvidence()).update(
+            event,
+          );
+      final pending = {...lane.responseEvidence, messageId: evidence};
+      while (pending.length > 8) {
+        pending.remove(pending.keys.first);
+      }
+      lane = lane.copyWith(
+        responseEvidence: Map.unmodifiable(pending),
+        lastAssistantResponse: evidence.response,
+      );
+    }
+  }
   // Message updates affect activity time only, never the lane's title or status.
   if (event.type != 'message.updated') {
     lane = lane.copyWith(updatedAt: _latest(lane.updatedAt, event.receivedAt));
