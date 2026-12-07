@@ -296,7 +296,8 @@ class MultiAccountTest(unittest.TestCase):
             self.assertEqual(len(page), 800)
             self.assertIsNotNone(cursor)
         self.assertLess(max(timings), 15)  # Hang guard; opens and metadata rows enforce the budget.
-        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
         self.stop_bridge()
         self.open_bridge()
         def no_transcript_read(path, *args, **kwargs):
@@ -308,7 +309,8 @@ class MultiAccountTest(unittest.TestCase):
             self.assertEqual(len(self.request("/sessions?backend=claude")[1]), 800)
             restarted = time.perf_counter() - started
         self.assertLess(restarted, 15)
-        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
         oldest_account = next(aid for aid, account in self.bridge.accounts.items()
                               if account["configDir"] == str(self.configs[3].resolve()))
         self.assertEqual(len(self.bridge.messages(oldest_account + ":" + str(uuid.UUID(int=10000)), 100, None)), 1)

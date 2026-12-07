@@ -391,16 +391,20 @@ class AutoArchiveTest(unittest.TestCase):
             start = time.perf_counter()
             self.scan()
             cold = time.perf_counter() - start
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 200)
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 200)
             self.assertEqual(archive.call_count, 200)
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
             archive.reset_mock()
             start = time.perf_counter()
             self.scan()
             warm = time.perf_counter() - start
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 400)
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 400)
             self.assertEqual(archive.call_count, 200)
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
         self.assertLess(max(cold, warm), 15)  # Hang guard; batch and read bounds are deterministic.
         print("10k auto archive metadata: cold=%.3fs warm=%.3fs batch=200" % (cold, warm))
 

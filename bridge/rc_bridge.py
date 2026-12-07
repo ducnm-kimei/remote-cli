@@ -4,7 +4,7 @@
 import argparse
 import base64
 import calendar
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -32,6 +32,8 @@ import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
 try:
     from zoneinfo import ZoneInfo
@@ -210,6 +212,411 @@ def timestamp_seconds(value):
 
 def latest_timestamp(*values):
     return max(values, key=timestamp_seconds)
+
+
+def session_ref(value):
+    """Backend and CLI-issued ID only; titles, directories and dates are not IDs."""
+    if isinstance(value, str) and ":" in value:
+        backend, sid = value.split(":", 1)
+        value = {"backend": backend, "id": sid}
+    if (not isinstance(value, dict) or value.get("backend") not in ("opencode", "claude", "antigravity")
+            or not isinstance(value.get("id"), str) or not re.fullmatch(r"[\w:-]{1,200}", value["id"])):
+        raise ValueError("Invalid session reference")
+    return value["backend"] + ":" + value["id"]
+
+
+def ref_json(key):
+    backend, sid = key.split(":", 1)
+    return {"backend": backend, "id": sid}
+
+
+class SessionLinks:
+    """One durable forest for every CLI, shared by bridge, hooks and job wrappers.
+
+    Each opened session has one immutable opener. A failed probe is unknown, never
+    a deletion. Closing a child starts its opener's five-minute quiet window.
+    """
+    def __init__(self, state, clock=None):
+        self.directory = Path(state) / "links"
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.clock = clock or time.time
+        self.lock = threading.RLock()
+        self.degraded = False
+        self.database = self.directory / "relations.sqlite3"
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS edges(opened TEXT PRIMARY KEY, opener TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS edge_opener ON edges(opener);
+                CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY, closed_at REAL, seen INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY, at REAL);
+                CREATE TABLE IF NOT EXISTS leases(id TEXT, pid INTEGER, started REAL, PRIMARY KEY(id,pid));
+                CREATE TABLE IF NOT EXISTS launches(opener TEXT, token TEXT PRIMARY KEY, pid INTEGER, started REAL);
+                CREATE TABLE IF NOT EXISTS protections(id TEXT PRIMARY KEY, pinned INTEGER, until REAL);
+                CREATE TABLE IF NOT EXISTS native_children(id TEXT PRIMARY KEY, path TEXT NOT NULL);
+            """)
+        os.chmod(self.database, 0o600)
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(str(self.database), timeout=10)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def add(self, opener, opened, pid=None, started=None):
+        opener, opened = session_ref(opener), session_ref(opened)
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT opener FROM edges WHERE opened=?", (opened,)).fetchone()
+            if prior and prior[0] != opener:
+                raise ValueError("A resumed session cannot change its opener")
+            ancestor, seen = opener, {opened}
+            while ancestor:
+                if ancestor in seen:
+                    raise ValueError("Cyclic session relationship")
+                seen.add(ancestor)
+                row = db.execute("SELECT opener FROM edges WHERE opened=?", (ancestor,)).fetchone()
+                ancestor = row[0] if row else None
+            if not prior:
+                db.execute("INSERT INTO edges VALUES (?,?)", (opened, opener))
+                db.execute("INSERT OR REPLACE INTO releases VALUES (?,NULL)", (opener,))
+            for key in (opener, opened):
+                db.execute("INSERT OR IGNORE INTO nodes(id) VALUES (?)", (key,))
+            if type(pid) is int and pid > 0 and isinstance(started, (float, int)) and not isinstance(started, bool):
+                db.execute("INSERT OR REPLACE INTO leases VALUES (?,?,?)", (opened, pid, started))
+
+    def import_files(self):
+        # Atomic 0600 files survive nohup, wrapper exit and a bridge restart.
+        self.degraded = False
+        for path in self.directory.glob("*.json"):
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 16384:
+                    raise ValueError()
+                value = json.loads(path.read_text())
+                if not isinstance(value, dict):
+                    raise ValueError()
+                if value.get("opened") is None:
+                    with self.connect() as db:
+                        db.execute("INSERT OR REPLACE INTO launches VALUES (?,?,?,?)", (
+                            session_ref(value["opener"]), path.stem, value["pid"], value["started"]))
+                else:
+                    self.add(value["opener"], value["opened"], value.get("pid"), value.get("started"))
+                    with self.connect() as db:
+                        db.execute("DELETE FROM launches WHERE token=?", (path.stem,))
+            except (OSError, ValueError, KeyError, TypeError):
+                self.degraded = True
+
+    def observe(self, key, closed, at=None):
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            previous = db.execute("SELECT closed_at FROM nodes WHERE id=?", (key,)).fetchone()
+            moment = (previous[0] if previous and previous[0] is not None else at or self.clock()) if closed else None
+            db.execute("INSERT OR REPLACE INTO nodes VALUES (?,?,1)", (key, moment))
+            if not closed:
+                db.execute("UPDATE releases SET at=NULL WHERE id IN (SELECT opener FROM edges WHERE opened=?)", (key,))
+
+    def parent(self, key):
+        with self.lock, self.connect() as db:
+            row = db.execute("SELECT opener FROM edges WHERE opened=?", (session_ref(key),)).fetchone()
+            return row[0] if row else None
+
+    def protect(self, key, pinned, until):
+        with self.lock, self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO protections VALUES (?,?,?)", (session_ref(key), int(pinned), until))
+
+    def held(self, key):
+        with self.lock, self.connect() as db:
+            key = session_ref(key)
+            row = db.execute("SELECT pinned,until FROM protections WHERE id=?", (key,)).fetchone()
+            leases = list(db.execute("SELECT pid,started FROM leases WHERE id=?", (key,)))
+        if row and (row[0] or (row[1] or 0) > self.clock()):
+            return True
+        for pid, started in leases:
+            actual = process_started(pid)
+            if actual is not None and int(actual) == int(started):
+                return True
+            if actual is None:
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    return True
+        return False
+
+    def check(self, key, resolve, except_opened=None):
+        self.import_files()
+        key = session_ref(key)
+        except_opened = session_ref(except_opened) if except_opened else None
+        with self.lock, self.connect() as db:
+            edges = dict(db.execute("SELECT opened,opener FROM edges"))
+            nodes = {row[0]: row[1:] for row in db.execute("SELECT id,closed_at,seen FROM nodes")}
+            leases = list(db.execute("SELECT id,pid,started FROM leases"))
+            launches = list(db.execute("SELECT opener FROM launches"))
+        children = {}
+        for child, parent in edges.items():
+            children.setdefault(parent, []).append(child)
+        if except_opened is not None and edges.get(except_opened) != key:
+            return {"blocked": True, "readyAt": None, "hasChildren": key in children}
+        if any(owner == key for (owner,) in launches):
+            return {"blocked": True, "readyAt": None, "hasChildren": True}
+        if key not in children:
+            return {"blocked": self.degraded or self.held(key), "readyAt": None, "hasChildren": False}
+        visited, latest = {key}, 0
+        blocked = self.degraded
+        todo = list(children[key])
+        if todo == [except_opened]:
+            return {"blocked": self.degraded or self.held(key), "readyAt": None, "hasChildren": True}
+        while todo:
+            if len(visited) > 256:
+                blocked = True
+                break
+            child = todo.pop()
+            # Only an explicitly named direct child can take over the source.
+            if child == except_opened and edges.get(child) == key:
+                continue
+            if child in visited:
+                blocked = True
+                continue
+            visited.add(child)
+            if any(owner == child for (owner,) in launches):
+                blocked = True
+            todo.extend(children.get(child, ()))
+            alive = False
+            for owner, pid, started in leases:
+                if owner != child:
+                    continue
+                actual = process_started(pid)
+                if actual is not None and int(actual) == int(started):
+                    alive = True
+                elif actual is None:
+                    try:
+                        os.kill(pid, 0)
+                        alive = True  # Alive but start cannot be read: fail closed.
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        alive = True
+            try:
+                closed = resolve(child, bool(nodes.get(child, (None, 0))[1]))
+            except Exception:
+                closed = None
+            if alive or self.held(child) or closed is not True:
+                blocked = True
+                if closed is False:
+                    self.observe(child, False)
+            else:
+                self.observe(child, True)
+                with self.connect() as db:
+                    latest = max(latest, db.execute("SELECT closed_at FROM nodes WHERE id=?", (child,)).fetchone()[0])
+        if except_opened is not None:
+            # A handoff preflight cannot release the ordinary archive window
+            # while the branch that takes over the source is still open.
+            return {"blocked": blocked or self.held(key), "readyAt": latest + 300 if not blocked else None,
+                    "hasChildren": True}
+        with self.lock, self.connect() as db:
+            row = db.execute("SELECT at FROM releases WHERE id=?", (key,)).fetchone()
+            released = row[0] if row else None
+            if blocked:
+                released = None
+            elif released is None:
+                released = latest or self.clock()
+            db.execute("INSERT OR REPLACE INTO releases VALUES (?,?)", (key, released))
+        return {"blocked": blocked or self.held(key), "readyAt": released + 300 if released is not None else None, "hasChildren": True}
+
+
+def opener_environment(environment):
+    # shell.env stamps the active CLI, overriding inherited Claude/OpenCode IDs.
+    backend = environment.get("RC_OWNER_BACKEND")
+    if environment.get("CLAUDE_CODE_SESSION_ID"):
+        aid = environment.get("RC_CLAUDE_ACCOUNT")
+        sid = environment["CLAUDE_CODE_SESSION_ID"]
+        value = "claude:" + (aid + ":" if aid else "") + sid
+    else:
+        value = environment.get("RC_OPENER")
+    if not value and environment.get("RC_OWNER_RECORD"):
+        path = Path(environment["RC_OWNER_RECORD"])
+        root = Path(environment.get("RC_LINK_STATE", "")) / "links"
+        if path.parent == root and re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    info = path.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 16384:
+                        break
+                    row = json.loads(path.read_text())
+                    opened = row.get("opened")
+                    if opened and opened.get("backend") == backend:
+                        return session_ref(opened)
+                except (OSError, ValueError, AttributeError):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+    return session_ref(value) if value else None
+
+
+def tracking_environment(environment, backend, sid, state, account=None):
+    env = dict(environment, RC_OWNER_BACKEND=backend, RC_OPENER=backend + ":" + sid,
+               RC_LINK_STATE=str(state))
+    env.pop("RC_OWNER_RECORD", None)
+    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    if backend != "claude":
+        env.pop("RC_CLAUDE_ACCOUNT", None)
+    elif account:
+        env["RC_CLAUDE_ACCOUNT"] = account
+    directory = Path(state) / "link-bin"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name in ("claude", "opencode", "agy"):
+        wrapper = directory / name
+        text = "#!/usr/bin/env bash\nset -euo pipefail\nexec " + shlex.quote(sys.executable) + " " + shlex.quote(
+            str(Path(__file__).resolve())) + " --track-cli " + name + ' -- "$@"\n'
+        if not wrapper.exists() or wrapper.read_text() != text:
+            private_file(wrapper, text)
+            wrapper.chmod(0o700)
+    env["PATH"] = str(directory) + os.pathsep + env.get("PATH", "")
+    env["RC_LINK_BIN"] = str(directory)
+    return env
+
+
+def track_cli(name, args):
+    """Transparent headless launch capture; no shell/config edits or title matching."""
+    backend = {"claude": "claude", "opencode": "opencode", "agy": "antigravity"}[name]
+    state = Path(os.environ.get("RC_LINK_STATE", str(Path.home() / ".local/state/remote-cli")))
+    excluded = str(state / "link-bin")
+    path = os.pathsep.join(part for part in os.environ.get("PATH", "").split(os.pathsep) if part != excluded)
+    binary = shutil.which(name, path=path)
+    if not binary:
+        return 127
+    parent = opener_environment(os.environ)
+    # Resume is not a new open, even when invoked from a different session.
+    resume_flags = ("--resume", "-r", "--continue", "-c") if name != "opencode" else ("--session", "-s", "--continue", "-c")
+    resumed = any(word.split("=", 1)[0] in resume_flags for word in args if word.startswith("-"))
+    headless = "run" in args[:1] if name == "opencode" else any(word in ("-p", "--print") for word in args)
+    if resumed:
+        native = None
+        for index, word in enumerate(args):
+            option, _, inline = word.partition("=")
+            if option in resume_flags:
+                candidate = inline or (args[index + 1] if index + 1 < len(args) else "")
+                if re.fullmatch(r"ses_[A-Za-z0-9]+" if name == "opencode" else UUID_PATTERN, candidate):
+                    native = candidate
+        sid = native
+        if sid and backend == "claude":
+            config = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
+            sid = os.environ.get("RC_CLAUDE_ACCOUNT", hashlib.sha256(config.encode()).hexdigest()[:16]) + ":" + sid
+        elif sid and backend == "antigravity":
+            sid = "agy:" + sid
+        env = tracking_environment(os.environ, backend, sid or "", state)
+        if sid:
+            ledger = SessionLinks(state)
+            previous = ledger.parent(backend + ":" + sid)
+            if previous:
+                ledger.add(previous, backend + ":" + sid, os.getpid(), process_started(os.getpid()))
+        else:
+            env.pop("RC_OPENER", None)
+        os.execve(binary, [binary] + args, env)
+    if not parent or not headless:
+        os.execve(binary, [binary] + args, dict(os.environ))
+    if parent.startswith("claude:") and parent.count(":") == 1:
+        config = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
+        parent = "claude:" + hashlib.sha256(config.encode()).hexdigest()[:16] + ":" + parent.split(":", 1)[1]
+    ledger = SessionLinks(state)
+    token = uuid.uuid4().hex
+    record_path = ledger.directory / (token + ".json")
+    pid = os.getpid()
+    started = process_started(pid)
+    record = {"opener": ref_json(parent), "opened": None, "pid": pid, "started": started,
+              "createdAt": now()}
+    private_file(record_path, encode(record))
+    native = None
+    if name == "claude":
+        for index, word in enumerate(args):
+            if word == "--session-id" and index + 1 < len(args):
+                native = args[index + 1]
+        if native is None:
+            native = str(uuid.uuid4())
+            args = ["--session-id", native] + args
+    original_json = any(word.split("=", 1)[0] in ("--format", "--output-format") for word in args)
+    if name == "opencode" and not original_json:
+        args = args[:1] + ["--format", "json"] + args[1:]
+    if name == "agy" and not original_json:
+        args = ["--output-format", "stream-json"] + args
+    def link(sid):
+        child = backend + ":" + sid
+        if backend == "antigravity":
+            child = backend + ":" + (sid if sid.startswith("agy:") else "agy:" + sid)
+        if backend == "claude":
+            aid = os.environ.get("RC_CLAUDE_ACCOUNT")
+            if not aid:
+                config = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
+                aid = hashlib.sha256(config.encode()).hexdigest()[:16]
+            child = "claude:" + aid + ":" + sid
+        record["opened"] = ref_json(child)
+        ledger.add(parent, child, pid, started)
+        job_pid = os.environ.get("RC_JOB_PID")
+        if job_pid and job_pid.isdigit():
+            ledger.add(parent, child, int(job_pid), process_started(int(job_pid)))
+        private_file(record_path, encode(record))
+        # POST/PATCH metadata is a second durable copy; it never uses parentID.
+        if backend == "opencode" and "--attach" in args:
+            try:
+                base = args[args.index("--attach") + 1]
+                request = Request(base.rstrip("/") + "/session/" + sid, method="PATCH",
+                    headers={"Content-Type": "application/json"},
+                    data=encode({"metadata": {"rcParent": ref_json(parent)}}).encode())
+                with urlopen(request, timeout=3):
+                    pass
+            except (ValueError, OSError, URLError):
+                pass  # The common ledger remains authoritative.
+        return child
+    child = link(native) if native else None
+    env = tracking_environment(os.environ, backend, child.split(":", 1)[1] if child else "", state)
+    if child is None:
+        env.pop("RC_OPENER", None)  # Only shell.env can identify an attached server's active session.
+        env["RC_OWNER_RECORD"] = str(record_path)
+    if backend == "claude":
+        env["RC_OWNER_BACKEND"] = "claude"
+    process = subprocess.Popen([binary] + args, env=env, stdout=subprocess.PIPE)
+    def forward(signum, frame):
+        if process.poll() is None:
+            process.send_signal(signum)
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    if child:
+        ledger.add(parent, child, process.pid, process_started(process.pid))
+    try:
+        for line in iter(process.stdout.readline, b""):
+            value = None
+            try:
+                value = json.loads(line)
+                sid = (value.get("sessionID") or value.get("session_id") or value.get("sessionId") or
+                       value.get("conversation_id") or value.get("conversationId"))
+                if not sid and isinstance(value.get("result"), dict):
+                    sid = value["result"].get("conversation_id")
+                if not child and sid:
+                    child = link(sid)
+                    ledger.add(parent, child, process.pid, process_started(process.pid))
+            except (ValueError, AttributeError):
+                pass
+            if original_json or name == "claude":
+                sys.stdout.buffer.write(line)
+            elif isinstance(value, dict) and value.get("type") == "text":
+                sys.stdout.write(value.get("part", {}).get("text", "") + "\n")
+            elif isinstance(value, dict) and (value.get("type") == "result" or value.get("event") == "result"):
+                result = value.get("result", "")
+                sys.stdout.write(str(result.get("response", "") if isinstance(result, dict) else result) + "\n")
+            elif isinstance(value, dict) and value.get("type") == "error":
+                sys.stderr.write(encode(value.get("error", {})) + "\n")
+            sys.stdout.flush()
+        return process.wait()
+    finally:
+        process.stdout.close()
+        # The edge/lease deliberately survives wrapper exit and bridge restart.
 
 
 def encode(value):
@@ -1289,7 +1696,15 @@ def process_snapshot():
             started = start_second(match[3], local=True)
             if started is not None:
                 rows[int(match[1])] = {"ppid": int(match[2]), "started": started,
-                                       **process_identity(match[4])}
+                                        **process_identity(match[4])}
+                identity = rows[int(match[1])]
+                if identity.get("backend"):
+                    try:
+                        words = shlex.split(match[4])
+                        flags = ("--session", "-s", "--continue", "-c") if identity["backend"] == "opencode" else ("--resume", "-r", "--continue", "-c")
+                        identity["resumed"] = any(word.split("=", 1)[0] in flags for word in words[1:])
+                    except ValueError:
+                        identity["resumed"] = True
         rows.available = bool(rows)
         return rows
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
@@ -2070,7 +2485,7 @@ class EventBus:
 
 class AgyACP:
     """ACP transport; one caller reads replies while cancel can write concurrently."""
-    def __init__(self, adapter, directory, timeout=10, interactive=False):
+    def __init__(self, adapter, directory, timeout=10, interactive=False, environment=None):
         self.adapter = adapter
         self.deadline, self.sequence = time.monotonic() + timeout, 0
         self.rows = queue.Queue(1024)
@@ -2082,7 +2497,7 @@ class AgyACP:
             command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
         command += ["acp"]
         try:
-            self.process = subprocess.Popen(command, cwd=directory, env=adapter.env,
+            self.process = subprocess.Popen(command, cwd=directory, env=environment if environment is not None else adapter.env,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=subprocess.PIPE, text=True, encoding="utf-8",
                                             bufsize=1, start_new_session=True)
@@ -2756,6 +3171,8 @@ class Bridge:
         # guards execute, cursor consumption, commit and close, including callers
         # outside HTTP. SQLite's timeout also bounds contention with other processes.
         self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), timeout=10, check_same_thread=False)
+        self.session_links = SessionLinks(self.state, self.clock)
+        self.session_links.import_files()
         os.chmod(str(self.state / "bridge.sqlite3"), 0o600)
         with self.lock:
             self.db.execute("PRAGMA busy_timeout=10000")
@@ -3528,6 +3945,8 @@ class Bridge:
 
     def refresh_snapshot(self, refresh=False, force=False):
         """Coalesce cold/manual/timer scans. Slow OS/CLI probes never hold Bridge.lock."""
+        with self.lock:
+            self.check_open()
         with self.scan_condition:
             if self.scan_running:
                 while self.scan_running and not self.closed.is_set():
@@ -3543,11 +3962,11 @@ class Bridge:
             observed_at = time.monotonic()
             processes = process_snapshot()
             with self.lock:
+                self.check_open()
                 roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
                          if runtime.process is not None}
                 links = dict((native, sid) for sid, native in self.db.execute(
                     "SELECT session,conversation FROM agy_sessions"))
-            with self.lock:
                 helper_pids = {process.pid for process in self.helper_processes}
             excluded = excluded_processes(processes, set(roots) | helper_pids)
             snapshots, registry, indexes = {}, dict(roots), {}
@@ -3603,6 +4022,8 @@ class Bridge:
             else:
                 self.db.execute("UPDATE session_flags SET archived=0,restored_at=?,restore_hold=? WHERE id=?",
                                 (at, time.time() if manual else None, sid))
+        backend = "antigravity" if sid.startswith("agy:") else "claude"
+        self.session_links.observe(self.relation_key(backend, sid), archived, self.clock())
 
     def should_restore_archive(self, flag, activity, session=None):
         # Metadata changes and late CLI output must not undo an explicit archive.
@@ -3660,6 +4081,10 @@ class Bridge:
         return {"ok": True}
 
     def archive_protected(self, session):
+        return (self.own_archive_protected(session) or self.relation_protected(session) or
+                self.session_links.held(self.relation_key(session["backend"], session["id"])))
+
+    def own_archive_protected(self, session):
         sid = session["id"]
         runtime = self.runtimes.get(sid)
         if runtime and (runtime.status == "busy" or runtime.stopping or
@@ -3674,11 +4099,143 @@ class Bridge:
         sid = session["id"]
         # A resident terminal can be idle after a successful turn. Logical
         # archive need not kill that terminal; a headless job must actually end.
+        # Metadata GETs also update viewedAt for the inactivity policy. Successful
+        # completion uses explicit app protections, so those reads cannot hold a
+        # finished leaf open or restart its quiet window on every status poll.
         return (session.get("state") != "finished" or session.get("status") != "idle" or
                 sid in self.process_live or
-                any(value.get("parentSessionId") in (sid, session["backend"] + ":" + sid)
-                    for value in self.process_live.values()) or
+                self.session_links.held(self.relation_key(session["backend"], sid)) or
+                self.relation_protected(session) or
                 any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+
+    def relation_key(self, backend, id):
+        key = session_ref({"backend": backend, "id": id})
+        if backend == "claude":
+            key = session_ref({"backend": backend, "id": self.session_id(id)})
+        return key
+
+    def relation_closed(self, key, seen=False):
+        ref = ref_json(key)
+        with self.session_links.connect() as db:
+            native = db.execute("SELECT path FROM native_children WHERE id=?", (key,)).fetchone()
+        if native:
+            try:
+                path = Path(native[0])
+                if path.is_symlink():
+                    return None
+                with path.open("rb") as stream:
+                    stream.seek(0, 2)
+                    size = stream.tell()
+                    stream.seek(max(0, size - 32768))
+                    window = stream.read(32768)
+                if not window.endswith(b"\n"):
+                    return False
+                turn = ClaudeTurnMetadata()
+                for line in window.splitlines():
+                    try:
+                        row = json.loads(line)
+                        if isinstance(row, dict):
+                            turn.consume(dict(row, isSidechain=False, parent_tool_use_id=None))
+                    except ValueError:
+                        continue
+                return turn.ended and not turn.pending
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return None
+        if ref["backend"] == "opencode":
+            # The app supplies authenticated v1/v2 observations when necessary.
+            # No credentials/configuration of the shared server are changed.
+            base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096")
+            try:
+                with urlopen(base.rstrip("/") + "/session/" + ref["id"], timeout=2) as response:
+                    row = json.load(response)
+                row = row.get("data", row)
+                parent = row.get("metadata", {}).get("rcParent")
+                if parent:
+                    self.session_links.add(self.relation_key(**parent), key)
+                elif row.get("parentID"):
+                    self.session_links.add("opencode:" + row["parentID"], key)
+                self.session_links.observe(key, bool(row.get("archived") or row.get("time", {}).get("archived")))
+                return bool(row.get("archived") or row.get("time", {}).get("archived"))
+            except HTTPError as error:
+                return True if error.code == 404 and seen else None
+            except (OSError, ValueError, URLError):
+                return None
+        try:
+            value = self.session(ref["id"], check_recovery=False)
+            if (value.get("state") in ("running", "waiting") or value.get("status") in ("busy", "active") or
+                    self.process_live.get(value["id"], {}).get("liveKind") == "headless"):
+                return False
+            self.session_links.observe(key, bool(value.get("archived")))
+            return bool(value.get("archived"))
+        except ApiError as error:
+            return True if error.status == 404 and seen else None
+
+    def relation_check(self, body):
+        try:
+            for edge in body.get("edges", []):
+                self.session_links.add(self.relation_key(**edge["opener"]), self.relation_key(**edge["opened"]))
+            supplied = {}
+            for value in body.get("protections", []):
+                self.session_links.protect(self.relation_key(**value["session"]), value.get("pinned") is True,
+                                          value.get("until"))
+            for value in body.get("states", []):
+                key = self.relation_key(**value["session"])
+                if type(value.get("closed")) is not bool:
+                    raise ValueError()
+                supplied[key] = value["closed"]
+                self.session_links.observe(key, value["closed"], value.get("closedAt"))
+            key = self.relation_key(**body["session"])
+            takeover = self.relation_key(**body["takeover"]) if "takeover" in body else None
+            return self.session_links.check(key, lambda child, seen: supplied.get(child)
+                if child in supplied else self.relation_closed(child, seen), takeover)
+        except (ValueError, KeyError, TypeError):
+            raise ApiError(400, "invalid_relationship", "Quan hệ phiên không hợp lệ hoặc tạo chu trình.")
+
+    def relation_protections(self, body):
+        try:
+            for value in body["protections"]:
+                until = value.get("until")
+                if until is not None and not isinstance(until, (float, int)):
+                    raise ValueError()
+                self.session_links.protect(self.relation_key(**value["session"]), value.get("pinned") is True, until)
+            return {"ok": True}
+        except (ValueError, KeyError, TypeError):
+            raise ApiError(400, "invalid_relationship", "Bảo vệ phiên không hợp lệ.")
+
+    def relation_protected(self, session, except_opened=None):
+        result = self.session_links.check(self.relation_key(session["backend"], session["id"]),
+                                          self.relation_closed, except_opened)
+        return result["blocked"] or result["readyAt"] is not None and self.clock() < result["readyAt"]
+
+    def relation_snapshot(self):
+        self.session_links.import_files()
+        with self.session_links.connect() as db:
+            return {"edges": [{"opener": ref_json(parent), "opened": ref_json(child)}
+                              for child, parent in db.execute("SELECT opened,opener FROM edges")],
+                    "degraded": self.session_links.degraded}
+
+    def discover_native_children(self, indexes):
+        # Claude's own UUID/subagents/agent-ID paths are native ownership
+        # metadata. No title, shared cwd or creation-time inference is used.
+        for account, entries in indexes.items():
+            for _, filename, _ in entries:
+                transcript = Path(filename)
+                directory = transcript.parent / transcript.stem / "subagents"
+                if directory.is_symlink() or not directory.is_dir():
+                    continue
+                parent = self.relation_key("claude", transcript.stem if self.legacy_projects else account + ":" + transcript.stem)
+                for path in directory.glob("agent-*.jsonl"):
+                    if path.is_symlink() or not re.fullmatch(r"agent-[\w-]+\.jsonl", path.name):
+                        continue
+                    child = parent + ":" + path.stem
+                    try:
+                        self.session_links.add(parent, child)
+                        with self.session_links.connect() as db:
+                            db.execute("INSERT OR REPLACE INTO native_children VALUES (?,?)", (child, str(path)))
+                    except (OSError, ValueError):
+                        continue
 
     def auto_archive(self, indexes, apply=True):
         """Metadata only; a bounded batch, with short per-session transactions.
@@ -3687,6 +4244,7 @@ class Bridge:
         its first heartbeat. Manual refresh and the existing five-minute tick apply it.
         """
         with self.lock:
+            self.check_open()
             stored = {sid: json.loads(raw) for sid, raw in self.db.execute("SELECT id,value FROM sessions")}
             agy = self.agy.sessions(discover=False)
         aliases = {}
@@ -3717,6 +4275,7 @@ class Bridge:
                 if source.get("status") in ("active", "busy") or source.get("state") in ("running", "waiting"):
                     sources[sid].update(status=source["status"], state=source["state"])
         with self.lock:
+            self.check_open()
             flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt", "archiveActivity", "archiveReason"), row[1:]))
                      for row in self.db.execute(
                          "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity,archive_reason FROM session_flags")}
@@ -3783,7 +4342,11 @@ class Bridge:
         return changed
 
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None):
+        with self.lock:
+            self.check_open()
         matches, pids = {}, dict(registry)
+        self.discover_native_children(indexes)
+        exact = set(registry) | {pid for pid, row in processes.items() if row.get("nativeId")}
         unidentified = {pid: process_cwd(pid) for pid, row in processes.items() if pid not in excluded
                         and row.get("backend") == "claude" and row.get("headless") and not row.get("nativeId")}
         by_native = {}
@@ -3791,6 +4354,7 @@ class Bridge:
             for entry in entries:
                 by_native.setdefault(Path(entry[1]).stem, []).append((aid, entry))
         with self.lock:
+            self.check_open()
             known = {}
             for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
                 value = json.loads(raw)
@@ -3849,6 +4413,12 @@ class Bridge:
                                       "opencode" if parent.startswith("ses_") else "claude")
                     matches[sid]["parentSessionId"] = (parent if parent_backend == matches[sid]["backend"]
                                                          else parent_backend + ":" + parent)
+                    if pid in exact and ancestor in exact and not processes.get(pid, {}).get("resumed"):
+                        try:
+                            self.session_links.add(self.relation_key(parent_backend, parent),
+                                self.relation_key(matches[sid]["backend"], sid))
+                        except ValueError:
+                            pass  # Resume/conflicting evidence cannot rewrite the opener.
                     break
                 ancestor = processes.get(ancestor, {}).get("ppid")
         return matches
@@ -4013,6 +4583,10 @@ class Bridge:
         session.pop("liveKind", None)
         session.pop("waitingFor", None)
         session.pop("parentSessionId", None)
+        parent = self.session_links.parent(self.relation_key(session["backend"], sid))
+        if parent:
+            parent_backend, parent_id = parent.split(":", 1)
+            session["parentSessionId"] = parent_id if parent_backend == session["backend"] else parent
         session["liveOnTerminal"] = False
         signal_row = None
         if session.get("backend") == "claude":
@@ -4497,6 +5071,12 @@ class Bridge:
     def archive(self, sid, body):
         if type(body.get("archived")) is not bool:
             raise ApiError(400, "invalid_request", "Cần cờ archived đúng hoặc sai.")
+        takeover = None
+        if body.get("reason") == "handoff" and "takeover" in body:
+            try:
+                takeover = self.relation_key(**body["takeover"])
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_relationship", "Phiên tiếp quản cần backend và ID hợp lệ.")
         automatic = body.get("reason") == "completed"
         if automatic:
             if body["archived"] is not True or not timestamp_seconds(body.get("expectedUpdatedAt")):
@@ -4505,9 +5085,13 @@ class Bridge:
         self.inspect_session(sid, force=True)
         with self.lock:
             session = self.session(sid, check_recovery=False)
-            if body["archived"] and self.archive_protected(session):
+            if body["archived"] and self.own_archive_protected(session):
                 raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ; không thể lưu trữ.")
-            self.set_archive(session["id"], body["archived"], self.activity_time(session, self.flag(session["id"])), manual=True)
+            automatic = body.get("reason") in ("bulk", "handoff")
+            if automatic and body["archived"] and self.relation_protected(session, takeover):
+                raise ApiError(409, "session_children_open", "Phiên còn phiên con hoặc chưa im đủ 5 phút.")
+            self.set_archive(session["id"], body["archived"], self.activity_time(session, self.flag(session["id"])),
+                             manual=not automatic, reason=body.get("reason") if automatic else None)
             self.apply_flags(session, restore=False)
             self.bus.emit("session.updated", session["id"], session, session["backend"])
             return session
@@ -4586,6 +5170,7 @@ class Bridge:
         metadata cache reads a transcript only when its size/mtime changed.
         """
         with self.lock:
+            self.check_open()
             if not self.completion_watch and not self.opencode_watch:
                 return
             ids = list(self.completion_watch)[:32]
@@ -5374,6 +5959,7 @@ class Bridge:
                         completed.append(sid)
                         continue
                     if (runtime.status != "busy" and (done is None or done.is_set()) and
+                            not self.relation_protected({"backend": "antigravity" if sid.startswith("agy:") else "claude", "id": sid}) and
                             time.monotonic() - runtime.last_used >= idle):
                         # Keep ownership until the OS process has actually exited.
                         # A simultaneous archive scan must still see stopping/alive.
@@ -5485,7 +6071,8 @@ class ClaudeProcess:
             self.process = subprocess.Popen(command, cwd=session["directory"], stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                             text=True, encoding="utf-8", bufsize=1, start_new_session=True,
-                                            env=bridge.account_environment(account))
+                                            env=tracking_environment(bridge.account_environment(account), "claude",
+                                                self.sid, bridge.state, account))
         except (OSError, ValueError):
             raise ApiError(503, "claude_start_failed", "Không khởi động được Claude Code trong thư mục session.")
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -5810,7 +6397,8 @@ class AntigravityACPProcess(ClaudeProcess):
             prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
         if prior and not self.native:
             raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
-        self.client = AgyACP(bridge.agy, session["directory"], interactive=True)
+        self.client = AgyACP(bridge.agy, session["directory"], interactive=True,
+                             environment=tracking_environment(bridge.agy.env, "antigravity", self.sid, bridge.state))
         self.process, self.reader = self.client.process, self.client.reader
         try:
             initialized = self.client.initialize()
@@ -5994,7 +6582,8 @@ class AntigravityProcess(ClaudeProcess):
                 raise ApiError(503, "agy_start_failed", "Không khởi động được Antigravity trong thư mục session.")
 
     def launch(self, command):
-        self.process = subprocess.Popen(command, cwd=self.directory, env=self.bridge.agy.env,
+        self.process = subprocess.Popen(command, cwd=self.directory,
+                                        env=tracking_environment(self.bridge.agy.env, "antigravity", self.sid, self.bridge.state),
                                         stdin=subprocess.PIPE if self.reusable else subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, encoding="utf-8", bufsize=1, start_new_session=True)
@@ -6242,6 +6831,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = dict(result, backends=[dict(backend, accounts=[row for row in backend["accounts"]
                         if query.get("includeHidden") == ["1"] or not row["hidden"]])
                         if backend["id"] == "claude" else backend for backend in result["backends"]])
+                elif path == ["session-links"]:
+                    result = bridge.relation_snapshot()
                 elif path == ["accounts"]:
                     result = bridge.list_accounts(include_hidden=query.get("includeHidden") == ["1"],
                         refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])
@@ -6302,7 +6893,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, bridge.archive(path[1], self.body()))
             else:
-                if path == ["projects", "resolve"]:
+                if path == ["session-links", "check"]:
+                    self.respond(200, bridge.relation_check(self.body()))
+                elif path == ["session-links", "protect"]:
+                    self.respond(200, bridge.relation_protections(self.body()))
+                elif path == ["projects", "resolve"]:
                     self.respond(200, bridge.resolve_project_directories(self.body()))
                 elif path == ["accounts"]:
                     self.respond(201, bridge.add_account(self.body()))
@@ -6471,6 +7066,8 @@ def manage_listener(port, stop):
 
 
 def main():
+    if len(sys.argv) >= 4 and sys.argv[1] == "--track-cli" and sys.argv[3] == "--":
+        sys.exit(track_cli(sys.argv[2], sys.argv[4:]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--self-test", action="store_true")

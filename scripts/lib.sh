@@ -78,7 +78,7 @@ run_opencode() {
   local rc=0 attempt
   for attempt in 1 2 3; do
     rc=0
-    (cd "$wt" && with_timeout "$OC_TIMEOUT" opencode "${args[@]}" "$(cat "$msg")") >"$out" 2>"$rd/run-$n.stderr" || rc=$?
+    (cd "$wt" && RC_JOB_PID="$$" with_timeout "$OC_TIMEOUT" python3 "$ROOT/bridge/rc_bridge.py" --track-cli opencode -- "${args[@]}" "$(cat "$msg")") >"$out" 2>"$rd/run-$n.stderr" || rc=$?
     # opencode sometimes reports "Session not found" right after a previous run; retry briefly.
     if [[ $rc -ne 0 && ! -s "$out" ]] && grep -q 'Session not found' "$rd/run-$n.stderr"; then
       log "opencode báo Session not found (lần $attempt), thử lại sau 5s"; sleep 5; continue

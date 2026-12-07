@@ -167,6 +167,12 @@ class _CompletionWire extends RcBridgeClient {
     Map<String, dynamic>? body,
     void Function(HttpHeaders)? onResponse,
   }) async {
+    if (path == '/session-links') {
+      return {'edges': <Object>[], 'degraded': false};
+    }
+    if (path == '/session-links/check') {
+      return {'blocked': false, 'readyAt': null};
+    }
     if (method == 'PATCH') {
       patches.add(body!);
       archived = body['archived'] == true;
