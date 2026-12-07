@@ -413,6 +413,26 @@ class ResumeTest(BridgeCase):
         self.bridge.run_due_resumes()
         self.assertEqual(self.count(), 0)
 
+    def test_delete_dispatch_keeps_account_hide_and_resume_cancellation_independent(self):
+        sid = self.create()
+        aid = next(a for a in self.bridge.accounts if a != self.bridge.default_account)
+        job = self.schedule(sid)
+        self.assertEqual(self.request("DELETE", "/accounts/" + aid)[0], 200)
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT prompt_id FROM resume_jobs WHERE session=?", (sid,)).fetchone(),
+                             (job["id"],))
+        endpoint = "/sessions/" + sid + "/resume-at"
+        self.assertEqual(self.request("DELETE", endpoint), (200, {"ok": True}))
+        self.assertEqual(self.request("DELETE", endpoint), (200, {"ok": True}))
+        self.assertTrue(self.bridge.accounts[aid]["hidden"])
+        self.assertEqual(self.request("DELETE", "/sessions/" + sid)[0], 404)
+        self.restart()
+        self.clock += 10
+        self.bridge.run_due_resumes()
+        with self.bridge.lock:
+            self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM resume_jobs WHERE session=?", (sid,)).fetchone())
+        self.assertEqual(self.count(), 0)
+
     def test_unknown_reset_requeues_and_reset_sends_when_unblocked(self):
         sid = self.create()
         self.schedule(sid, 0)

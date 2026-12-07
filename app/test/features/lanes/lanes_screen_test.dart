@@ -281,6 +281,38 @@ void main() {
   });
 
   testWidgets(
+    'worktree lanes keep the repository group and name their sandbox',
+    (tester) async {
+      const root = '/workspace/remote-cli';
+      const sandbox = '$root/.worktrees/081';
+      final lane = Lane(
+        id: 'workflow',
+        title: 'task 081: Workflow',
+        directory: sandbox,
+        projectId: 'repo',
+        updatedAt: DateTime.utc(2026, 12, 7),
+        status: LaneStatus.busy,
+      );
+      await showScreen(
+        tester,
+        LaneState(
+          projects: [
+            OpencodeProject(
+              id: 'repo',
+              worktree: '$root/.worktrees/001',
+              sandboxes: [sandbox],
+            ),
+          ],
+          lanes: {lane.id: lane},
+        ),
+      );
+      expect(find.text('remote-cli'), findsOneWidget);
+      expect(find.text('Worktree · 081'), findsOneWidget);
+      expect(find.text('001'), findsNothing);
+    },
+  );
+
+  testWidgets(
     'ready screen groups projects, shows priority badges and sorted lanes',
     (tester) async {
       await showScreen(tester, example());

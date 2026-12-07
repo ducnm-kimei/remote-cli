@@ -98,7 +98,18 @@ void main() {
         sseResponses.add(request.response);
         return;
       }
-      if (path == '/sessions' && request.method == 'GET') {
+      if (path == '/accounts') {
+        result = [
+          for (final id in ['default', 'hidden', 'ready'])
+            {
+              'id': id,
+              'label': id,
+              'configDir': '/home/fixture/.claude-$id',
+              'loggedIn': id != 'default',
+              'hidden': id == 'hidden',
+            },
+        ];
+      } else if (path == '/sessions' && request.method == 'GET') {
         request.response.headers.set('X-RC-Scanned-At', '2026-12-06T08:09:00Z');
         lists.update(backend, (count) => count + 1, ifAbsent: () => 1);
         queries.add(request.uri.queryParameters);
@@ -223,6 +234,21 @@ void main() {
     multi.beginRefresh();
     await Future.wait([multi.sessions(''), multi.sessionStatus()]);
     expect(lists, {'claude': 2, 'antigravity': 2});
+  });
+
+  test('implicit new session selects the visible authenticated account from the latest registry', () async {
+    await wire.accounts(includeHidden: true);
+    expect(claude.accounts.map((a) => a.id), ['default', 'hidden', 'ready']);
+    final created = await claude.createForAccount('/project');
+    expect((created as AccountSession).source.account, 'ready');
+    await expectLater(
+      claude.createForAccount('/project', account: 'hidden'),
+      throwsStateError,
+    );
+    await expectLater(
+      claude.createForAccount('/project', account: 'default'),
+      throwsStateError,
+    );
   });
 
   test(

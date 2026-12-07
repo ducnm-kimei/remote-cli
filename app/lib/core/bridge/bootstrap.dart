@@ -327,7 +327,7 @@ print('unchanged' if same else 'changed')
     _password = await _bind(_ensurePassword());
     final initial = await _health();
     if (initial.$1 != null &&
-        compareSemver(initial.$1!.version, '1.1.0') >= 0 &&
+        compareSemver(initial.$1!.version, '1.3.0') >= 0 &&
         !forceRestart &&
         uploaded.stdout.trim() == 'unchanged') {
       // Migrate only legacy daemons without session metadata. A known fallback

@@ -304,6 +304,35 @@ class HandoffPacketTest(BridgeCase):
         self.clock += 600
         self.assertEqual(self.request("POST", "/sessions", body)[1]["error"]["code"], "packet_expired")
 
+    def test_hidden_destination_cannot_create_handoff_and_restore_retries_once(self):
+        sid = self.source()
+        aid = next(a for a in self.bridge.accounts if a != self.bridge.default_account)
+        packet = self.packet(sid, account=aid, model="selected-model")
+        body = {"backend": "claude", "account": aid, "model": "selected-model",
+                "handoffPacketId": packet["packetId"]}
+        wrong = dict(body, account=self.bridge.default_account)
+        self.assertEqual(self.request("POST", "/sessions", wrong)[1]["error"]["code"], "handoff_target_changed")
+        self.assertEqual(self.request("DELETE", "/accounts/" + aid)[0], 200)
+        for payload in (body, {"backend": "claude", "account": aid, "directory": str(self.repo)}):
+            code, result = self.request("POST", "/sessions", payload)
+            self.assertEqual((code, result["error"]["code"]), (409, "account_hidden"))
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1)
+            self.assertEqual(self.bridge.db.execute("SELECT COUNT(*) FROM handoff_links").fetchone()[0], 0)
+        self.assertEqual(self.request("POST", "/accounts/" + aid + "/restore")[0], 200)
+        code, target = self.request("POST", "/sessions", body)
+        self.assertEqual(code, 201)
+        self.assertEqual(target["account"], aid)
+        self.assertEqual(target["model"], "selected-model")
+        self.assertEqual(target["handoffFrom"], sid)
+        self.assertFalse(target["permissions"]["autoAccess"])
+        self.restart()
+        self.assertEqual(self.request("POST", "/sessions", body)[1]["id"], target["id"])
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 2)
+            self.assertEqual(self.bridge.db.execute("SELECT COUNT(*) FROM handoff_links").fetchone()[0], 1)
+        self.assertFalse(self.bridge.session(sid)["archived"])
+
     def test_packet_endpoint_defaults_refresh_validation_and_seven_day_cleanup(self):
         sid = self.source()
         endpoint = "/sessions/" + sid + "/handoff-packet"

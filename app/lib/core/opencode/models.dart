@@ -28,8 +28,15 @@ class OpencodeProject {
   final String worktree;
   final List<String> sandboxes;
 
+  // Workflow worktrees can outlive the first worktree registered by OpenCode.
+  // Recover the repository path without checking the remote filesystem.
+  String get rootDirectory {
+    final match = RegExp(r'[/\\]\.worktrees[/\\]').firstMatch(worktree);
+    return match == null ? worktree : worktree.substring(0, match.start);
+  }
+
   String get name {
-    final parts = worktree
+    final parts = rootDirectory
         .split(RegExp(r'[/\\]'))
         .where((part) => part.isNotEmpty);
     return parts.lastOrNull ??

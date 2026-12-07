@@ -53,7 +53,11 @@ Không thử một cờ ACP chưa có bằng chứng, không dùng account Claud
 ## Limit account
 
 `GET /accounts` trả mảng account Claude như trong `/info.backends[id=claude].accounts`.
-`?auth=false` dùng cho health, không chờ đăng nhập. Mỗi account có:
+`?auth=false` dùng cho health, không chờ đăng nhập. Cả hai endpoint giữ metadata
+registry (`label`, `configDir`, `createdBy`, `hidden`, `isDefault`), trạng thái đăng
+nhập khi đã probe, `sessionCount`, `busy` và `limit`, kể cả khi dùng cache hoặc
+`GET /accounts?refresh=1`. Account ẩn chỉ hiện khi `?includeHidden=1`; ẩn/khôi phục
+không xoá limit đã lưu. Mỗi account có:
 
 ```json
 {"id":"account-id","limit":{"blocked":true,"until":"2030-01-01T00:00:00.000000Z","scope":"five_hour"}}
@@ -216,6 +220,10 @@ handoff link commit cùng transaction; gọi lại trả đúng phiên đã tạ
 restart. Response session có `handoffFrom`, `handoffPacketId`, `permissions` và
 neo gốc để bảo toàn mục tiêu khi chuyển tiếp nhiều lần. Không tự gửi prompt ở
 endpoint create: task 074 gửi continuationPrompt bằng ID ổn định để chống trùng.
+Trước lần tạo đầu, account Claude đích phải đang hiển thị và không đăng xuất,
+giống tạo session thường: trả 409 `account_hidden` hoặc `account_busy` trước khi
+ghi session/link. Sau khôi phục hoặc đăng xuất xong, thử lại cùng gói còn hạn
+có thể tạo đúng một phiên đích; gọi lại link đã tạo vẫn dùng phiên cũ.
 
 Bridge không tự archive nguồn trong các endpoint bàn giao/tạo phiên. App chỉ
 gọi API archive của 066 sau khi đích xác nhận nhận được bàn giao. Opencode do app
@@ -286,3 +294,33 @@ secret và in số ký tự thực đo, tách rõ với số token chưa có.
 
 Pha 0 chưa được một model thật thực thi trong smoke này. Những số trên chỉ là
 số ký tự đo được của ví dụ; không chứng minh ngân sách token live.
+
+### Review vòng 2 — hợp nhất 073/075/076 (2026-12-07)
+
+- Giữ parser/fixture limit đã review, SQLite/SSE, packet, helper đúng đích,
+  resume-at và handoff link của 073 cùng registry added/hidden/logout của 075.
+  Metadata account dùng chung cho `/info` và `/accounts` mang cả `limit`, thông
+  tin registry/đăng nhập, count và busy qua cold/cache/refresh, ẩn/khôi phục và
+  restart. Limit hết hạn vẫn tự xoá trên đường đọc cache.
+- Dispatch DELETE có cả ẩn account và huỷ resume-at. Tạo session thường và tạo
+  lần đầu từ packet dùng chung kiểm tra account dưới bridge lock: account ẩn
+  hoặc đang logout không ghi session/link; thử lại hợp lệ vẫn tạo đúng một đích.
+- Thêm ba ca hồi quy trong `test_usage_limit.py`, `test_handoff_packet.py`,
+  `test_accounts_registry.py`; mở rộng ca logout chậm để kiểm tra handoff trong
+  lúc CLI đang đăng xuất, account khác vẫn tạo được session, và thử lại sau đó.
+  Giữ các helper chờ điều kiện và assertion của 076.
+- Lượt test liên quan chạy 61 ca trong 179,843 giây: 59 qua ngay; hai ca thiết
+  lập test mới cần tách repo khỏi state và đặt scope limit đúng. Sau chỉnh thiết
+  lập, chạy lại đúng hai ca đó xanh (5,135 giây). Không đổi fake hoặc nới assertion
+  để bỏ qua lỗi sản phẩm. Log lượt đầu: `bridge/tests/073-review2-related.log`.
+- Bản hợp nhất hiện tại: chạy `scripts/verify.sh` một lần, **VERIFY: OK**, mã thoát
+  **0**. Dart format 313 file, không thay đổi; analyze không lỗi; Flutter 1184 ca
+  đạt, 2 skip; Python 258 ca trong 395,768 giây, OK với 4 skip. Log đầy đủ ở
+  `bridge/tests/073-review2-verify.log`, mã thoát ở
+  `bridge/tests/073-review2-verify.status.log`. Không còn file unmerged; staged và
+  unstaged diff đều qua `git diff --check`. `rc_bridge.py` đã được đánh dấu
+  resolved; merge còn mở để script điều phối kết thúc. Các kết quả vòng 1 ở trên
+  chỉ là lịch sử. Lượt verify này không tái hiện race ACP/auth đã ghi ở 076;
+  review 073 không sửa các race đó.
+- Capture limit thật và ví dụ packet đã ẩn secret vẫn ở các fixture nêu trên.
+  Chưa đo thêm token thật, Pha 0 hoặc chuyển bằng model thật trong review này.

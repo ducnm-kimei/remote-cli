@@ -15,6 +15,7 @@ import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../core/opencode/semver.dart';
+import '../../core/opencode/session_snapshot.dart';
 import '../../core/opencode/sse_client.dart';
 import '../settings/app_settings.dart';
 import '../settings/settings_controller.dart';
@@ -882,14 +883,17 @@ class LanesController extends Notifier<LaneState> {
         final sourceProjects = source is BridgeSessionClient
             ? <OpencodeProject>[]
             : await source.projects();
-        final lists = await Future.wait(
-          source is BridgeSessionClient ||
-                  source.protocol == OpencodeProtocol.v2
-              ? [source.sessions('')]
-              : sourceProjects.map(
-                  (project) => source.sessions(project.worktree),
-                ),
-        );
+        if (source is! BridgeSessionClient &&
+            source.protocol == OpencodeProtocol.v1) {
+          final snapshot = await loadOpencodeSnapshot(source, sourceProjects);
+          projects.addAll(sourceProjects);
+          sessionMap.addAll({for (final row in snapshot.sessions) row.id: row});
+          statuses.addAll(snapshot.statuses);
+          permissions.addAll(snapshot.permissions);
+          questions.addAll(snapshot.questions);
+          return;
+        }
+        final lists = await Future.wait([source.sessions('')]);
         final sourceSessions = {
           for (final row in lists.expand((rows) => rows)) row.id: row,
         };
@@ -906,16 +910,7 @@ class LanesController extends Notifier<LaneState> {
             }.values,
           );
         }
-        final directories =
-            source is BridgeSessionClient ||
-                source.protocol == OpencodeProtocol.v2
-            ? {''}
-            : {
-                for (final project in sourceProjects) project.worktree,
-                for (final project in sourceProjects) ...project.sandboxes,
-                for (final row in sourceSessions.values)
-                  if (row.directory.isNotEmpty) row.directory,
-              };
+        const directories = {''};
         await Future.wait(
           directories.map((directory) async {
             await Future.wait([
