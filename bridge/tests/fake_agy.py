@@ -93,6 +93,11 @@ if "acp" in sys.argv:
             if pending and rid == pending["id"]:
                 record("agy-permission-decisions.jsonl", request)
                 outcome = request["result"]["outcome"]
+                if waiting["text"] == "permission-expired":
+                    # Reproduce a runtime which never progresses after the
+                    # permission deadline, but still accepts session/cancel.
+                    pending = None
+                    continue
                 if outcome["outcome"] == "cancelled":
                     send({"jsonrpc": "2.0", "id": waiting["rid"], "result": {"stopReason": "cancelled"}})
                 else:

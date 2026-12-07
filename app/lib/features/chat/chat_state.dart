@@ -1,4 +1,5 @@
 import '../../core/opencode/chat_models.dart';
+import '../../core/agents/session_classification.dart';
 import '../progress/progress_state.dart';
 import 'agent_timeline.dart';
 
@@ -21,8 +22,10 @@ class ChatState {
     this.connected = false,
     this.synchronizing = false,
     this.resumeBlocked = false,
+    this.recoveryPromptIds = const {},
     this.liveOnTerminal = false,
     this.liveKind,
+    this.sessionState,
     this.waitingFor,
     this.requestNotice,
     this.stopping = false,
@@ -72,8 +75,16 @@ class ChatState {
   final bool connected;
   final bool synchronizing;
   final bool resumeBlocked;
+  final Set<String> recoveryPromptIds;
   final bool liveOnTerminal;
   final String? liveKind;
+  final AgentSessionState? sessionState;
+  bool get terminalBusy =>
+      sessionId.startsWith('claude:') &&
+      liveOnTerminal &&
+      liveKind != 'headless' &&
+      (sessionState == AgentSessionState.running ||
+          sessionState == AgentSessionState.waiting);
   final String? waitingFor;
   final String? requestNotice;
   bool get canReply => connected && !synchronizing;
@@ -153,8 +164,10 @@ class ChatState {
     bool? connected,
     bool? synchronizing,
     bool? resumeBlocked,
+    Set<String>? recoveryPromptIds,
     bool? liveOnTerminal,
     String? liveKind,
+    AgentSessionState? sessionState,
     bool clearLiveKind = false,
     String? waitingFor,
     bool clearWaitingFor = false,
@@ -189,8 +202,10 @@ class ChatState {
     connected: connected ?? this.connected,
     synchronizing: synchronizing ?? this.synchronizing,
     resumeBlocked: resumeBlocked ?? this.resumeBlocked,
+    recoveryPromptIds: recoveryPromptIds ?? this.recoveryPromptIds,
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
     liveKind: clearLiveKind ? null : liveKind ?? this.liveKind,
+    sessionState: sessionState ?? this.sessionState,
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     requestNotice: requestNotice ?? this.requestNotice,
     stopping: stopping ?? this.stopping,

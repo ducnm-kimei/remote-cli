@@ -1,4 +1,5 @@
 import '../../core/opencode/chat_models.dart';
+import '../../core/agents/session_classification.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../progress/progress_state.dart';
@@ -9,6 +10,20 @@ ChatState apply(ChatState state, OpencodeEvent event) {
   if (event.sessionID != state.sessionId) return state;
   final properties = event.properties;
   switch (event.type) {
+    case 'session.updated':
+      final info = jsonObject(properties['info']);
+      final needsRecovery = info['needsRecovery'];
+      return state.copyWith(
+        resumeBlocked: needsRecovery is bool ? needsRecovery : null,
+        clearSessionError: state.resumeBlocked && needsRecovery == false,
+        liveOnTerminal: info['liveOnTerminal'] as bool?,
+        liveKind: jsonString(info['liveKind']),
+        clearLiveKind: info.containsKey('liveKind') && info['liveKind'] == null,
+        sessionState: AgentSessionState.parse(info['state']),
+        waitingFor: jsonString(info['waitingFor']),
+        clearWaitingFor:
+            info.containsKey('waitingFor') && info['waitingFor'] == null,
+      );
     case 'session.stale':
       final threshold = properties['thresholdMinutes'];
       final entry = ProgressEntry(
@@ -131,18 +146,12 @@ ChatState apply(ChatState state, OpencodeEvent event) {
             ? []
             : null,
         status: jsonString(status['type']) ?? 'idle',
+        sessionState: AgentSessionState.parse(status['state']),
         statusMessage: jsonString(status['message']),
         clearStatusMessage: status['message'] == null,
         clearSessionError: true,
         authRequired: status['type'] == 'busy' ? false : null,
         resumeBlocked: status['type'] == 'busy' ? false : null,
-      );
-    case 'session.updated':
-      final needsRecovery = jsonObject(properties['info'])['needsRecovery'];
-      if (needsRecovery is! bool) return state;
-      return state.copyWith(
-        resumeBlocked: needsRecovery,
-        clearSessionError: state.resumeBlocked && !needsRecovery,
       );
     case 'session.idle':
       return state.copyWith(status: 'idle', clearStatusMessage: true);
@@ -158,6 +167,27 @@ ChatState apply(ChatState state, OpencodeEvent event) {
           'agy_auth_required',
         }.contains(jsonObject(properties['error'])['code']),
       );
+    case 'session.recovered':
+      final message = jsonString(properties['message']);
+      final promptId = jsonString(properties['promptId']);
+      if (message == null ||
+          promptId != null && state.recoveryPromptIds.contains(promptId)) {
+        return state.copyWith(resumeBlocked: false, clearSessionError: true);
+      }
+      final entry = ProgressEntry(
+        text: message,
+        at: event.receivedAt ?? DateTime.now().toUtc(),
+      );
+      return state.copyWith(
+        progressEntries: [...state.progressEntries, entry],
+        progressAnchors: {...state.progressAnchors, entry: _tailAnchor(state)},
+        revision: state.revision + 1,
+        recoveryPromptIds: {...state.recoveryPromptIds, ?promptId},
+        resumeBlocked: false,
+        clearSessionError: true,
+      );
+    case 'session.send_blocked':
+      return state.copyWith(sessionError: jsonString(properties['message']));
     case 'todo.updated':
       final todos = event.todos;
       if (todos == null) return state;

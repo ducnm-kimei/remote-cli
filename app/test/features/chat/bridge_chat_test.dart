@@ -684,6 +684,13 @@ void main() {
       expect(fake.prompts.map((row) => row['id']).toSet(), {pending.messageId});
       expect(fake.executions, 1);
       expect(fake.requests.where((path) => path.endsWith('/recover')), isEmpty);
+      expect(
+        chat.read().progressEntries.where(
+          (entry) =>
+              entry.text == 'Đã bỏ lượt công cụ dở dang và gửi tin của bạn',
+        ),
+        hasLength(1),
+      );
     },
   );
 

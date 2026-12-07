@@ -8,6 +8,7 @@ import '../opencode/opencode_event.dart';
 import 'rc_bridge_client.dart';
 
 const maxClaudeImageBytes = 5000000;
+const terminalBusyMessage = 'Terminal đang xử lý — chờ xong mới gửi được.';
 
 // Preserve HTTP retry classification while exposing only safe attachment errors.
 class BridgePromptException extends OpencodeHttpException {
@@ -39,6 +40,10 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final bool diskCleanup;
   Future<bool> Function(String sessionId)? confirmActiveSend;
   String? confirmationLiveKind;
+  // The outbox classifies HTTP failures; keep the safe explanation by its ID
+  // so chat can display terminal_busy without losing the durable queued text.
+  final _promptErrors = <String, String>{};
+  String? promptError(String messageId) => _promptErrors[messageId];
   Future<List<BridgeSession>>? _snapshot;
   Future<List<BridgePermission>>? _permissionsSnapshot;
   Future<List<OpencodeSession>>? _loadingMore;
@@ -418,8 +423,23 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
             true &&
         DateTime.now().isBefore(deadline);
     final promptId = messageId ?? newMessageId();
+    _promptErrors.remove(promptId);
     try {
-      final session = _sessions[local(sessionId)];
+      var session = _sessions[local(sessionId)];
+      if (backend == AgentBackendId.claude && session?.liveOnTerminal == true) {
+        session = await refreshSession(sessionId);
+      }
+      void checkTerminalBusy(BridgeSession? session) {
+        if (session?.terminalBusy == true) {
+          throw const RcBridgeException(
+            'terminal_busy',
+            terminalBusyMessage,
+            status: 409,
+          );
+        }
+      }
+
+      checkTerminalBusy(session);
       confirmationLiveKind = session?.liveKind;
       if (session?.liveKind == 'headless' ||
           (session?.liveOnTerminal ??
@@ -434,7 +454,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         }
       }
       Future<void> send() async {
-        await bridge.prompt(
+        final receipt = await bridge.prompt(
           local(sessionId),
           id: promptId,
           text: text,
@@ -444,6 +464,13 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
               : null,
           confirmActive: confirmed,
         );
+        if (receipt.recovered) {
+          bridge.reportRecoveryNotice(
+            backend.name,
+            local(sessionId),
+            promptId: promptId,
+          );
+        }
       }
 
       try {
@@ -452,18 +479,28 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         if (error.code != 'session_active' || confirmed) rethrow;
         // A workflow can start after the list snapshot. Fetch just this session
         // so the existing confirmation callback receives the correct warning.
+        BridgeSession? current;
         try {
-          confirmationLiveKind = (await refreshSession(sessionId)).liveKind;
+          current = await refreshSession(sessionId);
+          confirmationLiveKind = current.liveKind;
         } catch (_) {
           confirmationLiveKind = error.message.contains('workflow')
               ? 'headless'
               : null;
         }
+        checkTerminalBusy(current);
         confirmed = await confirm();
         if (!confirmed) rethrow;
         await send();
       }
     } on RcBridgeException catch (error) {
+      if (error.code == 'terminal_busy') {
+        _promptErrors[promptId] = terminalBusyMessage;
+        if (_promptErrors.length > 128) {
+          _promptErrors.remove(_promptErrors.keys.first);
+        }
+        throw BridgePromptException(error.status ?? 409, terminalBusyMessage);
+      }
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));
       }
@@ -652,6 +689,14 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           'error': data,
           'authEventId': event.id,
         });
+      case 'session.recovered':
+        final message = data['message'];
+        if (message is String && message.isNotEmpty) {
+          yield normalized('session.recovered', {
+            'message': message,
+            'promptId': data['promptId'],
+          });
+        }
       case 'message.created':
         if (data['pending'] == true) return;
         final message = normalizeMessage(BridgeMessage.fromJson(data), id);

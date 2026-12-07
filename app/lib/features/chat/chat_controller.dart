@@ -186,6 +186,7 @@ class ChatController extends Notifier<ChatState> {
       sessionId: key.sessionId,
       liveOnTerminal: lane?.liveOnTerminal ?? false,
       liveKind: lane?.liveKind,
+      sessionState: lane?.sessionState,
       waitingFor: lane?.waitingFor,
       authRequired:
           backend != null &&
@@ -201,11 +202,19 @@ class ChatController extends Notifier<ChatState> {
 
   List<ChatMessage> _outboxMessages(OutboxState outbox) => [
     for (final item in outbox.items)
-      if (item.sessionId == key.sessionId) item.message,
+      if (item.sessionId == key.sessionId)
+        item.copyWith(lastError: _promptError(item)).message,
     ...outbox.confirmed.where(
       (message) => message.info.sessionId == key.sessionId,
     ),
   ];
+
+  String? _promptError(OutboxItem item) => item.lastError == null
+      ? null
+      : (_client is BridgeSessionClient
+                ? (_client as BridgeSessionClient).promptError(item.messageId)
+                : null) ??
+            item.lastError;
 
   void _startPolling() {
     _pendingPoll?.cancel();
@@ -249,12 +258,12 @@ class ChatController extends Notifier<ChatState> {
         )) {
       _containsImagePrompt = true;
     }
-    final failure = outbox.items
+    final failedItem = outbox.items
         .where(
           (item) => item.sessionId == key.sessionId && item.lastError != null,
         )
-        .lastOrNull
-        ?.lastError;
+        .lastOrNull;
+    final failure = failedItem == null ? null : _promptError(failedItem);
     final previousError = _outboxError;
     _outboxError = outbox.storageError ?? failure;
     state = state.copyWith(
@@ -334,6 +343,10 @@ class ChatController extends Notifier<ChatState> {
 
   void _onEvent(OpencodeEvent event) {
     if (!ref.mounted) return;
+    final sharedClient = ref.read(laneClientProvider(key.serverId));
+    if (sharedClient is MultiAgentClient) {
+      sharedClient.observeOpenCodeEvent(event);
+    }
     if (event.type.startsWith('backend.')) {
       final backend = backendForSession(key.sessionId);
       final source = event.properties['backend'];
@@ -548,6 +561,7 @@ class ChatController extends Notifier<ChatState> {
                       state.resumeBlocked && !session.needsRecovery,
                   liveOnTerminal: session.liveOnTerminal ?? false,
                   liveKind: session.liveKind,
+                  sessionState: session.state,
                   clearLiveKind: session.liveKind == null,
                   waitingFor: session.waitingFor,
                   clearWaitingFor: session.waitingFor == null,
@@ -590,6 +604,20 @@ class ChatController extends Notifier<ChatState> {
           },
           (statuses) {
             statusSynced = true;
+            final shared = ref.read(laneClientProvider(key.serverId));
+            if (shared is MultiAgentClient &&
+                backendForSession(key.sessionId) == AgentBackendId.opencode) {
+              shared.observeOpenCodeSnapshot(
+                sessions: [
+                  OpencodeSession(id: key.sessionId, directory: directory),
+                ],
+                statuses: {
+                  key.sessionId:
+                      statuses[key.sessionId] ??
+                      const OpencodeSessionStatus(type: 'idle'),
+                },
+              );
+            }
             final status = statuses[key.sessionId];
             var snapshot = state.copyWith(
               status: status?.type ?? 'idle',
@@ -658,6 +686,12 @@ class ChatController extends Notifier<ChatState> {
         limit: limit,
       ),
       (page) {
+        final shared = ref.read(laneClientProvider(key.serverId));
+        if (!older &&
+            shared is MultiAgentClient &&
+            backendForSession(key.sessionId) == AgentBackendId.opencode) {
+          shared.observeOpenCodeHistory(key.sessionId, page);
+        }
         if (older) {
           if (cursor != null) _seenCursors.add(cursor);
           _historyLimit = limit;
@@ -1170,6 +1204,10 @@ class ChatController extends Notifier<ChatState> {
     List<ChatImageAttachment> attachments = const [],
     void Function()? onPersisted,
   }) {
+    if (state.terminalBusy) {
+      state = state.copyWith(error: terminalBusyMessage);
+      return Future.value(false);
+    }
     if ((text.trim().isEmpty && attachments.isEmpty) || _directory.isEmpty) {
       return Future.value(false);
     }

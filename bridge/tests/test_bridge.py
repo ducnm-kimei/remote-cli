@@ -146,7 +146,13 @@ class BridgeTest(unittest.TestCase):
             # Observe the final state after finish()/fail() release the shared lock.
             with self.bridge.lock:
                 runtime = self.bridge.runtimes.get(sid)
-                return runtime is not None and runtime.status != "busy"
+                if runtime is not None:
+                    return runtime.status != "busy"
+                # Automatic completion may have already closed the successful
+                # child. A fresh/unsent idle session is not a completed turn.
+                row = self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                value = json.loads(row[0]) if row else {}
+                return value.get("state") == "finished" and value.get("status") == "idle"
         return wait_for(finished, description="session %s to finish its turn" % sid)
 
     def test_auth_errors_and_info(self):
@@ -437,10 +443,14 @@ class BridgeTest(unittest.TestCase):
                      {"liveOnTerminal": False, "liveKind": "headless"}):
             with self.subTest(live=live), self.bridge.lock:
                 session = dict(self.bridge.session(sid), **live)
-                for confirmed, code in ((False, "session_active"), (True, "claude_resume_incomplete")):
-                    with self.assertRaises(rc.ApiError) as error:
-                        self.bridge._prompt(session, {"confirmActive": confirmed}, "blocked", "next", None, [])
-                    self.assertEqual((error.exception.status, error.exception.code), (409, code))
+                expected = ((False, "terminal_busy"), (True, "terminal_busy")) if live["liveOnTerminal"] else (
+                    (False, "session_active"), (True, "claude_resume_incomplete"))
+                with mock.patch.object(self.bridge, "inspect_session"), mock.patch.object(
+                        self.bridge, "_session", return_value=session):
+                    for confirmed, code in expected:
+                        with self.assertRaises(rc.ApiError) as error:
+                            self.bridge._prompt(session, {"confirmActive": confirmed}, "blocked", "next", None, [])
+                        self.assertEqual((error.exception.status, error.exception.code), (409, code))
                 self.assertEqual(self.stored_session(sid)["nativeId"], sid)
                 self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM prompts").fetchone()[0], 0)
         self.assertEqual(self.prompt(sid)[0], 202)
@@ -456,6 +466,44 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["needsRecovery"])
         self.assertEqual(self.prompt(sid)[0], 202)
         self.idle(sid)
+
+    def test_dead_busy_runtime_is_discarded_before_orphan_recovery_once(self):
+        sid = self.create()
+        path = self.orphan_transcript(sid)
+        original = path.read_bytes()
+        runtime = mock.Mock(backend="claude", status="busy", stopping=False)
+        runtime.process.poll.return_value = 2
+        runtime.process.pid = 987653
+        self.bridge.runtimes[sid] = runtime
+        self.assertEqual(self.prompt(sid, "next", "dead-busy")[0], 202)
+        self.idle(sid)
+        native = self.stored_session(sid)["nativeId"]
+        receipt = self.prompt(sid, "next", "dead-busy")[1]
+        self.assertTrue(receipt["duplicate"])
+        self.assertTrue(receipt["recovered"])
+        self.assertEqual(self.stored_session(sid)["nativeId"], native)
+        self.assertEqual(path.read_bytes(), original)
+        runtime.stop.assert_called_once()
+
+    def test_live_permission_and_workflow_job_never_auto_recover(self):
+        sid = self.create()
+        self.orphan_transcript(sid)
+        with self.bridge.lock:
+            aid = self.bridge.default_account
+            for job in ({"state": "running"}, {"state": "blocked", "needs": "permission"},
+                        {"inFlight": {"tasks": 1}}):
+                self.bridge.signal_snapshots[aid] = (True, {}, {sid: job})
+                session = self.bridge.session(sid)
+                with mock.patch.object(self.bridge, "inspect_session"), self.assertRaises(rc.ApiError) as failure:
+                    self.bridge._prompt(session, {}, "blocked-job", "next", None, [])
+                self.assertEqual(failure.exception.code, "claude_resume_incomplete")
+            self.bridge.signal_snapshots[aid] = (True, {}, {})
+            pending = {"request": {"sessionId": sid}}
+            self.bridge.pending["live"] = pending
+            with self.assertRaises(rc.ApiError) as failure:
+                self.bridge._prompt(self.bridge.session(sid), {}, "blocked-permission", "next", None, [])
+            self.assertEqual(failure.exception.code, "claude_resume_incomplete")
+            self.bridge.pending.clear()
 
     def test_tool_in_flight_never_persists_a_derived_recovery_flag(self):
         sid = self.create()
@@ -482,6 +530,7 @@ class BridgeTest(unittest.TestCase):
             {"type": "error", "message": "Network failed while reading tool_use and tool_result counters"},
             {"type": "error", "message": "Network failed", "input": {
                 "text": "tool_use ids were found without tool_result blocks"}},
+            {"type": "error", "message": "Unexpected tool_use_id counter while reading tool_result statistics"},
         ]
         for orphan in (False, True):
             for index, row in enumerate(rows):
@@ -557,6 +606,11 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn(text, log.read_text())
 
     def test_credentials_reach_claude_and_restart_idle_children(self):
+        # Keep the pipe alive for credential-driven restart assertions, as in
+        # the pipe-reuse test; completion/EOF is covered independently.
+        completion = mock.patch.object(self.bridge, "completion_protected", return_value=True)
+        completion.start()
+        self.addCleanup(completion.stop)
         sid = self.create()
         previous = None
         for key in (secrets.token_urlsafe(32), secrets.token_urlsafe(32), None):
@@ -604,10 +658,19 @@ class BridgeTest(unittest.TestCase):
             status, receipt = self.prompt(sid, text, pid)
             self.assertEqual(status, 202)
             self.assertFalse(receipt["duplicate"])
-            self.idle(sid)
+            # Successful completion can close/remove the runtime before this
+            # observer runs. A confirmed user message survives that cleanup.
+            wait_for(lambda: any(row["id"] == pid and not row.get("pending") for row in
+                                 self.request("GET", "/sessions/" + sid + "/messages")[1]),
+                     description="retried prompt to be confirmed in history")
+            wait_for(lambda: self.request("GET", "/sessions/" + sid)[1].get("archived"),
+                     description="successful auth retry to auto-complete")
+            self.assertNotIn(sid, self.bridge.runtimes)
+            self.idle(sid)  # The shared observer must also work after runtime cleanup.
             self.assertTrue(self.prompt(sid, text, pid)[1]["duplicate"])
             messages = self.request("GET", "/sessions/" + sid + "/messages")[1]
             self.assertEqual(len([row for row in messages if row["id"] == pid]), 1)
+            self.assertTrue(any(row["role"] == "assistant" for row in messages))
             (self.work / "auth-enabled").unlink()
         log = (self.state / "bridge.log").read_text()
         self.assertNotIn("Please run /login", log)

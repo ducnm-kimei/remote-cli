@@ -1596,14 +1596,16 @@ class ClaudeSignals:
                     if not matches_process_start(pid, value, actual):
                         mismatched.add(sid)
                         continue
-                    item = {"status": "active" if row.get("status") == "busy" else "idle",
-                            "state": "running" if row.get("status") == "busy" else "idle",
+                    busy = row.get("status") in ("busy", "running", "waiting")
+                    item = {"status": "active" if busy else "idle",
+                            "state": "waiting" if row.get("status") == "waiting" else "running" if busy else "idle",
                             "liveOnTerminal": True}
                     self.pids[pid] = sid
                     kind = row.get("kind")
                     if isinstance(kind, str) and re.fullmatch(r"[\w-]{1,40}", kind):
                         item["liveKind"] = kind
-                    if sid not in live or item["state"] == "running":
+                    if (sid not in live or item["state"] == "waiting" or
+                            item["state"] == "running" and live[sid]["state"] == "idle"):
                         live[sid] = item
                         directory = row.get("cwd")
                         if isinstance(directory, str) and os.path.isabs(directory):
@@ -3995,6 +3997,7 @@ class Bridge:
             native = session.get("nativeId", sid.split(":")[-1])
             signal_row = live.get(native)
             if signal_row:
+                waiting = waiting or signal_row["state"] == "waiting"
                 ended = session.get("turnEnded") is True and session.get("state") == "finished"
                 session.update(signal_row)
                 if ended and signal_row["state"] == "idle":
@@ -4028,11 +4031,21 @@ class Bridge:
                 session.update(status="active", state="running", liveOnTerminal=True)
         external = self.process_live.get(sid)
         if external and (not signal_row or external["liveKind"] == "headless"):
-            session.update({key: value for key, value in external.items() if key != "backend"})
+            if session.get("backend") == "claude" and external["liveKind"] != "headless":
+                # A live interactive PID proves ownership, not an active turn.
+                # Keep job/transcript state; recent writes below cover streaming.
+                session.update({key: value for key, value in external.items()
+                                if key not in ("backend", "status", "state")})
+                session["status"] = "active" if session.get("state") in ("running", "waiting") else "idle"
+            else:
+                session.update({key: value for key, value in external.items() if key != "backend"})
             if external["liveKind"] == "headless" and session["origin"] not in ("app", "desktop"):
                 session["origin"] = "workflow"
             elif external["liveOnTerminal"] and session["origin"] not in ("app", "desktop"):
                 session["origin"] = "terminal"
+        if (session.get("backend") == "claude" and session["liveOnTerminal"] and
+                session.get("liveKind") != "headless" and self.terminal_transcript_busy(session)):
+            session.update(status="active", state="running")
         if runtime and not external and (runtime.status == "busy" or not session["liveOnTerminal"]):
             session["status"] = runtime.status
             if runtime.status == "busy":
@@ -4066,6 +4079,26 @@ class Bridge:
                     self.set_account_limit(self.account_for(session), error)
         return session
 
+    def terminal_transcript_busy(self, session):
+        files = self.file_accounts[self.account_for(session)]
+        path = files.paths.get(session.get("nativeId", session["id"].split(":")[-1]))
+        try:
+            return path is not None and time.time() - path.stat().st_mtime < 10
+        except OSError:
+            return False
+
+    def check_external_prompt(self, session, body):
+        if (session["backend"] == "claude" and session.get("liveOnTerminal") and
+                session.get("liveKind") != "headless" and
+                (session.get("state") in ("running", "waiting") or self.terminal_transcript_busy(session))):
+            raise ApiError(409, "terminal_busy", "Terminal đang xử lý — chờ xong mới gửi được.")
+        if ((session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
+              session["backend"] == "claude" and not self.legacy_projects and session["status"] == "active")
+                and body.get("confirmActive") is not True):
+            raise ApiError(409, "session_active", (
+                "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
+                if session.get("liveKind") == "headless" else "Tiếp quản phiên đang mở ở terminal?"))
+
     def update_claude_signals(self, account=None):
         excluded = {runtime.process.pid for runtime in self.runtimes.values() if runtime.process is not None}
         for aid, signals in self.claude_signals.items():
@@ -4089,12 +4122,58 @@ class Bridge:
     def recovery_protected(self, session):
         sid = session["id"]
         runtime = self.runtimes.get(sid)
-        return bool(session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
-                    session.get("status") == "busy" or sid in self.process_live or
+        runtime_alive = bool(runtime and (
+            runtime.process is None or runtime.process.poll() is None
+        ))
+        job = self.signal_snapshots.get(self.account_for(session), (False, {}, {}))[2].get(
+            session.get("nativeId", sid.split(":")[-1]), {})
+        return bool(not getattr(self.processes, "available", True) or
+                    session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
+                    sid in self.process_live or
+                    job.get("state") in ("working", "running", "blocked") or job.get("needs") or
+                    any(type(job.get("inFlight", {}).get(key)) is int and job["inFlight"][key] > 0
+                        for key in ("tasks", "queued", "drainableMonitors") if isinstance(job.get("inFlight"), dict)) or
                     session.get("nativeId", sid.split(":")[-1]) in
                     self.signal_snapshots.get(self.account_for(session), (False, {}, {}))[1] or
-                    runtime and (runtime.status == "busy" or runtime.stopping or not runtime.turn_done.is_set()) or
+                    runtime and (runtime_alive and
+                                 (runtime.status == "busy" or runtime.stopping or
+                                  not runtime.turn_done.is_set())) or
                     any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+
+    @staticmethod
+    def runtime_dead(runtime):
+        if runtime is None:
+            return False
+        process = getattr(runtime, "process", None)
+        return (process is not None and process.poll() is not None or
+                runtime.backend == "antigravity" and
+                (runtime.status == "error" or getattr(runtime, "permission_expired", False)) or
+                runtime.backend == "claude" and runtime.status == "error" and
+                not getattr(runtime, "reusable", True))
+
+    def discard_dead_runtime(self, session, runtime):
+        """Release a failed owned CLI before accepting the next prompt.
+
+        A dead process can leave a permission request and a busy status in the
+        bridge's in-memory view. Neither is evidence that another CLI still owns
+        the conversation, so the next user prompt may safely create a fresh
+        runtime on the same native conversation.
+        """
+        sid = session["id"]
+        if runtime is None or not self.runtime_dead(runtime):
+            return False
+        if (not getattr(self.processes, "available", True) or sid in self.process_live or
+                session.get("liveKind") in ("headless", "interactive")):
+            return False
+        if session["backend"] == "claude" and session.get("nativeId", sid.split(":")[-1]) in \
+                self.signal_snapshots.get(self.account_for(session), (False, {}, {}))[1]:
+            return False
+        if self.runtimes.get(sid) is runtime:
+            self.runtimes.pop(sid, None)
+        self.reject_permissions(sid, "Lượt chạy cũ đã kết thúc.", cancelled=True)
+        runtime.stopping = True
+        runtime.stop()
+        return True
 
     def recovery_tools(self, session):
         files = self.file_accounts[self.account_for(session)]
@@ -4901,6 +4980,9 @@ class Bridge:
         self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
         self.db.commit()
         self.bus.emit("session.status", sid, {"status": "idle"})
+        session["recoveryNoticePending"] = True
+        self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(session), sid))
+        self.db.commit()
 
     def prompt(self, sid, body):
         sid = self.session_id(sid)
@@ -4946,16 +5028,19 @@ class Bridge:
             if previous[0] != digest:
                 raise ApiError(409, "id_conflict", "ID đã được dùng cho nội dung khác.")
             if self.db.execute("SELECT 1 FROM auth_rejections WHERE session=? AND uuid=?", (sid, previous[1])).fetchone() is None:
-                return {"id": pid, "accepted": True, "duplicate": True}
+                return {"id": pid, "accepted": True, "duplicate": True,
+                        "recovered": session.get("recoveryPromptId") == pid}
         runtime = self.runtimes.get(sid)
+        discarded = self.discard_dead_runtime(session, runtime)
+        if discarded:
+            runtime = None
+            # A cached Antigravity status can outlive its ACP process. The
+            # process death is stronger evidence for this bridge-owned runtime.
+            session.update(liveOnTerminal=False, liveKind=None, status="idle", state="idle")
+            session["recoveryNoticePending"] = True
         if runtime and (runtime.status == "busy" or runtime.stopping):
             raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
-        if ((session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
-              backend == "claude" and not self.legacy_projects and session["status"] == "active")
-                and body.get("confirmActive") is not True):
-            raise ApiError(409, "session_active", (
-                "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
-                if session.get("liveKind") == "headless" else "Session đang chạy ở terminal — vẫn gửi?"))
+        self.check_external_prompt(session, body)
         if backend == "claude":
             if not self.binary and not self.claude_disabled:
                 self.binary = find_claude()
@@ -4973,16 +5058,7 @@ class Bridge:
             if self.agy.login_status() is False:
                 raise ApiError(401, "auth_required", auth_message("antigravity"))
         requested_model = model or session.get("model")
-        if backend == "claude":
-            # A live runtime can also have an interrupted transcript. Inspect it
-            # before reuse, but never rotate a conversation owned by another CLI.
-            orphaned = self.recovery_tools(session)
-            if orphaned:
-                self._recover(session)
-                runtime = None
-            else:
-                session["needsRecovery"] = False
-                self.clear_recovery_flag(sid)
+        orphaned = self.recovery_tools(session) if backend == "claude" else set()
         if runtime and (runtime.process is None or runtime.process.poll() is not None or
                         runtime.model != requested_model or not getattr(runtime, "reusable", True) or
                         getattr(runtime, "auth_signature", None) !=
@@ -4990,6 +5066,24 @@ class Bridge:
                          if backend == "claude" else self.credentials.signature(backend))):
             runtime.stop()
             runtime = None
+        if backend == "claude":
+            # Consent, image preparation and backend/recovery probes may take
+            # time. Re-read the exact session's process, registry, jobs and mtime
+            # immediately before spawning or recording acceptance. External PIDs
+            # are only inspected; only runtimes in self.runtimes can be stopped.
+            self.inspect_session(sid, force=True)
+            session = self._session(sid, check_recovery=False)
+            self.check_external_prompt(session, body)
+            # The last ownership check also precedes recovery: never rotate a
+            # native conversation that a terminal/workflow has just taken over.
+            if discarded:
+                session["recoveryNoticePending"] = True
+            if orphaned:
+                self._recover(session)
+                runtime = None
+            else:
+                session["needsRecovery"] = False
+                self.clear_recovery_flag(sid)
         if runtime is None:
             if backend == "claude":
                 native = self.native_session(sid, self.account_for(session))
@@ -5028,12 +5122,19 @@ class Bridge:
         try:
             context = session.pop("recoveryContext", None)
             runtime.send((context + "\n\nNew user message:\n" + text) if context else text, native_id, images)
-            if context:
+            recovered = session.pop("recoveryNoticePending", False)
+            if recovered:
+                session["recoveryPromptId"] = pid
+                self.bus.emit("session.recovered", sid, {
+                    "promptId": pid, "message": "Đã bỏ lượt công cụ dở dang và gửi tin của bạn"
+                }, backend)
+            if context or recovered:
                 self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(session), sid))
                 self.db.commit()
         except (OSError, ValueError):
             runtime.fail(backend + "_unavailable", "Không gửi được tin nhắn cho CLI.")
-        return {"id": pid, "accepted": True, "duplicate": False}
+        return {"id": pid, "accepted": True, "duplicate": False,
+                "recovered": session.get("recoveryPromptId") == pid}
 
     def interrupt(self, sid):
         sid = self.session_id(sid)
@@ -5125,6 +5226,8 @@ class Bridge:
                     break
                 cancelled = runtime.stopping or self.closed.is_set() or runtime.process.poll() is not None
                 if cancelled or time.monotonic() >= deadline:
+                    if not cancelled:
+                        runtime.permission_expired = True
                     self._resolve(pending, "reject", cancelled=cancelled)
         return pending["decision"]
 
@@ -5244,7 +5347,7 @@ def claude_tool_pairing_error(row):
     values = list(messages(row)) + list(messages(row.get("event", {}).get("error")))
     pattern = (r"\btool_use\b[`'\"]?\s+ids?\b[^\n]{0,200}\bwithout\b[^\n]{0,100}\btool_result\b|"
                r"\btool_use\b[^\n]{0,100}(?:must be followed by|did not have)[^\n]{0,100}\btool_result\b|"
-               r"\bunexpected\s+[`'\"]?tool_use_id\b")
+               r"\bunexpected\s+[`'\"]?tool_use_id\b[`'\"]?[^\n]{0,100}\bfound\b[^\n]{0,100}\btool_result\b")
     return any(re.search(pattern, value, re.I) for value in values)
 
 
@@ -5299,6 +5402,7 @@ class ClaudeProcess:
 
     def begin(self):
         self.status = "busy"
+        self.permission_expired = False
         self.limit_warning = False
         self.successful_completion = False
         self.turn_done.clear()
@@ -5678,6 +5782,10 @@ class AntigravityACPProcess(ClaudeProcess):
                 return
             change = params.get("update", {})
             kind = change.get("sessionUpdate")
+            if kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"):
+                # A response after the denial is live progress. Expiration alone
+                # must not allow the next prompt to stop a turn that resumed.
+                self.permission_expired = False
             if kind in ("agent_message_chunk", "agent_thought_chunk"):
                 content = change.get("content", {})
                 if content.get("type") != "text" or not isinstance(content.get("text"), str):

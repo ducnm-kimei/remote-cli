@@ -136,6 +136,45 @@ class RcBridgeClient {
     );
   }
 
+  void reportRecoveryNotice(
+    String backend,
+    String sessionId, {
+    String? promptId,
+  }) {
+    if (_events._closed || _events._controller.isClosed) return;
+    final at = DateTime.now().toUtc();
+    _events._controller.add(
+      BridgeEvent.fromJson({
+        'id': 'recovered-${at.microsecondsSinceEpoch}-$backend',
+        'type': 'session.recovered',
+        'backend': backend,
+        'sessionId': sessionId,
+        'at': at.toIso8601String(),
+        'data': {
+          'promptId': ?promptId,
+          'message': 'Đã bỏ lượt công cụ dở dang và gửi tin của bạn',
+        },
+      }),
+    );
+  }
+
+  void reportSendBlocked(String sessionId) {
+    if (_events._closed || _events._controller.isClosed) return;
+    final at = DateTime.now().toUtc();
+    _events._controller.add(
+      BridgeEvent.fromJson({
+        'id': 'send-blocked-${at.microsecondsSinceEpoch}',
+        'type': 'session.send_blocked',
+        'backend': 'opencode',
+        'sessionId': sessionId,
+        'at': at.toIso8601String(),
+        'data': {
+          'message': 'Phiên có thể vẫn đang chạy hoặc chờ bạn trả lời. Bạn muốn dừng lượt hiện tại hay tiếp tục chờ? Tin nhắn đã được giữ để Gửi lại.',
+        },
+      }),
+    );
+  }
+
   Future<BridgeInfo> info({bool checkAuth = false}) async {
     final json = bridgeObject(
       await measureConnectionStep(

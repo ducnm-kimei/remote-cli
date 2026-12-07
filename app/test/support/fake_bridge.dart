@@ -183,6 +183,7 @@ class FakeBridge {
       result = end < 0 ? [] : history.sublist((end - limit).clamp(0, end), end);
     } else if (path.endsWith('/prompt')) {
       prompts.add(body);
+      var recovered = false;
       if (authRequired) {
         request.response.statusCode = 401;
         request.response.headers.contentType = ContentType.json;
@@ -213,7 +214,12 @@ class FakeBridge {
           return;
         }
         needsRecovery = false;
+        recovered = true;
         await emit('session.updated', session);
+        await emit('session.recovered', {
+          'promptId': body['id'],
+          'message': 'Đã bỏ lượt công cụ dở dang và gửi tin của bạn',
+        });
       }
       final duplicate = !accepted.add(body['id'] as String);
       if (!duplicate) executions++;
@@ -222,7 +228,12 @@ class FakeBridge {
         (await request.response.detachSocket(writeHeaders: false)).destroy();
         return;
       }
-      result = {'id': body['id'], 'accepted': true, 'duplicate': duplicate};
+      result = {
+        'id': body['id'],
+        'accepted': true,
+        'duplicate': duplicate,
+        if (recovered) 'recovered': true,
+      };
       request.response.statusCode = 202;
       if (publishPrompts) {
         final message = <String, dynamic>{
