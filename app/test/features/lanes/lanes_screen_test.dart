@@ -17,6 +17,7 @@ import 'package:remote_cli/features/handoff/handoff_service.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_screen.dart';
+import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
@@ -169,6 +170,9 @@ void main() {
         connectionManagerProvider.overrideWith(() => manager),
         sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
         staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, _) => DormantRefreshTimer(),
+        ),
+        opencodeIdleArchiveTimerProvider.overrideWithValue(
           (_, _) => DormantRefreshTimer(),
         ),
       ],

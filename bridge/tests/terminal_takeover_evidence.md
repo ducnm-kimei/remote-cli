@@ -3,7 +3,7 @@
 Phạm vi thực thi: worktree `071` trên macOS; toàn bộ fixture HOME, config,
 transcript, SQLite và tiến trình CLI giả nằm trong worktree này.
 
-## Kết quả tự động
+## Kết quả tự động trước phiên tiếp tục
 
 - Python `test_terminal_takeover.py` kiểm tra qua HTTP: terminal nghỉ thiếu
   `confirmActive` → 409 `session_active`; xác nhận → nhận prompt, spawn bằng
@@ -26,6 +26,54 @@ transcript, SQLite và tiến trình CLI giả nằm trong worktree này.
   Bài 10.000 transcript: cold 0,408 s, snapshot 0,015 s, restart 0,405 s.
 - `flutter build ios --simulator --debug --no-pub`: thành công;
   Xcode 45,0 giây, tạo `app/build/ios/iphonesimulator/Runner.app`.
+
+## Phiên tiếp tục sau merge (2026-12-07)
+
+- Fetch thành công và hợp nhất `origin/main` tại `3544bd6` (task 085) bằng
+  `git merge --no-commit --no-ff origin/main`; không có xung đột. Nội dung tám
+  file của task 085 giữ nguyên so với `origin/main`. Merge đang chờ script điều
+  phối commit theo `AGENTS.md`.
+- Rà lại diff task 071: banner, xác nhận, bảo vệ `terminal_busy`, kiểm tra lại
+  trước spawn/nhận prompt, nguồn `app`, không can thiệp tiến trình ngoài và
+  hành vi headless/Antigravity/OpenCode đều phù hợp đặc tả.
+- Verify lượt đầu sau merge đã tải dependency thành công, format/analyze xanh,
+  1.297 Dart qua/2 skip. Python chạy 269 test, đỏ ở hai test retry xác thực:
+  `test_auth_rejection_preserves_outbox_id_and_allows_retry_after_login` và
+  `test_all_allowed_magic_types_and_auth_retry_with_images`.
+- Tái hiện có kiểm soát: sau retry thành công, bộ tự hoàn tất đóng runtime và
+  lưu trữ phiên trước khi test quan sát; trạng thái bền vẫn `finished/idle` và
+  `archived:true`. Hai test cũ chỉ chờ runtime tồn tại nên timeout 20 giây.
+  Sửa test chờ tin đã xác nhận trong lịch sử và phiên đã tự hoàn tất; kiểm tra
+  không còn runtime rồi retry cùng ID vẫn trả `duplicate:true`.
+- Hai test vừa sửa cùng 11 test tiếp quản HTTP đều xanh: 13 test trong 38,738 s.
+  Log: `bridge/tests/.terminal-takeover-targeted-resume.log`.
+- Verify kế tiếp qua hai test retry, nhưng phát hiện cùng kiểu đua trong
+  `test_credentials_reach_acp_and_headless_and_restart_idle_children`: runtime
+  Antigravity đã bị tự hoàn tất trước lúc test đọc credential. Giữ runtime riêng
+  cho test này bằng mock `completion_protected`, theo test pipe-reuse kế bên;
+  không sửa code/hành vi Antigravity. Test đích xanh trong 9,094 s.
+  Log: `bridge/tests/.terminal-takeover-agy-targeted.log`.
+- Lượt tiếp theo phát hiện test credential Claude cũng chờ runtime sau khi tự
+  hoàn tất. Giữ runtime riêng cho phép kiểm tra đổi credential của cả hai CLI;
+  helper `idle()` dùng chung nhận thêm trạng thái bền `finished/idle` khi runtime
+  đã đóng, vẫn không nhận phiên mới chưa gửi (`idle`) là lượt đã hoàn tất.
+  Test retry xác nhận helper hoạt động cả sau khi runtime bị xoá.
+- Nhóm hồi quy cuối xanh 15/15 trong 56,446 s (bốn test từng lỗi và 11 test tiếp
+  quản). Log: `bridge/tests/.terminal-takeover-targeted-complete.log`.
+- **Kết quả cuối: `scripts/verify.sh` xanh**, mã thoát 0: format 329 file không đổi,
+  analyze không có lỗi; 1.297 Dart qua/2 skip; Python chạy 269 test trong 348,084 s,
+  4 skip, không lỗi. Đo 10.000 transcript: cold 0,461 s, warm 0,016 s,
+  restart 0,441 s. Log: `bridge/tests/.terminal-takeover-validation.log`.
+- **Build iOS Simulator xanh**, mã thoát 0:
+  `flutter build ios --simulator --debug --no-pub`, Xcode 20,8 s,
+  tạo `app/build/ios/iphonesimulator/Runner.app`.
+  Log: `bridge/tests/.terminal-takeover-ios-build-resume.log`.
+- Smoke sau verify: `python3 bridge/tests/headless_smoke.py` trả
+  `{"status":"not_installed"}`. Chưa thể kiểm chứng hai thao tác tiếp quản/chặn
+  khi bận với Claude thật trong PATH của môi trường agent.
+  Log: `bridge/tests/.terminal-takeover-smoke-resume.log`.
+- Các lượt dài chạy nền bằng `nohup`, stdin đóng, log trong worktree; giới hạn
+  120 giây của công cụ không ngắt tiến trình kiểm tra.
 
 ## Kiểm chứng Claude thật trên Mac
 

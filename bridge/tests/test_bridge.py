@@ -146,7 +146,13 @@ class BridgeTest(unittest.TestCase):
             # Observe the final state after finish()/fail() release the shared lock.
             with self.bridge.lock:
                 runtime = self.bridge.runtimes.get(sid)
-                return runtime is not None and runtime.status != "busy"
+                if runtime is not None:
+                    return runtime.status != "busy"
+                # Automatic completion may have already closed the successful
+                # child. A fresh/unsent idle session is not a completed turn.
+                row = self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                value = json.loads(row[0]) if row else {}
+                return value.get("state") == "finished" and value.get("status") == "idle"
         return wait_for(finished, description="session %s to finish its turn" % sid)
 
     def test_auth_errors_and_info(self):
@@ -399,6 +405,11 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn(text, log.read_text())
 
     def test_credentials_reach_claude_and_restart_idle_children(self):
+        # Keep the pipe alive for credential-driven restart assertions, as in
+        # the pipe-reuse test; completion/EOF is covered independently.
+        completion = mock.patch.object(self.bridge, "completion_protected", return_value=True)
+        completion.start()
+        self.addCleanup(completion.stop)
         sid = self.create()
         previous = None
         for key in (secrets.token_urlsafe(32), secrets.token_urlsafe(32), None):
@@ -446,10 +457,19 @@ class BridgeTest(unittest.TestCase):
             status, receipt = self.prompt(sid, text, pid)
             self.assertEqual(status, 202)
             self.assertFalse(receipt["duplicate"])
-            self.idle(sid)
+            # Successful completion can close/remove the runtime before this
+            # observer runs. A confirmed user message survives that cleanup.
+            wait_for(lambda: any(row["id"] == pid and not row.get("pending") for row in
+                                 self.request("GET", "/sessions/" + sid + "/messages")[1]),
+                     description="retried prompt to be confirmed in history")
+            wait_for(lambda: self.request("GET", "/sessions/" + sid)[1].get("archived"),
+                     description="successful auth retry to auto-complete")
+            self.assertNotIn(sid, self.bridge.runtimes)
+            self.idle(sid)  # The shared observer must also work after runtime cleanup.
             self.assertTrue(self.prompt(sid, text, pid)[1]["duplicate"])
             messages = self.request("GET", "/sessions/" + sid + "/messages")[1]
             self.assertEqual(len([row for row in messages if row["id"] == pid]), 1)
+            self.assertTrue(any(row["role"] == "assistant" for row in messages))
             (self.work / "auth-enabled").unlink()
         log = (self.state / "bridge.log").read_text()
         self.assertNotIn("Please run /login", log)
