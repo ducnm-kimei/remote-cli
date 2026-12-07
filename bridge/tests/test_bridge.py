@@ -594,6 +594,44 @@ class BridgeTest(unittest.TestCase):
             self.assertFalse(self.bridge.files.orphaned_tools(path))
             self.assertEqual(scan.call_count, 1)
 
+    def test_cold_list_shares_transcript_open_with_exact_recovery_scan(self):
+        sid = self.create()
+        path = self.orphan_transcript(sid)
+        user, orphan = path.read_text().splitlines()
+        padding = (json.dumps({"type": "progress", "padding": "x" * 2000}) + "\n") * 32
+        # Neither metadata window contains the orphan in this large transcript.
+        path.write_text(user + "\n" + padding + orphan + "\n" + padding)
+        original_open, opens = Path.open, []
+
+        def tracked(target, *args, **kwargs):
+            if target == path:
+                opens.append(target)
+            return original_open(target, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", tracked):
+            session = next(value for value in self.bridge.sessions() if value["id"] == sid)
+            self.assertTrue(session["needsRecovery"])
+            self.assertTrue(self.bridge.session(sid)["needsRecovery"])
+        self.assertEqual(opens, [path])
+        self.bridge.files.cache.clear()
+        self.bridge.files.orphan_cache.clear()
+        with mock.patch.object(Path, "open", tracked):
+            self.assertTrue(self.bridge.session(sid)["needsRecovery"])
+        self.assertEqual(opens, [path])
+
+    def test_recovery_ignores_unfinished_tail_across_reverse_chunks(self):
+        sid = self.create()
+        path = self.orphan_transcript(sid)
+        original = path.read_bytes()
+        unfinished_result = json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "orphan-1", "content": "done"}]}}).encode()
+        for prefix in (b"", b"x" * 70000):
+            with self.subTest(tail_size=len(prefix) + len(unfinished_result)):
+                path.write_bytes(original + prefix + unfinished_result)
+                session = next(value for value in self.bridge.sessions() if value["id"] == sid)
+                self.assertTrue(session["needsRecovery"])
+                self.assertTrue(self.bridge.session(sid)["needsRecovery"])
+
     def test_log_is_private_and_never_contains_prompt_or_password(self):
         sid = self.create()
         text = "private-prompt-" + secrets.token_hex(24)

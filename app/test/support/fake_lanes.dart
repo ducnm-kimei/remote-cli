@@ -229,7 +229,9 @@ class FakeLanesController extends LanesController {
     creations.add((directory: directory, title: title));
     final session = OpencodeSession(
       id: 'ses_created',
-      projectId: initial.projects.firstWhere((p) => p.worktree == directory).id,
+      projectId: initial.projects
+          .firstWhere((p) => state.normalizeDirectory(p.worktree) == directory)
+          .id,
       directory: directory,
       title: title ?? 'Default title',
     );

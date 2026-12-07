@@ -4,7 +4,7 @@
 import argparse
 import base64
 import calendar
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import datetime
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -948,10 +948,10 @@ def make_logger(state):
     return logger
 
 
-def json_rows(path, reverse=False, max_record=MAX_RECORD):
+def json_rows(path, reverse=False, max_record=MAX_RECORD, stream=None):
     """Stream bounded records; reverse history needs only the requested tail page."""
     try:
-        with Path(path).open("rb") as stream:
+        with (nullcontext(stream) if stream is not None else Path(path).open("rb")) as stream:
             if not reverse:
                 while True:
                     line = stream.readline(max_record + 1)
@@ -981,7 +981,12 @@ def json_rows(path, reverse=False, max_record=MAX_RECORD):
                     pieces = (stream.read(size) + pending).split(b"\n")
                     pending = pieces.pop(0)
                     if first:
-                        pieces.pop()  # Ignore an unfinished last record.
+                        if pieces:
+                            pieces.pop()  # Ignore an unfinished last record.
+                        else:
+                            # The unfinished record spans this entire chunk.
+                            # Discard through its preceding newline, if any.
+                            pending, dropping = b"", True
                         first = False
                     for line in reversed(pieces):
                         if dropping:
@@ -1786,7 +1791,7 @@ class ClaudeFiles:
         return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                       reverse=True)
 
-    def metadata(self, path, info):
+    def metadata(self, path, info, check_recovery=False):
         key = str(path)
         signature = (info.st_mtime_ns, info.st_size)
         cached = self.cache.get(key)
@@ -1809,6 +1814,10 @@ class ClaudeFiles:
             if info.st_size > 16384:
                 stream.seek(max(16384, info.st_size - 16384))
                 tail = stream.read(16384)
+            if check_recovery:
+                # Lists need exact recovery metadata too. Reuse this cold open;
+                # subsequent pages/restarts reuse the signature-keyed caches.
+                self.orphaned_tools(path, stream=stream)
         for index, window in enumerate((head, tail)):
             if index and info.st_size > 32768:
                 turn = ClaudeTurnMetadata()  # A gap is not evidence about the last turn.
@@ -1888,7 +1897,7 @@ class ClaudeFiles:
         for _, name, info in selected:
             path = Path(name)
             try:
-                session = self.metadata(path, info)
+                session = self.metadata(path, info, check_recovery=True)
                 self.paths[path.stem] = path
                 if not session["directory"] or (directory and directory != session["directory"]):
                     continue
@@ -1960,7 +1969,7 @@ class ClaudeFiles:
                     part["id"] = message["id"] + ":" + str(index)
         return list(reversed(result))
 
-    def orphaned_tools(self, path):
+    def orphaned_tools(self, path, stream=None):
         # Inspect IDs only. Tool arguments must never enter diagnostics.
         info = path.stat()
         signature = (info.st_mtime_ns, info.st_size)
@@ -1977,7 +1986,7 @@ class ClaudeFiles:
                 self.orphan_cache[path] = (signature, orphaned)
                 return orphaned
         resolved, orphaned = set(), set()
-        for row in json_rows(path, reverse=True):
+        for row in json_rows(path, reverse=True, stream=stream):
             if row.get("isSidechain") or row.get("parent_tool_use_id"):
                 continue
             for part in content_of(row):
@@ -2855,6 +2864,7 @@ class Bridge:
         self.scan_interval = 300
         self.disk_previews = {}
         self.disk_cache = {}
+        self.project_roots_cache = {}
         self.terminal_ids, self.terminal_at = set(), 0
         self.pending = {}
         self.always = set()
@@ -4229,6 +4239,59 @@ class Bridge:
                 continue  # A missing account/unreadable transcript is not proof of safety.
         self.log.info("sessions.recovery_flags_cleared count=%d", cleared)
 
+    def resolve_project_directories(self, body):
+        directories = body.get("directories")
+        if (not isinstance(directories, list) or len(directories) > 100 or
+                any(not isinstance(path, str) or not os.path.isabs(path) or
+                    len(path) > 4096 or "\0" in path for path in directories)):
+            raise ApiError(400, "invalid_directories", "Danh sách thư mục dự án không hợp lệ.")
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
+        roots = {}
+        deadline = time.monotonic() + 5
+        for directory in dict.fromkeys(directories):
+            with self.lock:
+                cached = self.project_roots_cache.get(directory)
+            if cached and time.monotonic() - cached[0] < 60:
+                root, worktree = cached[1:]
+            else:
+                if time.monotonic() >= deadline:
+                    break
+                root, worktree = None, None
+                try:
+                    result = subprocess.run(["git", "-C", directory, "rev-parse", "--git-common-dir", "--show-toplevel"],
+                        capture_output=True, text=True, timeout=min(1, max(.01, deadline - time.monotonic())),
+                        env=environment)
+                    lines = result.stdout.strip().splitlines()
+                    if result.returncode == 0 and len(lines) == 2:
+                        common, worktree = lines
+                        git_directory = (Path(directory) / common).resolve()
+                        # A linked worktree's common directory belongs to the
+                        # original checkout, regardless of branch/worktree names.
+                        if git_directory.name == ".git":
+                            root = str(git_directory.parent)
+                        else:
+                            result = subprocess.run(["git", "--git-dir", str(git_directory),
+                                "worktree", "list", "--porcelain"], capture_output=True,
+                                text=True, timeout=min(1, max(.01, deadline - time.monotonic())),
+                                env=environment)
+                            first = result.stdout.splitlines()[0] if result.stdout else ""
+                            if result.returncode == 0 and first.startswith("worktree "):
+                                root = first[len("worktree "):]
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    pass
+                with self.lock:
+                    if len(self.project_roots_cache) >= 4096:
+                        self.project_roots_cache.clear()
+                    self.project_roots_cache[directory] = (time.monotonic(), root, worktree)
+            if root:
+                paths = roots.setdefault(root, set())
+                if worktree and worktree != root:
+                    paths.add(worktree)
+        return [{"id": "project-root:" + root, "worktree": root,
+                 "sandboxes": sorted(path for path in paths if path != root)}
+                for root, paths in sorted(roots.items())]
+
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False):
         if backend not in (None, "claude", "antigravity", "opencode"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
@@ -5108,7 +5171,8 @@ class Bridge:
         if self.flag(sid).get("archived"):
             self.set_archive(sid, False, time.time())
         self.apply_flags(session, restore=False)
-        session.update(updatedAt=now(), status="idle", origin="app", state="idle", lastUserAt=time.time())
+        session.pop("error", None)
+        session.update(updatedAt=now(), status="idle", origin="app", state="idle", lastUserAt=time.time(), turnEnded=False)
         if session["title"] in ("Claude Code", "Antigravity"):
             session["title"] = text[:120] or "Ảnh đính kèm"
         if requested_model:
@@ -6195,7 +6259,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, bridge.archive(path[1], self.body()))
             else:
-                if path == ["accounts"]:
+                if path == ["projects", "resolve"]:
+                    self.respond(200, bridge.resolve_project_directories(self.body()))
+                elif path == ["accounts"]:
                     self.respond(201, bridge.add_account(self.body()))
                 elif len(path) == 3 and path[0] == "accounts" and path[2] == "restore":
                     self.respond(200, bridge.restore_account(path[1]))

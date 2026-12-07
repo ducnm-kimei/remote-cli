@@ -155,6 +155,7 @@ class HeadlessTest(unittest.TestCase):
         self.open_bridge()
         session = self.bridge.create({"backend": "claude", "directory": str(self.work)})
         runtime = mock.Mock(status=status, process=mock.Mock(pid=200), stopping=False)
+        runtime.process.poll.return_value = None
         self.bridge.runtimes[session["id"]] = runtime
         self.addCleanup(lambda: self.bridge and self.bridge.runtimes.clear())
         return session, runtime

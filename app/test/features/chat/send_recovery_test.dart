@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/multi_agent_client.dart';
 import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
@@ -15,10 +17,11 @@ class _Wire extends RcBridgeClient {
   bool probeFails = false;
   void Function()? onProbe;
   final notices = <String?>[];
-  var blocked = 0;
+  var blocked = 0, probes = 0;
 
   @override
   Future<BridgeSession> session(String id) async {
+    probes++;
     onProbe?.call();
     if (probeFails) throw const RcBridgeException('probe_failed', 'Chưa rõ');
     return BridgeSession.fromJson({
@@ -60,8 +63,10 @@ class _Native extends OpencodeClient {
   List<PendingRequest> permissions = [], questions = [];
   var aborts = 0, executions = 0, promptCalls = 0;
   Completer<void>? abortGate, abortStarted;
+  Completer<void>? promptGate, promptStarted;
   bool abortFails = false, remainsBusy = false, promptFails = false;
   final ids = <String>{};
+  final deliveries = <(String, String)>{};
   @override
   Future<List<OpencodeSession>?> globalSessions() async => rows;
   @override
@@ -84,7 +89,9 @@ class _Native extends OpencodeClient {
   @override
   Future<void> abort(String sessionId, {required String directory}) async {
     aborts++;
-    if (abortStarted != null && !abortStarted!.isCompleted) abortStarted!.complete();
+    if (abortStarted != null && !abortStarted!.isCompleted) {
+      abortStarted!.complete();
+    }
     await abortGate?.future;
     if (abortFails) throw OpencodeHttpException(500, 'POST', '/abort');
     if (!remainsBusy) {
@@ -106,8 +113,15 @@ class _Native extends OpencodeClient {
     List<ChatImageAttachment> attachments = const [],
   }) async {
     promptCalls++;
+    if (promptStarted != null && !promptStarted!.isCompleted) {
+      promptStarted!.complete();
+    }
+    await promptGate?.future;
     if (promptFails) throw OpencodeHttpException(409, 'POST', '/prompt');
-    if (ids.add(messageId!)) executions++;
+    if (messageId == null || deliveries.add((sessionId, messageId))) {
+      executions++;
+    }
+    if (messageId != null) ids.add(messageId);
   }
 }
 
@@ -120,12 +134,23 @@ void main() {
     sessions: native.rows,
     statuses: native.statuses,
   );
-  Future<void> send() => client.promptWithAttachments(
-    'ses_root',
-    directory: '/project',
-    text: 'next',
-    messageId: 'same-id',
-  );
+  Future<void> send({
+    String sessionId = 'ses_root',
+    String? messageId = 'same-id',
+    bool textOnly = false,
+  }) => textOnly
+      ? client.promptAsync(
+          sessionId,
+          directory: '/project',
+          text: 'next',
+          messageId: messageId,
+        )
+      : client.promptWithAttachments(
+          sessionId,
+          directory: '/project',
+          text: 'next',
+          messageId: messageId,
+        );
 
   setUp(() {
     wire = _Wire();
@@ -253,18 +278,136 @@ void main() {
     expect(native.executions, 0);
   });
 
-  test('retry after caller timeout joins recovery instead of aborting or sending twice', () async {
+  for (final textOnly in [false, true]) {
+    test(
+      'caller timeout during recovery shares delivery across prompt methods ($textOnly)',
+      () async {
+        now = now.add(const Duration(minutes: 10));
+        native.abortStarted = Completer<void>();
+        native.abortGate = Completer<void>();
+        final first = send(textOnly: textOnly);
+        await native.abortStarted!.future;
+        await expectLater(
+          first.timeout(Duration.zero),
+          throwsA(isA<TimeoutException>()),
+        );
+        final retry = send(textOnly: !textOnly);
+        await Future<void>.delayed(Duration.zero);
+        expect(native.aborts, 1);
+        expect(native.promptCalls, 0);
+        expect(wire.probes, 2);
+        native.abortGate!.complete();
+        await Future.wait([first, retry]);
+        expect(native.aborts, 1);
+        expect(native.promptCalls, 1);
+        expect(native.executions, 1);
+        expect(wire.notices, ['same-id']);
+      },
+    );
+  }
+
+  test(
+    'caller timeout while prompt is pending keeps retry in the same delivery',
+    () async {
+      now = now.add(const Duration(minutes: 10));
+      native.promptStarted = Completer<void>();
+      native.promptGate = Completer<void>();
+      final first = send();
+      await native.promptStarted!.future;
+      // The native turn can already be running before its HTTP reply arrives.
+      native.statuses['ses_root'] = const OpencodeSessionStatus(type: 'busy');
+      await expectLater(
+        first.timeout(Duration.zero),
+        throwsA(isA<TimeoutException>()),
+      );
+      final retry = send(textOnly: true);
+      await Future<void>.delayed(Duration.zero);
+      expect(native.aborts, 1);
+      expect(native.promptCalls, 1);
+      expect(wire.probes, 2);
+      native.promptGate!.complete();
+      await Future.wait([first, retry]);
+      expect(native.executions, 1);
+      expect(wire.notices, ['same-id']);
+    },
+  );
+
+  for (final messageId in <String?>['second-id', null]) {
+    test(
+      'same-session sends wait for recovery and delivery ($messageId)',
+      () async {
+        now = now.add(const Duration(minutes: 10));
+        native.abortStarted = Completer<void>();
+        native.abortGate = Completer<void>();
+        native.promptStarted = Completer<void>();
+        native.promptGate = Completer<void>();
+        final first = send();
+        await native.abortStarted!.future;
+        final second = send(messageId: messageId);
+        final third = send(messageId: messageId);
+        await Future<void>.delayed(Duration.zero);
+        expect(native.aborts, 1);
+        expect(native.promptCalls, 0);
+        expect(wire.probes, 2);
+        native.abortGate!.complete();
+        await native.promptStarted!.future;
+        await Future<void>.delayed(Duration.zero);
+        expect(native.promptCalls, 1);
+        expect(wire.probes, 2);
+        native.promptGate!.complete();
+        await Future.wait([first, second, third]);
+        expect(native.aborts, 1);
+        expect(native.promptCalls, messageId == null ? 3 : 2);
+        expect(native.executions, messageId == null ? 3 : 2);
+        expect(wire.notices, ['same-id']);
+      },
+    );
+  }
+
+  test('the same message ID in another session is independent', () async {
     now = now.add(const Duration(minutes: 10));
     native.abortStarted = Completer<void>();
     native.abortGate = Completer<void>();
     final first = send();
     await native.abortStarted!.future;
-    await expectLater(first.timeout(Duration.zero), throwsA(isA<TimeoutException>()));
-    final retry = send();
-    native.abortGate!.complete();
-    await Future.wait([first, retry]);
+    try {
+      await send(sessionId: 'ses_other').timeout(const Duration(seconds: 2));
+      expect(native.promptCalls, 1);
+      expect(native.executions, 1);
+    } finally {
+      native.abortGate!.complete();
+      await first;
+    }
     expect(native.aborts, 1);
-    expect(native.promptCalls, 1);
+    expect(native.promptCalls, 2);
+    expect(native.executions, 2);
+  });
+
+  test('failed recovery after caller timeout releases delivery and queue reservations', () async {
+    now = now.add(const Duration(minutes: 10));
+    native.abortStarted = Completer<void>();
+    native.abortGate = Completer<void>();
+    native.abortFails = true;
+    final first = send();
+    await native.abortStarted!.future;
+    await expectLater(
+      first.timeout(Duration.zero),
+      throwsA(isA<TimeoutException>()),
+    );
+    final retry = send();
+    final second = send(messageId: 'second-id');
+    final failures = Future.wait([
+      for (final attempt in [first, retry, second])
+        expectLater(attempt, throwsA(isA<OpencodeHttpException>())),
+    ]);
+    native.abortGate!.complete();
+    await failures;
+    expect(native.aborts, 2);
+    expect(native.promptCalls, 0);
+    expect(wire.notices, isEmpty);
+    native.abortFails = false;
+    await send();
+    expect(native.aborts, 3);
     expect(native.executions, 1);
     expect(wire.notices, ['same-id']);
   });
@@ -331,4 +474,3 @@ void main() {
     expect(state.progressEntries, hasLength(2));
   });
 }
-import 'dart:async';
