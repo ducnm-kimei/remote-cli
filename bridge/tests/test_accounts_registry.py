@@ -224,9 +224,14 @@ elif args == ['auth', 'status', '--json']:
         other = self.add("Other")
         aid = self.bridge.default_account
         endpoint = "/accounts/" + aid + "/logout"
-        body = {"backend": "claude", "directory": str(self.work), "account": aid}
+        repo = self.work / "repo"
+        rc.subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        body = {"backend": "claude", "directory": str(repo), "account": aid}
         code, session = self.request("POST", "/sessions", body)
         self.assertEqual(code, 201)
+        packet = self.bridge.handoff_packet(session["id"], {
+            "target": {"backend": "claude", "account": aid}, "reason": "manual"})
+        handoff = dict(body, handoffPacketId=packet["packetId"])
         (self.home / ".claude/logout-delay").touch()
         with ThreadPoolExecutor(max_workers=1) as pool:
             logout = pool.submit(self.request, "POST", endpoint)
@@ -238,17 +243,71 @@ elif args == ['auth', 'status', '--json']:
             self.assertLess(elapsed, 1)
             self.assertTrue(next(a for a in info["backends"][0]["accounts"] if a["id"] == aid)["busy"])
             self.assertFalse(logout.done())
-            for method, path, payload in (("POST", "/sessions", body),
+            for method, path, payload in (("POST", "/sessions", body), ("POST", "/sessions", handoff),
                     ("POST", "/sessions/" + session["id"] + "/prompt", {"id": "p", "text": "Fixture"}),
                     ("POST", endpoint, None), ("DELETE", "/accounts/" + aid, None)):
                 status, result = self.request(method, path, payload)
                 self.assertEqual((status, result["error"]["code"]), (409, "account_busy"))
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT COUNT(*) FROM handoff_links").fetchone()[0], 0)
             self.assertEqual(self.request("POST", "/sessions", dict(body, account=other["id"]))[0], 201)
             self.assertEqual(logout.result(timeout=5)[0], 200)
         self.assertNotIn(aid, self.bridge.logging_out)
         self.assertEqual(self.request("POST", "/sessions", body)[0], 201)
+        status, target = self.request("POST", "/sessions", handoff)
+        self.assertEqual(status, 201)
+        self.assertEqual(target["account"], aid)
+        self.assertEqual(target["handoffFrom"], session["id"])
+        self.assertEqual(self.request("POST", "/sessions", handoff)[1]["id"], target["id"])
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT COUNT(*) FROM handoff_links").fetchone()[0], 1)
         self.assertFalse(self.request("GET", "/info")[1]["backends"][0]["loggedIn"])
         print("Concurrent /info during 2s logout: %.3fms" % (elapsed * 1000))
+
+    def test_account_metadata_keeps_limit_on_cold_cached_refresh_hidden_and_restart_paths(self):
+        added = self.add("Limited")
+        aid = added["id"]
+        clear = {"blocked": False, "until": None, "scope": "unknown"}
+        self.assertEqual(added["limit"], clear)
+        self.bridge.create({"backend": "claude", "account": aid, "directory": str(self.work)})
+        self.bridge.refresh_snapshot(force=True)
+        expected = {"blocked": True, "until": "2030-01-01T00:00:00.000000Z", "scope": "five_hour"}
+        self.bridge.set_account_limit(aid, {"resetsAt": expected["until"], "scope": expected["scope"]})
+
+        def account_at(endpoint, hidden=False):
+            code, result = self.request("GET", endpoint)
+            self.assertEqual(code, 200)
+            rows = result["backends"][0]["accounts"] if endpoint.startswith("/info") else result
+            row = next(a for a in rows if a["id"] == aid)
+            for key in ("label", "configDir", "createdBy", "isDefault"):
+                self.assertEqual(row[key], added[key])
+            self.assertEqual(row["hidden"], hidden)
+            self.assertEqual(row["limit"], expected)
+            self.assertEqual(row["sessionCount"], 1)
+            self.assertFalse(row["busy"])
+            if "auth=false" not in endpoint:
+                self.assertIs(row["loggedIn"], False)
+
+        for endpoint in ("/info?auth=false", "/info", "/info", "/accounts", "/accounts?refresh=1", "/accounts?auth=false"):
+            account_at(endpoint)
+        code, hidden = self.request("DELETE", "/accounts/" + aid)
+        self.assertEqual(code, 200)
+        self.assertEqual(hidden["limit"], expected)
+        self.assertTrue(hidden["hidden"])
+        self.stop_bridge()
+        self.open_bridge()
+        self.bridge.refresh_snapshot(force=True)
+        self.assertNotIn(aid, [row["id"] for row in self.request("GET", "/accounts")[1]])
+        for endpoint in ("/info?includeHidden=1", "/accounts?includeHidden=1&refresh=1"):
+            account_at(endpoint, hidden=True)
+        code, restored = self.request("POST", "/accounts/" + aid + "/restore")
+        self.assertEqual(code, 200)
+        self.assertEqual(restored["limit"], expected)
+        account_at("/info")
+        self.bridge.clock = lambda: 1893456001
+        expected = clear
+        account_at("/accounts")
+        account_at("/info")
 
     def test_logout_failure_and_timeout_always_clear_flag_and_invalidate_info(self):
         aid = self.bridge.default_account
