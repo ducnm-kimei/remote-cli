@@ -127,6 +127,11 @@ class SessionCompletionTest(unittest.TestCase):
                 self.assertFalse(self.flag(sid).get("archived", False))
                 row["status"] = "idle"
                 path.write_text(json.dumps(row))
+                # A live terminal's freshly flushed transcript remains busy for
+                # takeover protection, even after its registry switches to idle.
+                with self.assertRaises(rc.ApiError):
+                    self.bridge.complete_session(sid)
+                self.clock += 11
                 self.assertTrue(self.bridge.complete_session(sid)["archived"])
                 self.assertEqual(transcript.read_bytes(), before)
 

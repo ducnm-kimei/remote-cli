@@ -211,7 +211,8 @@ class HeadlessTest(unittest.TestCase):
         self.assertNotIn(value["id"], self.bridge.missing_since)
 
     def test_interactive_registry_still_overrides_weak_fallback(self):
-        sid, _ = self.session_fixture()
+        sid, path = self.session_fixture()
+        os.utime(path, (time.time() - 20, time.time() - 20))
         directory = self.configs[0] / "sessions"
         directory.mkdir()
         started = int(time.time()) - 1

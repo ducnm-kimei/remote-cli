@@ -15,7 +15,8 @@ import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
-import '../../core/bridge/bridge_session_client.dart' show maxClaudeImageBytes;
+import '../../core/bridge/bridge_session_client.dart'
+    show maxClaudeImageBytes, terminalBusyMessage;
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
@@ -193,6 +194,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 
   Future<void> _send() async {
+    if (ref.read(chatControllerProvider(_key)).terminalBusy) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text(terminalBusyMessage)));
+      return;
+    }
     final text = _text.text;
     final attachments = ref.read(chatPreferencesProvider(_key)).attachments;
     if (text.trim().isEmpty && attachments.isEmpty) return;
@@ -225,9 +231,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         setState(() {});
       }
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           content: Text(
-            'Không gửi được tin nhắn. Bấm Gửi lại dưới tin để thử lại.',
+            ref.read(chatControllerProvider(_key)).error == terminalBusyMessage
+                ? terminalBusyMessage
+                : 'Không gửi được tin nhắn. Bấm Gửi lại dưới tin để thử lại.',
           ),
         ),
       );
@@ -859,10 +867,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           child: Column(
             children: [
               if (state.liveOnTerminal)
-                const Padding(
-                  key: ValueKey('terminal-live-banner'),
-                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  child: Text('Phiên đang chạy ở terminal — chỉ xem'),
+                Padding(
+                  key: const ValueKey('terminal-live-banner'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  child: Text(
+                    widget.lane.backend != AgentBackendId.claude
+                        ? 'Phiên đang mở ở terminal.'
+                        : state.terminalBusy
+                        ? terminalBusyMessage
+                        : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
+                  ),
                 ),
               if (state.liveKind == 'headless')
                 const Padding(

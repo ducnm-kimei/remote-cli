@@ -182,6 +182,7 @@ class ChatController extends Notifier<ChatState> {
       sessionId: key.sessionId,
       liveOnTerminal: lane?.liveOnTerminal ?? false,
       liveKind: lane?.liveKind,
+      sessionState: lane?.sessionState,
       waitingFor: lane?.waitingFor,
       authRequired:
           backend != null &&
@@ -197,11 +198,19 @@ class ChatController extends Notifier<ChatState> {
 
   List<ChatMessage> _outboxMessages(OutboxState outbox) => [
     for (final item in outbox.items)
-      if (item.sessionId == key.sessionId) item.message,
+      if (item.sessionId == key.sessionId)
+        item.copyWith(lastError: _promptError(item)).message,
     ...outbox.confirmed.where(
       (message) => message.info.sessionId == key.sessionId,
     ),
   ];
+
+  String? _promptError(OutboxItem item) => item.lastError == null
+      ? null
+      : (_client is BridgeSessionClient
+                ? (_client as BridgeSessionClient).promptError(item.messageId)
+                : null) ??
+            item.lastError;
 
   void _startPolling() {
     _pendingPoll?.cancel();
@@ -238,12 +247,12 @@ class ChatController extends Notifier<ChatState> {
         )) {
       _containsImagePrompt = true;
     }
-    final failure = outbox.items
+    final failedItem = outbox.items
         .where(
           (item) => item.sessionId == key.sessionId && item.lastError != null,
         )
-        .lastOrNull
-        ?.lastError;
+        .lastOrNull;
+    final failure = failedItem == null ? null : _promptError(failedItem);
     final previousError = _outboxError;
     _outboxError = outbox.storageError ?? failure;
     state = state.copyWith(
@@ -490,6 +499,7 @@ class ChatController extends Notifier<ChatState> {
                   resumeBlocked: session.needsRecovery,
                   liveOnTerminal: session.liveOnTerminal ?? false,
                   liveKind: session.liveKind,
+                  sessionState: session.state,
                   clearLiveKind: session.liveKind == null,
                   waitingFor: session.waitingFor,
                   clearWaitingFor: session.waitingFor == null,
@@ -816,9 +826,9 @@ class ChatController extends Notifier<ChatState> {
     }
     state = state.copyWith(
       error: _failures.isEmpty
-          ? null
+          ? _outboxError
           : '${_failures.values.join(' ')} Bấm Tải lại để phục hồi.',
-      clearError: _failures.isEmpty,
+      clearError: _failures.isEmpty && _outboxError == null,
     );
   }
 
@@ -1105,6 +1115,10 @@ class ChatController extends Notifier<ChatState> {
     List<ChatImageAttachment> attachments = const [],
     void Function()? onPersisted,
   }) {
+    if (state.terminalBusy) {
+      state = state.copyWith(error: terminalBusyMessage);
+      return Future.value(false);
+    }
     if ((text.trim().isEmpty && attachments.isEmpty) || _directory.isEmpty) {
       return Future.value(false);
     }
