@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/features/handoff/account_handoff_models.dart';
 import 'package:remote_cli/features/handoff/handoff_service.dart';
@@ -93,6 +94,13 @@ void main() {
             wire.bodies['/sessions/source/handoff-packet']!.single['depth'],
             'standard',
           );
+          expect(wire.bodies['/sessions/source']!.single, {
+            'archived': true,
+            'reason': 'handoff',
+            'takeover': pair.$2 == AgentBackendId.opencode
+                ? 'opencode:${link.newId}'
+                : link.newId,
+          });
         } else {
           expect(
             wire.calls.where((c) => c.contains('handoff-packet')),
@@ -145,6 +153,246 @@ void main() {
     expect(wire.promptPosts, 1);
     expect(wire.creates, 1);
   });
+  test('409 session_children_open retains accepted cleanup and retry never resends continuation', () async {
+    wire.archiveError = const RcBridgeException(
+      'session_children_open',
+      'Phiên còn phiên con đang mở.',
+      status: 409,
+    );
+    final link = await transfer(
+      AgentBackendId.claude,
+      AgentBackendId.antigravity,
+    );
+    expect(link.accepted, isTrue);
+    expect(saved!.accepted, isTrue);
+    expect(link.sourceArchive, SourceArchiveStatus.waiting);
+    expect(link.retrySourceArchive, isTrue);
+    expect(wire.rows['source']!['archived'], isNull);
+    expect(wire.bodies['/sessions/source']!.single, {
+      'archived': true,
+      'reason': 'handoff',
+      'takeover': 'antigravity:destination-1',
+    });
+    final receipt = saved!;
+    wire.archiveError = null;
+    final recovered = await HandoffService().resume(
+      client: accountHandoffClient(wire, native),
+      bridge: wire,
+      link: receipt,
+      saveLink: save,
+    );
+    expect(recovered.sourceArchive, SourceArchiveStatus.completed);
+    expect(wire.creates, 1);
+    expect(wire.promptPosts, 1);
+    expect(wire.archivePosts, 2);
+    expect(
+      wire.bodies['/sessions/source']!.last,
+      wire.bodies['/sessions/source']!.first,
+    );
+  });
+
+  for (final owner in ['headless', 'terminal', 'workflow']) {
+    test(
+      'idle OpenCode source owned by $owner cannot create/send/archive, including restart',
+      () async {
+        wire.processSignals = true;
+        wire.rows['native-source'] = {
+          ...AccountHandoffWire.sessionRow('native-source', 'opencode'),
+          'status': 'idle',
+          'state': 'idle',
+        };
+        wire.failCreate = true;
+        await expectLater(
+          transfer(AgentBackendId.opencode, AgentBackendId.claude),
+          throwsA(isA<RcBridgeException>()),
+        );
+        expect(saved, isNotNull);
+        final draft = saved!;
+        wire.failCreate = false;
+        wire.rows['native-source']!['liveKind'] = owner;
+        wire.rows['native-source']!['liveOnTerminal'] = owner == 'terminal';
+        await expectLater(
+          HandoffService().resume(
+            client: accountHandoffClient(wire, native),
+            bridge: wire,
+            link: draft,
+            saveLink: save,
+          ),
+          throwsStateError,
+        );
+        await expectLater(
+          HandoffService().transfer(
+            client: accountHandoffClient(wire, native),
+            bridge: wire,
+            serverId: 'server',
+            lane: native.rows.first,
+            target: const HandoffTarget(
+              backend: AgentBackendId.claude,
+              account: 'claude2',
+              label: 'claude2',
+            ),
+            reason: 'manual',
+            saveLink: save,
+          ),
+          throwsStateError,
+        );
+        expect(wire.creates, 0);
+        expect(wire.promptPosts, 0);
+        expect(wire.archivePosts, 0);
+        expect(wire.calls, isNot(contains('archive-native')));
+      },
+    );
+  }
+
+  for (final request in [
+    'native permission',
+    'native question',
+    'bridge permission',
+  ]) {
+    test('idle OpenCode with $request cannot hand off', () async {
+      const pending = PendingRequest(id: 'p', sessionId: 'native-source');
+      if (request == 'native permission') native.permissions.add(pending);
+      if (request == 'native question') native.questions.add(pending);
+      if (request == 'bridge permission') {
+        wire.permissionsFixture.add({
+          'id': 'p',
+          'backend': 'opencode',
+          'sessionId': 'native-source',
+          'tool': 'bash',
+        });
+      }
+      await expectLater(
+        transfer(AgentBackendId.opencode, AgentBackendId.claude),
+        throwsStateError,
+      );
+      expect(wire.creates, 0);
+      expect(wire.promptPosts, 0);
+      expect(wire.archivePosts, 0);
+      expect(wire.calls, isNot(contains('archive-native')));
+    });
+  }
+
+  test('OpenCode ownership starting during history blocks before destination creation', () async {
+    wire.processSignals = true;
+    wire.rows['native-source'] = {
+      ...AccountHandoffWire.sessionRow('native-source', 'opencode'),
+      'status': 'idle',
+      'state': 'idle',
+    };
+    native.onHistory = (id) async {
+      if (id == 'native-source') wire.rows[id]!['liveKind'] = 'headless';
+    };
+    await expectLater(
+      transfer(AgentBackendId.opencode, AgentBackendId.claude),
+      throwsStateError,
+    );
+    expect(wire.creates, 0);
+    expect(wire.promptPosts, 0);
+    expect(wire.calls, isNot(contains('archive-native')));
+  });
+
+  test('OpenCode source running again after create stays unsent across restart until idle', () async {
+    var resumeSource = true;
+    await expectLater(
+      service.transfer(
+        client: accountHandoffClient(wire, native),
+        bridge: wire,
+        serverId: 'server',
+        lane: native.rows.first,
+        target: const HandoffTarget(
+          backend: AgentBackendId.claude,
+          account: 'claude2',
+          label: 'claude2',
+        ),
+        reason: 'manual',
+        saveLink: (link) async {
+          await save(link);
+          if (link.newId.isNotEmpty && resumeSource) {
+            native.statuses['native-source'] = const OpencodeSessionStatus(
+              type: 'busy',
+            );
+          }
+        },
+      ),
+      throwsStateError,
+    );
+    expect(saved!.accepted, isFalse);
+    expect(wire.creates, 1);
+    expect(wire.promptPosts, 0);
+    expect(wire.calls, isNot(contains('archive-native')));
+    await expectLater(
+      HandoffService().resume(
+        client: accountHandoffClient(wire, native),
+        bridge: wire,
+        link: saved!,
+        saveLink: save,
+      ),
+      throwsStateError,
+    );
+    expect(wire.promptPosts, 0);
+    resumeSource = false;
+    native.statuses.clear();
+    final recovered = await HandoffService().resume(
+      client: accountHandoffClient(wire, native),
+      bridge: wire,
+      link: saved!,
+      saveLink: save,
+    );
+    expect(recovered.accepted, isTrue);
+    expect(recovered.sourceArchive, SourceArchiveStatus.completed);
+    expect(wire.creates, 1);
+    expect(wire.promptPosts, 1);
+  });
+
+  test('ownership returning after receipt defers native archive, retry archives without another prompt', () async {
+    wire.processSignals = true;
+    wire.rows['native-source'] = {
+      ...AccountHandoffWire.sessionRow('native-source', 'opencode'),
+      'status': 'idle',
+      'state': 'idle',
+    };
+    wire.onPrompt = (_) async {
+      wire.rows['native-source']!['liveKind'] = 'workflow';
+    };
+    final link = await transfer(AgentBackendId.opencode, AgentBackendId.claude);
+    expect(link.accepted, isTrue);
+    expect(link.sourceArchive, SourceArchiveStatus.waiting);
+    expect(wire.calls, isNot(contains('archive-native')));
+    wire.rows['native-source']!.remove('liveKind');
+    final recovered = await HandoffService().resume(
+      client: accountHandoffClient(wire, native),
+      bridge: wire,
+      link: saved!,
+      saveLink: save,
+    );
+    expect(recovered.sourceArchive, SourceArchiveStatus.completed);
+    expect(wire.calls.where((c) => c == 'archive-native'), hasLength(1));
+    expect(wire.promptPosts, 1);
+  });
+
+  test(
+    'native archive integration guard can retain accepted cleanup for task 086',
+    () async {
+      var allowed = false;
+      service = HandoffService(canArchiveNativeSource: (_, _) async => allowed);
+      final link = await transfer(
+        AgentBackendId.opencode,
+        AgentBackendId.claude,
+      );
+      expect(link.accepted, isTrue);
+      expect(link.sourceArchive, SourceArchiveStatus.waiting);
+      expect(wire.calls, isNot(contains('archive-native')));
+      allowed = true;
+      final recovered = await service.resume(
+        client: accountHandoffClient(wire, native),
+        bridge: wire,
+        link: saved!,
+        saveLink: save,
+      );
+      expect(recovered.sourceArchive, SourceArchiveStatus.completed);
+      expect(wire.promptPosts, 1);
+    },
+  );
   test('double tap and restart after bridge create response loss reuse packet and destination', () async {
     wire
       ..packetGate = Completer<void>()

@@ -1385,7 +1385,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       pinned: flags.pinned,
       archived: isSessionArchived(lane, flags),
       canRename: capabilities.rename,
-      canSummarize: capabilities.handoff,
+      canSummarize:
+          lane.backend == AgentBackendId.opencode && capabilities.handoff,
       canDelete: capabilities.delete,
     );
     if (!mounted || action == null) return;
@@ -1778,6 +1779,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       selectedId: _accountId,
       recentId: ref.watch(recentClaudeAccountProvider).asData?.value[_serverId],
     );
+    if (_backend == AgentBackendId.claude) _accountId ??= account?.id;
     ref.listen(sessionReadyBackendsProvider(_serverId), (previous, next) {
       if (next.contains(_backend) && previous?.contains(_backend) != true) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1882,7 +1884,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
               _label('Tài khoản Claude'),
               ClaudeAccountPicker(
                 accounts: accounts,
-                selectedId: account?.id,
+                selectedId: _accountId,
                 enabled: !_creating && _createdSession == null,
                 onSelected: (id) => setState(() => _accountId = id),
                 onRetry: () =>

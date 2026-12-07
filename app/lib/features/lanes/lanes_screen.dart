@@ -758,6 +758,7 @@ class _NewLaneDialogState extends ConsumerState<_NewLaneDialog> {
           .asData
           ?.value[widget.serverId],
     );
+    if (backend == AgentBackendId.claude) _accountId ??= account?.id;
     return PopScope(
       canPop: !_saving,
       child: AlertDialog(
@@ -777,7 +778,7 @@ class _NewLaneDialogState extends ConsumerState<_NewLaneDialog> {
                 const Text('Tài khoản Claude'),
                 ClaudeAccountPicker(
                   accounts: accounts,
-                  selectedId: account?.id,
+                  selectedId: _accountId,
                   enabled: !_saving,
                   onSelected: (id) => setState(() => _accountId = id),
                   onRetry: () => ref.invalidate(

@@ -294,11 +294,13 @@ class BridgePromptReceipt {
   BridgePromptReceipt.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
       accepted = json['accepted'] as bool,
-      duplicate = json['duplicate'] as bool;
+      duplicate = json['duplicate'] as bool,
+      recovered = json['recovered'] == true;
 
   final String id;
   final bool accepted;
   final bool duplicate;
+  final bool recovered;
 }
 
 class BridgeAttachment {

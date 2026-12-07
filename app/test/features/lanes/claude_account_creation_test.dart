@@ -20,7 +20,8 @@ import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/handoff/account_handoff_controller.dart';
 import 'package:remote_cli/router.dart';
-import 'package:flutter/material.dart' show Icons, ListTile, MaterialApp;
+import 'package:flutter/material.dart'
+    show FilledButton, Icons, ListTile, MaterialApp;
 import 'package:remote_cli/features/servers/server_repository.dart';
 
 import '../../support/fake_chat.dart';
@@ -500,4 +501,121 @@ void main() {
       await tester.pump();
     },
   );
+
+  for (final dialog in [false, true]) {
+    for (final invalid in ['logout', 'hidden', 'limit', 'removed']) {
+      testWidgets(
+        'selected B remains invalid while A is ready: dialog=$dialog invalid=$invalid',
+        (tester) async {
+          await show(tester);
+          await tester.pumpAndSettle();
+          if (dialog) {
+            Navigator.of(
+              tester.element(find.byKey(const ValueKey('new-session-capture'))),
+            ).pop();
+            await tester.pumpAndSettle();
+            await tester.pumpWidget(
+              UncontrolledProviderScope(
+                container: container,
+                child: const MaterialApp(home: LanesScreen(serverId: 'one')),
+              ),
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Lane mới'));
+            await tester.pumpAndSettle();
+          }
+          await reveal(tester, row('one-b'));
+          await tester.tap(row('one-b'));
+          await tester.pump();
+          final wire = wires['one']!;
+          switch (invalid) {
+            case 'logout':
+              wire.accountsFixture[1]['loggedIn'] = false;
+            case 'hidden':
+              wire.accountsFixture[1]['hidden'] = true;
+            case 'limit':
+              wire.accountsFixture[1]['limit'] = {'blocked': true};
+            case 'removed':
+              wire.accountsFixture.removeAt(1);
+          }
+          container.invalidate(claudeAccountInfoProvider('one'));
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('invalid-claude-account')),
+            findsOneWidget,
+          );
+          expect(
+            dialog
+                ? tester
+                      .widget<FilledButton>(find.byType(FilledButton))
+                      .onPressed
+                : create(tester).onPressed,
+            isNull,
+          );
+          expect(wire.creates, 0);
+          expect(
+            find.descendant(
+              of: row('one-a'),
+              matching: find.byIcon(CupertinoIcons.check_mark),
+            ),
+            findsNothing,
+          );
+          await reveal(tester, row('one-a'));
+          await tester.tap(row('one-a'));
+          await tester.pump();
+          await tester.tap(
+            dialog
+                ? find.text('Tạo lane')
+                : find.byKey(const ValueKey('create-session')),
+          );
+          await tester.pumpAndSettle();
+          expect(wire.bodies['/sessions']!.single['account'], 'one-a');
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump();
+        },
+      );
+    }
+
+    testWidgets(
+      'the initially displayed account is pinned across recent/account refresh: dialog=$dialog',
+      (tester) async {
+        await show(tester);
+        await tester.pumpAndSettle();
+        if (dialog) {
+          Navigator.of(
+            tester.element(find.byKey(const ValueKey('new-session-capture'))),
+          ).pop();
+          await tester.pumpAndSettle();
+          await tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: container,
+              child: const MaterialApp(home: LanesScreen(serverId: 'one')),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Lane mới'));
+          await tester.pumpAndSettle();
+        }
+        await container
+            .read(recentClaudeAccountProvider.notifier)
+            .remember('one', 'one-a');
+        wires['one']!.accountsFixture[1]['hidden'] = true;
+        container.invalidate(claudeAccountInfoProvider('one'));
+        await tester.pumpAndSettle();
+        expect(
+          dialog
+              ? tester.widget<FilledButton>(find.byType(FilledButton)).onPressed
+              : create(tester).onPressed,
+          isNull,
+        );
+        expect(wires['one']!.creates, 0);
+        expect(
+          find.byKey(const ValueKey('invalid-claude-account')),
+          findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+      },
+    );
+  }
 }

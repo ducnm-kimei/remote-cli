@@ -39,6 +39,7 @@ class AccountHandoffWire extends RcBridgeClient {
       },
   ];
   bool failArchive = false, failCreate = false, failPrompt = false;
+  RcBridgeException? archiveError;
   bool acceptLostPrompt = false, loseCreateResponse = false;
   bool nativeLoggedIn = true, antigravityLoggedIn = true;
   int creates = 0, promptPosts = 0, archivePosts = 0, resumePosts = 0;
@@ -183,6 +184,7 @@ class AccountHandoffWire extends RcBridgeClient {
     if (segments.length == 2) {
       if (method == 'PATCH') {
         archivePosts++;
+        if (archiveError case final error?) throw error;
         if (failArchive) {
           throw const RcBridgeException('offline', 'offline', status: 503);
         }
@@ -273,6 +275,11 @@ class AccountHandoffNativeClient extends OpencodeClient {
     ),
   ];
   final receipts = <String, List<ChatMessage>>{};
+  final statuses = <String, OpencodeSessionStatus>{};
+  final permissions = <PendingRequest>[];
+  final questions = <PendingRequest>[];
+  Future<void> Function(String)? onHistory;
+  Future<void> Function()? onCreate;
   bool loseCreateResponse = false, failPrompt = false, acceptLostPrompt = false;
   int creates = 0, prompts = 0;
   @override
@@ -280,13 +287,13 @@ class AccountHandoffNativeClient extends OpencodeClient {
   @override
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
-  }) async => {};
+  }) async => statuses;
   @override
   Future<List<PendingRequest>> pendingPermissions({String? directory}) async =>
-      [];
+      permissions;
   @override
   Future<List<PendingRequest>> pendingQuestions({String? directory}) async =>
-      [];
+      questions;
   @override
   Future<bool> supportsSessionArchive() async => true;
   @override
@@ -318,6 +325,7 @@ class AccountHandoffNativeClient extends OpencodeClient {
       directory: directory,
     );
     rows.add(session);
+    await onCreate?.call();
     if (loseCreateResponse) throw TimeoutException('lost create');
     return session;
   }
@@ -327,19 +335,22 @@ class AccountHandoffNativeClient extends OpencodeClient {
     String sessionId, {
     required String directory,
     int? limit = 100,
-  }) async =>
-      receipts[sessionId] ??
-      [
-        ChatMessage(
-          info: MessageInfo(id: 'u', sessionId: sessionId, role: 'user'),
-          parts: [
-            ChatPart({
-              'type': 'text',
-              'text': 'Original task: fix the bug, only change app code.',
-            }),
-          ],
-        ),
-      ];
+  }) async {
+    await onHistory?.call(sessionId);
+    return receipts[sessionId] ??
+        [
+          ChatMessage(
+            info: MessageInfo(id: 'u', sessionId: sessionId, role: 'user'),
+            parts: [
+              ChatPart({
+                'type': 'text',
+                'text': 'Original task: fix the bug, only change app code.',
+              }),
+            ],
+          ),
+        ];
+  }
+
   @override
   Future<void> promptAsync(
     String sessionId, {

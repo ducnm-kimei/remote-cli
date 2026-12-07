@@ -40,18 +40,7 @@ extension _AccountTransfer on HandoffService {
         );
       }
       final sourceClient = sessionClient(client, lane.id) ?? client;
-      BridgeSession? source;
-      if (sourceClient is BridgeSessionClient) {
-        source = await sourceClient.refreshSession(lane.id);
-        if (source.status == BridgeSessionStatus.busy ||
-            source.status == BridgeSessionStatus.active ||
-            source.waitingFor != null) {
-          throw StateError(
-            'Hãy dừng phiên đang chạy và trả lời quyền/câu hỏi trước khi chuyển.',
-          );
-        }
-      }
-      await _ensureSourceIdle(sourceClient, lane);
+      final source = await _ensureSourceIdle(client, lane, bridge: bridge);
       if (target.backend == AgentBackendId.claude && bridge != null) {
         final account = (await bridge.accounts(refresh: true))
             .where((a) => a.id == target.account)
@@ -156,7 +145,7 @@ extension _AccountTransfer on HandoffService {
           );
         }
       }
-      await _ensureSourceIdle(sourceClient, lane);
+      await _ensureSourceIdle(client, lane, bridge: bridge);
       final sourceAccount = source?.account;
       if (target.backend == AgentBackendId.claude && bridge != null) {
         final account = (await bridge.accounts(refresh: true))
@@ -236,45 +225,91 @@ extension _AccountTransfer on HandoffService {
     return operation.whenComplete(() => _running.remove(key));
   }
 
-  Future<void> _ensureSourceIdle(
+  Future<BridgeSession?> _ensureSourceIdle(
     OpencodeClient client,
-    OpencodeSession source,
-  ) async {
+    OpencodeSession source, {
+    RcBridgeClient? bridge,
+  }) async {
+    final selected = sessionClient(client, source.id) ?? client;
+    final daemon = selected is BridgeSessionClient
+        ? selected.bridge
+        : bridge ?? (client is MultiAgentClient ? client.bridge : null);
     final requests = await Future.wait([
-      client is BridgeSessionClient
-          ? client.bridge.permissions().then(
+      selected is BridgeSessionClient
+          ? selected.bridge.permissions().then(
               (rows) => rows
+                  .where((p) => p.backend == source.backend.name)
                   .map(
                     (p) => PendingRequest(
                       id: p.id,
-                      sessionId: client.scoped(p.sessionId),
+                      sessionId: selected.scoped(p.sessionId),
                     ),
                   )
                   .toList(),
             )
-          : client.pendingPermissions(directory: source.directory),
-      client.pendingQuestions(directory: source.directory),
+          : selected.pendingPermissions(directory: source.directory),
+      selected.pendingQuestions(directory: source.directory),
+      if (selected is! BridgeSessionClient && daemon != null)
+        daemon.permissions().then(
+          (rows) => [
+            for (final p in rows)
+              if (p.backend == source.backend.name)
+                PendingRequest(id: p.id, sessionId: p.sessionId),
+          ],
+        ),
     ]);
     if (requests.expand((r) => r).any((r) => r.sessionId == source.id)) {
       throw StateError(
         'Đang chờ quyền hoặc câu hỏi; hãy trả lời trước khi chuyển.',
       );
     }
-    final busy = client is BridgeSessionClient
-        ? const {
-            BridgeSessionStatus.busy,
-            BridgeSessionStatus.active,
-          }.contains((await client.refreshSession(source.id)).status)
-        : const {'busy', 'retry', 'active'}.contains(
-            (await client.sessionStatus(
-              directory: source.directory,
-            ))[source.id]?.type,
-          );
-    if (busy) {
+    // Keep the shared client's bridge ownership information even when the
+    // source's prompt/history APIs are served by the native OpenCode client.
+    if (selected is! BridgeSessionClient &&
+        const {'busy', 'retry', 'active'}.contains(
+          (await selected.sessionStatus(
+            directory: source.directory,
+          ))[source.id]?.type,
+        )) {
       throw StateError(
         'Phiên đang chạy. Hãy dừng (interrupt) trước khi chuyển.',
       );
     }
+    final signal = selected is BridgeSessionClient
+        ? await selected.refreshSession(source.id)
+        : daemon != null && (daemon.processSignals || daemon.scannedAt != null)
+        ? await daemon.session(source.id)
+        : source is AccountSession
+        ? source.source
+        : null;
+    if (signal != null) {
+      final expectedId = selected is BridgeSessionClient
+          ? selected.local(source.id)
+          : source.id;
+      if (signal.id != expectedId ||
+          signal.backend != source.backend.name ||
+          signal.directory != source.directory) {
+        throw StateError('Không xác nhận được ownership của phiên nguồn.');
+      }
+      if (signal.waitingFor != null ||
+          signal.state == AgentSessionState.waiting) {
+        throw StateError(
+          'Đang chờ quyền hoặc câu hỏi; hãy trả lời trước khi chuyển.',
+        );
+      }
+      if (signal.liveOnTerminal == true ||
+          signal.liveKind != null ||
+          signal.state == AgentSessionState.running ||
+          const {
+            BridgeSessionStatus.busy,
+            BridgeSessionStatus.active,
+          }.contains(signal.status)) {
+        throw StateError(
+          'Phiên đang chạy hoặc được terminal/workflow giữ. Hãy dừng (interrupt) trước khi chuyển.',
+        );
+      }
+    }
+    return signal;
   }
 
   Future<LaneLink> _createAccountDestination(
@@ -328,6 +363,15 @@ extension _AccountTransfer on HandoffService {
           : link.newTitle;
       registry?.beginHandoffTarget(expectedTitle);
       try {
+        await _ensureSourceIdle(
+          client,
+          OpencodeSession(
+            id: link.oldId,
+            directory: link.directory,
+            backend: link.sourceBackend,
+          ),
+          bridge: bridge,
+        );
         if (link.targetBackend == AgentBackendId.opencode) {
           created = await destination.createSession(
             link.directory,

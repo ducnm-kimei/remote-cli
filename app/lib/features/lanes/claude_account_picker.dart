@@ -26,8 +26,10 @@ BridgeAccount? selectedClaudeAccount(
   final available = (accounts.asData?.value ?? const <BridgeAccount>[]).where(
     (account) => claudeAccountUnavailable(account) == null,
   );
-  return available.where((account) => account.id == selectedId).firstOrNull ??
-      available.where((account) => account.id == recentId).firstOrNull ??
+  if (selectedId != null) {
+    return available.where((account) => account.id == selectedId).firstOrNull;
+  }
+  return available.where((account) => account.id == recentId).firstOrNull ??
       available.firstOrNull;
 }
 
@@ -104,6 +106,15 @@ class ClaudeAccountPicker extends StatelessWidget {
                   if (selectedId == account.id)
                     const Icon(CupertinoIcons.check_mark),
                 ],
+              ),
+            ),
+          if (selectedId != null &&
+              selectedClaudeAccount(accounts, selectedId: selectedId) == null)
+            const Padding(
+              key: ValueKey('invalid-claude-account'),
+              padding: EdgeInsets.all(16),
+              child: Text(
+                'Tài khoản đã chọn không còn sẵn sàng. Hãy chọn lại.',
               ),
             ),
           if (rows.isNotEmpty && selectedId == null)

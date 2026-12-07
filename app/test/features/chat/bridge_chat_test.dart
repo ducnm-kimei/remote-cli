@@ -661,6 +661,68 @@ void main() {
   );
 
   test(
+    '409 recovery retry auto-heals with the same outbox ID and clears the card',
+    () async {
+      fake.needsRecovery = true;
+      final controller = container.read(chatControllerProvider(key).notifier);
+      expect(await controller.send('gửi lại sau khi phục hồi'), isFalse);
+      await until(() => chat.read().resumeBlocked);
+      final pending = container
+          .read(outboxControllerProvider('server'))
+          .items
+          .single;
+      expect(pending.status, OutboxStatus.failed);
+      expect(fake.executions, 0);
+      fake.autoRecover = true;
+      expect(await controller.retry(pending.messageId), isTrue);
+      await until(
+        () =>
+            !chat.read().resumeBlocked &&
+            container.read(outboxControllerProvider('server')).items.isEmpty,
+      );
+      expect(chat.read().sessionError, isNull);
+      expect(fake.prompts.map((row) => row['id']).toSet(), {pending.messageId});
+      expect(fake.executions, 1);
+      expect(fake.requests.where((path) => path.endsWith('/recover')), isEmpty);
+      expect(
+        chat.read().progressEntries.where(
+          (entry) =>
+              entry.text == 'Đã bỏ lượt công cụ dở dang và gửi tin của bạn',
+        ),
+        hasLength(1),
+      );
+    },
+  );
+
+  test('reload clears a recovery error when the transcript is clean even with error status', () async {
+    final controller = container.read(chatControllerProvider(key).notifier);
+    fake.needsRecovery = true;
+    await fake.emit('session.error', {
+      'code': 'claude_resume_incomplete',
+      'message': 'Lượt chờ quyền bị gián đoạn.',
+    });
+    await until(() => chat.read().resumeBlocked);
+    fake.needsRecovery = false;
+    fake.status = 'error';
+    await controller.reload();
+    expect(chat.read().resumeBlocked, isFalse);
+    expect(chat.read().sessionError, isNull);
+  });
+
+  test('older bridge without recovery field still sends and reloads', () async {
+    fake.reportsRecovery = false;
+    final controller = container.read(chatControllerProvider(key).notifier);
+    await controller.reload();
+    expect(chat.read().resumeBlocked, isFalse);
+    expect(await controller.send('server cũ'), isTrue);
+    await until(
+      () => container.read(outboxControllerProvider('server')).items.isEmpty,
+    );
+    expect(fake.executions, 1);
+    expect(chat.read().resumeBlocked, isFalse);
+  });
+
+  test(
     'auth rejection before chat mounts is retained for the next chat route',
     () async {
       fake.publishPrompts = false;
