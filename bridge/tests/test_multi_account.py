@@ -13,7 +13,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from test_bridge import ROOT, rc, wait_for
+from test_bridge import ROOT, rc, wait_for, wait_json
 
 
 class MultiAccountTest(unittest.TestCase):
@@ -117,7 +117,8 @@ class MultiAccountTest(unittest.TestCase):
             self.bridge.prompt(session["id"], {"id": "p", "text": "permission"})
             pending = wait_for(self.bridge.permissions)[0]
             self.assertEqual(pending["sessionId"], session["id"])
-            launch = json.loads((self.work / "launch.json").read_text())
+            launch = wait_json(self.work / "launch.json", lambda row: row.get("config") == account["configDir"],
+                               description="Claude launch in account " + account["label"])
             self.assertEqual(launch["config"], account["configDir"])
             self.assertEqual(launch["args"][launch["args"].index("--resume") + 1], sid)
             self.bridge.reply(pending["id"], {"decision": "once"})
@@ -252,9 +253,10 @@ class MultiAccountTest(unittest.TestCase):
             result = subprocess.run([sys.executable, str(ROOT / "bridge/rc_bridge.py"),
                                      "--auth-action", action, "--auth-backend", "claude",
                                      "--auth-binary", str(probe), "--auth-config-dir", str(config)],
-                                    env=environment, cwd=self.work, capture_output=True, text=True, timeout=5)
+                                    env=environment, cwd=self.work, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0)
-            launch = json.loads((self.work / "auth-launch.json").read_text())
+            launch = wait_json(self.work / "auth-launch.json", lambda row: row.get("config") == str(config),
+                               description="auth helper to use the selected config")
             self.assertEqual(launch, {"config": str(config), "defaultKeyPresent": False})
             if action == "status":
                 self.assertEqual(json.loads(result.stdout), {"loggedIn": True, "email": "fixture@example.test", "plan": "pro"})
@@ -274,19 +276,29 @@ class MultiAccountTest(unittest.TestCase):
         (nested / (str(uuid.uuid4()) + ".jsonl")).write_text("{}\n")
         self.open_bridge()
         timings = []
-        for _ in range(2):
+        original_open = Path.open
+        reads = []
+
+        def record_open(path, *args, **kwargs):
+            if path.suffix == ".jsonl":
+                reads.append(path)
+            return original_open(path, *args, **kwargs)
+
+        for index in range(2):
             started = time.perf_counter()
-            code, page, cursor = self.request("/sessions?backend=claude")
+            reads.clear()
+            with mock.patch.object(Path, "open", record_open):
+                code, page, cursor = self.request("/sessions?backend=claude")
             timings.append(time.perf_counter() - started)
+            self.assertEqual(len(reads), 800 if index == 0 else 0,
+                             "A warm HTTP page must reuse cached transcript metadata")
             self.assertEqual(code, 200)
             self.assertEqual(len(page), 800)
             self.assertIsNotNone(cursor)
-        self.assertLess(timings[0], 5)
-        self.assertLess(timings[1], 1)
+        self.assertLess(max(timings), 15)  # Hang guard; opens and metadata rows enforce the budget.
         self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
         self.stop_bridge()
         self.open_bridge()
-        original_open = Path.open
         def no_transcript_read(path, *args, **kwargs):
             if path.suffix == ".jsonl":
                 raise AssertionError("Restart read transcript instead of SQLite")
@@ -295,7 +307,8 @@ class MultiAccountTest(unittest.TestCase):
             started = time.perf_counter()
             self.assertEqual(len(self.request("/sessions?backend=claude")[1]), 800)
             restarted = time.perf_counter() - started
-        self.assertLess(restarted, 1)
+        self.assertLess(restarted, 15)
+        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
         oldest_account = next(aid for aid, account in self.bridge.accounts.items()
                               if account["configDir"] == str(self.configs[3].resolve()))
         self.assertEqual(len(self.bridge.messages(oldest_account + ":" + str(uuid.UUID(int=10000)), 100, None)), 1)
@@ -452,6 +465,8 @@ class MultiAccountTest(unittest.TestCase):
         self.bridge.prompt(sid, {"id": "wait", "text": "wait"})
         self.assertEqual(self.bridge.session(sid)["state"], "running")
         self.bridge.interrupt(sid)
+        wait_for(lambda: self.bridge.session(sid)["state"] == "stopped",
+                 description="interrupted session lookup to observe the exited process")
         self.assertEqual(self.bridge.session(sid)["state"], "stopped")
         self.stop_bridge()
         self.open_bridge()
