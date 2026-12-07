@@ -46,7 +46,9 @@ class ImageTest(unittest.TestCase):
         image = self.image(sid)
         self.assertEqual(self.send(sid, [image])[0], 202)
         self.idle(sid)
-        received = json.loads((self.work / "received-image.json").read_text())
+        received = helpers.wait_json(self.work / "received-image.json", lambda row:
+                                     row.get("message", {}).get("content", [{}])[0].get("text") == "Mô tả ảnh",
+                                     description="Claude image prompt with caption")
         content = received["message"]["content"]
         self.assertEqual(content[0], {"type": "text", "text": "Mô tả ảnh"})
         self.assertEqual(content[1], {"type": "image", "source": {
@@ -60,11 +62,14 @@ class ImageTest(unittest.TestCase):
         self.assertTrue(self.send(sid, [dict(image, name="different label")])[1]["duplicate"])
         self.assertEqual(self.send(sid, [image], pid="only", text="")[0], 202)
         self.idle(sid)
-        content = json.loads((self.work / "received-image.json").read_text())["message"]["content"]
+        content = helpers.wait_json(self.work / "received-image.json", lambda row:
+                                    [block.get("type") for block in row.get("message", {}).get("content", [])] == ["image"],
+                                    description="Claude image-only prompt")["message"]["content"]
         self.assertEqual([block["type"] for block in content], ["image"])
         self.restart()
         self.assertTrue(self.send(sid, [image])[1]["duplicate"])
-        self.assertEqual(len((self.work / "prompts.count").read_text().splitlines()), 2)
+        self.assertEqual(len(helpers.wait_file(self.work / "prompts.count", lambda text: len(text.splitlines()) == 2,
+                                              description="two accepted image prompts").splitlines()), 2)
         log = (self.state / "bridge.log").read_text()
         self.assertNotIn(image["path"], log)
         self.assertNotIn(content[0]["source"]["data"], log)
@@ -89,7 +94,9 @@ class ImageTest(unittest.TestCase):
             image = dict(self.image(sid, name="file-" + str(index), data=data), mime=mime)
             self.assertEqual(self.send(sid, [image], pid=str(index))[0], 202)
             self.idle(sid)
-            content = json.loads((self.work / "received-image.json").read_text())["message"]["content"][-1]
+            content = helpers.wait_json(self.work / "received-image.json", lambda row:
+                                        row.get("message", {}).get("content", [{}])[-1].get("source", {}).get("media_type") == mime,
+                                        description="Claude image MIME=" + mime)["message"]["content"][-1]
             self.assertEqual(content["source"]["media_type"], mime)
             self.assertEqual(base64.b64decode(content["source"]["data"]), data)
         image = self.image(sid)
@@ -240,7 +247,7 @@ class AntigravityImageTest(unittest.TestCase):
     idle = agy_helpers.AntigravityTest.idle
     start = agy_helpers.AntigravityTest.start
     refresh = agy_helpers.AntigravityTest.refresh
-    rows = agy_helpers.AntigravityTest.rows
+    wait_rows = agy_helpers.AntigravityTest.wait_rows
 
     def image(self, sid, data=PNG):
         path = attachment_root(self.work, sid, "antigravity") / "screen.png"
@@ -256,10 +263,13 @@ class AntigravityImageTest(unittest.TestCase):
         self.assertEqual(info["promptCapabilities"], {"image": True, "audio": False, "embeddedContext": True})
         sid = self.create()
         image = self.image(sid)
-        for pid, text in (("caption", "Mô tả ảnh"), ("only", "")):
+        for index, (pid, text) in enumerate((("caption", "Mô tả ảnh"), ("only", "")), 1):
             self.assertEqual(self.send(sid, [image], pid=pid, text=text)[0], 202)
             self.idle(sid)
-            request = [row for row in self.rows("agy-acp-requests.jsonl") if row.get("method") == "session/prompt"][-1]
+            requests = self.wait_rows("agy-acp-requests.jsonl", lambda rows: len([
+                row for row in rows if row.get("method") == "session/prompt"]) == index,
+                description="ACP image prompt number %d" % index)
+            request = [row for row in requests if row.get("method") == "session/prompt"][-1]
             prompt = request["params"]["prompt"]
             self.assertEqual(prompt[-1], {"type": "image", "mimeType": "image/png", "data": base64.b64encode(PNG).decode()})
             self.assertEqual([block["type"] for block in prompt], ["text", "image"] if text else ["image"])

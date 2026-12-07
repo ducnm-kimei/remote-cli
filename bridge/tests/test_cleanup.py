@@ -256,16 +256,27 @@ class CleanupTest(unittest.TestCase):
             path.write_text(raw)
             self.age(path)
         timings = []
+        original_open = Path.open
+        reads = []
+
+        def record_open(path, *args, **kwargs):
+            if path.suffix == ".jsonl":
+                reads.append(path)
+            return original_open(path, *args, **kwargs)
+
         for index in range(3):
             if index == 2:
                 self.bridge.close()
                 self.open()
             start = time.monotonic()
-            page = self.bridge.disk_page(limit=100)
+            reads.clear()
+            with mock.patch.object(Path, "open", record_open):
+                page = self.bridge.disk_page(limit=100)
             timings.append(time.monotonic() - start)
+            self.assertEqual(len(reads), 100 if index == 0 else 0,
+                             "Only a cold page may open its 100 transcripts")
             self.assertEqual(len(page["sessions"]), 100)
             self.assertIsNotNone(page["nextCursor"])
             self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 100)
-        self.assertLess(timings[0], 5)
-        self.assertLess(max(timings[1:]), 1)
+        self.assertLess(max(timings), 15)  # Hang guard; file/row bounds verify the cache.
         print("10k disk preview: cold=%.3fs warm=%.3fs restart=%.3fs" % tuple(timings))

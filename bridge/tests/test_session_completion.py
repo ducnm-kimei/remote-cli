@@ -185,7 +185,8 @@ class SessionCompletionTest(unittest.TestCase):
         results, errors = [], []
         def stop():
             closing.set()
-            release.wait(2)
+            if not release.wait(20):
+                raise AssertionError("Owned process close was not released")
             runtime.process.poll.return_value = 0
         runtime.stop.side_effect = stop
         def complete():
@@ -203,13 +204,18 @@ class SessionCompletionTest(unittest.TestCase):
             closer = threading.Thread(target=complete)
             sender = threading.Thread(target=prompt)
             closer.start()
-            self.assertTrue(closing.wait(2))
-            sender.start()
-            self.assertTrue(sending.wait(2))
-            send.assert_not_called()
-            release.set()
-            closer.join(3)
-            sender.join(3)
+            try:
+                self.assertTrue(closing.wait(20), "Owned process did not start closing")
+                sender.start()
+                self.assertTrue(sending.wait(20), "Next prompt did not start")
+                send.assert_not_called()
+            finally:
+                release.set()
+                closer.join(20)
+                if sender.ident is not None:
+                    sender.join(20)
+            self.assertFalse(closer.is_alive())
+            self.assertFalse(sender.is_alive())
             self.assertEqual(errors, [])
             self.assertEqual(results, [{"accepted": True}])
             send.assert_called_once()
@@ -317,7 +323,7 @@ class CompletionPipeTest(unittest.TestCase):
         def archived():
             with self.bridge.lock:
                 return self.bridge.flag(sid).get("archived")
-        wait_for(archived, timeout=8)
+        wait_for(archived, description="completed owned process to exit and session to archive")
         self.assertIsNotNone(process.poll())
         self.assertEqual(self.request("GET", "/sessions?backend=" + self.backend)[1], [])
         history = self.request("GET", "/sessions/" + sid + "/messages")[1]
