@@ -153,6 +153,11 @@ class AntigravityTest(unittest.TestCase):
         self.assertFalse((self.work / "agy-prompts.jsonl").exists())
 
     def test_credentials_reach_acp_and_headless_and_restart_idle_children(self):
+        # This test inspects/restarts idle children; automatic completion must
+        # not close them between observing idle and checking their credentials.
+        completion = mock.patch.object(self.bridge, "completion_protected", return_value=True)
+        completion.start()
+        self.addCleanup(completion.stop)
         inherited = secrets.token_urlsafe(32)
         self.agy_env["GEMINI_API_KEY"] = inherited
         invocations = 0

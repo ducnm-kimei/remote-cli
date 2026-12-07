@@ -1,4 +1,5 @@
 import '../../core/opencode/chat_models.dart';
+import '../../core/agents/session_classification.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../progress/progress_state.dart';
@@ -9,6 +10,17 @@ ChatState apply(ChatState state, OpencodeEvent event) {
   if (event.sessionID != state.sessionId) return state;
   final properties = event.properties;
   switch (event.type) {
+    case 'session.updated':
+      final info = jsonObject(properties['info']);
+      return state.copyWith(
+        liveOnTerminal: info['liveOnTerminal'] as bool?,
+        liveKind: jsonString(info['liveKind']),
+        clearLiveKind: info.containsKey('liveKind') && info['liveKind'] == null,
+        sessionState: AgentSessionState.parse(info['state']),
+        waitingFor: jsonString(info['waitingFor']),
+        clearWaitingFor:
+            info.containsKey('waitingFor') && info['waitingFor'] == null,
+      );
     case 'session.stale':
       final threshold = properties['thresholdMinutes'];
       final entry = ProgressEntry(
@@ -131,6 +143,7 @@ ChatState apply(ChatState state, OpencodeEvent event) {
             ? []
             : null,
         status: jsonString(status['type']) ?? 'idle',
+        sessionState: AgentSessionState.parse(status['state']),
         statusMessage: jsonString(status['message']),
         clearStatusMessage: status['message'] == null,
         clearSessionError: true,
