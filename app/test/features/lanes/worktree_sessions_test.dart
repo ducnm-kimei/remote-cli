@@ -232,7 +232,7 @@ void main() {
     expect(state.lanes['nested']!.projectId, 'nested');
     expect(state.projectLabel(state.lanes['external']!), 'remote-cli');
     expect(state.worktreeLabel(state.lanes['external']!), 'feature');
-    expect(state.worktreeLabel(state.lanes['claude:branch']!), isNull);
+    expect(state.worktreeLabel(state.lanes['claude:branch']!), '081');
   });
 
   test('v1 uses a single global list request for one page', () async {

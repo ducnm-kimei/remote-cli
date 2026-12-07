@@ -34,6 +34,7 @@ import 'claude_accounts.dart';
 import 'session_preferences.dart';
 import 'session_completion.dart';
 import 'opencode_idle_archive.dart';
+import 'project_directories.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -765,6 +766,13 @@ class LanesController extends Notifier<LaneState> {
     final before = state;
     state = apply(state, event);
     final updated = state.lanes[event.sessionID];
+    if (updated != null &&
+        (event.type == 'session.created' || event.type == 'session.updated') &&
+        before.lanes[updated.id]?.directory != updated.directory &&
+        before.normalizeDirectory(updated.directory) == updated.directory &&
+        !before.worktreeRoots.containsKey(updated.directory)) {
+      unawaited(_resolveLiveProjectDirectory(updated.directory));
+    }
     if (updated?.backend == AgentBackendId.opencode &&
         updated?.liveKind != 'headless' &&
         (event.type == 'session.idle' ||
@@ -819,6 +827,18 @@ class LanesController extends Notifier<LaneState> {
     if (backendForSession(event.sessionID ?? '') == AgentBackendId.opencode) {
       ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
     }
+  }
+
+  Future<void> _resolveLiveProjectDirectory(String directory) async {
+    final client = _client;
+    final generation = _generation;
+    if (client == null || directory.isEmpty) return;
+    final roots = await resolveProjectDirectories(client, [directory]);
+    if (!_current(generation) || roots.isEmpty) return;
+    if (state.isLoading) _refreshAgain = true;
+    state = state.copyWith(
+      projects: mergeProjectDirectories([...state.projects, ...roots]),
+    );
   }
 
   Future<void> _resumeCompletedSession(Lane lane) async {
@@ -1140,6 +1160,7 @@ class LanesController extends Notifier<LaneState> {
                 title: lane.title,
                 directory: lane.directory,
                 projectId: lane.projectId,
+                projectRoot: lane.projectRoot,
                 backend: lane.backend,
                 updatedAt: lane.updatedAt,
                 archivedAt: lane.archivedAt,
@@ -1181,6 +1202,15 @@ class LanesController extends Notifier<LaneState> {
       await client.applyProcessSnapshot(sessionMap, statuses);
     }
     final sessions = sessionMap.values.toList();
+    projects.addAll(
+      state.projects.where((project) => project.id.startsWith('project-root:')),
+    );
+    projects.addAll(
+      await resolveProjectDirectories(
+        client,
+        sessions.map((session) => session.directory),
+      ),
+    );
     final activityAt = <String, DateTime>{};
     await Future.wait(
       sessions
@@ -1239,7 +1269,7 @@ class LanesController extends Notifier<LaneState> {
           }),
     );
     var snapshot = laneSnapshot(
-      projects: projects,
+      projects: mergeProjectDirectories(projects),
       sessions: sessions,
       statuses: statuses,
       permissions: permissions,
@@ -1318,6 +1348,14 @@ class LanesController extends Notifier<LaneState> {
     final client = _client;
     final generation = _generation;
     if (client == null) throw StateError('Server chưa sẵn sàng.');
+    final roots = await resolveProjectDirectories(client, [directory]);
+    if (!_current(generation)) throw StateError('Kết nối đã thay đổi.');
+    if (roots.isNotEmpty) {
+      state = state.copyWith(
+        projects: mergeProjectDirectories([...state.projects, ...roots]),
+      );
+    }
+    directory = state.normalizeDirectory(directory);
     OpencodeSession session;
     try {
       final selected = client is MultiAgentClient
@@ -1391,7 +1429,14 @@ class LanesController extends Notifier<LaneState> {
     state = state.copyWith(isLoading: true, clearError: true);
     try {
       final page = await selected.loadMore();
+      final roots = await resolveProjectDirectories(
+        selected,
+        page.map((row) => row.directory),
+      );
       if (!_current(generation)) return;
+      state = state.copyWith(
+        projects: mergeProjectDirectories([...state.projects, ...roots]),
+      );
       for (final row in page) {
         _onEvent(
           OpencodeEvent(
