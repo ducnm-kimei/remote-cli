@@ -1,0 +1,12 @@
+[
+  {"name":"result_epoch","input":{"type":"result","is_error":true,"result":"usage limit reached|1893456000"},"reset":"2030-01-01T00:00:00.000000Z","scope":"unknown"},
+  {"name":"result_errors","input":{"type":"result","is_error":true,"errors":["usage limit reached|1893456000"]},"reset":"2030-01-01T00:00:00.000000Z","scope":"unknown"},
+  {"name":"result_human","input":{"type":"result","is_error":true,"result":"You've hit your limit · resets 4pm (Asia/Ho_Chi_Minh)"},"reset":null,"scope":"unknown"},
+  {"name":"result_iso","input":{"type":"result","is_error":true,"result":"You've hit your limit · resets 2030-01-01T07:00:00+07:00"},"reset":"2030-01-01T00:00:00.000000Z","scope":"unknown"},
+  {"name":"five_hour_event","input":{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1893456000,"rateLimitType":"five_hour"}},"reset":"2030-01-01T00:00:00.000000Z","scope":"five_hour"},
+  {"name":"weekly_event","input":{"type":"rate_limit_event","status":"rejected","resetsAt":"2030-01-01T00:00:00Z","rateLimitType":"weekly"},"reset":"2030-01-01T00:00:00.000000Z","scope":"weekly"},
+  {"name":"opus_event","input":{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1893456000000,"rateLimitType":"seven_day_opus"}},"reset":"2030-01-01T00:00:00.000000Z","scope":"opus"},
+  {"name":"stderr_epoch","input":"usage limit reached|1893456000","reset":"2030-01-01T00:00:00.000000Z","scope":"unknown"},
+  {"name":"stderr_human","input":"You've hit your limit · resets 4pm","reset":null,"scope":"unknown"},
+  {"name":"warning","input":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1893456000,"rateLimitType":"five_hour"}},"reset":"2030-01-01T00:00:00.000000Z","scope":"five_hour","warning":true}
+]
