@@ -23,6 +23,13 @@ enum CliLoginPhase {
 
 const truncatedLoginLinkError = 'Liên kết đăng nhập bị cắt, hãy thử lại';
 const _maxLoginUrlLength = 4096;
+final _opaqueClaudeLoginQuery = RegExp(r'^[A-Za-z0-9_-]{43,128}$');
+
+bool _isClaudeLoginHost(String host) =>
+    host == 'claude.ai' ||
+    host.endsWith('.claude.ai') ||
+    host == 'console.anthropic.com' ||
+    host == 'platform.claude.com';
 
 bool _allowedLoginUri(Uri uri) {
   if (uri.scheme != 'https' ||
@@ -32,22 +39,27 @@ bool _allowedLoginUri(Uri uri) {
     return false;
   }
   final host = uri.host.toLowerCase();
-  return host == 'claude.ai' ||
-      host.endsWith('.claude.ai') ||
-      host == 'console.anthropic.com' ||
-      host == 'platform.claude.com' ||
+  return _isClaudeLoginHost(host) ||
+      (host == 'claude.com' && uri.path == '/cai/oauth/authorize') ||
       host == 'accounts.google.com' ||
       host == 'antigravity.google' ||
       host.endsWith('.antigravity.google') ||
       host == 'auth.openai.com';
 }
 
-/// Device verification has no authorization query; authorization URLs do.
+/// Claude accepts opaque queries; other authorization URLs need OAuth fields.
 bool isCompleteLoginUrl(Uri uri) {
   if (!_allowedLoginUri(uri) || uri.hasFragment) return false;
   if (uri.host == 'auth.openai.com' &&
       uri.path == '/codex/device' &&
       !uri.hasQuery) {
+    return true;
+  }
+  final host = uri.host.toLowerCase();
+  final claudeAuthorization =
+      (_isClaudeLoginHost(host) && uri.path == '/oauth/authorize') ||
+      (host == 'claude.com' && uri.path == '/cai/oauth/authorize');
+  if (claudeAuthorization && _opaqueClaudeLoginQuery.hasMatch(uri.query)) {
     return true;
   }
   try {

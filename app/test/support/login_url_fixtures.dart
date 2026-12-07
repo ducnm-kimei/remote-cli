@@ -17,6 +17,18 @@ const claudeLoginUrl =
     '&response_type=code&redirect_uri=https%3A%2F%2Fclaude.ai%2Foauth%2Fcallback'
     '&state=fixture';
 
+// Claude Code 2.1.337 PTY output at 120 columns, with a dummy 45-character token.
+const claudeShortLoginUrl =
+    'https://claude.ai/oauth/authorize?'
+    'fixture_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-';
+const claudeShortLoginOutput =
+    'Opening browser to sign in…\r\n'
+    "If the browser didn't open, visit:\r\n"
+    '\x1b]8;;$claudeShortLoginUrl\x07'
+    '\x1b[94m$claudeShortLoginUrl\x1b[39m'
+    '\x1b]8;;\x07\r\n'
+    'Paste code here if prompted >';
+
 List<String> loginUrlLines(String url, {int width = 119}) => [
   for (var offset = 0; offset < url.length; offset += width)
     url.substring(

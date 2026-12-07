@@ -215,6 +215,32 @@ void main() {
     expect(flow.state.error, contains('chưa lưu đăng nhập'));
   });
 
+  test('short Claude login submits the code to its own account PTY', () async {
+    final other = CliLoginFlow(
+      AgentBackendId.claude,
+      '/remote/bin/claude',
+      flow.service.forConfigDir('/remote/accounts/other'),
+    );
+    addTearDown(other.dispose);
+    await other.start();
+    await flow.start();
+    final pty = ssh.ptys.last;
+    pty.emit(claudeShortLoginOutput);
+    await flushLogin();
+    expect(flow.state.phase, CliLoginPhase.running);
+    expect(flow.state.url.toString(), claudeShortLoginUrl);
+    expect(flow.state.canOpenUrl, isTrue);
+    expect(flow.state.urlError, isNull);
+    expect(flow.state.awaitingCode, isTrue);
+    final code = generatedCredential();
+    await flow.submitCode(code);
+    expect(pty.writes.single == '$code\r', isTrue);
+    expect(ssh.ptys.first.writes, isEmpty);
+    expect(pty.closed, isFalse);
+    expect(flow.state.output, isNot(contains(claudeShortLoginUrl)));
+    expect(ssh.commands.any((command) => command.contains(code)), isFalse);
+  });
+
   test('errors never expose PTY tokens, codes or raw exception details; retry works', () async {
     await flow.start();
     final value = generatedCredential();
@@ -292,6 +318,9 @@ void main() {
       'https://claude.ai.evil.invalid/login',
       'https://name@claude.ai/login',
       'https://claude.ai:444/login',
+      claudeLoginUrl.replaceFirst('claude.ai', 'claude.com'),
+      claudeLoginUrl.replaceFirst('claude.ai', 'login.claude.com'),
+      claudeLoginUrl.replaceFirst('claude.ai', 'claude.com.evil.invalid'),
       'file:///private',
       'javascript:alert(1)',
     ]) {
@@ -304,6 +333,108 @@ void main() {
     expect(output.url?.host, 'accounts.google.com');
     expect(output.display, isNot(contains('hidden title')));
   });
+
+  test('Claude short URL fixture survives OSC 8 and split SSH packets', () {
+    expect(claudeShortLoginUrl.length, 79);
+    expect(Uri.parse(claudeShortLoginUrl).query.length, 45);
+    for (final width in [120, CliLoginService.ptyWidth]) {
+      final output = LoginOutput(ptyWidth: width);
+      for (
+        var offset = 0;
+        offset < claudeShortLoginOutput.length;
+        offset += 7
+      ) {
+        output.add(
+          claudeShortLoginOutput.substring(
+            offset,
+            (offset + 7).clamp(0, claudeShortLoginOutput.length),
+          ),
+        );
+        expect(
+          output.url == null || output.url.toString() == claudeShortLoginUrl,
+          isTrue,
+        );
+        expect(output.display, isNot(contains('fixture_')));
+      }
+      final state = CliLoginState(
+        url: output.url,
+        awaitingCode: output.awaitingCode,
+      );
+      expect(state.url.toString(), claudeShortLoginUrl);
+      expect(state.canOpenUrl, isTrue);
+      expect(state.urlError, isNull);
+      expect(state.awaitingCode, isTrue);
+      expect(output.display, contains('Paste code here if prompted >'));
+      expect(output.display, isNot(contains('\x1b')));
+    }
+  });
+
+  test(
+    'opaque Claude queries accept 43 to 128 characters at allowed paths',
+    () {
+      for (final (host, path) in [
+        ('claude.ai', '/oauth/authorize'),
+        ('login.claude.ai', '/oauth/authorize'),
+        ('console.anthropic.com', '/oauth/authorize'),
+        ('platform.claude.com', '/oauth/authorize'),
+        ('claude.com', '/cai/oauth/authorize'),
+      ]) {
+        for (final length in [43, 45, 128]) {
+          final uri = Uri.parse(claudeShortLoginUrl).replace(
+            host: host,
+            path: path,
+            query: 'fixture_'.padRight(length, '-'),
+          );
+          final output = LoginOutput()
+            ..add('$uri\nPaste code here if prompted >');
+          expect(output.url, uri);
+          expect(CliLoginState(url: output.url).canOpenUrl, isTrue);
+        }
+      }
+    },
+  );
+
+  test(
+    'opaque queries reject truncation, wrong paths, hosts and fragments',
+    () {
+      final uri = Uri.parse(claudeShortLoginUrl);
+      for (final invalid in [
+        for (final length in [0, 20, 42, 129]) uri.replace(query: 'a' * length),
+        uri.replace(path: '/login'),
+        uri.replace(path: '/oauth/authorize/'),
+        uri.replace(path: '/cai/oauth/authorize'),
+        for (final host in [
+          'unknown.invalid',
+          'claude.ai.evil.invalid',
+          'claude.com',
+          'login.claude.com',
+          'claude.com.evil.invalid',
+          'accounts.google.com',
+          'antigravity.google',
+          'auth.openai.com',
+        ])
+          uri.replace(host: host),
+        uri.replace(host: 'claude.com', path: '/cai/oauth/authorize/'),
+        uri.replace(fragment: ''),
+        uri.replace(fragment: 'fixture'),
+        uri.replace(query: '${uri.query}='),
+        uri.replace(query: '${uri.query}&state=fixture'),
+        uri.replace(query: '${uri.query}.invalid'),
+        uri.replace(query: '${uri.query}%2F'),
+        uri.replace(query: 'client_id=${uri.query}'),
+        uri.replace(query: 'client_id=${uri.query}&response_type='),
+        Uri.parse(
+          claudeLoginUrl.substring(0, claudeLoginUrl.indexOf('&redirect_uri')),
+        ),
+      ]) {
+        expect(isCompleteLoginUrl(invalid), isFalse);
+        final output = LoginOutput()
+          ..add('$invalid\nPaste code here if prompted >');
+        expect(CliLoginState(url: output.url).canOpenUrl, isFalse);
+        expect(output.display, isNot(contains(uri.query)));
+      }
+    },
+  );
 
   test('reassembles five 119-column agy URL rows including response_type on row three', () {
     final expected = googleLoginUrl();
@@ -417,11 +548,17 @@ void main() {
         'claude.ai',
         'console.anthropic.com',
         'platform.claude.com',
+        'claude.com',
         'accounts.google.com',
         'antigravity.google',
         'auth.openai.com',
       ]) {
-        final original = Uri.parse(claudeLoginUrl).replace(host: host);
+        final original = Uri.parse(claudeLoginUrl).replace(
+          host: host,
+          path: host == 'claude.com'
+              ? '/cai/oauth/authorize'
+              : '/oauth/authorize',
+        );
         expect(isCompleteLoginUrl(original), isTrue);
         for (final field in ['client_id', 'response_type', 'redirect_uri']) {
           for (final empty in [false, true]) {
