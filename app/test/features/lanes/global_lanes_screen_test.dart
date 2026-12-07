@@ -226,6 +226,52 @@ void main() {
   }
 
   testWidgets(
+    'sandbox sessions show the repository label and a small worktree badge',
+    (tester) async {
+      await show(
+        tester,
+        location: '/chat?serverId=mac',
+        emptyMacSessions: true,
+      );
+      const root = '/workspace/remote-cli';
+      const sandbox = '$root/.worktrees/081';
+      mac
+        ..projectList = [
+          OpencodeProject(
+            id: 'repo',
+            worktree: '$root/.worktrees/001',
+            sandboxes: [sandbox],
+          ),
+        ]
+        ..sessionLists = {
+          sandbox: const [
+            OpencodeSession(
+              id: 'task-081',
+              projectId: 'repo',
+              directory: sandbox,
+              title: 'task 081: Workflow',
+            ),
+          ],
+        }
+        ..statuses = {'task-081': const OpencodeSessionStatus(type: 'busy')};
+      await container.read(lanesControllerProvider('mac').notifier).refresh();
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('session-row-mac/task-081'));
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(of: row, matching: find.textContaining('remote-cli')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: row, matching: find.text('Worktree · 081')),
+        findsOneWidget,
+      );
+      expect(find.text('001'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'Chat pulls show one loader, keep rows and recover after slow or failed scans',
     (tester) async {
       await show(tester, bridgeScans: true);

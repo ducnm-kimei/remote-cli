@@ -52,6 +52,9 @@ class FakeLaneClient extends OpencodeClient {
   }
 
   @override
+  Future<List<OpencodeSession>?> globalSessions() async => null;
+
+  @override
   Future<List<OpencodeSession>> sessions(String directory) async =>
       sessionLists[directory] ?? [];
 

@@ -769,6 +769,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
   Widget _sessionRow(_SessionEntry entry) {
     final lane = entry.lane;
+    final worktreeLabel = entry.server.state.worktreeLabel(lane);
     final archived = isSessionArchived(lane, entry.flags);
     final key = '${entry.server.profile.id}/${lane.key}';
     final unresponsive = staleLaneLabel(
@@ -972,12 +973,15 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                             ),
                           ),
                         if (lane.origin == SessionOrigin.background ||
-                            lane.sessionState == AgentSessionState.stopped)
+                            lane.sessionState == AgentSessionState.stopped ||
+                            worktreeLabel != null)
                           Padding(
                             padding: const EdgeInsets.only(top: 3),
                             child: Wrap(
                               spacing: 6,
                               children: [
+                                if (worktreeLabel != null)
+                                  Pill(label: 'Worktree · $worktreeLabel'),
                                 if (lane.origin == SessionOrigin.background)
                                   const Pill(label: 'Chạy nền'),
                                 if (lane.sessionState ==
@@ -1117,8 +1121,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     );
   }
 
-  String _projectName(LaneState state, Lane lane) =>
-      sessionProjectLabel(lane.directory);
+  String _projectName(LaneState state, Lane lane) => state.projectLabel(lane);
 
   String _archiveTime(DateTime at) {
     final local = at.toLocal();

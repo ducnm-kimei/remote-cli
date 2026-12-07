@@ -380,6 +380,52 @@ void main() {
     );
   }
 
+  test('sandbox workflow stays visible while running and auto-archives after success', () async {
+    const root = '/workspace/remote-cli';
+    const sandbox = '$root/.worktrees/081';
+    final client = _CompletionClient(OpencodeProtocol.v1)
+      ..projectList = [
+        OpencodeProject(
+          id: 'p',
+          worktree: '$root/.worktrees/001',
+          sandboxes: [sandbox],
+        ),
+      ]
+      ..sessionLists = {
+        sandbox: [
+          OpencodeSession(
+            id: 'ses_done',
+            projectId: 'p',
+            directory: sandbox,
+            title: 'task 081: Workflow',
+            updatedAt: _at,
+          ),
+        ],
+      }
+      ..statuses = {'ses_done': const OpencodeSessionStatus(type: 'busy')};
+    final harness = _Harness(client);
+    await harness.start();
+    await harness.complete();
+    expect(harness.lane.isRunning, isTrue);
+    expect(harness.lane.archivedAt, isNull);
+    expect(client.updates, isEmpty);
+    client.statuses.clear();
+    harness.sse.emit(
+      const OpencodeEvent(
+        type: 'session.idle',
+        directory: sandbox,
+        properties: {'sessionID': 'ses_done'},
+      ),
+    );
+    await harness.complete();
+    expect(harness.lane.archivedAt, isNotNull);
+    expect(harness.lane.archivedBy, 'auto');
+    expect(client.updates.single.directory, sandbox);
+    await harness.controller.refresh();
+    expect(harness.lane.archivedBy, 'auto');
+    expect(harness.lane.directory, sandbox);
+  });
+
   test(
     'OpenCode headless exit reaches the shared completion controller',
     () async {
