@@ -42,6 +42,7 @@ class RcBridgeClient {
   bool processSignals = false;
   int? autoArchiveMinutes;
   Future<void>? _scanning;
+  List<BridgeAccount>? accountSnapshot;
 
   Future<void> scanSessions() =>
       _scanning ??= sessionPage(refresh: true)
@@ -99,6 +100,46 @@ class RcBridgeClient {
     final info = BridgeInfo.fromJson(json);
     autoArchiveMinutes = info.autoArchiveMinutes;
     return info;
+  }
+
+  Future<List<BridgeAccount>> accounts({
+    bool includeHidden = false,
+    bool refresh = false,
+  }) async {
+    final rows = bridgeList(
+      await request(
+        'GET',
+        '/accounts',
+        query: {
+          if (includeHidden) 'includeHidden': '1',
+          if (refresh) 'refresh': '1',
+        },
+      ),
+      BridgeAccount.fromJson,
+    );
+    accountSnapshot = rows;
+    return rows;
+  }
+
+  Future<BridgeAccount> addAccount(String label) async =>
+      BridgeAccount.fromJson(
+        bridgeObject(
+          await request('POST', '/accounts', body: {'label': label}),
+        ),
+      );
+
+  String _accountPath(String id) => '/accounts/${Uri.encodeComponent(id)}';
+
+  Future<void> hideAccount(String id) async {
+    await request('DELETE', _accountPath(id), query: {'mode': 'hide'});
+  }
+
+  Future<void> restoreAccount(String id) async {
+    await request('POST', '${_accountPath(id)}/restore');
+  }
+
+  Future<void> logoutAccount(String id) async {
+    await request('POST', '${_accountPath(id)}/logout');
   }
 
   Future<List<BridgeSession>> sessions({

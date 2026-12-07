@@ -49,6 +49,49 @@ void main() {
     unawaited(request.response.close());
   }
 
+  test('account APIs authenticate, preserve metadata and encode management requests', () async {
+    final account = {
+      'id': 'account',
+      'label': 'Công việc',
+      'configDir': '/home/fixture/.claude-work',
+      'loggedIn': true,
+      'createdBy': 'app',
+      'hidden': false,
+      'sessionCount': 12,
+      'busy': true,
+      'limit': {'blocked': true, 'resetsAt': '2026-12-07T12:00:00Z'},
+    };
+    server.listen((request) async {
+      expect(
+        request.headers.value(HttpHeaders.authorizationHeader),
+        'Basic ${base64Encode(utf8.encode('rc:$password'))}',
+      );
+      calls.add('${request.method} ${request.uri}');
+      final raw = await utf8.decoder.bind(request).join();
+      if (raw.isNotEmpty) bodies.add(jsonDecode(raw) as Map<String, dynamic>);
+      respond(request, request.method == 'GET' ? [account] : account);
+    });
+    final rows = await client.accounts(includeHidden: true, refresh: true);
+    expect(rows.single.createdBy, 'app');
+    expect(rows.single.hidden, isFalse);
+    expect(rows.single.sessionCount, 12);
+    expect(rows.single.busy, isTrue);
+    expect(rows.single.limit!.blocked, isTrue);
+    expect(rows.single.limit!.resetsAt, DateTime.utc(2026, 12, 7, 12));
+    expect((await client.addAccount('Công việc')).id, 'account');
+    await client.hideAccount('account /?');
+    await client.restoreAccount('account');
+    await client.logoutAccount('account');
+    expect(bodies.single, {'label': 'Công việc'});
+    expect(calls, [
+      'GET /accounts?includeHidden=1&refresh=1',
+      'POST /accounts',
+      'DELETE /accounts/account%20%2F%3F?mode=hide',
+      'POST /accounts/account/restore',
+      'POST /accounts/account/logout',
+    ]);
+  });
+
   test(
     'all v1 APIs authenticate and preserve normalized data and IDs',
     () async {

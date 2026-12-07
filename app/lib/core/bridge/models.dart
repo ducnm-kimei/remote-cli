@@ -94,7 +94,17 @@ class BridgeAccount {
       configDir = json['configDir'] as String,
       loggedIn = json['loggedIn'] as bool?,
       email = json['email'] as String?,
-      plan = json['plan'] as String?;
+      plan = json['plan'] as String?,
+      createdBy = json['createdBy'] as String? ?? 'auto',
+      hidden = json['hidden'] == true,
+      isDefault =
+          json['isDefault'] == true ||
+          (json['configDir'] as String).endsWith('/.claude'),
+      busy = json['busy'] == true,
+      sessionCount = json['sessionCount'] as int?,
+      limit = json['limit'] is Map<String, dynamic>
+          ? BridgeAccountLimit.fromJson(bridgeObject(json['limit']))
+          : null;
 
   final String id;
   final String label;
@@ -102,6 +112,28 @@ class BridgeAccount {
   final bool? loggedIn;
   final String? email;
   final String? plan;
+  final String createdBy;
+  final bool hidden;
+  final bool isDefault;
+  final bool busy;
+  final int? sessionCount;
+  final BridgeAccountLimit? limit;
+}
+
+class BridgeAccountLimit {
+  BridgeAccountLimit.fromJson(Map<String, dynamic> json)
+    : blocked = json['blocked'] == true,
+      resetsAt = switch (json['resetsAt'] ?? json['resetAt']) {
+        final String value => DateTime.tryParse(value),
+        final num value => DateTime.fromMillisecondsSinceEpoch(
+          (value < 100000000000 ? value * 1000 : value).toInt(),
+          isUtc: true,
+        ),
+        _ => null,
+      };
+
+  final bool blocked;
+  final DateTime? resetsAt;
 }
 
 class BridgeInfo {

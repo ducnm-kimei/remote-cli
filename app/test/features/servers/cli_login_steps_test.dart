@@ -161,7 +161,11 @@ void main() {
         );
         expect(find.text('Kiểm tra lại'), findsOneWidget);
         final open = find.widgetWithText(FilledButton, 'Mở Chat');
-        await tester.ensureVisible(open);
+        await tester.scrollUntilVisible(
+          open,
+          300,
+          scrollable: find.byType(Scrollable).first,
+        );
         expect(tester.widget<FilledButton>(open).onPressed, isNotNull);
         await tester.tap(open);
         await tester.pumpAndSettle();
