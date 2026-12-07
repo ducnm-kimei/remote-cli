@@ -4049,10 +4049,12 @@ class Bridge:
         sid = session["id"]
         # A resident terminal can be idle after a successful turn. Logical
         # archive need not kill that terminal; a headless job must actually end.
+        # Metadata GETs also update viewedAt for the inactivity policy. Successful
+        # completion uses explicit app protections, so those reads cannot hold a
+        # finished leaf open or restart its quiet window on every status poll.
         return (session.get("state") != "finished" or session.get("status") != "idle" or
                 sid in self.process_live or
                 self.session_links.held(self.relation_key(session["backend"], sid)) or
-                (self.flag(sid).get("viewedAt") or 0) > self.clock() - 300 or
                 self.relation_protected(session) or
                 any(value["request"]["sessionId"] == sid for value in self.pending.values()))
 

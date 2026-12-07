@@ -113,6 +113,12 @@ biết trạng thái giữ tổ tiên. Ghim được lưu bền; app gửi hiệ
 phút và khi đổi lựa chọn, lease hiện diện giữ 5 phút. Việc này cũng ngăn bridge
 tự hoàn tất con đang được giữ trong app rồi làm tổ tiên biến mất.
 
+`GET /sessions/{id}` và `GET /sessions/{id}/messages` cập nhật `viewedAt` cho
+chính sách im lặng, nhưng không tự chứng minh phiên đang được xem trong app.
+Luồng hoàn tất dùng bảo vệ ghim/hiện diện rõ ràng từ `/session-links/protect`;
+đọc metadata không thêm thời gian chờ cho phiên lá đã hoàn tất, kể cả sau retry
+xác thực. Phiên có con vẫn phải chờ đóng hết cây và đủ 5 phút như trên.
+
 ### Bằng chứng quan hệ và đường ghi
 
 - `rc_bridge.py --track-cli <claude|opencode|agy> -- ...` là wrapper dùng chung,
