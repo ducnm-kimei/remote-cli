@@ -4037,7 +4037,15 @@ class Bridge:
                         session.update(state=state, status="idle")
         elif session.get("backend") == "antigravity":
             native = self.agy.conversation(sid)
-            if self.agy.cached_statuses().get(native) == "active":
+            # Native discovery may retain active after an owned interrupt. The
+            # durable stopped marker survives reconnect/restart; a discovered
+            # external owner below still takes precedence over this marker.
+            stopped = (session.get("origin") == "app" and session.get("stoppedAt") and
+                       timestamp_seconds(self.agy.status_modified.get(native)) <= timestamp_seconds(session["stoppedAt"]) and
+                       getattr(self.processes, "available", True))
+            if stopped:
+                session.update(status="idle", state="stopped", liveOnTerminal=False)
+            if self.agy.cached_statuses().get(native) == "active" and not stopped:
                 session.update(status="active", state="running", liveOnTerminal=True)
         external = self.process_live.get(sid)
         if external and (not signal_row or external["liveKind"] == "headless"):
@@ -4125,7 +4133,11 @@ class Bridge:
             value = json.loads(row[0])
             if state == "idle" and status == "idle":
                 value.pop("error", None)
-            value.update(origin="app", state=state, status=status, updatedAt=now(), turnEnded=state == "finished")
+                value.pop("stoppedAt", None)
+            if state == "stopped":
+                value["stoppedAt"] = now()
+            value.update(origin="app", state=state, status=status, updatedAt=now(),
+                         turnEnded=state in ("finished", "stopped"))
             self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
 
@@ -4161,6 +4173,13 @@ class Bridge:
                 runtime.backend == "claude" and runtime.status == "error" and
                 not getattr(runtime, "reusable", True))
 
+    @staticmethod
+    def runtime_stopped(runtime):
+        process = getattr(runtime, "process", None)
+        return ((process is None or process.poll() is not None) and
+                all(thread is None or not thread.is_alive() for thread in
+                    (getattr(runtime, "reader", None), getattr(runtime, "worker", None))))
+
     def discard_dead_runtime(self, session, runtime):
         """Release a failed owned CLI before accepting the next prompt.
 
@@ -4172,6 +4191,8 @@ class Bridge:
         sid = session["id"]
         if runtime is None or not self.runtime_dead(runtime):
             return False
+        if runtime.stopping and not self.runtime_stopped(runtime):
+            return False  # EOF/worker may still be flushing the interrupted turn.
         if (not getattr(self.processes, "available", True) or sid in self.process_live or
                 session.get("liveKind") in ("headless", "interactive")):
             return False
@@ -5069,10 +5090,10 @@ class Bridge:
                     session = self.session(sid)
                     with PromptImages(session, attachments, self.runtime_dir) as prepared:
                         return self._prompt(session, body, pid, text, model, prepared.images)
-            # A successful previous turn is closing, not busy doing more work.
+            # A previous turn is closing (completion or explicit interrupt).
             # Wait outside the lock so the next prompt resumes without a false 409.
             if not closing.wait(max(0, deadline - time.monotonic())):
-                raise ApiError(503, "session_closing", "CLI đang đóng lượt trước; hãy thử gửi lại.")
+                raise ApiError(503, "session_stopping", "Chưa xác nhận được lượt đã dừng; tin nhắn được giữ để thử lại.")
 
     def _prompt(self, session, body, pid, text, model, images):
         # The caller holds the bridge lock and owns all image snapshots until
@@ -5102,6 +5123,8 @@ class Bridge:
             session.update(liveOnTerminal=False, liveKind=None, status="idle", state="idle")
             session["recoveryNoticePending"] = True
         if runtime and (runtime.status == "busy" or runtime.stopping):
+            if runtime.stopping:
+                raise ApiError(503, "interrupt_failed", "Chưa xác nhận được lượt đã dừng; tin nhắn được giữ để thử lại.")
             raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
         self.check_external_prompt(session, body)
         if backend == "claude":
@@ -5203,19 +5226,39 @@ class Bridge:
     def interrupt(self, sid):
         sid = self.session_id(sid)
         with self.lock:
-            self.session(sid)
-            self.reject_permissions(sid, "Lượt chạy đã dừng.", cancelled=True)
+            session = self.session(sid)
             runtime = self.runtimes.get(sid)
-            if runtime:
-                # Reject concurrent prompts until the previous CLI has actually exited.
+            closing = self.completion_closures.get(sid)
+            if closing is None and runtime:
+                closing = self.completion_closures[sid] = threading.Event()
                 runtime.stopping = True
                 runtime.interrupted = True
+                runtime.successful_completion = False
+                self.reject_permissions(sid, "Lượt chạy đã dừng.", cancelled=True)
                 runtime.finish(interrupted=True)
-        if runtime:
-            runtime.stop(interrupt=True)
-            with self.lock:
-                if self.runtimes.get(sid) is runtime:
-                    self.runtimes.pop(sid)
+                owns_close = True
+            else:
+                owns_close = False
+            if runtime is None and (session.get("liveOnTerminal") or session.get("liveKind") == "headless"):
+                raise ApiError(409, "session_active", "Phiên đang do terminal hoặc workflow điều khiển; chưa dừng phiên đó.")
+        if owns_close:
+            try:
+                runtime.stop(interrupt=True)
+                if not self.runtime_stopped(runtime):
+                    raise ApiError(503, "interrupt_failed", "Chưa xác nhận được tiến trình CLI đã dừng.")
+                with self.lock:
+                    if self.runtimes.get(sid) is runtime:
+                        self.runtimes.pop(sid)
+                        self.save_turn_state(sid, "stopped", runtime.status)
+            except (OSError, subprocess.TimeoutExpired):
+                raise ApiError(503, "interrupt_failed", "Chưa xác nhận được tiến trình CLI đã dừng.") from None
+            finally:
+                with self.lock:
+                    self.completion_closures.pop(sid, None)
+                closing.set()
+        elif closing:
+            if not closing.wait(8) or runtime and not self.runtime_stopped(runtime):
+                raise ApiError(503, "interrupt_failed", "Chưa xác nhận được tiến trình CLI đã dừng.")
         return {"ok": True}
 
     def permissions(self):

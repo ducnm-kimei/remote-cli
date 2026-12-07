@@ -47,35 +47,6 @@ class MultiAgentClient extends OpencodeClient {
   final _openCodeProgress = <String, int>{};
   final _openCodeEvents = <String, int>{};
   final _recoveredOpenCode = <String>{};
-  final _openCodeDeliveries = <(String, Object), Future<void>>{};
-  final _openCodeSendQueues = <String, Future<void>>{};
-
-  Future<void> _withOpenCodeSend(
-    String sessionId,
-    String? messageId,
-    Future<void> Function() send,
-  ) {
-    if (backendForSession(sessionId) != AgentBackendId.opencode) return send();
-    final key = (sessionId, messageId ?? Object());
-    final pending = _openCodeDeliveries[key];
-    if (pending != null) return pending;
-    final previous = _openCodeSendQueues[sessionId] ?? Future<void>.value();
-    late final Future<void> operation;
-    operation = previous
-        .catchError((Object _) {})
-        .then((_) => send())
-        .whenComplete(() {
-          _openCodeDeliveries.remove(key);
-          if (identical(_openCodeSendQueues[sessionId], operation)) {
-            _openCodeSendQueues.remove(sessionId);
-          }
-        });
-    // Keep these reservations until the underlying action finishes, including
-    // when the outbox's shorter caller timeout has already expired.
-    _openCodeDeliveries[key] = operation;
-    _openCodeSendQueues[sessionId] = operation;
-    return operation;
-  }
 
   void observeOpenCodeSnapshot({
     required Iterable<OpencodeSession> sessions,
@@ -639,7 +610,7 @@ class MultiAgentClient extends OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
-  }) => _withOpenCodeSend(sessionId, messageId, () async {
+  }) => sendTurn(sessionId, messageId, () async {
     final external = await _confirmOpencode(sessionId);
     if (!external) await recoverDeadOpenCode(sessionId, directory: directory);
     await forSession(sessionId).promptAsync(
@@ -670,7 +641,7 @@ class MultiAgentClient extends OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
-  }) => _withOpenCodeSend(sessionId, messageId, () async {
+  }) => sendTurn(sessionId, messageId, () async {
     final external = await _confirmOpencode(sessionId);
     if (!external) await recoverDeadOpenCode(sessionId, directory: directory);
     await forSession(sessionId).promptWithAttachments(
@@ -691,8 +662,37 @@ class MultiAgentClient extends OpencodeClient {
   });
 
   @override
-  Future<void> abort(String sessionId, {required String directory}) =>
-      forSession(sessionId).abort(sessionId, directory: directory);
+  Future<void> abort(String sessionId, {required String directory}) {
+    final native = forSession(sessionId);
+    final openCode = backendForSession(sessionId) == AgentBackendId.opencode;
+    if (openCode) {
+      // Even a legacy bridge must reconcile native status after a failed stop.
+      _observeOpenCode(
+        sessions: [
+          if (!_openCodeSessions.containsKey(sessionId))
+            OpencodeSession(id: sessionId, directory: directory),
+        ],
+      );
+    }
+    return interruptTurn(
+      sessionId,
+      () => native.abort(sessionId, directory: directory),
+      reconcile: openCode
+          ? () async {
+              await native.reconcileStoppedTurn(
+                sessionId,
+                directory: directory,
+              );
+              _observeOpenCode(
+                statuses: {
+                  sessionId: const OpencodeSessionStatus(type: 'idle'),
+                },
+              );
+            }
+          : null,
+    );
+  }
+
   @override
   Future<void> replyPermission(
     String requestId,

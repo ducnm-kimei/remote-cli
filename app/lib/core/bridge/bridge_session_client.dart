@@ -412,6 +412,24 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     String? messageId,
     ChatModel? model,
     List<BridgeAttachment> attachments = const [],
+  }) => sendTurn(
+    sessionId,
+    messageId,
+    () => _sendPrompt(
+      sessionId,
+      text: text,
+      messageId: messageId,
+      model: model,
+      attachments: attachments,
+    ),
+  );
+
+  Future<void> _sendPrompt(
+    String sessionId, {
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    List<BridgeAttachment> attachments = const [],
   }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ gửi tin.');
     var confirmed = false;
@@ -494,12 +512,19 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         await send();
       }
     } on RcBridgeException catch (error) {
-      if (error.code == 'terminal_busy') {
-        _promptErrors[promptId] = terminalBusyMessage;
+      if (const {
+        'terminal_busy',
+        'session_stopping',
+        'interrupt_failed',
+      }.contains(error.code)) {
+        final message = error.code == 'terminal_busy'
+            ? terminalBusyMessage
+            : 'Chưa xác nhận được lượt đã dừng. Tin nhắn được giữ lại để thử lại.';
+        _promptErrors[promptId] = message;
         if (_promptErrors.length > 128) {
           _promptErrors.remove(_promptErrors.keys.first);
         }
-        throw BridgePromptException(error.status ?? 409, terminalBusyMessage);
+        throw BridgePromptException(error.status ?? 409, message);
       }
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));
@@ -590,10 +615,13 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   @override
-  Future<void> abort(String sessionId, {required String directory}) async {
-    if (!capabilities.interrupt) throw StateError('CLI chưa hỗ trợ dừng.');
-    await bridge.interrupt(local(sessionId));
-  }
+  Future<void> abort(String sessionId, {required String directory}) =>
+      interruptTurn(sessionId, () async {
+        if (!capabilities.interrupt) throw StateError('CLI chưa hỗ trợ dừng.');
+        await bridge.interrupt(local(sessionId));
+        _snapshot = null;
+        _permissionsSnapshot = null;
+      });
 
   Map<String, dynamic> permissionData(BridgePermission request) => {
     'id': scoped(request.id),

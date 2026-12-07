@@ -21,6 +21,7 @@ class _FixtureClient extends OpencodeV2Client {
         jsonObject(jsonObject(fixture('session'))['data'])['id'] as String;
   }
   late final String sessionId;
+  bool interrupted = false;
   final calls =
       <
         ({
@@ -45,6 +46,12 @@ class _FixtureClient extends OpencodeV2Client {
   }) async {
     calls.add((method: method, path: path, query: query, body: body));
     if (respond != null) return respond!(method, path, query);
+    if (method == 'POST' && path.endsWith('/interrupt')) interrupted = true;
+    if (method == 'POST' && path.endsWith('/prompt')) interrupted = false;
+    if (interrupted && method == 'GET') {
+      if (path == '/session/active') return {'data': {}};
+      if (path == '/permission/request' || path == '/form') return {'data': []};
+    }
     if (method != 'GET') return fixture('queued_prompt');
     return switch (path) {
       '/model' => fixture('models'),
@@ -126,7 +133,14 @@ void main() {
       final interrupted = events.firstWhere(
         (event) => event['type'] == 'session.execution.interrupted',
       );
-      expect(adapter.convert(interrupted).single['type'], 'session.idle');
+      final stopped = OpencodeEvent.fromJson(
+        adapter.convert(interrupted).single,
+      );
+      expect(stopped.type, 'session.status');
+      expect(stopped.properties['status'], {
+        'type': 'idle',
+        'state': 'stopped',
+      });
       final errorHistory = jsonObjects(
         jsonObject(fixture('failed_messages'))['data'],
       );
@@ -342,7 +356,10 @@ void main() {
     expect(client.calls.last.body?['resume'], isFalse);
     expect(client.calls.last.body?['id'], startsWith('msg_'));
     await client.abort(client.sessionId, directory: '/home/user');
-    expect(client.calls.last.path, endsWith('/interrupt'));
+    expect(
+      client.calls.where((call) => call.path.endsWith('/interrupt')),
+      hasLength(1),
+    );
     client.setDefaultSystemPrompt(() async => null);
     await client.promptAsync(
       client.sessionId,

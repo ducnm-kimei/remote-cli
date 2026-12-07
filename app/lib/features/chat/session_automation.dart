@@ -237,6 +237,12 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   bool _awaitingSnapshot = false;
   bool _storageLoaded = false;
   bool _badgeRefreshQueued = false;
+  Object? _interrupt;
+  Set<String>? _stopRequests;
+  final _cancelledRequests = <String>{};
+  bool _stopConfirmed = false;
+
+  bool wasCancelled(String id) => _cancelledRequests.contains(id);
 
   @override
   SessionAutomationState build() {
@@ -362,6 +368,8 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       );
       return;
     }
+    if (wasCancelled(request.id)) return;
+    _stopRequests?.add(request.id);
     if (state.resolved.contains(request.id)) {
       if (state.attempts.containsKey(request.id)) {
         if (!fromSnapshot &&
@@ -393,11 +401,17 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     List<PermissionRequest> requests,
     String directory, {
     bool synchronized = true,
+    bool authoritative = false,
   }) {
     final matching = requests
         .where((request) => request.sessionId == key.sessionId)
         .toList();
     final ids = matching.map((request) => request.id).toSet();
+    if (authoritative && _interrupt == null && _stopConfirmed) {
+      _cancelledRequests.addAll((_stopRequests ?? <String>{}).difference(ids));
+      _stopRequests = null;
+      _stopConfirmed = false;
+    }
     state = state.copyWith(
       pending: {
         for (final entry in state.pending.entries)
@@ -472,8 +486,30 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     }
   }
 
+  Future<void> pauseForStop(Future<void> Function() stop) {
+    final reservation = Object();
+    _interrupt = reservation;
+    _stopRequests = state.pending.keys.toSet();
+    _stopConfirmed = false;
+    _awaitingSnapshot = true;
+    _process();
+    return Future<void>.sync(stop)
+        .then((_) {
+          if (identical(_interrupt, reservation)) _stopConfirmed = true;
+        })
+        .whenComplete(() {
+          if (!ref.mounted || !identical(_interrupt, reservation)) return;
+          _interrupt = null;
+          if (!_stopConfirmed) _stopRequests = null;
+          // A lane snapshot received during stop may still contain cancelled IDs.
+          // Only the subsequent synchronization can enable automatic replies.
+          _awaitingSnapshot = true;
+          _process();
+        });
+  }
+
   void completeSynchronization() {
-    if (_disconnected) return;
+    if (_disconnected || _interrupt != null || _stopConfirmed) return;
     _awaitingSnapshot = false;
     _process();
   }
@@ -484,6 +520,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   bool get _canProcess => state.loaded && !state.saving && _readyForNetwork;
 
   bool get _readyForNetwork =>
+      _interrupt == null &&
       !_disconnected &&
       !_awaitingSnapshot &&
       ref.read(automationForegroundProvider) &&

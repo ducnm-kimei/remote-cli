@@ -424,8 +424,14 @@ class OpencodeV2EventAdapter {
         }),
       ];
     }
-    if (type == 'session.execution.succeeded' ||
-        type == 'session.execution.interrupted') {
+    if (type == 'session.execution.interrupted') {
+      return [
+        emit('session.status', {
+          'status': {'type': 'idle', 'state': 'stopped'},
+        }),
+      ];
+    }
+    if (type == 'session.execution.succeeded') {
       return [emit('session.idle', const {})];
     }
     if (type == 'session.execution.failed') {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -116,6 +117,8 @@ class ChatController extends Notifier<ChatState> {
   bool _sseHealthy = true;
   int _sseEpoch = 0;
   String? _streamError;
+  final _sends = <String, Future<bool>>{};
+  int _stopRevision = 0;
 
   @override
   ChatState build() {
@@ -395,6 +398,10 @@ class ChatController extends Notifier<ChatState> {
     } else if (event.type == 'options.updated' && _client != null) {
       _optionsLoading = _loadOptions(_client!, _generation);
     } else if (event.sessionID == key.sessionId) {
+      if (event.type == 'permission.asked' &&
+          _automation.wasCancelled(jsonString(event.properties['id']) ?? '')) {
+        return;
+      }
       if (event.type == 'session.updated' && _client is OpencodeV2Client) {
         final info = jsonObject(event.properties['info']);
         if (info['model'] is Map) {
@@ -507,6 +514,7 @@ class ChatController extends Notifier<ChatState> {
     final generation = _generation;
     final before = state;
     final sseEpoch = _sseEpoch;
+    final stopRevision = _stopRevision;
     final directory = _directory;
     var permissionsSynced = false;
     var statusSynced = false;
@@ -534,7 +542,11 @@ class ChatController extends Notifier<ChatState> {
               ? client.sessionPermissions(key.sessionId)
               : client.permissionRequests(directory: directory),
           (requests) {
-            _applyRequests<PermissionRequest>(requests, buffer);
+            _applyRequests<PermissionRequest>(
+              requests,
+              buffer,
+              authoritative: stopRevision == _stopRevision,
+            );
             permissionsSynced = true;
           },
         ),
@@ -918,8 +930,9 @@ class ChatController extends Notifier<ChatState> {
 
   void _applyRequests<T extends ChatRequest>(
     List<T> requests,
-    List<OpencodeEvent> buffer,
-  ) {
+    List<OpencodeEvent> buffer, {
+    bool authoritative = true,
+  }) {
     final pending = <String, ChatRequest>{
       for (final request in state.requests)
         if (request is! T) request.id: request,
@@ -945,6 +958,7 @@ class ChatController extends Notifier<ChatState> {
         snapshot.requests.whereType<PermissionRequest>().toList(),
         _directory,
         synchronized: false,
+        authoritative: authoritative,
       );
     }
     final ended = state.requests.whereType<PermissionRequest>().any(
@@ -1226,6 +1240,13 @@ class ChatController extends Notifier<ChatState> {
         preferences.model ?? state.lastModel ?? state.options.defaultModel;
     final agent =
         preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
+    final signature = jsonEncode([
+      text,
+      model?.id,
+      agent,
+      for (final image in attachments) [image.localPath, image.remotePath],
+    ]);
+    if (_sends[signature] case final pending?) return pending;
     // Capture retained notifiers before returning. No continuation uses this
     // auto-disposed controller, including while storage or handoff is awaiting.
     Future<bool> enqueue(bool autoMerge) {
@@ -1245,11 +1266,17 @@ class ChatController extends Notifier<ChatState> {
       return queued.then(outbox.deliver).catchError((Object _) => false);
     }
 
-    return automationState.loaded
+    final operation = automationState.loaded
         ? enqueue(automationState.policy.autoMerge)
         : automation.restored.then(
             (_) => enqueue(automation.currentPolicy.autoMerge),
           );
+    late final Future<bool> sending;
+    sending = operation.whenComplete(() {
+      if (identical(_sends[signature], sending)) _sends.remove(signature);
+    });
+    _sends[signature] = sending;
+    return sending;
   }
 
   Future<bool> retry(String id) =>
@@ -1283,10 +1310,31 @@ class ChatController extends Notifier<ChatState> {
 
   Future<void> stop() async {
     if (state.stopping) return;
+    final shared = ref.read(laneClientProvider(key.serverId));
+    final client = shared ?? _requireClient();
+    final directory = _directory;
     final generation = _generation;
+    _stopRevision++;
     state = state.copyWith(stopping: true);
     try {
-      await _requireClient().abort(key.sessionId, directory: _directory);
+      await _automation.pauseForStop(
+        () => client.abort(key.sessionId, directory: directory),
+      );
+      _stopRevision++;
+      if (_current(generation)) {
+        // Read all pending endpoints after acknowledgement. Only the server can
+        // distinguish cancelled requests from requests which are still alive.
+        final refreshing = _refreshing;
+        if (refreshing != null) await refreshing.done;
+        if (_current(generation)) await refresh(silent: true);
+      }
+    } catch (_) {
+      if (_current(generation)) {
+        state = state.copyWith(
+          sessionError: 'Chưa xác nhận được lượt đã dừng. Tin nhắn được giữ lại để thử lại.',
+        );
+      }
+      rethrow;
     } finally {
       if (_current(generation)) state = state.copyWith(stopping: false);
     }
