@@ -23,8 +23,10 @@ def fixture(name):
 if len(sys.argv) == 1:
     auth = (root / "agy-auth").read_text() if (root / "agy-auth").exists() else "true"
     print({"true": "Signed in as fixture-user", "false": "Sign in to continue"}.get(auth, "Unknown renderer"), flush=True)
-    if (root / "agy-auth-wait").exists():
-        time.sleep(60)
+    if auth in ("true", "false") or (root / "agy-auth-wait").exists():
+        # A real interactive TUI stays alive after its banner. Let the probe reap
+        # it after reading, instead of racing an immediate synthetic process exit.
+        signal.pause()
     sys.exit(0)
 
 

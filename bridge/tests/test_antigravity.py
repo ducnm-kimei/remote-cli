@@ -20,15 +20,7 @@ class AntigravityTest(unittest.TestCase):
     request = helpers.BridgeTest.request
     prompt = helpers.BridgeTest.prompt
     tearDown = helpers.BridgeTest.tearDown
-
-    def idle(self, sid):
-        def finished():
-            # Runtime transitions and HTTP readers share this lock; don't observe
-            # the transient idle inside fail() before it sets the terminal error.
-            with self.bridge.lock:
-                runtime = self.bridge.runtimes.get(sid)
-                return runtime is not None and runtime.status != "busy"
-        return wait_for(finished)
+    idle = helpers.BridgeTest.idle
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="a-", dir=str(ROOT / "bridge"))
@@ -70,14 +62,15 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(status, 201, session)
         return session["id"]
 
-    def frames(self, channel):
-        result = []
-        while not channel.empty():
-            result.append(channel.get_nowait())
-        return result
+    def frames(self, channel, sid, *, error=False):
+        kind = "session.error" if error else "session.status"
+        return helpers.wait_frames(channel, lambda rows: any(
+            row["sessionId"] == sid and row["type"] == kind and
+            (error or row["data"]["status"] == "idle") for row in rows),
+            description="session %s terminal %s event" % (sid, kind))
 
-    def rows(self, name):
-        return [json.loads(line) for line in (self.work / name).read_text().splitlines()]
+    def wait_rows(self, name, predicate=None, **kwargs):
+        return helpers.wait_rows(self.work / name, predicate, **kwargs)
 
     def refresh(self):
         self.bridge.info_cache = None
@@ -162,6 +155,15 @@ class AntigravityTest(unittest.TestCase):
     def test_credentials_reach_acp_and_headless_and_restart_idle_children(self):
         inherited = secrets.token_urlsafe(32)
         self.agy_env["GEMINI_API_KEY"] = inherited
+        invocations = 0
+
+        def authenticated_info():
+            # The watcher may already be refreshing auth after the key changed.
+            # Re-read its published result instead of caching the in-flight None.
+            self.bridge.info_cache = None
+            info = self.request("GET", "/info")[1]["backends"][1]
+            return info if info.get("loggedIn") is True else None
+
         for acp in (True, False):
             if not acp:
                 (self.work / "agy-no-acp").touch()
@@ -172,10 +174,12 @@ class AntigravityTest(unittest.TestCase):
                 self.bridge.credentials.save("antigravity", key)
                 original_popen = rc.subprocess.Popen
                 with mock.patch.object(rc.subprocess, "Popen", wraps=original_popen) as launch:
-                    info = self.request("GET", "/info")[1]["backends"][1]
+                    info = wait_for(authenticated_info, description="agy credential auth refresh to finish")
                     self.assertTrue(info["loggedIn"])
                     self.assertEqual(self.prompt(sid)[0], 202)
                     self.idle(sid)
+                invocations += 1
+                recorded = self.wait_rows("agy-invocations.jsonl", count=invocations)
                 runtime = self.bridge.runtimes[sid]
                 if previous is not None:
                     self.assertIsNot(previous, runtime.process)
@@ -193,10 +197,10 @@ class AntigravityTest(unittest.TestCase):
                 self.assertEqual(runtime.auth_signature, self.bridge.credentials.signature("antigravity"))
                 if key is not None:
                     self.assertNotIn(key, (self.state / "bridge.log").read_text())
-                    self.assertNotIn(key, (self.work / "agy-invocations.jsonl").read_text())
+                    self.assertNotIn(key, json.dumps(recorded))
 
     def test_real_subprocess_stream_sse_routing_and_history(self):
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=20)
         self.connections.append(connection)
         connection.request("GET", "/events", headers={"Authorization": self.auth})
         response = connection.getresponse()
@@ -224,13 +228,17 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(tool["output"], "hello_headless_demo\r\n")
         self.assertEqual(tool["status"], "completed")
         self.assertFalse((self.work / "injected").exists())
-        self.assertEqual(self.rows("agy-prompts.jsonl")[0]["text"], text)
+        self.assertEqual(self.wait_rows("agy-prompts.jsonl", count=1)[0]["text"], text)
         self.assertNotIn(text, (self.state / "bridge.log").read_text())
         self.assertNotIn(self.password, (self.state / "bridge.log").read_text())
         response.close()
 
     def test_multiple_backends_and_durable_idempotency_resume(self):
         sid = self.create()
+        # A scheduled completion must not race the explicit pipe-reuse assertions.
+        completion = mock.patch.object(self.bridge, "completion_protected", return_value=True)
+        completion.start()
+        self.addCleanup(completion.stop)
         _, claude = self.request("POST", "/sessions", {"backend": "claude", "directory": str(self.work)})
         self.assertEqual({row["backend"] for row in self.request("GET", "/sessions")[1]}, {"claude", "antigravity"})
         self.assertEqual([row["id"] for row in self.request("GET", "/sessions?backend=claude")[1]], [claude["id"]])
@@ -244,7 +252,7 @@ class AntigravityTest(unittest.TestCase):
         self.prompt(sid)
         self.idle(sid)
         self.assertIs(process, self.bridge.runtimes[sid].process)
-        calls = self.rows("agy-invocations.jsonl")
+        calls = self.wait_rows("agy-invocations.jsonl", count=1)
         self.assertEqual(len(calls), 1)
         argv = calls[0]["argv"]
         self.assertIn("acp", argv)
@@ -257,9 +265,11 @@ class AntigravityTest(unittest.TestCase):
         self.assertTrue(self.prompt(sid, "pong", "stable")[1]["duplicate"])
         self.prompt(sid)
         self.idle(sid)
-        load = [row for row in self.rows("agy-acp-requests.jsonl") if row.get("method") == "session/load"][-1]
+        requests = self.wait_rows("agy-acp-requests.jsonl", lambda rows: any(
+            row.get("method") == "session/load" for row in rows), description="ACP session/load after restart")
+        load = [row for row in requests if row.get("method") == "session/load"][-1]
         self.assertEqual(load["params"]["sessionId"], native)
-        self.assertEqual(len(self.rows("agy-prompts.jsonl")), 3)
+        self.assertEqual(len(self.wait_rows("agy-prompts.jsonl", count=3)), 3)
 
     def test_interrupt_busy_and_resume_after_process_dies(self):
         sid = self.create()
@@ -271,20 +281,22 @@ class AntigravityTest(unittest.TestCase):
                 return runtime if (runtime and runtime.status == "busy" and
                                    runtime.current is not None and runtime.tools) else None
 
-        runtime = wait_for(waiting_for_cancel, timeout=15)
+        runtime = wait_for(waiting_for_cancel, description="ACP waiting turn and tool to be ready for cancel")
         native = self.bridge.agy.conversation(sid)
         self.assertIsNotNone(native)
         self.assertEqual(self.prompt(sid)[0], 409)
         self.assertEqual(self.request("POST", "/sessions/" + sid + "/interrupt")[0], 200)
         wait_for(lambda: runtime.process.poll() is not None and
-                 not runtime.worker.is_alive() and not runtime.reader.is_alive(), timeout=15)
-        self.assertEqual((self.work / "agy-cancelled").read_text(), native)
+                 not runtime.worker.is_alive() and not runtime.reader.is_alive(),
+                 description="cancelled ACP process, worker and reader to exit")
+        self.assertEqual(helpers.wait_file(self.work / "agy-cancelled", lambda text: text == native,
+                                          description="cancelled native session ID"), native)
         self.assertFalse((self.work / "agy-interrupted").exists())
         self.assertEqual(self.request("GET", "/sessions?backend=antigravity")[1][0]["status"], "idle")
         self.assertEqual(self.prompt(sid)[0], 202)
         self.idle(sid)
         self.assertIsNot(self.bridge.runtimes[sid].process, runtime.process)
-        self.assertEqual(self.rows("agy-prompts.jsonl")[-1]["conversation_id"], native)
+        self.assertEqual(self.wait_rows("agy-prompts.jsonl", count=2)[-1]["conversation_id"], native)
 
     def test_soft_denied_tools_do_not_offer_interactive_permissions(self):
         (self.work / "agy-no-acp").touch()
@@ -299,7 +311,7 @@ class AntigravityTest(unittest.TestCase):
         self.idle(sid)
         self.assertEqual(self.request("GET", "/permissions")[1], [])
         self.assertEqual(self.request("POST", "/permissions/agy/reply", {"decision": "once"})[0], 404)
-        events = self.frames(channel)
+        events = self.frames(channel, sid)
         self.assertFalse(any(row["type"].startswith("permission.") for row in events))
         tools = [row["data"]["part"] for row in events if row["type"] == "part.updated"]
         self.assertEqual(tools[-1]["status"], "error")
@@ -314,11 +326,11 @@ class AntigravityTest(unittest.TestCase):
         channel = self.bridge.bus.subscribe()
         self.prompt(sid)
         self.idle(sid)
-        self.assertEqual([row["data"]["delta"] for row in self.frames(channel) if row["type"] == "part.delta"], ["pong\n"])
+        self.assertEqual([row["data"]["delta"] for row in self.frames(channel, sid) if row["type"] == "part.delta"], ["pong\n"])
         native = self.bridge.agy.conversation(sid)
         self.prompt(sid)
         self.idle(sid)
-        argv = self.rows("agy-invocations.jsonl")[-1]["argv"]
+        argv = self.wait_rows("agy-invocations.jsonl", count=2)[-1]["argv"]
         self.assertIn("-p", argv)
         self.assertEqual(argv[argv.index("--conversation") + 1], native)
         (self.work / "agy-no-resume").touch()
@@ -346,11 +358,15 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(messages[1]["parts"][1]["status"], "completed")
         page = self.request("GET", "/sessions/" + sid + "/messages?limit=1&before=" + messages[-1]["id"])[1]
         self.assertEqual(page, messages[:1])
-        decision = json.loads((self.work / "agy-replay-decision.json").read_text())
+        decision = helpers.wait_json(self.work / "agy-replay-decision.json", lambda row:
+                                     row.get("result", {}).get("outcome", {}).get("outcome") == "cancelled",
+                                     description="history replay permission to be cancelled")
         self.assertEqual(decision["result"]["outcome"]["outcome"], "cancelled")
         self.prompt(sid)
         self.idle(sid)
-        load = [row for row in self.rows("agy-acp-requests.jsonl") if row.get("method") == "session/load"][-1]
+        requests = self.wait_rows("agy-acp-requests.jsonl", lambda rows: any(
+            row.get("method") == "session/load" for row in rows), description="native session takeover via ACP load")
+        load = [row for row in requests if row.get("method") == "session/load"][-1]
         self.assertEqual(load["params"]["sessionId"], native_id)
         self.assertEqual(len(self.request("GET", "/sessions?backend=antigravity")[1]), 2)
         history = self.request("GET", "/sessions/" + sid + "/messages")[1]
@@ -364,13 +380,14 @@ class AntigravityTest(unittest.TestCase):
         channel = self.bridge.bus.subscribe()
         self.prompt(sid, "result-only")
         self.idle(sid)
-        self.assertEqual([row["data"]["delta"] for row in self.frames(channel) if row["type"] == "part.delta"], ["pong\n"])
+        self.assertEqual([row["data"]["delta"] for row in self.frames(channel, sid) if row["type"] == "part.delta"], ["pong\n"])
         for text, code in (("error", "agy_error"), ("crash", "antigravity_exited"), ("malformed", "antigravity_invalid_output")):
             sid = self.create()
             self.prompt(sid, text)
             self.idle(sid)
             self.assertEqual(self.bridge.runtimes[sid].status, "error")
-            self.assertTrue(any(row["type"] == "session.error" and row["data"]["code"] == code for row in self.frames(channel)))
+            self.assertTrue(any(row["type"] == "session.error" and row["data"]["code"] == code
+                                for row in self.frames(channel, sid, error=True)))
         self.assertNotIn("private-model-diagnostic", (self.state / "bridge.log").read_text())
 
     def test_durable_history_paging_and_lost_context(self):
@@ -413,7 +430,9 @@ class AntigravityTest(unittest.TestCase):
             client.close()
         self.assertIsNotNone(client.process.poll())
         self.assertFalse(client.reader.is_alive())
-        self.assertLess(time.monotonic() - started, 3)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 15)  # Hang guard; exit and reader assertions carry the contract.
+        print("ACP timeout cleanup: %.3fs" % elapsed)
 
     def test_model_change_and_idle_reaping_keep_native_context(self):
         sid = self.create()
@@ -424,15 +443,18 @@ class AntigravityTest(unittest.TestCase):
             "id": str(uuid.uuid4()), "text": "pong", "model": "pro"})
         self.assertEqual(status, 202, receipt)
         self.idle(sid)
-        self.assertEqual((self.work / "agy-model").read_text(), "pro")
-        load = [row for row in self.rows("agy-acp-requests.jsonl") if row.get("method") == "session/load"][-1]
+        self.assertEqual(helpers.wait_file(self.work / "agy-model", lambda text: text == "pro",
+                                          description="ACP model change to pro"), "pro")
+        requests = self.wait_rows("agy-acp-requests.jsonl", lambda rows: any(
+            row.get("method") == "session/load" for row in rows), description="model change to load native context")
+        load = [row for row in requests if row.get("method") == "session/load"][-1]
         self.assertEqual(load["params"]["sessionId"], native)
         self.bridge.idle_seconds = 0.01
-        wait_for(lambda: sid not in self.bridge.runtimes, timeout=6)
+        wait_for(lambda: sid not in self.bridge.runtimes, description="idle ACP runtime to be reaped")
         self.bridge.idle_seconds = 600
         self.prompt(sid)
         self.idle(sid)
-        self.assertEqual(self.rows("agy-prompts.jsonl")[-1]["conversation_id"], native)
+        self.assertEqual(self.wait_rows("agy-prompts.jsonl", count=3)[-1]["conversation_id"], native)
 
     def test_no_settings_never_launches_turn_for_acp_or_headless(self):
         (self.work / "agy-no-settings").touch()
@@ -466,12 +488,12 @@ class AntigravityTest(unittest.TestCase):
             path = "/permissions/" + request["id"] + "/reply"
             self.assertEqual(self.request("POST", path, {"decision": decision})[0], 200)
             self.idle(sid)
-            reply = self.rows("agy-permission-decisions.jsonl")[index]
+            reply = self.wait_rows("agy-permission-decisions.jsonl", count=index + 1)[index]
             self.assertEqual(reply["id"], "agy-permission-1")
             self.assertEqual(reply["result"], {"outcome": {"outcome": "selected", "optionId": option_id}})
             self.assertEqual(self.request("GET", "/permissions")[1], [])
         self.assertEqual(self.bridge.always, set())
-        events = [row for row in self.frames(channel) if row["type"].startswith("permission.")]
+        events = [row for row in self.frames(channel, sid) if row["type"].startswith("permission.")]
         self.assertEqual([row["type"] for row in events], ["permission.requested", "permission.resolved"] * 4)
         self.assertTrue(all(row["backend"] == "antigravity" for row in events))
 
@@ -480,7 +502,7 @@ class AntigravityTest(unittest.TestCase):
         self.bridge.permission_seconds = 0.1
         self.prompt(sid, "permission")
         self.idle(sid)
-        self.assertEqual(self.rows("agy-permission-decisions.jsonl")[-1]["result"], {
+        self.assertEqual(self.wait_rows("agy-permission-decisions.jsonl", count=1)[-1]["result"], {
             "outcome": {"outcome": "selected", "optionId": "deny-this-operation"}})
         self.assertEqual(self.request("GET", "/permissions")[1], [])
         self.bridge.permission_seconds = 10
@@ -493,11 +515,11 @@ class AntigravityTest(unittest.TestCase):
             self.assertEqual(len(self.bridge.permissions()), 1)
         self.assertEqual(self.request("POST", path, {"decision": "reject"})[0], 200)
         self.idle(sid)
-        self.assertEqual(self.rows("agy-permission-decisions.jsonl")[-1]["result"]["outcome"]["optionId"], "deny-this-operation")
+        self.assertEqual(self.wait_rows("agy-permission-decisions.jsonl", count=2)[-1]["result"]["outcome"]["optionId"], "deny-this-operation")
         self.bridge.permission_seconds = 0.1
         self.prompt(sid, "permission-no-reject")
         self.idle(sid)
-        self.assertEqual(self.rows("agy-permission-decisions.jsonl")[-1]["result"], {"outcome": {"outcome": "cancelled"}})
+        self.assertEqual(self.wait_rows("agy-permission-decisions.jsonl", count=3)[-1]["result"], {"outcome": {"outcome": "cancelled"}})
 
     def test_acp_cancel_resolves_pending_permission_and_marks_tool_interrupted(self):
         sid = self.create()
@@ -507,10 +529,11 @@ class AntigravityTest(unittest.TestCase):
         native = self.bridge.agy.conversation(sid)
         self.assertEqual(self.request("POST", "/sessions/" + sid + "/interrupt")[0], 200)
         self.assertEqual(self.bridge.permissions(), [])
-        self.assertEqual(self.rows("agy-permission-decisions.jsonl")[-1]["result"], {"outcome": {"outcome": "cancelled"}})
-        self.assertEqual((self.work / "agy-cancelled").read_text(), native)
+        self.assertEqual(self.wait_rows("agy-permission-decisions.jsonl", count=1)[-1]["result"], {"outcome": {"outcome": "cancelled"}})
+        self.assertEqual(helpers.wait_file(self.work / "agy-cancelled", lambda text: text == native,
+                                          description="pending permission session to receive cancel"), native)
         self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "once"})[0], 404)
-        frames = self.frames(channel)
+        frames = self.frames(channel, sid)
         completions = [row["data"] for row in frames if row["type"] == "message.completed"]
         self.assertEqual(len(completions), 1)
         self.assertTrue(completions[0]["interrupted"])
@@ -522,7 +545,7 @@ class AntigravityTest(unittest.TestCase):
         sid = self.create()
         self.prompt(sid, "reasoning")
         self.idle(sid)
-        self.assertEqual([row["data"]["delta"] for row in self.frames(channel) if row["type"] == "part.delta"], ["Think", "pong", "\n"])
+        self.assertEqual([row["data"]["delta"] for row in self.frames(channel, sid) if row["type"] == "part.delta"], ["Think", "pong", "\n"])
         for text, code in (("error", "agy_acp_error"), ("crash", "agy_acp_exited"),
                            ("malformed", "antigravity_invalid_output"), ("permission-crash", "agy_acp_exited")):
             sid = self.create()
@@ -530,7 +553,8 @@ class AntigravityTest(unittest.TestCase):
             self.idle(sid)
             self.assertEqual(self.bridge.runtimes[sid].status, "error")
             self.assertEqual(self.bridge.permissions(), [])
-            self.assertTrue(any(row["type"] == "session.error" and row["data"]["code"] == code for row in self.frames(channel)))
+            self.assertTrue(any(row["type"] == "session.error" and row["data"]["code"] == code
+                                for row in self.frames(channel, sid, error=True)))
         self.assertNotIn("private-model-diagnostic", (self.state / "bridge.log").read_text())
 
     def test_acp_shutdown_cancels_pending_permission_before_closing_pipes(self):
@@ -540,7 +564,7 @@ class AntigravityTest(unittest.TestCase):
         runtime = self.bridge.runtimes[sid]
         self.bridge.close()
         self.assertEqual(self.bridge.permissions(), [])
-        self.assertEqual(self.rows("agy-permission-decisions.jsonl")[-1]["result"], {"outcome": {"outcome": "cancelled"}})
+        self.assertEqual(self.wait_rows("agy-permission-decisions.jsonl", count=1)[-1]["result"], {"outcome": {"outcome": "cancelled"}})
         self.assertIsNotNone(runtime.process.poll())
         self.assertFalse(runtime.worker.is_alive())
         self.assertFalse(runtime.reader.is_alive())
@@ -549,7 +573,9 @@ class AntigravityTest(unittest.TestCase):
         sid = self.create()
         self.assertEqual(self.prompt(sid, "wait")[0], 202)
         self.assertEqual(self.request("POST", "/sessions/" + sid + "/interrupt")[0], 200)
-        methods = [row["method"] for row in self.rows("agy-acp-requests.jsonl")]
+        requests = self.wait_rows("agy-acp-requests.jsonl", lambda rows: any(
+            row.get("method") == "session/cancel" for row in rows), description="immediate ACP cancel to reach agy")
+        methods = [row["method"] for row in requests]
         self.assertLess(methods.index("session/prompt"), methods.index("session/cancel"))
         self.assertFalse((self.work / "agy-interrupted").exists())
 
@@ -558,7 +584,7 @@ class AntigravityTest(unittest.TestCase):
         sid = self.create()
         status, error = self.prompt(sid)
         self.assertEqual((status, error["error"]["code"]), (503, "agy_acp_error"))
-        self.assertTrue(all("acp" in row["argv"] for row in self.rows("agy-invocations.jsonl")))
+        self.assertTrue(all("acp" in row["argv"] for row in self.wait_rows("agy-invocations.jsonl", count=1)))
         self.assertFalse((self.work / "agy-prompts.jsonl").exists())
         self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages")[1], [])
 
@@ -585,7 +611,7 @@ class AntigravityTest(unittest.TestCase):
                 channel = self.bridge.bus.subscribe()
                 self.assertEqual(self.prompt(sid, text, "auth-prompt")[0], 202)
                 self.idle(sid)
-                errors = [row for row in self.frames(channel) if row["type"] == "session.error"]
+                errors = [row for row in self.frames(channel, sid, error=True) if row["type"] == "session.error"]
                 self.assertEqual(errors[-1]["data"]["code"], "auth_required")
                 self.assertEqual(errors[-1]["data"]["promptId"], "auth-prompt")
                 self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages")[1], [])

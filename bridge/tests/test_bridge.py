@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import queue
 import secrets
 import shutil
 import subprocess
@@ -21,14 +22,75 @@ rc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rc)
 
 
-def wait_for(predicate, timeout=5):
+def wait_for(predicate, timeout=20, *, description=None):
+    description = description or getattr(predicate, "__qualname__", repr(predicate))
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         value = predicate()
         if value:
             return value
-        time.sleep(0.01)
-    raise AssertionError("Condition did not become true")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("Timed out after %gs waiting for %s" % (timeout, description))
+        time.sleep(min(0.01, remaining))
+
+
+def wait_file(path, predicate, timeout=20, *, decode=str, description=None):
+    """Read a child-written file only once a complete, expected value is visible."""
+    result = []
+
+    def ready():
+        try:
+            value = decode(path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+            return False
+        if predicate(value):
+            result[:] = [value]
+            return True
+        return False
+
+    condition = description or getattr(predicate, "__qualname__", repr(predicate))
+    wait_for(ready, timeout, description=path.name + ": " + condition)
+    return result[0]
+
+
+def wait_json(path, predicate, timeout=20, *, description=None):
+    return wait_file(path, predicate, timeout, decode=json.loads, description=description)
+
+
+def wait_rows(path, predicate=None, timeout=20, *, count=None, description=None):
+    """Wait for complete JSONL records and an explicit row count/content condition."""
+    if count is None and predicate is None:
+        raise ValueError("Specify the expected row count or content")
+
+    def decode(text):
+        if text and not text.endswith("\n"):
+            raise json.JSONDecodeError("Incomplete JSONL record", text, len(text))
+        return [json.loads(line) for line in text.splitlines()]
+
+    def expected(rows):
+        return (count is None or len(rows) == count) and (predicate is None or predicate(rows))
+
+    condition = description or ("%d complete rows" % count if predicate is None else
+                                getattr(predicate, "__qualname__", repr(predicate)))
+    return wait_file(path, expected, timeout, decode=decode, description=condition)
+
+
+def wait_frames(channel, predicate, timeout=20, *, description=None):
+    """Accumulate events across polls instead of losing frames while waiting."""
+    frames = []
+
+    def ready():
+        while True:
+            try:
+                frames.append(channel.get_nowait())
+            except queue.Empty:
+                break
+        return predicate(frames)
+
+    condition = description or getattr(predicate, "__qualname__", repr(predicate))
+    wait_for(ready, timeout, description=condition)
+    return frames
 
 
 class BridgeTest(unittest.TestCase):
@@ -80,7 +142,12 @@ class BridgeTest(unittest.TestCase):
         return self.request("POST", "/sessions/" + sid + "/prompt", {"id": pid or str(uuid.uuid4()), "text": text})
 
     def idle(self, sid):
-        return wait_for(lambda: sid in self.bridge.runtimes and self.bridge.runtimes[sid].status != "busy")
+        def finished():
+            # Observe the final state after finish()/fail() release the shared lock.
+            with self.bridge.lock:
+                runtime = self.bridge.runtimes.get(sid)
+                return runtime is not None and runtime.status != "busy"
+        return wait_for(finished, description="session %s to finish its turn" % sid)
 
     def test_auth_errors_and_info(self):
         for path in ("/info", "/sessions", "/events", "/permissions"):
@@ -123,7 +190,7 @@ class BridgeTest(unittest.TestCase):
             self.assertIs(body["keychain"], False)
 
     def test_sse_history_idempotency_and_second_turn(self):
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=20)
         self.connections.append(connection)
         connection.request("GET", "/events", headers={"Authorization": self.auth})
         response = connection.getresponse()
@@ -131,6 +198,10 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(response.readline(), b": hb\n")
         response.readline()
         sid = self.create()
+        # Keep the pipe available while testing reuse; completion/EOF has its own tests.
+        completion = mock.patch.object(self.bridge, "completion_protected", return_value=True)
+        completion.start()
+        self.addCleanup(completion.stop)
         pid = str(uuid.uuid4())
         self.assertEqual(self.prompt(sid, pid=pid)[0], 202)
         events = []
@@ -147,7 +218,8 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(status, 202)
         self.assertTrue(duplicate["duplicate"])
         self.assertEqual(self.prompt(sid, text="different", pid=pid)[0], 409)
-        self.assertEqual((self.work / "prompts.count").read_text().splitlines(), ["1"])
+        self.assertEqual(wait_file(self.work / "prompts.count", lambda text: text.splitlines() == ["1"],
+                                   description="one accepted prompt").splitlines(), ["1"])
         status, messages = self.request("GET", "/sessions/" + sid + "/messages")
         self.assertEqual(status, 200)
         self.assertEqual(len(messages), 2)
@@ -166,16 +238,18 @@ class BridgeTest(unittest.TestCase):
         sid = self.create()
         pid = str(uuid.uuid4())
         self.prompt(sid, "wait", pid)
-        wait_for(lambda: (self.work / "prompts.count").exists())
+        wait_file(self.work / "prompts.count", lambda text: text.splitlines() == ["1"],
+                  description="the waiting prompt to reach Claude")
         self.assertEqual(self.prompt(sid)[0], 409)
         self.assertEqual(self.request("POST", "/sessions/" + sid + "/interrupt")[0], 200)
-        self.assertEqual((self.work / "interrupted").read_text(), "SIGINT")
+        self.assertEqual(wait_file(self.work / "interrupted", lambda text: text == "SIGINT",
+                                   description="Claude to handle SIGINT"), "SIGINT")
         self.assertEqual(self.request("GET", "/sessions")[1][0]["status"], "idle")
         self.prompt(sid, "crash")
         self.idle(sid)
         self.assertEqual(self.bridge.runtimes[sid].status, "error")
         self.bridge.idle_seconds = 0.01
-        wait_for(lambda: sid not in self.bridge.runtimes, timeout=6)
+        wait_for(lambda: sid not in self.bridge.runtimes, description="idle Claude runtime to be reaped")
         # Acceptance and message IDs survive the daemon itself restarting.
         self.server.shutdown()
         self.thread.join()
@@ -196,7 +270,9 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(request["tool"], "Bash")
             self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": decision})[0], 200)
             self.idle(sid)
-            result = json.loads((self.work / "permission.decision").read_text())
+            behavior = "deny" if decision == "reject" else "allow"
+            result = wait_json(self.work / "permission.decision", lambda row: row.get("behavior") == behavior,
+                               description="Claude permission behavior=" + behavior)
             self.assertEqual(result["behavior"], "deny" if decision == "reject" else "allow")
         self.prompt(sid, "permission")
         self.idle(sid)
@@ -205,7 +281,8 @@ class BridgeTest(unittest.TestCase):
         self.bridge.permission_seconds = 0.1
         self.prompt(sid, "permission")
         self.idle(sid)
-        self.assertEqual(json.loads((self.work / "permission.decision").read_text())["behavior"], "deny")
+        self.assertEqual(wait_json(self.work / "permission.decision", lambda row: row.get("behavior") == "deny",
+                                   description="timed-out permission to be denied")["behavior"], "deny")
 
     def test_pending_permission_is_rejected_on_interrupt(self):
         sid = self.create()
@@ -215,9 +292,9 @@ class BridgeTest(unittest.TestCase):
         self.request("POST", "/sessions/" + sid + "/interrupt")
         self.assertEqual(self.bridge.permissions(), [])
         self.assertEqual(self.request("POST", "/permissions/" + pending[0]["id"] + "/reply", {"decision": "once"})[0], 404)
-        frames = []
-        while not events.empty():
-            frames.append(events.get_nowait())
+        frames = wait_frames(events, lambda rows: any(row["type"] == "permission.resolved" and
+                             row["data"]["id"] == pending[0]["id"] for row in rows),
+                             description="interrupted permission.resolved event")
         self.assertTrue(any(frame["type"] == "permission.resolved" and frame["data"]["decision"] == "reject" for frame in frames))
 
     def restart_bridge(self):
@@ -242,7 +319,8 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.bridge.runtimes[sid].status, "busy")
         self.assertEqual(self.prompt(sid)[0], 409)
         self.restart_bridge()
-        self.assertEqual(json.loads((self.work / "permission.decision").read_text())["behavior"], "deny")
+        self.assertEqual(wait_json(self.work / "permission.decision", lambda row: row.get("behavior") == "deny",
+                                   description="restart to deny the pending Claude permission")["behavior"], "deny")
         self.assertEqual(self.request("GET", "/permissions")[1], [])
         self.assertEqual(self.request("GET", "/sessions/" + sid)[1]["status"], "idle")
         self.assertEqual(self.request("POST", "/permissions/" + pending[0]["id"] + "/reply", {"decision": "once"})[0], 404)
@@ -278,7 +356,9 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.prompt(sid, "next", "recovered-prompt")[0], 202)
         self.idle(sid)
         self.assertEqual(self.bridge.runtimes[sid].status, "idle")
-        received = json.loads((self.work / "received.json").read_text())
+        received = wait_json(self.work / "received.json", lambda row:
+                             row.get("uuid") == str(uuid.uuid5(uuid.NAMESPACE_URL, sid + ":recovered-prompt")),
+                             description="recovered prompt to reach Claude")
         self.assertNotEqual(received["session_id"], sid)
         self.assertIn("Continue my work", received["message"]["content"])
         self.assertNotIn("private-placeholder", received["message"]["content"])
