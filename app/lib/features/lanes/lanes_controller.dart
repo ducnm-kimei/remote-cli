@@ -33,6 +33,7 @@ import 'bridge_connection_provider.dart';
 import 'claude_accounts.dart';
 import 'session_preferences.dart';
 import 'session_completion.dart';
+import 'opencode_idle_archive.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -134,6 +135,7 @@ class LanesController extends Notifier<LaneState> {
   bool _hasSnapshot = false;
   int _generation = 0;
   StaleLaneMonitor? _staleMonitor;
+  OpencodeIdleArchiver? _idleArchiver;
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
   final _restoringPinned = <String>{};
@@ -215,6 +217,7 @@ class LanesController extends Notifier<LaneState> {
       _unregisterBridgeProbe?.call();
       _generation++;
       _staleMonitor?.stop();
+      _idleArchiver?.stop();
       unawaited(_subscription?.cancel());
       unawaited(_bridgeSubscription?.cancel());
       unawaited(_sse?.close());
@@ -225,6 +228,13 @@ class LanesController extends Notifier<LaneState> {
     scheduleMicrotask(() {
       if (ref.mounted) {
         ref.read(outboxControllerProvider(serverId));
+        _idleArchiver = createOpencodeIdleArchiver(
+          ref,
+          serverId,
+          lanes: () => state,
+          enabled: () => !_completing && _refreshing == null,
+          onUpdated: _onEvent,
+        );
         _setClient(ref.read(laneClientProvider(serverId)));
       }
     });
@@ -501,6 +511,7 @@ class LanesController extends Notifier<LaneState> {
     if (identical(_client, client)) return;
     final generation = ++_generation;
     _staleMonitor?.stop();
+    _idleArchiver?.stop();
     _sseRecovery?.close();
     _sseRecovery = null;
     _unregisterBridgeProbe?.call();
@@ -615,6 +626,7 @@ class LanesController extends Notifier<LaneState> {
       _backendErrors.remove(backend);
     } else {
       _backendErrors[backend] = message;
+      if (backend == 'opencode') _idleArchiver?.stop();
     }
     state = state.copyWith(
       error: _backendError,
@@ -1014,6 +1026,9 @@ class LanesController extends Notifier<LaneState> {
               if (!_current(generation)) return;
               _buffer = null;
               _refreshing = null;
+              if (state.hasSnapshot && state.error == null) {
+                _idleArchiver?.start();
+              }
               if (_refreshAgain) {
                 _refreshAgain = false;
                 unawaited(refresh(silent: true));
@@ -1435,7 +1450,7 @@ class LanesController extends Notifier<LaneState> {
         .setFlags(
           (serverId: serverId, sessionId: lane.key),
           autoArchived: false,
-          completionHoldAt: restore ? DateTime.now().toUtc() : null,
+          completionHoldAt: restore ? ref.read(staleLaneClockProvider)() : null,
         );
     if (!ref.mounted) return;
     await _updateLane(
