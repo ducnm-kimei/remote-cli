@@ -82,7 +82,7 @@ class OfficialStateTest(unittest.TestCase):
         self.assertTrue(self.bridge.session(live["id"])["liveOnTerminal"])
         with self.assertRaises(rc.ApiError) as error:
             self.bridge.prompt(live["id"], {"id": "unconfirmed", "text": "fixture"})
-        self.assertEqual(error.exception.code, "session_active")
+        self.assertEqual(error.exception.code, "terminal_busy")
         directory_mtime = path.parent.stat().st_mtime_ns
         self.registry(self.configs[0], sid, child.pid, started, "idle")
         self.assertEqual(path.parent.stat().st_mtime_ns, directory_mtime)

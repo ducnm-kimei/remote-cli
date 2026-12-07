@@ -105,7 +105,14 @@ class ImageTest(unittest.TestCase):
         self.assertFalse(any(row["id"] == "auth-image" for row in self.request("GET", "/sessions/" + sid + "/messages")[1]))
         (self.work / "auth-enabled").touch()
         self.assertFalse(self.send(sid, [image], pid="auth-image", text="auth-json")[1]["duplicate"])
-        self.idle(sid)
+        # Observe durable confirmation even when auto-completion already removed
+        # the successful retry's runtime before this request returns.
+        helpers.wait_for(lambda: any(row["id"] == "auth-image" and not row.get("pending") for row in
+                                     self.request("GET", "/sessions/" + sid + "/messages")[1]),
+                         description="retried image prompt to be confirmed in history")
+        helpers.wait_for(lambda: self.request("GET", "/sessions/" + sid)[1].get("archived"),
+                         description="successful image auth retry to auto-complete")
+        self.assertNotIn(sid, self.bridge.runtimes)
         self.assertTrue(self.send(sid, [image], pid="auth-image", text="auth-json")[1]["duplicate"])
 
     def test_bad_metadata_never_reads_payload_or_records_prompt(self):
