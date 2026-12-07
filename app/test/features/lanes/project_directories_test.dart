@@ -76,6 +76,9 @@ class _ProjectBridge extends RcBridgeClient {
     String? model,
     String? title,
     String? account,
+    String? handoffPacketId,
+    String? idempotencyKey,
+    Map<String, dynamic>? permissions,
   }) async {
     creations.add((backend: backend, directory: directory));
     return row(backend, 'new', directory);

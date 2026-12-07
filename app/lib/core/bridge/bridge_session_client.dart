@@ -100,6 +100,22 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
 
   Future<void> recoverSession(String id) => bridge.recoverSession(local(id));
 
+  Future<OpencodeSession> archiveAfterHandoff(
+    String id, {
+    Map<String, dynamic>? takeover,
+  }) async {
+    final session = normalizeSession(
+      await bridge.archiveSession(
+        local(id),
+        true,
+        reason: 'handoff',
+        takeover: takeover,
+      ),
+    );
+    _snapshot = null;
+    return session;
+  }
+
   Future<OpencodeSession> completeSession(
     String id,
     DateTime expectedUpdatedAt,
@@ -412,6 +428,24 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     String? messageId,
     ChatModel? model,
     List<BridgeAttachment> attachments = const [],
+  }) => sendTurn(
+    sessionId,
+    messageId,
+    () => _sendPrompt(
+      sessionId,
+      text: text,
+      messageId: messageId,
+      model: model,
+      attachments: attachments,
+    ),
+  );
+
+  Future<void> _sendPrompt(
+    String sessionId, {
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    List<BridgeAttachment> attachments = const [],
   }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ gửi tin.');
     var confirmed = false;
@@ -464,6 +498,13 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
               : null,
           confirmActive: confirmed,
         );
+        if (!receipt.accepted) {
+          throw const RcBridgeException(
+            'prompt_not_accepted',
+            'CLI chưa nhận bàn giao.',
+            status: 409,
+          );
+        }
         if (receipt.recovered) {
           bridge.reportRecoveryNotice(
             backend.name,
@@ -494,12 +535,19 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         await send();
       }
     } on RcBridgeException catch (error) {
-      if (error.code == 'terminal_busy') {
-        _promptErrors[promptId] = terminalBusyMessage;
+      if (const {
+        'terminal_busy',
+        'session_stopping',
+        'interrupt_failed',
+      }.contains(error.code)) {
+        final message = error.code == 'terminal_busy'
+            ? terminalBusyMessage
+            : 'Chưa xác nhận được lượt đã dừng. Tin nhắn được giữ lại để thử lại.';
+        _promptErrors[promptId] = message;
         if (_promptErrors.length > 128) {
           _promptErrors.remove(_promptErrors.keys.first);
         }
-        throw BridgePromptException(error.status ?? 409, terminalBusyMessage);
+        throw BridgePromptException(error.status ?? 409, message);
       }
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));
@@ -590,10 +638,13 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   @override
-  Future<void> abort(String sessionId, {required String directory}) async {
-    if (!capabilities.interrupt) throw StateError('CLI chưa hỗ trợ dừng.');
-    await bridge.interrupt(local(sessionId));
-  }
+  Future<void> abort(String sessionId, {required String directory}) =>
+      interruptTurn(sessionId, () async {
+        if (!capabilities.interrupt) throw StateError('CLI chưa hỗ trợ dừng.');
+        await bridge.interrupt(local(sessionId));
+        _snapshot = null;
+        _permissionsSnapshot = null;
+      });
 
   Map<String, dynamic> permissionData(BridgePermission request) => {
     'id': scoped(request.id),
@@ -685,10 +736,21 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           'status': {'type': data['status'], 'state': ?data['state']},
         });
       case 'session.error':
+        if (data['code'] == 'usage_limit') {
+          // Quota has its own destination card and durable handoff notice. Keep
+          // the shared status authoritative without a second generic error alert.
+          yield normalized('session.status', {
+            'status': {'type': 'error'},
+          });
+          yield normalized('session.usage_limit', {'error': data});
+          return;
+        }
         yield normalized('session.error', {
           'error': data,
           'authEventId': event.id,
         });
+      case 'session.resume_failed':
+        yield normalized(event.type, data);
       case 'session.recovered':
         final message = data['message'];
         if (message is String && message.isNotEmpty) {
@@ -806,6 +868,7 @@ class AccountSession extends OpencodeSession {
               ? source.parentSessionId
               : backendSessionId(backend, source.parentSessionId!)),
     'waitingFor': source.waitingFor,
+    if (source.error.isNotEmpty) 'error': source.error,
     'needsRecovery': source.needsRecovery,
   };
 }

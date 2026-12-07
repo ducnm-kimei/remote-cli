@@ -33,6 +33,7 @@ import '../../support/fake_ssh.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
 import 'refresh_bridge_fixture.dart';
+import '../handoff/fake_account_handoff.dart';
 
 class _DormantTimer implements Timer {
   bool _active = true;
@@ -214,6 +215,7 @@ void main() {
   Future<void> openActions(WidgetTester tester, String id) async {
     final row = find.byKey(ValueKey('session-row-$id'));
     await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
     await tester.longPress(row);
     await tester.pumpAndSettle();
     expect(find.byType(CupertinoActionSheet), findsOneWidget);
@@ -1152,6 +1154,61 @@ void main() {
       expect(find.text('Tên mới'), findsOneWidget);
     },
   );
+
+  testWidgets('global context summary is available only for OpenCode', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    final wire = AccountHandoffWire();
+    addTearDown(() async {
+      await wire.bus.close();
+      await wire.close();
+    });
+    manager.clients['mac'] = MultiAgentClient(
+      opencode: mac,
+      bridge: wire,
+      backends: accountHandoffClient(
+        wire,
+        AccountHandoffNativeClient(wire),
+      ).backends,
+    );
+    container.invalidate(laneClientProvider('mac'));
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(
+          testServer(
+            id: 'mac',
+            name: 'Mac mini',
+          ).withBackends(AgentBackendId.values.toSet()),
+        );
+    final controller = container.read(lanesControllerProvider('mac').notifier);
+    for (final backend in [AgentBackendId.claude, AgentBackendId.antigravity]) {
+      final id = 'actions-${backend.name}';
+      wire.rows[id] = AccountHandoffWire.sessionRow(id, backend.name);
+    }
+    await controller.refresh();
+    await tester.pumpAndSettle();
+    const label = 'Tóm tắt & tiếp tục ở session mới';
+    await openActions(tester, 'mac/idle');
+    expect(find.text(label), findsOneWidget);
+    await tester.tap(find.text('Huỷ'));
+    await tester.pumpAndSettle();
+    for (final backend in [AgentBackendId.claude, AgentBackendId.antigravity]) {
+      expect(
+        capabilitiesFor(
+          manager.clients['mac'],
+          '${backend.name}:actions-${backend.name}',
+        ).handoff,
+        isTrue,
+      );
+      await openActions(tester, 'mac/${backend.name}:actions-${backend.name}');
+      expect(find.text(label), findsNothing);
+      await tester.tap(find.text('Huỷ'));
+      await tester.pumpAndSettle();
+    }
+    expect(wire.creates, 0);
+    expect(wire.promptPosts, 0);
+  });
 
   testWidgets('new session falls back to SSH home when no project exists', (
     tester,

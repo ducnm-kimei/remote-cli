@@ -1,4 +1,6 @@
 """Successful completion is independent of workflows, wall-clock quiet and OS."""
+import base64
+import http.client
 import json
 import os
 from pathlib import Path
@@ -83,6 +85,55 @@ class SessionCompletionTest(unittest.TestCase):
         self.open()
         self.assertTrue(self.value(sid)["archived"])
         self.assertEqual(self.bridge.sessions(archived=False), [])
+
+    def test_status_and_history_reads_do_not_postpone_leaf_completion(self):
+        server = rc.BridgeHTTPServer(0, self.bridge)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for suffix in ("", "/messages"):
+                with self.subTest(suffix=suffix):
+                    sid, _ = self.transcript(age=0)
+                    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    try:
+                        connection.request("GET", "/sessions/" + sid + suffix, headers={
+                            "Authorization": "Basic " + base64.b64encode(b"rc:fixture").decode()})
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200)
+                        response.read()
+                    finally:
+                        connection.close()
+                    self.assertEqual(self.flag(sid)["viewedAt"], self.clock)
+                    self.assertFalse(self.bridge.session_links.check(
+                        "claude:" + sid, self.bridge.relation_closed)["hasChildren"])
+                    # Observe successful completion at the same clock instant as
+                    # the GET. Polling metadata must not add a quiet-time window.
+                    self.bridge.poll_completed_sessions()
+                    self.assertTrue(self.flag(sid)["archived"])
+                    self.assertEqual(self.flag(sid)["archiveReason"], "completed")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_explicit_app_protections_still_hold_child_and_parent(self):
+        parent, _ = self.transcript(age=0)
+        child, _ = self.transcript(age=0)
+        self.bridge.session_links.add("claude:" + parent, "claude:" + child)
+        self.bridge.view_session(child)
+        for pinned, until in ((True, None), (False, self.clock + 300)):
+            with self.subTest(pinned=pinned, until=until):
+                self.bridge.session_links.protect("claude:" + child, pinned, until)
+                for sid in (child, parent):
+                    with self.assertRaises(rc.ApiError):
+                        self.bridge.complete_session(sid)
+                    self.assertFalse(self.flag(sid).get("archived", False))
+        self.bridge.session_links.protect("claude:" + child, False, None)
+        self.assertTrue(self.bridge.complete_session(child)["archived"])
+        with self.assertRaises(rc.ApiError):
+            self.bridge.complete_session(parent)
+        self.clock += 300
+        self.assertTrue(self.bridge.complete_session(parent)["archived"])
 
     def test_actual_new_user_turn_restores_completed_session(self):
         sid, path = self.transcript(age=0)

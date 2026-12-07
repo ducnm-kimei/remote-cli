@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -37,6 +39,18 @@ class _MetadataBridge extends RcBridgeClient {
   int sessionLists = 0;
   final confirmed = <bool>[];
   final history = <BridgeMessage>[];
+  @override
+  Stream<BridgeEvent> get events => const Stream.empty();
+  @override
+  Future<Map<String, dynamic>?> resumeStatus(String id) async => null;
+  @override
+  Future<BridgeInfo> info({bool checkAuth = false}) async =>
+      BridgeInfo.fromJson({'version': 'fixture', 'pid': 1, 'backends': []});
+  @override
+  Future<List<BridgeAccount>> accounts({
+    bool includeHidden = false,
+    bool refresh = false,
+  }) async => [];
   BridgeSession get row => BridgeSession.fromJson({
     'id': 'native',
     'backend': backend,

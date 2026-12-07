@@ -1,4 +1,5 @@
 import base64
+import faulthandler
 import http.client
 import importlib.util
 import json
@@ -15,6 +16,8 @@ import time
 import unittest
 import uuid
 from unittest import mock
+
+faulthandler.enable()
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("rc_bridge", str(ROOT / "bridge/rc_bridge.py"))
@@ -93,6 +96,21 @@ def wait_frames(channel, predicate, timeout=20, *, description=None):
     return frames
 
 
+def lock_database(test):
+    # Audit the actual connection used by HTTP and every background worker.
+    # Retain failures swallowed by periodic loops and audit retired instances too.
+    from test_database import LockedConnection
+    bridge = test.bridge
+    with bridge.lock:
+        if isinstance(bridge.db, LockedConnection):
+            return
+        connection = LockedConnection(bridge.db, bridge.lock)
+        bridge.db = connection
+        for files in bridge.file_accounts.values():
+            files.db = connection
+    test.addCleanup(lambda: test.assertEqual(connection.violations, []))
+
+
 class BridgeTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="t-", dir=str(ROOT / "bridge"))
@@ -105,6 +123,7 @@ class BridgeTest(unittest.TestCase):
         self.password = secrets.token_urlsafe(32)
         self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=str(fake),
                                 heartbeat_seconds=0.05, agy_binary=False)
+        lock_database(self)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -262,6 +281,7 @@ class BridgeTest(unittest.TestCase):
         self.server.server_close()
         self.bridge.close()
         self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=str(self.work / "claude"), agy_binary=False)
+        lock_database(self)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -310,6 +330,7 @@ class BridgeTest(unittest.TestCase):
         self.bridge.close()
         self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects",
                                 binary=str(self.work / "claude"), agy_binary=False)
+        lock_database(self)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -586,11 +607,11 @@ class BridgeTest(unittest.TestCase):
         with mock.patch.object(rc, "json_rows", side_effect=AssertionError("Unchanged transcript reread")):
             self.assertEqual(self.prompt(sid)[0], 202)
             self.idle(sid)
-        self.bridge.files.orphan_cache.clear()
-        with mock.patch.object(rc, "json_rows", side_effect=AssertionError("Durable cache missed")):
+        with self.bridge.lock, mock.patch.object(rc, "json_rows", side_effect=AssertionError("Durable cache missed")):
+            self.bridge.files.orphan_cache.clear()
             self.assertFalse(self.bridge.files.orphaned_tools(path))
         os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns + 1000000))
-        with mock.patch.object(rc, "json_rows", wraps=rc.json_rows) as scan:
+        with self.bridge.lock, mock.patch.object(rc, "json_rows", wraps=rc.json_rows) as scan:
             self.assertFalse(self.bridge.files.orphaned_tools(path))
             self.assertEqual(scan.call_count, 1)
 
@@ -740,6 +761,7 @@ class BridgeTest(unittest.TestCase):
         self.bridge.close()
         self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects",
                                 binary=str(self.work / "claude"), agy_binary=False)
+        lock_database(self)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

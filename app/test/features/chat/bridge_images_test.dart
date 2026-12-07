@@ -169,6 +169,27 @@ class _CapabilityClient extends BridgeSessionClient {
   }) async => [];
 }
 
+class _CapabilityBridgeWire extends RcBridgeClient {
+  _CapabilityBridgeWire(this.snapshot)
+    : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'test');
+  final Map<String, dynamic> snapshot;
+  @override
+  Stream<BridgeEvent> get events => const Stream.empty();
+  @override
+  Future<BridgeSession> session(String id) async =>
+      BridgeSession.fromJson(snapshot);
+  @override
+  Future<Map<String, dynamic>?> resumeStatus(String id) async => null;
+  @override
+  Future<BridgeInfo> info({bool checkAuth = false}) async =>
+      BridgeInfo.fromJson({'version': 'fixture', 'pid': 1, 'backends': []});
+  @override
+  Future<List<BridgeAccount>> accounts({
+    bool includeHidden = false,
+    bool refresh = false,
+  }) async => [];
+}
+
 const _capabilities = {'prompt': true, 'history': true, 'sessions': true};
 
 void main() {
@@ -181,10 +202,7 @@ void main() {
         '${backend.name} attachment button follows imageInput=$imageInput',
         (tester) async {
           final harness = _Harness(backend);
-          harness.bridge = RcBridgeClient(
-            baseUrl: Uri.parse('http://127.0.0.1:1'),
-            password: 'test',
-          );
+          harness.bridge = _CapabilityBridgeWire(harness.session);
           harness.selected = _CapabilityClient(
             harness.bridge,
             backend,

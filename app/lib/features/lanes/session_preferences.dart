@@ -12,6 +12,7 @@ import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
 import '../../ui/shell/session_selection.dart';
 import '../../core/storage/cleanup_settings.dart';
+import 'session_tree_guard.dart';
 
 typedef SessionKey = ({String serverId, String sessionId});
 
@@ -44,9 +45,11 @@ bool isCompletedSession(
   SessionFlags flags,
   DateTime now, {
   Duration? completedAfter = const Duration(hours: 24),
+  bool hasOpenedSessions = false,
 }) {
   // Old daemons keep their original list behavior, including unknown timestamps.
-  if (lane.backend == AgentBackendId.opencode ||
+  if (hasOpenedSessions ||
+      lane.backend == AgentBackendId.opencode ||
       lane.origin == null ||
       lane.sessionState == null ||
       flags.pinned ||
@@ -213,6 +216,7 @@ final sessionArchiveSupportProvider = FutureProvider.family<bool, String>((
 /// The same live set backs counts and badges, independent of search text.
 final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
   final state = ref.watch(allBackendLanesProvider(id));
+  final parents = ref.watch(sessionTreeParentsProvider(id));
   final preferences = ref.watch(sessionPreferencesProvider).asData?.value;
   ref.watch(sessionListNowProvider);
   final now = ref.read(staleLaneClockProvider)();
@@ -232,6 +236,15 @@ final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
                   const SessionFlags(),
               now,
               completedAfter: hours == 0 ? null : Duration(hours: hours),
+              hasOpenedSessions:
+                  parents.containsValue(laneRelationId(lane)) ||
+                  state.sessionParents.containsValue(lane.id) ||
+                  state.lanes.values.any(
+                    (child) =>
+                        child.parentSessionId == lane.id ||
+                        child.parentSessionId ==
+                            '${lane.backend.name}:${lane.id}',
+                  ),
             ),
       )
       .toList();

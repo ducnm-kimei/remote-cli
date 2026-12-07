@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/core/opencode/sse_client.dart';
+import 'package:remote_cli/core/opencode/semver.dart';
 import 'package:remote_cli/features/lanes/lane_reducer.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
@@ -41,6 +43,39 @@ class FakeLaneClient extends OpencodeClient {
       <({String method, String path, String directory, String? title})>[];
   final sentPrompts = <Map<String, dynamic>>[];
   Completer<List<OpencodeProject>>? nextProjects;
+
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    final all = sessionLists.values.expand((rows) => rows).toList();
+    Object? value;
+    if (method == 'GET' && path == '/session') {
+      value = all
+          .where((row) => row.parentId == query['parentID'])
+          .map((row) => row.toJson())
+          .toList();
+    } else if (method == 'GET' && path.endsWith('/children')) {
+      value = all
+          .where((row) => row.parentId == path.split('/')[2])
+          .map((row) => row.toJson())
+          .toList();
+    } else if (method == 'GET' && path.startsWith('/session/')) {
+      final id = path.split('/')[2];
+      final row = all.where((row) => row.id == id).firstOrNull;
+      if (row == null) throw OpencodeHttpException(404, method, path);
+      value = row.toJson();
+    } else {
+      throw StateError('Unexpected metadata request: $method $path');
+    }
+    return protocol == OpencodeProtocol.v1 ? value : {'data': value};
+  }
 
   @override
   Future<List<OpencodeProject>> projects() async {

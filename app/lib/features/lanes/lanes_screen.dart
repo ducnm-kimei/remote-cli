@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
 import '../../core/agents/cli_logo.dart';
+import '../../core/agents/agent_backend_id.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/opencode/models.dart';
@@ -24,6 +25,9 @@ import '../../core/agents/project_label.dart';
 import 'backend_lanes.dart';
 import 'session_preferences.dart';
 import 'project_group_preferences.dart';
+import 'claude_accounts.dart';
+import 'claude_account_picker.dart';
+import 'session_cli_picker.dart';
 
 String relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -525,11 +529,17 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
   }) => showDialog<void>(
     context: context,
     builder: (context) => _NewLaneDialog(
+      serverId: widget.serverId,
       projects: projects,
       initialDirectory: initialDirectory,
-      onCreate: (directory, title) => ref
+      onCreate: (directory, title, backend, account) => ref
           .read(lanesControllerProvider(widget.serverId).notifier)
-          .createLane(directory, title: title),
+          .createLane(
+            directory,
+            title: title,
+            backend: backend,
+            account: account,
+          ),
     ),
   );
 
@@ -693,28 +703,37 @@ class _StatusBanner extends StatelessWidget {
   );
 }
 
-class _NewLaneDialog extends StatefulWidget {
+class _NewLaneDialog extends ConsumerStatefulWidget {
   const _NewLaneDialog({
     required this.projects,
     required this.onCreate,
+    required this.serverId,
     this.initialDirectory,
   });
 
   final List<OpencodeProject> projects;
   final String? initialDirectory;
-  final Future<OpencodeSession> Function(String directory, String? title)
+  final String serverId;
+  final Future<OpencodeSession> Function(
+    String directory,
+    String? title,
+    AgentBackendId backend,
+    String? account,
+  )
   onCreate;
 
   @override
-  State<_NewLaneDialog> createState() => _NewLaneDialogState();
+  ConsumerState<_NewLaneDialog> createState() => _NewLaneDialogState();
 }
 
-class _NewLaneDialogState extends State<_NewLaneDialog> {
+class _NewLaneDialogState extends ConsumerState<_NewLaneDialog> {
   final _title = TextEditingController();
   late String _directory =
       widget.initialDirectory ?? widget.projects.first.rootDirectory;
   bool _saving = false;
   String? _error;
+  AgentBackendId? _backend;
+  String? _accountId;
 
   @override
   void dispose() {
@@ -723,84 +742,141 @@ class _NewLaneDialogState extends State<_NewLaneDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => PopScope(
-    canPop: !_saving,
-    child: AlertDialog(
-      title: const Text('Lane mới'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            DropdownButtonFormField<String>(
-              key: const ValueKey('new-lane-project'),
-              initialValue: _directory,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Project'),
-              items: [
-                for (final project in widget.projects)
-                  DropdownMenuItem(
-                    value: project.rootDirectory,
-                    child: Text(
-                      widget.projects
-                                  .where((other) => other.name == project.name)
-                                  .length >
-                              1
-                          ? '${project.name} · ${project.rootDirectory}'
-                          : sessionProjectLabel(project.rootDirectory),
-                    ),
+  Widget build(BuildContext context) {
+    final ready = ref.watch(sessionReadyBackendsProvider(widget.serverId));
+    final backend =
+        _backend ??
+        (ready.contains(AgentBackendId.opencode)
+            ? AgentBackendId.opencode
+            : ready.firstOrNull ?? AgentBackendId.opencode);
+    final accounts = ref.watch(claudeAccountInfoProvider(widget.serverId));
+    final account = selectedClaudeAccount(
+      accounts,
+      selectedId: _accountId,
+      recentId: ref
+          .watch(recentClaudeAccountProvider)
+          .asData
+          ?.value[widget.serverId],
+    );
+    if (backend == AgentBackendId.claude) _accountId ??= account?.id;
+    return PopScope(
+      canPop: !_saving,
+      child: AlertDialog(
+        title: const Text('Lane mới'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (ready.isNotEmpty)
+                SessionCliPicker(
+                  serverId: widget.serverId,
+                  selected: backend,
+                  enabled: !_saving,
+                  onSelected: (value) => setState(() => _backend = value),
+                ),
+              if (backend == AgentBackendId.claude) ...[
+                const Text('Tài khoản Claude'),
+                ClaudeAccountPicker(
+                  accounts: accounts,
+                  selectedId: _accountId,
+                  enabled: !_saving,
+                  onSelected: (id) => setState(() => _accountId = id),
+                  onRetry: () => ref.invalidate(
+                    claudeAccountInfoProvider(widget.serverId),
                   ),
+                ),
               ],
-              onChanged: _saving
-                  ? null
-                  : (value) => setState(() => _directory = value!),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              key: const ValueKey('new-lane-title'),
-              controller: _title,
-              enabled: !_saving,
-              decoration: const InputDecoration(
-                labelText: 'Tiêu đề (tuỳ chọn)',
+              DropdownButtonFormField<String>(
+                key: const ValueKey('new-lane-project'),
+                initialValue: _directory,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Project'),
+                items: [
+                  for (final project in widget.projects)
+                    DropdownMenuItem(
+                      value: project.rootDirectory,
+                      child: Text(
+                        widget.projects
+                                    .where(
+                                      (other) => other.name == project.name,
+                                    )
+                                    .length >
+                                1
+                            ? '${project.name} · ${project.rootDirectory}'
+                            : sessionProjectLabel(project.rootDirectory),
+                      ),
+                    ),
+                ],
+                onChanged: _saving
+                    ? null
+                    : (value) => setState(() => _directory = value!),
               ),
-              textCapitalization: TextCapitalization.sentences,
-            ),
-            if (_error != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: Text(_error!),
+              const SizedBox(height: 16),
+              TextField(
+                key: const ValueKey('new-lane-title'),
+                controller: _title,
+                enabled: !_saving,
+                decoration: const InputDecoration(
+                  labelText: 'Tiêu đề (tuỳ chọn)',
+                ),
+                textCapitalization: TextCapitalization.sentences,
               ),
-          ],
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Text(_error!),
+                ),
+            ],
+          ),
         ),
+        actions: [
+          TextButton(
+            onPressed: _saving ? null : () => Navigator.pop(context),
+            child: const Text('Huỷ'),
+          ),
+          FilledButton(
+            onPressed:
+                _saving || backend == AgentBackendId.claude && account == null
+                ? null
+                : () => _create(backend, account?.id),
+            child: Text(_saving ? 'Đang tạo…' : 'Tạo lane'),
+          ),
+        ],
       ),
-      actions: [
-        TextButton(
-          onPressed: _saving ? null : () => Navigator.pop(context),
-          child: const Text('Huỷ'),
-        ),
-        FilledButton(
-          onPressed: _saving ? null : _create,
-          child: Text(_saving ? 'Đang tạo…' : 'Tạo lane'),
-        ),
-      ],
-    ),
-  );
+    );
+  }
 
-  Future<void> _create() async {
+  Future<void> _create(AgentBackendId backend, String? account) async {
+    if (_saving) return;
     setState(() {
       _saving = true;
       _error = null;
     });
     try {
+      if (backend == AgentBackendId.claude) {
+        final current = (await ref.refresh(
+          claudeAccountInfoProvider(widget.serverId).future,
+        )).where((row) => row.id == account).firstOrNull;
+        if (current == null || claudeAccountUnavailable(current) != null) {
+          throw StateError(
+            'Tài khoản đã chọn không còn sẵn sàng. Hãy chọn lại.',
+          );
+        }
+      }
       await widget.onCreate(
         _directory,
         _title.text.trim().isEmpty ? null : _title.text.trim(),
+        backend,
+        account,
       );
       if (mounted) Navigator.pop(context);
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
         setState(() {
           _saving = false;
-          _error = 'Không tạo được lane. Vui lòng thử lại.';
+          _error = backend == AgentBackendId.claude && error is StateError
+              ? error.message.toString()
+              : 'Không tạo được lane. Vui lòng thử lại.';
         });
       }
     }

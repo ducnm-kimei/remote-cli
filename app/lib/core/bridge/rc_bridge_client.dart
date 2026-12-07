@@ -285,6 +285,9 @@ class RcBridgeClient {
     String? model,
     String? title,
     String? account,
+    String? handoffPacketId,
+    String? idempotencyKey,
+    Map<String, dynamic>? permissions,
   }) async => BridgeSession.fromJson(
     bridgeObject(
       await request(
@@ -296,12 +299,49 @@ class RcBridgeClient {
           'model': ?model,
           'title': ?title,
           'account': ?account,
+          'handoffPacketId': ?handoffPacketId,
+          'idempotencyKey': ?idempotencyKey,
+          'permissions': ?permissions,
         },
       ),
     ),
   );
 
   String _sessionPath(String id) => '/sessions/${Uri.encodeComponent(id)}';
+
+  Future<Map<String, dynamic>> handoffPacket(
+    String id, {
+    required Map<String, dynamic> target,
+    required String reason,
+    required String depth,
+  }) async => bridgeObject(
+    await request(
+      'POST',
+      '${_sessionPath(id)}/handoff-packet',
+      body: {'target': target, 'reason': reason, 'depth': depth},
+    ),
+  );
+
+  Future<Map<String, dynamic>> resumeAt(
+    String id, {
+    required DateTime at,
+    required String prompt,
+  }) async => bridgeObject(
+    await request(
+      'POST',
+      '${_sessionPath(id)}/resume-at',
+      body: {'at': at.toUtc().toIso8601String(), 'prompt': prompt},
+    ),
+  );
+
+  Future<void> cancelResume(String id) async {
+    await request('DELETE', '${_sessionPath(id)}/resume-at');
+  }
+
+  Future<Map<String, dynamic>?> resumeStatus(String id) async {
+    final response = await request('GET', '${_sessionPath(id)}/resume-at');
+    return response == null ? null : bridgeObject(response);
+  }
 
   Future<BridgeSession> session(String id) async => BridgeSession.fromJson(
     bridgeObject(await request('GET', _sessionPath(id))),
@@ -317,16 +357,39 @@ class RcBridgeClient {
     await request('POST', '${_sessionPath(id)}/view');
   }
 
-  Future<BridgeSession> archiveSession(String id, bool archived) async =>
-      BridgeSession.fromJson(
-        bridgeObject(
-          await request(
-            'PATCH',
-            _sessionPath(id),
-            body: {'archived': archived},
-          ),
-        ),
-      );
+  Future<BridgeSession> archiveSession(
+    String id,
+    bool archived, {
+    String? reason,
+    Map<String, dynamic>? takeover,
+  }) async => BridgeSession.fromJson(
+    bridgeObject(
+      await request(
+        'PATCH',
+        _sessionPath(id),
+        body: {'archived': archived, 'reason': ?reason, 'takeover': ?takeover},
+      ),
+    ),
+  );
+
+  Future<bool> isDirectSessionChild({
+    required Map<String, dynamic> opener,
+    required Map<String, dynamic> opened,
+  }) async {
+    final snapshot = bridgeObject(await request('GET', '/session-links'));
+    if (snapshot['degraded'] != false || snapshot['edges'] is! List) {
+      throw const FormatException('Chưa xác minh được cây phiên.');
+    }
+    return (snapshot['edges'] as List).any((value) {
+      final edge = bridgeObject(value);
+      final parent = bridgeObject(edge['opener']);
+      final child = bridgeObject(edge['opened']);
+      return parent['backend'] == opener['backend'] &&
+          parent['id'] == opener['id'] &&
+          child['backend'] == opened['backend'] &&
+          child['id'] == opened['id'];
+    });
+  }
 
   Future<BridgeSession> completeSession(
     String id,
@@ -480,7 +543,11 @@ class RcBridgeClient {
     query: query,
     body: body,
     onResponse: onResponse,
-    requestTimeout: path.endsWith('/messages') ? historyReadTimeout : null,
+    requestTimeout: path.endsWith('/handoff-packet')
+        ? const Duration(seconds: 135)
+        : path.endsWith('/messages')
+        ? historyReadTimeout
+        : null,
     reportTransport: !path.endsWith('/messages'),
   );
 

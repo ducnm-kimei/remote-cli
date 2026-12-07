@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +11,8 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/message_view.dart';
 import 'package:remote_cli/features/chat/request_cards.dart';
+import 'package:remote_cli/features/handoff/account_handoff_controller.dart';
+import 'package:remote_cli/features/handoff/account_handoff_models.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
@@ -19,13 +23,35 @@ import '../../support/sheet_test_support.dart';
 
 const _id = 'claude:${FakeBridge.sessionId}';
 
+class _GoldenAccountHandoff extends AccountHandoffController {
+  _GoldenAccountHandoff() : super((serverId: 'server', sessionId: _id));
+  @override
+  AccountHandoffSnapshot build() => AccountHandoffSnapshot(
+    source: BridgeSession.fromJson({
+      'id': FakeBridge.sessionId,
+      'backend': 'claude',
+      'title': 'Rà soát đăng nhập',
+      'directory': FakeBridge.directory,
+      'status': 'busy',
+      'createdAt': '2026-12-05T10:00:00Z',
+      'updatedAt': '2026-12-05T10:02:00Z',
+      'account': 'claude1',
+      'accountLabel': 'claude1',
+    }),
+  );
+}
+
+class _GoldenBridgeWire extends RcBridgeClient {
+  _GoldenBridgeWire()
+    : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'fixture');
+  @override
+  Stream<BridgeEvent> get events => const Stream.empty();
+}
+
 class _FixtureClient extends BridgeSessionClient {
   _FixtureClient(this.history)
     : super(
-        RcBridgeClient(
-          baseUrl: Uri.parse('http://127.0.0.1:1'),
-          password: 'fixture',
-        ),
+        _GoldenBridgeWire(),
         AgentBackendId.claude,
         BridgeBackendInfo.fromJson({'id': 'claude', 'installed': true}),
       );
@@ -93,6 +119,8 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           secureStoreProvider.overrideWithValue(FakeSecureStore()),
+          accountHandoffProvider((serverId: 'server', sessionId: _id))
+              .overrideWith(_GoldenAccountHandoff.new),
           laneClientProvider('server').overrideWithValue(client),
           lanesControllerProvider('server').overrideWith(
             () => FakeLanesController('server', LaneState(lanes: {_id: lane})),
@@ -128,6 +156,7 @@ void main() {
       );
       expect(find.byTooltip('Chọn agent'), findsNothing);
       expect(find.byTooltip('Chọn model'), findsOneWidget);
+      expect(find.text('Claude · claude1'), findsOneWidget);
       await expectLater(
         find.byKey(const ValueKey('sheet-test-capture')),
         matchesGoldenFile('goldens/claude_bridge_permission.png'),

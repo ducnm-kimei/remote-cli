@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/models.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../ui/shell/session_selection.dart';
@@ -10,6 +11,7 @@ import 'backend_lanes.dart';
 import 'lane_state.dart';
 import 'lanes_controller.dart';
 import 'session_preferences.dart';
+import 'session_tree_guard.dart';
 
 bool cleanupEligible(
   Lane lane,
@@ -94,6 +96,17 @@ class SessionCleanupService {
       current,
     );
     if (client == null) throw StateError('Server chưa kết nối.');
+    if (bulk &&
+        archived &&
+        !await ref
+            .read(sessionTreeGuardProvider(key.serverId))
+            .allows(
+              ref.read(laneClientProvider(key.serverId))!,
+              current,
+              local: ref.read(lanesControllerProvider(key.serverId)),
+            )) {
+      throw StateError('Phiên còn phiên con hoặc chưa im đủ 5 phút.');
+    }
     final supported = current.backend == AgentBackendId.opencode
         ? await client.supportsSessionArchive()
         : client is BridgeSessionClient && client.serverArchive;
@@ -130,6 +143,32 @@ class SessionCleanupService {
               fresh.isWaiting ||
               (bulk && protection(key, fresh) != null))) {
         throw StateError('Phiên vừa hoạt động; đã bỏ qua.');
+      }
+      if (bulk && archived) {
+        if (!await ref
+            .read(sessionTreeGuardProvider(key.serverId))
+            .allows(
+              ref.read(laneClientProvider(key.serverId))!,
+              fresh,
+              local: ref.read(lanesControllerProvider(key.serverId)),
+            )) {
+          throw StateError('Phiên con vừa hoạt động; đã bỏ qua.');
+        }
+        if (client is BridgeSessionClient) {
+          final response = await client.bridge.request(
+            'PATCH',
+            '/sessions/${Uri.encodeComponent(client.local(fresh.id))}',
+            body: {'archived': true, 'reason': 'bulk'},
+          );
+          ref
+              .read(lanesControllerProvider(key.serverId).notifier)
+              .updateBridgeSession(
+                client.normalizeSession(
+                  BridgeSession.fromJson(jsonObject(response)),
+                ),
+              );
+          return;
+        }
       }
       await ref
           .read(lanesControllerProvider(key.serverId).notifier)

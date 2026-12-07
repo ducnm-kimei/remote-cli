@@ -15,8 +15,18 @@ class HandoffData {
   final HandoffSettings settings;
   final Map<String, int> limits;
   final List<LaneLink> links;
-  LaneLink? outgoing(String server, String id) =>
-      links.where((l) => l.serverId == server && l.oldId == id).firstOrNull;
+  // Existing list visibility treats outgoing links as completed transfers. Keep
+  // an account handoff's source visible until delivery is durable; recovery and
+  // chat explicitly opt into drafts. Legacy 011 links retain their old behavior.
+  LaneLink? outgoing(String server, String id, {bool includePending = false}) =>
+      links
+          .where(
+            (l) =>
+                l.serverId == server &&
+                l.oldId == id &&
+                (includePending || !l.accountHandoff || l.accepted),
+          )
+          .firstOrNull;
   LaneLink? incoming(String server, String id) =>
       links.where((l) => l.serverId == server && l.newId == id).firstOrNull;
 }
@@ -100,4 +110,25 @@ class HandoffRepository extends AsyncNotifier<HandoffData> {
     ),
     (d) => d.links.map((l) => l.toJson()).toList(),
   );
+
+  Future<void> discardUncreated(String serverId, String oldId) =>
+      _update('lane_links.v1', (d) {
+        final link = d.outgoing(serverId, oldId, includePending: true);
+        if (link == null) return d;
+        if (!link.accountHandoff ||
+            link.newId.isNotEmpty ||
+            link.createAttempted ||
+            link.accepted) {
+          throw StateError(
+            'Kết quả tạo phiên chưa rõ hoặc đích đã tồn tại; cần đối chiếu trước khi đổi đích.',
+          );
+        }
+        return HandoffData(
+          settings: d.settings,
+          limits: d.limits,
+          links: d.links
+              .where((l) => l.serverId != serverId || l.oldId != oldId)
+              .toList(),
+        );
+      }, (d) => d.links.map((l) => l.toJson()).toList());
 }

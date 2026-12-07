@@ -42,6 +42,12 @@ class BackendCapabilities {
       interrupt: supported('interrupt'),
       permissions: supported('permissions'),
       models: supported('models'),
+      handoff:
+          (backend == AgentBackendId.claude ||
+              backend == AgentBackendId.antigravity) &&
+          supported('sessions') &&
+          supported('prompt') &&
+          supported('history'),
       imageInput: values?['imageInput'] == true,
       imageInputReason: values?['imageInputReason'] is String
           ? values!['imageInputReason'] as String

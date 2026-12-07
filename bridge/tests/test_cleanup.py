@@ -11,7 +11,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from test_bridge import ROOT, rc
+from test_bridge import ROOT, rc, lock_database
 
 
 class CleanupTest(unittest.TestCase):
@@ -45,6 +45,7 @@ class CleanupTest(unittest.TestCase):
     def open(self):
         self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
                                 alias_output="", binary=False, agy_binary=False)
+        lock_database(self)
         self.aid = self.bridge.default_account
         self.scoped = self.aid + ":" + self.sid
 
@@ -82,17 +83,20 @@ class CleanupTest(unittest.TestCase):
         files = self.bridge.files
         info = self.path.stat()
         value = {"origin": "terminal", "state": "finished", "title": "<command-name>/clear"}
-        self.bridge.db.execute("INSERT OR REPLACE INTO claude_metadata VALUES (?,?,?,?,?)",
-                               (str(self.path), info.st_mtime_ns, info.st_size, str(self.work), json.dumps(value)))
-        self.assertEqual(files.metadata(self.path, info)["title"], "Actual request")
+        with self.bridge.lock:
+            self.bridge.db.execute("INSERT OR REPLACE INTO claude_metadata VALUES (?,?,?,?,?)",
+                                   (str(self.path), info.st_mtime_ns, info.st_size, str(self.work), json.dumps(value)))
+            self.assertEqual(files.metadata(self.path, info)["title"], "Actual request")
         self.path.write_text(json.dumps({"type": "user", "cwd": str(self.work),
                                         "message": {"content": "<command-name>/clear"}}) + "\n")
-        self.assertEqual(files.metadata(self.path, self.path.stat())["title"], "Claude Code · " + self.work.name)
+        with self.bridge.lock:
+            self.assertEqual(files.metadata(self.path, self.path.stat())["title"], "Claude Code · " + self.work.name)
         rows = [{"type": "user", "cwd": str(self.work), "message": {"content": "<local-command-caveat>" + "x" * 20000}},
                 {"type": "user", "message": {"content": "First real request"}},
                 {"type": "user", "message": {"content": "Later request"}}]
         self.path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
-        self.assertEqual(files.metadata(self.path, self.path.stat())["title"], "First real request")
+        with self.bridge.lock:
+            self.assertEqual(files.metadata(self.path, self.path.stat())["title"], "First real request")
 
     def test_http_archive_persists_without_transcript_writes_and_busy_rejected(self):
         self.server = rc.BridgeHTTPServer(0, self.bridge)
@@ -277,6 +281,7 @@ class CleanupTest(unittest.TestCase):
                              "Only a cold page may open its 100 transcripts")
             self.assertEqual(len(page["sessions"]), 100)
             self.assertIsNotNone(page["nextCursor"])
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 100)
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 100)
         self.assertLess(max(timings), 15)  # Hang guard; file/row bounds verify the cache.
         print("10k disk preview: cold=%.3fs warm=%.3fs restart=%.3fs" % tuple(timings))

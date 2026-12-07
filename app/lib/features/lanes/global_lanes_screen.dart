@@ -37,6 +37,7 @@ import 'session_preferences.dart';
 import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
 import 'claude_accounts.dart';
+import 'claude_account_picker.dart';
 import 'session_polling.dart';
 import '../../core/notify/notification_banner.dart';
 import '../../core/agents/project_label.dart';
@@ -1384,7 +1385,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       pinned: flags.pinned,
       archived: isSessionArchived(lane, flags),
       canRename: capabilities.rename,
-      canSummarize: capabilities.handoff,
+      canSummarize:
+          lane.backend == AgentBackendId.opencode && capabilities.handoff,
       canDelete: capabilities.delete,
     );
     if (!mounted || action == null) return;
@@ -1693,17 +1695,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       if (!mounted || generation != _loadGeneration) return;
       final state = ref.read(allBackendLanesProvider(serverId));
       final recent = await ref.read(recentProjectProvider.future);
-      final recentAccounts = await ref.read(recentClaudeAccountProvider.future);
       if (!mounted || generation != _loadGeneration) return;
-      final accounts = ref.read(claudeAccountsProvider(serverId));
-      if (!accounts.any((account) => account.id == _accountId)) {
-        _accountId =
-            accounts
-                .where((a) => a.id == recentAccounts[serverId])
-                .firstOrNull
-                ?.id ??
-            accounts.firstOrNull?.id;
-      }
       var directory =
           _directory ??
           recent[serverId] ??
@@ -1781,6 +1773,13 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   @override
   Widget build(BuildContext context) {
     final ready = ref.watch(sessionReadyBackendsProvider(_serverId));
+    final accounts = ref.watch(claudeAccountInfoProvider(_serverId));
+    final account = selectedClaudeAccount(
+      accounts,
+      selectedId: _accountId,
+      recentId: ref.watch(recentClaudeAccountProvider).asData?.value[_serverId],
+    );
+    if (_backend == AgentBackendId.claude) _accountId ??= account?.id;
     ref.listen(sessionReadyBackendsProvider(_serverId), (previous, next) {
       if (next.contains(_backend) && previous?.contains(_backend) != true) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1810,6 +1809,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                   _creating ||
                   _directory == null ||
                   !_optionsReady ||
+                  (_backend == AgentBackendId.claude &&
+                      account == null &&
+                      _createdSession == null) ||
                   !ready.contains(_backend)
               ? null
               : _create,
@@ -1878,22 +1880,15 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                 unawaited(_load());
               },
             ),
-            if (_backend == AgentBackendId.claude &&
-                ref.watch(claudeAccountsProvider(_serverId)).length > 1) ...[
+            if (_backend == AgentBackendId.claude) ...[
               _label('Tài khoản Claude'),
-              GroupedSection(
-                children: [
-                  for (final account in ref.watch(
-                    claudeAccountsProvider(_serverId),
-                  ))
-                    _selectionRow(
-                      account.label,
-                      subtitle: account.configDir,
-                      selected: _accountId == account.id,
-                      enabled: !_creating && _createdSession == null,
-                      onTap: () => setState(() => _accountId = account.id),
-                    ),
-                ],
+              ClaudeAccountPicker(
+                accounts: accounts,
+                selectedId: _accountId,
+                enabled: !_creating && _createdSession == null,
+                onSelected: (id) => setState(() => _accountId = id),
+                onRetry: () =>
+                    ref.invalidate(claudeAccountInfoProvider(_serverId)),
               ),
             ],
             _label('Project'),
@@ -2187,17 +2182,45 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     }
     final model = _model;
     final agent = _agent;
+    final backend = _backend;
+    final account = backend == AgentBackendId.claude
+        ? selectedClaudeAccount(
+            ref.read(claudeAccountInfoProvider(serverId)),
+            selectedId: _accountId,
+            recentId: ref
+                .read(recentClaudeAccountProvider)
+                .asData
+                ?.value[serverId],
+          )
+        : null;
+    if (backend == AgentBackendId.claude && account == null) {
+      setState(
+        () =>
+            _error = 'Hãy tải và chọn tài khoản Claude sẵn sàng trước khi tạo.',
+      );
+      return;
+    }
     final firstMessage = _message.text.trim();
     setState(() {
       _creating = true;
       _error = null;
     });
     try {
+      if (account != null) {
+        final current = (await ref.refresh(
+          claudeAccountInfoProvider(serverId).future,
+        )).where((row) => row.id == account.id).firstOrNull;
+        if (current == null || claudeAccountUnavailable(current) != null) {
+          throw StateError(
+            'Tài khoản đã chọn không còn sẵn sàng. Hãy chọn lại.',
+          );
+        }
+      }
       final controller = ref.read(lanesControllerProvider(serverId).notifier);
       final session = await controller.createLane(
         directory,
-        backend: _backend,
-        account: _backend == AgentBackendId.claude ? _accountId : null,
+        backend: backend,
+        account: account?.id,
       );
       _createdSession = session;
       if (firstMessage.isNotEmpty) {
@@ -2238,7 +2261,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         setState(() {
           _creating = false;
           _error = session == null
-              ? '$failure Hãy kiểm tra kết nối rồi thử lại.'
+              ? error is StateError
+                    ? error.message.toString()
+                    : '$failure Hãy kiểm tra kết nối rồi thử lại.'
               : 'Session đã tạo. $failure Mở chat để kiểm tra và gửi lại.';
         });
       }

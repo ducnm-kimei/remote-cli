@@ -1,10 +1,24 @@
+import 'dart:async';
+
 import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/backend_capabilities.dart';
+import '../../core/agents/multi_agent_client.dart';
+import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/rc_bridge_client.dart';
 import '../../core/opencode/ephemeral_session_registry.dart';
 import '../../core/opencode/message_id.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../onboarding/temporary_prompt.dart';
 import 'handoff_policy.dart';
 import 'handoff_transcript.dart';
+import 'account_handoff_models.dart';
+import 'handoff_packet.dart';
+
+part 'account_handoff_service.dart';
+
+// Carries the same accepted link through native preflight and transport guards.
+// The decorator still performs a fresh tree check before the mutation.
+const handoffSessionArchive = #handoffSessionArchive;
 
 enum SourceArchiveStatus {
   notRequested,
@@ -33,6 +47,18 @@ class LaneLink {
     this.sourceArchive = SourceArchiveStatus.notRequested,
     this.markerMessageId,
     this.markerComplete = false,
+    this.packetId,
+    this.packetBacked = false,
+    this.sourceBackend = AgentBackendId.opencode,
+    this.targetBackend = AgentBackendId.opencode,
+    this.sourceAccount,
+    this.targetAccount,
+    this.visited = const [],
+    this.depth = HandoffDepth.lite,
+    this.createAttempted = false,
+    this.autoAccess = false,
+    this.autoMerge = false,
+    this.anchors = const {},
   });
   final String serverId,
       oldId,
@@ -50,6 +76,29 @@ class LaneLink {
   final SourceArchiveStatus sourceArchive;
   final String? markerMessageId;
   final bool markerComplete;
+  final String? packetId, sourceAccount, targetAccount;
+  final AgentBackendId sourceBackend, targetBackend;
+  final List<String> visited;
+  final HandoffDepth depth;
+  final bool packetBacked, createAttempted, autoAccess, autoMerge;
+  final Map<String, dynamic> anchors;
+  bool get accountHandoff => packetId != null;
+  String? get takeoverReference {
+    if (!accepted || newId.isEmpty) return null;
+    final prefix = '${targetBackend.name}:';
+    return newId.startsWith(prefix) ? newId : '$prefix$newId';
+  }
+
+  Map<String, dynamic>? get takeoverTarget {
+    final reference = takeoverReference;
+    return reference == null
+        ? null
+        : {
+            'backend': targetBackend.name,
+            'id': reference.substring(reference.indexOf(':') + 1),
+          };
+  }
+
   bool get needsSourceArchive =>
       accepted &&
       sourceArchive != SourceArchiveStatus.notRequested &&
@@ -72,23 +121,42 @@ class LaneLink {
     bool? accepted,
     SourceArchiveStatus? sourceArchive,
     bool? markerComplete,
+    String? newId,
+    String? newTitle,
+    bool? createAttempted,
+    String? packetId,
+    String? initialPrompt,
+    String? summary,
+    Map<String, dynamic>? anchors,
   }) => LaneLink(
     serverId: serverId,
     oldId: oldId,
-    newId: newId,
+    newId: newId ?? this.newId,
     oldTitle: oldTitle,
-    newTitle: newTitle,
+    newTitle: newTitle ?? this.newTitle,
     directory: directory,
     messageId: messageId,
-    summary: summary,
+    summary: summary ?? this.summary,
     reason: reason,
-    initialPrompt: initialPrompt,
+    initialPrompt: initialPrompt ?? this.initialPrompt,
     model: model,
     agent: agent,
     accepted: accepted ?? this.accepted,
     sourceArchive: sourceArchive ?? this.sourceArchive,
     markerMessageId: markerMessageId,
     markerComplete: markerComplete ?? this.markerComplete,
+    packetId: packetId ?? this.packetId,
+    packetBacked: packetBacked,
+    sourceBackend: sourceBackend,
+    targetBackend: targetBackend,
+    sourceAccount: sourceAccount,
+    targetAccount: targetAccount,
+    visited: visited,
+    depth: depth,
+    createAttempted: createAttempted ?? this.createAttempted,
+    autoAccess: autoAccess,
+    autoMerge: autoMerge,
+    anchors: anchors ?? this.anchors,
   );
   Map<String, dynamic> toJson() => {
     'serverId': serverId,
@@ -107,6 +175,18 @@ class LaneLink {
     'sourceArchive': sourceArchive.name,
     'markerMessageId': markerMessageId,
     'markerComplete': markerComplete,
+    'packetId': packetId,
+    'packetBacked': packetBacked,
+    'sourceBackend': sourceBackend.name,
+    'targetBackend': targetBackend.name,
+    'sourceAccount': sourceAccount,
+    'targetAccount': targetAccount,
+    'visited': visited,
+    'depth': depth.name,
+    'createAttempted': createAttempted,
+    'autoAccess': autoAccess,
+    'autoMerge': autoMerge,
+    'anchors': anchors,
   };
   factory LaneLink.fromJson(Map<String, dynamic> json) => LaneLink(
     serverId: json['serverId'] as String,
@@ -135,23 +215,59 @@ class LaneLink {
             : SourceArchiveStatus.notRequested),
     markerMessageId: json['markerMessageId'] as String?,
     markerComplete: json['markerComplete'] == true,
+    packetId: json['packetId'] as String?,
+    packetBacked: json['packetBacked'] == true,
+    sourceBackend:
+        AgentBackendId.parse(json['sourceBackend']) ??
+        backendForSession(json['oldId'] as String),
+    targetBackend:
+        AgentBackendId.parse(json['targetBackend']) ??
+        backendForSession(json['newId'] as String),
+    sourceAccount: json['sourceAccount'] as String?,
+    targetAccount: json['targetAccount'] as String?,
+    visited: jsonStrings(json['visited']),
+    depth: json['depth'] == 'standard'
+        ? HandoffDepth.standard
+        : HandoffDepth.lite,
+    createAttempted: json['createAttempted'] == true,
+    autoAccess: json['autoAccess'] == true,
+    autoMerge: json['autoMerge'] == true,
+    anchors: jsonObject(json['anchors']),
   );
 }
 
 /// A retained instance serializes transfers by source ID. Persistence is injected
 /// so the same workflow runs from Flutter and the real-server Dart smoke.
 class HandoffService {
-  HandoffService({this.runner = const TemporaryPromptRunner()});
+  HandoffService({
+    this.runner = const TemporaryPromptRunner(),
+    this.canArchiveNativeSource,
+  });
   final TemporaryPromptRunner runner;
+  // Integration point for task 086's native session tree guard.
+  final Future<bool> Function(OpencodeClient client, LaneLink link)?
+  canArchiveNativeSource;
   final _running = <String, Future<LaneLink>>{};
   final _completed = <String, LaneLink>{};
   final _resuming = <String, Future<LaneLink>>{};
+
+  void forgetUncreated(String serverId, String oldId) {
+    final key = '$serverId/$oldId';
+    if (_running.containsKey(key) || _resuming.containsKey(key)) {
+      throw StateError('Đang bàn giao, chưa thể đổi đích.');
+    }
+    final link = _completed[key];
+    if (link == null ||
+        link.newId.isEmpty && !link.accepted && !link.createAttempted) {
+      _completed.remove(key);
+    }
+  }
 
   Future<LaneLink> transfer({
     required OpencodeClient client,
     required String serverId,
     required OpencodeSession lane,
-    required ChatModel model,
+    ChatModel? model,
     EphemeralSessionRegistry? registry,
     String? agent,
     String? pending,
@@ -160,7 +276,35 @@ class HandoffService {
     List<ChatMessage>? history,
     bool writeMarker = false,
     void Function(OpencodeSession)? onSourceArchived,
+    HandoffTarget? target,
+    HandoffDepth depth = HandoffDepth.lite,
+    RcBridgeClient? bridge,
+    LaneLink? retained,
+    LaneLink? predecessor,
+    bool autoAccess = false,
+    bool autoMerge = false,
+    Future<void> Function(LaneLink)? prepareTarget,
   }) {
+    if (target != null) {
+      return _transferAccount(
+        client: client,
+        bridge: bridge,
+        serverId: serverId,
+        lane: lane,
+        target: target,
+        depth: depth,
+        reason: reason,
+        registry: registry,
+        retained: retained,
+        predecessor: predecessor,
+        autoAccess: autoAccess,
+        autoMerge: autoMerge,
+        saveLink: saveLink,
+        prepareTarget: prepareTarget,
+        onSourceArchived: onSourceArchived,
+      );
+    }
+    if (model == null) throw StateError('Lane chưa có model để tóm tắt.');
     final key = '$serverId/${lane.id}';
     if (_running[key] case final operation?) return operation;
     if (_completed[key] case final link?) return Future.value(link);
@@ -174,6 +318,7 @@ class HandoffService {
       pending: pending,
       reason: reason,
       history: history,
+      predecessor: predecessor,
       writeMarker: writeMarker,
       onSourceArchived: onSourceArchived,
       saveLink: (link) async {
@@ -197,6 +342,7 @@ class HandoffService {
     required String reason,
     required Future<void> Function(LaneLink) saveLink,
     List<ChatMessage>? history,
+    LaneLink? predecessor,
     required bool writeMarker,
     void Function(OpencodeSession)? onSourceArchived,
   }) async {
@@ -256,6 +402,8 @@ class HandoffService {
       accepted: false,
       sourceArchive: SourceArchiveStatus.pending,
       markerMessageId: writeMarker ? newMessageId() : null,
+      visited: predecessor?.visited ?? const [],
+      anchors: predecessor?.anchors ?? const {},
     );
     try {
       await saveLink(link);
@@ -278,6 +426,9 @@ class HandoffService {
     required LaneLink link,
     required Future<void> Function(LaneLink) saveLink,
     void Function(OpencodeSession)? onSourceArchived,
+    RcBridgeClient? bridge,
+    Future<void> Function(LaneLink)? prepareTarget,
+    EphemeralSessionRegistry? registry,
   }) {
     final key = '${link.serverId}/${link.oldId}';
     if (_resuming[key] case final operation?) return operation;
@@ -291,6 +442,9 @@ class HandoffService {
       link: link,
       saveLink: saveLink,
       onSourceArchived: onSourceArchived,
+      bridge: bridge,
+      prepareTarget: prepareTarget,
+      registry: registry,
     );
     _resuming[key] = operation;
     return operation.whenComplete(() => _resuming.remove(key));
@@ -301,23 +455,97 @@ class HandoffService {
     required LaneLink link,
     required Future<void> Function(LaneLink) saveLink,
     void Function(OpencodeSession)? onSourceArchived,
+    RcBridgeClient? bridge,
+    Future<void> Function(LaneLink)? prepareTarget,
+    EphemeralSessionRegistry? registry,
   }) async {
+    if (link.accountHandoff && link.newId.isEmpty) {
+      if (await _sourceWaiting(client, link, bridge: bridge)) {
+        throw StateError(
+          'Phiên nguồn đang chạy hoặc chờ quyền/câu hỏi. Hãy xử lý trước khi thử lại.',
+        );
+      }
+      try {
+        link = await _createAccountDestination(
+          client,
+          bridge,
+          link,
+          saveLink,
+          registry,
+        );
+      } on RcBridgeException catch (error) {
+        if (error.code != 'packet_expired' ||
+            bridge == null ||
+            !link.packetBacked) {
+          rethrow;
+        }
+        // The bridge rejects expiration before its first create transaction.
+        // Refresh just that draft, retaining the outbox ID and source policy.
+        final source = await bridge.session(bridgeLocalId(link.oldId));
+        final packet = inheritHandoffAnchors(
+          await bridge.handoffPacket(
+            bridgeLocalId(link.oldId),
+            target: {
+              'backend': link.targetBackend.name,
+              'account': ?link.targetAccount,
+              if (link.model != null) 'model': link.model!.modelId,
+            },
+            reason: link.reason,
+            depth: link.depth.name,
+          ),
+          link.anchors,
+          finished: source.state == AgentSessionState.finished,
+        );
+        link = link.copyWith(
+          packetId: packet['packetId'] as String,
+          initialPrompt: redactHandoff(packet['continuationPrompt'] as String),
+          summary: redactHandoff(packet['summary'] as String? ?? ''),
+          createAttempted: false,
+          anchors: {
+            for (final key in [
+              'goal',
+              'currentRequest',
+              'userTurns',
+              'constraints',
+            ])
+              key: packet[key],
+          },
+        );
+        await saveLink(link);
+        _completed['${link.serverId}/${link.oldId}'] = link;
+        link = await _createAccountDestination(
+          client,
+          bridge,
+          link,
+          saveLink,
+          registry,
+        );
+      }
+    }
     if (!link.accepted) {
       if (link.initialPrompt == null) return link;
-      final messages = await client.messages(
-        link.newId,
-        directory: link.directory,
-        limit: null,
-      );
-      if (!messages.any((m) => m.info.id == link.messageId)) {
-        await client.promptAsync(
-          link.newId,
-          directory: link.directory,
-          text: link.initialPrompt!,
-          messageId: link.messageId,
-          model: link.model,
-          agent: link.agent,
-        );
+      await prepareTarget?.call(link);
+      if (!await _handoffReceived(client, link)) {
+        if (link.accountHandoff &&
+            await _sourceWaiting(client, link, bridge: bridge)) {
+          throw StateError(
+            'Phiên nguồn đang chạy hoặc chờ quyền/câu hỏi; chưa gửi bàn giao.',
+          );
+        }
+        try {
+          await client.promptAsync(
+            link.newId,
+            directory: link.directory,
+            text: link.initialPrompt!,
+            messageId: link.messageId,
+            model: link.model,
+            agent: link.agent,
+          );
+        } catch (_) {
+          // A timed-out POST can already be durable at the destination.
+          if (!link.accountHandoff) rethrow;
+          if (!await _handoffReceived(client, link)) rethrow;
+        }
       }
       link = link.markAccepted();
       // Do not archive until delivery confirmation itself is durable.
@@ -325,36 +553,67 @@ class HandoffService {
     }
     _completed['${link.serverId}/${link.oldId}'] = link;
     if (!link.needsSourceArchive) return link;
-    return _archiveSource(client, link, saveLink, onSourceArchived);
+    return _archiveSource(client, link, saveLink, onSourceArchived, bridge);
   }
 
   Future<OpencodeSession> _source(OpencodeClient client, LaneLink link) async {
-    final source = (await client.sessions(link.directory))
-        .where((session) => session.id == link.oldId)
-        .firstOrNull;
+    final selected = sessionClient(client, link.oldId) ?? client;
+    final source = selected is BridgeSessionClient
+        ? selected.normalizeSession(await selected.refreshSession(link.oldId))
+        : (await selected.sessions(link.directory))
+              .where((session) => session.id == link.oldId)
+              .firstOrNull;
     if (link.oldId.isEmpty ||
         link.oldId == link.newId ||
         source == null ||
-        source.backend != AgentBackendId.opencode ||
+        source.backend != link.sourceBackend ||
         (source.directory.isNotEmpty && source.directory != link.directory)) {
       throw StateError('Không xác nhận được phiên nguồn của bàn giao.');
     }
     return source;
   }
 
-  Future<bool> _sourceWaiting(OpencodeClient client, LaneLink link) async {
-    final requests = await Future.wait([
-      client.pendingPermissions(directory: link.directory),
-      client.pendingQuestions(directory: link.directory),
-    ]);
-    // Read status last, immediately before the next source mutation.
-    final status = (await client.sessionStatus(
+  Future<bool> _handoffReceived(OpencodeClient client, LaneLink link) async {
+    final selected = sessionClient(client, link.newId);
+    if (link.accountHandoff && selected is BridgeSessionClient) {
+      String? before;
+      do {
+        final rows = await selected.bridge.messages(
+          selected.local(link.newId),
+          limit: 500,
+          before: before,
+        );
+        if (rows.any((m) => m.id == link.messageId && !m.pending)) return true;
+        if (rows.length < 500 || rows.first.id == before) return false;
+        before = rows.first.id;
+      } while (true);
+    }
+    return (await client.messages(
+      link.newId,
       directory: link.directory,
-    ))[link.oldId];
-    return const {'busy', 'retry', 'active'}.contains(status?.type) ||
-        requests
-            .expand((rows) => rows)
-            .any((request) => request.sessionId == link.oldId);
+      limit: null,
+    )).any((m) => m.info.id == link.messageId);
+  }
+
+  Future<bool> _sourceWaiting(
+    OpencodeClient client,
+    LaneLink link, {
+    RcBridgeClient? bridge,
+  }) async {
+    try {
+      await _ensureSourceIdle(
+        client,
+        OpencodeSession(
+          id: link.oldId,
+          directory: link.directory,
+          backend: link.sourceBackend,
+        ),
+        bridge: bridge,
+      );
+      return false;
+    } on StateError {
+      return true;
+    }
   }
 
   Future<LaneLink> _archiveSource(
@@ -362,6 +621,7 @@ class HandoffService {
     LaneLink link,
     Future<void> Function(LaneLink) saveLink,
     void Function(OpencodeSession)? onSourceArchived,
+    RcBridgeClient? bridge,
   ) async {
     Future<LaneLink> remember(SourceArchiveStatus status) async {
       final next = link.copyWith(sourceArchive: status);
@@ -372,15 +632,18 @@ class HandoffService {
 
     Future<LaneLink> complete(OpencodeSession source) {
       onSourceArchived?.call(
-        OpencodeSession(
-          id: source.id,
-          projectId: source.projectId,
-          directory: link.directory,
-          parentId: source.parentId,
-          title: source.title,
-          updatedAt: source.updatedAt,
-          archivedAt: source.archivedAt,
-        ),
+        source is AccountSession
+            ? source
+            : OpencodeSession(
+                id: source.id,
+                projectId: source.projectId,
+                directory: link.directory,
+                parentId: source.parentId,
+                title: source.title,
+                updatedAt: source.updatedAt,
+                archivedAt: source.archivedAt,
+                backend: source.backend,
+              ),
       );
       return remember(SourceArchiveStatus.completed);
     }
@@ -389,10 +652,11 @@ class HandoffService {
       // Reconcile before any marker or PATCH, including after a lost response.
       final source = await _source(client, link);
       if (source.archivedAt != null) return await complete(source);
-      if (!await client.supportsSessionArchive()) {
+      final selected = sessionClient(client, link.oldId) ?? client;
+      if (!await selected.supportsSessionArchive()) {
         return await remember(SourceArchiveStatus.unsupported);
       }
-      if (await _sourceWaiting(client, link)) {
+      if (await _sourceWaiting(client, link, bridge: bridge)) {
         return await remember(SourceArchiveStatus.waiting);
       }
       if (link.markerMessageId != null && !link.markerComplete) {
@@ -429,16 +693,43 @@ class HandoffService {
         link = link.copyWith(markerComplete: true);
         await saveLink(link);
       }
-      if (await _sourceWaiting(client, link)) {
+      if (await _sourceWaiting(client, link, bridge: bridge)) {
         return await remember(SourceArchiveStatus.waiting);
       }
       OpencodeSession archived;
       try {
-        archived = await client.updateSession(
-          link.oldId,
-          directory: link.directory,
-          archivedAt: DateTime.now().toUtc(),
-        );
+        final target = link.takeoverTarget;
+        if (target == null) {
+          throw StateError('Chưa xác nhận phiên đích đã nhận bàn giao.');
+        }
+        if (selected is BridgeSessionClient) {
+          final direct = await selected.bridge.isDirectSessionChild(
+            opener: {
+              'backend': link.sourceBackend.name,
+              'id': selected.local(link.oldId),
+            },
+            opened: target,
+          );
+          archived = await selected.archiveAfterHandoff(
+            link.oldId,
+            takeover: direct ? target : null,
+          );
+        } else {
+          if (await canArchiveNativeSource?.call(client, link) == false) {
+            return await remember(SourceArchiveStatus.waiting);
+          }
+          if (await _sourceWaiting(client, link, bridge: bridge)) {
+            return await remember(SourceArchiveStatus.waiting);
+          }
+          archived = await runZoned(
+            () => client.updateSession(
+              link.oldId,
+              directory: link.directory,
+              archivedAt: DateTime.now().toUtc(),
+            ),
+            zoneValues: {handoffSessionArchive: link},
+          );
+        }
       } catch (error) {
         // The server may have applied PATCH even when its response was lost.
         archived = await _source(client, link);
@@ -451,7 +742,7 @@ class HandoffService {
         }
       }
       if (archived.id != link.oldId ||
-          archived.backend != AgentBackendId.opencode ||
+          archived.backend != link.sourceBackend ||
           (archived.directory.isNotEmpty &&
               archived.directory != link.directory)) {
         throw StateError('Phản hồi lưu trữ không thuộc phiên nguồn.');
@@ -461,10 +752,17 @@ class HandoffService {
         throw StateError('Server chưa xác nhận lưu trữ phiên nguồn.');
       }
       return await complete(archived);
-    } catch (_) {
+    } catch (error) {
       // Delivery already succeeded. Cleanup failures must leave the successor
       // usable, with a separate retry state instead of a delivery exception.
-      final pending = link.copyWith(sourceArchive: SourceArchiveStatus.failed);
+      final pending = link.copyWith(
+        sourceArchive:
+            error is RcBridgeException &&
+                error.status == 409 &&
+                error.code == 'session_children_open'
+            ? SourceArchiveStatus.waiting
+            : SourceArchiveStatus.failed,
+      );
       try {
         await saveLink(pending);
       } catch (_) {

@@ -102,6 +102,8 @@ class BridgeAccount {
           (json['configDir'] as String).endsWith('/.claude'),
       busy = json['busy'] == true,
       sessionCount = json['sessionCount'] as int?,
+      defaultModel =
+          json['defaultModel'] as String? ?? json['model'] as String?,
       limit = json['limit'] is Map<String, dynamic>
           ? BridgeAccountLimit.fromJson(bridgeObject(json['limit']))
           : null;
@@ -117,6 +119,7 @@ class BridgeAccount {
   final bool isDefault;
   final bool busy;
   final int? sessionCount;
+  final String? defaultModel;
   final BridgeAccountLimit? limit;
 }
 
@@ -179,7 +182,12 @@ class BridgeSession {
       archivedBy = json['archivedBy'] as String?,
       archivedAt = DateTime.tryParse(json['archivedAt'] as String? ?? ''),
       restoredAt = DateTime.tryParse(json['restoredAt'] as String? ?? ''),
-      model = json['model'] as String?;
+      model = json['model'] as String?,
+      error = json['error'] is Map ? bridgeObject(json['error']) : const {},
+      permissions = json['permissions'] is Map
+          ? bridgeObject(json['permissions'])
+          : const {},
+      handoffPacketId = json['handoffPacketId'] as String?;
 
   final String id;
   final String backend;
@@ -202,6 +210,8 @@ class BridgeSession {
   final String? archivedBy;
   final DateTime? archivedAt;
   final DateTime? restoredAt;
+  final Map<String, dynamic> error, permissions;
+  final String? handoffPacketId;
 
   bool get terminalBusy =>
       backend == 'claude' &&
@@ -312,7 +322,7 @@ class BridgeEvent {
     : id = json['id'] as String,
       type = json['type'] as String,
       backend = json['backend'] as String,
-      sessionId = json['sessionId'] as String,
+      sessionId = json['sessionId'] as String? ?? '',
       at = DateTime.parse(json['at'] as String),
       data = bridgeObject(json['data']);
 
