@@ -48,10 +48,9 @@ extension _AccountTransfer on HandoffService {
         if (account == null ||
             account.loggedIn != true ||
             account.hidden ||
-            account.busy ||
             accountBlocked(account, DateTime.now())) {
           throw StateError(
-            'Tài khoản đích chưa đăng nhập, đang bận hoặc hết limit. Hãy chọn lại.',
+            'Tài khoản đích chưa đăng nhập, đã ẩn hoặc hết limit. Hãy chọn lại.',
           );
         }
       }
@@ -229,11 +228,50 @@ extension _AccountTransfer on HandoffService {
     OpencodeClient client,
     OpencodeSession source, {
     RcBridgeClient? bridge,
+    bool allowLimited = true,
   }) async {
     final selected = sessionClient(client, source.id) ?? client;
     final daemon = selected is BridgeSessionClient
         ? selected.bridge
         : bridge ?? (client is MultiAgentClient ? client.bridge : null);
+    // Ownership must still match. A usage-limit turn is dead even if its
+    // terminal, workflow or pending requests survive; only cleanup needs idle.
+    final signal = selected is BridgeSessionClient
+        ? await selected.refreshSession(source.id)
+        : daemon != null && (daemon.processSignals || daemon.scannedAt != null)
+        ? await daemon.session(source.id)
+        : source is AccountSession
+        ? source.source
+        : null;
+    if (signal != null) {
+      final expectedId = selected is BridgeSessionClient
+          ? selected.local(source.id)
+          : source.id;
+      if (signal.id != expectedId ||
+          signal.backend != source.backend.name ||
+          (signal.directory.isNotEmpty &&
+              signal.directory != source.directory)) {
+        throw StateError('Không xác nhận được ownership của phiên nguồn.');
+      }
+      if (allowLimited && isHandoffUsageLimit(signal.error)) return signal;
+      if (signal.waitingFor != null ||
+          signal.state == AgentSessionState.waiting) {
+        throw StateError(
+          'Đang chờ quyền hoặc câu hỏi; hãy trả lời trước khi chuyển.',
+        );
+      }
+      if (signal.liveOnTerminal == true ||
+          signal.liveKind != null ||
+          signal.state == AgentSessionState.running ||
+          const {
+            BridgeSessionStatus.busy,
+            BridgeSessionStatus.active,
+          }.contains(signal.status)) {
+        throw StateError(
+          'Phiên đang chạy hoặc được terminal/workflow giữ. Hãy dừng (interrupt) trước khi chuyển.',
+        );
+      }
+    }
     final requests = await Future.wait([
       selected is BridgeSessionClient
           ? selected.bridge.permissions().then(
@@ -274,41 +312,6 @@ extension _AccountTransfer on HandoffService {
       throw StateError(
         'Phiên đang chạy. Hãy dừng (interrupt) trước khi chuyển.',
       );
-    }
-    final signal = selected is BridgeSessionClient
-        ? await selected.refreshSession(source.id)
-        : daemon != null && (daemon.processSignals || daemon.scannedAt != null)
-        ? await daemon.session(source.id)
-        : source is AccountSession
-        ? source.source
-        : null;
-    if (signal != null) {
-      final expectedId = selected is BridgeSessionClient
-          ? selected.local(source.id)
-          : source.id;
-      if (signal.id != expectedId ||
-          signal.backend != source.backend.name ||
-          (signal.directory.isNotEmpty &&
-              signal.directory != source.directory)) {
-        throw StateError('Không xác nhận được ownership của phiên nguồn.');
-      }
-      if (signal.waitingFor != null ||
-          signal.state == AgentSessionState.waiting) {
-        throw StateError(
-          'Đang chờ quyền hoặc câu hỏi; hãy trả lời trước khi chuyển.',
-        );
-      }
-      if (signal.liveOnTerminal == true ||
-          signal.liveKind != null ||
-          signal.state == AgentSessionState.running ||
-          const {
-            BridgeSessionStatus.busy,
-            BridgeSessionStatus.active,
-          }.contains(signal.status)) {
-        throw StateError(
-          'Phiên đang chạy hoặc được terminal/workflow giữ. Hãy dừng (interrupt) trước khi chuyển.',
-        );
-      }
     }
     return signal;
   }

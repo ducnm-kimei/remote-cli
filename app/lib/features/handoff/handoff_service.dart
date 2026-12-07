@@ -599,6 +599,7 @@ class HandoffService {
     OpencodeClient client,
     LaneLink link, {
     RcBridgeClient? bridge,
+    bool allowLimited = true,
   }) async {
     try {
       await _ensureSourceIdle(
@@ -609,6 +610,7 @@ class HandoffService {
           backend: link.sourceBackend,
         ),
         bridge: bridge,
+        allowLimited: allowLimited,
       );
       return false;
     } on StateError {
@@ -656,7 +658,12 @@ class HandoffService {
       if (!await selected.supportsSessionArchive()) {
         return await remember(SourceArchiveStatus.unsupported);
       }
-      if (await _sourceWaiting(client, link, bridge: bridge)) {
+      if (await _sourceWaiting(
+        client,
+        link,
+        bridge: bridge,
+        allowLimited: false,
+      )) {
         return await remember(SourceArchiveStatus.waiting);
       }
       if (link.markerMessageId != null && !link.markerComplete) {
@@ -693,7 +700,12 @@ class HandoffService {
         link = link.copyWith(markerComplete: true);
         await saveLink(link);
       }
-      if (await _sourceWaiting(client, link, bridge: bridge)) {
+      if (await _sourceWaiting(
+        client,
+        link,
+        bridge: bridge,
+        allowLimited: false,
+      )) {
         return await remember(SourceArchiveStatus.waiting);
       }
       OpencodeSession archived;
@@ -718,7 +730,12 @@ class HandoffService {
           if (await canArchiveNativeSource?.call(client, link) == false) {
             return await remember(SourceArchiveStatus.waiting);
           }
-          if (await _sourceWaiting(client, link, bridge: bridge)) {
+          if (await _sourceWaiting(
+            client,
+            link,
+            bridge: bridge,
+            allowLimited: false,
+          )) {
             return await remember(SourceArchiveStatus.waiting);
           }
           archived = await runZoned(

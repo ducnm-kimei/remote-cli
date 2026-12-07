@@ -37,6 +37,7 @@ import '../handoff/handoff_repository.dart';
 import '../handoff/handoff_transcript.dart';
 import '../handoff/handoff_widgets.dart';
 import '../handoff/account_handoff_widgets.dart';
+import '../handoff/account_handoff_controller.dart';
 import '../progress/progress_widgets.dart';
 import 'chat_controller.dart';
 import 'chat_image_picker.dart';
@@ -679,6 +680,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
+    final accountLimited = widget.lane.backend != AgentBackendId.opencode &&
+        ref.watch(accountHandoffProvider(_key)).limited;
     final automationError = ref.watch(
       sessionAutomationProvider(_key).select((automation) => automation.error),
     );
@@ -877,7 +880,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           top: false,
           child: Column(
             children: [
-              if (state.liveOnTerminal)
+              if (state.liveOnTerminal && !accountLimited)
                 Padding(
                   key: const ValueKey('terminal-live-banner'),
                   padding: const EdgeInsets.symmetric(
@@ -892,13 +895,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
                   ),
                 ),
-              if (state.liveKind == 'headless')
+              if (state.liveKind == 'headless' && !accountLimited)
                 const Padding(
                   key: ValueKey('workflow-live-banner'),
                   padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   child: Text('Phiên đang do workflow điều khiển — chỉ xem'),
                 ),
-              if (state.waitingFor != null)
+              if (state.waitingFor != null && !accountLimited)
                 Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,

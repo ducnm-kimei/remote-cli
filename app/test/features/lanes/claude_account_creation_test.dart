@@ -19,9 +19,10 @@ import 'package:remote_cli/features/lanes/session_cli_picker.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/handoff/account_handoff_controller.dart';
+import 'package:remote_cli/features/handoff/account_handoff_models.dart';
+import 'package:remote_cli/ui/widgets/grouped_row.dart';
 import 'package:remote_cli/router.dart';
-import 'package:flutter/material.dart'
-    show FilledButton, Icons, ListTile, MaterialApp;
+import 'package:flutter/material.dart' show FilledButton, Icons, MaterialApp;
 import 'package:remote_cli/features/servers/server_repository.dart';
 
 import '../../support/fake_chat.dart';
@@ -413,13 +414,27 @@ void main() {
           )
           .refresh();
       await tester.pumpAndSettle();
-      expect(find.text('one-b đang bị khoá'), findsOneWidget);
+      expect(
+        find.textContaining('Hết limit · reset ${handoffTime(reset)}'),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('handoff-target-claude:one-a')),
+        findsNothing,
+      );
+      await tester.tap(find.text('Chuyển'));
+      await tester.pumpAndSettle();
       final target = find.byKey(const ValueKey('handoff-target-claude:one-a'));
       expect(target, findsOneWidget);
-      expect(tester.widget<ListTile>(target).enabled, isTrue);
+      expect(tester.widget<GroupedRow>(target).onTap, isNotNull);
       expect(wire.creates, 1);
       await tester.ensureVisible(target);
       await tester.tap(target);
+      await tester.pumpAndSettle();
+      expect(wire.creates, 1);
+      final send = find.byKey(const ValueKey('handoff-transfer'));
+      await tester.ensureVisible(send);
+      await tester.tap(send);
       await tester.pumpAndSettle();
       expect(wire.creates, 2);
       expect(wire.promptPosts, 1);
@@ -458,13 +473,13 @@ void main() {
       await tester.tap(find.text('Chuyển tài khoản/CLI…'));
       await tester.pumpAndSettle();
       final target = find.byKey(const ValueKey('handoff-target-claude:one-a'));
-      expect(tester.widget<ListTile>(target).onTap, isNull);
+      expect(tester.widget<GroupedRow>(target).onTap, isNull);
       final stop = find.text('Dừng trước khi chuyển');
       await tester.ensureVisible(stop);
       await tester.tap(stop);
       await tester.pumpAndSettle();
       expect(wire.calls, contains('POST /sessions/destination-1/interrupt'));
-      expect(tester.widget<ListTile>(target).enabled, isTrue);
+      expect(tester.widget<GroupedRow>(target).onTap, isNotNull);
       expect(wire.creates, 1);
       expect(wire.promptPosts, 0);
     },
