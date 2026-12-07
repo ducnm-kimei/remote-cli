@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/backend_capabilities.dart';
+import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/bridge/models.dart';
@@ -709,6 +710,8 @@ class SessionAutomationHub {
   final _awaitingSnapshots = <String>{};
   final _disconnectedServers = <String>{};
   final _snapshotLoads = <String>{};
+  // true: SSE is down; false: SSE reopened, awaiting its fresh permissions.
+  final _backendGaps = <(String, AgentBackendId), bool>{};
   final _approvals = StreamController<AutoPermissionResolution>.broadcast(
     sync: true,
   );
@@ -774,6 +777,41 @@ class SessionAutomationHub {
         .events
         .listen((event) {
           if (_disposed) return;
+          if (event.type.startsWith('backend.')) {
+            final source = event.properties['backend'];
+            final backends = source == 'rc-bridge'
+                ? {AgentBackendId.claude, AgentBackendId.antigravity}
+                : {?AgentBackendId.parse(source)};
+            for (final backend in backends) {
+              final scope = (serverId, backend);
+              if (event.type == 'backend.synchronized') {
+                if (_backendGaps[scope] != true) _backendGaps.remove(scope);
+              } else if (event.type == 'backend.disconnected' ||
+                  event.type == 'backend.connected') {
+                final disconnected = event.type == 'backend.disconnected';
+                if (disconnected || _backendGaps.containsKey(scope)) {
+                  _backendGaps[scope] = disconnected;
+                }
+                for (final key in _keys.where(
+                  (key) =>
+                      key.serverId == serverId &&
+                      backendForSession(key.sessionId) == backend,
+                )) {
+                  ref
+                      .read(sessionAutomationProvider(key).notifier)
+                      .setConnected(!disconnected);
+                }
+              }
+            }
+            if (event.type == 'backend.synchronized') {
+              _snapshot(
+                serverId,
+                ref.read(lanesControllerProvider(serverId)),
+                synchronized: true,
+              );
+            }
+            return;
+          }
           if (const {
             'reconnecting',
             'reconnected',
@@ -800,7 +838,11 @@ class SessionAutomationHub {
             final automation = ref.read(
               sessionAutomationProvider(key).notifier,
             );
-            if (_awaitingSnapshots.contains(serverId)) {
+            if (_awaitingSnapshots.contains(serverId) ||
+                _backendGaps.containsKey((
+                  serverId,
+                  backendForSession(sessionId),
+                ))) {
               automation.setConnected(false);
             }
             automation.observe(
@@ -857,6 +899,9 @@ class SessionAutomationHub {
         key.sessionId,
     };
     for (final sessionId in sessions) {
+      if (_backendGaps.containsKey((serverId, backendForSession(sessionId)))) {
+        continue;
+      }
       final key = (serverId: serverId, sessionId: sessionId);
       _keys.add(key);
       final automation = ref.read(sessionAutomationProvider(key).notifier);

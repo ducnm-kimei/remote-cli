@@ -147,7 +147,8 @@ void main() {
     await flushAsync();
     expect(client.snapshots, 2);
     streams.single.emit(const OpencodeEvent(type: 'reconnecting'));
-    expect(state().reconnecting, isTrue);
+    expect(state().reconnecting, isFalse);
+    expect(state().error, contains('OpenCode'));
     client.sessionLists = {
       '/backend': const [
         OpencodeSession(id: 'ses_new', projectId: 'p', directory: '/backend'),

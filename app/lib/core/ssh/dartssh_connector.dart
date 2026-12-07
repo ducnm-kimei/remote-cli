@@ -180,6 +180,7 @@ List<String>? passwordResponsesForUserInfo(
 class _DartSshConnection
     implements
         SshConnection,
+        SshHealthProbe,
         RemoteStreamExecutor,
         RemoteSftpConnection,
         SshPtyConnection {
@@ -202,6 +203,9 @@ class _DartSshConnection
 
   @override
   Future<void> get done => _client.done;
+
+  @override
+  Future<void> ping() => _client.ping();
 
   @override
   Future<ExecResult> exec(
