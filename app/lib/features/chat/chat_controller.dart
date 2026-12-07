@@ -343,6 +343,10 @@ class ChatController extends Notifier<ChatState> {
 
   void _onEvent(OpencodeEvent event) {
     if (!ref.mounted) return;
+    final sharedClient = ref.read(laneClientProvider(key.serverId));
+    if (sharedClient is MultiAgentClient) {
+      sharedClient.observeOpenCodeEvent(event);
+    }
     if (event.type.startsWith('backend.')) {
       final backend = backendForSession(key.sessionId);
       final source = event.properties['backend'];
@@ -553,6 +557,8 @@ class ChatController extends Notifier<ChatState> {
               if (_current(generation)) {
                 state = state.copyWith(
                   resumeBlocked: session.needsRecovery,
+                  clearSessionError:
+                      state.resumeBlocked && !session.needsRecovery,
                   liveOnTerminal: session.liveOnTerminal ?? false,
                   liveKind: session.liveKind,
                   sessionState: session.state,
@@ -598,6 +604,20 @@ class ChatController extends Notifier<ChatState> {
           },
           (statuses) {
             statusSynced = true;
+            final shared = ref.read(laneClientProvider(key.serverId));
+            if (shared is MultiAgentClient &&
+                backendForSession(key.sessionId) == AgentBackendId.opencode) {
+              shared.observeOpenCodeSnapshot(
+                sessions: [
+                  OpencodeSession(id: key.sessionId, directory: directory),
+                ],
+                statuses: {
+                  key.sessionId:
+                      statuses[key.sessionId] ??
+                      const OpencodeSessionStatus(type: 'idle'),
+                },
+              );
+            }
             final status = statuses[key.sessionId];
             var snapshot = state.copyWith(
               status: status?.type ?? 'idle',
@@ -666,6 +686,12 @@ class ChatController extends Notifier<ChatState> {
         limit: limit,
       ),
       (page) {
+        final shared = ref.read(laneClientProvider(key.serverId));
+        if (!older &&
+            shared is MultiAgentClient &&
+            backendForSession(key.sessionId) == AgentBackendId.opencode) {
+          shared.observeOpenCodeHistory(key.sessionId, page);
+        }
         if (older) {
           if (cursor != null) _seenCursors.add(cursor);
           _historyLimit = limit;

@@ -303,6 +303,78 @@ class AntigravityTest(unittest.TestCase):
         self.assertIsNot(self.bridge.runtimes[sid].process, runtime.process)
         self.assertEqual(self.wait_rows("agy-prompts.jsonl", count=2)[-1]["conversation_id"], native)
 
+    def test_failed_runtime_restarts_on_same_conversation_and_deduplicates(self):
+        sid = self.create()
+        self.assertEqual(self.prompt(sid, "error", "failed-turn")[0], 202)
+        self.idle(sid)
+        runtime = self.bridge.runtimes[sid]
+        native = self.bridge.agy.conversation(sid)
+        channel = self.bridge.bus.subscribe()
+        status, receipt = self.prompt(sid, "next", "next-turn")
+        self.assertEqual(status, 202, receipt)
+        self.assertTrue(receipt["recovered"])
+        self.idle(sid)
+        self.assertIsNot(runtime, self.bridge.runtimes[sid])
+        self.assertIsNotNone(runtime.process.poll())
+        self.assertEqual(self.bridge.agy.conversation(sid), native)
+        self.assertTrue(self.prompt(sid, "next", "next-turn")[1]["duplicate"])
+        rows = self.wait_rows("agy-prompts.jsonl", count=2)
+        self.assertEqual([row["conversation_id"] for row in rows], [native, native])
+        events = helpers.wait_frames(channel, lambda frames: any(row["type"] == "session.recovered" for row in frames))
+        self.assertEqual(sum(row["type"] == "session.recovered" for row in events), 1)
+
+    def test_live_permission_is_preserved_but_dead_busy_runtime_is_cleaned(self):
+        sid = self.create()
+        self.assertEqual(self.prompt(sid, "permission")[0], 202)
+        request = wait_for(self.bridge.permissions)[0]
+        runtime = self.bridge.runtimes[sid]
+        native = self.bridge.agy.conversation(sid)
+        self.assertEqual(self.prompt(sid)[1]["error"]["code"], "session_busy")
+        self.assertEqual(self.bridge.permissions(), [request])
+        self.assertFalse((self.work / "agy-permission-decisions.jsonl").exists())
+        # Hold the bridge lock so the reader cannot clear busy before send sees
+        # the same dead-process/stale-busy race observed in production.
+        with self.bridge.lock:
+            runtime.process.kill()
+            runtime.process.wait(timeout=3)
+            session = self.bridge.session(sid)
+            result = self.bridge._prompt(session, {}, "after-death", "next", None, [])
+        self.assertTrue(result["accepted"])
+        self.assertTrue(result["recovered"])
+        self.idle(sid)
+        self.assertEqual(self.bridge.permissions(), [])
+        self.assertEqual(self.bridge.agy.conversation(sid), native)
+        self.assertEqual(self.wait_rows("agy-prompts.jsonl", count=2)[-1]["conversation_id"], native)
+
+    def test_expired_permission_rotates_only_runtime_and_keeps_conversation(self):
+        sid = self.create()
+        self.bridge.permission_seconds = 0.1
+        self.assertEqual(self.prompt(sid, "permission-expired")[0], 202)
+        wait_for(lambda: getattr(self.bridge.runtimes.get(sid), "permission_expired", False)
+                 and not self.bridge.permissions(), description="permission to expire without runtime progress")
+        runtime = self.bridge.runtimes[sid]
+        native = self.bridge.agy.conversation(sid)
+        self.assertTrue(runtime.permission_expired)
+        self.assertEqual(self.bridge.permissions(), [])
+        self.assertTrue(self.prompt(sid, "next", "after-expiry")[1]["recovered"])
+        self.idle(sid)
+        self.assertIsNot(runtime, self.bridge.runtimes[sid])
+        self.assertEqual(self.bridge.agy.conversation(sid), native)
+        self.assertTrue(self.prompt(sid, "next", "after-expiry")[1]["duplicate"])
+
+    def test_progress_after_expired_permission_keeps_live_runtime(self):
+        sid = self.create()
+        self.assertEqual(self.prompt(sid, "wait")[0], 202)
+        runtime = self.bridge.runtimes[sid]
+        native = self.bridge.agy.conversation(sid)
+        with self.bridge.lock:
+            runtime.permission_expired = True
+            runtime.update({"sessionId": native, "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Continuing"}}})
+        self.assertFalse(runtime.permission_expired)
+        self.assertEqual(self.prompt(sid)[1]["error"]["code"], "session_busy")
+        self.assertIs(runtime, self.bridge.runtimes[sid])
+
     def test_soft_denied_tools_do_not_offer_interactive_permissions(self):
         (self.work / "agy-no-acp").touch()
         self.refresh()

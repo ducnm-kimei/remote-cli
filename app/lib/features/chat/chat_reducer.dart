@@ -12,7 +12,10 @@ ChatState apply(ChatState state, OpencodeEvent event) {
   switch (event.type) {
     case 'session.updated':
       final info = jsonObject(properties['info']);
+      final needsRecovery = info['needsRecovery'];
       return state.copyWith(
+        resumeBlocked: needsRecovery is bool ? needsRecovery : null,
+        clearSessionError: state.resumeBlocked && needsRecovery == false,
         liveOnTerminal: info['liveOnTerminal'] as bool?,
         liveKind: jsonString(info['liveKind']),
         clearLiveKind: info.containsKey('liveKind') && info['liveKind'] == null,
@@ -148,6 +151,7 @@ ChatState apply(ChatState state, OpencodeEvent event) {
         clearStatusMessage: status['message'] == null,
         clearSessionError: true,
         authRequired: status['type'] == 'busy' ? false : null,
+        resumeBlocked: status['type'] == 'busy' ? false : null,
       );
     case 'session.idle':
       return state.copyWith(status: 'idle', clearStatusMessage: true);
@@ -163,6 +167,27 @@ ChatState apply(ChatState state, OpencodeEvent event) {
           'agy_auth_required',
         }.contains(jsonObject(properties['error'])['code']),
       );
+    case 'session.recovered':
+      final message = jsonString(properties['message']);
+      final promptId = jsonString(properties['promptId']);
+      if (message == null ||
+          promptId != null && state.recoveryPromptIds.contains(promptId)) {
+        return state.copyWith(resumeBlocked: false, clearSessionError: true);
+      }
+      final entry = ProgressEntry(
+        text: message,
+        at: event.receivedAt ?? DateTime.now().toUtc(),
+      );
+      return state.copyWith(
+        progressEntries: [...state.progressEntries, entry],
+        progressAnchors: {...state.progressAnchors, entry: _tailAnchor(state)},
+        revision: state.revision + 1,
+        recoveryPromptIds: {...state.recoveryPromptIds, ?promptId},
+        resumeBlocked: false,
+        clearSessionError: true,
+      );
+    case 'session.send_blocked':
+      return state.copyWith(sessionError: jsonString(properties['message']));
     case 'todo.updated':
       final todos = event.todos;
       if (todos == null) return state;

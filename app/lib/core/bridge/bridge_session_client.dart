@@ -454,7 +454,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         }
       }
       Future<void> send() async {
-        await bridge.prompt(
+        final receipt = await bridge.prompt(
           local(sessionId),
           id: promptId,
           text: text,
@@ -464,6 +464,13 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
               : null,
           confirmActive: confirmed,
         );
+        if (receipt.recovered) {
+          bridge.reportRecoveryNotice(
+            backend.name,
+            local(sessionId),
+            promptId: promptId,
+          );
+        }
       }
 
       try {
@@ -496,6 +503,9 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       }
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));
+      }
+      if (error.status == 409 && error.code == 'claude_resume_incomplete') {
+        bridge.reportRecoveryRequired(backend.name, local(sessionId));
       }
       if (error.code == 'invalid_attachment' ||
           error.code == 'image_input_unsupported') {
@@ -679,6 +689,14 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           'error': data,
           'authEventId': event.id,
         });
+      case 'session.recovered':
+        final message = data['message'];
+        if (message is String && message.isNotEmpty) {
+          yield normalized('session.recovered', {
+            'message': message,
+            'promptId': data['promptId'],
+          });
+        }
       case 'message.created':
         if (data['pending'] == true) return;
         final message = normalizeMessage(BridgeMessage.fromJson(data), id);
@@ -788,5 +806,6 @@ class AccountSession extends OpencodeSession {
               ? source.parentSessionId
               : backendSessionId(backend, source.parentSessionId!)),
     'waitingFor': source.waitingFor,
+    'needsRecovery': source.needsRecovery,
   };
 }

@@ -22,6 +22,7 @@ class ChatState {
     this.connected = false,
     this.synchronizing = false,
     this.resumeBlocked = false,
+    this.recoveryPromptIds = const {},
     this.liveOnTerminal = false,
     this.liveKind,
     this.sessionState,
@@ -74,6 +75,7 @@ class ChatState {
   final bool connected;
   final bool synchronizing;
   final bool resumeBlocked;
+  final Set<String> recoveryPromptIds;
   final bool liveOnTerminal;
   final String? liveKind;
   final AgentSessionState? sessionState;
@@ -162,6 +164,7 @@ class ChatState {
     bool? connected,
     bool? synchronizing,
     bool? resumeBlocked,
+    Set<String>? recoveryPromptIds,
     bool? liveOnTerminal,
     String? liveKind,
     AgentSessionState? sessionState,
@@ -199,6 +202,7 @@ class ChatState {
     connected: connected ?? this.connected,
     synchronizing: synchronizing ?? this.synchronizing,
     resumeBlocked: resumeBlocked ?? this.resumeBlocked,
+    recoveryPromptIds: recoveryPromptIds ?? this.recoveryPromptIds,
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
     liveKind: clearLiveKind ? null : liveKind ?? this.liveKind,
     sessionState: sessionState ?? this.sessionState,
