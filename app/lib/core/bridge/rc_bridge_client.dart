@@ -198,6 +198,8 @@ class RcBridgeClient {
     String? model,
     String? title,
     String? account,
+    String? handoffPacketId,
+    Map<String, dynamic>? permissions,
   }) async => BridgeSession.fromJson(
     bridgeObject(
       await request(
@@ -209,12 +211,43 @@ class RcBridgeClient {
           'model': ?model,
           'title': ?title,
           'account': ?account,
+          'handoffPacketId': ?handoffPacketId,
+          'permissions': ?permissions,
         },
       ),
     ),
   );
 
   String _sessionPath(String id) => '/sessions/${Uri.encodeComponent(id)}';
+
+  Future<Map<String, dynamic>> handoffPacket(
+    String id, {
+    required Map<String, dynamic> target,
+    required String reason,
+    required String depth,
+  }) async => bridgeObject(
+    await request(
+      'POST',
+      '${_sessionPath(id)}/handoff-packet',
+      body: {'target': target, 'reason': reason, 'depth': depth},
+    ),
+  );
+
+  Future<Map<String, dynamic>> resumeAt(
+    String id, {
+    required DateTime at,
+    required String prompt,
+  }) async => bridgeObject(
+    await request(
+      'POST',
+      '${_sessionPath(id)}/resume-at',
+      body: {'at': at.toUtc().toIso8601String(), 'prompt': prompt},
+    ),
+  );
+
+  Future<void> cancelResume(String id) async {
+    await request('DELETE', '${_sessionPath(id)}/resume-at');
+  }
 
   Future<BridgeSession> session(String id) async => BridgeSession.fromJson(
     bridgeObject(await request('GET', _sessionPath(id))),
@@ -431,7 +464,11 @@ class RcBridgeClient {
             }
             return raw.isEmpty ? null : jsonDecode(raw);
           }())
-          .timeout(timeout);
+          .timeout(
+            path.endsWith('/handoff-packet')
+                ? const Duration(seconds: 135)
+                : timeout,
+          );
       _requestFailures = 0;
       return result;
     } catch (error) {

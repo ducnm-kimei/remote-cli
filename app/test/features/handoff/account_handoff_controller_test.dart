@@ -1,0 +1,109 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/handoff/account_handoff_controller.dart';
+import 'package:remote_cli/features/handoff/handoff_repository.dart';
+import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+
+import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
+import 'fake_account_handoff.dart';
+
+const resumeKey = (serverId: 'server', sessionId: 'claude:source');
+Future<void> settleAccountHandoff() async {
+  for (var i = 0; i < 20; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
+void main() {
+  test('double scheduling and restart keep one daemon job; cancellation is explicit', () async {
+    final wire = AccountHandoffWire();
+    final storage = FakeSecureStore();
+    final first = ProviderContainer(
+      overrides: [secureStoreProvider.overrideWithValue(storage)],
+    );
+    final at = DateTime.now().toUtc().add(const Duration(hours: 1));
+    final scheduler = first.read(handoffResumeProvider(resumeKey).notifier);
+    await Future.wait([
+      scheduler.schedule(wire, at),
+      scheduler.schedule(wire, at),
+    ]);
+    expect(wire.resumePosts, 1);
+    first.dispose();
+    final restarted = ProviderContainer(
+      overrides: [secureStoreProvider.overrideWithValue(storage)],
+    );
+    addTearDown(restarted.dispose);
+    final recovered = restarted.read(handoffResumeProvider(resumeKey).notifier);
+    await recovered.schedule(wire, at);
+    expect(wire.resumePosts, 1);
+    expect(
+      restarted.read(handoffResumeProvider(resumeKey))?.id,
+      'resume-stable',
+    );
+    await recovered.cancel(wire);
+    expect(restarted.read(handoffResumeProvider(resumeKey)), isNull);
+    expect(wire.calls, contains('DELETE /sessions/source/resume-at'));
+    await wire.bus.close();
+    await wire.close();
+  });
+  test('metadata hides logged-out CLIs; resume_failed after three daemon reschedules restores target selection', () async {
+    final wire = AccountHandoffWire()
+      ..antigravityLoggedIn = false
+      ..nativeLoggedIn = false;
+    wire.rows['source']!['error'] = {'code': 'usage_limit'};
+    final native = AccountHandoffNativeClient(wire);
+    final lane = Lane(
+      id: resumeKey.sessionId,
+      backend: AgentBackendId.claude,
+      title: 'Task',
+      directory: '/project',
+      projectId: 'p',
+      updatedAt: DateTime.now(),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        laneClientProvider('server')
+            .overrideWithValue(accountHandoffClient(wire, native)),
+        lanesControllerProvider('server').overrideWith(
+          () =>
+              FakeLanesController('server', LaneState(lanes: {lane.id: lane})),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(handoffRepositoryProvider.future);
+    final subscription = container.listen(
+      accountHandoffProvider(resumeKey),
+      (_, _) {},
+    );
+    addTearDown(subscription.close);
+    await settleAccountHandoff();
+    final snapshot = container.read(accountHandoffProvider(resumeKey));
+    expect(snapshot.limited, isTrue);
+    expect(snapshot.targets.map((t) => t.identity), ['claude:claude2']);
+    final scheduler = container.read(handoffResumeProvider(resumeKey).notifier);
+    await scheduler.schedule(
+      wire,
+      DateTime.now().toUtc().add(const Duration(minutes: 1)),
+    );
+    wire.emit(
+      'session.resume_failed',
+      data: {'code': 'usage_limit', 'retries': 3},
+    );
+    await settleAccountHandoff();
+    expect(container.read(handoffResumeProvider(resumeKey)), isNull);
+    expect(
+      container.read(accountHandoffProvider(resumeKey)).error,
+      contains('3 lần hẹn lại'),
+    );
+    expect(wire.resumePosts, 1);
+    container.dispose();
+    await wire.bus.close();
+    await wire.close();
+  });
+}

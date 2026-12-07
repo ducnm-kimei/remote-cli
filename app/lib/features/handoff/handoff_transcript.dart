@@ -81,5 +81,23 @@ String continuationPrompt(String oldId, String summary, {String? pending}) =>
 
 bool isHandoffMessage(ChatMessage message) =>
     message.info.role == 'user' &&
-    message.text.startsWith('Bạn đang tiếp tục công việc từ lane trước (') &&
-    message.text.contains('### Bản bàn giao');
+    ((message.text.startsWith('Bạn đang tiếp tục công việc từ lane trước (') &&
+            message.text.contains('### Bản bàn giao')) ||
+        message.text.startsWith(
+          'Bạn đang TIẾP TỤC công việc dở từ phiên trước (',
+        ));
+
+String? handoffAcknowledgement(List<ChatMessage> messages, {String? afterId}) {
+  final start = afterId == null
+      ? messages.indexWhere(isHandoffMessage)
+      : messages.indexWhere((m) => m.info.id == afterId);
+  if (start < 0) return null;
+  final reply = messages
+      .skip(start + 1)
+      .where((m) => m.info.role == 'assistant' && m.text.trim().isNotEmpty)
+      .firstOrNull;
+  if (reply == null) return null;
+  final index = reply.text.indexOf('XÁC NHẬN HIỂU');
+  if (index < 0) return null;
+  return reply.text.substring(index).split('\n').take(12).join('\n');
+}

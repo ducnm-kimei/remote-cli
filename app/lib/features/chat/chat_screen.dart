@@ -35,6 +35,7 @@ import '../handoff/handoff_policy.dart';
 import '../handoff/handoff_repository.dart';
 import '../handoff/handoff_transcript.dart';
 import '../handoff/handoff_widgets.dart';
+import '../handoff/account_handoff_widgets.dart';
 import '../progress/progress_widgets.dart';
 import 'chat_controller.dart';
 import 'chat_image_picker.dart';
@@ -511,6 +512,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         title: const Text('Thao tác với chat'),
         actions: [
           SessionAutomationControls(chatKey: _key),
+          CupertinoActionSheetAction(
+            onPressed: () => Navigator.pop(context, 'account-handoff'),
+            child: const Text('Chuyển tài khoản/CLI…'),
+          ),
           for (final entry in const [
             ('reload', 'Tải lại chat'),
             ('install', 'Cài provider…'),
@@ -531,6 +536,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     if (!mounted || action == null) return;
     if (action == 'reload') {
       await _controller.reload();
+    } else if (action == 'account-handoff') {
+      await showAccountHandoff(context, _key);
     } else {
       context.push(
         Uri(
@@ -703,7 +710,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       handoffControllerProvider(widget.serverId),
     )[widget.lane.id];
     final handoffData = ref.watch(handoffRepositoryProvider).asData?.value;
-    final outgoing = handoffData?.outgoing(widget.serverId, widget.lane.id);
+    final outgoing = handoffData?.outgoing(
+      widget.serverId,
+      widget.lane.id,
+      includePending: true,
+    );
     final incoming = handoffData?.incoming(widget.serverId, widget.lane.id);
     final transferring =
         (handoff?.transferring ?? false) || incoming?.accepted == false;
@@ -977,7 +988,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     children: [
                       if (widget.lane.backend != AgentBackendId.opencode)
                         BridgeKeychainWarning(serverId: widget.serverId),
-                      if (outgoing != null)
+                      if (outgoing != null && outgoing.newId.isNotEmpty)
                         LaneLinkBanner(
                           link: outgoing,
                           outgoing: true,
@@ -990,6 +1001,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           onOpen: () => openLane(incoming.oldId),
                         ),
                       if (transferring) const HandoffProgress(),
+                      HandoffChatPanel(chatKey: _key),
                       if (handoff?.error case final error?)
                         Padding(
                           padding: const EdgeInsets.all(8),

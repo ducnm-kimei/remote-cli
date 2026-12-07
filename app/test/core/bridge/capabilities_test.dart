@@ -73,12 +73,8 @@ void main() {
         expect(app.history, isTrue);
         expect(app.models, backend.id == 'claude');
         expect(app.imageInput, isFalse);
-        expect([
-          app.agents,
-          app.handoff,
-          app.rename,
-          app.delete,
-        ], everyElement(isFalse));
+        expect(app.handoff, isTrue);
+        expect([app.agents, app.rename, app.delete], everyElement(isFalse));
       }
     },
   );

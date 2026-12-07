@@ -434,7 +434,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         }
       }
       Future<void> send() async {
-        await bridge.prompt(
+        final receipt = await bridge.prompt(
           local(sessionId),
           id: promptId,
           text: text,
@@ -444,6 +444,13 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
               : null,
           confirmActive: confirmed,
         );
+        if (!receipt.accepted) {
+          throw const RcBridgeException(
+            'prompt_not_accepted',
+            'CLI chưa nhận bàn giao.',
+            status: 409,
+          );
+        }
       }
 
       try {
@@ -645,10 +652,21 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           'status': {'type': data['status'], 'state': ?data['state']},
         });
       case 'session.error':
+        if (data['code'] == 'usage_limit') {
+          // Quota has its own destination card and durable handoff notice. Keep
+          // the shared status authoritative without a second generic error alert.
+          yield normalized('session.status', {
+            'status': {'type': 'error'},
+          });
+          yield normalized('session.usage_limit', {'error': data});
+          return;
+        }
         yield normalized('session.error', {
           'error': data,
           'authEventId': event.id,
         });
+      case 'session.resume_failed':
+        yield normalized(event.type, data);
       case 'message.created':
         if (data['pending'] == true) return;
         final message = normalizeMessage(BridgeMessage.fromJson(data), id);
@@ -758,5 +776,6 @@ class AccountSession extends OpencodeSession {
               ? source.parentSessionId
               : backendSessionId(backend, source.parentSessionId!)),
     'waitingFor': source.waitingFor,
+    if (source.error.isNotEmpty) 'error': source.error,
   };
 }

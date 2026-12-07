@@ -52,7 +52,9 @@ class LaneLinkBanner extends StatelessWidget {
       onTap: onOpen,
       title: Text(
         outgoing
-            ? 'Lane này đã chuyển sang › ${link.newTitle}'
+            ? link.accepted
+                  ? 'Lane này đã chuyển sang › ${link.newTitle}'
+                  : 'Bàn giao chưa được nhận › ${link.newTitle}'
             : '← Tiếp nối từ ${link.oldTitle}',
       ),
       subtitle: link.archiveMessage == null ? null : Text(link.archiveMessage!),
@@ -67,7 +69,11 @@ class HandoffContextCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Card(
     child: ExpansionTile(
-      title: const Text('📋 Ngữ cảnh từ lane trước'),
+      title: Text(
+        text.startsWith('Bạn đang TIẾP TỤC')
+            ? '📋 Bản bàn giao'
+            : '📋 Ngữ cảnh từ lane trước',
+      ),
       children: [
         Padding(padding: const EdgeInsets.all(16), child: SelectableText(text)),
       ],
