@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import '../bridge/bridge_session_client.dart';
@@ -6,6 +7,7 @@ import '../bridge/rc_bridge_client.dart';
 import '../opencode/opencode_client.dart';
 import '../opencode/opencode_event.dart';
 import '../opencode/semver.dart';
+import '../opencode/session_watchdog.dart';
 import 'agent_backend_id.dart';
 import 'backend_capabilities.dart';
 
@@ -17,24 +19,151 @@ class MultiAgentClient extends OpencodeClient {
     required this.backends,
     required this.bridge,
     this.confirmExternalSend,
+    Duration watchdogInactivityThreshold = const Duration(minutes: 10),
+    DateTime Function()? watchdogClock,
   }) : super(
          baseUrl: opencode?.baseUrl ?? bridge.baseUrl,
          timeout: bridge.timeout,
-       );
+       ) {
+    _watchdogClock = watchdogClock ?? (() => DateTime.now().toUtc());
+    _openCodeWatchdog = SessionWatchdog(
+      serverId: bridge.baseUrl.toString(),
+      inactivityThreshold: watchdogInactivityThreshold,
+    );
+  }
   final OpencodeClient? opencode;
   final Map<AgentBackendId, BridgeSessionClient> backends;
   final RcBridgeClient bridge;
   final Future<bool> Function(String sessionId, bool headless)?
   confirmExternalSend;
 
-  Future<void> _confirmOpencode(String id) async {
-    if (backendForSession(id) != AgentBackendId.opencode) return;
-    if (!bridge.processSignals && bridge.scannedAt == null) return;
+  late final SessionWatchdog _openCodeWatchdog;
+  late final DateTime Function() _watchdogClock;
+  final _openCodeSessions = <String, OpencodeSession>{};
+  final _openCodeStatuses = <String, OpencodeSessionStatus>{};
+  final _openCodePermissions = <String, PendingRequest>{};
+  final _openCodeQuestions = <String, PendingRequest>{};
+  final _openCodeMessageSignatures = <String, String>{};
+  final _openCodeProgress = <String, int>{};
+  final _openCodeEvents = <String, int>{};
+  final _recoveredOpenCode = <String>{};
+  final _openCodeDeliveries = <(String, Object), Future<void>>{};
+  final _openCodeSendQueues = <String, Future<void>>{};
+
+  Future<void> _withOpenCodeSend(
+    String sessionId,
+    String? messageId,
+    Future<void> Function() send,
+  ) {
+    if (backendForSession(sessionId) != AgentBackendId.opencode) return send();
+    final key = (sessionId, messageId ?? Object());
+    final pending = _openCodeDeliveries[key];
+    if (pending != null) return pending;
+    final previous = _openCodeSendQueues[sessionId] ?? Future<void>.value();
+    late final Future<void> operation;
+    operation = previous
+        .catchError((Object _) {})
+        .then((_) => send())
+        .whenComplete(() {
+          _openCodeDeliveries.remove(key);
+          if (identical(_openCodeSendQueues[sessionId], operation)) {
+            _openCodeSendQueues.remove(sessionId);
+          }
+        });
+    // Keep these reservations until the underlying action finishes, including
+    // when the outbox's shorter caller timeout has already expired.
+    _openCodeDeliveries[key] = operation;
+    _openCodeSendQueues[sessionId] = operation;
+    return operation;
+  }
+
+  void observeOpenCodeSnapshot({
+    required Iterable<OpencodeSession> sessions,
+    required Map<String, OpencodeSessionStatus> statuses,
+  }) => _observeOpenCode(
+    sessions: sessions,
+    statuses: {
+      for (final session in sessions)
+        if (session.backend == AgentBackendId.opencode)
+          session.id:
+              statuses[session.id] ?? const OpencodeSessionStatus(type: 'idle'),
+    },
+  );
+
+  void observeOpenCodeEvent(OpencodeEvent event) {
+    final id = event.sessionID;
+    if (id == null || backendForSession(id) != AgentBackendId.opencode) return;
+    if (event.type == 'session.status') {
+      _observeOpenCode(
+        statuses: {
+          id: OpencodeSessionStatus.fromJson(
+            jsonObject(event.properties['status']),
+          ),
+        },
+      );
+    } else if (event.type == 'session.idle') {
+      _observeOpenCode(
+        statuses: {id: const OpencodeSessionStatus(type: 'idle')},
+      );
+    } else if (event.type == 'session.deleted') {
+      _openCodeSessions.remove(id);
+      _openCodeStatuses.remove(id);
+      _openCodeWatchdog.update(
+        serverId: bridge.baseUrl.toString(),
+        backend: AgentBackendId.opencode,
+        now: _watchdogClock(),
+        deletedSessionIds: [id],
+      );
+    } else if (event.type == 'session.updated' ||
+        event.type == 'session.created') {
+      _observeOpenCode(
+        sessions: [
+          OpencodeSession.fromJson(jsonObject(event.properties['info'])),
+        ],
+      );
+    } else if (event.type.startsWith('permission.') ||
+        event.type.startsWith('question.')) {
+      final requests = event.type.startsWith('permission.')
+          ? _openCodePermissions
+          : _openCodeQuestions;
+      final requestId =
+          jsonString(event.properties['id']) ??
+          jsonString(event.properties['requestID']);
+      if (requestId == null) return;
+      if (event.type.endsWith('.asked')) {
+        requests[requestId] = PendingRequest.fromJson(event.properties);
+      } else {
+        requests.remove(requestId);
+      }
+      _observeOpenCode();
+    } else if (event.type.startsWith('message.') ||
+        event.type == 'todo.updated') {
+      final part = jsonObject(event.properties['part']);
+      final info = jsonObject(event.properties['info']);
+      final key =
+          '$id/${event.type}/${part['id'] ?? info['id'] ?? event.properties['partID'] ?? ''}';
+      final signature = jsonEncode(event.properties).hashCode;
+      if (_openCodeEvents[key] == signature) return;
+      _openCodeEvents[key] = signature;
+      if (_openCodeEvents.length > 2048) {
+        _openCodeEvents.remove(_openCodeEvents.keys.first);
+      }
+      _openCodeProgress.update(id, (value) => value + 1, ifAbsent: () => 1);
+      _observeOpenCode();
+    }
+  }
+
+  void observeOpenCodeHistory(String id, MessagePage page) =>
+      _observeOpenCodeMessages(id, page);
+
+  Future<bool> _confirmOpencode(String id) async {
+    if (backendForSession(id) != AgentBackendId.opencode) return false;
+    if (!bridge.processSignals && bridge.scannedAt == null) return false;
     BridgeSession signal;
     try {
       signal = await bridge.session(id);
     } catch (_) {
-      return; // The native server remains usable with an older bridge.
+      return false; // The native server remains usable with an older bridge.
     }
     if ((signal.liveKind == 'headless' || signal.liveOnTerminal == true) &&
         await confirmExternalSend
@@ -43,14 +172,251 @@ class MultiAgentClient extends OpencodeClient {
             true) {
       throw OpencodeHttpException(409, 'POST', '/session/{id}/prompt');
     }
+    return signal.liveKind == 'headless' || signal.liveOnTerminal == true;
   }
 
   Future<List<BridgeSession>>? _processSnapshot;
+
+  void _observeOpenCode({
+    Iterable<OpencodeSession> sessions = const [],
+    Map<String, OpencodeSessionStatus> statuses = const {},
+    Iterable<PendingRequest>? permissions,
+    Iterable<PendingRequest>? questions,
+  }) {
+    for (final session in sessions) {
+      if (session.backend == AgentBackendId.opencode && session.id.isNotEmpty) {
+        _openCodeSessions[session.id] = session;
+      }
+    }
+    _openCodeStatuses.addAll(statuses);
+    if (permissions != null) {
+      _replaceOpenCodeRequests(_openCodePermissions, permissions);
+    }
+    if (questions != null) {
+      _replaceOpenCodeRequests(_openCodeQuestions, questions);
+    }
+    _openCodeWatchdog.update(
+      serverId: bridge.baseUrl.toString(),
+      backend: AgentBackendId.opencode,
+      now: _watchdogClock(),
+      sessions: _openCodeSessions.values,
+      statuses: _openCodeStatuses,
+      permissions: _openCodePermissions.values,
+      questions: _openCodeQuestions.values,
+      progressRevisions: _openCodeProgress,
+    );
+  }
+
+  void _replaceOpenCodeRequests(
+    Map<String, PendingRequest> target,
+    Iterable<PendingRequest> requests,
+  ) {
+    target
+      ..clear()
+      ..addEntries(
+        requests
+            .where(
+              (request) =>
+                  request.id.isNotEmpty &&
+                  backendForSession(request.sessionId) ==
+                      AgentBackendId.opencode,
+            )
+            .map((request) => MapEntry(request.id, request)),
+      );
+  }
+
+  void _observeOpenCodeMessages(String sessionId, MessagePage page) {
+    if (sessionId.isEmpty || page.messages.isEmpty) return;
+    final signature = page.messages
+        .map(
+          (message) =>
+              '${message.info.id}:${message.info.completedAt?.microsecondsSinceEpoch ?? 0}:'
+              '${message.parts.map((part) => jsonEncode(part.data).hashCode).join(',')}',
+        )
+        .join('|');
+    if (_openCodeMessageSignatures[sessionId] == signature) return;
+    _openCodeMessageSignatures[sessionId] = signature;
+    _openCodeProgress.update(
+      sessionId,
+      (value) => value + 1,
+      ifAbsent: () => 1,
+    );
+    _observeOpenCode();
+  }
+
+  Future<bool> recoverDeadOpenCode(
+    String sessionId, {
+    required String directory,
+  }) async {
+    if (backendForSession(sessionId) != AgentBackendId.opencode ||
+        opencode == null) {
+      return false;
+    }
+    var report = _openCodeWatchdog.evaluate(
+      backend: AgentBackendId.opencode,
+      sessionId: sessionId,
+      now: _watchdogClock(),
+    );
+    if (report.sessions.isEmpty &&
+        !bridge.processSignals &&
+        bridge.scannedAt == null) {
+      // A legacy connection with no ownership/watchdog metadata keeps its
+      // existing prompt path; it cannot authorize an automatic abort.
+      return false;
+    }
+    // Only a fresh snapshot may authorize abort. Every returned permission or
+    // question is still answerable, even when the surrounding turn is quiet.
+    final native = opencode!;
+    final freshStatuses = await native.sessionStatus(directory: directory);
+    final freshPermissions = await native.pendingPermissions(
+      directory: directory,
+    );
+    final freshQuestions = await native.pendingQuestions(directory: directory);
+    _replaceOpenCodeRequests(_openCodePermissions, freshPermissions);
+    _replaceOpenCodeRequests(_openCodeQuestions, freshQuestions);
+    _observeOpenCode(
+      sessions: [
+        if (!_openCodeSessions.containsKey(sessionId))
+          OpencodeSession(id: sessionId, directory: directory),
+      ],
+      statuses: {
+        sessionId:
+            freshStatuses[sessionId] ??
+            const OpencodeSessionStatus(type: 'idle'),
+        ...freshStatuses,
+      },
+    );
+    if (freshStatuses[sessionId]?.isBusy != true) {
+      if (freshPermissions.any((row) => row.sessionId == sessionId) ||
+          freshQuestions.any((row) => row.sessionId == sessionId)) {
+        _blockOpenCodeSend(sessionId);
+      }
+      return false;
+    }
+    if (report.isStalled) {
+      final sessions = native.protocol == OpencodeProtocol.v1
+          ? await native.globalSessions()
+          : await native.sessions('');
+      if (sessions == null) {
+        // Older v1 global discovery cannot prove that children are absent.
+        _blockOpenCodeSend(sessionId);
+      }
+      if (!sessions.any((session) => session.id == sessionId)) {
+        _blockOpenCodeSend(sessionId);
+      }
+      _observeOpenCode(
+        sessions: sessions,
+        statuses: {
+          for (final session in sessions)
+            session.id:
+                freshStatuses[session.id] ??
+                const OpencodeSessionStatus(type: 'idle'),
+        },
+      );
+      final tree = <String>{sessionId};
+      var changed = true;
+      while (changed) {
+        final before = tree.length;
+        tree.addAll(
+          sessions
+              .where((session) => tree.contains(session.parentId))
+              .map((session) => session.id),
+        );
+        changed = before != tree.length;
+      }
+      for (final childDirectory
+          in sessions
+              .where((session) => tree.contains(session.id))
+              .map((session) => session.directory)
+              .where((value) => value.isNotEmpty && value != directory)
+              .toSet()) {
+        _observeOpenCode(
+          statuses: await native.sessionStatus(directory: childDirectory),
+        );
+        final permissions = await native.pendingPermissions(
+          directory: childDirectory,
+        );
+        final questions = await native.pendingQuestions(
+          directory: childDirectory,
+        );
+        for (final request in permissions) {
+          _openCodePermissions[request.id] = request;
+        }
+        for (final request in questions) {
+          _openCodeQuestions[request.id] = request;
+        }
+      }
+      final page = await native.messagePage(
+        sessionId,
+        directory: directory,
+        limit: 20,
+      );
+      _observeOpenCodeMessages(sessionId, page);
+    }
+    _observeOpenCode();
+    report = _openCodeWatchdog.evaluate(
+      backend: AgentBackendId.opencode,
+      sessionId: sessionId,
+      now: _watchdogClock(),
+    );
+    final hasUnknowns = report.reasons.any(
+      (reason) =>
+          reason.kind == WatchdogReasonKind.insufficientData &&
+          reason.dataGap != WatchdogDataGap.activityDetails,
+    );
+    final childRunning = report.stopTargets.any(
+      (target) => target.sessionId != sessionId,
+    );
+    if (!report.isStalled ||
+        hasUnknowns ||
+        childRunning ||
+        report.pendingRequests.isNotEmpty) {
+      _blockOpenCodeSend(sessionId);
+    }
+    if (bridge.processSignals || bridge.scannedAt != null) {
+      try {
+        final signal = await bridge.session(sessionId);
+        if (signal.liveKind != null || signal.liveOnTerminal == true) {
+          _blockOpenCodeSend(sessionId);
+        }
+      } on RcBridgeException {
+        if (bridge.processSignals) rethrow;
+      }
+    } else {
+      _blockOpenCodeSend(sessionId);
+    }
+    final current = _openCodeWatchdog.evaluate(
+      backend: AgentBackendId.opencode,
+      sessionId: sessionId,
+      now: _watchdogClock(),
+    );
+    if (!current.isStalled ||
+        current.lastProgressAt != report.lastProgressAt ||
+        current.pendingRequests.isNotEmpty ||
+        current.stopTargets.any((target) => target.sessionId != sessionId)) {
+      _blockOpenCodeSend(sessionId);
+    }
+    await opencode!.abort(sessionId, directory: directory);
+    _recoveredOpenCode.add(sessionId);
+    final after = await native.sessionStatus(directory: directory);
+    if (after[sessionId]?.isBusy == true) {
+      _blockOpenCodeSend(sessionId);
+    }
+    _openCodeStatuses[sessionId] = const OpencodeSessionStatus(type: 'idle');
+    _observeOpenCode();
+    return true;
+  }
+
+  Never _blockOpenCodeSend(String sessionId) {
+    bridge.reportSendBlocked(sessionId);
+    throw OpencodeHttpException(409, 'POST', '/session/{id}/prompt');
+  }
 
   Future<void> applyProcessSnapshot(
     Map<String, OpencodeSession> sessions,
     Map<String, OpencodeSessionStatus> statuses,
   ) async {
+    observeOpenCodeSnapshot(sessions: sessions.values, statuses: statuses);
     if (!bridge.processSignals && bridge.scannedAt == null) return;
     try {
       final live = await (_processSnapshot ??= bridge.sessions(
@@ -124,6 +490,20 @@ class MultiAgentClient extends OpencodeClient {
         properties: {'sessionID': event.sessionId, 'status': event.data},
         receivedAt: event.at,
       );
+    } else if (event.backend == 'opencode' &&
+        const {
+          'session.recovered',
+          'session.send_blocked',
+        }.contains(event.type)) {
+      yield OpencodeEvent(
+        type: event.type,
+        properties: {
+          'sessionID': event.sessionId,
+          'message': event.data['message'],
+          'promptId': event.data['promptId'],
+        },
+        receivedAt: event.at,
+      );
     } else {
       yield* backends.values.expand((client) => client.normalizeEvent(event));
     }
@@ -147,48 +527,86 @@ class MultiAgentClient extends OpencodeClient {
       project.worktree: project,
   }.values.toList();
   @override
-  Future<List<OpencodeSession>> sessions(String directory) async => [
-    if (opencode != null) ...await opencode!.sessions(directory),
-    for (final rows in await Future.wait([
-      for (final client in backends.values) client.sessions(directory),
-    ]))
-      ...rows,
-  ];
+  Future<List<OpencodeSession>> sessions(String directory) async {
+    final native = opencode == null
+        ? const <OpencodeSession>[]
+        : await opencode!.sessions(directory);
+    _observeOpenCode(sessions: native);
+    return [
+      ...native,
+      for (final rows in await Future.wait([
+        for (final client in backends.values) client.sessions(directory),
+      ]))
+        ...rows,
+    ];
+  }
+
   @override
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
-  }) async => {
-    if (opencode != null)
-      ...await opencode!.sessionStatus(directory: directory),
-    for (final rows in await Future.wait([
-      for (final client in backends.values)
-        client.sessionStatus(directory: directory),
-    ]))
-      ...rows,
-  };
+  }) async {
+    final native = opencode == null
+        ? const <String, OpencodeSessionStatus>{}
+        : await opencode!.sessionStatus(directory: directory);
+    _openCodeStatuses.addAll(native);
+    _observeOpenCode();
+    return {
+      ...native,
+      for (final rows in await Future.wait([
+        for (final client in backends.values)
+          client.sessionStatus(directory: directory),
+      ]))
+        ...rows,
+    };
+  }
+
   @override
-  Future<List<PendingRequest>> pendingPermissions({String? directory}) async =>
-      [
-        if (opencode != null)
-          ...await opencode!.pendingPermissions(directory: directory),
-        for (final rows in await Future.wait([
-          for (final client in backends.values)
-            client.pendingPermissions(directory: directory),
-        ]))
-          ...rows,
-      ];
+  Future<List<PendingRequest>> pendingPermissions({String? directory}) async {
+    final native = opencode == null
+        ? const <PendingRequest>[]
+        : await opencode!.pendingPermissions(directory: directory);
+    _replaceOpenCodeRequests(_openCodePermissions, native);
+    _observeOpenCode();
+    return [
+      ...native,
+      for (final rows in await Future.wait([
+        for (final client in backends.values)
+          client.pendingPermissions(directory: directory),
+      ]))
+        ...rows,
+    ];
+  }
+
   @override
-  Future<List<PendingRequest>> pendingQuestions({String? directory}) async =>
-      opencode == null ? [] : opencode!.pendingQuestions(directory: directory);
+  Future<List<PendingRequest>> pendingQuestions({String? directory}) async {
+    final native = opencode == null
+        ? const <PendingRequest>[]
+        : await opencode!.pendingQuestions(directory: directory);
+    _replaceOpenCodeRequests(_openCodeQuestions, native);
+    _observeOpenCode();
+    return native;
+  }
+
   @override
   Future<MessagePage> messagePage(
     String sessionId, {
     required String directory,
     int? limit = 100,
     String? before,
-  }) => forSession(
-    sessionId,
-  ).messagePage(sessionId, directory: directory, limit: limit, before: before);
+  }) async {
+    final page = await forSession(sessionId).messagePage(
+      sessionId,
+      directory: directory,
+      limit: limit,
+      before: before,
+    );
+    if (backendForSession(sessionId) == AgentBackendId.opencode &&
+        before == null) {
+      _observeOpenCodeMessages(sessionId, page);
+    }
+    return page;
+  }
+
   @override
   Future<List<ChatMessage>> messages(
     String sessionId, {
@@ -221,9 +639,10 @@ class MultiAgentClient extends OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
-  }) async {
-    await _confirmOpencode(sessionId);
-    return forSession(sessionId).promptAsync(
+  }) => _withOpenCodeSend(sessionId, messageId, () async {
+    final external = await _confirmOpencode(sessionId);
+    if (!external) await recoverDeadOpenCode(sessionId, directory: directory);
+    await forSession(sessionId).promptAsync(
       sessionId,
       directory: directory,
       text: text,
@@ -234,7 +653,10 @@ class MultiAgentClient extends OpencodeClient {
       tools: tools,
       noReply: noReply,
     );
-  }
+    if (_recoveredOpenCode.remove(sessionId)) {
+      bridge.reportRecoveryNotice('opencode', sessionId, promptId: messageId);
+    }
+  });
 
   @override
   Future<void> promptWithAttachments(
@@ -248,9 +670,10 @@ class MultiAgentClient extends OpencodeClient {
     String? system,
     Map<String, bool>? tools,
     bool noReply = false,
-  }) async {
-    await _confirmOpencode(sessionId);
-    return forSession(sessionId).promptWithAttachments(
+  }) => _withOpenCodeSend(sessionId, messageId, () async {
+    final external = await _confirmOpencode(sessionId);
+    if (!external) await recoverDeadOpenCode(sessionId, directory: directory);
+    await forSession(sessionId).promptWithAttachments(
       sessionId,
       directory: directory,
       text: text,
@@ -262,7 +685,10 @@ class MultiAgentClient extends OpencodeClient {
       tools: tools,
       noReply: noReply,
     );
-  }
+    if (_recoveredOpenCode.remove(sessionId)) {
+      bridge.reportRecoveryNotice('opencode', sessionId, promptId: messageId);
+    }
+  });
 
   @override
   Future<void> abort(String sessionId, {required String directory}) =>

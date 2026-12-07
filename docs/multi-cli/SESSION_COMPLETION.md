@@ -151,6 +151,30 @@ API bridge có `GET /session-links` (snapshot cạnh), `POST /session-links/chec
 `POST /session-links/protect` (ghim/hiện diện). Không đọc được API này từ bridge
 cũ thì app giữ ứng viên tự lưu trữ; người dùng vẫn lưu trữ thủ công được.
 
+### API lưu trữ nguồn bàn giao
+
+Sau khi đích đã nhận tiếp quản, gọi `PATCH /sessions/{sourceId}` với:
+
+```json
+{"archived":true,"reason":"handoff","takeover":{"backend":"claude","id":"account:uuid"}}
+```
+
+`takeover` là tham chiếu `{backend,id}`, được chuẩn hoá bằng `relation_key`
+giống các API sổ quan hệ; UUID Claude chưa có scope dùng tài khoản mặc định.
+Bridge chỉ bỏ qua nhánh của **đúng con trực tiếp đã có trong ledger**. PATCH
+không tạo cạnh từ tham chiếu này. Con tiếp quản có thể còn chạy hoặc có hậu duệ;
+mọi nhánh anh em và hậu duệ của chúng vẫn phải đóng, rồi im đủ 5 phút. Tham chiếu
+đến cháu, chính nguồn hoặc phiên không phải con trực tiếp trả HTTP 409
+`session_children_open`, kể cả nguồn chưa có cạnh nào. Tham chiếu sai cấu trúc
+trả HTTP 400 `invalid_relationship`.
+
+Ngoại lệ chỉ áp dụng cho `reason=handoff`; `bulk` và `completed` vẫn kiểm tra
+toàn bộ cây dù body có `takeover`. Archive thủ công vẫn theo chính sách thủ công,
+bỏ qua trường `takeover`. Mọi trường hợp đều giữ kiểm tra busy/quyền của nguồn;
+handoff cũng giữ bảo vệ ghim/hiện diện của chính nguồn. Không truyền `takeover`
+thì handoff kiểm tra toàn bộ cây như trước. Preflight có `takeover` không ghi mốc
+nhả của toàn bộ cây; lần tự lưu trữ thông thường vẫn chờ 5 phút từ khi con cuối đóng.
+
 ### Khảo sát thật và giới hạn nhận diện
 
 Thử trong worktree, HOME/XDG tạm và listener cổng riêng bằng
@@ -180,6 +204,8 @@ server 4096, bridge 4097 hoặc shell thật:
 `test_session_links.py` kiểm tra cây trộn backend ba tầng, cùng CLI, nhiều con,
 đúng thứ tự, 4:59/5:00, restart, PID tái dùng, launch qua **nohup thật** (PPID=1),
 native Claude agent, API có xác thực, dọn hàng loạt/hoàn tất và manual bypass.
+Các ca HTTP handoff kiểm tra scope Claude, cùng/khác backend, nhánh con tiếp quản,
+anh em/cháu khác, ranh giới 4:59/5:00, ref không hợp lệ và bảo vệ của nguồn.
 `session_tree_guard_test.dart` kiểm tra v1/v2, metadata worker không dùng
 `parentID`, resume, mất trạng thái, con xoá, cây trộn CLI và cổng archive bàn giao.
 

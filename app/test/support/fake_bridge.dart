@@ -85,6 +85,8 @@ class FakeBridge {
   int infoFailures = 0;
   bool authRequired = false;
   bool needsRecovery = false;
+  bool autoRecover = false;
+  bool reportsRecovery = true;
   int permissionStatus = 200;
   int replyStatus = 200;
   Completer<void>? eventsGate;
@@ -99,7 +101,7 @@ class FakeBridge {
     'updatedAt': '2026-12-05T10:01:50Z',
     'status': status,
     'model': 'haiku',
-    'needsRecovery': needsRecovery,
+    if (reportsRecovery) 'needsRecovery': needsRecovery,
   };
   Map<String, dynamic> get info => {
     'version': '1.0.0',
@@ -181,6 +183,7 @@ class FakeBridge {
       result = end < 0 ? [] : history.sublist((end - limit).clamp(0, end), end);
     } else if (path.endsWith('/prompt')) {
       prompts.add(body);
+      var recovered = false;
       if (authRequired) {
         request.response.statusCode = 401;
         request.response.headers.contentType = ContentType.json;
@@ -195,6 +198,29 @@ class FakeBridge {
         await request.response.close();
         return;
       }
+      if (needsRecovery) {
+        if (!autoRecover) {
+          request.response.statusCode = 409;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'error': {
+                'code': 'claude_resume_incomplete',
+                'message': 'Lượt chờ quyền bị gián đoạn.',
+              },
+            }),
+          );
+          await request.response.close();
+          return;
+        }
+        needsRecovery = false;
+        recovered = true;
+        await emit('session.updated', session);
+        await emit('session.recovered', {
+          'promptId': body['id'],
+          'message': 'Đã bỏ lượt công cụ dở dang và gửi tin của bạn',
+        });
+      }
       final duplicate = !accepted.add(body['id'] as String);
       if (!duplicate) executions++;
       if (dropNextPrompt) {
@@ -202,7 +228,12 @@ class FakeBridge {
         (await request.response.detachSocket(writeHeaders: false)).destroy();
         return;
       }
-      result = {'id': body['id'], 'accepted': true, 'duplicate': duplicate};
+      result = {
+        'id': body['id'],
+        'accepted': true,
+        'duplicate': duplicate,
+        if (recovered) 'recovered': true,
+      };
       request.response.statusCode = 202;
       if (publishPrompts) {
         final message = <String, dynamic>{

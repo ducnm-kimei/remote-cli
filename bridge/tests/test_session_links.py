@@ -76,6 +76,32 @@ class SessionLinksTest(unittest.TestCase):
         self.assertIsNone(self.check("claude:root", except_opened="opencode:ses_child")["readyAt"])
         self.assertTrue(self.check("claude:root", except_opened="opencode:ses_other")["blocked"])
 
+    def test_takeover_requires_an_existing_direct_edge_and_keeps_source_protection(self):
+        root, child, grandchild = "claude:root", "claude:child", "claude:grandchild"
+        self.assertTrue(self.check(root, except_opened=child)["blocked"])
+        self.links.add(root, child)
+        self.links.add(child, grandchild)
+        self.closed.update({child: True, grandchild: True})
+        self.check(root)
+        self.at += 300
+        self.assertFalse(self.check(root)["blocked"])
+        self.assertTrue(self.check(root, except_opened=grandchild)["blocked"])
+        self.links.protect(root, True, None)
+        self.assertTrue(self.check(root, except_opened=child)["blocked"])
+        self.links.protect(root, False, None)
+        self.assertFalse(self.check(root, except_opened=child)["blocked"])
+
+    def test_takeover_does_not_release_the_ordinary_archive_quiet_window(self):
+        root, child, sibling = "claude:root", "opencode:ses_child", "antigravity:agy:sibling"
+        self.links.add(root, child)
+        self.links.add(root, sibling)
+        self.closed.update({child: False, sibling: True})
+        self.assertEqual(self.check(root, except_opened=child)["readyAt"], self.at + 300)
+        self.at += 300
+        self.assertEqual(self.check(root, except_opened=child)["readyAt"], self.at)
+        self.closed[child] = True
+        self.assertEqual(self.check(root)["readyAt"], self.at + 300)
+
     def test_nohup_file_lease_survives_restart_and_reused_pid_is_not_alive(self):
         value = {"opener": {"backend": "claude", "id": "parent"},
                  "opened": {"backend": "opencode", "id": "ses_job"}, "pid": 123, "started": 100}
@@ -189,6 +215,27 @@ class BridgeTreeTest(unittest.TestCase):
     flag = archive_tests.AutoArchiveTest.flag
     value = archive_tests.AutoArchiveTest.value
 
+    def request(self, method, path, body):
+        if not hasattr(self, "server"):
+            self.server = rc.BridgeHTTPServer(0, self.bridge)
+            thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(self.server.server_close)
+            self.addCleanup(self.server.shutdown)
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request(method, path, json.dumps(body), {
+                "Authorization": "Basic " + base64.b64encode(b"rc:fixture").decode(),
+                "Content-Type": "application/json"})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    def archive_request(self, sid, **options):
+        return self.request("PATCH", "/sessions/" + sid, dict(archived=True, **options))
+
     def test_authenticated_common_ledger_api_uses_scoped_ids_and_rejects_cycles(self):
         server = rc.BridgeHTTPServer(0, self.bridge)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -255,6 +302,127 @@ class BridgeTreeTest(unittest.TestCase):
             self.bridge.complete_session(parent)
         self.clock += 300
         self.assertTrue(self.bridge.complete_session(parent)["archived"])
+
+    def test_handoff_archive_uses_existing_direct_child_across_backends_and_scopes(self):
+        for parent_backend, child_backend in (("claude", "claude"), ("claude", "antigravity"),
+                                               ("claude", "opencode"), ("antigravity", "claude"),
+                                               ("antigravity", "antigravity"), ("antigravity", "opencode")):
+            with self.subTest(parent=parent_backend, child=child_backend):
+                parent = (self.transcript(age=1000)[0] if parent_backend == "claude" else
+                          self.bridge.create({"backend": parent_backend, "directory": str(self.work)})["id"])
+                child = ("ses_takeover_" + parent_backend if child_backend == "opencode" else
+                         self.transcript(age=0)[0] if child_backend == "claude" else
+                         self.bridge.create({"backend": child_backend, "directory": str(self.work)})["id"])
+                root = self.bridge.relation_key(parent_backend, parent)
+                opened = self.bridge.relation_key(child_backend, child)
+                self.bridge.session_links.add(root, opened)
+                self.bridge.session_links.add(opened, opened + ":descendant")
+                self.bridge.session_links.protect(opened, True, None)
+                before = self.bridge.relation_snapshot()["edges"]
+                # Unscoped Claude UUIDs must address the same ledger node as the app ID.
+                takeover = {"backend": child_backend,
+                            "id": child.split(":")[-1] if child_backend == "claude" else child}
+                status, check = self.request("POST", "/session-links/check", {
+                    "session": {"backend": parent_backend, "id": parent}, "takeover": takeover})
+                self.assertEqual(status, 200)
+                self.assertFalse(check["blocked"])
+                status, result = self.archive_request(parent, reason="handoff", takeover=takeover)
+                self.assertEqual(status, 200, result)
+                self.assertTrue(result["archived"])
+                self.assertEqual(self.flag(parent)["archiveReason"], "handoff")
+                self.assertEqual(self.flag(parent)["archivedBy"], "auto")
+                self.assertEqual(self.bridge.relation_snapshot()["edges"], before)
+                self.assertFalse(self.flag(child).get("archived", False))
+
+    def test_handoff_keeps_siblings_other_descendants_and_their_quiet_window(self):
+        parent, _ = self.transcript(age=1000)
+        child, _ = self.transcript(age=0)
+        sibling, _ = self.transcript(age=0)
+        grandchild, _ = self.transcript(age=0)
+        root = self.bridge.relation_key("claude", parent)
+        opened = self.bridge.relation_key("claude", child)
+        other = self.bridge.relation_key("claude", sibling)
+        self.bridge.session_links.add(root, opened)
+        self.bridge.session_links.add(root, other)
+        self.bridge.session_links.add(other, self.bridge.relation_key("claude", grandchild))
+        self.bridge.session_links.protect(opened, True, None)
+        before = self.bridge.relation_snapshot()["edges"]
+        for target in (child, grandchild, parent, "00000000-0000-0000-0000-000000000086"):
+            status, result = self.archive_request(parent, reason="handoff", takeover={"backend": "claude", "id": target})
+            self.assertEqual((status, result["error"]["code"]), (409, "session_children_open"))
+            self.assertFalse(self.flag(parent).get("archived", False))
+        self.bridge.archive(sibling, {"archived": True})
+        takeover = {"backend": "claude", "id": child}
+        self.assertEqual(self.archive_request(parent, reason="handoff", takeover=takeover)[0], 409)
+        self.bridge.archive(grandchild, {"archived": True})
+        self.assertEqual(self.archive_request(parent, reason="handoff", takeover=takeover)[0], 409)
+        self.clock += 299
+        self.assertEqual(self.archive_request(parent, reason="handoff", takeover=takeover)[0], 409)
+        self.clock += 1
+        self.assertEqual(self.archive_request(parent, reason="handoff", takeover=takeover)[0], 200)
+        self.assertEqual(self.bridge.relation_snapshot()["edges"], before)
+
+    def test_handoff_takeover_does_not_bypass_busy_or_permission(self):
+        parent, _ = self.transcript(age=1000)
+        child, _ = self.transcript(age=0)
+        root, opened = self.bridge.relation_key("claude", parent), self.bridge.relation_key("claude", child)
+        self.bridge.session_links.add(root, opened)
+        self.bridge.session_links.protect(opened, True, None)
+        takeover = {"backend": "claude", "id": child}
+        try:
+            with self.bridge.lock:
+                self.bridge.runtimes[parent] = mock.Mock(status="busy", process=None, stopping=False)
+            status, result = self.archive_request(parent, reason="handoff", takeover=takeover)
+            self.assertEqual((status, result["error"]["code"]), (409, "session_busy"))
+            with self.bridge.lock:
+                self.bridge.runtimes.pop(parent)
+                self.bridge.pending["fixture"] = {"request": {"sessionId": parent}}
+            status, result = self.archive_request(parent, reason="handoff", takeover=takeover)
+            self.assertEqual((status, result["error"]["code"]), (409, "session_busy"))
+        finally:
+            with self.bridge.lock:
+                self.bridge.runtimes.pop(parent, None)
+                self.bridge.pending.pop("fixture", None)
+        self.assertFalse(self.flag(parent).get("archived", False))
+
+    def test_handoff_keeps_source_pin_and_presence_protection(self):
+        parent, _ = self.transcript(age=1000)
+        child, _ = self.transcript(age=0)
+        root = self.bridge.relation_key("claude", parent)
+        self.bridge.session_links.add(root, self.bridge.relation_key("claude", child))
+        for pinned, until in ((True, None), (False, self.clock + 60)):
+            with self.subTest(pinned=pinned, until=until):
+                self.bridge.session_links.protect(root, pinned, until)
+                status, result = self.archive_request(parent, reason="handoff", takeover={"backend": "claude", "id": child})
+                self.assertEqual((status, result["error"]["code"]), (409, "session_children_open"))
+                self.assertFalse(self.flag(parent).get("archived", False))
+
+    def test_only_handoff_uses_takeover_and_invalid_references_never_create_edges(self):
+        parent, _ = self.transcript(age=1000)
+        child, _ = self.transcript(age=0)
+        self.bridge.session_links.add(self.bridge.relation_key("claude", parent), self.bridge.relation_key("claude", child))
+        self.bridge.session_links.protect(self.bridge.relation_key("claude", child), True, None)
+        takeover = {"backend": "claude", "id": child}
+        before = self.bridge.relation_snapshot()["edges"]
+        for reason, code in (("bulk", "session_children_open"), ("completed", "session_busy")):
+            status, result = self.archive_request(parent, reason=reason, takeover=takeover,
+                                                  expectedUpdatedAt=self.value(parent)["updatedAt"])
+            self.assertEqual((status, result["error"]["code"]), (409, code))
+            self.assertFalse(self.flag(parent).get("archived", False))
+        for target in (child, child.split(":")[-1]):
+            self.assertEqual(self.archive_request(parent, takeover={"backend": "claude", "id": target})[0], 200)
+            self.assertEqual(self.flag(parent)["archivedBy"], "manual")
+            self.bridge.archive(parent, {"archived": False})
+        for invalid in (None, child, {"backend": "unknown", "id": child}, {"backend": "claude"},
+                        {"backend": "claude", "id": child, "extra": True},
+                        *({"backend": "claude", "id": value} for value in (None, 86, True, [], {}))):
+            status, result = self.archive_request(parent, reason="handoff", takeover=invalid)
+            self.assertEqual((status, result["error"]["code"]), (400, "invalid_relationship"))
+        leaf, _ = self.transcript(age=0)
+        status, result = self.archive_request(leaf, reason="handoff", takeover=takeover)
+        self.assertEqual((status, result["error"]["code"]), (409, "session_children_open"))
+        self.assertFalse(self.flag(leaf).get("archived", False))
+        self.assertEqual(self.bridge.relation_snapshot()["edges"], before)
 
     def test_native_claude_subagent_retains_parent_until_native_close_plus_five_minutes(self):
         parent, transcript = self.transcript(age=1000)

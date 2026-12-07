@@ -58,7 +58,8 @@ class TerminalTakeoverTest(unittest.TestCase):
             status, response = self.prompt(confirmed)
         self.assertEqual((status, response["error"]["code"]), (409, expected))
         spawn.assert_not_called()
-        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM prompts").fetchone()[0], 0)
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM prompts").fetchone()[0], 0)
         self.assertEqual(self.bridge.messages(self.sid, 100, None)[-1]["role"], "user")
         self.assertEqual(self.bridge.runtimes, {})
 

@@ -410,7 +410,8 @@ elif args == ['auth', 'status', '--json']:
             self.bridge.db.executemany("INSERT INTO sessions VALUES (?,?)", stored)
             self.bridge.db.commit()
         queries = []
-        self.bridge.db.set_trace_callback(queries.append)
+        with self.bridge.lock:
+            self.bridge.db.set_trace_callback(queries.append)
         try:
             cold, info = measured_info()
             self.assertEqual(sum("FROM sessions" in query for query in queries), 1)
@@ -423,7 +424,8 @@ elif args == ['auth', 'status', '--json']:
             self.assertLess(second - baseline, 0.05)
             self.assertLess(cached - baseline, 0.05)
         finally:
-            self.bridge.db.set_trace_callback(None)
+            with self.bridge.lock:
+                self.bridge.db.set_trace_callback(None)
         print("10k stored sessions /info (4 accounts): baseline=%.3fms cold=%.3fms second=%.3fms cached=%.3fms delta=%.3fms" %
               (baseline * 1000, cold * 1000, second * 1000, cached * 1000, (second - baseline) * 1000))
 
