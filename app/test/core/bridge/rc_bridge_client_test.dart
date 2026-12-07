@@ -59,7 +59,12 @@ void main() {
       'hidden': false,
       'sessionCount': 12,
       'busy': true,
-      'limit': {'blocked': true, 'resetsAt': '2026-12-07T12:00:00Z'},
+      'limit': {
+        'blocked': true,
+        'until': '2026-12-07T12:00:00Z',
+        'scope': 'account',
+        'warning': false,
+      },
     };
     server.listen((request) async {
       expect(
@@ -78,6 +83,8 @@ void main() {
     expect(rows.single.busy, isTrue);
     expect(rows.single.limit!.blocked, isTrue);
     expect(rows.single.limit!.resetsAt, DateTime.utc(2026, 12, 7, 12));
+    expect(rows.single.limit!.scope, 'account');
+    expect(rows.single.limit!.warning, isFalse);
     expect((await client.addAccount('Công việc')).id, 'account');
     await client.hideAccount('account /?');
     await client.restoreAccount('account');
@@ -90,6 +97,32 @@ void main() {
       'POST /accounts/account/restore',
       'POST /accounts/account/logout',
     ]);
+  });
+
+  test('account limits prefer until and retain legacy reset field support', () {
+    final reset = DateTime.utc(2026, 12, 7, 12);
+    final limit = BridgeAccountLimit.fromJson({
+      'blocked': false,
+      'until': reset.toIso8601String(),
+      'resetsAt': reset.add(const Duration(hours: 1)).toIso8601String(),
+      'resetAt': reset.add(const Duration(hours: 2)).toIso8601String(),
+      'scope': 'session',
+      'warning': true,
+    });
+    expect(limit.resetsAt, reset);
+    expect(limit.scope, 'session');
+    expect(limit.warning, isTrue);
+    expect(limit.blocked, isFalse);
+    for (final field in ['resetsAt', 'resetAt']) {
+      expect(
+        BridgeAccountLimit.fromJson({field: reset.toIso8601String()}).resetsAt,
+        reset,
+      );
+    }
+    final unknown = BridgeAccountLimit.fromJson({'until': null});
+    expect(unknown.resetsAt, isNull);
+    expect(unknown.scope, isNull);
+    expect(unknown.warning, isFalse);
   });
 
   test(

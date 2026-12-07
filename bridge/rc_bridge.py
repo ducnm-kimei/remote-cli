@@ -2366,12 +2366,15 @@ class Bridge:
         self.bus = EventBus()
         self.agy = AntigravityAdapter(self, agy_binary, agy_env)
         self.runtimes = {}
+        self.logging_out = set()
         self.completion_watch = {}
         self.completion_closures = {}
         self.opencode_watch = set()
         self.scan_condition = threading.Condition()
         self.scan_running = False
         self.scanned_at, self.scan_at = None, None
+        self.session_count_key = None
+        self.session_counts = {}
         self.processes, self.process_live = {}, {}
         self.last_live, self.missing_since = {}, {}
         self.single_at = {}
@@ -2421,6 +2424,8 @@ class Bridge:
         return self.accounts[aid]
 
     def account_busy(self, aid):
+        if aid in self.logging_out:
+            return True
         def belongs(sid):
             return sid.startswith(aid + ":") or self.legacy_projects and aid == self.default_account and not sid.startswith("agy:")
         if any(belongs(sid) and (runtime.status == "busy" or runtime.stopping or
@@ -2438,16 +2443,45 @@ class Bridge:
                                     if isinstance(row.get("inFlight"), dict))
                                 for row in jobs.values()))
 
-    def account_metadata(self, account):
+    def account_session_counts(self):
+        # The caller holds self.lock. Same-connection writes and external commits
+        # both invalidate the cache; unchanged /info never scans stored sessions
+        # or native file indexes. Replacing an index also covers direct lookups.
+        key = (self.db.total_changes, self.db.execute("PRAGMA data_version").fetchone()[0],
+               self.scanned_at, tuple((aid, id(files.index)) for aid, files in self.file_accounts.items()))
+        if key != self.session_count_key:
+            ids = {aid: {Path(entry[1]).stem for entry in files.index} if files.index is not None else set()
+                   for aid, files in self.file_accounts.items()}
+            try:
+                rows = self.db.execute("""
+                    SELECT COALESCE(json_extract(value, '$.account'), ?) AS account,
+                           COALESCE(json_extract(value, '$.nativeId'),
+                               CASE WHEN instr(id, ':') > 0 THEN substr(id, instr(id, ':') + 1) ELSE id END) AS native
+                    FROM sessions WHERE json_extract(value, '$.backend') = 'claude'
+                    GROUP BY account, native
+                """, (self.default_account,)).fetchall()
+            except sqlite3.OperationalError as error:
+                if "no such function: json_extract" not in str(error):
+                    raise
+                # Older Python 3.8 builds may lack SQLite JSON1. Parse each row
+                # once for all accounts, still only when the cache changes.
+                rows = []
+                for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
+                    row = json.loads(raw)
+                    if row.get("backend") == "claude":
+                        rows.append((row.get("account", self.default_account), row.get("nativeId", sid.split(":")[-1])))
+            for aid, native in rows:
+                if aid in ids:
+                    ids[aid].add(native)
+            self.session_counts = {aid: len(ids[aid]) if files.index is not None else None
+                                   for aid, files in self.file_accounts.items()}
+            self.session_count_key = key
+        return self.session_counts
+
+    def account_metadata(self, account, counts=None):
         aid = account["id"]
-        files = self.file_accounts[aid]
-        # Count identifiers from the existing scan and SQLite, never transcripts.
-        ids = {Path(entry[1]).stem for entry in files.index} if files.index is not None else set()
-        for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
-            row = json.loads(raw)
-            if row.get("backend") == "claude" and row.get("account", self.default_account) == aid:
-                ids.add(row.get("nativeId", sid.split(":")[-1]))
-        return dict(account, sessionCount=len(ids) if files.index is not None else None,
+        counts = self.account_session_counts() if counts is None else counts
+        return dict(account, sessionCount=counts.get(aid),
                     busy=self.account_busy(aid))
 
     def accounts_changed(self):
@@ -2534,21 +2568,29 @@ class Bridge:
             return self.account_metadata(row)
 
     def logout_account(self, aid):
-        self.require_account(aid)
+        with self.lock:
+            self.check_open()
+            self.require_account(aid)
+            if aid in self.logging_out:
+                raise ApiError(409, "account_busy", "Tài khoản đang đăng xuất. Hãy chờ rồi thử lại.")
         self.refresh_snapshot(force=True)
         with self.lock:
+            self.check_open()
             if self.account_busy(aid):
                 raise ApiError(409, "account_busy", "Tài khoản đang có session chạy. Hãy chờ hoặc dừng session trước.")
+            self.logging_out.add(aid)
+            binary = self.binary
+        try:
             unsupported = ApiError(501, "unsupported", "CLI chưa hỗ trợ claude auth logout. Hãy cập nhật Claude Code rồi thử lại.")
-            if not self.binary:
+            if not binary:
                 raise unsupported
             environment = self.account_environment(aid)
             try:
-                help_result = subprocess.run([self.binary, "auth", "--help"], env=environment,
+                help_result = subprocess.run([binary, "auth", "--help"], env=environment,
                                              capture_output=True, text=True, timeout=8)
                 if help_result.returncode or not re.search(r"(?m)^\s*logout(?:\s|$)", help_result.stdout):
                     raise unsupported
-                result = subprocess.run([self.binary, "auth", "logout"], env=environment,
+                result = subprocess.run([binary, "auth", "logout"], env=environment,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
                 if result.returncode:
                     raise ApiError(502, "logout_failed", "CLI chưa đăng xuất được. Hãy kiểm tra CLI trên server rồi thử lại.")
@@ -2556,7 +2598,12 @@ class Bridge:
                 raise ApiError(502, "logout_failed", "Không chạy được lệnh đăng xuất. Hãy thử lại.")
             if self.account_credentials(aid).read("claude").get("method") == "apiKey":
                 self.account_credentials(aid).save("claude")
-            self.accounts_changed()
+        finally:
+            with self.lock:
+                self.logging_out.discard(aid)
+                self.accounts_changed()
+        with self.lock:
+            self.check_open()
             return dict(self.account_metadata(self.accounts[aid]), loggedIn=False)
 
     def list_accounts(self, include_hidden=False, refresh=False, check_auth=True):
@@ -2984,6 +3031,7 @@ class Bridge:
 
     def info(self, check_auth=True):
         with self.lock:
+            counts = self.account_session_counts()
             diagnostics = {"claudeProcStartMismatches": sum(
                 signals.proc_start_mismatches for signals in self.claude_signals.values())}
             signature = (tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity")),
@@ -2991,7 +3039,7 @@ class Bridge:
             if (self.info_cache is not None and time.monotonic() - self.info_at < 30
                     and signature == self.auth_signature):
                 cached = dict(self.info_cache, diagnostics=diagnostics, scannedAt=self.scanned_at)
-                cached["backends"] = [dict(backend, accounts=[self.account_metadata(row) for row in backend["accounts"]])
+                cached["backends"] = [dict(backend, accounts=[self.account_metadata(row, counts) for row in backend["accounts"]])
                                       if backend["id"] == "claude" else backend for backend in cached["backends"]]
                 return cached
             if not self.claude_disabled:
@@ -3013,7 +3061,7 @@ class Bridge:
                         backend["version"] = match.group()
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
                     pass  # Unknown is distinct from logged out; never log auth output.
-            accounts = [self.account_metadata(account) for account in self.accounts.values()]
+            accounts = [self.account_metadata(account, counts) for account in self.accounts.values()]
             def probe(account):
                 if self.binary and check_auth:
                     try:
@@ -3730,17 +3778,19 @@ class Bridge:
                    "backend": backend, "directory": directory,
                    "title": body.get("title", "Claude Code" if backend == "claude" else "Antigravity"), "createdAt": now(),
                    "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle"}
-        if backend == "claude":
-            aid = body.get("account", self.selected_account)
-            if aid not in self.accounts:
-                raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
-            if self.accounts[aid]["hidden"]:
-                raise ApiError(409, "account_hidden", "Hãy khôi phục tài khoản trước khi tạo session.")
-            session = self.scoped_session(session, aid)
         if "model" in body:
             session["model"] = body["model"]
         with self.lock:
             self.check_open()
+            if backend == "claude":
+                aid = body.get("account", self.selected_account)
+                if aid not in self.accounts:
+                    raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
+                if aid in self.logging_out:
+                    raise ApiError(409, "account_busy", "Tài khoản đang đăng xuất. Hãy chờ rồi thử lại.")
+                if self.accounts[aid]["hidden"]:
+                    raise ApiError(409, "account_hidden", "Hãy khôi phục tài khoản trước khi tạo session.")
+                session = self.scoped_session(session, aid)
             self.db.execute("INSERT INTO sessions VALUES (?,?)", (session["id"], encode(session)))
             self.db.commit()
             self.bus.emit("session.created", session["id"], session, backend)
@@ -3876,6 +3926,8 @@ class Bridge:
         # The caller holds the bridge lock and owns all image snapshots until
         # stdin has flushed; images never enter a runtime, worker, SSE or SQLite.
         sid, backend = session["id"], session["backend"]
+        if backend == "claude" and self.account_for(session) in self.logging_out:
+            raise ApiError(409, "account_busy", "Tài khoản đang đăng xuất. Hãy chờ rồi thử lại.")
         if backend == "claude" and self.accounts[self.account_for(session)]["hidden"]:
             raise ApiError(409, "account_hidden", "Hãy khôi phục tài khoản trước khi gửi tin nhắn.")
         payload = [text, model]

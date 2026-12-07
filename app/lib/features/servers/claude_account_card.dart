@@ -36,6 +36,7 @@ class ClaudeAccountCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final blocked = account.limit?.blocked == true;
+    final warning = account.limit?.warning == true;
     final reset = account.limit?.resetsAt?.toLocal();
     final time = reset == null
         ? null
@@ -44,6 +45,8 @@ class ClaudeAccountCard extends StatelessWidget {
         ? time == null
               ? 'Hết limit'
               : 'Hết limit đến $time'
+        : warning
+        ? 'Sắp hết limit'
         : account.loggedIn == true
         ? 'Đã đăng nhập'
         : account.loggedIn == false
@@ -51,6 +54,8 @@ class ClaudeAccountCard extends StatelessWidget {
         : 'Không xác định';
     final statusColor = blocked
         ? theme.colorScheme.error
+        : warning
+        ? Colors.orange.shade800
         : account.loggedIn == true
         ? Colors.green.shade700
         : account.loggedIn == false

@@ -152,13 +152,24 @@ void main() {
             ...account('Limited'),
             'limit': {
               'blocked': true,
-              'resetsAt': DateTime(
+              'until': DateTime(
                 2026,
                 12,
                 7,
                 14,
                 30,
               ).toUtc().toIso8601String(),
+              'scope': 'account',
+              'warning': true,
+            },
+          },
+          {
+            ...account('Warning'),
+            'limit': {
+              'blocked': false,
+              'until': null,
+              'scope': 'account',
+              'warning': true,
             },
           },
         ];
@@ -183,19 +194,28 @@ void main() {
             ),
           ),
         );
-        expect(find.text('Max'), findsNWidgets(2));
+        expect(find.text('Max'), findsNWidgets(3));
         expect(find.text('mặc định · 3 session'), findsOneWidget);
         expect(find.text('alias · 3 session'), findsOneWidget);
-        expect(find.text('tạo bởi app · 3 session'), findsNWidgets(2));
+        expect(find.text('tạo bởi app · 3 session'), findsNWidgets(3));
         for (final label in [
           'Cá nhân: Đã đăng nhập',
           'Alias: Cần đăng nhập',
           'Unknown: Không xác định',
           'Limited: Hết limit đến 14:30',
+          'Warning: Sắp hết limit',
         ]) {
           await tester.ensureVisible(find.bySemanticsLabel(label));
           expect(find.bySemanticsLabel(label), findsOneWidget);
         }
+        expect(
+          tester.widget<Text>(find.text('Sắp hết limit')).style?.color,
+          Colors.orange.shade800,
+        );
+        expect(
+          tester.widget<Text>(find.text('Hết limit đến 14:30')).style?.color,
+          ThemeData(brightness: brightness).colorScheme.error,
+        );
         expect(find.text('/remote/.claude'), findsNothing);
         await tap(
           tester,

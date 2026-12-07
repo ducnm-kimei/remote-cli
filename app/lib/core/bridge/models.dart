@@ -123,7 +123,9 @@ class BridgeAccount {
 class BridgeAccountLimit {
   BridgeAccountLimit.fromJson(Map<String, dynamic> json)
     : blocked = json['blocked'] == true,
-      resetsAt = switch (json['resetsAt'] ?? json['resetAt']) {
+      scope = json['scope'] as String?,
+      warning = json['warning'] == true,
+      resetsAt = switch (json['until'] ?? json['resetsAt'] ?? json['resetAt']) {
         final String value => DateTime.tryParse(value),
         final num value => DateTime.fromMillisecondsSinceEpoch(
           (value < 100000000000 ? value * 1000 : value).toInt(),
@@ -133,6 +135,8 @@ class BridgeAccountLimit {
       };
 
   final bool blocked;
+  final String? scope;
+  final bool warning;
   final DateTime? resetsAt;
 }
 
