@@ -256,9 +256,13 @@ void main() {
     },
   );
 
-  for (final shortUrl in [false, true]) {
+  for (final (format, expected, output) in [
+    ('legacy', claudeLoginUrl, '\x1b[32m$claudeLoginUrl\x1b[0m\nPaste code: '),
+    ('short', claudeShortLoginUrl, claudeShortLoginOutput),
+    ('arbitrary', arbitraryLoginUrl, hyperlinkLoginOutput(arbitraryLoginUrl)),
+  ]) {
     testWidgets(
-      'account login opens browser, keeps code input and confirms status; short URL=$shortUrl',
+      'account login opens browser, keeps code input and confirms status; format=$format',
       (tester) async {
         final ssh = LoginSsh();
         final flow = CliLoginFlow(
@@ -286,12 +290,7 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('login-account-claude')));
         await tester.pump();
         await tester.pump();
-        final expected = shortUrl ? claudeShortLoginUrl : claudeLoginUrl;
-        ssh.ptys.single.emit(
-          shortUrl
-              ? claudeShortLoginOutput
-              : '\x1b[32m$claudeLoginUrl\x1b[0m\nPaste code: ',
-        );
+        ssh.ptys.single.emit(output);
         await tester.pump();
         expect(flow.state.canOpenUrl, isTrue);
         expect(flow.state.awaitingCode, isTrue);
