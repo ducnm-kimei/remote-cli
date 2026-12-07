@@ -11,6 +11,7 @@ import '../../core/agents/multi_agent_client.dart';
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/bridge/models.dart';
 import '../../core/outbox/outbox_controller.dart';
+import '../../ui/shell/session_selection.dart';
 import '../../core/opencode/ephemeral_session_provider.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
@@ -34,6 +35,7 @@ import 'claude_accounts.dart';
 import 'session_preferences.dart';
 import 'session_completion.dart';
 import 'opencode_idle_archive.dart';
+import 'session_tree_guard.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -43,9 +45,14 @@ final laneClientProvider = Provider.family<OpencodeClient?, String>((
     connectionManagerProvider.select((connections) => connections[serverId]),
   );
   if (connection?.status != ConnectionStatus.ready) return null;
-  final client = ref
+  final original = ref
       .read(connectionManagerProvider.notifier)
       .clientFor(serverId);
+  final client = original == null
+      ? null
+      : ref.watch(
+          guardedSessionClientProvider((serverId: serverId, source: original)),
+        );
   client?.setDefaultSystemPrompt(
     () async => ref.mounted ? ref.read(progressPromptProvider.future) : null,
   );
@@ -145,6 +152,19 @@ class LanesController extends Notifier<LaneState> {
   bool _completing = false;
   final _resumingCompleted = <String>{};
   final _handoffArchives = <String, OpencodeSession>{};
+  Timer? _treePresence;
+
+  void _syncTreePresence() {
+    final client = _client;
+    if (client != null && ref.mounted) {
+      unawaited(
+        ref
+            .read(sessionTreeGuardProvider(serverId))
+            .syncProtections(client)
+            .catchError((Object _) {}),
+      );
+    }
+  }
 
   // Chat subscribers share the existing transport; no additional HTTP SSE stream.
   Stream<OpencodeEvent> get events => _events.stream;
@@ -172,7 +192,12 @@ class LanesController extends Notifier<LaneState> {
     ref.listen(sessionPreferencesProvider, (_, _) {
       restorePinned();
       _scheduleCompletion();
+      scheduleMicrotask(_syncTreePresence);
     });
+    ref.listen(
+      selectedSessionProvider,
+      (_, _) => scheduleMicrotask(_syncTreePresence),
+    );
     listenSelf((_, _) {
       restorePinned();
       _scheduleCompletion();
@@ -218,6 +243,7 @@ class LanesController extends Notifier<LaneState> {
       _generation++;
       _staleMonitor?.stop();
       _idleArchiver?.stop();
+      _treePresence?.cancel();
       unawaited(_subscription?.cancel());
       unawaited(_bridgeSubscription?.cancel());
       unawaited(_sse?.close());
@@ -326,6 +352,11 @@ class LanesController extends Notifier<LaneState> {
   ) async {
     final selected = sessionClient(_client, lane.id);
     if (selected == null) return;
+    if (!await ref
+        .read(sessionTreeGuardProvider(serverId))
+        .allows(_client!, lane, local: state)) {
+      return;
+    }
     bool current() =>
         _current(generation) &&
         state.lanes[lane.id] != null &&
@@ -512,6 +543,8 @@ class LanesController extends Notifier<LaneState> {
     final generation = ++_generation;
     _staleMonitor?.stop();
     _idleArchiver?.stop();
+    _treePresence?.cancel();
+    _treePresence = null;
     _sseRecovery?.close();
     _sseRecovery = null;
     _unregisterBridgeProbe?.call();
@@ -538,6 +571,13 @@ class LanesController extends Notifier<LaneState> {
       clearError: true,
     );
     if (client == null) return;
+    if (client is MultiAgentClient || client is BridgeSessionClient) {
+      _treePresence = ref.read(staleLaneTimerFactoryProvider)(
+        const Duration(minutes: 1),
+        _syncTreePresence,
+      );
+      _syncTreePresence();
+    }
     unawaited(_start(client, generation));
   }
 
@@ -1453,10 +1493,13 @@ class LanesController extends Notifier<LaneState> {
           completionHoldAt: restore ? ref.read(staleLaneClockProvider)() : null,
         );
     if (!ref.mounted) return;
-    await _updateLane(
-      lane,
-      archivedAt: restore ? null : DateTime.now().toUtc(),
-      restore: restore,
+    await runZoned(
+      () => _updateLane(
+        lane,
+        archivedAt: restore ? null : DateTime.now().toUtc(),
+        restore: restore,
+      ),
+      zoneValues: {manualSessionArchive: true},
     );
   }
 

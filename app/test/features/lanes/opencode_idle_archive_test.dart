@@ -416,7 +416,10 @@ void main() {
             {'id': 'pending', 'sessionID': owner},
           );
           await h.monitor.check();
-          expect(h.wire.archives, isEmpty);
+          expect(
+            h.wire.archives.where((row) => row.path == '/session/$owner'),
+            isEmpty,
+          );
         });
       }
     }
@@ -435,12 +438,21 @@ void main() {
         h.wire.add('ses_second_child', parent: 'ses_root');
         h.snapshot();
         await h.monitor.check();
-        expect(h.wire.archives, isEmpty);
+        expect(h.archived, isEmpty);
+        expect(h.wire.archives.map((row) => row.path), [
+          '/session/ses_second_child',
+        ]);
         h.wire.clock = _at.add(const Duration(minutes: 5, seconds: 1));
         h.wire.statuses['ses_grandchild'] = {'type': 'busy'};
         await h.monitor.check();
-        expect(h.wire.archives, isEmpty);
+        expect(h.archived, isEmpty);
         h.wire.statuses.clear();
+        await h.monitor.check();
+        expect(h.archived, isEmpty);
+        h.wire.clock = h.wire.clock.add(const Duration(minutes: 5));
+        await h.monitor.check();
+        expect(h.archived, isEmpty);
+        h.wire.clock = h.wire.clock.add(const Duration(minutes: 5));
         await h.monitor.check();
         expect(h.archived, ['ses_root']);
       },
@@ -514,6 +526,24 @@ void main() {
       }
       await h.monitor.check();
       expect(h.wire.archives, isEmpty);
+    });
+
+    test('$protocol continues beyond the first closed child batch', () async {
+      final h = _Harness(protocol);
+      for (var i = 0; i < 5; i++) {
+        h.wire.add('ses_child_$i', parent: 'ses_root');
+      }
+      h.snapshot();
+      await h.monitor.check();
+      expect(h.wire.archives, hasLength(4));
+      expect(h.archived, isEmpty);
+      await h.monitor.check();
+      expect(h.wire.archives, hasLength(5));
+      expect(h.archived, isEmpty);
+      h.wire.clock = h.wire.clock.add(const Duration(minutes: 5));
+      await h.monitor.check();
+      expect(h.archived, ['ses_root']);
+      expect(h.wire.archives, hasLength(6));
     });
 
     test(
@@ -658,7 +688,7 @@ void main() {
         h.wire.calls.where(
           (row) => RegExp(r'^/session/ses_[0-9]$').hasMatch(row.path),
         ),
-        hasLength(4),
+        hasLength(8),
       );
       await h.monitor.check();
       await h.monitor.check();

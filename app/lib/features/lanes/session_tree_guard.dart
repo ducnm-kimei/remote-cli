@@ -1,0 +1,904 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/agents/multi_agent_client.dart';
+import '../../core/bridge/bridge_session_client.dart';
+import '../../core/connection/history_client.dart';
+import '../../core/opencode/opencode_client.dart';
+import '../../core/opencode/opencode_v2_client.dart';
+import '../../core/opencode/onboarding_models.dart';
+import '../../core/opencode/semver.dart';
+import '../../core/storage/secure_store.dart';
+import '../../core/outbox/outbox_controller.dart';
+import '../../router.dart';
+import '../../ui/shell/session_selection.dart';
+import '../handoff/handoff_repository.dart';
+import 'lane_state.dart';
+import 'lanes_controller.dart';
+import 'session_preferences.dart';
+import 'stale_lane_monitor.dart';
+
+const manualSessionArchive = #manualSessionArchive;
+
+// A ready-connection update must keep the same transport and shared SSE stream.
+final guardedSessionClientProvider =
+    Provider.family<OpencodeClient, ({String serverId, OpencodeClient source})>(
+      (ref, key) => guardSessionTransport(
+        key.source,
+        (id, directory) =>
+            guardAutomaticArchive(ref, key.serverId, id, directory),
+        observeMetadata: (value) => ref
+            .read(sessionTreeGuardProvider(key.serverId))
+            .observeMetadata(value),
+      ),
+    );
+
+final sessionTreeParentsProvider =
+    NotifierProvider.family<SessionTreeParents, Map<String, String>, String>(
+      SessionTreeParents.new,
+    );
+
+class SessionTreeParents extends Notifier<Map<String, String>> {
+  SessionTreeParents(this.serverId);
+  final String serverId;
+  @override
+  Map<String, String> build() => const {};
+  void publish(Map<String, dynamic> parents) => state = Map.unmodifiable(
+    parents.map((key, value) => MapEntry(key, value as String)),
+  );
+}
+
+String relationId(String backend, String id) =>
+    id.startsWith('$backend:') ? id : '$backend:$id';
+Map<String, dynamic> relationRef(String key) {
+  final split = key.indexOf(':');
+  return {'backend': key.substring(0, split), 'id': key.substring(split + 1)};
+}
+
+String laneRelationId(Lane lane) => relationId(lane.backend.name, lane.id);
+
+final sessionTreeGuardProvider = Provider.family<SessionTreeGuard, String>((
+  ref,
+  serverId,
+) {
+  final store = ref.read(secureStoreProvider);
+  return SessionTreeGuard(
+    read: () => store.read('ui.session-tree.v1.$serverId'),
+    write: (value) => store.write('ui.session-tree.v1.$serverId', value),
+    now: ref.read(staleLaneClockProvider),
+    onParents: (parents) {
+      if (ref.mounted) {
+        ref
+            .read(sessionTreeParentsProvider(serverId).notifier)
+            .publish(parents);
+      }
+    },
+    protections: () {
+      final preferences = ref.read(sessionPreferencesProvider).asData?.value;
+      final state = ref.read(lanesControllerProvider(serverId));
+      final selected = ref.read(selectedSessionProvider);
+      final outbox = ref.read(outboxControllerProvider(serverId));
+      final at = ref.read(staleLaneClockProvider)();
+      final uri = ref.read(routerProvider.exists)
+          ? ref
+                .read(routerProvider)
+                .routeInformationProvider
+                .value
+                .uri
+                .pathSegments
+          : const <String>[];
+      final routeId =
+          uri.length == 4 &&
+              ((uri[0] == 'chat' && uri[2] == serverId) ||
+                  (uri[0] == 'servers' && uri[1] == serverId))
+          ? uri[3]
+          : null;
+      return [
+        for (final lane in state.lanes.values)
+          {
+            'session': relationRef(laneRelationId(lane)),
+            'pinned':
+                preferences?.flags((
+                  serverId: serverId,
+                  sessionId: lane.key,
+                )).pinned ==
+                true,
+            'until':
+                (preferences == null ||
+                    !outbox.loaded ||
+                    outbox.storageError != null ||
+                    outbox.items.any((row) => row.sessionId == lane.id) ||
+                    (selected?.serverId == serverId &&
+                        selected?.sessionId == lane.id) ||
+                    routeId == lane.id)
+                ? at.add(const Duration(minutes: 5)).millisecondsSinceEpoch /
+                      1000
+                : null,
+          },
+      ];
+    },
+  );
+});
+
+/// The server forest is authoritative across CLIs. The persisted native cache
+/// also protects a standalone OpenCode connection and records confirmed deletes.
+class SessionTreeGuard {
+  SessionTreeGuard({
+    required this.read,
+    required this.write,
+    required this.now,
+    this.protections,
+    this.onParents,
+  });
+  final Future<String?> Function() read;
+  final Future<void> Function(String) write;
+  final DateTime Function() now;
+  final List<Map<String, dynamic>> Function()? protections;
+  final void Function(Map<String, dynamic>)? onParents;
+  Future<void> syncProtections(OpencodeClient shared) async {
+    final bridge = shared is MultiAgentClient
+        ? shared.bridge
+        : shared is BridgeSessionClient
+        ? shared.bridge
+        : null;
+    if (bridge == null) return;
+    await bridge.request(
+      'POST',
+      '/session-links/protect',
+      body: {'protections': protections?.call() ?? []},
+    );
+  }
+
+  Future<void> _tail = Future.value();
+
+  Future<void> observeMetadata(Object? response) {
+    final operation = _tail.then((_) async {
+      final raw = await read();
+      final cache = raw == null
+          ? <String, dynamic>{}
+          : jsonObject(jsonDecode(raw));
+      final parents = {...jsonObject(cache['parents'])};
+      final directories = {...jsonObject(cache['directories'])};
+      final data = response is Map && response.containsKey('data')
+          ? response['data']
+          : response;
+      for (final value in data is List ? data : [data]) {
+        final row = jsonObject(value);
+        final id = jsonString(row['id']);
+        if (id == null) continue;
+        final key = 'opencode:$id';
+        final session = OpencodeSession.fromJson(row);
+        directories[key] = session.directory;
+        final parent = jsonObject(jsonObject(row['metadata'])['rcParent']);
+        final opener = parent['backend'] is String && parent['id'] is String
+            ? relationId(parent['backend'], parent['id'])
+            : session.parentId == null
+            ? null
+            : 'opencode:${session.parentId}';
+        if (opener != null) {
+          if (parents[key] != null && parents[key] != opener) {
+            throw StateError('Người mở phiên đã thay đổi.');
+          }
+          parents[key] = opener;
+        }
+      }
+      onParents?.call(parents);
+      await write(
+        jsonEncode({...cache, 'parents': parents, 'directories': directories}),
+      );
+    });
+    _tail = operation.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return operation;
+  }
+
+  Future<bool> allows(
+    OpencodeClient shared,
+    Lane lane, {
+    LaneState? local,
+    String? takeover,
+  }) {
+    final operation = _tail.then((_) => _allows(shared, lane, local, takeover));
+    _tail = operation.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return operation;
+  }
+
+  Future<bool> _allows(
+    OpencodeClient shared,
+    Lane lane,
+    LaneState? local,
+    String? takeover,
+  ) async {
+    final bridge = shared is MultiAgentClient
+        ? shared.bridge
+        : shared is BridgeSessionClient
+        ? shared.bridge
+        : null;
+    final transport = shared is MultiAgentClient ? shared.opencode : shared;
+    // Reads performed while holding this guard's serialization slot cannot
+    // enqueue another metadata observation behind themselves.
+    final native = transport is _GuardedRequests
+        ? transport.delegate
+        : transport;
+    final root = laneRelationId(lane);
+    final raw = await read();
+    final cache = raw == null
+        ? <String, dynamic>{}
+        : jsonDecode(raw) as Map<String, dynamic>;
+    final parents = Map<String, dynamic>.from(jsonObject(cache['parents']));
+    final directories = Map<String, dynamic>.from(
+      jsonObject(cache['directories']),
+    );
+    final releases = Map<String, dynamic>.from(jsonObject(cache['releases']));
+    final edges = <Map<String, dynamic>>[];
+    final states = <Map<String, dynamic>>[];
+    final closed = <String, bool>{};
+    final seen = <String>{};
+
+    void edge(String parent, String child) {
+      if (parents[child] != null && parents[child] != parent) {
+        throw StateError('Người mở phiên đã thay đổi.');
+      }
+      var ancestor = parent;
+      final visited = {child};
+      while (visited.add(ancestor)) {
+        if (parents[ancestor] is! String) break;
+        ancestor = parents[ancestor] as String;
+      }
+      if (ancestor == child) throw StateError('Quan hệ phiên có chu trình.');
+      parents[child] = parent;
+      edges.add({'opener': relationRef(parent), 'opened': relationRef(child)});
+    }
+
+    if (bridge != null) {
+      final snapshot = jsonObject(
+        await bridge.request('GET', '/session-links'),
+      );
+      if (snapshot['degraded'] != false || snapshot['edges'] is! List) {
+        return false;
+      }
+      for (final value in snapshot['edges'] as List) {
+        final row = jsonObject(value);
+        final parent = jsonObject(row['opener']);
+        final child = jsonObject(row['opened']);
+        edge(
+          relationId(parent['backend'] as String, parent['id'] as String),
+          relationId(child['backend'] as String, child['id'] as String),
+        );
+      }
+    }
+    for (final entry
+        in local?.sessionParents.entries ??
+            const <MapEntry<String, String>>[]) {
+      edge('opencode:${entry.value}', 'opencode:${entry.key}');
+    }
+    for (final child in local?.lanes.values ?? const <Lane>[]) {
+      final parent = child.parentSessionId;
+      if (parent != null) {
+        edge(
+          parent.startsWith('opencode:') ||
+                  parent.startsWith('claude:') ||
+                  parent.startsWith('antigravity:')
+              ? parent
+              : relationId(child.backend.name, parent),
+          laneRelationId(child),
+        );
+      }
+    }
+    final protectionRows =
+        protections?.call() ?? const <Map<String, dynamic>>[];
+
+    Future<void> visit(String key) async {
+      if (!seen.add(key)) return;
+      if (seen.length > 256) throw StateError('Cây phiên vượt giới hạn.');
+      final reference = relationRef(key);
+      if (reference['backend'] != 'opencode') return;
+      if (native == null || native is BridgeSessionClient) {
+        throw StateError('Chưa đọc được trạng thái OpenCode.');
+      }
+      final id = reference['id'] as String;
+      final directory = directories[key] as String? ?? lane.directory;
+      Map<String, dynamic> info;
+      try {
+        final response = await native.request(
+          'GET',
+          '/session/${Uri.encodeComponent(id)}',
+          query: native.protocol == OpencodeProtocol.v1
+              ? {'directory': directory}
+              : const {},
+        );
+        info = jsonObject(
+          native.protocol == OpencodeProtocol.v1
+              ? response
+              : jsonObject(response)['data'],
+        );
+        if (info['id'] != id) throw const FormatException('Missing session');
+      } on OpencodeHttpException catch (error) {
+        if (error.statusCode != 404 || !directories.containsKey(key)) rethrow;
+        closed[key] = true;
+        states.add({'session': reference, 'closed': true});
+        return;
+      }
+      final session = OpencodeSession.fromJson(info);
+      directories[key] = session.directory;
+      final parent = jsonObject(jsonObject(info['metadata'])['rcParent']);
+      if (parent['backend'] is String && parent['id'] is String) {
+        edge(relationId(parent['backend'], parent['id']), key);
+      } else if (session.parentId != null) {
+        edge('opencode:${session.parentId}', key);
+      }
+      closed[key] = session.archivedAt != null || info['archived'] == true;
+      if (closed[key] == true) {
+        final status = await native.sessionStatus(directory: session.directory);
+        final permissions = await native.pendingPermissions(
+          directory: session.directory,
+        );
+        final questions = await native.pendingQuestions(
+          directory: session.directory,
+        );
+        if (status[id]?.isBusy == true ||
+            [...permissions, ...questions].any((row) => row.sessionId == id)) {
+          closed[key] = false;
+        }
+      }
+      states.add({'session': reference, 'closed': closed[key]});
+      final cursors = <String>{};
+      String? cursor;
+      do {
+        final response = await native.request(
+          'GET',
+          native.protocol == OpencodeProtocol.v1
+              ? '/session/${Uri.encodeComponent(id)}/children'
+              : '/session',
+          query: native.protocol == OpencodeProtocol.v1
+              ? {'directory': session.directory}
+              : {'parentID': id, 'limit': '64', 'cursor': ?cursor},
+        );
+        final rows = native.protocol == OpencodeProtocol.v1
+            ? response
+            : jsonObject(response)['data'];
+        if (rows is! List) throw const FormatException('Missing children');
+        for (final row in rows) {
+          final child = OpencodeSession.fromJson(jsonObject(row));
+          if (child.id.isEmpty || child.parentId != id) {
+            throw const FormatException('Invalid child');
+          }
+          final childKey = 'opencode:${child.id}';
+          directories[childKey] = child.directory;
+          edge(key, childKey);
+        }
+        cursor = native.protocol == OpencodeProtocol.v1
+            ? null
+            : jsonString(jsonObject(jsonObject(response)['cursor'])['next']);
+        if (cursor != null && !cursors.add(cursor)) {
+          throw const FormatException('Repeated cursor');
+        }
+      } while (cursor != null);
+      for (final child
+          in parents.keys.where((child) => parents[child] == key).toList()) {
+        await visit(child);
+      }
+    }
+
+    await visit(root);
+    // Cross-CLI edges can lead back to a native grandchild.
+    final descendants = <String>{};
+    void collect(String key) {
+      for (final child in parents.keys.where(
+        (child) => parents[child] == key,
+      )) {
+        if (!descendants.add(child)) {
+          throw StateError('Cây phiên có chu trình.');
+        }
+        collect(child);
+      }
+    }
+
+    collect(root);
+    for (final child in descendants) {
+      await visit(child);
+    }
+    await write(
+      jsonEncode({
+        'parents': parents,
+        'directories': directories,
+        'releases': releases,
+      }),
+    );
+    onParents?.call(parents);
+    if (bridge != null) {
+      final result = jsonObject(
+        await bridge.request(
+          'POST',
+          '/session-links/check',
+          body: {
+            'session': relationRef(root),
+            'edges': [
+              for (final entry in parents.entries)
+                {
+                  'opener': relationRef(entry.value as String),
+                  'opened': relationRef(entry.key),
+                },
+            ],
+            'states': states,
+            'protections': protectionRows,
+            if (takeover != null) 'takeover': relationRef(takeover),
+          },
+        ),
+      );
+      final ready = result['readyAt'];
+      return result['blocked'] == false &&
+          (ready == null ||
+              ready is num && now().millisecondsSinceEpoch >= ready * 1000);
+    }
+    if (descendants.isEmpty) return true;
+    bool takenOver(String key) {
+      final visited = <String>{};
+      while (visited.add(key)) {
+        if (key == takeover && parents[key] == root) return true;
+        if (parents[key] is! String) break;
+        key = parents[key] as String;
+      }
+      return false;
+    }
+
+    final blocked = descendants.any(
+      (id) =>
+          !takenOver(id) &&
+          (closed[id] != true ||
+              protectionRows.any(
+                (row) =>
+                    row['session'] is Map &&
+                    relationId(
+                          row['session']['backend'],
+                          row['session']['id'],
+                        ) ==
+                        id &&
+                    (row['pinned'] == true ||
+                        row['until'] is num &&
+                            row['until'] * 1000 > now().millisecondsSinceEpoch),
+              )),
+    );
+    if (descendants.every(takenOver)) return true;
+    if (blocked) {
+      releases[root] = null;
+    } else {
+      releases[root] ??= now().millisecondsSinceEpoch;
+    }
+    await write(
+      jsonEncode({
+        'parents': parents,
+        'directories': directories,
+        'releases': releases,
+      }),
+    );
+    return !blocked &&
+        now().millisecondsSinceEpoch - (releases[root] as int) >= 300000;
+  }
+}
+
+/// Handoff uses the native transport directly. Keep the archive gate at that
+/// transport too; explicit UI archive uses a zone to bypass only this tree gate.
+OpencodeClient guardSessionTransport(
+  OpencodeClient native,
+  Future<void> Function(String, String) beforeArchive, {
+  Future<void> Function(Object?)? observeMetadata,
+}) {
+  if (native is BridgeSessionClient) return native;
+  if (native is MultiAgentClient) {
+    return MultiAgentClient(
+      opencode: native.opencode == null
+          ? null
+          : guardSessionTransport(
+              native.opencode!,
+              beforeArchive,
+              observeMetadata: observeMetadata,
+            ),
+      backends: native.backends,
+      bridge: native.bridge,
+      confirmExternalSend: native.confirmExternalSend,
+    );
+  }
+  return native.protocol == OpencodeProtocol.v2
+      ? _GuardedV2(native, beforeArchive, observeMetadata)
+      : _GuardedV1(native, beforeArchive, observeMetadata);
+}
+
+Future<void> _beforeArchive(
+  String method,
+  String path,
+  Map<String, dynamic>? body,
+  Map<String, String> query,
+  Future<void> Function(String, String) guard,
+) async {
+  if (Zone.current[manualSessionArchive] == true) return;
+  final parts = path.split('/');
+  if (method == 'PATCH' &&
+      parts.length == 3 &&
+      parts[1] == 'session' &&
+      (body?['archived'] == true ||
+          (jsonObject(body?['time'])['archived'] as num? ?? 0) > 0)) {
+    await guard(Uri.decodeComponent(parts[2]), query['directory'] ?? '');
+  }
+}
+
+mixin _GuardedRequests on OpencodeClient {
+  OpencodeClient get delegate;
+  Future<void> Function(String, String) get guard;
+  Future<void> Function(Object?)? get observe;
+  Future<void> _observe(Object? response) async {
+    try {
+      await observe?.call(response);
+    } catch (_) {
+      // An unavailable relationship cache must not hide a session snapshot.
+      // The archive gate reads/writes the same cache and still fails closed.
+    }
+  }
+
+  bool get _nativeSnapshots =>
+      delegate.runtimeType == OpencodeClient ||
+      delegate.runtimeType == OpencodeV1Client ||
+      delegate.runtimeType == OpencodeV2Client;
+
+  @override
+  bool get supportsImageInput => delegate.supportsImageInput;
+  @override
+  bool get supportsTodos => delegate.supportsTodos;
+  @override
+  bool get supportsProviderLogin => delegate.supportsProviderLogin;
+  @override
+  bool get supportsDefaultModelUpdate => delegate.supportsDefaultModelUpdate;
+  @override
+  String get eventPath => delegate.eventPath;
+  @override
+  Map<String, String> get requestHeaders => delegate.requestHeaders;
+  @override
+  void close() => delegate.close();
+  @override
+  void setDefaultSystemPrompt(Future<String?> Function() resolver) =>
+      delegate.setDefaultSystemPrompt(resolver);
+  @override
+  Future<String?> defaultSystemPrompt() => delegate.defaultSystemPrompt();
+  @override
+  Future<OpencodeHealth> health() => delegate.health();
+  @override
+  Future<ProviderCatalog> providerCatalog() => delegate.providerCatalog();
+  @override
+  Future<Map<String, List<ProviderAuthMethod>>> providerAuthMethods() =>
+      delegate.providerAuthMethods();
+  @override
+  Future<OAuthAuthorization> authorizeProvider({
+    required String providerId,
+    required int method,
+    Map<String, dynamic> inputs = const {},
+  }) => delegate.authorizeProvider(
+    providerId: providerId,
+    method: method,
+    inputs: inputs,
+  );
+  @override
+  Future<void> providerOAuthCallback({
+    required String providerId,
+    required int method,
+    String? code,
+    Duration? timeout,
+    Future<void>? cancelWhen,
+  }) => delegate.providerOAuthCallback(
+    providerId: providerId,
+    method: method,
+    code: code,
+    timeout: timeout,
+    cancelWhen: cancelWhen,
+  );
+  @override
+  Future<void> saveProviderApiKey(String providerId, String key) =>
+      delegate.saveProviderApiKey(providerId, key);
+  @override
+  Future<void> deleteProviderAuth(String providerId) =>
+      delegate.deleteProviderAuth(providerId);
+  @override
+  Future<Map<String, dynamic>> serverConfig({String? directory}) =>
+      delegate is OpencodeV2Client
+      ? (delegate as OpencodeV2Client).serverConfig(directory: directory)
+      : delegate.serverConfig();
+  @override
+  Future<void> setDefaultModel(String model) => delegate.setDefaultModel(model);
+  @override
+  Future<List<OpencodeProject>> projects() => delegate.projects();
+  @override
+  Future<List<OpencodeSession>> sessions(String directory) async {
+    if (_nativeSnapshots) return super.sessions(directory);
+    final rows = await delegate.sessions(directory);
+    await _observe(rows.map((row) => row.toJson()).toList());
+    return rows;
+  }
+
+  @override
+  Future<List<OpencodeSession>?> globalSessions() async {
+    if (_nativeSnapshots) return super.globalSessions();
+    final rows = await delegate.globalSessions();
+    if (rows != null) {
+      await _observe(rows.map((row) => row.toJson()).toList());
+    }
+    return rows;
+  }
+
+  @override
+  Future<OpencodeSession> createSession(
+    String directory, {
+    String? title,
+    bool askToolPermission = false,
+  }) => delegate.createSession(
+    directory,
+    title: title,
+    askToolPermission: askToolPermission,
+  );
+  @override
+  Future<void> deleteSession(String id, {required String directory}) =>
+      delegate.deleteSession(id, directory: directory);
+  @override
+  Future<OpencodeSession> updateSession(
+    String id, {
+    required String directory,
+    String? title,
+    DateTime? archivedAt,
+    bool restore = false,
+  }) async {
+    if (archivedAt != null &&
+        !restore &&
+        Zone.current[manualSessionArchive] != true) {
+      await guard(id, directory);
+    }
+    return delegate.updateSession(
+      id,
+      directory: directory,
+      title: title,
+      archivedAt: archivedAt,
+      restore: restore,
+    );
+  }
+
+  @override
+  Future<bool> supportsSessionArchive() => delegate.supportsSessionArchive();
+  @override
+  Future<Map<String, OpencodeSessionStatus>> sessionStatus({
+    String? directory,
+  }) => delegate.sessionStatus(directory: directory);
+  @override
+  Future<List<PendingRequest>> pendingPermissions({String? directory}) =>
+      delegate.pendingPermissions(directory: directory);
+  @override
+  Future<List<PendingRequest>> pendingQuestions({String? directory}) =>
+      delegate.pendingQuestions(directory: directory);
+  // Chat's history adapter recognizes the concrete native client. Keep its read
+  // budget and custom parsers while the archive decorator owns only mutations.
+  @override
+  Future<MessagePage> messagePage(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+    String? before,
+  }) => historyClient(
+    delegate,
+  ).messagePage(sessionId, directory: directory, limit: limit, before: before);
+  @override
+  Future<List<ChatMessage>> messages(
+    String sessionId, {
+    required String directory,
+    int? limit = 100,
+  }) =>
+      historyClient(delegate)
+          .messages(sessionId, directory: directory, limit: limit);
+  @override
+  Future<ChatMessage> message(
+    String sessionId,
+    String messageId, {
+    required String directory,
+  }) =>
+      historyClient(delegate)
+          .message(sessionId, messageId, directory: directory);
+  @override
+  Future<List<OpencodeTodo>> todos(
+    String sessionId, {
+    required String directory,
+  }) => delegate.todos(sessionId, directory: directory);
+  @override
+  Future<void> promptAsync(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+    List<ChatImageAttachment> attachments = const [],
+  }) => attachments.isNotEmpty
+      ? promptWithAttachments(
+          sessionId,
+          directory: directory,
+          text: text,
+          messageId: messageId,
+          model: model,
+          agent: agent,
+          system: system,
+          tools: tools,
+          noReply: noReply,
+          attachments: attachments,
+        )
+      : delegate.promptAsync(
+          sessionId,
+          directory: directory,
+          text: text,
+          messageId: messageId,
+          model: model,
+          agent: agent,
+          system: system,
+          tools: tools,
+          noReply: noReply,
+        );
+  @override
+  Future<void> promptWithAttachments(
+    String sessionId, {
+    required String directory,
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    String? agent,
+    String? system,
+    Map<String, bool>? tools,
+    bool noReply = false,
+    List<ChatImageAttachment> attachments = const [],
+  }) => delegate.promptWithAttachments(
+    sessionId,
+    directory: directory,
+    text: text,
+    messageId: messageId,
+    model: model,
+    agent: agent,
+    system: system,
+    tools: tools,
+    noReply: noReply,
+    attachments: attachments,
+  );
+  @override
+  Future<void> abort(String sessionId, {required String directory}) =>
+      delegate.abort(sessionId, directory: directory);
+  @override
+  Future<List<PermissionRequest>> permissionRequests({
+    required String directory,
+  }) => delegate.permissionRequests(directory: directory);
+  @override
+  Future<List<QuestionRequest>> questionRequests({required String directory}) =>
+      delegate.questionRequests(directory: directory);
+  @override
+  Future<void> replyPermission(
+    String requestId,
+    PermissionReply reply, {
+    required String directory,
+    String? message,
+  }) => delegate.replyPermission(
+    requestId,
+    reply,
+    directory: directory,
+    message: message,
+  );
+  @override
+  Future<void> replyQuestion(
+    String requestId,
+    List<List<String>> answers, {
+    required String directory,
+  }) => delegate.replyQuestion(requestId, answers, directory: directory);
+  @override
+  Future<void> rejectQuestion(String requestId, {required String directory}) =>
+      delegate.rejectQuestion(requestId, directory: directory);
+  @override
+  Future<ChatOptions> chatOptions({required String directory}) =>
+      delegate.chatOptions(directory: directory);
+  @override
+  Future<void> disposeProviders() => delegate.disposeProviders();
+  @override
+  Future<Map<String, Set<String>>> configuredProviders() =>
+      delegate.configuredProviders();
+  @override
+  Future<bool> hasProvider(
+    String providerKey, {
+    Set<String> modelIds = const {},
+  }) => delegate.hasProvider(providerKey, modelIds: modelIds);
+
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    await _beforeArchive(method, path, body, query, guard);
+    final result = await delegate.request(
+      method,
+      path,
+      query: query,
+      body: body,
+      requestTimeout: requestTimeout,
+      cancelWhen: cancelWhen,
+      onResponse: onResponse,
+    );
+    if (method == 'GET' &&
+        (path == '/session' ||
+            path == '/experimental/session' ||
+            RegExp(r'^/session/[^/]+(?:/children)?$').hasMatch(path))) {
+      await _observe(result);
+    }
+    return result;
+  }
+}
+
+class _GuardedV1 extends OpencodeClient with _GuardedRequests {
+  _GuardedV1(this.delegate, this.guard, this.observe)
+    : super(
+        baseUrl: delegate.baseUrl,
+        timeout: historyClient(delegate).timeout,
+      );
+  @override
+  final OpencodeClient delegate;
+  @override
+  final Future<void> Function(String, String) guard;
+  @override
+  final Future<void> Function(Object?)? observe;
+}
+
+class _GuardedV2 extends OpencodeV2Client with _GuardedRequests {
+  _GuardedV2(this.delegate, this.guard, this.observe)
+    : super(
+        baseUrl: delegate.baseUrl,
+        timeout: historyClient(delegate).timeout,
+        password: '',
+      );
+  @override
+  final OpencodeClient delegate;
+  @override
+  final Future<void> Function(String, String) guard;
+  @override
+  final Future<void> Function(Object?)? observe;
+}
+
+Future<void> guardAutomaticArchive(
+  Ref ref,
+  String serverId,
+  String id,
+  String directory,
+) async {
+  final client = ref.read(laneClientProvider(serverId));
+  final lane =
+      ref.read(lanesControllerProvider(serverId)).lanes[id] ??
+      Lane(
+        id: id,
+        title: '',
+        directory: directory,
+        projectId: '',
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(0),
+      );
+  if (client == null) {
+    throw StateError('Chưa xác minh được cây phiên.');
+  }
+  final link = ref
+      .read(handoffRepositoryProvider)
+      .asData
+      ?.value
+      .outgoing(serverId, id);
+  final allowed = await ref
+      .read(sessionTreeGuardProvider(serverId))
+      .allows(
+        client,
+        lane,
+        local: ref.read(lanesControllerProvider(serverId)),
+        takeover: link?.accepted == true ? 'opencode:${link!.newId}' : null,
+      );
+  if (!allowed) throw StateError('Phiên còn phiên con hoặc chưa im đủ 5 phút.');
+}

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/agents/project_label.dart';
+import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/bridge/bridge_session_client.dart';
 import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
@@ -264,6 +265,13 @@ void main() {
       ).copyWith(updatedAt: DateTime.now().subtract(const Duration(days: 4)));
       final controller = _CleanupLanes('mac', LaneState(lanes: {old.key: old}));
       final client = FakeLaneClient();
+      client.sessionLists[old.directory] = [
+        OpencodeSession(
+          id: old.id,
+          directory: old.directory,
+          updatedAt: old.updatedAt,
+        ),
+      ];
       final container = ProviderContainer(
         overrides: [
           secureStoreProvider.overrideWithValue(FakeSecureStore()),

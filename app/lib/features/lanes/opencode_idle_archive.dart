@@ -19,6 +19,7 @@ import 'lane_state.dart';
 import 'lanes_controller.dart';
 import 'session_preferences.dart';
 import 'stale_lane_monitor.dart';
+import 'session_tree_guard.dart';
 
 final opencodeIdleArchiveTimerProvider = Provider<StaleLaneTimerFactory>(
   (ref) =>
@@ -86,6 +87,13 @@ OpencodeIdleArchiver createOpencodeIdleArchiver(
     serverId: serverId,
     enabled: () => ref.mounted && enabled(),
     beforeCheck: observeViews,
+    canClose: (lane) async {
+      final client = ref.read(laneClientProvider(serverId));
+      return client != null &&
+          await ref
+              .read(sessionTreeGuardProvider(serverId))
+              .allows(client, lane, local: lanes());
+    },
     protected: (id) {
       if (opened.contains((serverId: serverId, sessionId: id))) return true;
       final outbox = ref.read(outboxControllerProvider(serverId));
@@ -156,6 +164,7 @@ class OpencodeIdleArchiver {
     required this.now,
     required this.timerFactory,
     this.beforeCheck,
+    this.canClose,
   });
 
   static const quietPeriod = Duration(minutes: 5);
@@ -173,6 +182,7 @@ class OpencodeIdleArchiver {
   final DateTime Function() now;
   final StaleLaneTimerFactory timerFactory;
   final void Function()? beforeCheck;
+  final Future<bool> Function(Lane)? canClose;
   final _interactions = <String, DateTime>{};
   final _attempted = <String, int>{};
   final _archiveSupport = <OpencodeClient, bool>{};
@@ -275,6 +285,31 @@ class OpencodeIdleArchiver {
           final supported = _archiveSupport[native] ??= await native
               .supportsSessionArchive();
           if (!supported) return;
+          final tree = await _readTree(
+            native,
+            lane,
+            () => _ready(generation, shared),
+          );
+          for (final child
+              in tree
+                  .skip(1)
+                  .toList()
+                  .reversed
+                  .where((row) => row.archivedAt == null)
+                  .take(batchSize)) {
+            await _archive(
+              native,
+              shared,
+              Lane(
+                id: child.id,
+                title: child.title,
+                directory: child.directory,
+                projectId: child.projectId,
+                updatedAt: child.updatedAt!,
+              ),
+              generation,
+            );
+          }
           await _archive(native, shared, lane, generation);
         } catch (_) {
           // Missing metadata/state/children means keep the session and retry on
@@ -294,6 +329,7 @@ class OpencodeIdleArchiver {
     Lane? beforeArchive,
   }) async {
     if (!_ready(generation, shared)) return false;
+    if (canClose != null && !await canClose!(lane)) return false;
     final tree = await _readTree(
       native,
       lane,
@@ -302,6 +338,7 @@ class OpencodeIdleArchiver {
     if (!_ready(generation, shared)) return false;
     if (beforeArchive == null && tree.first.archivedAt != null) return false;
     final ids = tree.map((row) => row.id).toSet();
+    if (tree.skip(1).any((row) => row.archivedAt == null)) return false;
     if (!_treeEligible(tree, lane, beforeArchive: beforeArchive)) return false;
     if (shared is MultiAgentClient && shared.bridge.processSignals) {
       for (final row in tree) {
@@ -389,13 +426,13 @@ class OpencodeIdleArchiver {
             beforeArchive != null && row.id == lane.id
                 ? beforeArchive.updatedAt
                 : row.updatedAt,
+            if (row.id != lane.id) row.archivedAt,
           ])) {
         return false;
       }
     }
-    final latest = lanes().lanes[lane.id];
-    return latest != null &&
-        _localEligible(latest, beforeArchive: beforeArchive) &&
+    final latest = lanes().lanes[lane.id] ?? lane;
+    return _localEligible(latest, beforeArchive: beforeArchive) &&
         ![
           ...lanes().permissions.values,
           ...lanes().questions.values,
@@ -412,7 +449,7 @@ class OpencodeIdleArchiver {
     // Repeat all remote and local checks immediately before PATCH, including
     // newly spawned descendants, restored/viewed timestamps and queued prompts.
     if (!await _safe(native, shared, lane, generation)) return;
-    final beforeArchive = lanes().lanes[lane.id]!;
+    final beforeArchive = lanes().lanes[lane.id] ?? lane;
     OpencodeSession archived;
     try {
       archived = await native.updateSession(
@@ -446,7 +483,8 @@ class OpencodeIdleArchiver {
     }
     if (!safe) {
       await _restore(native, shared, lane, generation);
-    } else if (_ready(generation, shared)) {
+    } else if (_ready(generation, shared) &&
+        lanes().lanes.containsKey(lane.id)) {
       await onArchived(archived);
     }
   }
@@ -483,7 +521,7 @@ class OpencodeIdleArchiver {
           ? _object(rootResponse)
           : _object(_object(rootResponse)['data']),
     );
-    if (root.id != lane.id || root.parentId != null) {
+    if (root.id != lane.id) {
       throw const FormatException('Invalid root session');
     }
     final tree = [root];

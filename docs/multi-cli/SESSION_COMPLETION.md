@@ -56,7 +56,7 @@ tiếp tục chỉ khôi phục bằng hành động Khôi phục/gửi tin củ
 đa bốn phiên, luân phiên ứng viên và không chạy chồng các lượt kiểm tra. Ngắt kết
 nối hoặc huỷ controller dừng timer và vô hiệu hoá các kiểm tra đang chờ.
 
-Chỉ lưu trữ khi mốc mới nhất của hoạt động phiên và mọi agent con cháu, lần xem/
+Chỉ lưu trữ khi mọi phiên đã mở đều **đã lưu trữ/đóng**, rồi mốc mới nhất của hoạt động phiên và mọi agent con cháu, lần xem/
 tương tác, lần khôi phục thủ công đã cách hiện tại **ít nhất 5 phút**. Lần xem
 được ghi lúc mở, mỗi lượt quét khi còn xem và lúc rời phiên ở cả điện thoại và
 iPad. `lastInteractedAt` và
@@ -74,8 +74,108 @@ Ngay trước PATCH, đọc lại metadata và trạng thái cùng các bảo v�
 v1 dùng `time.archived`, v2 dùng `archived:true` qua client hiện có; server không
 hỗ trợ archive được bỏ qua. Sau PATCH kiểm tra lại và khôi phục nếu có hoạt động
 mới hoặc không xác minh được. Native API vẫn có khoảng đua nhỏ vì không hỗ trợ
-compare-and-set. Bộ dọn không xoá hay abort phiên, không thay đổi luồng hoàn tất
-069 hoặc cơ chế dọn Claude/Antigravity trên bridge.
+compare-and-set. Bộ dọn không xoá hay abort phiên. Chính sách cây chung bên dưới
+bổ sung cùng cổng bảo vệ cho hoàn tất 069 và bộ dọn Claude/Antigravity trên bridge.
+
+## Cây chung và đóng từ lá lên gốc (086, 2026-12-07)
+
+Không backend nào mặc định là cha. Một cạnh có dạng:
+
+```json
+{"opener":{"backend":"opencode","id":"ses_parent"},"opened":{"backend":"claude","id":"account:uuid"}}
+```
+
+Sổ chung nằm ở `~/.local/state/remote-cli/links/relations.sqlite3`. Kho này dùng
+SQLite transaction để nhiều wrapper và bridge có thể ghi đồng thời. Mỗi phiên
+được mở chỉ có một người mở, không đổi cạnh khi resume; cạnh tự trỏ, chu trình
+hoặc thông tin người mở mâu thuẫn bị từ chối. ID Claude có scope tài khoản;
+ID Antigravity giữ ID bridge/native, không trộn ID giữa các backend.
+
+Mọi nhánh tự động đều qua cổng cây: quét im lặng bridge, hết hạn runtime, hoàn
+tất bridge/app, OpenCode 085, dọn hàng loạt và PATCH lưu trữ nguồn bàn giao.
+Transport OpenCode được bọc ngay khi tạo client, nên bàn giao dùng native client
+cũng phải kiểm tra cây. Bàn giao chỉ được bỏ qua đúng phiên con trực tiếp đã
+nhận tiếp quản; các nhánh anh em khác vẫn phải đóng. Thao tác lưu trữ đơn lẻ
+của người dùng bỏ qua cổng cây, giữ các kiểm tra an toàn của chính phiên đó.
+
+Phiên con idle, đã có câu trả lời cuối, retry hoặc đã dừng process **vẫn chưa
+được coi là đóng** nếu chưa lưu trữ. Phiên lá theo chính sách hoàn tất/im lặng
+hiện có; phiên có con chỉ được tự đóng sau khi toàn bộ hậu duệ đã đóng và qua
+ít nhất 5 phút từ lúc con cuối đóng. Bộ dọn OpenCode có thể lưu trữ native agent
+con vốn ẩn khỏi danh sách, đi từ dưới lên. Không dùng `parentID` cho worker thông
+thường vì app dùng trường đó để ẩn native agent con.
+
+Kho lưu cả mốc đóng, thời điểm nhả cây, quan hệ, PID lease và bảo vệ ghim/hiện
+diện. Khởi động lại bridge/app không bỏ quan hệ hoặc rút ngắn 5 phút. Một con
+được mở lại làm mất mốc nhả cũ. HTTP 404 đã xác minh của phiên từng thấy hoặc
+native artifact đã bị xoá được tính là đóng; lỗi quyền, lỗi transport hoặc không
+biết trạng thái giữ tổ tiên. Ghim được lưu bền; app gửi hiện diện/hàng đợi mỗi
+phút và khi đổi lựa chọn, lease hiện diện giữ 5 phút. Việc này cũng ngăn bridge
+tự hoàn tất con đang được giữ trong app rồi làm tổ tiên biến mất.
+
+### Bằng chứng quan hệ và đường ghi
+
+- `rc_bridge.py --track-cli <claude|opencode|agy> -- ...` là wrapper dùng chung,
+  không có quy tắc riêng theo cặp backend. Bridge đặt PATH chỉ cho process nó
+  mở để các lệnh CLI trực tiếp và `nohup` đi qua wrapper. Không sửa shell/profile
+  thật. `scripts/lib.sh` dùng cùng wrapper khi giao task; PID của script ngoài
+  cùng giữ lease qua cả bước verify sau khi CLI đã thoát.
+- Wrapper ghi file JSON atomic mode 0600 ngay khi mở việc, trước cả khi có ID
+  con. Claude mới dùng `--session-id` UUID thật; OpenCode lấy `sessionID` từ
+  JSON CLI; Antigravity lấy ID từ output có cấu trúc. Chưa có ID chắc chắn thì
+  giữ opener bằng bản ghi launch chưa giải được, không đoán theo tên hay thời
+  gian. PID phải khớp thời điểm khởi động, tránh PID tái dùng. PID wrapper sống
+  vẫn giữ con ngay cả khi CLI đã trả result. Các file được nhập lại sau restart.
+- OpenCode worker còn được PATCH `metadata.rcParent` khi có `--attach`; metadata
+  không thay thế sổ chung. App ghi nhận `metadata.rcParent` ngay từ snapshot
+  native, đọc `parentSessionId` và native `parentID`, rồi đồng bộ về sổ chung.
+  Bản cache app chỉ lưu ID, directory và mốc nhả, không lưu transcript.
+- `scripts/session-links-plugin.js` là mẫu hook `shell.env`: ghi đè
+  `RC_OWNER_BACKEND=opencode`, `RC_OPENER=opencode:<sessionID>`, xoá biến Claude
+  kế thừa. PATH wrapper lấy từ `RC_LINK_BIN`, kho lấy từ `RC_LINK_STATE`. Claude
+  dùng `CLAUDE_CODE_SESSION_ID` của chính nó trong môi trường Claude; wrapper
+  mới đặt lại backend chủ, tránh dùng nhầm opener của ông/bà.
+- Cây process chỉ là dự phòng với ID CLI/registry đã xác minh. Không dùng phép
+  ghép cwd/thời gian của bộ nhận diện live cũ để tạo cạnh. Native Claude subagent
+  dùng đường dẫn UUID/subagents/agent-ID do CLI ghi, lưu quan hệ bền và đọc cửa
+  sổ metadata cuối để biết agent đã đóng. Native OpenCode dùng `parentID` từ API.
+
+API bridge có `GET /session-links` (snapshot cạnh), `POST /session-links/check`
+(nhập cạnh/trạng thái đã xác thực và kiểm tra cả cây),
+`POST /session-links/protect` (ghim/hiện diện). Không đọc được API này từ bridge
+cũ thì app giữ ứng viên tự lưu trữ; người dùng vẫn lưu trữ thủ công được.
+
+### Khảo sát thật và giới hạn nhận diện
+
+Thử trong worktree, HOME/XDG tạm và listener cổng riêng bằng
+`python3 bridge/tests/session_links_probe.py`; không khởi động lại/cấu hình
+server 4096, bridge 4097 hoặc shell thật:
+
+- OpenCode 1.19.6: POST, PATCH và GET giữ `metadata.rcParent` (đã chạy thật).
+  Binary cài trên máy không phục vụ `/api/session` v2; v2 được kiểm tra bằng
+  fixture/transport test, **chưa xác nhận PATCH metadata trên server v2 thật**.
+- Hook `shell.env` qua Bash tool đã được người điều phối xác nhận trên server
+  riêng trong đặc tả task. Trong lần thực thi này, plugin `.mjs` không tự nạp;
+  thử plugin `.js`/plugin cấu hình bằng file URI trong HOME sạch bị timeout ở
+  khởi tạo session. Vì vậy **chưa xác nhận lại nạp plugin trên môi trường này**.
+  `/session/.../shell` cũng không đủ làm bằng chứng cho đường Bash tool.
+- Không cài mẫu plugin vào server chung đang chạy theo ràng buộc task. Các lệnh
+  mới qua bridge/wrapper có ghi cạnh; **lệnh chạy trên server OpenCode chung
+  chưa nạp hook, CLI gọi bằng đường dẫn tuyệt đối bỏ qua wrapper, terminal ngoài
+  bridge không có env/hook, hoặc process đã thoát trước lần quan sát và không
+  có metadata thì không bảo đảm nhận ra người mở**. Không tự dựng cạnh giả.
+- Native Claude agent có artifact/quan hệ gốc được nhận diện; phiên bản CLI
+  không ghi artifact hoặc agent lồng phẳng không công bố ID người mở riêng
+  không cung cấp đủ bằng chứng để tái dựng đầy đủ từng tầng. Native Antigravity
+  chưa có bằng chứng parent metadata/hook tương đương. `agy -p` thật vẫn chưa
+  kiểm chứng do eligibility theo khảo sát người điều phối; wrapper sẽ giữ launch
+  chưa giải được nếu CLI không xuất ID. Không coi đây là đã hỗ trợ mọi cách mở.
+
+`test_session_links.py` kiểm tra cây trộn backend ba tầng, cùng CLI, nhiều con,
+đúng thứ tự, 4:59/5:00, restart, PID tái dùng, launch qua **nohup thật** (PPID=1),
+native Claude agent, API có xác thực, dọn hàng loạt/hoàn tất và manual bypass.
+`session_tree_guard_test.dart` kiểm tra v1/v2, metadata worker không dùng
+`parentID`, resume, mất trạng thái, con xoá, cây trộn CLI và cổng archive bàn giao.
 
 ## Phần chạy trên server và giới hạn tín hiệu
 
