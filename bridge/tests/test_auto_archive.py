@@ -112,12 +112,12 @@ class AutoArchiveTest(unittest.TestCase):
             self.bridge.runtimes.clear()
             self.bridge.pending.clear()
 
-    def test_manual_restore_hold_survives_restart_until_new_activity_then_quiet(self):
+    def test_manual_restore_restarts_idle_window_across_restart(self):
         sid, path = self.transcript()
         self.scan()
         self.bridge.archive(sid, {"archived": False})
         restored = self.flag(sid)["restoredAt"]
-        self.clock += 1000
+        self.clock += 299
         self.scan()
         self.assertFalse(self.flag(sid)["archived"])
         self.bridge.close()
@@ -125,6 +125,11 @@ class AutoArchiveTest(unittest.TestCase):
         self.scan()
         self.assertEqual(self.flag(sid)["restoredAt"], restored)
         self.assertFalse(self.flag(sid)["archived"])
+        self.clock += 1
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+        self.bridge.archive(sid, {"archived": False})
+        self.clock += 200
         os.utime(path, (self.clock, self.clock))
         self.scan()
         self.assertFalse(self.flag(sid)["archived"])
