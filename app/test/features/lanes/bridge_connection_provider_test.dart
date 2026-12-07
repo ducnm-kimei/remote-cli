@@ -140,6 +140,10 @@ void main() {
       isTrue,
     );
     expect(updated.connection, same(initial.connection));
+    expect(
+      updated.clients[AgentBackendId.claude],
+      same(initial.clients[AgentBackendId.claude]),
+    );
     expect(opens, 1);
     expect(tunnel.closed, isFalse);
     expect(manager.disconnectCalls, isEmpty);

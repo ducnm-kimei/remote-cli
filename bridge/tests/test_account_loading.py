@@ -160,6 +160,33 @@ class AccountLoadingTest(unittest.TestCase):
             self.assertEqual(status.call_count, 2)
         self.assertNotIn("private fixture output", (self.state / "bridge.log").read_text())
 
+    def test_refresh_delivers_slow_auth_completed_between_http_requests(self):
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def held(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Slow auth was not released")
+            finished.set()
+            return {"loggedIn": True}
+
+        with mock.patch.object(rc.BackendCredentials, "status", side_effect=held) as status, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(self.request, "GET", "/accounts?refresh=1")
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertIsNone(first.result(timeout=2)[1][0]["loggedIn"])
+            finally:
+                release.set()
+            self.assertTrue(finished.wait(2))
+            # Wait for the future itself, not a non-refresh read which consumes
+            # the result and misses the app's actual retry path.
+            self.bridge.account_probes.entries[self.bridge.default_account]["future"].result(timeout=2)
+            code, rows = self.request("GET", "/accounts?refresh=1")
+            self.assertEqual(code, 200)
+            self.assertIs(rows[0]["loggedIn"], True)
+            self.assertEqual(status.call_count, 1)
+
     def test_account_change_discards_an_inflight_auth_result(self):
         entered, release = threading.Event(), threading.Event()
 

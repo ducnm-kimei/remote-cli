@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import copy
 import calendar
 from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
@@ -1071,6 +1072,7 @@ class DiscoveryProbes:
         if future is not None and future.done():
             if not future.cancelled() and entry["revision"] == entry["runningRevision"]:
                 entry["value"], entry["at"] = future.result(), time.monotonic()
+                entry["undelivered"] = True
             entry["future"] = None
 
     def start(self, key, signature, probe, refresh=False, force=False):
@@ -1078,20 +1080,26 @@ class DiscoveryProbes:
             if self.closed.is_set():
                 return False
             entry = self.entries.setdefault(key, {"revision": 0, "signature": signature,
-                "value": None, "at": 0, "started": 0, "future": None})
+                "value": None, "at": 0, "started": 0, "deliveredAt": 0, "undelivered": False, "future": None})
             if entry["signature"] != signature:
-                entry.update(signature=signature, value=None, at=0, started=0, revision=entry["revision"] + 1)
+                entry.update(signature=signature, value=None, at=0, started=0, deliveredAt=0,
+                             undelivered=False, revision=entry["revision"] + 1)
             self.finish(entry)
             age = time.monotonic() - entry["at"]
+            # Deliver a valid auth result which outlived the HTTP request before
+            # refresh may replace it. Passive health reads do not consume it.
+            if (not force and entry["undelivered"] and entry["value"] is not None and age < 30
+                    and type(entry["value"].get("loggedIn")) is bool):
+                return False
             # A burst of refreshes shares even a fast completed probe. Explicit
             # account changes invalidate immediately, including this short window.
             unknown = entry["value"] is not None and (entry["value"].get("probeError") or
                        "loggedIn" in entry["value"] and entry["value"]["loggedIn"] is None)
             due = entry["value"] is None or age >= 30 or refresh and (force or unknown or
-                  time.monotonic() - entry["started"] >= 0.25)
+                  time.monotonic() - max(entry["at"], entry["deliveredAt"]) >= 0.25)
             if entry["future"] is not None or not due:
                 return False
-            entry.update(value=None, runningRevision=entry["revision"], started=time.monotonic())
+            entry.update(value=None, undelivered=False, runningRevision=entry["revision"], started=time.monotonic())
             def run():
                 try:
                     return probe()
@@ -1101,7 +1109,7 @@ class DiscoveryProbes:
             entry["future"] = self.pool.submit(run)
             return True
 
-    def read(self, key, signature, deadline=0):
+    def read(self, key, signature, deadline=0, consume=True):
         with self.lock:
             entry = self.entries.get(key)
             future = entry.get("future") if entry else None
@@ -1115,12 +1123,15 @@ class DiscoveryProbes:
             if entry is None or entry["signature"] != signature:
                 return None
             self.finish(entry)
+            if consume and entry["value"] is not None and entry["undelivered"]:
+                entry.update(undelivered=False, deliveredAt=time.monotonic())
             return dict(entry["value"]) if entry["value"] is not None else None
 
     def invalidate(self):
         with self.lock:
             for entry in self.entries.values():
-                entry.update(value=None, at=0, started=0, revision=entry["revision"] + 1)
+                entry.update(value=None, at=0, started=0, deliveredAt=0,
+                             undelivered=False, revision=entry["revision"] + 1)
 
     def close(self):
         with self.lock:
@@ -2803,6 +2814,8 @@ class AntigravityAdapter:
         self.auth_at, self.auth_signature = None, None
         self.auth_lock = threading.Lock()
         self.profile_lock = threading.Lock()
+        self.profile_state_lock = threading.RLock()
+        self.initialize_revision = 0
         self.native = []
         self.status_at, self.status_rows = None, {}
         self.status_modified = {}
@@ -2818,13 +2831,16 @@ class AntigravityAdapter:
     def record_initialize(self, initialized):
         caps = initialized.get("agentCapabilities", {})
         prompt = caps.get("promptCapabilities", {}) if isinstance(caps, dict) else {}
-        self.prompt_capabilities = {key: prompt[key] for key in ("image", "audio", "embeddedContext")
-                                    if isinstance(prompt, dict) and isinstance(prompt.get(key), bool)}
-        self.capabilities["imageInput"] = self.prompt_capabilities.get("image") is True
-        if self.capabilities["imageInput"]:
-            self.capabilities.pop("imageInputReason", None)
-        else:
-            self.capabilities["imageInputReason"] = "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."
+        with self.profile_state_lock:
+            self.prompt_capabilities = {key: prompt[key] for key in ("image", "audio", "embeddedContext")
+                                        if isinstance(prompt, dict) and isinstance(prompt.get(key), bool)}
+            capabilities = dict(self.capabilities, imageInput=self.prompt_capabilities.get("image") is True)
+            if capabilities["imageInput"]:
+                capabilities.pop("imageInputReason", None)
+            else:
+                capabilities["imageInputReason"] = "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."
+            self.capabilities = capabilities
+            self.initialize_revision += 1
         self.bridge.info_cache = None
 
     @property
@@ -2857,7 +2873,26 @@ class AntigravityAdapter:
         if not self.profile_lock.acquire(blocking=False):
             return
         try:
-            self._profile()
+            with self.profile_state_lock:
+                revision = self.initialize_revision
+                candidate = copy.copy(self)
+                candidate.capabilities = dict(self.capabilities)
+                candidate.prompt_capabilities = dict(self.prompt_capabilities)
+                candidate.profile_state_lock = threading.RLock()
+            # ACP initialize records into the candidate too. Readers/live sends
+            # keep the previous verified snapshot throughout version/help/ACP.
+            candidate._profile()
+            with self.profile_state_lock:
+                if revision != self.initialize_revision:
+                    # A newer live initialize must win over this older discovery.
+                    candidate.prompt_capabilities = dict(self.prompt_capabilities)
+                    for key in ("imageInput", "imageInputReason"):
+                        candidate.capabilities.pop(key, None)
+                        if key in self.capabilities:
+                            candidate.capabilities[key] = self.capabilities[key]
+                self.__dict__.update(binary=candidate.binary, version=candidate.version,
+                    acp=candidate.acp, settings=candidate.settings, capabilities=candidate.capabilities,
+                    prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic())
         finally:
             self.profile_lock.release()
 
@@ -3008,14 +3043,15 @@ class AntigravityAdapter:
         self.profile()
         if check_auth:
             self.login_status()
-        result = {"id": "antigravity", "installed": self.binary is not None,
-                  "capabilities": dict(self.capabilities), "promptCapabilities": dict(self.prompt_capabilities),
-                  "usageLimit": {"supported": False, "reason": "Chưa hỗ trợ: chưa có mẫu quota/limit Antigravity thật."},
-                  "handoffSummary": {"supported": False, "reason": "Chưa xác minh chế độ ACP không công cụ và xoá phiên tạm."}}
-        if self.binary:
-            result["binary"] = self.binary
-        if self.version:
-            result["version"] = self.version
+        with self.profile_state_lock:
+            result = {"id": "antigravity", "installed": self.binary is not None,
+                      "capabilities": dict(self.capabilities), "promptCapabilities": dict(self.prompt_capabilities),
+                      "usageLimit": {"supported": False, "reason": "Chưa hỗ trợ: chưa có mẫu quota/limit Antigravity thật."},
+                      "handoffSummary": {"supported": False, "reason": "Chưa xác minh chế độ ACP không công cụ và xoá phiên tạm."}}
+            if self.binary:
+                result["binary"] = self.binary
+            if self.version:
+                result["version"] = self.version
         if self.logged_in is not None:
             result["loggedIn"] = self.logged_in
         return result
@@ -4665,7 +4701,7 @@ class Bridge:
                     credentials.status("claude", binary, self.account_environment(aid)), refresh)
         statuses = {}
         for aid, signature in signatures.items():
-            value = self.account_probes.read(aid, signature, deadline if check_auth else 0)
+            value = self.account_probes.read(aid, signature, deadline if check_auth else 0, consume=check_auth)
             if signature != (binary, self.account_credentials(aid).signature("claude")):
                 value = None
             if value is None:
@@ -4713,7 +4749,7 @@ class Bridge:
         discovery = self.account_probes.read("profile", profile_signature, deadline)
         agy_discovery = self.backend_probes.read("profile", None, deadline)
         profile, agy_profile = discovery or {}, agy_discovery or {}
-        agy_auth = self.backend_probes.read("auth", agy_signature, deadline) or {}
+        agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
         with self.lock:
             self.check_open()
             self.binary = profile.get("binary", self.binary)
@@ -4739,7 +4775,9 @@ class Bridge:
                 "id": "antigravity", "installed": self.agy.binary is not None,
                 "capabilities": dict(self.agy.capabilities)}
             agy.pop("loggedIn", None)
-            agy["capabilities"] = dict(self.agy.capabilities)
+            with self.agy.profile_state_lock:
+                agy["capabilities"] = dict(self.agy.capabilities)
+                agy["promptCapabilities"] = dict(self.agy.prompt_capabilities)
             agy["discoveryPending"] = agy_discovery is None
             if type(agy_auth.get("loggedIn")) is bool:
                 agy["loggedIn"] = agy_auth["loggedIn"]

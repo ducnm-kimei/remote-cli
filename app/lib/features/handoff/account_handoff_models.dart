@@ -109,8 +109,6 @@ List<HandoffTarget> handoffTargets({
                   : 'limit đến ${handoffTime(account.limit!.resetsAt!)}'
             : visited.contains('claude:${account.id}')
             ? 'Đã đi qua trong chuỗi bàn giao'
-            : account.busy
-            ? 'Tài khoản đang đăng xuất hoặc bận'
             : null,
       ),
   for (final target in otherBackends)

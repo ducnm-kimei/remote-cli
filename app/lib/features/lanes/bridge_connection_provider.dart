@@ -1,10 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 
 import '../../core/agents/agent_backend.dart';
 import '../../core/bridge/bootstrap.dart';
 import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/ssh/ssh_connector.dart';
 import '../../core/storage/secure_store.dart';
@@ -22,24 +24,92 @@ final openBridgeProvider =
     }, retry: (count, error) => null);
 
 class BridgeBackends {
-  BridgeBackends(this.connection, this.clients);
+  BridgeBackends(
+    this.connection,
+    this.clients, {
+    this.pendingBackends = const {},
+    this.discoveryTimedOut = false,
+  });
   final RcBridgeConnection connection;
   final Map<AgentBackendId, BridgeSessionClient> clients;
+  final Set<AgentBackendId> pendingBackends;
+  final bool discoveryTimedOut;
 }
 
 class BridgeInfoPolling {
   const BridgeInfoPolling({
     this.timeout = const Duration(seconds: 35),
     this.interval = const Duration(seconds: 2),
+    this.now,
   });
 
   final Duration timeout;
   final Duration interval;
+  final Duration Function()? now;
 }
 
 final bridgeInfoPollingProvider = Provider<BridgeInfoPolling>(
   (ref) => const BridgeInfoPolling(),
 );
+
+class _BridgeDiscovery {
+  _BridgeDiscovery(this.connection) : info = connection.info;
+  final RcBridgeConnection connection;
+  BridgeInfo info;
+  final clock = Stopwatch()..start();
+  final clients = <AgentBackendId, BridgeSessionClient>{};
+  final adapterInfo = <AgentBackendId, BridgeBackendInfo>{};
+  Future<BridgeInfo>? inFlight;
+  String? round;
+  Duration deadline = Duration.zero;
+  bool published = false;
+
+  Duration now(BridgeInfoPolling polling) =>
+      polling.now?.call() ?? clock.elapsed;
+  Duration remaining(BridgeInfoPolling polling) => deadline - now(polling);
+  void begin(
+    Set<AgentBackendId> needed,
+    Set<AgentBackendId> expected,
+    BridgeInfoPolling polling,
+  ) {
+    final key =
+        '${needed.map((id) => id.name).join(',')}/${expected.map((id) => id.name).join(',')}';
+    if (round == key) return;
+    round = key;
+    deadline = now(polling) + polling.timeout;
+  }
+
+  Future<void> refresh(Duration budget) async {
+    if (budget <= Duration.zero) return;
+    final request = inFlight ??= connection.client.info().whenComplete(
+      () => inFlight = null,
+    );
+    info = await request.timeout(budget);
+  }
+}
+
+// Metadata, budget and ready adapters live as long as the shared transport.
+// Rebuilding only the adapters never resets this round's deadline or snapshot.
+final _bridgeDiscoveryProvider = Provider.family<_BridgeDiscovery?, String>((
+  ref,
+  serverId,
+) {
+  final connection = ref.watch(bridgeTransportProvider(serverId)).asData?.value;
+  if (connection == null) return null;
+  final discovery = _BridgeDiscovery(connection);
+  ref.onDispose(discovery.clock.stop);
+  return discovery;
+});
+
+final retryBridgeDiscoveryProvider = Provider.family<void Function(), String>((
+  ref,
+  serverId,
+) {
+  return () {
+    ref.read(_bridgeDiscoveryProvider(serverId))?.round = null;
+    ref.invalidate(bridgeBackendsProvider(serverId));
+  };
+});
 
 // Adding a CLI refreshes adapters, but keeps the active tunnel and sessions.
 final bridgeTransportProvider =
@@ -92,68 +162,99 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   );
   if (!config.$1 || (!config.$2 && !config.$3 && !config.$4)) return null;
   final backends = ref.read(connectionManagerProvider)[serverId]?.backends;
+  final needed = {
+    if (config.$2) AgentBackendId.claude,
+    if (config.$3) AgentBackendId.antigravity,
+  };
   final expected = {
-    for (final id in [
-      if (config.$2) AgentBackendId.claude,
-      if (config.$3) AgentBackendId.antigravity,
-    ])
-      if (backends?[id]?.installed == true) id.name,
+    for (final id in needed)
+      if (backends?[id]?.installed == true) id,
   };
   final connection = await ref.watch(bridgeTransportProvider(serverId).future);
   if (connection == null || !ref.mounted) return null;
-  var info = connection.info;
+  final discovery = ref.watch(_bridgeDiscoveryProvider(serverId));
+  if (discovery == null) return null;
   final polling = ref.read(bridgeInfoPollingProvider);
-  if (info.backends.any((backend) => backend.discoveryPending)) {
+  discovery.begin(needed, expected, polling);
+  bool missingExpected() => expected.any(
+    (id) => !discovery.info.backends.any(
+      (backend) => backend.id == id.name && backend.installed,
+    ),
+  );
+  Set<AgentBackendId> pending() => {
+    for (final id in needed)
+      if (discovery.info.backends.any(
+            (backend) => backend.id == id.name && backend.discoveryPending,
+          ) ||
+          expected.contains(id) &&
+              !discovery.info.backends.any(
+                (backend) => backend.id == id.name && backend.installed,
+              ))
+        id,
+  };
+  // Publish the known ready CLI before waiting for another backend's pending
+  // discovery. Subsequent refreshes share both the deadline and request.
+  if (pending().isNotEmpty &&
+      (discovery.published || missingExpected()) &&
+      discovery.remaining(polling) > Duration.zero) {
     try {
-      info = await connection.client.info();
+      await discovery.refresh(discovery.remaining(polling));
     } catch (_) {
-      // Keep metadata already received through this healthy shared transport.
+      // An HTTP error also consumes this round's original budget.
     }
     if (!ref.mounted) return null;
   }
   // The daemon caches discovery for 30 seconds. Newly installed CLIs can be
   // absent from its first response; refresh without restarting the daemon.
-  final discovery = Stopwatch()..start();
   while (ref.mounted &&
-      discovery.elapsed < polling.timeout &&
-      expected.any(
-        (id) => !info.backends.any((item) => item.id == id && item.installed),
-      )) {
-    final remaining = polling.timeout - discovery.elapsed;
+      discovery.remaining(polling) > Duration.zero &&
+      missingExpected()) {
+    final remaining = discovery.remaining(polling);
     await Future<void>.delayed(
       polling.interval < remaining ? polling.interval : remaining,
     );
     if (!ref.mounted) return null;
-    final requestTimeout = polling.timeout - discovery.elapsed;
+    final requestTimeout = discovery.remaining(polling);
     if (requestTimeout <= Duration.zero) break;
     try {
-      info = await connection.client.info().timeout(requestTimeout);
+      await discovery.refresh(requestTimeout);
     } catch (_) {
       // Keep the latest successful discovery and retry until the deadline.
     }
   }
   if (!ref.mounted) return null;
-  if (info.backends.any((backend) => backend.discoveryPending)) {
+  final unresolved = pending();
+  final remaining = discovery.remaining(polling);
+  if (unresolved.isNotEmpty && remaining > Duration.zero) {
     // Publish ready adapters immediately. Refresh pending capability discovery
     // without replacing the transport or blocking Claude on another CLI.
-    final timer = Timer(polling.interval, () {
-      if (ref.mounted) ref.invalidateSelf();
-    });
+    final timer = Timer(
+      polling.interval < remaining ? polling.interval : remaining,
+      () {
+        if (ref.mounted) ref.invalidateSelf();
+      },
+    );
     ref.onDispose(timer.cancel);
   }
   final clients = <AgentBackendId, BridgeSessionClient>{};
-  for (final id in [
-    if (config.$2) AgentBackendId.claude,
-    if (config.$3) AgentBackendId.antigravity,
-  ]) {
-    final backendInfo = info.backends
+  for (final id in needed) {
+    final backendInfo = discovery.info.backends
         .where((item) => item.id == id.name && item.installed)
         .firstOrNull;
-    if (backendInfo == null) continue;
-    if (id == AgentBackendId.antigravity && backendInfo.discoveryPending) {
-      continue;
+    var client = discovery.clients[id];
+    if (backendInfo != null &&
+        !(id == AgentBackendId.antigravity && backendInfo.discoveryPending)) {
+      if (client == null ||
+          !mapEquals(
+            discovery.adapterInfo[id]?.capabilities,
+            backendInfo.capabilities,
+          )) {
+        client = BridgeSessionClient(connection.client, id, backendInfo);
+        discovery.clients[id] = client;
+        discovery.adapterInfo[id] = backendInfo;
+      }
     }
-    final client = BridgeSessionClient(connection.client, id, backendInfo);
+    if (client == null) continue;
     client.confirmActiveSend = (sessionId) async {
       if (!ref.mounted) return false;
       if (client.confirmationLiveKind != 'headless') {
@@ -167,7 +268,13 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
     };
     if (client.capabilities.sessions) clients[id] = client;
   }
-  return BridgeBackends(connection, clients);
+  discovery.published = true;
+  return BridgeBackends(
+    connection,
+    clients,
+    pendingBackends: unresolved,
+    discoveryTimedOut: unresolved.isNotEmpty && remaining <= Duration.zero,
+  );
 }, retry: (count, error) => null);
 
 final controllableBackendsProvider =

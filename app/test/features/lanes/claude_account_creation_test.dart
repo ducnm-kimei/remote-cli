@@ -83,6 +83,7 @@ void main() {
     bool failed = false,
     bool empty = false,
     bool single = false,
+    bool busy = false,
   }) async {
     wires = {
       for (final id in ['one', 'two']) id: _AccountPickerWire(),
@@ -100,6 +101,7 @@ void main() {
           'configDir': '/fixture/$id',
           'loggedIn': true,
           'plan': 'Max',
+          'busy': busy,
         });
       }
       final native = FakeChatClient()
@@ -223,6 +225,19 @@ void main() {
       );
       expect(find.byKey(const ValueKey('chat-claude-account')), findsOneWidget);
       expect(find.textContaining('Claude · one-a'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'an account with running sessions can still create a new session',
+    (tester) async {
+      await show(tester, single: true, busy: true);
+      await tester.pumpAndSettle();
+      await reveal(tester, row('one-a'));
+      expect(create(tester).onPressed, isNotNull);
+      await tester.tap(find.byKey(const ValueKey('create-session')));
+      await tester.pumpAndSettle();
+      expect(wires['one']!.bodies['/sessions']!.single['account'], 'one-a');
     },
   );
 

@@ -9,7 +9,6 @@ String? claudeAccountUnavailable(BridgeAccount account) {
   if (account.hidden) return 'Tài khoản đã ẩn';
   if (account.loggedIn == null) return account.authStatusMessage;
   if (account.loggedIn == false) return 'Chưa đăng nhập';
-  if (account.busy) return 'Tài khoản đang đăng xuất hoặc bận';
   if (accountBlocked(account, DateTime.now())) {
     return account.limit?.resetsAt == null
         ? 'Đã hết limit; chưa rõ giờ reset'

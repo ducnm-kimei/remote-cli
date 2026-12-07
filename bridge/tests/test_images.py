@@ -1,8 +1,10 @@
 """Attachment security, stdin bytes, history and capability regression tests."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
+import threading
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -271,6 +273,78 @@ class AntigravityImageTest(unittest.TestCase):
 
     def send(self, sid, images, pid="image", text="Mô tả ảnh"):
         return self.request("POST", "/sessions/" + sid + "/prompt", {"id": pid, "text": text, "attachments": images})
+
+    def warm_refresh(self, stage, live_downgrade=False):
+        self.assertTrue(self.capability_info()["capabilities"]["imageInput"])
+        entered, release = threading.Event(), threading.Event()
+        refresh_thread = []
+        run, call = rc.subprocess.run, rc.AgyACP.call
+
+        def hold():
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Warm discovery was not released")
+
+        def held_run(command, **kwargs):
+            if threading.get_ident() in refresh_thread and command[1:] == ["--" + stage]:
+                hold()
+            return run(command, **kwargs)
+
+        def held_call(client, method, *args, **kwargs):
+            if threading.get_ident() in refresh_thread and method == "initialize" and stage == "acp":
+                if live_downgrade:
+                    result = call(client, method, *args, **kwargs)
+                    hold()
+                    return result
+                hold()
+            return call(client, method, *args, **kwargs)
+
+        def refresh():
+            refresh_thread.append(threading.get_ident())
+            self.bridge.agy.profile()
+
+        with mock.patch.object(self.bridge, "completion_protected", return_value=True):
+            sid = self.create()
+            image = self.image(sid)
+            self.assertEqual(self.send(sid, [image], pid="warm")[0], 202)
+            self.idle(sid)
+            self.bridge.agy.profile_at = None
+            with mock.patch.object(rc.subprocess, "run", side_effect=held_run), \
+                    mock.patch.object(rc.AgyACP, "call", new=held_call), ThreadPoolExecutor(max_workers=1) as pool:
+                discovery = pool.submit(refresh)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    if live_downgrade:
+                        (self.work / "agy-live-no-image").touch()
+                        other = self.create()
+                        code, body = self.send(other, [self.image(other)], pid="live-guard")
+                        self.assertEqual((code, body["error"]["code"]), (400, "image_input_unsupported"))
+                    else:
+                        code, body = self.send(sid, [image], pid="during-refresh")
+                        self.assertEqual(code, 202, body)
+                        self.idle(sid)
+                        self.assertTrue(self.bridge.agy.capabilities["imageInput"])
+                        self.assertEqual(self.bridge.agy.prompt_capabilities["image"], True)
+                        (self.work / "agy-no-image").touch()
+                finally:
+                    release.set()
+                discovery.result(timeout=5)
+            self.assertFalse(self.bridge.agy.capabilities["imageInput"])
+            self.assertTrue(self.bridge.agy.capabilities["permissions"])
+            code, body = self.send(sid, [image], pid="after-refresh")
+            self.assertEqual((code, body["error"]["code"]), (400, "image_input_unsupported"))
+
+    def test_warm_version_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("version")
+
+    def test_warm_help_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("help")
+
+    def test_warm_acp_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("acp")
+
+    def test_live_initialize_downgrade_wins_over_an_older_profile_probe(self):
+        self.warm_refresh("acp", live_downgrade=True)
 
     def test_acp_images_image_only_and_capability_from_initialize(self):
         info = self.capability_info()
