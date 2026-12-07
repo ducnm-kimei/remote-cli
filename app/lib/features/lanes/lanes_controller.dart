@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/backend_recovery.dart';
+import '../../core/connection/connection_diagnostics.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/multi_agent_client.dart';
@@ -15,6 +17,7 @@ import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../core/opencode/semver.dart';
+import '../../core/opencode/session_snapshot.dart';
 import '../../core/opencode/sse_client.dart';
 import '../settings/app_settings.dart';
 import '../settings/settings_controller.dart';
@@ -29,6 +32,8 @@ import 'stale_lane_monitor.dart';
 import 'bridge_connection_provider.dart';
 import 'claude_accounts.dart';
 import 'session_preferences.dart';
+import 'session_completion.dart';
+import 'opencode_idle_archive.dart';
 
 final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
@@ -62,6 +67,9 @@ final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
   (ref) =>
       (uri) => SseClient(baseUrl: uri, reconnectAutomatically: false),
 );
+
+final sessionCompletionSchedulerProvider =
+    Provider<void Function(void Function())>((ref) => scheduleMicrotask);
 
 // One retained controller/SSE stream per server, also while visiting another route.
 final lanesControllerProvider =
@@ -111,15 +119,32 @@ class LanesController extends Notifier<LaneState> {
   SseClient? _sse;
   StreamSubscription<OpencodeEvent>? _subscription;
   StreamSubscription<OpencodeEvent>? _bridgeSubscription;
+  BackendRecovery? _sseRecovery;
+  void Function()? _unregisterBridgeProbe;
+  final _backendErrors = <String, String>{};
+  final _snapshotErrors = <AgentBackendId, String>{};
+  final _backendEpochs = <String, int>{};
+  String? get _backendError {
+    final errors = {..._backendErrors.values, ..._snapshotErrors.values};
+    return errors.isEmpty ? null : errors.join(' ');
+  }
+
   Future<void>? _refreshing;
   List<OpencodeEvent>? _buffer;
   bool _refreshAgain = false;
   bool _hasSnapshot = false;
   int _generation = 0;
   StaleLaneMonitor? _staleMonitor;
+  OpencodeIdleArchiver? _idleArchiver;
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
   final _restoringPinned = <String>{};
+  final _completionChecks = <String, String>{};
+  final _archiveSupport = <OpencodeClient, Future<bool>>{};
+  bool _completionScheduled = false;
+  bool _completing = false;
+  final _resumingCompleted = <String>{};
+  final _handoffArchives = <String, OpencodeSession>{};
 
   // Chat subscribers share the existing transport; no additional HTTP SSE stream.
   Stream<OpencodeEvent> get events => _events.stream;
@@ -128,10 +153,30 @@ class LanesController extends Notifier<LaneState> {
   @override
   LaneState build() {
     void restorePinned() => scheduleMicrotask(() {
-      if (ref.mounted) unawaited(_restorePinnedArchives());
+      if (ref.mounted) {
+        unawaited(_restorePinnedArchives());
+        for (final lane in state.lanes.values) {
+          if (lane.backend == AgentBackendId.opencode &&
+              lane.archivedAt != null &&
+              lane.isRunning &&
+              ref.read(sessionPreferencesProvider).asData?.value.flags((
+                    serverId: serverId,
+                    sessionId: lane.key,
+                  )).autoArchived ==
+                  true) {
+            unawaited(_resumeCompletedSession(lane));
+          }
+        }
+      }
     });
-    ref.listen(sessionPreferencesProvider, (_, _) => restorePinned());
-    listenSelf((_, _) => restorePinned());
+    ref.listen(sessionPreferencesProvider, (_, _) {
+      restorePinned();
+      _scheduleCompletion();
+    });
+    listenSelf((_, _) {
+      restorePinned();
+      _scheduleCompletion();
+    });
     // Keep connection cleanup active even when Riverpod pauses an offscreen route.
     final connectionSubscription = ref.container.listen(
       laneClientProvider(serverId),
@@ -143,10 +188,36 @@ class LanesController extends Notifier<LaneState> {
         });
       },
     );
+    final retries = ref
+        .read(connectionManagerProvider.notifier)
+        .transportRetries
+        .listen((id) {
+          if (!ref.mounted || id != serverId) return;
+          _sseRecovery?.retryNow();
+          final client = _client;
+          if (client is MultiAgentClient) client.bridge.retryEventsNow();
+        });
+    Stopwatch? bridgeWatch;
+    ref.listen(bridgeTransportProvider(serverId), (_, next) {
+      if (next.isLoading) {
+        bridgeWatch ??= Stopwatch()..start();
+      } else if ((next.hasError || next.asData?.value != null) &&
+          bridgeWatch != null) {
+        bridgeWatch!.stop();
+        ref.read(connectionDiagnosticsProvider)(
+          'step=bridge.check result=${next.hasError ? 'error' : 'ok'} elapsedMs=${bridgeWatch!.elapsedMilliseconds}',
+        );
+        bridgeWatch = null;
+      }
+    }, fireImmediately: true);
     ref.onDispose(() {
       connectionSubscription.close();
+      unawaited(retries.cancel());
+      _sseRecovery?.close();
+      _unregisterBridgeProbe?.call();
       _generation++;
       _staleMonitor?.stop();
+      _idleArchiver?.stop();
       unawaited(_subscription?.cancel());
       unawaited(_bridgeSubscription?.cancel());
       unawaited(_sse?.close());
@@ -157,10 +228,258 @@ class LanesController extends Notifier<LaneState> {
     scheduleMicrotask(() {
       if (ref.mounted) {
         ref.read(outboxControllerProvider(serverId));
+        _idleArchiver = createOpencodeIdleArchiver(
+          ref,
+          serverId,
+          lanes: () => state,
+          enabled: () => !_completing && _refreshing == null,
+          onUpdated: _onEvent,
+        );
         _setClient(ref.read(laneClientProvider(serverId)));
       }
     });
     return LaneState();
+  }
+
+  bool _completionEligible(Lane lane) {
+    final preferences = ref.read(sessionPreferencesProvider).asData?.value;
+    if (_client == null ||
+        !state.hasSnapshot ||
+        state.isLoading ||
+        state.reconnecting ||
+        state.error != null ||
+        preferences == null ||
+        state.childSessionIds.contains(lane.id) ||
+        ref
+            .read(outboxControllerProvider(serverId))
+            .items
+            .any((item) => item.sessionId == lane.id) ||
+        ref
+            .read(ephemeralSessionRegistryProvider(serverId))
+            .isEphemeral(lane.id, title: lane.title) ||
+        ref.read(handoffControllerProvider(serverId))[lane.id]?.transferring ==
+            true) {
+      return false;
+    }
+    return canAutoCompleteSession(
+      lane,
+      preferences.flags((serverId: serverId, sessionId: lane.key)),
+    );
+  }
+
+  String _completionVersion(Lane lane) =>
+      '${lane.updatedAt.microsecondsSinceEpoch}/${lane.lastActivityAt?.microsecondsSinceEpoch}/${lane.sessionState}';
+
+  void _scheduleCompletion() {
+    if (_completionScheduled || _completing || !ref.mounted) return;
+    _completionScheduled = true;
+    // Run after the current event batch. CLI checks, not a quiet timer, decide
+    // success. No route-bound timer or extra SSE connection is needed.
+    ref.read(sessionCompletionSchedulerProvider)(() {
+      _completionScheduled = false;
+      if (ref.mounted) unawaited(_completeSessions());
+    });
+  }
+
+  Future<void> _completeSessions() async {
+    if (_completing || _client == null) return;
+    _completing = true;
+    final generation = _generation;
+    var more = false;
+    try {
+      final candidates = state.sortedLanes.where(
+        (lane) =>
+            _completionEligible(lane) &&
+            _completionChecks[lane.id] != _completionVersion(lane),
+      );
+      for (final lane in candidates.take(4).toList()) {
+        if (!_current(generation)) return;
+        final version = _completionVersion(lane);
+        final previousCheck = _completionChecks[lane.id];
+        try {
+          await _completeSession(lane, generation, version);
+        } catch (_) {
+          // A fresh event/snapshot retries. Never spin on an unavailable CLI.
+        } finally {
+          if (_current(generation) &&
+              _completionChecks[lane.id] == previousCheck) {
+            _completionChecks[lane.id] = version;
+          }
+        }
+      }
+      if (!_current(generation)) return;
+      more = state.lanes.values.any(
+        (lane) =>
+            _completionEligible(lane) &&
+            _completionChecks[lane.id] != _completionVersion(lane),
+      );
+    } finally {
+      _completing = false;
+      if (_current(generation) && more) _scheduleCompletion();
+    }
+  }
+
+  Future<void> _completeSession(
+    Lane lane,
+    int generation,
+    String version,
+  ) async {
+    final selected = sessionClient(_client, lane.id);
+    if (selected == null) return;
+    bool current() =>
+        _current(generation) &&
+        state.lanes[lane.id] != null &&
+        _completionVersion(state.lanes[lane.id]!) == version &&
+        _completionEligible(state.lanes[lane.id]!);
+    if (selected is BridgeSessionClient) {
+      if (!selected.serverCompletion) return;
+      final fresh = await selected.refreshSession(lane.id);
+      if (!current()) return;
+      if (fresh.archived == true) {
+        updateBridgeSession(selected.normalizeSession(fresh));
+        return;
+      }
+      if (fresh.state != AgentSessionState.finished ||
+          fresh.status != BridgeSessionStatus.idle) {
+        updateBridgeSession(selected.normalizeSession(fresh));
+        return;
+      }
+      final archived = await selected.completeSession(lane.id, fresh.updatedAt);
+      if (_current(generation)) updateBridgeSession(archived);
+      return;
+    }
+    final shared = _client;
+    if (shared is MultiAgentClient && shared.bridge.processSignals) {
+      final signal = await shared.bridge.session(lane.id);
+      if (!current() || signal.liveKind == 'headless') return;
+    }
+    if (!await (_archiveSupport[selected] ??= selected
+        .supportsSessionArchive())) {
+      return;
+    }
+    final messages = await selected.messagePage(
+      lane.id,
+      directory: lane.directory,
+      limit: 32,
+    );
+    final finalMessage = successfulSessionTurn(messages.messages);
+    if (finalMessage == null || !current()) return;
+    final flags = ref.read(sessionPreferencesProvider).asData!.value.flags((
+      serverId: serverId,
+      sessionId: lane.key,
+    ));
+    if (flags.completionHoldAt != null &&
+        !finalMessage.info.completedAt!.isAfter(flags.completionHoldAt!)) {
+      return;
+    }
+    final permissions = await selected.pendingPermissions(
+      directory: lane.directory,
+    );
+    final questions = await selected.pendingQuestions(
+      directory: lane.directory,
+    );
+    final todos = selected.supportsTodos
+        ? await selected.todos(lane.id, directory: lane.directory)
+        : <OpencodeTodo>[];
+    final statuses = await selected.sessionStatus(directory: lane.directory);
+    if (!current() ||
+        permissions.any(
+          (row) =>
+              belongsToSession(lane.id, row.sessionId, state.sessionParents),
+        ) ||
+        questions.any(
+          (row) =>
+              belongsToSession(lane.id, row.sessionId, state.sessionParents),
+        ) ||
+        todos.any(
+          (todo) => const {
+            TodoStatus.pending,
+            TodoStatus.inProgress,
+          }.contains(todo.status),
+        ) ||
+        statuses[lane.id]?.isBusy == true ||
+        statuses.entries.any(
+          (entry) =>
+              entry.value.isBusy &&
+              belongsToSession(lane.id, entry.key, state.sessionParents),
+        )) {
+      return;
+    }
+    final archived = await selected.updateSession(
+      lane.id,
+      directory: lane.directory,
+      archivedAt: ref.read(staleLaneClockProvider)(),
+    );
+    // Native v1 has no compare-and-set archive API. Compensate immediately if
+    // another prompt raced the PATCH, including prompts from another client.
+    var safe = false;
+    try {
+      final after = await selected.messagePage(
+        lane.id,
+        directory: lane.directory,
+        limit: 32,
+      );
+      final afterStatuses = await selected.sessionStatus(
+        directory: lane.directory,
+      );
+      final latest = _current(generation) ? state.lanes[lane.id] : null;
+      // The archive's own SSE frame can change updatedAt/archivedAt. Check
+      // actual turn identity and work status rather than rejecting that frame.
+      safe =
+          latest != null &&
+          _completionEligible(
+            latest.copyWith(restore: true, remoteArchived: false),
+          ) &&
+          afterStatuses[lane.id]?.isBusy != true &&
+          successfulSessionTurn(after.messages)?.info.id ==
+              finalMessage.info.id;
+    } catch (_) {
+      safe = false;
+    }
+    if (!safe) {
+      final restored = await selected.updateSession(
+        lane.id,
+        directory: lane.directory,
+        restore: true,
+      );
+      if (_current(generation)) {
+        _completionUpdate(restored, restore: true);
+        _completionChecks[lane.id] = _completionVersion(state.lanes[lane.id]!);
+      }
+      return;
+    }
+    await ref.read(sessionPreferencesProvider.notifier).setFlags((
+      serverId: serverId,
+      sessionId: lane.key,
+    ), autoArchived: true);
+    if (!_current(generation)) return;
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.updated',
+        directory: lane.directory,
+        properties: {
+          'info': {...archived.toJson(), 'archivedBy': 'auto'},
+        },
+      ),
+    );
+  }
+
+  void _completionUpdate(OpencodeSession session, {bool restore = false}) {
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.updated',
+        directory: session.directory,
+        properties: {
+          'info': {
+            ...session.toJson(),
+            if (restore) ...{
+              'archivedBy': null,
+              'time': {...jsonObject(session.toJson()['time']), 'archived': 0},
+            },
+          },
+        },
+      ),
+    );
   }
 
   Future<void> _restorePinnedArchives() async {
@@ -192,6 +511,14 @@ class LanesController extends Notifier<LaneState> {
     if (identical(_client, client)) return;
     final generation = ++_generation;
     _staleMonitor?.stop();
+    _idleArchiver?.stop();
+    _sseRecovery?.close();
+    _sseRecovery = null;
+    _unregisterBridgeProbe?.call();
+    _unregisterBridgeProbe = null;
+    _backendErrors.clear();
+    _snapshotErrors.clear();
+    _backendEpochs.clear();
     unawaited(_subscription?.cancel());
     unawaited(_bridgeSubscription?.cancel());
     _bridgeSubscription = null;
@@ -202,6 +529,8 @@ class LanesController extends Notifier<LaneState> {
     _refreshing = null;
     _buffer = null;
     _refreshAgain = false;
+    _completionChecks.clear();
+    _archiveSupport.clear();
     state = state.copyWith(
       isLoading: false,
       hasSnapshot: false,
@@ -215,75 +544,163 @@ class LanesController extends Notifier<LaneState> {
   bool _current(int generation) => ref.mounted && generation == _generation;
 
   Future<void> _start(OpencodeClient client, int generation) async {
+    final manager = ref.read(connectionManagerProvider.notifier);
     if (client is MultiAgentClient) {
       void disconnected() {
         if (!_current(generation)) return;
-        _staleMonitor?.stop();
-        _events.add(OpencodeEvent(type: 'reconnecting', properties: const {}));
-        ref.read(connectionManagerProvider.notifier).reportSseFailure(serverId);
+        _backendConnection('rc-bridge', false);
+        manager.reportSseFailure(serverId, backend: 'rc-bridge');
       }
 
+      _unregisterBridgeProbe = manager.registerHealthProbe(
+        serverId,
+        'rc-bridge',
+        client.bridge.probeHealth,
+      );
       client.bridge.onTransportFailure = disconnected;
+      client.bridge.beforeReconnect = () =>
+          manager.checkHealth(serverId, backend: 'rc-bridge');
       client.bridge.onReconnect = () {
         if (!_current(generation)) return;
-        _events.add(OpencodeEvent(type: 'reconnected', properties: const {}));
+        _backendConnection('rc-bridge', true);
         if (_refreshing != null) {
           _refreshAgain = true;
         } else {
-          unawaited(refresh());
+          unawaited(refresh(silent: true));
         }
       };
-      client.bridge.onConnected = () {};
+      client.bridge.onConnected = () {
+        if (_current(generation)) _backendConnection('rc-bridge', true);
+      };
       _bridgeSubscription = client.events.listen((event) {
         if (!_current(generation)) return;
+        if (const {
+          'reconnecting',
+          'reconnected',
+          'server.connected',
+        }.contains(event.type)) {
+          return;
+        }
         _events.add(event);
         _onEvent(event);
       }, onError: (Object _) => disconnected());
     }
-    await refresh();
+    final snapshot = refresh();
     if (!_current(generation)) return;
     final opencode = client is MultiAgentClient ? client.opencode : client;
     if (opencode == null) {
+      await snapshot;
+      if (!_current(generation)) return;
       _staleMonitor ??= _createStaleMonitor();
       _staleMonitor!.start();
       return;
     }
+    _sseRecovery = BackendRecovery(
+      retry: () async {
+        await manager.checkHealth(serverId, backend: 'opencode');
+        if (_current(generation) && identical(_client, client)) {
+          await _openSse(opencode, generation);
+        }
+      },
+      onFailure: () {
+        if (!_current(generation)) return;
+        _staleMonitor?.stop();
+        _backendConnection('opencode', false);
+        manager.reportSseFailure(serverId, backend: 'opencode');
+      },
+      log: (message) =>
+          ref.read(connectionDiagnosticsProvider)('backend=opencode $message'),
+    );
+    await _openSse(opencode, generation);
+    _staleMonitor ??= _createStaleMonitor();
+    await snapshot;
+    if (_current(generation) && _refreshing == null) _staleMonitor!.start();
+  }
+
+  void _backendConnection(String backend, bool connected) {
+    _backendEpochs.update(backend, (epoch) => epoch + 1, ifAbsent: () => 1);
+    final message = backend == 'opencode'
+        ? 'OpenCode: luồng sự kiện bị gián đoạn. Đang thử lại…'
+        : 'rc-bridge: luồng sự kiện của CLI bị gián đoạn. Đang thử lại…';
+    if (connected) {
+      _backendErrors.remove(backend);
+    } else {
+      _backendErrors[backend] = message;
+      if (backend == 'opencode') _idleArchiver?.stop();
+    }
+    state = state.copyWith(
+      error: _backendError,
+      clearError: _backendError == null,
+    );
+    _events.add(
+      OpencodeEvent(
+        type: connected ? 'backend.connected' : 'backend.disconnected',
+        properties: {'backend': backend, 'message': message},
+      ),
+    );
+  }
+
+  Future<void> _openSse(OpencodeClient opencode, int generation) async {
+    final previous = _sse;
+    final subscription = _subscription;
+    _sse = null;
+    _subscription = null;
+    await measureConnectionStep(
+      ref.read(connectionDiagnosticsProvider),
+      'sse.close',
+      () async {
+        // Abort the stream before awaiting subscription cancellation; a paused
+        // listener may otherwise wait for the producer to finish indefinitely.
+        await Future.wait([
+          if (previous != null) previous.close(),
+          if (subscription != null) subscription.cancel(),
+        ]);
+      },
+    );
+    if (!_current(generation)) return;
+    var recovering = previous != null;
     final sse = ref.read(sseClientFactoryProvider)(opencode.baseUrl)
       ..headers.addAll(opencode.requestHeaders);
     sse.endpoint = opencode.eventPath;
     sse.onTransportFailure = () {
-      if (!_current(generation)) return;
-      _staleMonitor?.stop();
-      ref.read(connectionManagerProvider.notifier).reportSseFailure(serverId);
+      if (!_current(generation) || !identical(_sse, sse)) return;
+      _sseRecovery?.failed();
     };
     _sse = sse;
     _subscription = sse.events.listen(
       (event) {
-        if (!_current(generation)) return;
-        _events.add(event);
+        if (!_current(generation) || !identical(_sse, sse)) return;
         switch (event.type) {
           case 'reconnecting':
             _staleMonitor?.stop();
-            state = state.copyWith(reconnecting: true);
+            _sseRecovery?.failed();
           case 'reconnected':
           case 'server.connected':
-            state = state.copyWith(reconnecting: false);
+            _sseRecovery?.connected();
+            _backendConnection('opencode', true);
+            // The first server.connected is also the snapshot/SSE boundary.
+            // Recovery updates only this backend's subscribers and stays silent.
+            recovering = false;
             // Also close the gap between the snapshot and SSE subscription.
             if (_refreshing != null) {
               _refreshAgain = true;
             } else {
-              unawaited(refresh());
+              unawaited(refresh(silent: true));
             }
-            _staleMonitor?.start();
           default:
+            if (recovering) {
+              recovering = false;
+              _sseRecovery?.connected();
+              _backendConnection('opencode', true);
+              unawaited(refresh(silent: true));
+            }
+            _events.add(event);
             _onEvent(event);
         }
       },
       onError: (Object _) => sse.onTransportFailure?.call(),
       onDone: () => sse.onTransportFailure?.call(),
     );
-    _staleMonitor ??= _createStaleMonitor();
-    _staleMonitor!.start();
   }
 
   StaleLaneMonitor _createStaleMonitor() {
@@ -343,9 +760,39 @@ class LanesController extends Notifier<LaneState> {
           false);
 
   void _onEvent(OpencodeEvent event) {
+    event = _protectHandoffArchive(event);
     _buffer?.add(event);
     final before = state;
     state = apply(state, event);
+    final updated = state.lanes[event.sessionID];
+    if (updated?.backend == AgentBackendId.opencode &&
+        updated?.liveKind != 'headless' &&
+        (event.type == 'session.idle' ||
+            event.type == 'session.status' &&
+                jsonObject(event.properties['status'])['type'] == 'idle')) {
+      state = state.copyWith(
+        lanes: {
+          ...state.lanes,
+          updated!.id: updated.copyWith(sessionState: AgentSessionState.idle),
+        },
+      );
+    }
+    final completed = before.lanes[event.sessionID];
+    if (completed != null &&
+        completed.backend == AgentBackendId.opencode &&
+        completed.archivedAt != null &&
+        (completed.archivedBy == 'auto' ||
+            ref.read(sessionPreferencesProvider).asData?.value.flags((
+                  serverId: serverId,
+                  sessionId: completed.key,
+                )).autoArchived ==
+                true) &&
+        ((event.type == 'message.updated' &&
+                jsonObject(event.properties['info'])['role'] == 'user') ||
+            (event.type == 'session.status' &&
+                jsonObject(event.properties['status'])['type'] == 'busy'))) {
+      unawaited(_resumeCompletedSession(completed));
+    }
     if (event.type == 'message.updated' &&
         event.sessionID != null &&
         backendForSession(event.sessionID!) != AgentBackendId.opencode) {
@@ -372,6 +819,80 @@ class LanesController extends Notifier<LaneState> {
     if (backendForSession(event.sessionID ?? '') == AgentBackendId.opencode) {
       ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
     }
+  }
+
+  Future<void> _resumeCompletedSession(Lane lane) async {
+    if (!_resumingCompleted.add(lane.id)) return;
+    final generation = _generation;
+    final selected = sessionClient(_client, lane.id);
+    try {
+      if (selected == null) return;
+      final restored = await selected.updateSession(
+        lane.id,
+        directory: lane.directory,
+        restore: true,
+      );
+      if (!_current(generation)) return;
+      await ref.read(sessionPreferencesProvider.notifier).setFlags((
+        serverId: serverId,
+        sessionId: lane.key,
+      ), autoArchived: false);
+      if (_current(generation)) _completionUpdate(restored, restore: true);
+    } catch (_) {
+      // A new snapshot/reconnect can observe and restore the resumed session.
+    } finally {
+      _resumingCompleted.remove(lane.id);
+    }
+  }
+
+  OpencodeEvent _protectHandoffArchive(OpencodeEvent event) {
+    final archived = _handoffArchives[event.sessionID];
+    if (archived == null ||
+        !const {'session.created', 'session.updated'}.contains(event.type)) {
+      return event;
+    }
+    final info = jsonObject(event.properties['info']);
+    final time = jsonObject(info['time']);
+    final updated = jsonTime(time['updated']);
+    final boundary = archived.updatedAt ?? archived.archivedAt!;
+    if (updated != null && updated.isAfter(boundary)) {
+      // A later server update can be an explicit restore from another client.
+      if (time.containsKey('archived') &&
+          OpencodeSession.fromJson(info).archivedAt == null) {
+        _handoffArchives.remove(archived.id);
+      }
+      return event;
+    }
+    return OpencodeEvent(
+      type: event.type,
+      directory: event.directory,
+      receivedAt: event.receivedAt,
+      properties: {
+        ...event.properties,
+        'info': {
+          ...info,
+          'time': {
+            ...time,
+            'archived': archived.archivedAt!.millisecondsSinceEpoch,
+          },
+        },
+      },
+    );
+  }
+
+  void handoffSourceArchived(OpencodeSession session) {
+    if (!ref.mounted || session.archivedAt == null) return;
+    _handoffArchives[session.id] = session;
+    // Buffer the authoritative response too: a snapshot started before PATCH
+    // must replay it after loading, just like a session.updated SSE event.
+    _onEvent(
+      OpencodeEvent(
+        type: 'session.updated',
+        directory: session.directory,
+        properties: {'info': session.toJson()},
+        receivedAt: DateTime.now().toUtc(),
+      ),
+    );
   }
 
   void handoffCompleted(LaneLink link) {
@@ -417,63 +938,102 @@ class LanesController extends Notifier<LaneState> {
     if (client == null) return Future.value();
     if (_refreshing case final current?) return current;
     if (silent && state.isLoading) return Future.value();
+    _completionChecks.clear();
     final generation = _generation;
     final buffer = <OpencodeEvent>[];
+    final synchronizedBackends = <AgentBackendId>{};
+    final backendEpochs = Map.of(_backendEpochs);
     _buffer = buffer;
     state = state.copyWith(isLoading: !silent, clearError: !silent);
-    final operation = _loadSnapshot(client, preservePages: silent)
-        .then((snapshot) {
-          if (!_current(generation)) return;
-          for (final event in buffer) {
-            snapshot = apply(snapshot, event);
-          }
-          final beforeSnapshot = state;
-          state = snapshot.copyWith(
-            hasSnapshot: true,
-            reconnecting: state.reconnecting,
-          );
-          if (_hasSnapshot) {
-            for (final event in reconnectSnapshotDiff(beforeSnapshot, state)) {
-              _transitions.add(
-                LaneTransition(
-                  event: event,
-                  before: beforeSnapshot,
-                  after: state,
-                ),
+    final operation =
+        measureConnectionStep(
+              ref.read(connectionDiagnosticsProvider),
+              'sessions',
+              () => _loadSnapshot(
+                client,
+                preservePages: silent,
+                onBackendSynced: synchronizedBackends.add,
+              ),
+            )
+            .then((snapshot) {
+              if (!_current(generation)) return;
+              for (final event in buffer) {
+                snapshot = apply(snapshot, event);
+              }
+              final beforeSnapshot = state;
+              state = snapshot.copyWith(
+                hasSnapshot: true,
+                reconnecting: state.reconnecting,
+                error: _backendError,
+                clearError: _backendError == null,
               );
-              ref
-                  .read(handoffControllerProvider(serverId).notifier)
-                  .onEvent(event);
-            }
-          }
-          _hasSnapshot = true;
-          unawaited(
-            ref
-                .read(handoffControllerProvider(serverId).notifier)
-                .recoverPending(),
-          );
-        })
-        .catchError((Object error) {
-          if (_current(generation)) {
-            state = state.copyWith(
-              isLoading: false,
-              error: error is RcBridgeException
-                  ? 'rc-bridge: ${error.message}'
-                  : error is TimeoutException && client is MultiAgentClient
-                  ? 'rc-bridge hoặc opencode tải danh sách quá thời gian chờ. Kéo xuống để thử lại.'
-                  : 'Không tải được danh sách lane. Kéo xuống để thử lại.',
-            );
-          }
-        })
-        .whenComplete(() {
-          if (!_current(generation)) return;
-          _buffer = null;
-          _refreshing = null;
-          if (_refreshAgain) {
-            _refreshAgain = false;
-            unawaited(refresh());
-          }
-        });
+              if (_hasSnapshot) {
+                for (final event in reconnectSnapshotDiff(
+                  beforeSnapshot,
+                  state,
+                )) {
+                  _transitions.add(
+                    LaneTransition(
+                      event: event,
+                      before: beforeSnapshot,
+                      after: state,
+                    ),
+                  );
+                  ref
+                      .read(handoffControllerProvider(serverId).notifier)
+                      .onEvent(event);
+                }
+              }
+              _hasSnapshot = true;
+              for (final backend in synchronizedBackends) {
+                final source = backend == AgentBackendId.opencode
+                    ? 'opencode'
+                    : 'rc-bridge';
+                if ((backendEpochs[source] ?? 0) !=
+                    (_backendEpochs[source] ?? 0)) {
+                  continue;
+                }
+                if (backend == AgentBackendId.opencode &&
+                    !_backendErrors.containsKey('opencode')) {
+                  _staleMonitor?.start();
+                }
+                _events.add(
+                  OpencodeEvent(
+                    type: 'backend.synchronized',
+                    properties: {'backend': backend.name},
+                  ),
+                );
+              }
+              unawaited(
+                ref
+                    .read(handoffControllerProvider(serverId).notifier)
+                    .recoverPending(),
+              );
+            })
+            .catchError((Object error) {
+              if (_current(generation)) {
+                state = state.copyWith(
+                  isLoading: false,
+                  error: error is RcBridgeException
+                      ? 'rc-bridge: ${error.message}'
+                      : error is TimeoutException && client is MultiAgentClient
+                      ? 'rc-bridge hoặc opencode tải danh sách quá thời gian chờ. Kéo xuống để thử lại.'
+                      : 'Không tải được danh sách lane. Kéo xuống để thử lại.',
+                );
+              }
+            })
+            .whenComplete(() {
+              if (!_current(generation)) return;
+              _buffer = null;
+              _refreshing = null;
+              if (state.hasSnapshot && state.error == null) {
+                _idleArchiver?.start();
+              }
+              if (_refreshAgain) {
+                _refreshAgain = false;
+                unawaited(refresh(silent: true));
+              }
+            });
     _refreshing = operation;
     return operation;
   }
@@ -481,6 +1041,7 @@ class LanesController extends Notifier<LaneState> {
   Future<LaneState> _loadSnapshot(
     OpencodeClient client, {
     bool preservePages = false,
+    void Function(AgentBackendId)? onBackendSynced,
   }) async {
     if (client is MultiAgentClient) {
       client.beginRefresh(preservePages: preservePages);
@@ -501,56 +1062,119 @@ class LanesController extends Notifier<LaneState> {
         : [client];
     await Future.wait(
       sources.map((source) async {
-        final sourceProjects = source is BridgeSessionClient
-            ? <OpencodeProject>[]
-            : await source.projects();
-        final lists = await Future.wait(
-          source is BridgeSessionClient ||
-                  source.protocol == OpencodeProtocol.v2
-              ? [source.sessions('')]
-              : sourceProjects.map(
-                  (project) => source.sessions(project.worktree),
+        final backend = source is BridgeSessionClient
+            ? 'rc-bridge'
+            : 'opencode';
+        try {
+          final sourceProjects = source is BridgeSessionClient
+              ? <OpencodeProject>[]
+              : await source.projects();
+          if (source is! BridgeSessionClient &&
+              source.protocol == OpencodeProtocol.v1) {
+            final snapshot = await loadOpencodeSnapshot(source, sourceProjects);
+            projects.addAll(sourceProjects);
+            sessionMap.addAll({
+              for (final row in snapshot.sessions) row.id: row,
+            });
+            statuses.addAll(snapshot.statuses);
+            permissions.addAll(snapshot.permissions);
+            questions.addAll(snapshot.questions);
+            _snapshotErrors.remove(AgentBackendId.opencode);
+            onBackendSynced?.call(AgentBackendId.opencode);
+            return;
+          }
+          final lists = await Future.wait([source.sessions('')]);
+          final sourceSessions = {
+            for (final row in lists.expand((rows) => rows)) row.id: row,
+          };
+          sessionMap.addAll(sourceSessions);
+          projects.addAll(sourceProjects);
+          if (source is BridgeSessionClient) {
+            projects.addAll(
+              {
+                for (final row in sourceSessions.values)
+                  row.projectId: OpencodeProject(
+                    id: row.projectId,
+                    worktree: row.directory,
+                  ),
+              }.values,
+            );
+          }
+          const directories = {''};
+          await Future.wait(
+            directories.map((directory) async {
+              await Future.wait([
+                source
+                    .sessionStatus(directory: directory)
+                    .then(statuses.addAll),
+                source
+                    .pendingPermissions(directory: directory)
+                    .then(permissions.addAll),
+                source
+                    .pendingQuestions(directory: directory)
+                    .then(questions.addAll),
+              ]);
+            }),
+          );
+          final id = source is BridgeSessionClient
+              ? source.backend
+              : AgentBackendId.opencode;
+          _snapshotErrors.remove(id);
+          onBackendSynced?.call(id);
+        } catch (error) {
+          // A backend outage must not block a healthy backend's snapshot/SSE.
+          if (sources.length == 1) rethrow;
+          final id = source is BridgeSessionClient
+              ? source.backend
+              : AgentBackendId.opencode;
+          _snapshotErrors[id] = error is RcBridgeException
+              ? 'rc-bridge: ${error.message}'
+              : '$backend (${id.label}): không tải được danh sách. Hãy thử lại.';
+          for (final lane in state.lanes.values.where(
+            (lane) => lane.backend == id,
+          )) {
+            sessionMap.putIfAbsent(
+              lane.id,
+              () => OpencodeSession(
+                id: lane.id,
+                title: lane.title,
+                directory: lane.directory,
+                projectId: lane.projectId,
+                backend: lane.backend,
+                updatedAt: lane.updatedAt,
+                archivedAt: lane.archivedAt,
+              ),
+            );
+            statuses.putIfAbsent(
+              lane.id,
+              () =>
+                  OpencodeSessionStatus(type: lane.isRunning ? 'busy' : 'idle'),
+            );
+          }
+          projects.addAll(state.projects);
+          permissions.addAll(
+            state.permissions.entries
+                .where((row) => backendForSession(row.value) == id)
+                .map(
+                  (row) => PendingRequest(
+                    id: row.key,
+                    sessionId: row.value,
+                    data: state.permissionDetails[row.key] ?? const {},
+                  ),
                 ),
-        );
-        final sourceSessions = {
-          for (final row in lists.expand((rows) => rows)) row.id: row,
-        };
-        sessionMap.addAll(sourceSessions);
-        projects.addAll(sourceProjects);
-        if (source is BridgeSessionClient) {
-          projects.addAll(
-            {
-              for (final row in sourceSessions.values)
-                row.projectId: OpencodeProject(
-                  id: row.projectId,
-                  worktree: row.directory,
+          );
+          questions.addAll(
+            state.questions.entries
+                .where((row) => backendForSession(row.value) == id)
+                .map(
+                  (row) => PendingRequest(
+                    id: row.key,
+                    sessionId: row.value,
+                    data: state.questionDetails[row.key] ?? const {},
+                  ),
                 ),
-            }.values,
           );
         }
-        final directories =
-            source is BridgeSessionClient ||
-                source.protocol == OpencodeProtocol.v2
-            ? {''}
-            : {
-                for (final project in sourceProjects) project.worktree,
-                for (final project in sourceProjects) ...project.sandboxes,
-                for (final row in sourceSessions.values)
-                  if (row.directory.isNotEmpty) row.directory,
-              };
-        await Future.wait(
-          directories.map((directory) async {
-            await Future.wait([
-              source.sessionStatus(directory: directory).then(statuses.addAll),
-              source
-                  .pendingPermissions(directory: directory)
-                  .then(permissions.addAll),
-              source
-                  .pendingQuestions(directory: directory)
-                  .then(questions.addAll),
-            ]);
-          }),
-        );
       }),
     );
     if (client is MultiAgentClient && client.opencode != null) {
@@ -667,7 +1291,22 @@ class LanesController extends Notifier<LaneState> {
             }
           }),
     );
-    return snapshot;
+    final preferences = ref.read(sessionPreferencesProvider).asData?.value;
+    return snapshot.copyWith(
+      lanes: {
+        for (final lane in snapshot.lanes.values)
+          lane.id:
+              lane.backend == AgentBackendId.opencode &&
+                  lane.archivedAt != null &&
+                  preferences?.flags((
+                        serverId: serverId,
+                        sessionId: lane.key,
+                      )).autoArchived ==
+                      true
+              ? lane.copyWith(archivedBy: 'auto')
+              : lane,
+      },
+    );
   }
 
   Future<OpencodeSession> createLane(
@@ -805,11 +1444,21 @@ class LanesController extends Notifier<LaneState> {
   Future<void> renameLane(Lane lane, String title) =>
       _updateLane(lane, title: title);
 
-  Future<void> archiveLane(Lane lane, {bool restore = false}) => _updateLane(
-    lane,
-    archivedAt: restore ? null : DateTime.now().toUtc(),
-    restore: restore,
-  );
+  Future<void> archiveLane(Lane lane, {bool restore = false}) async {
+    await ref
+        .read(sessionPreferencesProvider.notifier)
+        .setFlags(
+          (serverId: serverId, sessionId: lane.key),
+          autoArchived: false,
+          completionHoldAt: restore ? ref.read(staleLaneClockProvider)() : null,
+        );
+    if (!ref.mounted) return;
+    await _updateLane(
+      lane,
+      archivedAt: restore ? null : DateTime.now().toUtc(),
+      restore: restore,
+    );
+  }
 
   Future<void> _updateLane(
     Lane lane, {
@@ -828,6 +1477,7 @@ class LanesController extends Notifier<LaneState> {
       restore: restore,
     );
     if (!_current(generation)) return;
+    if (restore) _handoffArchives.remove(lane.id);
     _onEvent(
       OpencodeEvent(
         type: 'session.updated',
@@ -838,6 +1488,9 @@ class LanesController extends Notifier<LaneState> {
             'id': lane.id,
             'directory': lane.directory,
             'projectID': lane.projectId,
+            if (lane.backend == AgentBackendId.opencode &&
+                (archivedAt != null || restore))
+              'archivedBy': restore ? null : 'manual',
             if (title != null) 'title': title.trim(),
             'time': {
               'updated':

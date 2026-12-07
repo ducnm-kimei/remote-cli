@@ -1,0 +1,229 @@
+{
+  "provenance": "Fake Claude smoke; not a live model or limit capture. Paths sanitized; original character counts retained.",
+  "metrics": {
+    "lite": {
+      "summaryInputChars": 0,
+      "summaryOutputChars": 0,
+      "continuationChars": 3241,
+      "summaryTokens": null,
+      "packetTokens": null,
+      "phase0Tokens": null
+    },
+    "standard": {
+      "summaryInputChars": 1173,
+      "summaryOutputChars": 81,
+      "continuationChars": 3322,
+      "summaryTokens": null,
+      "packetTokens": null,
+      "phase0Tokens": null
+    }
+  },
+  "lite": {
+    "goal": "Sửa phát hiện limit của bridge; không sửa app/.",
+    "currentRequest": {
+      "id": "u1",
+      "text": "Chỉ hoàn tất parser và kiểm thử. API_KEY=[REDACTED]",
+      "isCurrent": true,
+      "retainedForConstraint": true
+    },
+    "userTurns": [
+      {
+        "id": "u0",
+        "text": "Sửa phát hiện limit của bridge; không sửa app/.",
+        "isCurrent": false,
+        "retainedForConstraint": true
+      },
+      {
+        "id": "u1",
+        "text": "Chỉ hoàn tất parser và kiểm thử. API_KEY=[REDACTED]",
+        "isCurrent": true,
+        "retainedForConstraint": true
+      }
+    ],
+    "constraints": [
+      {
+        "userTurnId": "u0",
+        "text": "Sửa phát hiện limit của bridge; không sửa app/."
+      },
+      {
+        "userTurnId": "u1",
+        "text": "Chỉ hoàn tất parser và kiểm thử."
+      }
+    ],
+    "packetId": "0a859b33-c92f-472b-8865-507b9c9365ae",
+    "source": {
+      "id": "dc4d9f813ccbf834:36dd9a3f-9b25-45b6-9d71-9759068a621d",
+      "backend": "claude",
+      "account": "dc4d9f813ccbf834"
+    },
+    "target": {
+      "backend": "claude",
+      "account": "dc4d9f813ccbf834"
+    },
+    "reason": "manual",
+    "depth": "lite",
+    "repo": {
+      "cwd": "/sanitized-fixture/r",
+      "gitRoot": "/sanitized-fixture/r",
+      "branch": "master",
+      "head": "",
+      "dirtyFiles": [],
+      "diffStat": "",
+      "touchedFiles": [
+        "bridge/rc_bridge.py"
+      ],
+      "capturedAt": "2023-11-14T22:13:20.000000Z"
+    },
+    "inFlight": {
+      "assistantText": "Parser đã sửa; kiểm thử đang dở (dữ liệu fake).",
+      "toolCalls": [
+        {
+          "id": "edit-example",
+          "tool": "Edit",
+          "input": {
+            "file_path": "bridge/rc_bridge.py"
+          },
+          "status": "completed",
+          "resultKnown": true,
+          "output": "edited (fake)"
+        },
+        {
+          "id": "test-example",
+          "tool": "Bash",
+          "input": {
+            "command": "python3 -m unittest test_usage_limit"
+          },
+          "status": "unknown",
+          "resultKnown": false,
+          "message": "kết quả không xác định — kiểm tra hiệu ứng thực tế, không chạy lại mù quáng"
+        }
+      ]
+    },
+    "instructionPaths": [],
+    "transcriptPath": "/sanitized-fixture/s/handoffs/0a859b33-c92f-472b-8865-507b9c9365ae.txt",
+    "summary": "",
+    "permissions": {
+      "permissionMode": "interactive",
+      "autoAccess": false
+    },
+    "createdAt": "2023-11-14T22:13:20.000000Z",
+    "expiresAt": "2023-11-14T22:23:20.000000Z",
+    "summaryPending": false,
+    "summaryStatus": "lite",
+    "fallbackHandoff": false,
+    "continuationPrompt": "Bạn đang TIẾP TỤC công việc dở từ phiên trước (dc4d9f813ccbf834:36dd9a3f-9b25-45b6-9d71-9759068a621d, claude/dc4d9f813ccbf834) bị cắt vì manual.\nMục tiêu và ràng buộc của người dùng bên dưới là NGUỒN SỰ THẬT; bản tóm tắt chỉ là gợi ý.\n\n## PHA 0 — Tìm hiểu trước khi làm (chỉ đọc, KHÔNG sửa/ghi/chạy lệnh có tác dụng phụ)\n1. Đọc \"Yêu cầu hiện tại\" và \"Ràng buộc\" nguyên văn.\n2. Đối chiếu repo thật bằng git status và git diff --stat với \"Trạng thái repo\". Ghi mọi sai khác. Chỉ đọc diff/nội dung liên quan tối đa 5 file đang dở trong touchedFiles (File đã đụng tới); không đọc nguyên file lớn hay file bí mật.\n3. Với từng thao tác \"kết quả không xác định\": kiểm tra hiệu ứng thực tế, không chạy lại mù quáng.\n4. Đọc chỉ dẫn dự án theo instructionPaths (CLAUDE.md/AGENTS.md…). Chỉ khi có sai khác hoặc mơ hồ mới đọc theo đoạn nhật ký tại /sanitized-fixture/s/handoffs/0a859b33-c92f-472b-8865-507b9c9365ae.txt.\n5. Viết khối \"XÁC NHẬN HIỂU\" (≤ 12 dòng): mục tiêu hiện tại, đã xong gì (có bằng chứng), bước kế tiếp cụ thể, sai khác/giả định.\n## PHA 1 — Làm tiếp\n- Tự chạy tiếp ngay sau Pha 0. Chỉ làm đúng việc trong \"Yêu cầu hiện tại\". Không mở rộng phạm vi, không làm lại phần đã xong và đã xác minh.\n- Bản tóm tắt mâu thuẫn với yêu cầu nguyên văn hoặc với trạng thái thật → tin yêu cầu nguyên văn và trạng thái thật.\n- Mơ hồ có thể dẫn tới hành động khó hoàn tác (xoá, force-push, migration, deploy…) → dừng và hỏi người dùng; các trường hợp khác chọn cách hiểu sát yêu cầu nguyên văn nhất và ghi giả định.\n- Không còn việc dở → chỉ trả \"XÁC NHẬN HIỂU\" rồi dừng.\n- Kế thừa quyền/auto access của nguồn theo permissions; không nâng quyền hay bật thêm quyền.\n\n## Yêu cầu hiện tại\n{\"id\":\"u1\",\"text\":\"Chỉ hoàn tất parser và kiểm thử. API_KEY=[REDACTED]\",\"isCurrent\":true,\"retainedForConstraint\":true}\n\n## Ràng buộc\n{\"quotes\":[{\"userTurnId\":\"u0\",\"text\":\"Sửa phát hiện limit của bridge; không sửa app/.\"},{\"userTurnId\":\"u1\",\"text\":\"Chỉ hoàn tất parser và kiểm thử.\"}],\"instructionPaths\":[],\"permissions\":{\"permissionMode\":\"interactive\",\"autoAccess\":false}}\n\n## Mục tiêu ban đầu\nSửa phát hiện limit của bridge; không sửa app/.\n\n## 5 tin gần nhất\n[{\"id\":\"u0\",\"text\":\"Sửa phát hiện limit của bridge; không sửa app/.\",\"isCurrent\":false,\"retainedForConstraint\":true},{\"id\":\"u1\",\"text\":\"Chỉ hoàn tất parser và kiểm thử. API_KEY=[REDACTED]\",\"isCurrent\":true,\"retainedForConstraint\":true}]\n\n## Trạng thái dở dang\n{\"assistantText\":\"Parser đã sửa; kiểm thử đang dở (dữ liệu fake).\",\"toolCalls\":[{\"id\":\"edit-example\",\"tool\":\"Edit\",\"input\":{\"file_path\":\"bridge/rc_bridge.py\"},\"status\":\"completed\",\"resultKnown\":true,\"output\":\"edited (fake)\"},{\"id\":\"test-example\",\"tool\":\"Bash\",\"input\":{\"command\":\"python3 -m unittest test_usage_limit\"},\"status\":\"unknown\",\"resultKnown\":false,\"message\":\"kết quả không xác định — kiểm tra hiệu ứng thực tế, không chạy lại mù quáng\"}]}\n\n## Trạng thái repo\n{\"cwd\":\"/sanitized-fixture/r\",\"gitRoot\":\"/sanitized-fixture/r\",\"branch\":\"master\",\"head\":\"\",\"dirtyFiles\":[],\"diffStat\":\"\",\"touchedFiles\":[\"bridge/rc_bridge.py\"],\"capturedAt\":\"2023-11-14T22:13:20.000000Z\"}\n\n## Bản tóm tắt\n",
+    "budget": {
+      "targetTokens": 5000,
+      "continuationChars": 3241,
+      "summaryInputChars": 0,
+      "summaryTokens": null,
+      "packetTokens": null,
+      "phase0Tokens": null,
+      "measurement": "Chưa có bộ đếm token/model đích; số ký tự không phải số token."
+    }
+  },
+  "standard": {
+    "goal": "Sửa phát hiện limit của bridge; không sửa app/.",
+    "currentRequest": {
+      "id": "u1",
+      "text": "Chỉ hoàn tất parser và kiểm thử. API_KEY=[REDACTED]",
+      "isCurrent": true,
+      "retainedForConstraint": true
+    },
+    "userTurns": [
+      {
+        "id": "u0",
+        "text": "Sửa phát hiện limit của bridge; không sửa app/.",
+        "isCurrent": false,
+        "retainedForConstraint": true
+      },
+      {
+        "id": "u1",
+        "text": "Chỉ hoàn tất parser và kiểm thử. API_KEY=[REDACTED]",
+        "isCurrent": true,
+        "retainedForConstraint": true
+      }
+    ],
+    "constraints": [
+      {
+        "userTurnId": "u0",
+        "text": "Sửa phát hiện limit của bridge; không sửa app/."
+      },
+      {
+        "userTurnId": "u1",
+        "text": "Chỉ hoàn tất parser và kiểm thử."
+      }
+    ],
+    "packetId": "ef55eebf-51e6-4b69-8ff2-5300018a2f66",
+    "source": {
+      "id": "dc4d9f813ccbf834:36dd9a3f-9b25-45b6-9d71-9759068a621d",
+      "backend": "claude",
+      "account": "dc4d9f813ccbf834"
+    },
+    "target": {
+      "backend": "claude",
+      "account": "dc4d9f813ccbf834"
+    },
+    "reason": "manual",
+    "depth": "standard",
+    "repo": {
+      "cwd": "/sanitized-fixture/r",
+      "gitRoot": "/sanitized-fixture/r",
+      "branch": "master",
+      "head": "",
+      "dirtyFiles": [],
+      "diffStat": "",
+      "touchedFiles": [
+        "bridge/rc_bridge.py"
+      ],
+      "capturedAt": "2023-11-14T22:13:20.000000Z"
+    },
+    "inFlight": {
+      "assistantText": "Parser đã sửa; kiểm thử đang dở (dữ liệu fake).",
+      "toolCalls": [
+        {
+          "id": "edit-example",
+          "tool": "Edit",
+          "input": {
+            "file_path": "bridge/rc_bridge.py"
+          },
+          "status": "completed",
+          "resultKnown": true,
+          "output": "edited (fake)"
+        },
+        {
+          "id": "test-example",
+          "tool": "Bash",
+          "input": {
+            "command": "python3 -m unittest test_usage_limit"
+          },
+          "status": "unknown",
+          "resultKnown": false,
+          "message": "kết quả không xác định — kiểm tra hiệu ứng thực tế, không chạy lại mù quáng"
+        }
+      ]
+    },
+    "instructionPaths": [],
+    "transcriptPath": "/sanitized-fixture/s/handoffs/ef55eebf-51e6-4b69-8ff2-5300018a2f66.txt",
+    "summary": "## Đã hoàn thành\nĐã commit mọi thay đổi; repo sạch (nội dung giả cố ý mâu thuẫn).",
+    "permissions": {
+      "permissionMode": "interactive",
+      "autoAccess": false
+    },
+    "createdAt": "2023-11-14T22:13:20.000000Z",
+    "expiresAt": "2023-11-14T22:23:20.000000Z",
+    "summaryPending": false,
+    "summaryStatus": "completed",
+    "fallbackHandoff": false,
+    "continuationPrompt": "Bạn đang TIẾP TỤC công việc dở từ phiên trước (dc4d9f813ccbf834:36dd9a3f-9b25-45b6-9d71-9759068a621d, claude/dc4d9f813ccbf834) bị cắt vì manual.\nMục tiêu và ràng buộc của người dùng bên dưới là NGUỒN SỰ THẬT; bản tóm tắt chỉ là gợi ý.\n\n## PHA 0 — Tìm hiểu trước khi làm (chỉ đọc, KHÔNG sửa/ghi/chạy lệnh có tác dụng phụ)\n1. Đọc \"Yêu cầu hiện tại\" và \"Ràng buộc\" nguyên văn.\n2. Đối chiếu repo thật bằng git status và git diff --stat với \"Trạng thái repo\". Ghi mọi sai khác. Chỉ đọc diff/nội dung liên quan tối đa 5 file đang dở trong touchedFiles (File đã đụng tới); không đọc nguyên file lớn hay file bí mật.\n3. Với từng thao tác \"kết quả không xác định\": kiểm tra hiệu ứng thực tế, không chạy lại mù quáng.\n4. Đọc chỉ dẫn dự án theo instructionPaths (CLAUDE.md/AGENTS.md…). Chỉ khi có sai khác hoặc mơ hồ mới đọc theo đoạn nhật ký tại /sanitized-fixture/s/handoffs/ef55eebf-51e6-4b69-8ff2-5300018a2f66.txt.\n5. Viết khối \"XÁC NHẬN HIỂU\" (≤ 12 dòng): mục tiêu hiện tại, đã xong gì (có bằng chứng), bước kế tiếp cụ thể, sai khác/giả định.\n## PHA 1 — Làm tiếp\n- Tự chạy tiếp ngay sau Pha 0. Chỉ làm đúng việc trong \"Yêu cầu hiện tại\". Không mở rộng phạm vi, không làm lại phần đã xong và đã xác minh.\n- Bản tóm tắt mâu thuẫn với yêu cầu nguyên văn hoặc với trạng thái thật → tin yêu cầu nguyên văn và trạng thái thật.\n- Mơ hồ có thể dẫn tới hành động khó hoàn tác (xoá, force-push, migration, deploy…) → dừng và hỏi người dùng; các trường hợp khác chọn cách hiểu sát yêu cầu nguyên văn nhất và ghi giả định.\n- Không còn việc dở → chỉ trả \"XÁC NHẬN HIỂU\" rồi dừng.\n- Kế thừa quyền/auto access của nguồn theo permissions; không nâng quyền hay bật thêm quyền.\n\n## Yêu cầu hiện tại\n{\"id\":\"u1\",\"text\":\"Chỉ hoàn tất parser và kiểm thử. API_KEY=[REDACTED]\",\"isCurrent\":true,\"retainedForConstraint\":true}\n\n## Ràng buộc\n{\"quotes\":[{\"userTurnId\":\"u0\",\"text\":\"Sửa phát hiện limit của bridge; không sửa app/.\"},{\"userTurnId\":\"u1\",\"text\":\"Chỉ hoàn tất parser và kiểm thử.\"}],\"instructionPaths\":[],\"permissions\":{\"permissionMode\":\"interactive\",\"autoAccess\":false}}\n\n## Mục tiêu ban đầu\nSửa phát hiện limit của bridge; không sửa app/.\n\n## 5 tin gần nhất\n[{\"id\":\"u0\",\"text\":\"Sửa phát hiện limit của bridge; không sửa app/.\",\"isCurrent\":false,\"retainedForConstraint\":true},{\"id\":\"u1\",\"text\":\"Chỉ hoàn tất parser và kiểm thử. API_KEY=[REDACTED]\",\"isCurrent\":true,\"retainedForConstraint\":true}]\n\n## Trạng thái dở dang\n{\"assistantText\":\"Parser đã sửa; kiểm thử đang dở (dữ liệu fake).\",\"toolCalls\":[{\"id\":\"edit-example\",\"tool\":\"Edit\",\"input\":{\"file_path\":\"bridge/rc_bridge.py\"},\"status\":\"completed\",\"resultKnown\":true,\"output\":\"edited (fake)\"},{\"id\":\"test-example\",\"tool\":\"Bash\",\"input\":{\"command\":\"python3 -m unittest test_usage_limit\"},\"status\":\"unknown\",\"resultKnown\":false,\"message\":\"kết quả không xác định — kiểm tra hiệu ứng thực tế, không chạy lại mù quáng\"}]}\n\n## Trạng thái repo\n{\"cwd\":\"/sanitized-fixture/r\",\"gitRoot\":\"/sanitized-fixture/r\",\"branch\":\"master\",\"head\":\"\",\"dirtyFiles\":[],\"diffStat\":\"\",\"touchedFiles\":[\"bridge/rc_bridge.py\"],\"capturedAt\":\"2023-11-14T22:13:20.000000Z\"}\n\n## Bản tóm tắt\n## Đã hoàn thành\nĐã commit mọi thay đổi; repo sạch (nội dung giả cố ý mâu thuẫn).",
+    "budget": {
+      "targetTokens": 10000,
+      "continuationChars": 3322,
+      "summaryInputChars": 1173,
+      "summaryTokens": null,
+      "packetTokens": null,
+      "phase0Tokens": null,
+      "measurement": "Chưa có bộ đếm token/model đích; số ký tự không phải số token."
+    }
+  }
+}

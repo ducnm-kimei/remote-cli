@@ -161,7 +161,11 @@ void main() {
         );
         expect(find.text('Kiểm tra lại'), findsOneWidget);
         final open = find.widgetWithText(FilledButton, 'Mở Chat');
-        await tester.ensureVisible(open);
+        await tester.scrollUntilVisible(
+          open,
+          300,
+          scrollable: find.byType(Scrollable).first,
+        );
         expect(tester.widget<FilledButton>(open).onPressed, isNotNull);
         await tester.tap(open);
         await tester.pumpAndSettle();
@@ -252,61 +256,75 @@ void main() {
     },
   );
 
-  testWidgets(
-    'account login shows browser, sends pasted code and confirms status',
-    (tester) async {
-      final ssh = LoginSsh();
-      final flow = CliLoginFlow(
-        AgentBackendId.claude,
-        '/remote/claude',
-        CliLoginService(ssh, loadScript: () async => '# fixture'),
-      );
-      addTearDown(flow.dispose);
-      await flow.check();
-      Uri? opened;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: CliLoginCard(
-                flow: flow,
-                openBrowser: (_, uri) async {
-                  opened = uri;
-                },
+  for (final (format, expected, output) in [
+    ('legacy', claudeLoginUrl, '\x1b[32m$claudeLoginUrl\x1b[0m\nPaste code: '),
+    ('short', claudeShortLoginUrl, claudeShortLoginOutput),
+    ('arbitrary', arbitraryLoginUrl, hyperlinkLoginOutput(arbitraryLoginUrl)),
+  ]) {
+    testWidgets(
+      'account login opens browser, keeps code input and confirms status; format=$format',
+      (tester) async {
+        final ssh = LoginSsh();
+        final flow = CliLoginFlow(
+          AgentBackendId.claude,
+          '/remote/claude',
+          CliLoginService(ssh, loadScript: () async => '# fixture'),
+        );
+        addTearDown(flow.dispose);
+        await flow.check();
+        Uri? opened;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: CliLoginCard(
+                  flow: flow,
+                  openBrowser: (_, uri) async {
+                    opened = uri;
+                  },
+                ),
               ),
             ),
           ),
-        ),
-      );
-      await tester.tap(find.byKey(const ValueKey('login-account-claude')));
-      await tester.pump();
-      await tester.pump();
-      ssh.ptys.single.emit('\x1b[32m$claudeLoginUrl\x1b[0m\nPaste code: ');
-      await tester.pump();
-      await tester.ensureVisible(
-        find.byKey(const ValueKey('login-browser-claude')),
-      );
-      await tester.tap(find.byKey(const ValueKey('login-browser-claude')));
-      expect(opened?.host, 'claude.ai');
-      final code = generatedCredential();
-      final field = find.byKey(const ValueKey('login-code-claude'));
-      await tester.ensureVisible(field);
-      await tester.enterText(field, code);
-      await tester.testTextInput.receiveAction(TextInputAction.done);
-      await tester.pump();
-      expect(ssh.ptys.single.writes.single == '$code\r', isTrue);
-      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
-      ssh.loggedIn = true;
-      ssh.ptys.single.emit('Login successful\n');
-      await tester.runAsync(login_test.flushLogin);
-      expect(flow.state.phase, CliLoginPhase.loggedIn);
-      await tester.pumpAndSettle();
-      expect(find.text('Claude Code · Đã đăng nhập'), findsOneWidget);
-      expect(find.byIcon(Icons.check_circle), findsOneWidget);
-      expect(find.byType(Card), findsNothing);
-      expect(tester.takeException(), isNull);
-    },
-  );
+        );
+        await tester.tap(find.byKey(const ValueKey('login-account-claude')));
+        await tester.pump();
+        await tester.pump();
+        ssh.ptys.single.emit(output);
+        await tester.pump();
+        expect(flow.state.canOpenUrl, isTrue);
+        expect(flow.state.awaitingCode, isTrue);
+        expect(find.text(truncatedLoginLinkError), findsNothing);
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('login-browser-claude')),
+        );
+        await tester.tap(find.byKey(const ValueKey('login-browser-claude')));
+        await tester.pump();
+        expect(opened.toString(), expected);
+        expect(flow.state.phase, CliLoginPhase.running);
+        expect(ssh.ptys.single.closed, isFalse);
+        final code = generatedCredential();
+        final field = find.byKey(const ValueKey('login-code-claude'));
+        expect(field, findsOneWidget);
+        expect(find.text('CLI đang chờ mã xác nhận'), findsOneWidget);
+        await tester.ensureVisible(field);
+        await tester.enterText(field, code);
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pump();
+        expect(ssh.ptys.single.writes.single == '$code\r', isTrue);
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+        ssh.loggedIn = true;
+        ssh.ptys.single.emit('Login successful\n');
+        await tester.runAsync(login_test.flushLogin);
+        expect(flow.state.phase, CliLoginPhase.loggedIn);
+        await tester.pumpAndSettle();
+        expect(find.text('Claude Code · Đã đăng nhập'), findsOneWidget);
+        expect(find.byIcon(Icons.check_circle), findsOneWidget);
+        expect(find.byType(Card), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   for (final missingResponseType in [false, true]) {
     testWidgets(

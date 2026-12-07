@@ -48,9 +48,10 @@ class HeadlessTest(unittest.TestCase):
         sid, _ = self.session_fixture()
         wrapper = self.work / "fixture" / "claude"
         wrapper.parent.mkdir()
-        wrapper.write_text("import time\ntime.sleep(1.5)\n")
+        wrapper.write_text("import sys\nsys.stdin.read()\n")
         marker = "fixture-private-" + uuid.uuid4().hex
-        child = subprocess.Popen([sys.executable, str(wrapper), "-p", "--session-id", sid, marker], cwd=self.work)
+        child = subprocess.Popen([sys.executable, str(wrapper), "-p", "--session-id", sid, marker],
+                                 cwd=self.work, stdin=subprocess.PIPE)
         try:
             self.open_bridge()
             page = self.bridge.sessions("claude")
@@ -60,7 +61,13 @@ class HeadlessTest(unittest.TestCase):
             self.assertNotIn(marker, json.dumps(page))
             self.assertNotIn(marker, json.dumps(self.bridge.processes))
         finally:
-            child.wait(timeout=5)  # The inspected process exits naturally; no signals.
+            child.stdin.close()  # Keep it alive until inspection has completed, then release via EOF.
+            try:
+                child.wait(timeout=20)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=20)
         self.scan({})
         self.bridge.missing_since[value["id"]] = time.monotonic() - 8
         self.assertEqual(self.value(sid)["state"], "finished")
@@ -220,7 +227,7 @@ class HeadlessTest(unittest.TestCase):
         self.open_bridge()
         self.scan(self.process(sid, headless=False))
         value = self.value(sid)
-        self.assertEqual((value["state"], value["liveOnTerminal"], value["liveKind"]), ("idle", True, "interactive"))
+        self.assertEqual((value["state"], value["liveOnTerminal"], value["liveKind"]), ("finished", True, "interactive"))
 
     def test_regular_http_reads_snapshot_header_without_process_agy_or_directory_scan(self):
         self.session_fixture()
@@ -244,18 +251,22 @@ class HeadlessTest(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         def probe():
             entered.set()
-            release.wait(2)
+            if not release.wait(20):
+                raise AssertionError("Snapshot probe was not released")
             return {}
         with mock.patch.object(rc, "process_snapshot", side_effect=probe) as ps:
             workers = [threading.Thread(target=lambda: self.bridge.refresh_snapshot(True)) for _ in range(4)]
             for worker in workers:
                 worker.start()
-            self.assertTrue(entered.wait(1))
-            self.assertTrue(self.bridge.lock.acquire(timeout=.2))
-            self.bridge.lock.release()
-            release.set()
+            try:
+                self.assertTrue(entered.wait(20), "Snapshot probe did not start")
+                self.assertTrue(self.bridge.lock.acquire(timeout=5), "Snapshot probe held the common lock")
+                self.bridge.lock.release()
+            finally:
+                release.set()
             for worker in workers:
-                worker.join(3)
+                worker.join(20)
+                self.assertFalse(worker.is_alive())
             self.assertEqual(ps.call_count, 1)
             self.bridge.refresh_snapshot(True)
             self.assertEqual(ps.call_count, 1)

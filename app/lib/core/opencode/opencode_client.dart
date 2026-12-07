@@ -78,6 +78,7 @@ class OpencodeClient {
   // change. The resolver also covers deferred delivery after a lane handoff.
   static final _systemPrompts = Expando<Future<String?> Function()>();
   static final _scopes = Expando<TunnelHttpScope>();
+  static final _globalSessionSupport = Expando<bool>();
 
   TunnelHttpScope get _scope =>
       _scopes[this] ??= TunnelHttpScope.forUrl(baseUrl);
@@ -177,6 +178,68 @@ class OpencodeClient {
           .map(OpencodeSession.fromJson)
           .where((session) => session.id.isNotEmpty)
           .toList();
+
+  // null means this v1 server needs directory-scoped discovery. Cache only an
+  // unsupported route; transport/server failures must still fail the refresh.
+  Future<List<OpencodeSession>?> globalSessions() async {
+    if (_globalSessionSupport[this] == false) return null;
+    final sessions = <String, OpencodeSession>{};
+    final cursors = <String>{};
+    String? cursor;
+    do {
+      String? nextCursor;
+      Object? response;
+      try {
+        response = await _request(
+          'GET',
+          '/experimental/session',
+          query: {
+            'limit': '200',
+            // Include archives for the existing archive/restore UI, and keep
+            // children so their status can protect a running parent.
+            'archived': 'true',
+            'cursor': ?cursor,
+          },
+          onResponse: (headers) {
+            nextCursor = jsonString(headers.value('x-next-cursor'));
+            if (nextCursor != null) return;
+            for (final match in RegExp(
+              r'<([^>]+)>;\s*rel="?next"?',
+            ).allMatches(headers.value('link') ?? '')) {
+              nextCursor = jsonString(
+                Uri.tryParse(match.group(1)!)?.queryParameters['cursor'],
+              );
+              if (nextCursor != null) return;
+            }
+          },
+        );
+      } on OpencodeHttpException catch (error) {
+        if (cursor == null &&
+            const {404, 405, 501}.contains(error.statusCode)) {
+          _globalSessionSupport[this] = false;
+          return null;
+        }
+        rethrow;
+      } on OpencodeProtocolMismatchException {
+        // Older servers can return the web app HTML for an unknown API route.
+        if (cursor != null) rethrow;
+        _globalSessionSupport[this] = false;
+        return null;
+      }
+      for (final row in _objects(response)) {
+        final session = OpencodeSession.fromJson(row);
+        if (session.id.isNotEmpty) {
+          sessions.putIfAbsent(session.id, () => session);
+        }
+      }
+      if (nextCursor == null) break;
+      if (!cursors.add(nextCursor!)) {
+        throw const FormatException('Con trỏ danh sách session bị lặp.');
+      }
+      cursor = nextCursor;
+    } while (true);
+    return sessions.values.toList();
+  }
 
   Future<OpencodeSession> createSession(
     String directory, {

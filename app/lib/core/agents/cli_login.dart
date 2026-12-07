@@ -24,27 +24,29 @@ enum CliLoginPhase {
 const truncatedLoginLinkError = 'Liên kết đăng nhập bị cắt, hãy thử lại';
 const _maxLoginUrlLength = 4096;
 
-bool _allowedLoginUri(Uri uri) {
-  if (uri.scheme != 'https' ||
-      uri.userInfo.isNotEmpty ||
-      uri.port != 443 ||
-      uri.toString().length > _maxLoginUrlLength) {
+bool _allowedLoginUri(Uri uri, AgentBackendId backendId) {
+  if (uri.scheme != 'https' || uri.toString().length > _maxLoginUrlLength) {
     return false;
   }
+  if (backendId == AgentBackendId.claude) return true;
+  if (uri.userInfo.isNotEmpty || uri.port != 443) return false;
   final host = uri.host.toLowerCase();
   return host == 'claude.ai' ||
       host.endsWith('.claude.ai') ||
       host == 'console.anthropic.com' ||
       host == 'platform.claude.com' ||
+      (host == 'claude.com' && uri.path == '/cai/oauth/authorize') ||
       host == 'accounts.google.com' ||
       host == 'antigravity.google' ||
       host.endsWith('.antigravity.google') ||
       host == 'auth.openai.com';
 }
 
-/// Device verification has no authorization query; authorization URLs do.
-bool isCompleteLoginUrl(Uri uri) {
-  if (!_allowedLoginUri(uri) || uri.hasFragment) return false;
+/// Claude trusts CLI-provided HTTPS links; other backends keep OAuth validation.
+bool isCompleteLoginUrl(Uri uri, {required AgentBackendId backendId}) {
+  if (!_allowedLoginUri(uri, backendId)) return false;
+  if (backendId == AgentBackendId.claude) return true;
+  if (uri.hasFragment) return false;
   if (uri.host == 'auth.openai.com' &&
       uri.path == '/codex/device' &&
       !uri.hasQuery) {
@@ -68,6 +70,7 @@ bool isCompleteLoginUrl(Uri uri) {
 
 class CliLoginState {
   const CliLoginState({
+    required this.backendId,
     this.phase = CliLoginPhase.checking,
     this.output = '',
     this.url,
@@ -78,6 +81,7 @@ class CliLoginState {
     this.rechecking = false,
   });
 
+  final AgentBackendId backendId;
   final CliLoginPhase phase;
   final String output;
   final Uri? url;
@@ -87,7 +91,8 @@ class CliLoginState {
   final bool apiKey;
   final bool rechecking;
 
-  bool get canOpenUrl => url != null && isCompleteLoginUrl(url!);
+  bool get canOpenUrl =>
+      url != null && isCompleteLoginUrl(url!, backendId: backendId);
   String? get urlError =>
       url != null && !canOpenUrl ? truncatedLoginLinkError : null;
 
@@ -114,12 +119,20 @@ class CliLoginState {
 /// A streaming terminal parser: OSC/CSI sequences may span SSH packets. Raw
 /// output never leaves this short-lived buffer and is never a diagnostic log.
 class LoginOutput {
-  LoginOutput({this.onTerminalQuery, this.ptyWidth = 120});
+  LoginOutput({
+    required this.backendId,
+    this.onTerminalQuery,
+    this.ptyWidth = 120,
+  });
+  final AgentBackendId backendId;
   final void Function(String response)? onTerminalQuery;
   final int ptyWidth;
   String _escape = '';
+  bool _discardOsc = false;
   String _plain = '';
   bool _afterCr = false;
+  bool _hasHyperlink = false;
+  Uri? _hyperlinkUrl;
   final _urlSpans = <(int, int)>[];
   static final _urlToken = RegExp(r'''https://[^\s<>"\x1b]+''');
   static final _urlFragment = RegExp(
@@ -143,9 +156,8 @@ class LoginOutput {
         if (_escape == '\x1b[' || _escape == '\x1b]') continue;
         if (_escape.startsWith('\x1b]')) {
           if (c == '\x07' || _escape.endsWith('\x1b\\')) {
-            if (_escape.startsWith('\x1b]11;?')) {
-              onTerminalQuery?.call('\x1b]11;rgb:0000/0000/0000\x07');
-            }
+            if (!_discardOsc) _finishOsc();
+            _discardOsc = false;
             _escape = '';
           }
         } else if (_escape.startsWith('\x1b[')) {
@@ -159,7 +171,15 @@ class LoginOutput {
         } else {
           _escape = '';
         }
-        if (_escape.length > 8192) _escape = '';
+        if (_escape.length > 8192) {
+          if (_escape.startsWith('\x1b]8;')) {
+            _hasHyperlink = true;
+            _hyperlinkUrl = null;
+          }
+          // Keep consuming oversized OSC payloads until their terminator.
+          _discardOsc = _escape.startsWith('\x1b]');
+          _escape = _discardOsc ? '\x1b]${c == '\x1b' ? c : ''}' : '';
+        }
         continue;
       }
       if (rune == 27 || rune == 0x9b || rune == 0x9d) {
@@ -181,6 +201,7 @@ class LoginOutput {
     }
     if (_plain.length > 32768) _plain = _plain.substring(_plain.length - 32768);
     _findUrls();
+    if (_hasHyperlink) url = _hyperlinkUrl;
     awaitingCode = RegExp(
       r'(?:paste|enter|dán|nhập)[^\n]{0,80}(?:code|mã|url)|(?:code|mã)[^\n]{0,40}:',
       caseSensitive: false,
@@ -193,6 +214,27 @@ class LoginOutput {
       r'login failed|authentication failed|invalid (?:code|api key)|access denied|authorization failed|token exchange failed|expired code',
       caseSensitive: false,
     ).hasMatch(_plain);
+  }
+
+  void _finishOsc() {
+    if (_escape.startsWith('\x1b]8;')) {
+      final end = _escape.length - (_escape.endsWith('\x07') ? 1 : 2);
+      final separator = _escape.indexOf(';', 4);
+      if (separator >= 0 && separator + 1 < end) {
+        _hasHyperlink = true;
+        _hyperlinkUrl = _parseLoginUri(_escape.substring(separator + 1, end));
+      }
+    } else if (_escape.startsWith('\x1b]11;?')) {
+      onTerminalQuery?.call('\x1b]11;rgb:0000/0000/0000\x07');
+    }
+  }
+
+  Uri? _parseLoginUri(String text) {
+    if (text.length > _maxLoginUrlLength) return null;
+    final candidate = Uri.tryParse(text);
+    return candidate != null && _allowedLoginUri(candidate, backendId)
+        ? candidate
+        : null;
   }
 
   void _findUrls() {
@@ -254,8 +296,8 @@ class LoginOutput {
             RegExp(r'%(?![A-Fa-f0-9]{2})').hasMatch(text)) {
           continue;
         }
-        final candidate = Uri.tryParse(text);
-        if (candidate != null && _allowedLoginUri(candidate)) url = candidate;
+        final candidate = _parseLoginUri(text);
+        if (candidate != null) url = candidate;
       }
       offset += line.length + 1;
     }
@@ -306,7 +348,10 @@ class LoginOutput {
   void clear() {
     _plain = '';
     _escape = '';
+    _discardOsc = false;
     _afterCr = false;
+    _hasHyperlink = false;
+    _hyperlinkUrl = null;
     _urlSpans.clear();
     _known.clear();
     url = null;
@@ -432,16 +477,18 @@ class CliLoginFlow extends ChangeNotifier {
     this.timeout = const Duration(minutes: 5),
     bool previouslyLoggedIn = false,
   }) : state = CliLoginState(
+         backendId: id,
          phase: previouslyLoggedIn
              ? CliLoginPhase.loggedIn
              : CliLoginPhase.checking,
-       );
+       ),
+       _output = LoginOutput(backendId: id);
   final AgentBackendId id;
   final String binary;
   final CliLoginService service;
   final Duration timeout;
   CliLoginState state;
-  LoginOutput _output = LoginOutput();
+  LoginOutput _output;
   SshPtySession? _pty;
   StreamSubscription<String>? _subscription;
   Timer? _deadline;
@@ -463,11 +510,12 @@ class CliLoginFlow extends ChangeNotifier {
     _publish(
       state.phase == CliLoginPhase.loggedIn
           ? CliLoginState(
+              backendId: id,
               phase: CliLoginPhase.loggedIn,
               apiKey: state.apiKey,
               rechecking: true,
             )
-          : const CliLoginState(),
+          : CliLoginState(backendId: id),
     );
     try {
       final result = await service
@@ -476,6 +524,7 @@ class CliLoginFlow extends ChangeNotifier {
       if (_disposed || generation != _generation) return;
       _publish(
         CliLoginState(
+          backendId: id,
           phase: switch (result.$1) {
             AgentLoginStatus.loggedIn ||
             AgentLoginStatus.notRequired => CliLoginPhase.loggedIn,
@@ -487,7 +536,7 @@ class CliLoginFlow extends ChangeNotifier {
       );
     } catch (_) {
       if (!_disposed && generation == _generation) {
-        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
+        _publish(CliLoginState(backendId: id, phase: CliLoginPhase.unknown));
       }
     }
   }
@@ -497,7 +546,7 @@ class CliLoginFlow extends ChangeNotifier {
     _verifying = false;
     unawaited(_stop());
     _output.clear();
-    _publish(const CliLoginState(phase: CliLoginPhase.choosing));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.choosing));
   }
 
   Future<void> start() async {
@@ -506,6 +555,7 @@ class CliLoginFlow extends ChangeNotifier {
     final generation = ++_generation;
     _output.clear();
     _output = LoginOutput(
+      backendId: id,
       ptyWidth: CliLoginService.ptyWidth,
       onTerminalQuery: (response) {
         final pty = _pty;
@@ -514,7 +564,7 @@ class CliLoginFlow extends ChangeNotifier {
         }
       },
     );
-    _publish(const CliLoginState(phase: CliLoginPhase.running));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.running));
     _deadline = Timer(timeout, () {
       if (generation == _generation) {
         _fail('Đăng nhập quá thời gian chờ (5 phút). Hãy thử lại.');
@@ -535,6 +585,7 @@ class CliLoginFlow extends ChangeNotifier {
               _output.add(chunk);
               _publish(
                 CliLoginState(
+                  backendId: id,
                   phase: CliLoginPhase.running,
                   output: _output.display,
                   url: _output.url,
@@ -613,7 +664,7 @@ class CliLoginFlow extends ChangeNotifier {
   Future<void> _verify(int generation) async {
     if (_disposed || _verifying || generation != _generation) return;
     _verifying = true;
-    _publish(const CliLoginState(phase: CliLoginPhase.verifying));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.verifying));
     try {
       await _stop();
       final result = await service
@@ -621,7 +672,7 @@ class CliLoginFlow extends ChangeNotifier {
           .timeout(const Duration(seconds: 35));
       if (_disposed || generation != _generation) return;
       if (result.$1 == AgentLoginStatus.unknown) {
-        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
+        _publish(CliLoginState(backendId: id, phase: CliLoginPhase.unknown));
         return;
       }
       if (result.$1 == AgentLoginStatus.loggedOut) {
@@ -629,10 +680,16 @@ class CliLoginFlow extends ChangeNotifier {
         return;
       }
       _output.clear();
-      _publish(CliLoginState(phase: CliLoginPhase.loggedIn, apiKey: result.$2));
+      _publish(
+        CliLoginState(
+          backendId: id,
+          phase: CliLoginPhase.loggedIn,
+          apiKey: result.$2,
+        ),
+      );
     } catch (_) {
       if (!_disposed && generation == _generation) {
-        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
+        _publish(CliLoginState(backendId: id, phase: CliLoginPhase.unknown));
       }
     } finally {
       if (generation == _generation) _verifying = false;
@@ -643,7 +700,7 @@ class CliLoginFlow extends ChangeNotifier {
     if (state.busy) return;
     await _stop();
     final generation = ++_generation;
-    _publish(const CliLoginState(phase: CliLoginPhase.verifying));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.verifying));
     try {
       await service
           .saveKey(id, binary, key.trim())
@@ -664,7 +721,7 @@ class CliLoginFlow extends ChangeNotifier {
     _verifying = false;
     unawaited(_stop());
     _output.clear();
-    _publish(const CliLoginState(phase: CliLoginPhase.skipped));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.skipped));
   }
 
   void _fail(String message) {
@@ -675,6 +732,7 @@ class CliLoginFlow extends ChangeNotifier {
     // Details are deliberately categorical, never raw PTY or exception text.
     _publish(
       CliLoginState(
+        backendId: id,
         phase: CliLoginPhase.failed,
         error: message,
         detail:

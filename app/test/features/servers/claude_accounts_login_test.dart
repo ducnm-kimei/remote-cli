@@ -90,20 +90,15 @@ void main() {
       );
       await tester.pumpWidget(screen('one'));
       await tester.pumpAndSettle();
-      expect(find.text('claude3 · fixture@example.test · pro'), findsOneWidget);
+      expect(find.text('claude3'), findsOneWidget);
+      expect(find.text('fixture@example.test'), findsOneWidget);
+      expect(find.text('Pro'), findsOneWidget);
       expect(find.text('Server B default'), findsNothing);
-      final switchAccount = find.byKey(
-        const ValueKey('switch-claude-account-alt'),
-      );
+      final switchAccount = find.byKey(const ValueKey('account-menu-alt'));
       await tester.ensureVisible(switchAccount);
       await tester.tap(switchAccount);
       await tester.pumpAndSettle();
-      final login = find.descendant(
-        of: find.byKey(const ValueKey('claude-account-alt')),
-        matching: find.byKey(const ValueKey('login-account-claude')),
-      );
-      await tester.ensureVisible(login);
-      await tester.tap(login);
+      await tester.tap(find.text('Đăng nhập lại / Đổi tài khoản'));
       await tester.pump();
       await tester.pump();
       expect(ssh.ptys, hasLength(1));

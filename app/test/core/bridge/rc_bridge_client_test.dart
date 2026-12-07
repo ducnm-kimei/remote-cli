@@ -49,6 +49,82 @@ void main() {
     unawaited(request.response.close());
   }
 
+  test('account APIs authenticate, preserve metadata and encode management requests', () async {
+    final account = {
+      'id': 'account',
+      'label': 'Công việc',
+      'configDir': '/home/fixture/.claude-work',
+      'loggedIn': true,
+      'createdBy': 'app',
+      'hidden': false,
+      'sessionCount': 12,
+      'busy': true,
+      'limit': {
+        'blocked': true,
+        'until': '2026-12-07T12:00:00Z',
+        'scope': 'account',
+        'warning': false,
+      },
+    };
+    server.listen((request) async {
+      expect(
+        request.headers.value(HttpHeaders.authorizationHeader),
+        'Basic ${base64Encode(utf8.encode('rc:$password'))}',
+      );
+      calls.add('${request.method} ${request.uri}');
+      final raw = await utf8.decoder.bind(request).join();
+      if (raw.isNotEmpty) bodies.add(jsonDecode(raw) as Map<String, dynamic>);
+      respond(request, request.method == 'GET' ? [account] : account);
+    });
+    final rows = await client.accounts(includeHidden: true, refresh: true);
+    expect(rows.single.createdBy, 'app');
+    expect(rows.single.hidden, isFalse);
+    expect(rows.single.sessionCount, 12);
+    expect(rows.single.busy, isTrue);
+    expect(rows.single.limit!.blocked, isTrue);
+    expect(rows.single.limit!.resetsAt, DateTime.utc(2026, 12, 7, 12));
+    expect(rows.single.limit!.scope, 'account');
+    expect(rows.single.limit!.warning, isFalse);
+    expect((await client.addAccount('Công việc')).id, 'account');
+    await client.hideAccount('account /?');
+    await client.restoreAccount('account');
+    await client.logoutAccount('account');
+    expect(bodies.single, {'label': 'Công việc'});
+    expect(calls, [
+      'GET /accounts?includeHidden=1&refresh=1',
+      'POST /accounts',
+      'DELETE /accounts/account%20%2F%3F?mode=hide',
+      'POST /accounts/account/restore',
+      'POST /accounts/account/logout',
+    ]);
+  });
+
+  test('account limits prefer until and retain legacy reset field support', () {
+    final reset = DateTime.utc(2026, 12, 7, 12);
+    final limit = BridgeAccountLimit.fromJson({
+      'blocked': false,
+      'until': reset.toIso8601String(),
+      'resetsAt': reset.add(const Duration(hours: 1)).toIso8601String(),
+      'resetAt': reset.add(const Duration(hours: 2)).toIso8601String(),
+      'scope': 'session',
+      'warning': true,
+    });
+    expect(limit.resetsAt, reset);
+    expect(limit.scope, 'session');
+    expect(limit.warning, isTrue);
+    expect(limit.blocked, isFalse);
+    for (final field in ['resetsAt', 'resetAt']) {
+      expect(
+        BridgeAccountLimit.fromJson({field: reset.toIso8601String()}).resetsAt,
+        reset,
+      );
+    }
+    final unknown = BridgeAccountLimit.fromJson({'until': null});
+    expect(unknown.resetsAt, isNull);
+    expect(unknown.scope, isNull);
+    expect(unknown.warning, isFalse);
+  });
+
   test(
     'all v1 APIs authenticate and preserve normalized data and IDs',
     () async {
@@ -415,23 +491,49 @@ void main() {
     },
   );
 
-  test(
-    'two failed REST requests report transport loss without logging bodies',
-    () async {
-      server.listen(
-        (request) => respond(request, {
-          'error': {'code': 'unavailable', 'message': 'Unavailable'},
-        }, status: 503),
+  test('five HTTP 500 responses never report transport loss', () async {
+    server.listen(
+      (request) => respond(request, {
+        'error': {'code': 'unavailable', 'message': 'Unavailable'},
+      }, status: 500),
+    );
+    var failures = 0;
+    client.onTransportFailure = () => failures++;
+    for (var i = 0; i < 5; i++) {
+      await expectLater(
+        client.permissions(),
+        throwsA(isA<RcBridgeException>()),
       );
+    }
+    expect(failures, 0);
+  });
+
+  test('two REST timeouts report a failure for health probing', () async {
+    server.listen((request) {});
+    var failures = 0;
+    client.onTransportFailure = () => failures++;
+    for (var i = 0; i < 2; i++) {
+      await expectLater(client.permissions(), throwsA(isA<TimeoutException>()));
+    }
+    expect(failures, 1);
+  });
+
+  test(
+    'history has an independent timeout and does not count as transport loss',
+    () async {
+      final responses = <HttpResponse>[];
+      server.listen((request) {
+        responses.add(request.response);
+      });
       var failures = 0;
       client.onTransportFailure = () => failures++;
-      for (var i = 0; i < 2; i++) {
-        await expectLater(
-          client.permissions(),
-          throwsA(isA<RcBridgeException>()),
-        );
-      }
-      expect(failures, 1);
+      final history = client.messages('s1');
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(responses, hasLength(1));
+      responses.single.write('[]');
+      await responses.single.close();
+      expect(await history, isEmpty);
+      expect(failures, 0);
     },
   );
 }

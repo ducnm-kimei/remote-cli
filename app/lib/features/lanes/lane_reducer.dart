@@ -54,18 +54,27 @@ OpencodeProject projectForSession(
       .where((project) => project.id == session.projectId)
       .firstOrNull;
   if (byId != null) return byId;
-  final byPath =
-      projects
-          .where(
-            (project) => [project.worktree, ...project.sandboxes].any(
-              (path) =>
-                  path == session.directory ||
-                  (path != '/' && session.directory.startsWith('$path/')),
-            ),
-          )
-          .toList()
-        ..sort((a, b) => b.worktree.length.compareTo(a.worktree.length));
-  return byPath.firstOrNull ??
+  final byPath = <({OpencodeProject project, int length})>[];
+  for (final project in projects) {
+    final matching =
+        [
+          project.worktree,
+          if (session.backend == AgentBackendId.opencode) project.rootDirectory,
+          ...project.sandboxes,
+        ].where(
+          (path) =>
+              path.isNotEmpty &&
+              (path == session.directory ||
+                  (path != '/' && session.directory.startsWith('$path/'))),
+        );
+    if (matching.isEmpty) continue;
+    final length = session.backend == AgentBackendId.opencode
+        ? matching.map((path) => path.length).reduce((a, b) => a > b ? a : b)
+        : project.worktree.length;
+    byPath.add((project: project, length: length));
+  }
+  byPath.sort((a, b) => b.length.compareTo(a.length));
+  return byPath.firstOrNull?.project ??
       OpencodeProject(
         id: session.projectId.isNotEmpty
             ? session.projectId

@@ -231,7 +231,7 @@ void main() {
 
     fake.eventsGate = Completer<void>();
     await fake.dropEvents();
-    await until(() => !chat.read().connected);
+    await until(() => chat.read().synchronizing && chat.read().error != null);
     container.read(automationForegroundProvider.notifier).set(true);
     await automation.settled('claude:permission-1');
     await container.pump();
@@ -324,7 +324,7 @@ void main() {
 
     fake.eventsGate = Completer<void>();
     await fake.dropEvents();
-    await until(() => !chat.read().connected);
+    await until(() => chat.read().synchronizing && chat.read().error != null);
     expect(progress.read(), 0);
     fake.eventsGate!.complete();
     await until(() => chat.read().canReply && chat.read().busy);
@@ -368,7 +368,7 @@ void main() {
 
     fake.eventsGate = Completer<void>();
     await fake.dropEvents();
-    await until(() => !chat.read().connected);
+    await until(() => chat.read().synchronizing && chat.read().error != null);
     fake.eventsGate!.complete();
     await until(() => chat.read().canReply);
     await fake.emit('permission.requested', {
@@ -496,7 +496,7 @@ void main() {
     final transitions = <bool>[];
     final subscription = container.listen(
       chatControllerProvider(key),
-      (_, state) => transitions.add(state.connected),
+      (_, state) => transitions.add(!state.synchronizing),
     );
     addTearDown(subscription.close);
     // Close SSE and create a request without publishing its event.

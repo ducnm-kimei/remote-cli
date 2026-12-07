@@ -12,7 +12,9 @@ import '../../core/agents/cli_login.dart';
 import '../../core/agents/ios_browser.dart';
 import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
+import '../lanes/bridge_connection_provider.dart';
 import '../lanes/claude_accounts.dart';
+import 'claude_account_card.dart';
 
 typedef CliBrowserOpener = Future<void> Function(BuildContext context, Uri uri);
 final cliBrowserOpenerProvider = Provider<CliBrowserOpener>(
@@ -44,29 +46,176 @@ class CliLoginSteps extends ConsumerWidget {
               openBrowser: ref.watch(cliBrowserOpenerProvider),
             ),
         if ((backendId == null || backendId == AgentBackendId.claude) &&
-            accounts.isNotEmpty)
+            ref
+                    .watch(connectionManagerProvider)[serverId]
+                    ?.enabledBackends
+                    .contains(AgentBackendId.claude) ==
+                true &&
+            ref
+                    .watch(connectionManagerProvider)[serverId]
+                    ?.backends[AgentBackendId.claude]
+                    ?.binary !=
+                null)
           ClaudeAccountsLogin(serverId: serverId, accounts: accounts),
       ],
     );
   }
 }
 
-class ClaudeAccountsLogin extends ConsumerWidget {
+class ClaudeAccountsLogin extends ConsumerStatefulWidget {
   const ClaudeAccountsLogin({
     super.key,
     required this.serverId,
-    required this.accounts,
+    this.accounts = const [],
   });
   final String serverId;
   final List<BridgeAccount> accounts;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ClaudeAccountsLogin> createState() =>
+      _ClaudeAccountsLoginState();
+}
+
+class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
+  final _working = <String>{};
+  BridgeAccount? _added;
+  String? _autoLogin;
+  String? _error;
+  bool _adding = false;
+  List<BridgeAccount> _lastAccounts = const [];
+
+  @override
+  void didUpdateWidget(covariant ClaudeAccountsLogin oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.serverId != widget.serverId) {
+      _lastAccounts = const [];
+      _added = null;
+      _autoLogin = null;
+      _error = null;
+      _working.clear();
+      _adding = false;
+    }
+  }
+
+  Future<void> _reload() async {
+    ref.invalidate(claudeAccountInfoProvider(widget.serverId));
+    await ref.read(claudeAccountInfoProvider(widget.serverId).future);
+    if (mounted) ref.invalidate(bridgeBackendsProvider(widget.serverId));
+  }
+
+  Future<void> _add(List<BridgeAccount> accounts) async {
+    final label = await showDialog<String>(
+      context: context,
+      builder: (_) => _AddClaudeAccountDialog(accounts: accounts),
+    );
+    if (label == null || !mounted) return;
+    setState(() {
+      _adding = true;
+      _error = null;
+    });
+    try {
+      final api = await ref.read(
+        claudeAccountApiProvider(widget.serverId).future,
+      );
+      if (api == null) throw StateError('Bridge chưa kết nối');
+      final account = await api.addAccount(label);
+      if (!mounted) return;
+      setState(() {
+        _added = account;
+        _autoLogin = account.id;
+      });
+      await _reload();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is RcBridgeException
+              ? error.message
+              : 'Không thêm được tài khoản. Hãy thử lại.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _adding = false);
+    }
+  }
+
+  Future<void> _manage(
+    BridgeAccount account, {
+    bool logout = false,
+    bool restore = false,
+  }) async {
+    if (!restore) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text('${logout ? 'Đăng xuất' : 'Ẩn'} ${account.label}?'),
+          content: Text(
+            logout
+                ? 'Đăng xuất Claude trên server. Bạn có thể đăng nhập lại; dữ liệu session vẫn được giữ.'
+                : 'Ẩn tài khoản và các session khỏi app. Không xoá dữ liệu, không đổi alias trong shell. Bạn có thể khôi phục sau.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Huỷ'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(logout ? 'Đăng xuất' : 'Ẩn khỏi app'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    setState(() {
+      _working.add(account.id);
+      _error = null;
+    });
+    try {
+      final api = await ref.read(
+        claudeAccountApiProvider(widget.serverId).future,
+      );
+      if (api == null) throw StateError('Bridge chưa kết nối');
+      if (restore) {
+        await api.restoreAccount(account.id);
+      } else if (logout) {
+        await api.logoutAccount(account.id);
+      } else {
+        await api.hideAccount(account.id);
+        if (_added?.id == account.id) _added = null;
+      }
+      if (mounted) await _reload();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is RcBridgeException
+              ? error.message
+              : 'Không cập nhật được tài khoản. Hãy thử lại.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _working.remove(account.id));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final serverId = widget.serverId;
     final info = ref.watch(claudeAccountInfoProvider(serverId));
+    if (info.asData?.value case final current?) _lastAccounts = current;
+    final accounts = [
+      ...(info.asData?.value ??
+          (_lastAccounts.isEmpty ? widget.accounts : _lastAccounts)),
+    ];
+    if (_added != null && !accounts.any((a) => a.id == _added!.id)) {
+      accounts.add(_added!);
+    }
+    final visible = accounts.where((a) => !a.hidden).toList();
+    final hidden = accounts.where((a) => a.hidden).toList();
     final generic = ref
         .read(cliAuthProvider(serverId).notifier)
         .flowFor(AgentBackendId.claude);
-    if (info.asData?.value.any((a) => a.loggedIn == true) == true &&
+    if (visible.any((a) => a.loggedIn == true) &&
         generic != null &&
         !generic.state.canContinue &&
         !generic.state.busy) {
@@ -81,21 +230,135 @@ class ClaudeAccountsLogin extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (info.isLoading) const LinearProgressIndicator(),
-        if (info.hasError)
-          const Text('Không kiểm tra được tài khoản Claude. Hãy thử lại.'),
-        for (final account in info.asData?.value ?? accounts)
+        if (info.isLoading)
+          Semantics(
+            label: 'Đang kiểm tra đăng nhập tài khoản Claude',
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Đang kiểm tra đăng nhập…'),
+                  if (accounts.isEmpty)
+                    ExcludeSemantics(
+                      child: Card(
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Row(
+                            children: [
+                              CircleAvatar(
+                                backgroundColor: Theme.of(context)
+                                    .colorScheme
+                                    .surfaceContainerHighest,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Container(
+                                      height: 12,
+                                      width: 120,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .surfaceContainerHighest,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Container(
+                                      height: 10,
+                                      width: 180,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .surfaceContainerHighest,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 8),
+                  const LinearProgressIndicator(minHeight: 2),
+                ],
+              ),
+            ),
+          ),
+        if (info.hasError || _error != null)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _error ?? 'Không tải được tài khoản từ bridge. Hãy kiểm tra kết nối rồi thử lại.',
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      setState(() => _error = null);
+                      ref.invalidate(claudeAccountInfoProvider(serverId));
+                    },
+                    child: const Text('Thử lại'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        for (final account in visible)
           if (binary != null)
             _ClaudeAccountLogin(
               key: ValueKey('claude-account-${account.id}'),
               serverId: serverId,
               account: account,
               binary: binary,
+              lastVisible: visible.length == 1,
+              working: _working.contains(account.id),
+              autoLogin: _autoLogin == account.id,
+              onLoginStarted: () {
+                _autoLogin = null;
+              },
+              onLoggedIn: _reload,
+              onLogout: () => _manage(account, logout: true),
+              onHide: () => _manage(account),
             ),
-        TextButton(
-          onPressed: () => ref.invalidate(claudeAccountInfoProvider(serverId)),
-          child: const Text('Kiểm tra lại tài khoản Claude'),
+        OutlinedButton.icon(
+          key: const ValueKey('add-claude-account'),
+          onPressed: _adding || info.isLoading || info.hasError
+              ? null
+              : () => _add(accounts),
+          icon: _adding
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.person_add_alt_1),
+          label: Text(_adding ? 'Đang thêm tài khoản…' : 'Thêm tài khoản'),
         ),
+        if (hidden.isNotEmpty)
+          ExpansionTile(
+            key: const ValueKey('hidden-claude-accounts'),
+            title: Text('Tài khoản đã ẩn (${hidden.length})'),
+            children: [
+              for (final account in hidden)
+                ListTile(
+                  title: Text(account.label),
+                  subtitle: account.email == null ? null : Text(account.email!),
+                  trailing: TextButton(
+                    onPressed: _working.contains(account.id)
+                        ? null
+                        : () => _manage(account, restore: true),
+                    child: Text(
+                      _working.contains(account.id)
+                          ? 'Đang khôi phục…'
+                          : 'Khôi phục',
+                    ),
+                  ),
+                ),
+            ],
+          ),
         if (generic != null && !generic.state.canContinue)
           TextButton(onPressed: generic.skip, child: const Text('Để sau')),
       ],
@@ -109,10 +372,24 @@ class _ClaudeAccountLogin extends ConsumerStatefulWidget {
     required this.serverId,
     required this.account,
     required this.binary,
+    required this.lastVisible,
+    required this.working,
+    required this.autoLogin,
+    required this.onLoginStarted,
+    required this.onLoggedIn,
+    required this.onLogout,
+    required this.onHide,
   });
   final String serverId;
   final BridgeAccount account;
   final String binary;
+  final bool lastVisible;
+  final bool working;
+  final bool autoLogin;
+  final VoidCallback onLoginStarted;
+  final Future<void> Function() onLoggedIn;
+  final VoidCallback onLogout;
+  final VoidCallback onHide;
   @override
   ConsumerState<_ClaudeAccountLogin> createState() =>
       _ClaudeAccountLoginState();
@@ -121,12 +398,49 @@ class _ClaudeAccountLogin extends ConsumerStatefulWidget {
 class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
   CliLoginFlow? _flow;
   CliLoginPhase? _lastPhase;
+  bool _showLogin = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.autoLogin) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          widget.onLoginStarted();
+          _startLogin();
+        }
+      });
+    }
+  }
+
+  void _startLogin() {
+    if (widget.account.busy || widget.working) return;
+    final ssh = ref
+        .read(connectionManagerProvider.notifier)
+        .sshFor(widget.serverId);
+    if (ssh == null) return;
+    _flow ??= CliLoginFlow(
+      AgentBackendId.claude,
+      widget.binary,
+      ref
+          .read(cliLoginServiceProvider)(ssh)
+          .forConfigDir(widget.account.configDir),
+    )..addListener(_onFlowChanged);
+    setState(() => _showLogin = true);
+    _flow!.chooseLogin();
+    unawaited(_flow!.start());
+  }
 
   void _onFlowChanged() {
     final phase = _flow?.state.phase;
     if (phase == CliLoginPhase.loggedIn && phase != _lastPhase) {
-      ref.invalidate(claudeAccountInfoProvider(widget.serverId));
+      unawaited(widget.onLoggedIn().catchError((Object _) {}));
     }
+    setState(() {
+      if (phase == CliLoginPhase.loggedIn || phase == CliLoginPhase.skipped) {
+        _showLogin = false;
+      }
+    });
     _lastPhase = phase;
   }
 
@@ -137,7 +451,7 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
         oldWidget.binary != widget.binary ||
         oldWidget.account.configDir != widget.account.configDir ||
         (oldWidget.account.loggedIn != widget.account.loggedIn &&
-            _flow?.state.busy != true)) {
+            !_showLogin)) {
       _flow?.dispose();
       _flow = null;
     }
@@ -154,45 +468,86 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
     final ssh = ref
         .read(connectionManagerProvider.notifier)
         .sshFor(widget.serverId);
-    if (ssh == null) return const SizedBox.shrink();
     final account = widget.account;
-    final flow = _flow ??=
-        CliLoginFlow(
-            AgentBackendId.claude,
-            widget.binary,
-            ref
-                .read(cliLoginServiceProvider)(ssh)
-                .forConfigDir(account.configDir),
-          )
-          ..state = CliLoginState(
-            phase: account.loggedIn == true
-                ? CliLoginPhase.loggedIn
-                : account.loggedIn == false
-                ? CliLoginPhase.choosing
-                : CliLoginPhase.unknown,
-          )
-          ..addListener(_onFlowChanged);
-    _lastPhase ??= flow.state.phase;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '${account.label}${account.email == null ? '' : ' · ${account.email}'}${account.plan == null ? '' : ' · ${account.plan}'}',
+    return ClaudeAccountCard(
+      account: account,
+      lastVisible: widget.lastVisible,
+      working: widget.working || (_showLogin && _flow?.state.busy == true),
+      onLogin: ssh == null ? null : _startLogin,
+      onLogout: widget.onLogout,
+      onHide: widget.onHide,
+      loginContent: _showLogin && _flow != null
+          ? CliLoginCard(
+              flow: _flow!,
+              openBrowser: ref.watch(cliBrowserOpenerProvider),
+            )
+          : null,
+    );
+  }
+}
+
+class _AddClaudeAccountDialog extends StatefulWidget {
+  const _AddClaudeAccountDialog({required this.accounts});
+  final List<BridgeAccount> accounts;
+  @override
+  State<_AddClaudeAccountDialog> createState() =>
+      _AddClaudeAccountDialogState();
+}
+
+class _AddClaudeAccountDialogState extends State<_AddClaudeAccountDialog> {
+  final _label = TextEditingController();
+  @override
+  void dispose() {
+    _label.dispose();
+    super.dispose();
+  }
+
+  String? _validate(String value) {
+    final label = value.trim().replaceAll(RegExp(r' +'), ' ');
+    if (label.isEmpty) return 'Nhập tên tài khoản';
+    if (value.length > 64) return 'Tên tối đa 64 ký tự';
+    if (!RegExp(r'^[\p{L}\p{Nd} _-]+$', unicode: true).hasMatch(value)) {
+      return 'Chỉ dùng chữ, số, khoảng trắng, dấu - hoặc _';
+    }
+    if (widget.accounts.any(
+      (a) => a.label.toLowerCase() == label.toLowerCase(),
+    )) {
+      return 'Tên tài khoản đã tồn tại';
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final error = _validate(_label.text);
+    return AlertDialog(
+      title: const Text('Thêm tài khoản Claude'),
+      content: TextField(
+        key: const ValueKey('claude-account-label'),
+        controller: _label,
+        autofocus: true,
+        maxLength: 64,
+        decoration: InputDecoration(
+          labelText: 'Tên tài khoản',
+          hintText: 'Ví dụ: Công việc',
+          errorText: _label.text.isEmpty ? null : error,
         ),
-        Text(account.configDir, style: Theme.of(context).textTheme.bodySmall),
-        CliLoginCard(
-          flow: flow,
-          openBrowser: ref.watch(cliBrowserOpenerProvider),
+        onChanged: (_) => setState(() {}),
+        onSubmitted: (_) {
+          if (error == null) Navigator.pop(context, _label.text.trim());
+        },
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Huỷ'),
         ),
-        ListenableBuilder(
-          listenable: flow,
-          builder: (context, _) => flow.state.phase == CliLoginPhase.loggedIn
-              ? TextButton(
-                  key: ValueKey('switch-claude-account-${account.id}'),
-                  onPressed: flow.chooseLogin,
-                  child: const Text('Đổi tài khoản'),
-                )
-              : const SizedBox.shrink(),
+        FilledButton(
+          key: const ValueKey('confirm-add-claude-account'),
+          onPressed: error == null
+              ? () => Navigator.pop(context, _label.text.trim())
+              : null,
+          child: const Text('Thêm và đăng nhập'),
         ),
       ],
     );

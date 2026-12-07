@@ -112,12 +112,12 @@ class AutoArchiveTest(unittest.TestCase):
             self.bridge.runtimes.clear()
             self.bridge.pending.clear()
 
-    def test_manual_restore_hold_survives_restart_until_new_activity_then_quiet(self):
+    def test_manual_restore_restarts_idle_window_across_restart(self):
         sid, path = self.transcript()
         self.scan()
         self.bridge.archive(sid, {"archived": False})
         restored = self.flag(sid)["restoredAt"]
-        self.clock += 1000
+        self.clock += 299
         self.scan()
         self.assertFalse(self.flag(sid)["archived"])
         self.bridge.close()
@@ -125,6 +125,11 @@ class AutoArchiveTest(unittest.TestCase):
         self.scan()
         self.assertEqual(self.flag(sid)["restoredAt"], restored)
         self.assertFalse(self.flag(sid)["archived"])
+        self.clock += 1
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+        self.bridge.archive(sid, {"archived": False})
+        self.clock += 200
         os.utime(path, (self.clock, self.clock))
         self.scan()
         self.assertFalse(self.flag(sid)["archived"])
@@ -132,13 +137,64 @@ class AutoArchiveTest(unittest.TestCase):
         self.scan()
         self.assertTrue(self.flag(sid)["archived"])
 
-    def test_resume_mtime_unarchives_manual_and_automatic_and_rearchives_after_quiet(self):
-        for manual in (False, True):
+    def test_manual_archive_ignores_metadata_reads_scans_and_late_messages_after_restart(self):
+        sid, path = self.transcript()
+        self.bridge.archive(sid, {"archived": True})
+        archived_at = self.flag(sid)["archivedAt"]
+        self.clock += 1
+        with path.open("a") as stream:
+            stream.write('{"type":"custom-title","customTitle":"Metadata only"}\n')
+        os.utime(path, (self.clock, self.clock))
+        original = path.read_bytes(), path.stat().st_mtime_ns
+        self.bridge.store_message(sid, {"id": "late", "role": "assistant", "createdAt": rc.now(), "parts": []})
+        self.bridge.view_session(sid)
+        self.bridge.messages(sid, 10, None)
+        self.assertTrue(self.value(sid)["archived"])
+        self.assertEqual(self.bridge.sessions(archived=False), [])
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+        self.bridge.close()
+        self.open()
+        self.scan()
+        self.assertTrue(self.value(sid)["archived"])
+        rows = self.bridge.sessions(archived=True)
+        self.assertEqual([(row["id"], row["archivedBy"]) for row in rows], [(sid, "manual")])
+        self.assertEqual(self.flag(sid)["archivedAt"], archived_at)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original)
+        self.bridge.archive(sid, {"archived": False})
+        self.assertFalse(self.value(sid)["archived"])
+
+    def test_manual_archive_survives_metadata_change_first_seen_by_background_scan(self):
+        sid, path = self.transcript()
+        self.bridge.archive(sid, {"archived": True})
+        self.clock += 1
+        os.utime(path, (self.clock, self.clock))
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+        self.assertEqual(self.bridge.sessions(archived=False), [])
+
+    def test_new_app_prompt_explicitly_restores_manual_archive(self):
+        sid, _ = self.transcript()
+        self.bridge.archive(sid, {"archived": True})
+        self.clock += 1
+        self.bridge.binary = "fixture"
+        try:
+            with mock.patch.object(rc, "ClaudeProcess") as process:
+                response = self.bridge.prompt(sid, {"id": "new-turn", "text": "Continue"})
+                self.assertTrue(response["accepted"])
+                process.return_value.send.assert_called_once()
+            self.assertFalse(self.flag(sid)["archived"])
+            self.assertIsNotNone(self.flag(sid)["restoredAt"])
+        finally:
+            self.bridge.runtimes.clear()
+
+    def test_resume_mtime_unarchives_automatic_and_legacy_and_rearchives_after_quiet(self):
+        for legacy in (False, True):
             sid, path = self.transcript()
-            if manual:
-                self.bridge.archive(sid, {"archived": True})
-            else:
-                self.scan()
+            self.scan()
+            if legacy:
+                with self.bridge.lock, self.bridge.db:
+                    self.bridge.db.execute("UPDATE session_flags SET archived_by=NULL WHERE id=?", (sid,))
             self.clock += 1
             os.utime(path, (self.clock, self.clock))
             # Direct lookup also detects a resume before the next full scan.
@@ -306,7 +362,7 @@ class AutoArchiveTest(unittest.TestCase):
             self.assertTrue(self.value(sid)["archived"])
             rows[0]["updatedAt"] = rc.now()
             self.scan()
-            self.assertFalse(self.flag(sid)["archived"])
+            self.assertTrue(self.flag(sid)["archived"])
 
     def test_legacy_schema_migrates_without_losing_flags(self):
         sid, _ = self.transcript()
@@ -330,17 +386,22 @@ class AutoArchiveTest(unittest.TestCase):
             if path.suffix == ".jsonl":
                 raise AssertionError("Auto archive opened a transcript")
             return original_open(path, *args, **kwargs)
-        with mock.patch.object(Path, "open", metadata_only):
+        with mock.patch.object(Path, "open", metadata_only), mock.patch.object(
+                self.bridge, "set_archive", wraps=self.bridge.set_archive) as archive:
             start = time.perf_counter()
             self.scan()
             cold = time.perf_counter() - start
             self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 200)
+            self.assertEqual(archive.call_count, 200)
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
+            archive.reset_mock()
             start = time.perf_counter()
             self.scan()
             warm = time.perf_counter() - start
             self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 400)
-        self.assertLess(cold, 5)
-        self.assertLess(warm, 1)
+            self.assertEqual(archive.call_count, 200)
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
+        self.assertLess(max(cold, warm), 15)  # Hang guard; batch and read bounds are deterministic.
         print("10k auto archive metadata: cold=%.3fs warm=%.3fs batch=200" % (cold, warm))
 
 

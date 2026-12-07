@@ -223,7 +223,10 @@ void main() {
       await manager.connect(id);
       fixture.healthResponds = false;
       connector.recoverAfterRestart = false;
-      manager.reportSseFailure(id);
+      (manager.sshFor(id)! as FakeSshConnection).ended.complete();
+      await fixture.waitFor(
+        () => state().status == ConnectionStatus.reconnecting,
+      );
       manager.retryNow(id);
       await fixture.waitFor(() => state().status == ConnectionStatus.failed);
       expect(connector.restarts, 1);
@@ -271,7 +274,10 @@ void main() {
         });
         await connected.future.timeout(const Duration(seconds: 1));
         fixture.healthResponds = false;
-        await manager.checkHealth(id);
+        (manager.sshFor(id)! as FakeSshConnection).ended.complete();
+        await fixture.waitFor(
+          () => state().status == ConnectionStatus.reconnecting,
+        );
         expect(state().status, ConnectionStatus.reconnecting);
         fixture.healthResponds = true;
         manager.retryNow(id);
@@ -298,7 +304,10 @@ void main() {
       fixture.healthResponds = false;
       connector.recoverAfterRestart = false;
       connector.failChannelsAfterRestart = 1;
-      manager.reportSseFailure(id);
+      (manager.sshFor(id)! as FakeSshConnection).ended.complete();
+      await fixture.waitFor(
+        () => state().status == ConnectionStatus.reconnecting,
+      );
       manager.retryNow(id);
       await fixture.waitFor(() => state().reconnectAttempt == 2);
       expect(connector.restarts, 1);

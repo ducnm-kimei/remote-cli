@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/core/opencode/todo.dart';
@@ -14,6 +15,7 @@ import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
@@ -29,6 +31,7 @@ import '../../support/fake_secure_store.dart';
 import '../../support/fake_ssh.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
+import 'refresh_bridge_fixture.dart';
 
 class _DormantTimer implements Timer {
   bool _active = true;
@@ -79,6 +82,7 @@ void main() {
   late FakeChatClient vps;
   late FakeConnectionManager manager;
   late Map<String, FakeSseClient> streams;
+  late Map<String, RefreshBridgeClient> bridges;
   late DateTime now;
 
   Future<void> show(
@@ -86,6 +90,7 @@ void main() {
     String location = '/chat',
     bool emptyMacSessions = false,
     bool singleWaitingMac = false,
+    bool bridgeScans = false,
   }) async {
     now = DateTime.utc(2026, 12, 5, 1);
     mac = _ServerChatClient(11001)
@@ -163,6 +168,18 @@ void main() {
           })
           ..clients[a.id] = mac
           ..clients[b.id] = vps;
+    bridges = {};
+    if (bridgeScans) {
+      for (final entry in {'mac': mac, 'vps': vps}.entries) {
+        final bridge = bridges[entry.key] = RefreshBridgeClient();
+        addTearDown(bridge.close);
+        manager.clients[entry.key] = MultiAgentClient(
+          opencode: entry.value,
+          backends: {},
+          bridge: bridge,
+        );
+      }
+    }
     streams = {};
     container = ProviderContainer(
       overrides: [
@@ -174,6 +191,9 @@ void main() {
           return streams[id] = FakeSseClient(uri);
         }),
         staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, _) => _DormantTimer(),
+        ),
+        opencodeIdleArchiveTimerProvider.overrideWithValue(
           (_, _) => _DormantTimer(),
         ),
         staleLaneClockProvider.overrideWithValue(() => now),
@@ -210,10 +230,68 @@ void main() {
   }
 
   testWidgets(
-    'Chat only reloads on pull or tab entry and keeps rows during a slow scan',
+    'sandbox sessions show the repository label and a small worktree badge',
     (tester) async {
-      await show(tester);
+      await show(
+        tester,
+        location: '/chat?serverId=mac',
+        emptyMacSessions: true,
+      );
+      const root = '/workspace/remote-cli';
+      const sandbox = '$root/.worktrees/081';
+      mac
+        ..projectList = [
+          OpencodeProject(
+            id: 'repo',
+            worktree: '$root/.worktrees/001',
+            sandboxes: [sandbox],
+          ),
+        ]
+        ..sessionLists = {
+          sandbox: const [
+            OpencodeSession(
+              id: 'task-081',
+              projectId: 'repo',
+              directory: sandbox,
+              title: 'task 081: Workflow',
+            ),
+          ],
+        }
+        ..statuses = {'task-081': const OpencodeSessionStatus(type: 'busy')};
+      await container.read(lanesControllerProvider('mac').notifier).refresh();
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('session-row-mac/task-081'));
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(of: row, matching: find.textContaining('remote-cli')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: row, matching: find.text('Worktree · 081')),
+        findsOneWidget,
+      );
+      expect(find.text('001'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Chat pulls show one loader, keep rows and recover after slow or failed scans',
+    (tester) async {
+      await show(tester, bridgeScans: true);
       final before = mac.snapshots;
+      final beforeVps = vps.snapshots;
+      final scroll = find.byKey(const PageStorageKey('global-lanes-scroll'));
+      final loaders = find.byWidgetPredicate(
+        (widget) =>
+            widget is ProgressIndicator || widget is CupertinoActivityIndicator,
+      );
+      Future<void> pull() async {
+        await tester.drag(scroll, const Offset(0, 600));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
       mac.sessionLists['/workspace/web']!.add(
         const OpencodeSession(
           id: 'external',
@@ -225,41 +303,70 @@ void main() {
       await tester.pump(const Duration(seconds: 15));
       await tester.pump();
       expect(mac.snapshots, before);
-      final refresh = tester.widget<RefreshIndicator>(
-        find.byKey(const ValueKey('refresh-sessions')),
-      );
-      await refresh.onRefresh();
-      await tester.pump();
+      await pull();
+      await tester.pumpAndSettle();
+      expect(bridges.values.map((bridge) => bridge.scans), [1, 1]);
       expect(
         find.byKey(const ValueKey('session-row-mac/external')),
         findsOneWidget,
       );
+      final macScan = Completer<void>();
+      final vpsScan = Completer<void>();
+      bridges['mac']!.nextScan = macScan;
+      bridges['vps']!.nextScan = vpsScan;
       final pending = Completer<List<OpencodeProject>>();
       mac.nextProjects = pending;
-      final scanning = refresh.onRefresh();
-      await tester.pump();
-      expect(find.text('Đang quét…'), findsOneWidget);
+      await pull();
+      expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+      expect(loaders, findsOneWidget);
+      expect(find.text('Đang quét…'), findsNothing);
       expect(
         find.byKey(const ValueKey('session-row-mac/external')),
         findsOneWidget,
       );
+      await pull();
+      await tester
+          .widget<RefreshIndicator>(
+            find.byKey(const ValueKey('refresh-sessions')),
+          )
+          .onRefresh();
       await tester.pump(const Duration(seconds: 45));
+      expect(bridges.values.map((bridge) => bridge.scans), [2, 2]);
+      expect(mac.snapshots, before + 1);
+      vpsScan.complete();
+      await tester.pump();
+      expect(loaders, findsOneWidget);
+      macScan.complete();
+      await tester.pump();
       expect(mac.snapshots, before + 2);
-      pending.complete(mac.projectList);
-      await scanning;
-      await tester.pump();
-      final failed = Completer<List<OpencodeProject>>();
-      mac.nextProjects = failed;
-      final failedScan = refresh.onRefresh();
-      await tester.pump();
-      failed.completeError(StateError('Fixture scan failed'));
-      await failedScan;
-      await tester.pump();
-      expect(container.read(lanesControllerProvider('mac')).error, isNotNull);
+      expect(vps.snapshots, beforeVps + 2);
+      expect(container.read(lanesControllerProvider('mac')).isLoading, isTrue);
+      expect(loaders, findsOneWidget);
       expect(
         find.byKey(const ValueKey('session-row-mac/external')),
         findsOneWidget,
       );
+      pending.complete(mac.projectList);
+      await tester.pumpAndSettle();
+      expect(loaders, findsNothing);
+      final failed = Completer<void>();
+      bridges['mac']!.nextScan = failed;
+      await pull();
+      expect(loaders, findsOneWidget);
+      failed.completeError(StateError('Fixture scan failed'));
+      await tester.pumpAndSettle();
+      expect(loaders, findsNothing);
+      expect(container.read(lanesControllerProvider('mac')).error, isNotNull);
+      expect(find.textContaining('Không quét được danh sách'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('session-row-mac/external')),
+        findsOneWidget,
+      );
+      await pull();
+      await tester.pumpAndSettle();
+      expect(bridges.values.map((bridge) => bridge.scans), [4, 4]);
+      expect(container.read(lanesControllerProvider('mac')).error, isNull);
+      expect(loaders, findsNothing);
       container.read(routerProvider).go('/usage');
       await tester.pumpAndSettle();
       final stopped = mac.snapshots;
@@ -270,6 +377,34 @@ void main() {
       expect(mac.snapshots, stopped + 1);
     },
   );
+
+  testWidgets('pull scans the selected server and skips servers not ready', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac', bridgeScans: true);
+    final pending = Completer<void>();
+    bridges['mac']!.nextScan = pending;
+    final scroll = find.byKey(const PageStorageKey('global-lanes-scroll'));
+    await tester.drag(scroll, const Offset(0, 600));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(bridges['mac']!.scans, 1);
+    expect(bridges['vps']!.scans, 0);
+    expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+    expect(find.byType(CupertinoActivityIndicator), findsNothing);
+    expect(find.text('Cần trả lời'), findsOneWidget);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(RefreshProgressIndicator), findsNothing);
+
+    manager.emit('vps', const ServerConnection());
+    await tester.tap(find.byKey(const ValueKey('filter-all')));
+    await tester.pumpAndSettle();
+    await tester.drag(scroll, const Offset(0, 600));
+    await tester.pumpAndSettle();
+    expect(bridges['mac']!.scans, 2);
+    expect(bridges['vps']!.scans, 0);
+  });
 
   testWidgets(
     'workflow source, count and parent label survive the session event',

@@ -21,8 +21,9 @@ class BridgePromptException extends OpencodeHttpException {
 // to the daemon; all app identities include the backend, including permission IDs.
 class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   BridgeSessionClient(this.bridge, this.backend, BridgeBackendInfo info)
-    : accounts = info.accounts,
+    : _initialAccounts = info.accounts,
       serverArchive = info.capabilities?['archive'] == true,
+      serverCompletion = info.capabilities?['complete'] == true,
       diskCleanup = info.capabilities?['diskCleanup'] == true,
       capabilities = BackendCapabilities.bridge(backend, info.capabilities),
       super(baseUrl: bridge.baseUrl, timeout: bridge.timeout);
@@ -30,8 +31,11 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final RcBridgeClient bridge;
   final AgentBackendId backend;
   final BackendCapabilities capabilities;
-  final List<BridgeAccount> accounts;
+  final List<BridgeAccount> _initialAccounts;
+  List<BridgeAccount> get accounts =>
+      bridge.accountSnapshot ?? _initialAccounts;
   final bool serverArchive;
+  final bool serverCompletion;
   final bool diskCleanup;
   Future<bool> Function(String sessionId)? confirmActiveSend;
   String? confirmationLiveKind;
@@ -90,6 +94,17 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   Future<void> recoverSession(String id) => bridge.recoverSession(local(id));
+
+  Future<OpencodeSession> completeSession(
+    String id,
+    DateTime expectedUpdatedAt,
+  ) async {
+    final session = normalizeSession(
+      await bridge.completeSession(local(id), expectedUpdatedAt),
+    );
+    _snapshot = null;
+    return session;
+  }
 
   Future<List<OpencodeSession>> loadMore() {
     final generation = _refreshGeneration;
@@ -199,27 +214,34 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     bool askToolPermission = false,
   }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ tạo chat.');
-    return normalizeSession(
-      await bridge.createSession(
-        backend: backend.name,
-        directory: directory,
-        title: title,
-      ),
-    );
+    return createForAccount(directory, title: title);
   }
 
   Future<OpencodeSession> createForAccount(
     String directory, {
     String? title,
     String? account,
-  }) async => normalizeSession(
-    await bridge.createSession(
-      backend: backend.name,
-      directory: directory,
-      title: title,
-      account: account,
-    ),
-  );
+  }) async {
+    var selected = account;
+    if (backend == AgentBackendId.claude) {
+      final eligible = accounts.where((a) => !a.hidden && a.loggedIn == true);
+      selected ??= eligible.firstOrNull?.id;
+      if (bridge.accountSnapshot != null &&
+          !eligible.any((a) => a.id == selected)) {
+        throw StateError(
+          'Hãy chọn tài khoản Claude đang hiển thị và đã đăng nhập.',
+        );
+      }
+    }
+    return normalizeSession(
+      await bridge.createSession(
+        backend: backend.name,
+        directory: directory,
+        title: title,
+        account: selected,
+      ),
+    );
+  }
 
   @override
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({

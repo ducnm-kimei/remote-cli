@@ -5,6 +5,8 @@ import 'dart:io';
 
 import '../opencode/sse_client.dart' show parseSse;
 import '../opencode/tunnel_http.dart';
+import '../connection/connection_timing.dart';
+import '../connection/history_client.dart' show historyReadTimeout;
 import 'models.dart';
 
 export 'models.dart';
@@ -18,7 +20,11 @@ class RcBridgeClient {
     Duration idleTimeout = const Duration(seconds: 20),
     bool reconnectAutomatically = true,
     Duration Function(int)? retryDelay,
+    void Function(String)? diagnostics,
   }) : _authorization = 'Basic ${base64Encode(utf8.encode('rc:$password'))}',
+       _log =
+           diagnostics ??
+           ((message) => developer.log(message, name: 'rc.connection')),
        _scope = TunnelHttpScope.forUrl(baseUrl) {
     _events = _BridgeEvents(
       this,
@@ -35,6 +41,7 @@ class RcBridgeClient {
   final Duration timeout;
   final String _authorization;
   final TunnelHttpScope _scope;
+  final void Function(String) _log;
   final _authFailures = <(String, String), BridgeEvent>{};
   late final _BridgeEvents _events;
   int _requestFailures = 0;
@@ -42,6 +49,7 @@ class RcBridgeClient {
   bool processSignals = false;
   int? autoArchiveMinutes;
   Future<void>? _scanning;
+  List<BridgeAccount>? accountSnapshot;
 
   Future<void> scanSessions() =>
       _scanning ??= sessionPage(refresh: true)
@@ -52,6 +60,24 @@ class RcBridgeClient {
   void Function()? onReconnect;
   void Function()? onConnected;
   void Function()? onTransportFailure;
+  Future<void> Function()? beforeReconnect;
+  void retryEventsNow() => _events.retryNow();
+
+  Future<void> probeHealth() async {
+    try {
+      await _request(
+        'GET',
+        '/info',
+        requestTimeout: const Duration(seconds: 3),
+        reportTransport: false,
+      );
+    } on RcBridgeException {
+      // An HTTP error is still proof that this tunnel answered.
+    } on FormatException {
+      // A malformed backend response cannot prove SSH loss either.
+    }
+  }
+
   late final Stream<BridgeEvent> _sharedEvents = _events.stream
       .asBroadcastStream();
   Stream<BridgeEvent> get events => _sharedEvents;
@@ -112,12 +138,56 @@ class RcBridgeClient {
 
   Future<BridgeInfo> info({bool checkAuth = false}) async {
     final json = bridgeObject(
-      await request('GET', '/info', query: {'auth': '$checkAuth'}),
+      await measureConnectionStep(
+        _log,
+        'bridge.info',
+        () => request('GET', '/info', query: {'auth': '$checkAuth'}),
+      ),
     );
     processSignals = json['processSignals'] == true;
     final info = BridgeInfo.fromJson(json);
     autoArchiveMinutes = info.autoArchiveMinutes;
     return info;
+  }
+
+  Future<List<BridgeAccount>> accounts({
+    bool includeHidden = false,
+    bool refresh = false,
+  }) async {
+    final rows = bridgeList(
+      await request(
+        'GET',
+        '/accounts',
+        query: {
+          if (includeHidden) 'includeHidden': '1',
+          if (refresh) 'refresh': '1',
+        },
+      ),
+      BridgeAccount.fromJson,
+    );
+    accountSnapshot = rows;
+    return rows;
+  }
+
+  Future<BridgeAccount> addAccount(String label) async =>
+      BridgeAccount.fromJson(
+        bridgeObject(
+          await request('POST', '/accounts', body: {'label': label}),
+        ),
+      );
+
+  String _accountPath(String id) => '/accounts/${Uri.encodeComponent(id)}';
+
+  Future<void> hideAccount(String id) async {
+    await request('DELETE', _accountPath(id), query: {'mode': 'hide'});
+  }
+
+  Future<void> restoreAccount(String id) async {
+    await request('POST', '${_accountPath(id)}/restore');
+  }
+
+  Future<void> logoutAccount(String id) async {
+    await request('POST', '${_accountPath(id)}/logout');
   }
 
   Future<List<BridgeSession>> sessions({
@@ -218,6 +288,23 @@ class RcBridgeClient {
           ),
         ),
       );
+
+  Future<BridgeSession> completeSession(
+    String id,
+    DateTime expectedUpdatedAt,
+  ) async => BridgeSession.fromJson(
+    bridgeObject(
+      await request(
+        'PATCH',
+        _sessionPath(id),
+        body: {
+          'archived': true,
+          'reason': 'completed',
+          'expectedUpdatedAt': expectedUpdatedAt.toUtc().toIso8601String(),
+        },
+      ),
+    ),
+  );
 
   Future<Map<String, dynamic>> diskPage({
     int hours = 24,
@@ -348,6 +435,24 @@ class RcBridgeClient {
     Map<String, String> query = const {},
     Map<String, dynamic>? body,
     void Function(HttpHeaders)? onResponse,
+  }) => _request(
+    method,
+    path,
+    query: query,
+    body: body,
+    onResponse: onResponse,
+    requestTimeout: path.endsWith('/messages') ? historyReadTimeout : null,
+    reportTransport: !path.endsWith('/messages'),
+  );
+
+  Future<Object?> _request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    void Function(HttpHeaders)? onResponse,
+    Duration? requestTimeout,
+    bool reportTransport = true,
   }) async {
     final operation = _scope.open();
     try {
@@ -392,15 +497,19 @@ class RcBridgeClient {
             }
             return raw.isEmpty ? null : jsonDecode(raw);
           }())
-          .timeout(timeout);
+          .timeout(requestTimeout ?? timeout);
       _requestFailures = 0;
       return result;
     } catch (error) {
       final transport =
           error is TimeoutException ||
-          error is IOException ||
-          (error is RcBridgeException && (error.status ?? 0) >= 500);
-      if (transport && !_scope.closed && ++_requestFailures >= 2) {
+          error is SocketException ||
+          error is HttpException;
+      if (!transport) _requestFailures = 0;
+      if (reportTransport &&
+          transport &&
+          !_scope.closed &&
+          ++_requestFailures >= 2) {
         _events.disconnected();
         _events._operation?.close();
       }
@@ -443,6 +552,7 @@ class _BridgeEvents {
   Completer<void>? _wake;
   bool _closed = false;
   bool _lost = false;
+  Stopwatch? _stable;
 
   void _signal(String type) {
     if (_closed || _controller.isClosed) return;
@@ -507,7 +617,7 @@ class _BridgeEvents {
               received = true;
               final recovering = reconnecting || _lost;
               _lost = false;
-              attempt = 0;
+              _stable = Stopwatch()..start();
               if (recovering) {
                 _signal('reconnected');
                 client.onReconnect?.call();
@@ -523,7 +633,10 @@ class _BridgeEvents {
             try {
               final event = BridgeEvent.fromJson(frame);
               client._rememberAuth(event);
-              attempt = 0;
+              if ((_stable?.elapsed ?? Duration.zero) >=
+                  const Duration(seconds: 30)) {
+                attempt = 0;
+              }
               _controller.add(event);
             } on FormatException {
               // A damaged frame must not discard the next complete event.
@@ -553,10 +666,17 @@ class _BridgeEvents {
         }
         final wake = Completer<void>();
         _wake = wake;
-        _retry = Timer(retryDelay(attempt++), wake.complete);
+        final delay = retryDelay(attempt++);
+        client._log(
+          'backend=rc-bridge reason=sse retry=$attempt delayMs=${delay.inMilliseconds}',
+        );
+        _retry = Timer(delay, wake.complete);
         await wake.future;
         _retry = null;
         _wake = null;
+        if (!_closed && !client._scope.closed) {
+          await client.beforeReconnect?.call();
+        }
       }
     } finally {
       unawaited(_controller.close());
@@ -566,6 +686,11 @@ class _BridgeEvents {
   void _stop() {
     _closed = true;
     _operation?.close();
+    _retry?.cancel();
+    if (_wake?.isCompleted == false) _wake!.complete();
+  }
+
+  void retryNow() {
     _retry?.cancel();
     if (_wake?.isCompleted == false) _wake!.complete();
   }
