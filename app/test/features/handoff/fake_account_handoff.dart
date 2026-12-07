@@ -25,6 +25,7 @@ class AccountHandoffWire extends RcBridgeClient {
   final packets = <String, String>{};
   final createKeys = <String, String>{};
   final resumeJobs = <String, Map<String, dynamic>>{};
+  final edges = <Map<String, dynamic>>[];
   final permissionsFixture = <Map<String, dynamic>>[];
   final bus = StreamController<BridgeEvent>.broadcast(sync: true);
   final accountsFixture = [
@@ -126,6 +127,7 @@ class AccountHandoffWire extends RcBridgeClient {
     }
     if (path == '/accounts') return accountsFixture;
     if (path == '/permissions') return permissionsFixture;
+    if (path == '/session-links') return {'degraded': false, 'edges': edges};
     if (path == '/sessions' && method == 'GET') {
       return rows.values
           .where(

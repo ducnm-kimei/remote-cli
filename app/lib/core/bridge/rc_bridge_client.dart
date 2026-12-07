@@ -361,7 +361,7 @@ class RcBridgeClient {
     String id,
     bool archived, {
     String? reason,
-    String? takeover,
+    Map<String, dynamic>? takeover,
   }) async => BridgeSession.fromJson(
     bridgeObject(
       await request(
@@ -371,6 +371,25 @@ class RcBridgeClient {
       ),
     ),
   );
+
+  Future<bool> isDirectSessionChild({
+    required Map<String, dynamic> opener,
+    required Map<String, dynamic> opened,
+  }) async {
+    final snapshot = bridgeObject(await request('GET', '/session-links'));
+    if (snapshot['degraded'] != false || snapshot['edges'] is! List) {
+      throw const FormatException('Chưa xác minh được cây phiên.');
+    }
+    return (snapshot['edges'] as List).any((value) {
+      final edge = bridgeObject(value);
+      final parent = bridgeObject(edge['opener']);
+      final child = bridgeObject(edge['opened']);
+      return parent['backend'] == opener['backend'] &&
+          parent['id'] == opener['id'] &&
+          child['backend'] == opened['backend'] &&
+          child['id'] == opened['id'];
+    });
+  }
 
   Future<BridgeSession> completeSession(
     String id,

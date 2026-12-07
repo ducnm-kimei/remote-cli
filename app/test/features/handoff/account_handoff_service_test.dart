@@ -97,9 +97,6 @@ void main() {
           expect(wire.bodies['/sessions/source']!.single, {
             'archived': true,
             'reason': 'handoff',
-            'takeover': pair.$2 == AgentBackendId.opencode
-                ? 'opencode:${link.newId}'
-                : link.newId,
           });
         } else {
           expect(
@@ -171,7 +168,6 @@ void main() {
     expect(wire.bodies['/sessions/source']!.single, {
       'archived': true,
       'reason': 'handoff',
-      'takeover': 'antigravity:destination-1',
     });
     final receipt = saved!;
     wire.archiveError = null;

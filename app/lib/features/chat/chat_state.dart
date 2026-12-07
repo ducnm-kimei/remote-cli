@@ -87,7 +87,7 @@ class ChatState {
           sessionState == AgentSessionState.waiting);
   final String? waitingFor;
   final String? requestNotice;
-  bool get canReply => connected && !synchronizing;
+  bool get canReply => connected && !synchronizing && !stopping;
   bool get active => connected && !synchronizing && busy;
   final bool stopping;
   final String? error;

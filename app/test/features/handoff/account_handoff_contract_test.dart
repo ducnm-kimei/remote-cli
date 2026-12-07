@@ -58,6 +58,11 @@ void main() {
         response = [];
       } else if (path.first == 'permissions') {
         response = [];
+      } else if (path.first == 'session-links') {
+        response = {'degraded': false, 'edges': [
+          {'opener': {'backend': 'claude', 'id': sourceId},
+           'opened': {'backend': 'antigravity', 'id': destinationId}},
+        ]};
       } else if (path.length == 1 && request.method == 'POST') {
         creates++;
         response = destination;
@@ -176,7 +181,7 @@ void main() {
           {
             'archived': true,
             'reason': 'handoff',
-            'takeover': 'antigravity:$destinationId',
+            'takeover': {'backend': 'antigravity', 'id': destinationId},
           },
       ]);
     } finally {

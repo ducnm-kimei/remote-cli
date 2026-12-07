@@ -1488,7 +1488,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 4),
-                                if (capabilities.handoff &&
+                                if (capabilities.prompt &&
+                                    (capabilities.handoff || state.stopping) &&
                                     state.busy &&
                                     (_text.text.trim().isNotEmpty ||
                                         preferences.attachments.isNotEmpty))

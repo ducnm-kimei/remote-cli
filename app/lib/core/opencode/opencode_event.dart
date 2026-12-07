@@ -59,6 +59,19 @@ class OpencodeEvent {
       );
       properties = jsonObject(sync['data']);
     }
+    // Native abort is an end-of-turn acknowledgement. Publishing it as a
+    // model error would fail the next outbox item already waiting for stop.
+    if (type == 'session.error' &&
+        const {
+          'MessageAbortedError',
+          'AbortError',
+        }.contains(jsonObject(properties['error'])['name'])) {
+      type = 'session.status';
+      properties = {
+        'sessionID': properties['sessionID'],
+        'status': {'type': 'idle', 'state': 'stopped'},
+      };
+    }
     return OpencodeEvent(
       type: type,
       directory: directory,

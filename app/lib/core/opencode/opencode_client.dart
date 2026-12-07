@@ -66,6 +66,95 @@ class OpencodeClient {
   final Uri baseUrl;
   final Duration timeout;
 
+  static final _turnActions = Expando<_TurnActions>();
+  _TurnActions get _actions => _turnActions[this] ??= _TurnActions();
+
+  // Shared by recovery, native fallback and bridge adapters. Caller timeouts
+  // never release a delivery while its underlying action still owns the slot.
+  Future<void> sendTurn(
+    String sessionId,
+    String? messageId,
+    Future<void> Function() send,
+  ) {
+    final actions = _actions;
+    final key = (sessionId, messageId ?? Object());
+    final pending = actions.deliveries[key];
+    if (pending != null) return pending;
+    final previous = actions.queues[sessionId] ?? Future<void>.value();
+    final interrupt = actions.interrupts[sessionId];
+    late final Future<void> operation;
+    operation = previous
+        .catchError((Object _) {})
+        .then((_) async {
+          await interrupt;
+          await actions.interrupts[sessionId];
+          final reconcile = actions.unconfirmed[sessionId];
+          if (reconcile != null) {
+            await reconcile();
+            if (identical(actions.unconfirmed[sessionId], reconcile)) {
+              actions.unconfirmed.remove(sessionId);
+            }
+          }
+          await send();
+        })
+        .whenComplete(() {
+          actions.deliveries.remove(key);
+          if (identical(actions.queues[sessionId], operation)) {
+            actions.queues.remove(sessionId);
+          }
+        });
+    actions.deliveries[key] = operation;
+    actions.queues[sessionId] = operation;
+    return operation;
+  }
+
+  Future<void> interruptTurn(
+    String sessionId,
+    Future<void> Function() interrupt, {
+    Future<void> Function()? reconcile,
+  }) {
+    final actions = _actions;
+    if (actions.interrupts[sessionId] case final pending?) return pending;
+    if (reconcile != null) actions.unconfirmed[sessionId] = reconcile;
+    late final Future<void> operation;
+    operation =
+        Future<void>(() async {
+          // Interrupt must reach a running prompt before its HTTP reply completes.
+          await interrupt();
+          await reconcile?.call();
+          actions.unconfirmed.remove(sessionId);
+        }).whenComplete(() {
+          if (identical(actions.interrupts[sessionId], operation)) {
+            actions.interrupts.remove(sessionId);
+          }
+        });
+    actions.interrupts[sessionId] = operation;
+    return operation;
+  }
+
+  Future<void> reconcileStoppedTurn(
+    String sessionId, {
+    required String directory,
+  }) async {
+    // Acknowledgement can precede idle on older native servers. A fresh status
+    // is also required on retry after an uncertain interrupt; never abort again.
+    for (var attempt = 0; ; attempt++) {
+      final statuses = await sessionStatus(directory: directory);
+      if (statuses[sessionId]?.isBusy != true) {
+        final permissions = await pendingPermissions(directory: directory);
+        final questions = await pendingQuestions(directory: directory);
+        if (!permissions.any((request) => request.sessionId == sessionId) &&
+            !questions.any((request) => request.sessionId == sessionId)) {
+          return;
+        }
+      }
+      if (attempt == 20) {
+        throw OpencodeHttpException(409, 'POST', '/session/{id}/abort');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+  }
+
   OpencodeProtocol get protocol => OpencodeProtocol.v1;
   bool get supportsImageInput => protocol == OpencodeProtocol.v1;
   Map<String, String> get requestHeaders => const {};
@@ -469,7 +558,7 @@ class OpencodeClient {
     Map<String, bool>? tools,
     bool noReply = false,
     List<ChatImageAttachment> attachments = const [],
-  }) async {
+  }) => sendTurn(sessionId, messageId, () async {
     if (attachments.isNotEmpty && !supportsImageInput) {
       throw UnsupportedError('Backend chưa hỗ trợ nhận ảnh.');
     }
@@ -491,15 +580,20 @@ class OpencodeClient {
         if (noReply) 'noReply': true,
       },
     );
-  }
+  });
 
-  Future<void> abort(String sessionId, {required String directory}) async {
-    await _request(
-      'POST',
-      '/session/${Uri.encodeComponent(sessionId)}/abort',
-      query: {'directory': directory},
-    );
-  }
+  Future<void> abort(String sessionId, {required String directory}) =>
+      interruptTurn(
+        sessionId,
+        () async {
+          await _request(
+            'POST',
+            '/session/${Uri.encodeComponent(sessionId)}/abort',
+            query: {'directory': directory},
+          );
+        },
+        reconcile: () => reconcileStoppedTurn(sessionId, directory: directory),
+      );
 
   Future<List<PermissionRequest>> permissionRequests({
     required String directory,
@@ -764,6 +858,13 @@ class OpencodeClient {
       await cancellation?.cancel();
     }
   }
+}
+
+class _TurnActions {
+  final deliveries = <(String, Object), Future<void>>{};
+  final queues = <String, Future<void>>{};
+  final interrupts = <String, Future<void>>{};
+  final unconfirmed = <String, Future<void> Function()>{};
 }
 
 // Explicit versioned name for callers that choose a transport from bootstrap.

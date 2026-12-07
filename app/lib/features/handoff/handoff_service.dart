@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/multi_agent_client.dart';
@@ -13,6 +15,10 @@ import 'account_handoff_models.dart';
 import 'handoff_packet.dart';
 
 part 'account_handoff_service.dart';
+
+// Carries the same accepted link through native preflight and transport guards.
+// The decorator still performs a fresh tree check before the mutation.
+const handoffSessionArchive = #handoffSessionArchive;
 
 enum SourceArchiveStatus {
   notRequested,
@@ -81,6 +87,14 @@ class LaneLink {
     if (!accepted || newId.isEmpty) return null;
     final prefix = '${targetBackend.name}:';
     return newId.startsWith(prefix) ? newId : '$prefix$newId';
+  }
+
+  Map<String, dynamic>? get takeoverTarget {
+    final reference = takeoverReference;
+    return reference == null ? null : {
+      'backend': targetBackend.name,
+      'id': reference.substring(reference.indexOf(':') + 1),
+    };
   }
 
   bool get needsSourceArchive =>
@@ -682,14 +696,18 @@ class HandoffService {
       }
       OpencodeSession archived;
       try {
-        final takeover = link.takeoverReference;
-        if (takeover == null) {
+        final target = link.takeoverTarget;
+        if (target == null) {
           throw StateError('Chưa xác nhận phiên đích đã nhận bàn giao.');
         }
         if (selected is BridgeSessionClient) {
+          final direct = await selected.bridge.isDirectSessionChild(
+            opener: {'backend': link.sourceBackend.name, 'id': selected.local(link.oldId)},
+            opened: target,
+          );
           archived = await selected.archiveAfterHandoff(
             link.oldId,
-            takeover: takeover,
+            takeover: direct ? target : null,
           );
         } else {
           if (await canArchiveNativeSource?.call(client, link) == false) {
@@ -698,10 +716,13 @@ class HandoffService {
           if (await _sourceWaiting(client, link, bridge: bridge)) {
             return await remember(SourceArchiveStatus.waiting);
           }
-          archived = await client.updateSession(
-            link.oldId,
-            directory: link.directory,
-            archivedAt: DateTime.now().toUtc(),
+          archived = await runZoned(
+            () => client.updateSession(
+              link.oldId,
+              directory: link.directory,
+              archivedAt: DateTime.now().toUtc(),
+            ),
+            zoneValues: {handoffSessionArchive: link},
           );
         }
       } catch (error) {

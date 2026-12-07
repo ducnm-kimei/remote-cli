@@ -288,7 +288,7 @@ extension _AccountTransfer on HandoffService {
           : source.id;
       if (signal.id != expectedId ||
           signal.backend != source.backend.name ||
-          signal.directory != source.directory) {
+          (signal.directory.isNotEmpty && signal.directory != source.directory)) {
         throw StateError('Không xác nhận được ownership của phiên nguồn.');
       }
       if (signal.waitingFor != null ||
