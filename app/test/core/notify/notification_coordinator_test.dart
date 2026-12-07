@@ -333,6 +333,17 @@ void main() {
   void ready(String id) =>
       manager.emit(id, const ServerConnection(status: ConnectionStatus.ready));
 
+  test('legacy permission flag cannot suppress an OS permission request', () async {
+    await container.read(settingsControllerProvider.future);
+    await container
+        .read(settingsControllerProvider.notifier)
+        .markNotificationPermissionRequested();
+    await coordinator.start();
+    ready('a');
+    await flush();
+    expect(gateway.permissionRequests, 1);
+  });
+
   test('successful automatic permission reply suppresses waiting notification and clears badge', () async {
     await coordinator.start();
     ready('a');
