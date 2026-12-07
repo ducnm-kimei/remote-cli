@@ -67,6 +67,9 @@ for line in sys.stdin:
     text = request["message"]["content"]
     with (root / "prompt-count").open("a") as stream:
         stream.write(request["uuid"] + "\n")
+    if text == "fixture-frame":
+        send(json.loads((root / "stdout-frame.json").read_text()))
+        continue
     if text.startswith("limit-"):
         if text == "limit-stderr":
             print("usage limit reached|1893456000", file=sys.stderr, flush=True)

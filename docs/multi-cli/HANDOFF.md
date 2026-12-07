@@ -6,21 +6,43 @@ là tự chạy tiếp sau bước đối chiếu chỉ đọc. Yêu cầu ngư�
 
 ## Bằng chứng spike và giới hạn xác minh (2026-12-07)
 
-Trong worktree 073, `command -v claude` và `command -v agy` không trả binary.
-Fixture hiện có không có mẫu chạm limit; người dùng chưa cung cấp log thật.
-**Chưa thu được capture limit thật.** Không tìm credential hoặc log ngoài
-worktree. `bridge/tests/fixtures/usage_limit_contract.json` là fixture tổng hợp
-từ các marker trong đặc tả, **không phải log thật**. Provenance chi tiết ở
-`bridge/tests/fixtures/usage_limit_sources.md`.
+Review vòng 1 cung cấp **capture thật từ transcript của người dùng 2026-12-02**,
+đã lược ID/secret, từ `~/.claude/projects/**/*.jsonl`. Báo cáo spike trước đã bỏ
+sót bằng chứng này. Bản sửa dùng frame review cung cấp, không đọc thêm ngoài
+worktree. `bridge/tests/fixtures/usage_limit_contract.json` có capture five_hour,
+biến thể seven_day được review xác nhận, và projection chỉ giữ text của capture
+five_hour để kiểm thử thiếu epoch. Các ca cũ tự dựng được gắn `source=synthetic`.
+Provenance đầy đủ ở `bridge/tests/fixtures/usage_limit_sources.md`.
 
-Nhận diện Claude hiện chỉ dùng error envelope/diagnostic có `usage limit reached`
-(có thể kèm `|epoch`) hoặc `hit your limit · resets …`, và `rate_limit_event`
-với `status=rejected|allowed_warning`. Không lấy assistant/tool text thường làm
-bằng chứng limit. Auth/401, overload/529, lỗi mạng và 429 chung không được gán
-`usage_limit`. Reset epoch giây/millisecond hoặc ISO có timezone được chuẩn hoá
-UTC; giờ người đọc thiếu ngày xác định trả `null`, không đoán ngày reset.
-Scope nhận `five_hour`, `weekly`/`seven_day`, `opus`/`seven_day_opus`, còn lại
-`unknown`. Những biến thể này cần đối chiếu capture thật trước nghiệm thu live.
+Parser nhận `apiError=usage_limit_reached` hoặc `error=rate_limit` đi cùng
+`apiErrorParams.rate_limit_info.status=rejected`. Nguồn reset/scope chính là
+`apiErrorParams.rate_limit_info`, dự phòng `quotaLimits`. Ví dụ capture thật:
+
+```json
+{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":1796212800,"rateLimitType":"five_hour"},"plan_limit_line":"You've hit your 5-hour limit · resets 7pm (Asia/Saigon)"}}
+```
+
+Mốc thật `1796212800` → `2026-12-02T12:00:00.000000Z`, scope `five_hour`;
+weekly `1796511600` → `2026-12-05T23:00:00.000000Z`, `seven_day` → `weekly`.
+Epoch giây/ms hoặc ISO có timezone luôn ưu tiên hơn text, kể cả khi đã quá hạn.
+Thiếu mốc đó: `zoneinfo` tìm lần sắp tới của `resets 7pm (Asia/Saigon)`, luôn lớn
+hơn bây giờ; giờ đã qua hôm nay chuyển sang ngày mai. Hỗ trợ `6am`, `11:30pm`,
+`12:40pm`. Thiếu/không nạp được timezone hoặc Python 3.8 không có zoneinfo trả
+`null`, không dùng timezone server thay thế, không thêm dependency.
+
+Result/errors và stderr cũng nhận câu `hit your 5-hour limit`/`weekly limit`;
+regex scope gồm `5-hour|five.hour`, `weekly|7.day|seven.day`, và các loại có `opus`.
+Giữ tương thích `usage limit reached|epoch`, `rate_limit_event` với
+`status=rejected|allowed_warning` dù chưa thấy các biến thể này trong capture
+thật. Không lấy assistant/tool text thường làm bằng chứng limit. Auth/401,
+overload/529, lỗi mạng và 429 chung không được gán `usage_limit`.
+
+Phiên terminal: parser dùng ngay head/tail 16 KiB đã đọc cho metadata. Nếu đuôi
+có limit chưa hết hạn, account được đánh dấu blocked (kể cả trước đó chỉ warning),
+lưu SQLite và phát `account.limit`; không quét hoặc mở thêm transcript để dò
+limit. Cache metadata được nâng phiên bản để kết quả cũ không che mất capture.
+Text reset trong transcript cũ dùng timestamp của frame, dự phòng mtime, làm
+đồng hồ sự kiện; không làm mới một hạn mức đã hết khi bridge restart.
 
 Antigravity hiện trả `/info.backends[].usageLimit.supported=false`, reason
 “Chưa hỗ trợ…”. Fixture initialize thật 1.5.25 có close, chưa chứng minh được
@@ -217,9 +239,12 @@ giao nhận được tuần tự hoá bằng lock; huỷ sau giao nhận không 
 
 ## Kiểm thử và số đo
 
-`test_usage_limit.py`: fixture contract, âm tính auth/529/mạng, subprocess thật
-với fake Claude, account isolation/persistence/expiry/warning và đồng hồ giả cho
-hẹn reset, restart đúng ranh giới nhận prompt, thay/huỷ, retry tối đa 3 lần.
+`test_usage_limit.py`: capture thật five_hour/seven_day và projection text-only;
+đưa nguyên frame qua stdout fake Claude → lỗi session, account blocked, SSE và
+lưu qua restart. Âm tính auth/529/429/mạng; reset theo timezone bằng đồng hồ giả,
+ưu tiên epoch, source terminal chỉ tái dùng hai vùng đọc 16 KiB, cache bền và
+limit đã hết không khoá lại. Giữ kiểm tra account isolation/persistence/warning,
+hẹn reset qua restart đúng ranh giới nhận prompt, thay/huỷ, retry tối đa 3 lần.
 
 `test_handoff_packet.py`: 5 ca chống lệch, secret/file permission, raw native
 transcript, expiry/mtime/overlay, request đồng thời/restart, đúng account/model,
@@ -232,15 +257,23 @@ không quy đổi số ký tự thành “token thực đo”. Mục tiêu lite 
 token là ngân sách hướng dẫn; yêu cầu nguyên văn và ràng buộc phải giữ có thể
 vượt ngân sách ở hội thoại dài. Không cắt mất ràng buộc để báo số đẹp. Cần chạy
 smoke live với usage counters của model đích khi có CLI/account để hoàn tất
-phần nghiệm thu capture limit và token. Smoke fake cuối task tạo ví dụ đã ẩn
+phần đo token. Capture limit review cung cấp đã được dùng làm kiểm thử hồi quy.
+Smoke fake cuối task tạo ví dụ đã ẩn
 secret và in số ký tự thực đo, tách rõ với số token chưa có.
 
 ### Kết quả thực thi trong worktree 073
 
-- `scripts/verify.sh`: **VERIFY: OK**; format 309 file không đổi, analyze không
-  có lỗi; Flutter 1142 ca đạt, 2 skip; Python 226 ca chạy, OK với 4 skip, gồm 37
-  ca mới cho limit/handoff/resume. Lượt verify đầu bị timeout công cụ 60 giây
-  giữa Flutter; lượt chạy nền sau đó hoàn tất, không sửa app.
+- Review vòng 1: `scripts/verify.sh` **VERIFY: OK**; format 309 file không đổi,
+  analyze không có lỗi; Flutter 1142 ca đạt, 2 skip; Python 235 ca chạy trong
+  430,892 giây, OK với 4 skip. `test_usage_limit.py` riêng có 21 ca xanh; toàn
+  task có 46 ca mới cho limit/handoff/resume. Không sửa app.
+- Parser đã được kiểm thử với 3 fixture từ capture: five_hour, seven_day và
+  projection text-only; 10 fixture tương thích mang nhãn synthetic. Test stdout
+  xác nhận lỗi session/account/SSE và restart với epoch thật `1796212800` và
+  `1796511600`. Test terminal chỉ mở transcript một lần, đọc `[16384,16384]`
+  byte; tái dùng cache SQLite sau restart không đọc lại file.
+- Đo lại `/sessions` với 10.000 transcript: cold 0,754 giây, warm 0,020 giây,
+  restart 0,580 giây; giữ 800 metadata rows như trước.
 - Smoke `python3 bridge/tests/handoff_packet_smoke.py`: xanh, chỉ tóm tắt một
   lần, tạo đúng một đích, prompt tiếp tục được nhận, nguồn chưa archive.
 - Ví dụ đầy đủ đã ẩn secret:

@@ -32,6 +32,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
+    ZoneInfo = None
+
 VERSION = "1.2.0"
 MAX_RECORD = 4 * 1024 * 1024
 MAX_IMAGE_COUNT = 5
@@ -233,7 +238,7 @@ def redact_handoff(value):
 
 
 def limit_reset(value):
-    """An unzoned/human reset is unknown, never a guessed local time."""
+    """Normalize an explicit epoch or zoned ISO reset without using local TZ."""
     try:
         if isinstance(value, bool):
             return None
@@ -248,8 +253,48 @@ def limit_reset(value):
     return None
 
 
-def usage_limit(value, backend="claude"):
-    """Only the explicit Claude envelopes/markers supplied in task 073.
+def limit_text_reset(text, at=None):
+    """Use the next occurrence of a printed time in its explicit IANA zone."""
+    iso = re.search(r"resets\s+(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))", text, re.I)
+    if iso:
+        return limit_reset(iso[1])
+    match = re.search(r"\bresets\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\s*\(([^()\s]{1,128})\)", text, re.I)
+    if not match or ZoneInfo is None:
+        return None
+    try:
+        zone = ZoneInfo(match[4])
+        seconds = time.time() if at is None else at
+        current = datetime.datetime.fromtimestamp(seconds, zone)
+        hour = int(match[1]) % 12 + (12 if match[3].lower() == "pm" else 0)
+        minute = int(match[2] or 0)
+        # Consider both folds at a DST transition. A nonexistent wall time is
+        # skipped rather than silently shifting the reset to a different hour.
+        for day in range(2):
+            date = current.date() + datetime.timedelta(days=day)
+            candidates = []
+            for fold in (0, 1):
+                candidate = datetime.datetime.combine(date, datetime.time(hour, minute), tzinfo=zone).replace(fold=fold)
+                epoch = candidate.timestamp()
+                actual = datetime.datetime.fromtimestamp(epoch, zone)
+                if epoch > seconds and (actual.date(), actual.hour, actual.minute) == (date, hour, minute):
+                    candidates.append(epoch)
+            if candidates:
+                return timestamp(min(candidates))
+    except (KeyError, ValueError, OverflowError, OSError):
+        pass  # Missing/invalid IANA data is unknown, never the server's timezone.
+    return None
+
+
+def limit_scope(kind):
+    if not isinstance(kind, str):
+        return "unknown"
+    if "opus" in kind.lower():
+        return "opus"
+    return {"five_hour": "five_hour", "weekly": "weekly", "seven_day": "weekly"}.get(kind, "unknown")
+
+
+def usage_limit(value, backend="claude", at=None):
+    """Claude transcript captures plus the older compatible result/event markers.
 
     No Antigravity quota wire has been captured. Generic 429/529/auth/network
     errors are deliberately not evidence of an account subscription limit.
@@ -261,33 +306,46 @@ def usage_limit(value, backend="claude"):
         info = value.get("rate_limit_info", value)
         if not isinstance(info, dict) or info.get("status") not in ("rejected", "allowed_warning"):
             return None
-        kind = info.get("rateLimitType")
-        scope = {"five_hour": "five_hour", "weekly": "weekly", "seven_day": "weekly",
-                 "opus": "opus", "seven_day_opus": "opus"}.get(kind, "unknown")
+        scope = limit_scope(info.get("rateLimitType"))
         warning = info["status"] == "allowed_warning"
         return {"code": "usage_limit", "resetsAt": limit_reset(info.get("resetsAt")), "scope": scope,
                 "message": "Tài khoản Claude sắp hết hạn mức." if warning else "Tài khoản Claude đã hết hạn mức.",
                 **({"warning": True} if warning else {})}
+    info, quota, structured = {}, {}, False
     if isinstance(value, dict):
+        params = value.get("apiErrorParams")
+        params = params if isinstance(params, dict) else {}
+        info = params.get("rate_limit_info")
+        info = info if isinstance(info, dict) else {}
+        quota = value.get("quotaLimits")
+        quota = quota if isinstance(quota, dict) else {}
+        structured = (value.get("apiError") == "usage_limit_reached" or
+                      value.get("error") == "rate_limit" and info.get("status") == "rejected")
         if not (value.get("is_error") or value.get("isApiErrorMessage") or value.get("type") == "error" or
-                str(value.get("subtype", "")).startswith("error")):
+                structured or str(value.get("subtype", "")).startswith("error")):
             return None
-        text = encode({key: value[key] for key in ("result", "errors", "error", "message") if key in value})
+        text = encode({key: value[key] for key in ("result", "errors", "error", "message", "apiError") if key in value})
+        if isinstance(params.get("plan_limit_line"), str):
+            text += "\n" + params["plan_limit_line"]
     elif isinstance(value, str):
         text = value  # Diagnostics only; callers must never pass assistant/tool text.
     else:
         return None
     if auth_required(text, backend) or re.search(r"\b529\b|overloaded_error", text, re.I):
         return None
-    match = re.search(r"usage limit reached(?:\s*\|\s*(\d{10,13}))?|(?:you(?:'|’)ve\s+)?hit your limit\s*[·•—-]?\s*resets\b", text, re.I)
-    if not match:
+    match = re.search(r"usage limit reached(?:\s*\|\s*(\d{10,13}))?|"
+                      r"(?:you(?:'|’)ve\s+)?hit your (?:(?:[\w-]+(?:\s+(?:hour|day))?)\s+)?limit\s*[·•—-]?\s*resets\b", text, re.I)
+    if not structured and not match:
         return None
-    reset = limit_reset(match[1]) if match[1] else None
+    reset = limit_reset(info.get("resetsAt")) or limit_reset(quota.get("resetsAt"))
     if not reset:
-        iso = re.search(r"resets\s+(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))", text, re.I)
-        reset = limit_reset(iso[1]) if iso else None
-    scope = "opus" if re.search(r"\bopus\b", text, re.I) else "weekly" if re.search(
-        r"\bweekly\b|\bseven.day\b", text, re.I) else "five_hour" if re.search(r"\bfive.hour\b", text, re.I) else "unknown"
+        reset = (limit_reset(match[1]) if match and match[1] else None) or limit_text_reset(text, at)
+    scope = limit_scope(info.get("rateLimitType"))
+    if scope == "unknown":
+        scope = limit_scope(quota.get("rateLimitType"))
+    if scope == "unknown":
+        scope = "opus" if re.search(r"\bopus\b", text, re.I) else "weekly" if re.search(
+            r"\bweekly\b|\b(?:7|seven).day\b", text, re.I) else "five_hour" if re.search(r"\b(?:5|five).hour\b", text, re.I) else "unknown"
     return {"code": "usage_limit", "resetsAt": reset, "scope": scope,
             "message": "Tài khoản Claude đã hết hạn mức."}
 
@@ -1619,7 +1677,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 6
+    METADATA_VERSION = 7
 
     def __init__(self, projects, db=None):
         self.projects = Path(projects)
@@ -1711,7 +1769,9 @@ class ClaudeFiles:
                         title = next((p.get("text", "").strip()[:120] for p in content_of(row)
                                       if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
-                    limit = usage_limit(row)
+                    # Reuse the already loaded head/tail. Historical text-only
+                    # resets are relative to the event, not each bridge restart.
+                    limit = usage_limit(row, at=timestamp_seconds(row.get("timestamp")) or info.st_mtime)
                     if limit and not limit.get("warning"):
                         last_limit = limit
                     elif (row.get("type") == "result" and not row.get("is_error") or
@@ -3039,7 +3099,7 @@ class Bridge:
                     text = request["system"] + "\n\n" + text
                 code, output, errors = run_handoff_helper(self, command, environment, directory, text, deadline)
                 limit = usage_limit(errors) or (usage_limit(output) if code or re.match(
-                    r"(?i)^\s*(?:usage limit reached|(?:you(?:'|’)ve\s+)?hit your limit)", output) else None)
+                    r"(?i)^\s*(?:usage limit reached|(?:you(?:'|’)ve\s+)?hit your (?:[\w-]+ )?limit)", output) else None)
                 if limit:
                     self.set_account_limit(account, limit)
                     return "", "usage_limit"
@@ -3697,10 +3757,10 @@ class Bridge:
                 self.missing_since.pop(sid, None)
         if session.get("error", {}).get("code") == "usage_limit" and not (runtime and runtime.status == "busy"):
             session.update(state="stopped", status="error")
-            if not runtime and session.get("backend") == "claude" and self.db.execute(
-                    "SELECT 1 FROM account_limits WHERE account=?", (self.account_for(session),)).fetchone() is None:
+            if not runtime and session.get("backend") == "claude":
                 error = session["error"]
-                if error.get("resetsAt") is None or timestamp_seconds(error["resetsAt"]) > self.clock():
+                if ((error.get("resetsAt") is None or timestamp_seconds(error["resetsAt"]) > self.clock()) and
+                        not self.account_limit(self.account_for(session))["blocked"]):
                     self.set_account_limit(self.account_for(session), error)
         return session
 
@@ -4866,6 +4926,7 @@ class ClaudeProcess:
         if row.get("parent_tool_use_id"):
             return  # Nested agent frames cannot mutate the main assistant message.
         error_frame = (kind == "error" or row.get("error") or row.get("is_error") or row.get("isApiErrorMessage") or
+                       row.get("apiError") == "usage_limit_reached" or
                        str(row.get("subtype", "")).startswith("error") or
                        (kind == "stream_event" and row.get("event", {}).get("type") == "error"))
         if error_frame and re.search(r"tool_use.*tool_result|tool_result.*tool_use", encode(row), re.I | re.S):
@@ -4879,7 +4940,7 @@ class ClaudeProcess:
         if error_frame and auth_required(row, self.backend):
             self.reject_auth()
             return
-        limit = usage_limit(row, self.backend) if error_frame or kind == "rate_limit_event" else None
+        limit = usage_limit(row, self.backend, at=self.bridge.clock()) if error_frame or kind == "rate_limit_event" else None
         if limit and self.status == "busy":
             self.handle_limit(limit)
             return
@@ -5041,7 +5102,7 @@ class ClaudeProcess:
             self.fail("usage_limit", error["message"], error)
 
     def diagnostic(self, text):
-        limit = usage_limit(text, self.backend)
+        limit = usage_limit(text, self.backend, at=self.bridge.clock())
         if limit:
             with self.bridge.lock:
                 if not self.stopping and not self.bridge.closed.is_set() and self.status == "busy":
