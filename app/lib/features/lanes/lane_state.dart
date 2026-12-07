@@ -37,6 +37,7 @@ class Lane {
     this.liveKind,
     this.parentSessionId,
     this.waitingFor,
+    this.projectRoot,
   });
 
   final String id;
@@ -60,6 +61,7 @@ class Lane {
   final String title;
   final String directory;
   final String projectId;
+  final String? projectRoot;
   final LaneStatus status;
   final int pendingPermission;
   final int pendingQuestion;
@@ -91,6 +93,7 @@ class Lane {
     String? title,
     String? directory,
     String? projectId,
+    String? projectRoot,
     LaneStatus? status,
     int? pendingPermission,
     int? pendingQuestion,
@@ -137,6 +140,7 @@ class Lane {
     title: title ?? this.title,
     directory: directory ?? this.directory,
     projectId: projectId ?? this.projectId,
+    projectRoot: projectRoot ?? this.projectRoot,
     status: status ?? this.status,
     pendingPermission: pendingPermission ?? this.pendingPermission,
     pendingQuestion: pendingQuestion ?? this.pendingQuestion,
@@ -176,6 +180,20 @@ class LaneGroup {
 
   final OpencodeProject project;
   final List<Lane> lanes;
+
+  int get runningCount => lanes.where((lane) => lane.countsAsRunning).length;
+  int get waitingCount => lanes.where((lane) => lane.isWaiting).length;
+}
+
+int compareProjectGroups(Iterable<Lane> a, Iterable<Lane> b) {
+  bool attention(Iterable<Lane> lanes) =>
+      lanes.any((lane) => lane.isWaiting || lane.status == LaneStatus.error);
+  final priority = (attention(b) ? 1 : 0).compareTo(attention(a) ? 1 : 0);
+  if (priority != 0) return priority;
+  DateTime latest(Iterable<Lane> lanes) => lanes
+      .expand((lane) => [lane.updatedAt, lane.lastActivityAt ?? lane.updatedAt])
+      .reduce((a, b) => a.isAfter(b) ? a : b);
+  return latest(b).compareTo(latest(a));
 }
 
 class LaneState {
@@ -214,25 +232,59 @@ class LaneState {
   final bool reconnecting;
   final String? error;
 
-  OpencodeProject? _projectForLane(Lane lane) =>
-      projects.where((project) => project.id == lane.projectId).firstOrNull;
+  late final Map<String, String> worktreeRoots = Map.unmodifiable({
+    for (final project in projects)
+      project.rootDirectory: project.rootDirectory,
+    for (final project in projects)
+      if (project.worktree != project.rootDirectory)
+        project.worktree: project.rootDirectory,
+    for (final project in projects)
+      for (final sandbox in project.sandboxes) sandbox: project.rootDirectory,
+    for (final lane in lanes.values)
+      if (lane.projectRoot != null)
+        lane.directory: normalizeProjectDirectory(lane.projectRoot!),
+  });
 
-  String projectLabel(Lane lane) => sessionProjectLabel(
-    lane.backend == AgentBackendId.opencode
-        ? _projectForLane(lane)?.rootDirectory ?? lane.directory
-        : lane.directory,
-  );
+  String normalizeDirectory(String directory, {String? projectRoot}) =>
+      normalizeProjectDirectory(
+        directory,
+        projectRoot: projectRoot,
+        worktreeRoots: worktreeRoots,
+      );
+
+  String projectDirectory(Lane lane) =>
+      normalizeDirectory(lane.directory, projectRoot: lane.projectRoot);
+
+  String projectLabel(Lane lane) => sessionProjectLabel(projectDirectory(lane));
+
+  List<OpencodeProject> get creationProjects {
+    final roots = {
+      for (final project in projects) normalizeDirectory(project.worktree),
+      for (final lane in lanes.values) projectDirectory(lane),
+    }..remove('');
+    return [
+      for (final root in roots) OpencodeProject(id: root, worktree: root),
+    ];
+  }
 
   String? worktreeLabel(Lane lane) {
-    if (lane.backend != AgentBackendId.opencode) return null;
-    final project = _projectForLane(lane);
+    final root = projectDirectory(lane);
+    if (normalizeProjectDirectory(lane.directory) == root &&
+        lane.directory.replaceAll('\\', '/').replaceFirst(RegExp(r'/+$'), '') ==
+            root) {
+      return null;
+    }
     final paths =
         [
-              if (project != null) ...[project.worktree, ...project.sandboxes],
+              for (final project in projects)
+                if (normalizeDirectory(project.worktree) == root) ...[
+                  project.worktree,
+                  ...project.sandboxes,
+                ],
             ]
             .where(
               (path) =>
-                  path != project?.rootDirectory &&
+                  path != root &&
                   (lane.directory == path ||
                       lane.directory.startsWith('$path/')),
             )
@@ -245,7 +297,7 @@ class LaneState {
           .last;
     }
     // A newly-created worktree can arrive over SSE before project.updated.
-    return RegExp(r'[/\\]\.worktrees[/\\]([^/\\]+)')
+    return RegExp(r'[/\\](?:\.worktrees|\.claude[/\\]worktrees)[/\\]([^/\\]+)')
         .firstMatch(lane.directory)
         ?.group(1);
   }
@@ -254,19 +306,24 @@ class LaneState {
       List.unmodifiable(lanes.values.toList()..sort(compareLanes));
 
   List<LaneGroup> get groups {
-    final sorted = sortedLanes;
-    final result = projects
-        .map(
-          (project) => LaneGroup(
-            project,
-            List.unmodifiable(
-              sorted.where((lane) => lane.projectId == project.id),
-            ),
-          ),
-        )
-        .where((group) => group.lanes.isNotEmpty)
-        .toList();
-    result.sort((a, b) => compareLanes(a.lanes.first, b.lanes.first));
+    final byRoot = <String, List<Lane>>{};
+    for (final lane in sortedLanes) {
+      if (childSessionIds.contains(lane.key)) continue;
+      (byRoot[projectDirectory(lane)] ??= []).add(lane);
+    }
+    final result = [
+      for (final entry in byRoot.entries)
+        LaneGroup(
+          OpencodeProject(id: entry.key, worktree: entry.key),
+          List.unmodifiable(entry.value),
+        ),
+    ];
+    result.sort((a, b) {
+      final order = compareProjectGroups(a.lanes, b.lanes);
+      return order != 0
+          ? order
+          : a.project.worktree.compareTo(b.project.worktree);
+    });
     return List.unmodifiable(result);
   }
 

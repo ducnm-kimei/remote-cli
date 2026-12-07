@@ -3248,6 +3248,7 @@ class Bridge:
         self.scan_interval = 300
         self.disk_previews = {}
         self.disk_cache = {}
+        self.project_roots_cache = {}
         self.terminal_ids, self.terminal_at = set(), 0
         self.pending = {}
         self.always = set()
@@ -4658,6 +4659,59 @@ class Bridge:
             value.update(origin="app", state=state, status=status, updatedAt=now(), turnEnded=state == "finished")
             self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
+
+    def resolve_project_directories(self, body):
+        directories = body.get("directories")
+        if (not isinstance(directories, list) or len(directories) > 100 or
+                any(not isinstance(path, str) or not os.path.isabs(path) or
+                    len(path) > 4096 or "\0" in path for path in directories)):
+            raise ApiError(400, "invalid_directories", "Danh sách thư mục dự án không hợp lệ.")
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
+        roots = {}
+        deadline = time.monotonic() + 5
+        for directory in dict.fromkeys(directories):
+            with self.lock:
+                cached = self.project_roots_cache.get(directory)
+            if cached and time.monotonic() - cached[0] < 60:
+                root, worktree = cached[1:]
+            else:
+                if time.monotonic() >= deadline:
+                    break
+                root, worktree = None, None
+                try:
+                    result = subprocess.run(["git", "-C", directory, "rev-parse", "--git-common-dir", "--show-toplevel"],
+                        capture_output=True, text=True, timeout=min(1, max(.01, deadline - time.monotonic())),
+                        env=environment)
+                    lines = result.stdout.strip().splitlines()
+                    if result.returncode == 0 and len(lines) == 2:
+                        common, worktree = lines
+                        git_directory = (Path(directory) / common).resolve()
+                        # A linked worktree's common directory belongs to the
+                        # original checkout, regardless of branch/worktree names.
+                        if git_directory.name == ".git":
+                            root = str(git_directory.parent)
+                        else:
+                            result = subprocess.run(["git", "--git-dir", str(git_directory),
+                                "worktree", "list", "--porcelain"], capture_output=True,
+                                text=True, timeout=min(1, max(.01, deadline - time.monotonic())),
+                                env=environment)
+                            first = result.stdout.splitlines()[0] if result.stdout else ""
+                            if result.returncode == 0 and first.startswith("worktree "):
+                                root = first[len("worktree "):]
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    pass
+                with self.lock:
+                    if len(self.project_roots_cache) >= 4096:
+                        self.project_roots_cache.clear()
+                    self.project_roots_cache[directory] = (time.monotonic(), root, worktree)
+            if root:
+                paths = roots.setdefault(root, set())
+                if worktree and worktree != root:
+                    paths.add(worktree)
+        return [{"id": "project-root:" + root, "worktree": root,
+                 "sandboxes": sorted(path for path in paths if path != root)}
+                for root, paths in sorted(roots.items())]
 
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False):
         if backend not in (None, "claude", "antigravity", "opencode"):
@@ -6584,6 +6638,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.relation_check(self.body()))
                 elif path == ["session-links", "protect"]:
                     self.respond(200, bridge.relation_protections(self.body()))
+                elif path == ["projects", "resolve"]:
+                    self.respond(200, bridge.resolve_project_directories(self.body()))
                 elif path == ["accounts"]:
                     self.respond(201, bridge.add_account(self.body()))
                 elif len(path) == 3 and path[0] == "accounts" and path[2] == "restore":
