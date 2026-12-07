@@ -202,6 +202,13 @@ class BridgeSession {
   final String? archivedBy;
   final DateTime? archivedAt;
   final DateTime? restoredAt;
+
+  bool get terminalBusy =>
+      backend == 'claude' &&
+      liveOnTerminal == true &&
+      liveKind != 'headless' &&
+      (state == AgentSessionState.running ||
+          state == AgentSessionState.waiting);
 }
 
 class BridgeSessionPage {

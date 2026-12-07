@@ -5,13 +5,20 @@ import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/bridge/bridge_session_client.dart';
 import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/outbox/outbox_controller.dart';
+import 'package:remote_cli/core/storage/outbox_store.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
+import 'package:remote_cli/features/chat/chat_reducer.dart' as chat;
+import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/chat/terminal_session_confirmation.dart';
+import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/lanes/lane_reducer.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/claude_accounts.dart';
+import 'package:remote_cli/features/progress/progress_prompt.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 import '../../support/fake_lanes.dart';
@@ -21,16 +28,18 @@ class _MetadataBridge extends RcBridgeClient {
   _MetadataBridge()
     : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'fixture');
   bool? live = true;
-  String state = 'running';
+  String state = 'idle';
   String status = 'active';
   String? kind = 'interactive';
+  String backend = 'claude';
+  String? rejectionCode;
   int reads = 0;
   int sessionLists = 0;
   final confirmed = <bool>[];
   final history = <BridgeMessage>[];
   BridgeSession get row => BridgeSession.fromJson({
     'id': 'native',
-    'backend': 'claude',
+    'backend': backend,
     'directory': '/project',
     'title': 'Fixture',
     'createdAt': '2026-12-06T00:00:00Z',
@@ -82,6 +91,9 @@ class _MetadataBridge extends RcBridgeClient {
     bool confirmActive = false,
   }) async {
     confirmed.add(confirmActive);
+    if (rejectionCode case final code?) {
+      throw RcBridgeException(code, 'fixture rejection', status: 409);
+    }
     return BridgePromptReceipt.fromJson({
       'id': id,
       'accepted': true,
@@ -92,9 +104,24 @@ class _MetadataBridge extends RcBridgeClient {
 
 BridgeSessionClient _client(_MetadataBridge bridge) => BridgeSessionClient(
   bridge,
-  AgentBackendId.claude,
-  BridgeBackendInfo.fromJson({'id': 'claude', 'installed': true}),
+  AgentBackendId.values.byName(bridge.backend),
+  BridgeBackendInfo.fromJson({
+    'id': bridge.backend,
+    'installed': true,
+    'capabilities': {
+      'sessions': true,
+      'prompt': true,
+      'history': true,
+      'interrupt': true,
+    },
+  }),
 );
+
+Future<void> _pumpDelivery(WidgetTester tester) async {
+  for (var i = 0; i < 20; i++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
 
 Lane _lane(BridgeSessionClient client, _MetadataBridge bridge) => laneSnapshot(
   projects: const [],
@@ -107,7 +134,7 @@ Lane _lane(BridgeSessionClient client, _MetadataBridge bridge) => laneSnapshot(
 
 void main() {
   test('live idle does not count as running, waiting counts separately, old bridge keeps defaults', () async {
-    final bridge = _MetadataBridge();
+    final bridge = _MetadataBridge()..state = 'running';
     final client = _client(bridge);
     expect(_lane(client, bridge).countsAsRunning, isTrue);
     bridge.state = 'waiting';
@@ -128,6 +155,271 @@ void main() {
     expect(old.terminalActive, isTrue);
     await bridge.close();
   });
+
+  for (final busyState in ['running', 'waiting']) {
+    test('Claude terminal $busyState skips consent and never sends', () async {
+      final bridge = _MetadataBridge()..state = busyState;
+      final client = _client(bridge);
+      client.normalizeSession(bridge.row);
+      var confirmations = 0;
+      client.confirmActiveSend = (_) async {
+        confirmations++;
+        return true;
+      };
+      await expectLater(
+        client.promptAsync(
+          'claude:native',
+          directory: '/project',
+          text: 'draft',
+        ),
+        throwsA(
+          isA<BridgePromptException>().having(
+            (error) => error.userMessage,
+            'message',
+            terminalBusyMessage,
+          ),
+        ),
+      );
+      expect(confirmations, 0);
+      expect(bridge.confirmed, isEmpty);
+      await bridge.close();
+    });
+  }
+
+  test(
+    'Claude rechecks busy metadata before showing takeover consent',
+    () async {
+      final bridge = _MetadataBridge();
+      final client = _client(bridge);
+      client.normalizeSession(bridge.row);
+      bridge.state = 'running';
+      client.confirmActiveSend = (_) async =>
+          fail('Busy terminal asked for consent');
+      await expectLater(
+        client.promptAsync(
+          'claude:native',
+          directory: '/project',
+          text: 'draft',
+        ),
+        throwsA(isA<BridgePromptException>()),
+      );
+      expect(bridge.confirmed, isEmpty);
+      await bridge.close();
+    },
+  );
+
+  test(
+    'Antigravity keeps active confirmation behavior with running metadata',
+    () async {
+      final bridge = _MetadataBridge()
+        ..backend = 'antigravity'
+        ..state = 'running';
+      final client = _client(bridge);
+      client.normalizeSession(bridge.row);
+      client.confirmActiveSend = (_) async => true;
+      await client.promptAsync(
+        'antigravity:native',
+        directory: '/project',
+        text: 'draft',
+      );
+      expect(bridge.confirmed, [true]);
+      await bridge.close();
+    },
+  );
+
+  test('session updates clear terminal metadata immediately and status updates carry busy state', () {
+    final live = ChatState(
+      sessionId: 'claude:native',
+      connected: true,
+      liveOnTerminal: true,
+      liveKind: 'interactive',
+      sessionState: AgentSessionState.idle,
+    );
+    final busy = chat.apply(
+      live,
+      const OpencodeEvent(
+        type: 'session.status',
+        properties: {
+          'sessionID': 'claude:native',
+          'status': {'type': 'active', 'state': 'waiting'},
+        },
+      ),
+    );
+    expect(busy.terminalBusy, isTrue);
+    final owned = chat.apply(
+      busy,
+      const OpencodeEvent(
+        type: 'session.updated',
+        properties: {
+          'sessionID': 'claude:native',
+          'info': {
+            'liveOnTerminal': false,
+            'liveKind': null,
+            'state': 'running',
+            'origin': 'app',
+          },
+        },
+      ),
+    );
+    expect(owned.liveOnTerminal, isFalse);
+    expect(owned.liveKind, isNull);
+    expect(owned.terminalBusy, isFalse);
+  });
+
+  for (final approve in [false, true]) {
+    testWidgets(
+      'idle terminal takeover approve=$approve controls prompt delivery',
+      (tester) async {
+        final bridge = _MetadataBridge();
+        final client = _client(bridge);
+        final lane = _lane(client, bridge);
+        final store = FakeSecureStore();
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(store),
+            progressPromptProvider.overrideWith((ref) async => null),
+            laneClientProvider('server').overrideWithValue(client),
+            lanesControllerProvider('server').overrideWith(
+              () => FakeLanesController(
+                'server',
+                LaneState(lanes: {lane.id: lane}),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(bridge.close);
+        client.confirmActiveSend = (_) =>
+            confirmTerminalTakeover(tester.element(find.byType(ChatScreen)));
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: ChatScreen(serverId: 'server', lane: lane),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const ValueKey('chat-input')))
+              .enabled,
+          isTrue,
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('chat-input')),
+          'Bản nháp tiếp quản',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('chat-send')));
+        await _pumpDelivery(tester);
+        expect(
+          find.text('Tiếp quản phiên đang mở ở terminal?'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Terminal cũ có thể lệch trạng thái'),
+          findsOneWidget,
+        );
+        expect(bridge.confirmed, isEmpty);
+        await tester.tap(find.text(approve ? 'Tiếp quản' : 'Huỷ'));
+        await _pumpDelivery(tester);
+        expect(bridge.confirmed, approve ? [true] : isEmpty);
+        if (!approve) {
+          expect(
+            (await OutboxStore(store).read('server')).single.text,
+            'Bản nháp tiếp quản',
+          );
+        }
+        await tester.pumpWidget(const SizedBox());
+        container.dispose();
+        await tester.pump();
+      },
+    );
+  }
+
+  for (final serverRace in [false, true]) {
+    testWidgets(
+      'terminal busy serverRace=$serverRace retains text without another confirmation',
+      (tester) async {
+        final bridge = _MetadataBridge()
+          ..state = serverRace ? 'idle' : 'waiting'
+          ..rejectionCode = serverRace ? 'terminal_busy' : null;
+        final client = _client(bridge);
+        final lane = _lane(client, bridge);
+        final store = FakeSecureStore();
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(store),
+            progressPromptProvider.overrideWith((ref) async => null),
+            laneClientProvider('server').overrideWithValue(client),
+            lanesControllerProvider('server').overrideWith(
+              () => FakeLanesController(
+                'server',
+                LaneState(lanes: {lane.id: lane}),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(bridge.close);
+        var confirmations = 0;
+        client.confirmActiveSend = (_) async {
+          confirmations++;
+          return true;
+        };
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: ChatScreen(serverId: 'server', lane: lane),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (!serverRace) expect(find.text(terminalBusyMessage), findsOneWidget);
+        await tester.enterText(
+          find.byKey(const ValueKey('chat-input')),
+          'Giữ nguyên bản nháp',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('chat-send')));
+        await _pumpDelivery(tester);
+        expect(confirmations, serverRace ? 1 : 0);
+        expect(bridge.confirmed, serverRace ? [true] : isEmpty);
+        expect(find.text(terminalBusyMessage), findsWidgets);
+        if (serverRace) {
+          final saved = (await OutboxStore(store).read('server')).single;
+          expect(saved.text, 'Giữ nguyên bản nháp');
+          expect(saved.status, OutboxStatus.failed);
+          const key = (serverId: 'server', sessionId: 'claude:native');
+          expect(
+            container.read(chatControllerProvider(key)).error,
+            terminalBusyMessage,
+          );
+        } else {
+          expect(
+            tester
+                .widget<TextField>(find.byKey(const ValueKey('chat-input')))
+                .controller!
+                .text,
+            'Giữ nguyên bản nháp',
+          );
+        }
+        await tester.pumpWidget(const SizedBox());
+        container.dispose();
+        await tester.pump();
+      },
+    );
+  }
 
   test('live idle still requires confirmation, finished session and old server retain send behavior', () async {
     final bridge = _MetadataBridge()
@@ -183,6 +475,7 @@ void main() {
     () async {
       final bridge = _MetadataBridge()
         ..live = false
+        ..state = 'running'
         ..kind = 'headless';
       final client = _client(bridge);
       expect(_lane(client, bridge).countsAsRunning, isTrue);
@@ -274,9 +567,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
         expect(
           find.text(
-            headless
-                ? 'Phiên đang do workflow điều khiển — chỉ xem'
-                : 'Phiên đang chạy ở terminal — chỉ xem',
+            headless ? 'Phiên đang do workflow điều khiển — chỉ xem' : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
           ),
           findsOneWidget,
         );

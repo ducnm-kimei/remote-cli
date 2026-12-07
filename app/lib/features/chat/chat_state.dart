@@ -1,4 +1,5 @@
 import '../../core/opencode/chat_models.dart';
+import '../../core/agents/session_classification.dart';
 import '../progress/progress_state.dart';
 import 'agent_timeline.dart';
 
@@ -23,6 +24,7 @@ class ChatState {
     this.resumeBlocked = false,
     this.liveOnTerminal = false,
     this.liveKind,
+    this.sessionState,
     this.waitingFor,
     this.requestNotice,
     this.stopping = false,
@@ -74,6 +76,13 @@ class ChatState {
   final bool resumeBlocked;
   final bool liveOnTerminal;
   final String? liveKind;
+  final AgentSessionState? sessionState;
+  bool get terminalBusy =>
+      sessionId.startsWith('claude:') &&
+      liveOnTerminal &&
+      liveKind != 'headless' &&
+      (sessionState == AgentSessionState.running ||
+          sessionState == AgentSessionState.waiting);
   final String? waitingFor;
   final String? requestNotice;
   bool get canReply => connected && !synchronizing;
@@ -155,6 +164,7 @@ class ChatState {
     bool? resumeBlocked,
     bool? liveOnTerminal,
     String? liveKind,
+    AgentSessionState? sessionState,
     bool clearLiveKind = false,
     String? waitingFor,
     bool clearWaitingFor = false,
@@ -191,6 +201,7 @@ class ChatState {
     resumeBlocked: resumeBlocked ?? this.resumeBlocked,
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
     liveKind: clearLiveKind ? null : liveKind ?? this.liveKind,
+    sessionState: sessionState ?? this.sessionState,
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     requestNotice: requestNotice ?? this.requestNotice,
     stopping: stopping ?? this.stopping,
