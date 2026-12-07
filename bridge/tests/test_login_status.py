@@ -19,9 +19,10 @@ class LoginStatusTest(unittest.TestCase):
         self.env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
         self.credentials = rc.BackendCredentials(self.home / "credentials")
 
-    def probe_output(self, output):
+    def probe_output(self, output, interactive=True):
         fake = self.home / "agy"
-        fake.write_text("#!" + sys.executable + "\nprint(" + repr(output) + ", flush=True)\n")
+        fake.write_text("#!" + sys.executable + "\nimport signal\nprint(" + repr(output) + ", flush=True)\n" +
+                        ("signal.pause()\n" if interactive else ""))
         fake.chmod(0o700)
         return rc.agy_login_status(str(fake), self.env)
 
@@ -36,7 +37,7 @@ class LoginStatusTest(unittest.TestCase):
         path.parent.mkdir()
         for content in ("{}", "invalid"):
             path.write_text(content)
-            self.assertIsNone(self.probe_output("Unfamiliar renderer"))
+            self.assertIsNone(self.probe_output("Unfamiliar renderer", interactive=False))
         path.write_text(json.dumps({"refresh_token": secrets.token_urlsafe(24)}))
         with mock.patch.object(rc.subprocess, "Popen") as launch:
             self.assertTrue(rc.agy_login_status("unused", self.env))
@@ -49,15 +50,15 @@ class LoginStatusTest(unittest.TestCase):
         for value in ("true", "True", "1"):
             self.assertTrue(rc.agy_login_status("unused", dict(self.env, GOOGLE_GENAI_USE_VERTEXAI=value)))
         self.env["GOOGLE_GENAI_USE_VERTEXAI"] = "false"
-        self.assertIsNone(self.probe_output("Unfamiliar renderer"))
+        self.assertIsNone(self.probe_output("Unfamiliar renderer", interactive=False))
         path.unlink()
         self.env["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
-        self.assertIsNone(self.probe_output("Unfamiliar renderer"))
+        self.assertIsNone(self.probe_output("Unfamiliar renderer", interactive=False))
         path.write_text(json.dumps({"private_key": secrets.token_urlsafe(24)}))
         self.assertTrue(rc.agy_login_status("unused", dict(self.env, GOOGLE_APPLICATION_CREDENTIALS=str(path))))
 
     def test_unmatched_output_is_unknown_oauth_or_sign_in_is_logged_out(self):
-        self.assertIsNone(self.probe_output("Unfamiliar renderer"))
+        self.assertIsNone(self.probe_output("Unfamiliar renderer", interactive=False))
         self.assertFalse(self.probe_output("https://accounts.google.com/o/oauth2/auth?state=fixture"))
         self.assertFalse(self.probe_output("Sign in to continue"))
         self.assertFalse(self.probe_output("Select authentication method"))
@@ -65,8 +66,8 @@ class LoginStatusTest(unittest.TestCase):
         self.assertTrue(self.probe_output("Signed in as fixture"))
 
     def test_account_switch_menu_is_not_evidence_of_logged_out(self):
-        self.assertIsNone(self.probe_output("Sign in with another account"))
-        self.assertIsNone(self.probe_output("Sign-in settings"))
+        self.assertIsNone(self.probe_output("Sign in with another account", interactive=False))
+        self.assertIsNone(self.probe_output("Sign-in settings", interactive=False))
         self.assertTrue(self.probe_output("Signed in as fixture\nSign in with another account"))
 
     def test_claude_status_uses_twenty_seconds_and_accepts_configured_providers(self):

@@ -70,6 +70,42 @@ void main() {
   });
 
   test(
+    'v1 initial snapshot finds workflow sessions in sandboxes without SSE',
+    () async {
+      const root = '/workspace/remote-cli';
+      const sandbox = '$root/.worktrees/081';
+      client
+        ..projectList = [
+          OpencodeProject(
+            id: 'repo',
+            worktree: '$root/.worktrees/001',
+            sandboxes: [sandbox],
+          ),
+        ]
+        ..sessionLists = {
+          sandbox: const [
+            OpencodeSession(
+              id: 'ses_task_081',
+              projectId: 'repo',
+              directory: sandbox,
+              title: 'task 081: Workflow',
+            ),
+          ],
+        }
+        ..statuses = {'ses_task_081': const OpencodeSessionStatus(type: 'busy')}
+        ..permissions = []
+        ..questions = [];
+      ready();
+      await flushAsync();
+
+      expect(state().hasSnapshot, isTrue);
+      expect(state().lanes.keys, ['ses_task_081']);
+      expect(state().lanes['ses_task_081']!.directory, sandbox);
+      expect(state().lanes['ses_task_081']!.status, LaneStatus.busy);
+    },
+  );
+
+  test(
     'waits for ready, snapshots all directories and retains one SSE per server',
     () async {
       await flushAsync();
@@ -91,7 +127,7 @@ void main() {
         client.permissionDirectories,
         client.questionDirectories,
       ]) {
-        expect(directories.toSet(), {'/backend', '/branch', '/other-worktree'});
+        expect(directories.toSet(), {'/other-worktree'});
       }
       final subscription = container.listen(
         lanesControllerProvider('server'),
@@ -111,7 +147,8 @@ void main() {
     await flushAsync();
     expect(client.snapshots, 2);
     streams.single.emit(const OpencodeEvent(type: 'reconnecting'));
-    expect(state().reconnecting, isTrue);
+    expect(state().reconnecting, isFalse);
+    expect(state().error, contains('OpenCode'));
     client.sessionLists = {
       '/backend': const [
         OpencodeSession(id: 'ses_new', projectId: 'p', directory: '/backend'),

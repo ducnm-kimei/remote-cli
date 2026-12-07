@@ -40,7 +40,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
   const healthy =
-      '{"version":"1.1.0","pid":42,"backends":[{"id":"claude","installed":true}]}\n200';
+      '{"version":"1.3.0","pid":42,"backends":[{"id":"claude","installed":true}]}\n200';
 
   test(
     'bundle asset is byte-identical to the canonical server script',
@@ -273,7 +273,7 @@ void main() {
       }
       if (command == RcBridgeBootstrap.healthCommand) {
         return execOutput(
-          probes++ == 0 ? healthy.replaceFirst('1.1.0', '1.0.0') : healthy,
+          probes++ == 0 ? healthy.replaceFirst('1.3.0', '1.2.0') : healthy,
         );
       }
       return execOutput('');
@@ -410,7 +410,7 @@ void main() {
       for (var attempt = 0; attempt < 2; attempt++) {
         final info = await bootstrap.ensureServer();
         expect(info.pid, 42);
-        expect(info.version, '1.1.0');
+        expect(info.version, '1.3.0');
         expect(
           exec.commands,
           isNot(contains(RcBridgeBootstrap.stopListenerCommand)),

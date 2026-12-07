@@ -883,11 +883,14 @@ void main() {
         limit: limit,
       );
       await start();
-      await controller().loadOlder().timeout(const Duration(seconds: 3));
-      await controller().loadOlder().timeout(const Duration(seconds: 3));
+      for (var page = 0; page < 10 && state().hasOlderMessages; page++) {
+        await controller().loadOlder().timeout(const Duration(seconds: 3));
+      }
       expect(state().messages, hasLength(205));
       expect(state().hasOlderMessages, isFalse);
-      expect(client.calls.map((call) => call.limit), [100, 200, 300]);
+      expect(client.calls.map((call) => call.limit), [
+        for (var limit = 20; limit <= 220; limit += 20) limit,
+      ]);
       client.page = (_, _) async =>
           MessagePage(messages: history.sublist(105), nextCursor: 'loop');
       // Reset the controller as when opening the chat again.
@@ -917,6 +920,29 @@ void main() {
       expect(jsonEncode(diagnostics), isNot(contains('Câu hỏi đầu tiên')));
     },
   );
+
+  test('reconnect reads 20 messages and preserves the explicitly expanded legacy window', () async {
+    final history = longHistory(205);
+    client.page = (limit, _) async => MessagePage(
+      messages: history.sublist(
+        (history.length - limit!).clamp(0, history.length),
+      ),
+      limit: limit,
+    );
+    await start();
+    await controller().loadOlder();
+    expect(client.calls.map((call) => call.limit), [20, 40]);
+    for (var reconnect = 0; reconnect < 3; reconnect++) {
+      lanes.emitEvent(chatEvent('reconnecting'));
+      lanes.emitEvent(chatEvent('reconnected'));
+      await _flush();
+      expect(client.calls.last.limit, 20);
+    }
+    await controller().loadOlder();
+    expect(client.calls.last.limit, 60);
+    expect(state().messages, hasLength(60));
+    expect(state().hasOlderMessages, isTrue);
+  });
 
   for (final location in ['root', 'data']) {
     for (final status in [401, 403]) {

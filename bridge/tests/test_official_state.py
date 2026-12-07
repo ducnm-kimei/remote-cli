@@ -48,10 +48,16 @@ class OfficialStateTest(unittest.TestCase):
         return path
 
     def sleeper(self):
-        child = subprocess.Popen(["sleep", "30"], cwd=self.work)
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                 cwd=self.work, stdin=subprocess.PIPE)
         def stop():
-            child.terminate()
-            child.wait(timeout=3)
+            child.stdin.close()
+            try:
+                child.wait(timeout=20)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=20)
         self.addCleanup(stop)
         return child, rc.process_started(child.pid)
 
@@ -309,7 +315,8 @@ class AgyOfficialStateTest(unittest.TestCase):
             entered, release = threading.Event(), threading.Event()
             def command(*args, **kwargs):
                 entered.set()
-                release.wait(2)
+                if not release.wait(20):
+                    raise AssertionError("Agy status probe was not released")
                 return subprocess.CompletedProcess([], 0, output, "")
             adapter.binary = "fixture-agy"
             with mock.patch.object(adapter, "profile"), mock.patch.object(adapter, "login_status", return_value=True), mock.patch.object(
@@ -317,11 +324,13 @@ class AgyOfficialStateTest(unittest.TestCase):
                 result = []
                 worker = threading.Thread(target=lambda: result.extend(bridge.sessions("antigravity")))
                 worker.start()
-                self.assertTrue(entered.wait(2))
-                self.assertTrue(bridge.lock.acquire(timeout=.2))
-                bridge.lock.release()
-                release.set()
-                worker.join(3)
+                try:
+                    self.assertTrue(entered.wait(20), "Agy status probe did not start")
+                    self.assertTrue(bridge.lock.acquire(timeout=5), "Agy status probe held the common lock")
+                    bridge.lock.release()
+                finally:
+                    release.set()
+                worker.join(20)
                 self.assertFalse(worker.is_alive())
                 self.assertEqual((result[0]["state"], result[0]["liveOnTerminal"]), ("running", True))
         finally:

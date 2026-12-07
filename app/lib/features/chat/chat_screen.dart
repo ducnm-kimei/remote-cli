@@ -1051,7 +1051,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               .read(connectionManagerProvider.notifier)
                               .retryNow(widget.serverId),
                         ),
-                      if (!state.connected)
+                      if (!state.connected &&
+                          serverConnection.status !=
+                              ConnectionStatus.reconnecting)
                         Padding(
                           key: const ValueKey('chat-disconnected'),
                           padding: const EdgeInsets.symmetric(
@@ -1060,8 +1062,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           ),
                           child: Column(
                             children: [
-                              const Text(
-                                'Mất kết nối server — có thể Claude đang chờ bạn duyệt quyền',
+                              Text(
+                                'Mất kết nối ${widget.lane.backend.label}. Hãy thử kết nối lại.',
                               ),
                               TextButton(
                                 onPressed: _controller.reconnect,
@@ -1070,7 +1072,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             ],
                           ),
                         ),
-                      if (state.connected && state.synchronizing)
+                      if (state.connected &&
+                          state.synchronizing &&
+                          state.error == null)
                         const Text('Đang đồng bộ lại với server…'),
                       if (state.resumeBlocked)
                         Padding(
@@ -1105,7 +1109,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 onPressed: state.loading
                                     ? null
                                     : _controller.reload,
-                                child: const Text('Tải lại'),
+                                child: const Text('Thử lại'),
                               ),
                             ],
                           ),

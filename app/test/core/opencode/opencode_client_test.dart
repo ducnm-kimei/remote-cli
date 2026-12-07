@@ -127,6 +127,87 @@ void main() {
     expect(seen, hasLength(8));
   });
 
+  test('global sessions follow numeric cursors, keep archives and children, and deduplicate', () async {
+    final queries = <Map<String, String>>[];
+    final client = await serve((request) {
+      expect(request.uri.path, '/experimental/session');
+      queries.add(request.uri.queryParameters);
+      if (queries.length == 1) {
+        request.response.headers.set('x-next-cursor', '1234');
+        request.response.write(
+          '[{"id":"root","time":{"updated":2000}},'
+          '{"id":"child","parentID":"root"}]',
+        );
+      } else {
+        request.response.write(
+          '[{"id":"root","time":{"updated":2000}},'
+          '{"id":"archived","time":{"archived":1000}}]',
+        );
+      }
+      unawaited(request.response.close());
+    });
+    final sessions = (await client.globalSessions())!;
+    expect(sessions.map((row) => row.id), ['root', 'child', 'archived']);
+    expect(sessions[1].parentId, 'root');
+    expect(sessions.last.archivedAt, isNotNull);
+    expect(queries, [
+      {'limit': '200', 'archived': 'true'},
+      {'limit': '200', 'archived': 'true', 'cursor': '1234'},
+    ]);
+  });
+
+  test(
+    'global sessions accept Link pagination and reject repeated cursors',
+    () async {
+      final cursors = <String?>[];
+      final client = await serve((request) {
+        cursors.add(request.uri.queryParameters['cursor']);
+        request.response.headers.set(
+          'link',
+          '</experimental/session?cursor=1234>; rel="next"',
+        );
+        request.response.write('[{"id":"ses_1"}]');
+        unawaited(request.response.close());
+      });
+      await expectLater(client.globalSessions(), throwsFormatException);
+      expect(cursors, [null, '1234']);
+    },
+  );
+
+  for (final status in [404, 405, 501, 200]) {
+    test('global sessions cache unsupported route (HTTP $status)', () async {
+      var requests = 0;
+      final client = await serve((request) {
+        requests++;
+        request.response.statusCode = status;
+        if (status == 200) request.response.write('<html>OpenCode</html>');
+        unawaited(request.response.close());
+      });
+      expect(await client.globalSessions(), isNull);
+      expect(await client.globalSessions(), isNull);
+      expect(requests, 1);
+    });
+  }
+
+  test(
+    'global server failures are retried rather than cached as unsupported',
+    () async {
+      var requests = 0;
+      final client = await serve((request) {
+        requests++;
+        request.response.statusCode = requests == 1 ? 500 : 200;
+        request.response.write('[]');
+        unawaited(request.response.close());
+      });
+      await expectLater(
+        client.globalSessions(),
+        throwsA(isA<OpencodeHttpException>()),
+      );
+      expect(await client.globalSessions(), isEmpty);
+      expect(requests, 2);
+    },
+  );
+
   test(
     'status and pending requests also support the default directory',
     () async {

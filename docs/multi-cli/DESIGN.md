@@ -571,9 +571,9 @@ thành công, Xcode build 13,7 giây, kết quả `app/build/ios/iphonesimulator
   `archived_at`, `restored_at`, `archive_activity`, `restore_hold`, `viewed_at`.
   Các cờ cũ được giữ; watermark cho cờ archive cũ lấy thời điểm migration.
 - Lưu trữ tự động trả `archivedBy:"auto"`, thủ công trả `"manual"`, cùng
-  `archivedAt`. `PATCH archived:false` ghi `restoredAt` và giữ phiên cho tới khi
-  có hoạt động mới **sau thời điểm khôi phục**, rồi lại im lặng đủ N phút. Mốc này
-  bền qua restart. Prompt mới vào phiên archived tự khôi phục ngay; workflow
+  `archivedAt`. `PATCH archived:false` ghi `restoredAt` và tính lại N phút từ
+  lúc khôi phục: không phát sinh hoạt động hay lượt xem thì tự lưu trữ lại; có
+  hoạt động mới thì tính từ hoạt động đó. Mốc này bền qua restart. Prompt mới vào phiên archived tự khôi phục ngay; workflow
   `--resume` đổi mtime/agy MODIFIED cũng tự khôi phục trong scan hoặc lần đọc
   phiên tiếp theo. Khôi phục tự động ghi `restoredAt`, không đặt hold thủ công.
   Mọi thao tác chỉ ghi SQLite bridge; không sửa/xoá/di chuyển transcript.

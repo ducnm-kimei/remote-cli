@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:developer' as developer;
-import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,6 +20,7 @@ import '../ssh/host_key_policy.dart';
 import '../ssh/local_forwarder.dart';
 import '../ssh/ssh_connector.dart';
 import 'connection_failure.dart';
+import 'connection_diagnostics.dart';
 import 'reconnect_backoff.dart';
 
 export '../agents/agent_backend.dart' show OpenOpencode, ReopenOpencode;
@@ -159,6 +159,8 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
   final _attempts = <String, _ConnectionAttempt>{};
   final _manuallyDisconnected = <String>{};
   final _cleanups = <String, Future<void>>{};
+  final _transportRetries = StreamController<String>.broadcast();
+  Stream<String> get transportRetries => _transportRetries.stream;
   Set<ConnectivityResult>? _lastConnectivity;
   bool _networkAvailable = true;
   bool _restored = false;
@@ -172,6 +174,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         unawaited(attempt.close());
       }
       _attempts.clear();
+      unawaited(_transportRetries.close());
     });
     return const {};
   }
@@ -282,6 +285,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           'Thiếu thông tin xác thực. Hãy sửa server và nhập lại.',
         );
       }
+      final sshWatch = Stopwatch()..start();
       final ssh = await ref
           .read(sshConnectorProvider)
           .connect(
@@ -367,6 +371,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
               return true;
             },
           );
+      ref.read(connectionDiagnosticsProvider)(
+        'step=ssh result=ok elapsedMs=${sshWatch.elapsedMilliseconds}',
+      );
       if (attempt.cancellation.isCancelled) {
         await ssh.close();
         attempt.cancellation.check();
@@ -409,6 +416,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       if (!attempt.enabledBackends.contains(AgentBackendId.opencode) ||
           attempt.backends[AgentBackendId.opencode]?.availability ==
               AgentAvailability.failed) {
+        attempt.reconnecting = false;
+        attempt.reconnectAttempt = 0;
+        attempt.lossHandled = false;
         _set(
           serverId,
           attempt,
@@ -1008,9 +1018,14 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     await cleanup;
   }
 
-  Future<void> _connectionLost(String id, _ConnectionAttempt attempt) async {
+  Future<void> _connectionLost(
+    String id,
+    _ConnectionAttempt attempt, {
+    String reason = 'ssh_closed',
+  }) async {
     if (!_isCurrent(id, attempt) || attempt.lossHandled) return;
     attempt.lossHandled = true;
+    ref.read(connectionDiagnosticsProvider)('reconnect reason=$reason');
     await _queueReconnect(
       id,
       attempt,
@@ -1072,7 +1087,12 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
 
   void retryNow(String serverId) {
     final attempt = _attempts[serverId];
-    if (attempt == null || !attempt.reconnecting || attempt.running) return;
+    if (attempt == null || attempt.running) return;
+    if (!attempt.reconnecting) {
+      _transportRetries.add(serverId);
+      unawaited(checkHealth(serverId));
+      return;
+    }
     attempt.retryTimer?.cancel();
     attempt.retryTimer = null;
     unawaited(
@@ -1085,53 +1105,133 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     );
   }
 
-  void reportSseFailure(String serverId) {
-    final attempt = _attempts[serverId];
-    if (attempt != null && state[serverId]?.status == ConnectionStatus.ready) {
-      unawaited(_connectionLost(serverId, attempt));
-    }
+  void reportSseFailure(String serverId, {String backend = 'opencode'}) {
+    unawaited(checkHealth(serverId, backend: backend));
   }
 
-  Future<void> checkHealth(String serverId) async {
+  // Providers that own additional tunnels register the health endpoint for that
+  // tunnel. The registration cannot outlive its connection attempt.
+  void Function() registerHealthProbe(
+    String serverId,
+    String backend,
+    Future<void> Function() probe,
+  ) {
+    final attempt = _attempts[serverId];
+    if (attempt == null) return () {};
+    attempt.healthProbes[backend] = probe;
+    return () {
+      if (identical(attempt.healthProbes[backend], probe)) {
+        attempt.healthProbes.remove(backend);
+      }
+    };
+  }
+
+  Future<void> checkHealth(String serverId, {String? backend}) {
     final attempt = _attempts[serverId];
     if (attempt == null ||
         attempt.reconnecting ||
         attempt.running ||
-        attempt.checkingHealth) {
-      return;
+        state[serverId]?.status != ConnectionStatus.ready) {
+      return Future.value();
     }
-    final client = attempt.opencode?.client;
-    if (client == null) return;
-    attempt.checkingHealth = true;
+    return attempt.healthCheck ??= _probeHealth(
+      serverId,
+      attempt,
+      backend,
+    ).whenComplete(() => attempt.healthCheck = null);
+  }
+
+  Future<void> _probeHealth(
+    String serverId,
+    _ConnectionAttempt attempt,
+    String? backend,
+  ) async {
+    final log = ref.read(connectionDiagnosticsProvider);
+    final probes = <String, Future<void> Function()>{
+      if (attempt.opencode case final connection?)
+        'opencode': () async {
+          await connection.client.health();
+        },
+      ...attempt.healthProbes,
+    };
+    final ordered = {
+      if (backend != null && probes.containsKey(backend)) backend,
+      ...probes.keys,
+    };
     try {
-      // A busy opencode (long tool call, compaction, queued requests) can miss
-      // a single short probe. Only treat repeated timeouts/socket errors as a
-      // lost tunnel so an active lane is not torn down and reconnected while it
-      // is still working.
-      for (var probe = 1; ; probe++) {
-        try {
-          final health = await client.health();
-          if (!health.healthy) {
-            throw const FormatException('Health unavailable.');
-          }
-          return;
-        } catch (error) {
-          final transient =
-              error is TimeoutException || error is SocketException;
-          if (probe > 1 || !transient || !_isCurrent(serverId, attempt)) {
-            await _connectionLost(serverId, attempt);
+      for (final name in ordered) {
+        for (var probe = 0; probe < 2; probe++) {
+          if (!_isCurrent(serverId, attempt)) return;
+          try {
+            await attempt.cancellation.bind(
+              measureConnectionStep(
+                log,
+                'probe.$name',
+                () => probes[name]!().timeout(const Duration(seconds: 3)),
+              ),
+            );
             return;
+          } catch (error) {
+            // Any HTTP response (including 5xx/auth/invalid JSON) demonstrates
+            // a live tunnel. Backend health is not SSH health.
+            if (error is OpencodeHttpException || error is FormatException) {
+              return;
+            }
+            if (probe == 0) {
+              await attempt.cancellation.bind(
+                Future<void>.delayed(const Duration(milliseconds: 250)),
+              );
+            }
           }
-          await Future<void>.delayed(const Duration(milliseconds: 250));
         }
       }
-    } finally {
-      attempt.checkingHealth = false;
+      // HTTP timeouts can be caused by a busy backend or main isolate. Only an
+      // independent SSH ping failing twice can authorize replacing transport.
+      for (var probe = 0; probe < 2; probe++) {
+        if (!_isCurrent(serverId, attempt)) return;
+        try {
+          await attempt.cancellation.bind(
+            measureConnectionStep(
+              log,
+              'probe.ssh',
+              () => attempt.ssh!.probe().timeout(const Duration(seconds: 3)),
+            ),
+          );
+          return;
+        } catch (_) {
+          if (probe == 1) {
+            await _connectionLost(
+              serverId,
+              attempt,
+              reason: 'ssh_probe_failed',
+            );
+            return;
+          }
+          // Yield before a fresh ping; do not treat a delayed timer callback as
+          // immediate proof of network loss after foreground/decode/render work.
+          await attempt.cancellation.bind(
+            Future<void>.delayed(const Duration(milliseconds: 250)),
+          );
+        }
+      }
+    } on ConnectionCancelled {
+      // Superseded/disconnected attempts cannot close their replacement.
     }
   }
 
-  Future<void> checkAllHealth() =>
-      Future.wait([for (final id in _attempts.keys.toList()) checkHealth(id)]);
+  Future<void> checkAllHealth() async {
+    await Future.wait([
+      for (final id in _attempts.keys.toList())
+        () async {
+          if (_attempts[id]?.reconnecting == true) {
+            retryNow(id);
+          } else {
+            _transportRetries.add(id);
+            await checkHealth(id);
+          }
+        }(),
+    ]);
+  }
 
   void networkChanged(List<ConnectivityResult> results) {
     final current = results.toSet();
@@ -1149,6 +1249,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       if (entry.value.reconnecting) {
         if (available) retryNow(entry.key);
       } else {
+        if (available) _transportRetries.add(entry.key);
         unawaited(checkHealth(entry.key));
       }
     }
@@ -1363,7 +1464,8 @@ class _ConnectionAttempt {
   bool reconnecting = false;
   bool running = false;
   bool lossHandled = false;
-  bool checkingHealth = false;
+  Future<void>? healthCheck;
+  final healthProbes = <String, Future<void> Function()>{};
   Future<void>? cleanup;
   ServerSecret? secret;
   ConnectionStep? activeStep;

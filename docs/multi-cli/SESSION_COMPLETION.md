@@ -29,7 +29,8 @@ prompt bổ sung hoặc lệnh archive từ workflow. Mỗi lượt xử lý t�
 Lỗi, huỷ, giới hạn token, message tool-only, idle đơn thuần, todo chưa xong,
 quyền/câu hỏi hoặc agent con còn chạy đều giữ phiên khả dụng. Kiểm tra lại
 outbox, ghim, handoff và trạng thái CLI ngay trước archive. Phiên được người dùng
-khôi phục có mốc giữ lại; cùng kết quả cũ không tự archive lại.
+khôi phục có mốc giữ lại; cùng kết quả cũ không bị archive ngay vì hoàn tất,
+nhưng vẫn theo quy tắc im lặng N phút tính từ lúc khôi phục.
 
 Bridge quảng bá capability `complete`. App gửi PATCH với `reason=completed`
 và `expectedUpdatedAt`; bridge so phiên bản và trạng thái dưới khoá, đóng runtime

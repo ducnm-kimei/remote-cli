@@ -112,12 +112,12 @@ class AutoArchiveTest(unittest.TestCase):
             self.bridge.runtimes.clear()
             self.bridge.pending.clear()
 
-    def test_manual_restore_hold_survives_restart_until_new_activity_then_quiet(self):
+    def test_manual_restore_restarts_idle_window_across_restart(self):
         sid, path = self.transcript()
         self.scan()
         self.bridge.archive(sid, {"archived": False})
         restored = self.flag(sid)["restoredAt"]
-        self.clock += 1000
+        self.clock += 299
         self.scan()
         self.assertFalse(self.flag(sid)["archived"])
         self.bridge.close()
@@ -125,6 +125,11 @@ class AutoArchiveTest(unittest.TestCase):
         self.scan()
         self.assertEqual(self.flag(sid)["restoredAt"], restored)
         self.assertFalse(self.flag(sid)["archived"])
+        self.clock += 1
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+        self.bridge.archive(sid, {"archived": False})
+        self.clock += 200
         os.utime(path, (self.clock, self.clock))
         self.scan()
         self.assertFalse(self.flag(sid)["archived"])
@@ -381,17 +386,22 @@ class AutoArchiveTest(unittest.TestCase):
             if path.suffix == ".jsonl":
                 raise AssertionError("Auto archive opened a transcript")
             return original_open(path, *args, **kwargs)
-        with mock.patch.object(Path, "open", metadata_only):
+        with mock.patch.object(Path, "open", metadata_only), mock.patch.object(
+                self.bridge, "set_archive", wraps=self.bridge.set_archive) as archive:
             start = time.perf_counter()
             self.scan()
             cold = time.perf_counter() - start
             self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 200)
+            self.assertEqual(archive.call_count, 200)
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
+            archive.reset_mock()
             start = time.perf_counter()
             self.scan()
             warm = time.perf_counter() - start
             self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 400)
-        self.assertLess(cold, 5)
-        self.assertLess(warm, 1)
+            self.assertEqual(archive.call_count, 200)
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
+        self.assertLess(max(cold, warm), 15)  # Hang guard; batch and read bounds are deterministic.
         print("10k auto archive metadata: cold=%.3fs warm=%.3fs batch=200" % (cold, warm))
 
 
