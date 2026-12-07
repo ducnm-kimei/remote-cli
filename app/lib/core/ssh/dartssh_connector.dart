@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -9,6 +10,7 @@ import '../../features/servers/server_profile.dart';
 import '../../features/servers/server_secret.dart';
 import '../connection/connection_failure.dart';
 import 'host_key_policy.dart';
+import 'ssh_algorithms.dart';
 import 'ssh_connector.dart';
 import 'ssh_keepalive.dart';
 
@@ -60,6 +62,13 @@ class DartSshConnector implements SshConnector {
       client = SSHClient(
         socket,
         username: profile.username,
+        algorithms: preferredSshAlgorithms,
+        printDebug: (message) {
+          final diagnostic = negotiatedCipherDiagnostic(message);
+          if (diagnostic != null) {
+            developer.log(diagnostic, name: 'rc.ssh');
+          }
+        },
         identities: identities,
         onPasswordRequest: profile.authType == ServerAuthType.password
             ? () => secret.password
@@ -180,6 +189,7 @@ List<String>? passwordResponsesForUserInfo(
 class _DartSshConnection
     implements
         SshConnection,
+        SshHealthProbe,
         RemoteStreamExecutor,
         RemoteSftpConnection,
         SshPtyConnection {
@@ -202,6 +212,9 @@ class _DartSshConnection
 
   @override
   Future<void> get done => _client.done;
+
+  @override
+  Future<void> ping() => _client.ping();
 
   @override
   Future<ExecResult> exec(

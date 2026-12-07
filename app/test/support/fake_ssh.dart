@@ -54,9 +54,23 @@ class FakeExecutor implements RemoteExecutor, RemoteStreamExecutor {
 }
 
 class FakeSshConnection
-    implements SshConnection, RemoteStreamExecutor, RemoteSftpConnection {
+    implements
+        SshConnection,
+        SshHealthProbe,
+        RemoteStreamExecutor,
+        RemoteSftpConnection {
   final ended = Completer<void>();
   bool closed = false;
+  int pings = 0;
+  Future<void> Function()? onPing;
+
+  @override
+  Future<void> ping() async {
+    pings++;
+    if (closed || ended.isCompleted) throw StateError('SSH closed');
+    await onPing?.call();
+  }
+
   Future<SshForwardChannel> Function(String host, int port)? forward;
   FutureOr<ExecResult> Function(String command)? execHandler;
   FakeRemoteSftp? sftp;
