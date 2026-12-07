@@ -255,9 +255,10 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
       }
     }
     if (client == null) continue;
-    client.confirmActiveSend = (sessionId) async {
+    final activeClient = client;
+    activeClient.confirmActiveSend = (sessionId) async {
       if (!ref.mounted) return false;
-      if (client.confirmationLiveKind != 'headless') {
+      if (activeClient.confirmationLiveKind != 'headless') {
         return ref.read(
           id == AgentBackendId.claude
               ? terminalTakeoverConfirmationProvider

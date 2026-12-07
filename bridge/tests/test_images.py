@@ -1,6 +1,5 @@
 """Attachment security, stdin bytes, history and capability regression tests."""
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -279,6 +278,7 @@ class AntigravityImageTest(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         refresh_thread = []
         run, call = rc.subprocess.run, rc.AgyACP.call
+        adapter_info = self.bridge.agy.info
 
         def hold():
             entered.set()
@@ -299,9 +299,9 @@ class AntigravityImageTest(unittest.TestCase):
                 hold()
             return call(client, method, *args, **kwargs)
 
-        def refresh():
+        def refresh(check_auth=True):
             refresh_thread.append(threading.get_ident())
-            self.bridge.agy.profile()
+            return adapter_info(check_auth=check_auth)
 
         with mock.patch.object(self.bridge, "completion_protected", return_value=True):
             sid = self.create()
@@ -310,15 +310,27 @@ class AntigravityImageTest(unittest.TestCase):
             self.idle(sid)
             self.bridge.agy.profile_at = None
             with mock.patch.object(rc.subprocess, "run", side_effect=held_run), \
-                    mock.patch.object(rc.AgyACP, "call", new=held_call), ThreadPoolExecutor(max_workers=1) as pool:
-                discovery = pool.submit(refresh)
+                    mock.patch.object(rc.AgyACP, "call", new=held_call), \
+                    mock.patch.object(self.bridge.agy, "info", side_effect=refresh):
+                self.assertEqual(self.request("GET", "/info?auth=false")[0], 200)
                 try:
                     self.assertTrue(entered.wait(2))
+                    with self.bridge.backend_probes.lock:
+                        discovery = self.bridge.backend_probes.entries["profile"]["future"]
+                    code, info = self.request("GET", "/info?auth=false")
+                    self.assertEqual(code, 200)
+                    self.assertTrue(info["backends"][1]["discoveryPending"])
+                    self.assertTrue(info["backends"][1]["capabilities"]["imageInput"])
+                    self.assertTrue(info["backends"][1]["promptCapabilities"]["image"])
                     if live_downgrade:
                         (self.work / "agy-live-no-image").touch()
                         other = self.create()
                         code, body = self.send(other, [self.image(other)], pid="live-guard")
                         self.assertEqual((code, body["error"]["code"]), (400, "image_input_unsupported"))
+                        info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+                        self.assertTrue(info["discoveryPending"])
+                        self.assertFalse(info["capabilities"]["imageInput"])
+                        self.assertFalse(info["promptCapabilities"]["image"])
                     else:
                         code, body = self.send(sid, [image], pid="during-refresh")
                         self.assertEqual(code, 202, body)
