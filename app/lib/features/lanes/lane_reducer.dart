@@ -150,6 +150,7 @@ LaneState laneSnapshot({
           ? project.worktree
           : session.directory,
       projectId: project.id,
+      projectRoot: session.projectRoot,
       updatedAt: _latest(
         session.updatedAt ??
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
@@ -310,6 +311,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           ? project.worktree
           : session.directory,
       projectId: project.id,
+      projectRoot: session.projectRoot ?? old?.projectRoot,
       status: switch (info['bridgeStatus']) {
         'busy' => LaneStatus.busy,
         'error' => LaneStatus.error,

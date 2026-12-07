@@ -1,4 +1,5 @@
 import '../agents/agent_backend_id.dart';
+import '../agents/project_label.dart';
 
 Map<String, dynamic> jsonObject(Object? value) => value is Map
     ? {
@@ -22,18 +23,18 @@ class OpencodeProject {
     required this.id,
     required this.worktree,
     List<String> sandboxes = const [],
+    this.projectRoot,
   }) : sandboxes = List.unmodifiable(sandboxes);
 
   final String id;
   final String worktree;
   final List<String> sandboxes;
+  final String? projectRoot;
 
   // Workflow worktrees can outlive the first worktree registered by OpenCode.
   // Recover the repository path without checking the remote filesystem.
-  String get rootDirectory {
-    final match = RegExp(r'[/\\]\.worktrees[/\\]').firstMatch(worktree);
-    return match == null ? worktree : worktree.substring(0, match.start);
-  }
+  String get rootDirectory =>
+      normalizeProjectDirectory(worktree, projectRoot: projectRoot);
 
   String get name {
     final parts = rootDirectory
@@ -49,6 +50,7 @@ class OpencodeProject {
     return OpencodeProject(
       id: jsonString(json['id']) ?? directory,
       worktree: directory,
+      projectRoot: jsonString(json['projectRoot']),
       sandboxes: json['sandboxes'] is List
           ? (json['sandboxes'] as List)
                 .whereType<String>()
@@ -69,6 +71,7 @@ class OpencodeSession {
     this.updatedAt,
     this.archivedAt,
     this.backend = AgentBackendId.opencode,
+    this.projectRoot,
   });
 
   final String id;
@@ -79,6 +82,7 @@ class OpencodeSession {
   final DateTime? updatedAt;
   final DateTime? archivedAt;
   final AgentBackendId backend;
+  final String? projectRoot;
 
   factory OpencodeSession.fromJson(Map<String, dynamic> json) {
     final time = jsonObject(json['time']);
@@ -86,6 +90,7 @@ class OpencodeSession {
     return OpencodeSession(
       id: jsonString(json['id']) ?? '',
       projectId: jsonString(json['projectID']) ?? '',
+      projectRoot: jsonString(json['projectRoot']),
       directory:
           jsonString(json['directory']) ??
           jsonString(location['directory']) ??
@@ -104,6 +109,7 @@ class OpencodeSession {
     'id': id,
     'projectID': projectId,
     'directory': directory,
+    if (projectRoot != null) 'projectRoot': projectRoot,
     'title': title,
     if (backend != AgentBackendId.opencode) 'backend': backend.name,
     if (parentId != null) 'parentID': parentId,
