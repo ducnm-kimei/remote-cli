@@ -1,10 +1,13 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/opencode/bootstrap.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/features/servers/provider_config.dart';
 import 'package:remote_cli/features/servers/provider_profile.dart';
 
 import '../../support/fake_ssh.dart';
+import '../../support/fake_provider_client.dart';
 
 ProviderProfile profile({bool setAsDefault = false}) => ProviderProfile(
   id: 'profile-id',
@@ -19,6 +22,56 @@ ProviderProfile profile({bool setAsDefault = false}) => ProviderProfile(
 );
 
 void main() {
+  for (final removing in [false, true]) {
+    test('${removing ? 'remove' : 'install'} never disposes or restarts while another directory is busy', () async {
+      final client = FakeProviderClient()
+        ..globalList = const [
+          OpencodeSession(id: 'cli-attach', directory: '/fixture/other'),
+        ]
+        ..statuses['/fixture/other'] = {
+          'cli-attach': const OpencodeSessionStatus(type: 'busy'),
+        };
+      final commands = <String>[];
+      final ssh = FakeSshConnection()
+        ..sftp = (FakeRemoteSftp()
+          ..files['/fixture/.config/opencode/opencode.json'] =
+              '{"provider":{"xingchi":{"name":"Old"}}}'
+          ..files['/fixture/.config/opencode/xingchi.key'] = 'fixture-old')
+        ..execHandler = (command) {
+          commands.add(command);
+          if (command == 'printf %s "\$HOME"') return execOutput('/fixture');
+          if (command == OpencodeBootstrap.restartCommand) {
+            if (removing) {
+              client.providers.clear();
+            } else {
+              client.providers['xingchi'] = profile().models.toSet();
+            }
+          }
+          if (command == OpencodeBootstrap.loginLookup) {
+            return execOutput('/fixture/bin/opencode');
+          }
+          if (command == OpencodeBootstrap.healthCommand) {
+            return execOutput('{"healthy":true,"version":"1.19.6"}\n200');
+          }
+          return execOutput('');
+        };
+      if (removing) client.providers['xingchi'] = profile().models.toSet();
+      final installer = ProviderInstaller();
+      if (removing) {
+        await installer.remove(ssh: ssh, client: client, providerKey: 'xingchi');
+      } else {
+        await installer.install(
+          ssh: ssh,
+          client: client,
+          profile: profile(),
+          secret: 'fixture-new',
+        );
+      }
+      expect(client.disposeCalls, 0);
+      expect(commands, isNot(contains(OpencodeBootstrap.restartCommand)));
+    });
+  }
+
   test('installs provider while preserving unrelated config and providers', () {
     final source = <String, dynamic>{
       'model': 'other/model',

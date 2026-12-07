@@ -313,6 +313,7 @@ done
     OpencodeRecoveryBudget? recovery,
     bool forceRestart = false,
     void Function()? onRestart,
+    bool allowRestart = true,
   }) async {
     cancellation?.check();
     onStage?.call(BootstrapStage.locatingOpencode);
@@ -358,6 +359,13 @@ done
     }
     var restartDetail = '';
     DateTime? recoveryDeadline;
+    if (restarting && !allowRestart) {
+      throw const ConnectionFailure(
+        ConnectionErrorCode.opencodeUnresponsive,
+        'opencode chưa sẵn sàng sau khi khởi động lại.',
+        step: ConnectionStep.health,
+      );
+    }
     if (restarting) {
       if (!budget.claim()) {
         throw ConnectionFailure(
@@ -456,7 +464,7 @@ done
         await _delay(_min(pollInterval, wait));
       }
     }
-    if (!restarting && healthTimedOut && started.exitCode == 0) {
+    if (allowRestart && !restarting && healthTimedOut && started.exitCode == 0) {
       return ensureServer(
         knownBinary: binary,
         knownVersion: version,

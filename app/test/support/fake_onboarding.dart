@@ -17,6 +17,10 @@ class FakeOnboardingClient extends OpencodeClient {
   final retryingModels = <String>{};
   final retryStatuses = <String, OpencodeSessionStatus>{};
   final permissions = <PendingRequest>[];
+  final questions = <PendingRequest>[];
+  final otherStatuses = <String, OpencodeSessionStatus>{};
+  bool failActivityCheck = false;
+  final deletedAuth = <String>[];
   final permissionReplies =
       <({String id, PermissionReply reply, String directory})>[];
   final deleted = <String>[];
@@ -105,6 +109,27 @@ class FakeOnboardingClient extends OpencodeClient {
     savedKeys[providerId] = key;
     connected.add(providerId);
   }
+
+  @override
+  Future<void> deleteProviderAuth(String providerId) async {
+    deletedAuth.add(providerId);
+    connected.remove(providerId);
+  }
+
+  @override
+  Future<List<OpencodeSession>?> globalSessions() async {
+    if (failActivityCheck) throw StateError('Fixture activity check failed');
+    return [
+      for (final session in created)
+        OpencodeSession(id: session.id, directory: '/fixture'),
+      for (final id in otherStatuses.keys)
+        OpencodeSession(id: id, directory: '/fixture/other'),
+    ];
+  }
+
+  @override
+  Future<List<PendingRequest>> pendingQuestions({String? directory}) async =>
+      [...questions];
 
   @override
   Future<OAuthAuthorization> authorizeProvider({
@@ -222,6 +247,7 @@ class FakeOnboardingClient extends OpencodeClient {
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
   }) async => {
+    ...otherStatuses,
     for (final session in created)
       session.id:
           retryStatuses[prompts
