@@ -15,6 +15,7 @@ import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
@@ -190,6 +191,9 @@ void main() {
           return streams[id] = FakeSseClient(uri);
         }),
         staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, _) => _DormantTimer(),
+        ),
+        opencodeIdleArchiveTimerProvider.overrideWithValue(
           (_, _) => _DormantTimer(),
         ),
         staleLaneClockProvider.overrideWithValue(() => now),
