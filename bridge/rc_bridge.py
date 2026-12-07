@@ -1596,14 +1596,16 @@ class ClaudeSignals:
                     if not matches_process_start(pid, value, actual):
                         mismatched.add(sid)
                         continue
-                    item = {"status": "active" if row.get("status") == "busy" else "idle",
-                            "state": "running" if row.get("status") == "busy" else "idle",
+                    busy = row.get("status") in ("busy", "running", "waiting")
+                    item = {"status": "active" if busy else "idle",
+                            "state": "waiting" if row.get("status") == "waiting" else "running" if busy else "idle",
                             "liveOnTerminal": True}
                     self.pids[pid] = sid
                     kind = row.get("kind")
                     if isinstance(kind, str) and re.fullmatch(r"[\w-]{1,40}", kind):
                         item["liveKind"] = kind
-                    if sid not in live or item["state"] == "running":
+                    if (sid not in live or item["state"] == "waiting" or
+                            item["state"] == "running" and live[sid]["state"] == "idle"):
                         live[sid] = item
                         directory = row.get("cwd")
                         if isinstance(directory, str) and os.path.isabs(directory):
@@ -2756,6 +2758,8 @@ class Bridge:
                 CREATE INDEX IF NOT EXISTS handoff_packet_cache ON handoff_packets(cache_key,created);
                 CREATE TABLE IF NOT EXISTS handoff_links (packet TEXT PRIMARY KEY, source TEXT NOT NULL,
                     session TEXT UNIQUE NOT NULL);
+                CREATE TABLE IF NOT EXISTS session_creates (key TEXT PRIMARY KEY, digest TEXT NOT NULL,
+                    session TEXT UNIQUE NOT NULL);
                 CREATE TABLE IF NOT EXISTS handoff_helpers (native TEXT PRIMARY KEY, account TEXT NOT NULL,
                     directory TEXT NOT NULL);
             """)
@@ -2836,6 +2840,7 @@ class Bridge:
         self.scan_interval = 300
         self.disk_previews = {}
         self.disk_cache = {}
+        self.project_roots_cache = {}
         self.terminal_ids, self.terminal_at = set(), 0
         self.pending = {}
         self.always = set()
@@ -2928,6 +2933,17 @@ class Bridge:
             self.db.execute("DELETE FROM resume_jobs WHERE session=?", (sid,))
             self.db.commit()
         return {"ok": True}
+
+    def resume_status(self, sid):
+        with self.lock:
+            self.check_open()
+            session = self.session(sid, check_recovery=False)
+            row = self.db.execute("SELECT at,prompt_id,retries,state FROM resume_jobs WHERE session=?",
+                                  (session["id"],)).fetchone()
+            if not row:
+                return None
+            return {"sessionId": session["id"], "at": timestamp(row[0]), "id": row[1],
+                    "retries": row[2], "state": row[3]}
 
     def run_due_resumes(self):
         """Stable prompt IDs reuse the existing durable, at-most-once outbox.
@@ -3689,8 +3705,8 @@ class Bridge:
             if (self.should_restore_archive(flag, latest) or
                     flag.get("archived") and flag.get("archiveReason") == "completed" and
                     latest > (flag.get("archiveActivity") or latest) or
-                    not flag.get("archived") and self.auto_archive_minutes and latest and latest <= cutoff and
-                    latest > (flag.get("restoreHold") or 0) and (flag.get("viewedAt") or 0) < cutoff):
+                    not flag.get("archived") and self.auto_archive_minutes and latest and
+                    max(latest, flag.get("restoreHold") or 0) <= cutoff and (flag.get("viewedAt") or 0) < cutoff):
                 candidates.append((sid, source))
         changed = 0
         for sid, source in candidates:
@@ -3711,8 +3727,10 @@ class Bridge:
                     self.classify_session(source, sid in stored,
                                           any(value["request"]["sessionId"] == sid for value in self.pending.values()))
                     restore = self.should_restore_archive(flag, activity, source)
-                    eligible = (not flag.get("archived") and self.auto_archive_minutes and activity and activity <= cutoff
-                                and activity > (flag.get("restoreHold") or 0) and (flag.get("viewedAt") or 0) < cutoff
+                    # A manual restore restarts the idle window; it is not a permanent exemption.
+                    eligible = (not flag.get("archived") and self.auto_archive_minutes and activity
+                                and max(activity, flag.get("restoreHold") or 0) <= cutoff
+                                and (flag.get("viewedAt") or 0) < cutoff
                                 and not self.archive_protected(source) and getattr(self.processes, "available", True))
                     if flag.get("archiveReason") == "completed" and flag.get("archived") and not restore:
                         continue
@@ -3975,6 +3993,7 @@ class Bridge:
             native = session.get("nativeId", sid.split(":")[-1])
             signal_row = live.get(native)
             if signal_row:
+                waiting = waiting or signal_row["state"] == "waiting"
                 ended = session.get("turnEnded") is True and session.get("state") == "finished"
                 session.update(signal_row)
                 if ended and signal_row["state"] == "idle":
@@ -4008,11 +4027,21 @@ class Bridge:
                 session.update(status="active", state="running", liveOnTerminal=True)
         external = self.process_live.get(sid)
         if external and (not signal_row or external["liveKind"] == "headless"):
-            session.update({key: value for key, value in external.items() if key != "backend"})
+            if session.get("backend") == "claude" and external["liveKind"] != "headless":
+                # A live interactive PID proves ownership, not an active turn.
+                # Keep job/transcript state; recent writes below cover streaming.
+                session.update({key: value for key, value in external.items()
+                                if key not in ("backend", "status", "state")})
+                session["status"] = "active" if session.get("state") in ("running", "waiting") else "idle"
+            else:
+                session.update({key: value for key, value in external.items() if key != "backend"})
             if external["liveKind"] == "headless" and session["origin"] not in ("app", "desktop"):
                 session["origin"] = "workflow"
             elif external["liveOnTerminal"] and session["origin"] not in ("app", "desktop"):
                 session["origin"] = "terminal"
+        if (session.get("backend") == "claude" and session["liveOnTerminal"] and
+                session.get("liveKind") != "headless" and self.terminal_transcript_busy(session)):
+            session.update(status="active", state="running")
         if runtime and not external and (runtime.status == "busy" or not session["liveOnTerminal"]):
             session["status"] = runtime.status
             if runtime.status == "busy":
@@ -4046,6 +4075,26 @@ class Bridge:
                     self.set_account_limit(self.account_for(session), error)
         return session
 
+    def terminal_transcript_busy(self, session):
+        files = self.file_accounts[self.account_for(session)]
+        path = files.paths.get(session.get("nativeId", session["id"].split(":")[-1]))
+        try:
+            return path is not None and time.time() - path.stat().st_mtime < 10
+        except OSError:
+            return False
+
+    def check_external_prompt(self, session, body):
+        if (session["backend"] == "claude" and session.get("liveOnTerminal") and
+                session.get("liveKind") != "headless" and
+                (session.get("state") in ("running", "waiting") or self.terminal_transcript_busy(session))):
+            raise ApiError(409, "terminal_busy", "Terminal đang xử lý — chờ xong mới gửi được.")
+        if ((session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
+              session["backend"] == "claude" and not self.legacy_projects and session["status"] == "active")
+                and body.get("confirmActive") is not True):
+            raise ApiError(409, "session_active", (
+                "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
+                if session.get("liveKind") == "headless" else "Tiếp quản phiên đang mở ở terminal?"))
+
     def update_claude_signals(self, account=None):
         excluded = {runtime.process.pid for runtime in self.runtimes.values() if runtime.process is not None}
         for aid, signals in self.claude_signals.items():
@@ -4065,6 +4114,59 @@ class Bridge:
             value.update(origin="app", state=state, status=status, updatedAt=now(), turnEnded=state == "finished")
             self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
+
+    def resolve_project_directories(self, body):
+        directories = body.get("directories")
+        if (not isinstance(directories, list) or len(directories) > 100 or
+                any(not isinstance(path, str) or not os.path.isabs(path) or
+                    len(path) > 4096 or "\0" in path for path in directories)):
+            raise ApiError(400, "invalid_directories", "Danh sách thư mục dự án không hợp lệ.")
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
+        roots = {}
+        deadline = time.monotonic() + 5
+        for directory in dict.fromkeys(directories):
+            with self.lock:
+                cached = self.project_roots_cache.get(directory)
+            if cached and time.monotonic() - cached[0] < 60:
+                root, worktree = cached[1:]
+            else:
+                if time.monotonic() >= deadline:
+                    break
+                root, worktree = None, None
+                try:
+                    result = subprocess.run(["git", "-C", directory, "rev-parse", "--git-common-dir", "--show-toplevel"],
+                        capture_output=True, text=True, timeout=min(1, max(.01, deadline - time.monotonic())),
+                        env=environment)
+                    lines = result.stdout.strip().splitlines()
+                    if result.returncode == 0 and len(lines) == 2:
+                        common, worktree = lines
+                        git_directory = (Path(directory) / common).resolve()
+                        # A linked worktree's common directory belongs to the
+                        # original checkout, regardless of branch/worktree names.
+                        if git_directory.name == ".git":
+                            root = str(git_directory.parent)
+                        else:
+                            result = subprocess.run(["git", "--git-dir", str(git_directory),
+                                "worktree", "list", "--porcelain"], capture_output=True,
+                                text=True, timeout=min(1, max(.01, deadline - time.monotonic())),
+                                env=environment)
+                            first = result.stdout.splitlines()[0] if result.stdout else ""
+                            if result.returncode == 0 and first.startswith("worktree "):
+                                root = first[len("worktree "):]
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    pass
+                with self.lock:
+                    if len(self.project_roots_cache) >= 4096:
+                        self.project_roots_cache.clear()
+                    self.project_roots_cache[directory] = (time.monotonic(), root, worktree)
+            if root:
+                paths = roots.setdefault(root, set())
+                if worktree and worktree != root:
+                    paths.add(worktree)
+        return [{"id": "project-root:" + root, "worktree": root,
+                 "sandboxes": sorted(path for path in paths if path != root)}
+                for root, paths in sorted(roots.items())]
 
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False):
         if backend not in (None, "claude", "antigravity", "opencode"):
@@ -4644,6 +4746,23 @@ class Bridge:
     def create(self, body):
         if body.get("handoffPacketId") is not None:
             return self.create_handoff_session(body)
+        key = body.get("idempotencyKey")
+        if key is None:
+            return self._create(body)
+        if not isinstance(key, str) or not key.strip() or len(key) > 256 or "\x00" in key:
+            raise ApiError(400, "invalid_request", "Khoá tạo phiên không hợp lệ.")
+        payload = {name: value for name, value in body.items() if name != "idempotencyKey"}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with self.lock:
+            self.check_open()
+            previous = self.db.execute("SELECT digest,session FROM session_creates WHERE key=?", (key,)).fetchone()
+            if previous:
+                if previous[0] != digest:
+                    raise ApiError(409, "idempotency_conflict", "Khoá tạo phiên đã dùng với nội dung khác.")
+                return self.session(previous[1], check_recovery=False)
+            return self._create(body, (key, digest))
+
+    def _create(self, body, create_key=None):
         backend = body.get("backend")
         if backend not in ("claude", "antigravity"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
@@ -4667,8 +4786,19 @@ class Bridge:
                 aid = body.get("account", self.selected_account)
                 self.require_session_account(aid)
                 session = self.scoped_session(session, aid)
-            self.db.execute("INSERT INTO sessions VALUES (?,?)", (session["id"], encode(session)))
-            self.db.commit()
+            # The session and its request identity are one durable transaction.
+            # A retry waits for the first request, even if its response was lost.
+            self.db.execute("SAVEPOINT session_create")
+            try:
+                self.db.execute("INSERT INTO sessions VALUES (?,?)", (session["id"], encode(session)))
+                if create_key:
+                    self.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, session["id"]))
+                self.db.execute("RELEASE SAVEPOINT session_create")
+                self.db.commit()
+            except BaseException:
+                self.db.execute("ROLLBACK TO SAVEPOINT session_create")
+                self.db.execute("RELEASE SAVEPOINT session_create")
+                raise
             self.bus.emit("session.created", session["id"], session, backend)
         return session
 
@@ -4863,12 +4993,7 @@ class Bridge:
         runtime = self.runtimes.get(sid)
         if runtime and (runtime.status == "busy" or runtime.stopping):
             raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
-        if ((session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
-              backend == "claude" and not self.legacy_projects and session["status"] == "active")
-                and body.get("confirmActive") is not True):
-            raise ApiError(409, "session_active", (
-                "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
-                if session.get("liveKind") == "headless" else "Session đang chạy ở terminal — vẫn gửi?"))
+        self.check_external_prompt(session, body)
         if backend == "claude":
             if not self.binary and not self.claude_disabled:
                 self.binary = find_claude()
@@ -4893,13 +5018,24 @@ class Bridge:
                          if backend == "claude" else self.credentials.signature(backend))):
             runtime.stop()
             runtime = None
+        needs_recovery = False
+        if runtime is None and backend == "claude":
+            native = self.native_session(sid, self.account_for(session))
+            files = self.file_accounts[self.account_for(session)]
+            needs_recovery = session.get("needsRecovery") or (native and files.orphaned_tools(native[1]))
+        if backend == "claude":
+            # Consent, image preparation and backend/recovery probes may take
+            # time. Re-read the exact session's process, registry, jobs and mtime
+            # immediately before spawning or recording acceptance. External PIDs
+            # are only inspected; only runtimes in self.runtimes can be stopped.
+            self.inspect_session(sid, force=True)
+            session = self._session(sid, check_recovery=False)
+            self.check_external_prompt(session, body)
+            if needs_recovery:
+                raise ApiError(409, "claude_resume_incomplete",
+                               "Lượt chờ quyền bị gián đoạn. Chọn Tiếp tục phiên (bỏ lượt chờ quyền).")
         if runtime is None:
             if backend == "claude":
-                native = self.native_session(sid, self.account_for(session))
-                files = self.file_accounts[self.account_for(session)]
-                if session.get("needsRecovery") or (native and files.orphaned_tools(native[1])):
-                    raise ApiError(409, "claude_resume_incomplete",
-                                   "Lượt chờ quyền bị gián đoạn. Chọn Tiếp tục phiên (bỏ lượt chờ quyền).")
                 runtime = ClaudeProcess(self, session, requested_model, native is not None)
             else:
                 self.agy.prepare(session)
@@ -5947,6 +6083,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–500.")
                     bridge.view_session(path[1], strict=False)
                     result = bridge.messages(path[1], limit, query.get("before", [None])[0])
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
+                    result = bridge.resume_status(path[1])
                 elif len(path) == 2 and path[0] == "sessions":
                     if not path[1].startswith("ses_"):
                         bridge.view_session(path[1], strict=False)
@@ -5971,7 +6109,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, bridge.archive(path[1], self.body()))
             else:
-                if path == ["accounts"]:
+                if path == ["projects", "resolve"]:
+                    self.respond(200, bridge.resolve_project_directories(self.body()))
+                elif path == ["accounts"]:
                     self.respond(201, bridge.add_account(self.body()))
                 elif len(path) == 3 and path[0] == "accounts" and path[2] == "restore":
                     self.respond(200, bridge.restore_account(path[1]))

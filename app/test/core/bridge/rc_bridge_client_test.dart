@@ -491,23 +491,49 @@ void main() {
     },
   );
 
-  test(
-    'two failed REST requests report transport loss without logging bodies',
-    () async {
-      server.listen(
-        (request) => respond(request, {
-          'error': {'code': 'unavailable', 'message': 'Unavailable'},
-        }, status: 503),
+  test('five HTTP 500 responses never report transport loss', () async {
+    server.listen(
+      (request) => respond(request, {
+        'error': {'code': 'unavailable', 'message': 'Unavailable'},
+      }, status: 500),
+    );
+    var failures = 0;
+    client.onTransportFailure = () => failures++;
+    for (var i = 0; i < 5; i++) {
+      await expectLater(
+        client.permissions(),
+        throwsA(isA<RcBridgeException>()),
       );
+    }
+    expect(failures, 0);
+  });
+
+  test('two REST timeouts report a failure for health probing', () async {
+    server.listen((request) {});
+    var failures = 0;
+    client.onTransportFailure = () => failures++;
+    for (var i = 0; i < 2; i++) {
+      await expectLater(client.permissions(), throwsA(isA<TimeoutException>()));
+    }
+    expect(failures, 1);
+  });
+
+  test(
+    'history has an independent timeout and does not count as transport loss',
+    () async {
+      final responses = <HttpResponse>[];
+      server.listen((request) {
+        responses.add(request.response);
+      });
       var failures = 0;
       client.onTransportFailure = () => failures++;
-      for (var i = 0; i < 2; i++) {
-        await expectLater(
-          client.permissions(),
-          throwsA(isA<RcBridgeException>()),
-        );
-      }
-      expect(failures, 1);
+      final history = client.messages('s1');
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(responses, hasLength(1));
+      responses.single.write('[]');
+      await responses.single.close();
+      expect(await history, isEmpty);
+      expect(failures, 0);
     },
   );
 }

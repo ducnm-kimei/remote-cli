@@ -96,6 +96,23 @@ abstract interface class SshConnection implements RemoteExecutor {
   Future<void> close();
 }
 
+abstract interface class SshHealthProbe {
+  Future<void> ping();
+}
+
+extension SshHealth on SshConnection {
+  Future<void> probe() async {
+    final connection = this;
+    if (connection is SshHealthProbe) {
+      await (connection as SshHealthProbe).ping();
+    } else {
+      // Compatibility for alternate connectors: opening an exec channel proves
+      // SSH responded, independently of every HTTP backend's state.
+      await exec('true', timeout: const Duration(seconds: 3));
+    }
+  }
+}
+
 /// Interactive channels never accumulate output in ExecResult or operation logs.
 abstract interface class SshPtySession {
   Stream<List<int>> get output;

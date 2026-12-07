@@ -423,9 +423,14 @@ giữ các assertion trạng thái/nội dung và kiểm tra health không gọi
   Server chỉ có một tài khoản ẩn cả bộ lọc và phần chọn tài khoản ở Session mới;
   hai server mỗi server một tài khoản cũng không tạo bộ lọc giả. Khi xem mọi server,
   nhãn bộ lọc thêm tên server, khóa lọc gồm server/account để không trộn tài khoản.
-  Gửi vào active phải xác nhận “Session đang chạy ở terminal — vẫn gửi?”; Huỷ
-  không gửi request prompt. Bridge trả 409 `session_active` nếu thiếu
-  `confirmActive:true`, cũng xử lý trường hợp active xuất hiện sau snapshot.
+  Gửi vào terminal Claude đang nghỉ phải xác nhận “Tiếp quản phiên đang mở ở
+  terminal?” và giải thích terminal cũ có thể lệch trạng thái; Huỷ không gửi
+  request prompt. Bridge trả 409 `session_active` nếu thiếu `confirmActive:true`.
+  Terminal bận (`running`/`waiting` hoặc transcript vừa ghi trong 10 giây) trả
+  409 `terminal_busy` kể cả đã xác nhận. Bridge đọc lại tín hiệu ngay trước khi
+  nhận prompt để chặn terminal bắt đầu chạy sau snapshot/xác nhận. App báo
+  “Terminal đang xử lý — chờ xong mới gửi được.” và giữ nội dung trong ô nhập
+  hoặc outbox để người dùng gửi lại.
   Hộp thoại hết hạn sau 20 giây để không gửi muộn sau timeout outbox.
 - `BridgeSessionClient` cache Future danh sách và quyền trong từng vòng refresh;
   `sessions(dir)`/`sessionStatus` dùng snapshot đó. Controller tải từng nguồn
@@ -566,9 +571,9 @@ thành công, Xcode build 13,7 giây, kết quả `app/build/ios/iphonesimulator
   `archived_at`, `restored_at`, `archive_activity`, `restore_hold`, `viewed_at`.
   Các cờ cũ được giữ; watermark cho cờ archive cũ lấy thời điểm migration.
 - Lưu trữ tự động trả `archivedBy:"auto"`, thủ công trả `"manual"`, cùng
-  `archivedAt`. `PATCH archived:false` ghi `restoredAt` và giữ phiên cho tới khi
-  có hoạt động mới **sau thời điểm khôi phục**, rồi lại im lặng đủ N phút. Mốc này
-  bền qua restart. Prompt mới vào phiên archived tự khôi phục ngay; workflow
+  `archivedAt`. `PATCH archived:false` ghi `restoredAt` và tính lại N phút từ
+  lúc khôi phục: không phát sinh hoạt động hay lượt xem thì tự lưu trữ lại; có
+  hoạt động mới thì tính từ hoạt động đó. Mốc này bền qua restart. Prompt mới vào phiên archived tự khôi phục ngay; workflow
   `--resume` đổi mtime/agy MODIFIED cũng tự khôi phục trong scan hoặc lần đọc
   phiên tiếp theo. Khôi phục tự động ghi `restoredAt`, không đặt hold thủ công.
   Mọi thao tác chỉ ghi SQLite bridge; không sửa/xoá/di chuyển transcript.
@@ -714,7 +719,7 @@ của sáu phiên này và không truy cập checkout khác.
   ngoài khóa chung và không khởi chạy `--resume` để xem. Bridge cũ thiếu trường
   mới vẫn dùng trạng thái cũ và tải lại khi kéo xuống.
 - Nhãn “Đang chạy (workflow)” và nguồn workflow bổ sung terminal/desktop/app;
-  giữ nguyên “Đang chạy ở terminal”, banner chỉ xem và xác nhận terminal.
+  terminal Claude dùng banner nghỉ/bận và xác nhận tiếp quản theo task 071.
   Headless dùng cùng `confirmActiveSend/confirmActive` với cảnh báo ghi chồng
   transcript, gợi ý chờ tiến trình cũ tự thoát. OpenCode bổ sung tín hiệu tiến
   trình vào phiên lấy từ server native, cả cấu hình chỉ OpenCode; `--continue`
@@ -780,11 +785,20 @@ cold 0,380 s, snapshot 0,011 s, restart 0,378 s. Smoke haiku chưa chạy đư�
   nền giữ snapshot, vị trí cuộn, các trang đã tải thêm và cursor; không bật thanh
   loading và không tải lịch sử từng phiên bridge để dựng danh sách.
 - Dòng live ghi “Đang chạy ở terminal”; phiên live idle có thêm “Đang nghỉ” và
-  không cộng vào số đang chạy. Chat có banner “Phiên đang chạy ở terminal — chỉ
-  xem”, poll lịch sử/trạng thái mỗi 4 giây trong cùng điều kiện hiển thị và
+  không cộng vào số đang chạy. Chat Claude nghỉ có banner “Phiên đang mở ở
+  terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.”;
+  khi bận ghi “Terminal đang xử lý — chờ xong mới gửi được.”. Chat poll
+  lịch sử/trạng thái mỗi 4 giây trong cùng điều kiện hiển thị và
   foreground, dừng ngay khi hết live/rời màn. Cơ chế merge lịch sử/phân trang hiện
-  có giữ các tin cũ và vị trí cuộn. Gửi vào phiên live, kể cả idle, vẫn qua
-  `confirmActive`; bridge kiểm tra lại trước nhận prompt. Không suy phiên live
+  có giữ các tin cũ và vị trí cuộn. Terminal nghỉ nhập/gửi được sau `confirmActive`;
+  `running`/`waiting` hoặc transcript thay đổi trong 10 giây bị chặn bằng
+  `terminal_busy`, không mở hộp xác nhận nếu app đã biết bận. Chỉ PID tương tác
+  còn sống không đủ để suy đang chạy; sổ busy/job và mtime xác định lượt bận.
+  Sau tiếp quản, `--resume` thuộc bridge và nguồn lưu bền là `origin:app`; banner
+  terminal tắt ngay khi không còn nhận diện tiến trình terminal. Bridge không
+  dừng hay can thiệp tiến trình ngoài app. Workflow vẫn có banner chỉ xem và
+  hợp đồng xác nhận cũ. Antigravity/OpenCode giữ hành vi gửi hiện có vì tín hiệu
+  live chưa phân biệt nghỉ/bận đáng tin như Claude. Không suy phiên live
   đang dùng tool là phiên cần phục hồi lượt quyền bị gián đoạn.
 - Running/waiting/stopped/finished/idle có biểu tượng và nhãn riêng; waiting có
   waitingFor nếu có. Bộ đếm chỉ cộng running và waiting vào từng nhóm tương ứng.

@@ -13,6 +13,7 @@ import 'package:remote_cli/features/lanes/lane_reducer.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/session_completion.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
@@ -146,6 +147,10 @@ class _Harness {
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        // Discovery assertions are independent of the idle archive sweep.
+        staleLaneClockProvider.overrideWithValue(
+          () => DateTime.fromMillisecondsSinceEpoch(2000, isUtc: true),
+        ),
         laneClientProvider('server').overrideWithValue(client),
         sseClientFactoryProvider.overrideWithValue((_) => sse),
         sessionCompletionSchedulerProvider.overrideWithValue((_) {}),
@@ -227,7 +232,7 @@ void main() {
     expect(state.lanes['nested']!.projectId, 'nested');
     expect(state.projectLabel(state.lanes['external']!), 'remote-cli');
     expect(state.worktreeLabel(state.lanes['external']!), 'feature');
-    expect(state.worktreeLabel(state.lanes['claude:branch']!), isNull);
+    expect(state.worktreeLabel(state.lanes['claude:branch']!), '081');
   });
 
   test('v1 uses a single global list request for one page', () async {

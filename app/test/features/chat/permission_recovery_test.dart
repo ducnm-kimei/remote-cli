@@ -239,22 +239,19 @@ void main() {
   );
 
   testWidgets(
-    'permission timeout explains connection loss and preserves the disabled card',
+    'permission timeout preserves the card and permits retry on the same tunnel',
     (tester) async {
       client.permissionList = [chatPermission()];
       await showChat(tester);
       client.replyError = TimeoutException('simulated transport timeout');
       await tester.tap(find.byKey(const ValueKey('per_1-once')));
       await tester.pumpAndSettle();
-      expect(
-        container.read(chatControllerProvider(chatKey)).connected,
-        isFalse,
-      );
+      expect(container.read(chatControllerProvider(chatKey)).connected, isTrue);
       expect(container.read(chatControllerProvider(chatKey)).replying, isEmpty);
       expect(find.byType(PermissionCard), findsOneWidget);
       expect(
-        find.text('Mất kết nối — không thể duyệt. Đang kết nối lại…'),
-        findsNWidgets(2),
+        find.textContaining('chưa xác nhận được thao tác duyệt'),
+        findsOneWidget,
       );
     },
   );
@@ -290,7 +287,7 @@ void main() {
     expect(find.text('lib/example.dart'), findsOneWidget);
   });
 
-  testWidgets('repeated request timeouts while busy detect a dead connection', (
+  testWidgets('repeated backend request timeouts do not declare SSH lost', (
     tester,
   ) async {
     client.statuses = {
@@ -301,11 +298,12 @@ void main() {
     final refreshing = controller().refresh();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(milliseconds: 350));
     await refreshing;
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
     final state = container.read(chatControllerProvider(chatKey));
-    expect(state.connected, isFalse);
-    expect(state.thinking, isFalse);
-    expect(find.text('Kết nối lại'), findsOneWidget);
+    expect(state.connected, isTrue);
+    expect(state.error, contains('hết thời gian chờ'));
+    expect(find.text('Kết nối lại'), findsNothing);
   });
 }

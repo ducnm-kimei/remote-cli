@@ -288,7 +288,7 @@ extension _AccountTransfer on HandoffService {
         ? client.forBackend(link.targetBackend)
         : client;
     OpencodeSession? created;
-    if (!link.packetBacked || link.targetBackend == AgentBackendId.opencode) {
+    if (link.targetBackend == AgentBackendId.opencode) {
       // Native create APIs lack idempotency keys. A durable, unique title recovers
       // a lost response, including the crash between create and saving the ID.
       final rows = destination is BridgeSessionClient
@@ -346,6 +346,7 @@ extension _AccountTransfer on HandoffService {
               model: link.model?.modelId,
               title: link.newTitle,
               handoffPacketId: link.packetBacked ? link.packetId : null,
+              idempotencyKey: link.packetBacked ? null : link.messageId,
               permissions: {
                 'permissionMode': 'interactive',
                 'autoAccess': link.autoAccess,

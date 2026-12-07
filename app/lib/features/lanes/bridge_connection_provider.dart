@@ -9,6 +9,7 @@ import '../../core/connection/connection_manager.dart';
 import '../../core/ssh/ssh_connector.dart';
 import '../../core/storage/secure_store.dart';
 import 'claude_accounts.dart';
+import '../chat/terminal_session_confirmation.dart';
 
 final openBridgeProvider =
     Provider<Future<RcBridgeConnection> Function(SshConnection, String)>((ref) {
@@ -137,7 +138,11 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
     client.confirmActiveSend = (sessionId) async {
       if (!ref.mounted) return false;
       if (client.confirmationLiveKind != 'headless') {
-        return ref.read(activeSessionConfirmationProvider)(sessionId);
+        return ref.read(
+          id == AgentBackendId.claude
+              ? terminalTakeoverConfirmationProvider
+              : activeSessionConfirmationProvider,
+        )(sessionId);
       }
       return ref.read(workflowSessionConfirmationProvider)(sessionId);
     };

@@ -212,6 +212,13 @@ class BridgeSession {
   final DateTime? restoredAt;
   final Map<String, dynamic> error, permissions;
   final String? handoffPacketId;
+
+  bool get terminalBusy =>
+      backend == 'claude' &&
+      liveOnTerminal == true &&
+      liveKind != 'headless' &&
+      (state == AgentSessionState.running ||
+          state == AgentSessionState.waiting);
 }
 
 class BridgeSessionPage {

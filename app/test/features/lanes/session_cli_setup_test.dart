@@ -7,6 +7,7 @@ import 'package:remote_cli/core/agents/agent_backend.dart';
 import 'package:remote_cli/core/agents/cli_auth_controller.dart';
 import 'package:remote_cli/core/agents/cli_login.dart';
 import 'package:remote_cli/core/agents/cli_logo.dart';
+import 'package:remote_cli/core/bridge/models.dart';
 import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
@@ -17,6 +18,7 @@ import 'package:remote_cli/features/lanes/global_lanes_screen.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/session_cli_picker.dart';
+import 'package:remote_cli/features/lanes/claude_accounts.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 
 import '../../core/agents/cli_login_test.dart' show LoginSsh;
@@ -137,6 +139,20 @@ Future<void> _show(
       connectionManagerProvider.overrideWith(() => manager),
       laneClientProvider('server').overrideWithValue(client),
       bridgeBackendsProvider('server').overrideWith((ref) async => null),
+      claudeAccountInfoProvider('server').overrideWith((ref) async {
+        final login = ref.watch(
+          cliAuthProvider('server'),
+        )[AgentBackendId.claude];
+        return [
+          if (login?.phase == CliLoginPhase.loggedIn)
+            BridgeAccount.fromJson({
+              'id': 'setup-account',
+              'label': 'Claude setup',
+              'configDir': '/fixture/claude',
+              'loggedIn': true,
+            }),
+        ];
+      }),
       controllableBackendsProvider('server').overrideWith((ref) {
         final connection = ref.watch(connectionManagerProvider)['server'];
         return {

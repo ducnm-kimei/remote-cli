@@ -26,10 +26,11 @@ Bộ điều phối ở `lanes_controller.dart` dùng cùng một cổng điều
 backend. Nó chạy sau batch sự kiện và khi đồng bộ snapshot, không cần marker,
 prompt bổ sung hoặc lệnh archive từ workflow. Mỗi lượt xử lý tối đa bốn ứng viên.
 
-Lỗi, huỷ, giới hạn token, message tool-only, idle đơn thuần, todo chưa xong,
-quyền/câu hỏi hoặc agent con còn chạy đều giữ phiên khả dụng. Kiểm tra lại
+Trong luồng hoàn tất, lỗi, huỷ, giới hạn token, message tool-only, idle đơn thuần,
+todo chưa xong, quyền/câu hỏi hoặc agent con còn chạy đều giữ phiên khả dụng. Kiểm tra lại
 outbox, ghim, handoff và trạng thái CLI ngay trước archive. Phiên được người dùng
-khôi phục có mốc giữ lại; cùng kết quả cũ không tự archive lại.
+khôi phục có mốc giữ lại; cùng kết quả cũ không bị archive ngay vì hoàn tất,
+nhưng vẫn theo quy tắc im lặng N phút tính từ lúc khôi phục.
 
 Bridge quảng bá capability `complete`. App gửi PATCH với `reason=completed`
 và `expectedUpdatedAt`; bridge so phiên bản và trạng thái dưới khoá, đóng runtime
@@ -47,6 +48,34 @@ Gửi lượt mới vào phiên đã tự lưu trữ đưa nó về danh sách c
 hoàn tất không tự bị xoá vì rename, summary hoặc transcript flush cuối cùng;
 bridge cần prompt mới hoặc bằng chứng lượt mới đang chạy. Archive thủ công
 tiếp tục chỉ khôi phục bằng hành động Khôi phục/gửi tin của người dùng.
+
+## OpenCode im lặng 5 phút
+
+`opencode_idle_archive.dart` bổ sung chính sách riêng cho OpenCode v1/v2 khi app
+đang kết nối server. Sau khi tải danh sách và mỗi khoảng một phút, bộ dọn xét tối
+đa bốn phiên, luân phiên ứng viên và không chạy chồng các lượt kiểm tra. Ngắt kết
+nối hoặc huỷ controller dừng timer và vô hiệu hoá các kiểm tra đang chờ.
+
+Chỉ lưu trữ khi mốc mới nhất của hoạt động phiên và mọi agent con cháu, lần xem/
+tương tác, lần khôi phục thủ công đã cách hiện tại **ít nhất 5 phút**. Lần xem
+được ghi lúc mở, mỗi lượt quét khi còn xem và lúc rời phiên ở cả điện thoại và
+iPad. `lastInteractedAt` và
+`completionHoldAt` được lưu trong tuỳ chọn phiên, nên khởi động lại app không
+làm mất thời gian giữ lại. Khôi phục không miễn lưu trữ vĩnh viễn.
+
+Bộ dọn chỉ đọc metadata session/cây con, trạng thái server, quyền và câu hỏi;
+không tải transcript hoặc todo để quyết định. Todo dở, kết quả lỗi/huỷ/dừng đều
+có thể lưu trữ khi đã im lặng đủ lâu. Busy/retry, quyền/câu hỏi của bất kỳ agent
+con cháu nào, ghim, đang xem, outbox chưa đọc được/còn tin hoặc đang bàn giao đều
+chặn lưu trữ. Không đọc được trạng thái/quyền/câu hỏi/con, metadata thiếu hoặc
+cây vượt giới hạn 64 phiên thì giữ nguyên để thử lại sau.
+
+Ngay trước PATCH, đọc lại metadata và trạng thái cùng các bảo vệ cục bộ. Native
+v1 dùng `time.archived`, v2 dùng `archived:true` qua client hiện có; server không
+hỗ trợ archive được bỏ qua. Sau PATCH kiểm tra lại và khôi phục nếu có hoạt động
+mới hoặc không xác minh được. Native API vẫn có khoảng đua nhỏ vì không hỗ trợ
+compare-and-set. Bộ dọn không xoá hay abort phiên, không thay đổi luồng hoàn tất
+069 hoặc cơ chế dọn Claude/Antigravity trên bridge.
 
 ## Phần chạy trên server và giới hạn tín hiệu
 
@@ -86,6 +115,10 @@ thật chỉ chạy trên Linux. Không thay đổi session, transcript hay work
 `session_completion_test.dart` kiểm tra cùng vòng đời trên cả ba backend,
 OpenCode v1/v2, native archive SSE, prompt chen giữa PATCH, lỗi xác minh sau
 PATCH, khôi phục thủ công và agent cháu còn chạy.
+
+`opencode_idle_archive_test.dart` dùng đồng hồ giả kiểm tra ranh giới 4:59/5:00,
+todo dở/lỗi/huỷ, cây con và phân trang v2, các điều kiện chặn, lỗi đọc, kiểm tra
+lại trước/sau PATCH, lô có giới hạn, ngắt/kết nối lại và khôi phục qua restart.
 
 Kiểm thử Linux từ checkout hiện tại:
 

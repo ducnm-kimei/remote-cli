@@ -5,6 +5,8 @@ import 'dart:io';
 
 import '../opencode/sse_client.dart' show parseSse;
 import '../opencode/tunnel_http.dart';
+import '../connection/connection_timing.dart';
+import '../connection/history_client.dart' show historyReadTimeout;
 import 'models.dart';
 
 export 'models.dart';
@@ -18,7 +20,11 @@ class RcBridgeClient {
     Duration idleTimeout = const Duration(seconds: 20),
     bool reconnectAutomatically = true,
     Duration Function(int)? retryDelay,
+    void Function(String)? diagnostics,
   }) : _authorization = 'Basic ${base64Encode(utf8.encode('rc:$password'))}',
+       _log =
+           diagnostics ??
+           ((message) => developer.log(message, name: 'rc.connection')),
        _scope = TunnelHttpScope.forUrl(baseUrl) {
     _events = _BridgeEvents(
       this,
@@ -35,6 +41,7 @@ class RcBridgeClient {
   final Duration timeout;
   final String _authorization;
   final TunnelHttpScope _scope;
+  final void Function(String) _log;
   final _authFailures = <(String, String), BridgeEvent>{};
   late final _BridgeEvents _events;
   int _requestFailures = 0;
@@ -53,6 +60,24 @@ class RcBridgeClient {
   void Function()? onReconnect;
   void Function()? onConnected;
   void Function()? onTransportFailure;
+  Future<void> Function()? beforeReconnect;
+  void retryEventsNow() => _events.retryNow();
+
+  Future<void> probeHealth() async {
+    try {
+      await _request(
+        'GET',
+        '/info',
+        requestTimeout: const Duration(seconds: 3),
+        reportTransport: false,
+      );
+    } on RcBridgeException {
+      // An HTTP error is still proof that this tunnel answered.
+    } on FormatException {
+      // A malformed backend response cannot prove SSH loss either.
+    }
+  }
+
   late final Stream<BridgeEvent> _sharedEvents = _events.stream
       .asBroadcastStream();
   Stream<BridgeEvent> get events => _sharedEvents;
@@ -94,7 +119,11 @@ class RcBridgeClient {
 
   Future<BridgeInfo> info({bool checkAuth = false}) async {
     final json = bridgeObject(
-      await request('GET', '/info', query: {'auth': '$checkAuth'}),
+      await measureConnectionStep(
+        _log,
+        'bridge.info',
+        () => request('GET', '/info', query: {'auth': '$checkAuth'}),
+      ),
     );
     processSignals = json['processSignals'] == true;
     final info = BridgeInfo.fromJson(json);
@@ -199,6 +228,7 @@ class RcBridgeClient {
     String? title,
     String? account,
     String? handoffPacketId,
+    String? idempotencyKey,
     Map<String, dynamic>? permissions,
   }) async => BridgeSession.fromJson(
     bridgeObject(
@@ -212,6 +242,7 @@ class RcBridgeClient {
           'title': ?title,
           'account': ?account,
           'handoffPacketId': ?handoffPacketId,
+          'idempotencyKey': ?idempotencyKey,
           'permissions': ?permissions,
         },
       ),
@@ -247,6 +278,11 @@ class RcBridgeClient {
 
   Future<void> cancelResume(String id) async {
     await request('DELETE', '${_sessionPath(id)}/resume-at');
+  }
+
+  Future<Map<String, dynamic>?> resumeStatus(String id) async {
+    final response = await request('GET', '${_sessionPath(id)}/resume-at');
+    return response == null ? null : bridgeObject(response);
   }
 
   Future<BridgeSession> session(String id) async => BridgeSession.fromJson(
@@ -420,6 +456,28 @@ class RcBridgeClient {
     Map<String, String> query = const {},
     Map<String, dynamic>? body,
     void Function(HttpHeaders)? onResponse,
+  }) => _request(
+    method,
+    path,
+    query: query,
+    body: body,
+    onResponse: onResponse,
+    requestTimeout: path.endsWith('/handoff-packet')
+        ? const Duration(seconds: 135)
+        : path.endsWith('/messages')
+        ? historyReadTimeout
+        : null,
+    reportTransport: !path.endsWith('/messages'),
+  );
+
+  Future<Object?> _request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    void Function(HttpHeaders)? onResponse,
+    Duration? requestTimeout,
+    bool reportTransport = true,
   }) async {
     final operation = _scope.open();
     try {
@@ -464,19 +522,19 @@ class RcBridgeClient {
             }
             return raw.isEmpty ? null : jsonDecode(raw);
           }())
-          .timeout(
-            path.endsWith('/handoff-packet')
-                ? const Duration(seconds: 135)
-                : timeout,
-          );
+          .timeout(requestTimeout ?? timeout);
       _requestFailures = 0;
       return result;
     } catch (error) {
       final transport =
           error is TimeoutException ||
-          error is IOException ||
-          (error is RcBridgeException && (error.status ?? 0) >= 500);
-      if (transport && !_scope.closed && ++_requestFailures >= 2) {
+          error is SocketException ||
+          error is HttpException;
+      if (!transport) _requestFailures = 0;
+      if (reportTransport &&
+          transport &&
+          !_scope.closed &&
+          ++_requestFailures >= 2) {
         _events.disconnected();
         _events._operation?.close();
       }
@@ -519,6 +577,7 @@ class _BridgeEvents {
   Completer<void>? _wake;
   bool _closed = false;
   bool _lost = false;
+  Stopwatch? _stable;
 
   void _signal(String type) {
     if (_closed || _controller.isClosed) return;
@@ -583,7 +642,7 @@ class _BridgeEvents {
               received = true;
               final recovering = reconnecting || _lost;
               _lost = false;
-              attempt = 0;
+              _stable = Stopwatch()..start();
               if (recovering) {
                 _signal('reconnected');
                 client.onReconnect?.call();
@@ -599,7 +658,10 @@ class _BridgeEvents {
             try {
               final event = BridgeEvent.fromJson(frame);
               client._rememberAuth(event);
-              attempt = 0;
+              if ((_stable?.elapsed ?? Duration.zero) >=
+                  const Duration(seconds: 30)) {
+                attempt = 0;
+              }
               _controller.add(event);
             } on FormatException {
               // A damaged frame must not discard the next complete event.
@@ -629,10 +691,17 @@ class _BridgeEvents {
         }
         final wake = Completer<void>();
         _wake = wake;
-        _retry = Timer(retryDelay(attempt++), wake.complete);
+        final delay = retryDelay(attempt++);
+        client._log(
+          'backend=rc-bridge reason=sse retry=$attempt delayMs=${delay.inMilliseconds}',
+        );
+        _retry = Timer(delay, wake.complete);
         await wake.future;
         _retry = null;
         _wake = null;
+        if (!_closed && !client._scope.closed) {
+          await client.beforeReconnect?.call();
+        }
       }
     } finally {
       unawaited(_controller.close());
@@ -642,6 +711,11 @@ class _BridgeEvents {
   void _stop() {
     _closed = true;
     _operation?.close();
+    _retry?.cancel();
+    if (_wake?.isCompleted == false) _wake!.complete();
+  }
+
+  void retryNow() {
     _retry?.cancel();
     if (_wake?.isCompleted == false) _wake!.complete();
   }

@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart' show CupertinoButton;
+import 'package:flutter/cupertino.dart' show CupertinoButton, CupertinoIcons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend.dart';
@@ -127,6 +127,11 @@ void main() {
       overrides: [
         if (withAccounts || singleAccounts) ...[
           for (final id in ['one', 'two']) ...[
+            claudeAccountInfoProvider(id).overrideWith(
+              (ref) async =>
+                  ref.watch(claudeAccountsProvider(id)) ??
+                  const <BridgeAccount>[],
+            ),
             sessionReadyBackendsProvider(id).overrideWithValue({
               AgentBackendId.opencode,
               AgentBackendId.claude,
@@ -138,6 +143,7 @@ void main() {
               'id': 'default-b',
               'label': 'Server B default',
               'configDir': '/server-b/.claude',
+              'loggedIn': true,
             }),
           ]),
           claudeAccountsProvider('one').overrideWithValue([
@@ -145,12 +151,14 @@ void main() {
               'id': 'a',
               'label': withAccounts ? 'claude3' : '.claude',
               'configDir': '/fixture/.claude-acc3',
+              'loggedIn': true,
             }),
             if (withAccounts)
               BridgeAccount.fromJson({
                 'id': 'b',
                 'label': 'claude2',
                 'configDir': '/fixture/.claude-acc2',
+                'loggedIn': true,
               }),
           ]),
         ],
@@ -391,7 +399,7 @@ void main() {
   );
 
   testWidgets(
-    'two servers with one account each have no account filters or extra account picker',
+    'one account has no account filter and is visible in the new session picker',
     (tester) async {
       final container = await setup(tester, singleAccounts: true);
       await tester.pumpWidget(
@@ -427,7 +435,7 @@ void main() {
             )
             .first,
       );
-      expect(find.text('TÀI KHOẢN CLAUDE'), findsNothing);
+      expect(find.text('TÀI KHOẢN CLAUDE'), findsOneWidget);
       expect(find.text('Server B default'), findsNothing);
     },
   );
@@ -477,7 +485,10 @@ void main() {
           )
           .first;
       expect(
-        find.descendant(of: chosen, matching: find.byIcon(Icons.check)),
+        find.descendant(
+          of: chosen,
+          matching: find.byIcon(CupertinoIcons.check_mark),
+        ),
         findsOneWidget,
       );
       await tester.scrollUntilVisible(
@@ -487,7 +498,7 @@ void main() {
       );
       await tester.tap(sheetText('Linux'));
       await tester.pumpAndSettle();
-      expect(sheetText('TÀI KHOẢN CLAUDE'), findsNothing);
+      expect(sheetText('TÀI KHOẢN CLAUDE'), findsOneWidget);
       expect(sheetText('claude2'), findsNothing);
       expect(sheetText('claude3'), findsNothing);
     },

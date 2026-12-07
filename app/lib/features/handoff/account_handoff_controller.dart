@@ -53,12 +53,40 @@ class HandoffResumeController extends Notifier<HandoffResume?> {
   Future<void> _restore() async {
     final raw = await ref.read(secureStoreProvider).read(_storageKey);
     if (raw == null || !ref.mounted) return;
-    final json = jsonDecode(raw) as Map<String, dynamic>;
-    state = HandoffResume(
-      at: DateTime.parse(json['at'] as String),
-      id: json['id'] as String?,
-      state: json['state'] as String,
+    try {
+      final json = jsonDecode(raw) as Map<String, dynamic>;
+      state = HandoffResume(
+        at: DateTime.parse(json['at'] as String),
+        id: json['id'] as String?,
+        state: json['state'] as String,
+      );
+    } on FormatException {
+      await _save(null);
+    } on TypeError {
+      await _save(null);
+    }
+  }
+
+  Future<String?> reconcile(RcBridgeClient bridge) async {
+    await _loading;
+    final job = await bridge.resumeStatus(bridgeLocalId(key.sessionId));
+    if (job == null) {
+      // A timed-out POST may still be in flight. Keep that uncertain receipt
+      // until the user cancels; never replace it with a second daemon prompt ID.
+      if (state?.state != 'scheduling') await _save(null);
+      return null;
+    }
+    final status = job['state'] as String;
+    await _save(
+      const {'pending', 'sending'}.contains(status)
+          ? HandoffResume(
+              at: DateTime.parse(job['at'] as String),
+              id: job['id'] as String,
+              state: status,
+            )
+          : null,
     );
+    return status;
   }
 
   Future<void> _save(HandoffResume? value) async {
@@ -75,6 +103,7 @@ class HandoffResumeController extends Notifier<HandoffResume?> {
     if (_operation case final operation?) return operation;
     Future<void> run() async {
       await _loading;
+      await reconcile(bridge);
       if (state != null) return;
       await _save(HandoffResume(at: at));
       try {
@@ -195,16 +224,26 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
                 'session.error',
                 'session.updated',
                 'session.status',
+                'session.resume_failed',
               }.contains(event.type)) {
         unawaited(refresh());
       }
     }, onError: (Object _) {});
-    // Only refresh metadata at the reset boundary; never run a second app timer
-    // that sends prompts alongside the bridge daemon.
-    if (bridge == null) return;
-    _clock ??= Timer.periodic(const Duration(minutes: 1), (_) {
-      if (ref.mounted && state.limited) unawaited(refresh());
-    });
+  }
+
+  void _refreshAtReset() {
+    _clock?.cancel();
+    final reset = state.resetsAt;
+    if (!state.limited || reset == null || !reset.isAfter(DateTime.now())) {
+      return;
+    }
+    // This timer only reloads metadata. The daemon alone sends resume prompts.
+    _clock = Timer(
+      reset.difference(DateTime.now()) + const Duration(seconds: 1),
+      () {
+        if (ref.mounted) unawaited(refresh());
+      },
+    );
   }
 
   Future<void> refresh() {
@@ -225,47 +264,28 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
       if (client == null || lane == null) {
         throw StateError('Chưa kết nối session.');
       }
+      final source = backend == AgentBackendId.opencode
+          ? null
+          : await daemon?.session(bridgeLocalId(key.sessionId));
+      if (!ref.mounted) return;
+      state = AccountHandoffSnapshot(
+        source: source,
+        accounts: state.accounts,
+        loading: true,
+        resumeFailed: _resumeFailed,
+      );
+      if (daemon != null && source != null) {
+        final scheduler = ref.read(handoffResumeProvider(key).notifier);
+        final status = await scheduler.reconcile(daemon);
+        if (status == 'failed') _resumeFailed = true;
+        if (const {'pending', 'sending', 'sent'}.contains(status)) {
+          _resumeFailed = false;
+        }
+      }
       final info = await daemon?.info(checkAuth: true);
       final accounts = daemon == null
           ? <BridgeAccount>[]
           : await daemon.accounts(refresh: true);
-      final source = backend == AgentBackendId.opencode
-          ? null
-          : await daemon?.session(bridgeLocalId(key.sessionId));
-      if (daemon != null && source != null) {
-        final scheduler = ref.read(handoffResumeProvider(key).notifier);
-        await scheduler.restored;
-        final resume = ref.read(handoffResumeProvider(key));
-        if (resume != null && !resume.at.isAfter(DateTime.now())) {
-          // SSE is not replayed. A receipt also clears a completed schedule after
-          // an app restart, without submitting another resume-at request.
-          String? before;
-          do {
-            final messages = await daemon.messages(
-              source.id,
-              limit: 500,
-              before: before,
-            );
-            final received = messages.any(
-              (m) =>
-                  !m.pending &&
-                  m.role == 'user' &&
-                  (m.id == resume.id ||
-                      resume.id == null &&
-                          !m.createdAt.isBefore(resume.at) &&
-                          m.parts.any(
-                            (p) => p.text == resetContinuationPrompt,
-                          )),
-            );
-            if (received) {
-              await scheduler.finished();
-              break;
-            }
-            if (messages.length < 500 || messages.first.id == before) break;
-            before = messages.first.id;
-          } while (true);
-        }
-      }
       final candidates = <HandoffTarget>[];
       for (final destinationBackend in [
         AgentBackendId.antigravity,
@@ -352,12 +372,12 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
           now: DateTime.now(),
         ),
       );
+      _refreshAtReset();
     } catch (_) {
       if (ref.mounted) {
         state = AccountHandoffSnapshot(
           source: state.source,
           accounts: state.accounts,
-          targets: state.targets,
           error: 'Không tải được đích bàn giao. Kiểm tra kết nối và thử lại.',
           resumeFailed: _resumeFailed,
         );

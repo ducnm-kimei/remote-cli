@@ -33,8 +33,7 @@ extension AccountHandoffActions on HandoffController {
         : null;
     _bridgeEvents = bridge?.events.listen((event) {
       if (!ref.mounted) return;
-      if (event.type == 'session.error' &&
-          event.data['code'] == 'usage_limit') {
+      if (event.type == 'session.error' && isHandoffUsageLimit(event.data)) {
         final backend = AgentBackendId.parse(event.backend);
         if (backend != null) {
           final id = backendSessionId(backend, event.sessionId);

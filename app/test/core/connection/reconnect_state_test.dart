@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend.dart';
+import 'package:remote_cli/core/agents/installable_backend.dart';
 import 'package:remote_cli/core/connection/connection_failure.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
@@ -55,6 +58,17 @@ class ReconnectConnector implements SshConnector {
   }
 }
 
+class _BridgeOnlyBackend extends InstallableBackend {
+  const _BridgeOnlyBackend() : super(AgentBackendId.claude);
+
+  @override
+  Future<AgentBackendState> detect(RemoteExecutor ssh) async =>
+      const AgentBackendState(
+        availability: AgentAvailability.installed,
+        binary: '/fixture/claude',
+      );
+}
+
 class ReconnectTunnel implements PortForwarder {
   ReconnectTunnel(this.localPort);
   @override
@@ -70,10 +84,12 @@ class HealthClient extends OpencodeClient {
   HealthClient(int port) : super(baseUrl: Uri.parse('http://127.0.0.1:$port'));
   bool fail = false;
   int checks = 0;
+  Future<OpencodeHealth>? pending;
   @override
   Future<OpencodeHealth> health() async {
     checks++;
-    if (fail) throw StateError('Health unavailable');
+    if (pending case final result?) return result;
+    if (fail) throw const SocketException('Health unavailable');
     return const OpencodeHealth(healthy: true, version: '1.19.6');
   }
 }
@@ -177,28 +193,26 @@ void main() {
     expect(retries, [1, 1]);
   });
 
-  test(
-    'SSE loss is coalesced; failures advance retries until recovery',
-    () async {
-      await manager.connect(serverId);
-      manager.reportSseFailure(serverId);
-      manager.reportSseFailure(serverId);
-      await flush();
-      expect(retries, [1]);
-      connector.failures = 2;
-      for (var number = 2; number <= 3; number++) {
-        manager.retryNow(serverId);
-        await flush();
-        expect(state().status, ConnectionStatus.reconnecting);
-        expect(state().reconnectAttempt, number);
-      }
+  test('SSH loss is coalesced with SSE reports; failures advance retries until recovery', () async {
+    await manager.connect(serverId);
+    connector.sockets.single.ended.complete();
+    manager.reportSseFailure(serverId);
+    manager.reportSseFailure(serverId);
+    await flush();
+    expect(retries, [1]);
+    connector.failures = 2;
+    for (var number = 2; number <= 3; number++) {
       manager.retryNow(serverId);
       await flush();
-      expect(state().status, ConnectionStatus.ready);
-      expect(retries, [1, 2, 3]);
-      expect(connector.calls, 4);
-    },
-  );
+      expect(state().status, ConnectionStatus.reconnecting);
+      expect(state().reconnectAttempt, number);
+    }
+    manager.retryNow(serverId);
+    await flush();
+    expect(state().status, ConnectionStatus.ready);
+    expect(retries, [1, 2, 3]);
+    expect(connector.calls, 4);
+  });
 
   test('network type changes probe health and restored connectivity retries immediately', () async {
     await manager.connect(serverId);
@@ -209,8 +223,10 @@ void main() {
     await flush();
     expect(clients.single.checks, 1);
     clients.single.fail = true;
+    connector.sockets.single.onPing = () async =>
+        throw const SocketException('unreachable');
     manager.networkChanged([ConnectivityResult.mobile]);
-    await flush();
+    await manager.checkHealth(serverId);
     expect(state().status, ConnectionStatus.reconnecting);
     manager.networkChanged([ConnectivityResult.none]);
     await flush();
@@ -219,6 +235,174 @@ void main() {
     await flush();
     expect(connector.calls, 2);
     expect(state().status, ConnectionStatus.ready);
+  });
+
+  test(
+    'concurrent SSE failures share one successful probe and preserve SSH',
+    () async {
+      await manager.connect(serverId);
+      final pending = Completer<OpencodeHealth>();
+      clients.single.pending = pending.future;
+      for (var i = 0; i < 20; i++) {
+        manager.reportSseFailure(serverId);
+      }
+      await flush();
+      expect(clients.single.checks, 1);
+      expect(state().status, ConnectionStatus.ready);
+      pending.complete(const OpencodeHealth(healthy: true, version: '1.19.6'));
+      await manager.checkHealth(serverId);
+      expect(connector.calls, 1);
+      expect(connector.sockets.single.closed, isFalse);
+      expect(tunnels.single.closed, isFalse);
+      expect(retries, isEmpty);
+    },
+  );
+
+  test(
+    'two HTTP failures with a successful independent SSH ping keep transport',
+    () async {
+      await manager.connect(serverId);
+      clients.single.fail = true;
+      await manager.checkHealth(serverId);
+      expect(clients.single.checks, 2);
+      expect(connector.sockets.single.pings, 1);
+      expect(state().status, ConnectionStatus.ready);
+      expect(connector.calls, 1);
+      expect(retries, isEmpty);
+    },
+  );
+
+  test('only repeated SSH probe failure reconnects, once for simultaneous reporters', () async {
+    await manager.connect(serverId);
+    clients.single.fail = true;
+    final ssh = connector.sockets.single;
+    ssh.onPing = () async => throw TimeoutException('busy timer or socket');
+    for (var i = 0; i < 20; i++) {
+      manager.reportSseFailure(serverId);
+    }
+    await manager.checkHealth(serverId);
+    expect(clients.single.checks, 2);
+    expect(ssh.pings, 2);
+    expect(state().status, ConnectionStatus.reconnecting);
+    expect(retries, [1]);
+    manager.retryNow(serverId);
+    await flush();
+    expect(connector.calls, 2);
+    expect(state().status, ConnectionStatus.ready);
+  });
+
+  test(
+    'late first SSH ping does not invalidate a successful fresh ping',
+    () async {
+      await manager.connect(serverId);
+      clients.single.fail = true;
+      final ssh = connector.sockets.single;
+      ssh.onPing = () async {
+        if (ssh.pings == 1) throw TimeoutException('delayed main isolate');
+      };
+      await manager.checkHealth(serverId);
+      expect(ssh.pings, 2);
+      expect(state().status, ConnectionStatus.ready);
+      expect(retries, isEmpty);
+    },
+  );
+
+  test(
+    'probe the reported bridge first, then preserve a live opencode backend',
+    () async {
+      await manager.connect(serverId);
+      var bridgeProbes = 0;
+      final unregister = manager.registerHealthProbe(
+        serverId,
+        'rc-bridge',
+        () async {
+          bridgeProbes++;
+          throw const SocketException('bridge is down');
+        },
+      );
+      await manager.checkHealth(serverId, backend: 'rc-bridge');
+      expect(bridgeProbes, 2);
+      expect(clients.single.checks, 1);
+      expect(connector.sockets.single.pings, 0);
+      expect(state().status, ConnectionStatus.ready);
+      unregister();
+    },
+  );
+
+  test('foreground wakes an SSH reconnect backoff immediately', () async {
+    await manager.connect(serverId);
+    connector.sockets.single.ended.complete();
+    await flush();
+    expect(connector.calls, 1);
+    await manager.checkAllHealth();
+    await flush();
+    expect(connector.calls, 2);
+    expect(state().status, ConnectionStatus.ready);
+  });
+
+  test('bridge-only server probes its own tunnel without needing an opencode client', () async {
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(
+          testServer(
+            id: serverId,
+            hostKeyFingerprint: testFingerprint,
+          ).withBackends({AgentBackendId.claude}),
+        );
+    final bridgeContainer = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(store),
+        sshConnectorProvider.overrideWithValue(connector),
+        agentBackendsProvider.overrideWithValue({
+          AgentBackendId.claude: const _BridgeOnlyBackend(),
+        }),
+      ],
+    );
+    addTearDown(bridgeContainer.dispose);
+    final bridgeManager = bridgeContainer.read(
+      connectionManagerProvider.notifier,
+    );
+    await bridgeManager.connect(serverId);
+    expect(bridgeManager.clientFor(serverId), isNull);
+    var probes = 0;
+    var available = true;
+    bridgeManager.registerHealthProbe(serverId, 'rc-bridge', () async {
+      probes++;
+      if (!available) throw const SocketException('bridge down');
+    });
+    await bridgeManager.checkHealth(serverId, backend: 'rc-bridge');
+    expect(probes, 1);
+    available = false;
+    await bridgeManager.checkHealth(serverId, backend: 'rc-bridge');
+    expect(probes, 3);
+    expect(connector.sockets.single.pings, 1);
+    expect(connector.sockets.single.closed, isFalse);
+    expect(
+      bridgeContainer.read(connectionManagerProvider)[serverId]!.status,
+      ConnectionStatus.ready,
+    );
+    connector.sockets.single.ended.complete();
+    await flush();
+    bridgeManager.retryNow(serverId);
+    await flush();
+    expect(connector.calls, 2);
+    var freshProbes = 0;
+    bridgeManager.registerHealthProbe(serverId, 'rc-bridge', () async {
+      freshProbes++;
+    });
+    await bridgeManager.checkHealth(serverId, backend: 'rc-bridge');
+    expect(
+      freshProbes,
+      1,
+      reason: 'A recovered bridge-only attempt must leave reconnect mode.',
+    );
+    expect(
+      bridgeContainer
+          .read(connectionManagerProvider)[serverId]!
+          .reconnectAttempt,
+      0,
+    );
+    await bridgeManager.disconnect(serverId);
   });
 
   test('manual disconnect cancels retry and ignores health/network/late SSH callbacks', () async {
@@ -239,7 +423,7 @@ void main() {
     'disconnect during an in-flight reconnect closes a late tunnel',
     () async {
       await manager.connect(serverId);
-      manager.reportSseFailure(serverId);
+      connector.sockets.single.ended.complete();
       await flush();
       gate = Completer<OpencodeConnection>();
       manager.retryNow(serverId);
@@ -270,7 +454,7 @@ void main() {
           );
       await Future.wait([manager.connect(serverId), manager.connect('second')]);
       final unaffected = manager.clientFor('second');
-      manager.reportSseFailure(serverId);
+      connector.sockets.first.ended.complete();
       await flush();
       expect(state().status, ConnectionStatus.reconnecting);
       expect(state('second').status, ConnectionStatus.ready);

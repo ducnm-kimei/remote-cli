@@ -106,4 +106,113 @@ void main() {
     await wire.bus.close();
     await wire.close();
   });
+  test('daemon state restores a changed reset without local receipt and clears sent/cancelled jobs', () async {
+    final wire = AccountHandoffWire();
+    addTearDown(wire.bus.close);
+    addTearDown(wire.close);
+    final at = DateTime.now().toUtc().add(const Duration(hours: 2));
+    wire.resumeJobs['source'] = {
+      'id': 'daemon-job',
+      'at': at.toIso8601String(),
+      'state': 'pending',
+      'retries': 2,
+    };
+    final container = ProviderContainer(
+      overrides: [secureStoreProvider.overrideWithValue(FakeSecureStore())],
+    );
+    addTearDown(container.dispose);
+    final controller = container.read(
+      handoffResumeProvider(resumeKey).notifier,
+    );
+    expect(await controller.reconcile(wire), 'pending');
+    expect(container.read(handoffResumeProvider(resumeKey))?.at, at);
+    await controller.schedule(wire, at);
+    expect(wire.resumePosts, 0);
+    wire.resumeJobs['source']!['state'] = 'sent';
+    expect(await controller.reconcile(wire), 'sent');
+    expect(container.read(handoffResumeProvider(resumeKey)), isNull);
+    wire.resumeJobs.clear();
+    expect(await controller.reconcile(wire), isNull);
+  });
+  test(
+    'lost resume response is reconciled before restart can schedule again',
+    () async {
+      final wire = AccountHandoffWire()..loseResumeResponse = true;
+      addTearDown(wire.bus.close);
+      addTearDown(wire.close);
+      final storage = FakeSecureStore();
+      final first = ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(storage)],
+      );
+      final at = DateTime.now().toUtc().add(const Duration(hours: 1));
+      await expectLater(
+        first
+            .read(handoffResumeProvider(resumeKey).notifier)
+            .schedule(wire, at),
+        throwsA(isA<Exception>()),
+      );
+      first.dispose();
+      final restarted = ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(storage)],
+      );
+      addTearDown(restarted.dispose);
+      await restarted
+          .read(handoffResumeProvider(resumeKey).notifier)
+          .schedule(wire, at);
+      expect(wire.resumePosts, 1);
+      expect(
+        restarted.read(handoffResumeProvider(resumeKey))?.state,
+        'pending',
+      );
+    },
+  );
+  test('missed resume_failed is read from bridge on reopening chat with no receipt', () async {
+    final wire = AccountHandoffWire();
+    addTearDown(wire.bus.close);
+    addTearDown(wire.close);
+    wire.rows['source']!['error'] = {'code': 'usage_limit'};
+    wire.resumeJobs['source'] = {
+      'id': 'failed-job',
+      'at': DateTime.now().toUtc().toIso8601String(),
+      'state': 'failed',
+      'retries': 3,
+    };
+    final lane = Lane(
+      id: resumeKey.sessionId,
+      backend: AgentBackendId.claude,
+      title: 'Task',
+      directory: '/project',
+      projectId: 'p',
+      updatedAt: DateTime.now(),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        laneClientProvider('server').overrideWithValue(
+          accountHandoffClient(wire, AccountHandoffNativeClient(wire)),
+        ),
+        lanesControllerProvider('server').overrideWith(
+          () =>
+              FakeLanesController('server', LaneState(lanes: {lane.id: lane})),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    final subscription = container.listen(
+      accountHandoffProvider(resumeKey),
+      (_, _) {},
+    );
+    addTearDown(subscription.close);
+    await settleAccountHandoff();
+    expect(
+      container.read(accountHandoffProvider(resumeKey)).resumeFailed,
+      isTrue,
+    );
+    expect(
+      container.read(accountHandoffProvider(resumeKey)).targets,
+      isNotEmpty,
+    );
+    expect(container.read(handoffResumeProvider(resumeKey)), isNull);
+    expect(wire.resumePosts, 0);
+  });
 }

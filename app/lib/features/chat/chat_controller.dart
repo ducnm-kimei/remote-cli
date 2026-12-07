@@ -6,10 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/history_client.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
@@ -101,7 +103,7 @@ class ChatController extends Notifier<ChatState> {
   bool _refreshAgain = false;
   bool _historyInitialized = false;
   bool _containsImagePrompt = false;
-  int _historyLimit = 100;
+  int _historyLimit = 20;
   final _seenCursors = <String>{};
   final _failures = <String, OpencodeRequestFailure>{};
   final _unanchoredMessages = <String>{};
@@ -111,7 +113,9 @@ class ChatController extends Notifier<ChatState> {
       ref.read(sessionAutomationProvider(key).notifier);
   Timer? _pendingPoll;
   final _replyTimers = <String, Timer>{};
-  int _transportFailures = 0;
+  bool _sseHealthy = true;
+  int _sseEpoch = 0;
+  String? _streamError;
 
   @override
   ChatState build() {
@@ -134,7 +138,7 @@ class ChatController extends Notifier<ChatState> {
         _refreshing = null;
         _olderPending = null;
         _historyInitialized = false;
-        _historyLimit = 100;
+        _historyLimit = 20;
         _seenCursors.clear();
         _failures.clear();
         _unanchoredMessages.clear();
@@ -182,6 +186,7 @@ class ChatController extends Notifier<ChatState> {
       sessionId: key.sessionId,
       liveOnTerminal: lane?.liveOnTerminal ?? false,
       liveKind: lane?.liveKind,
+      sessionState: lane?.sessionState,
       waitingFor: lane?.waitingFor,
       authRequired:
           backend != null &&
@@ -197,11 +202,19 @@ class ChatController extends Notifier<ChatState> {
 
   List<ChatMessage> _outboxMessages(OutboxState outbox) => [
     for (final item in outbox.items)
-      if (item.sessionId == key.sessionId) item.message,
+      if (item.sessionId == key.sessionId)
+        item.copyWith(lastError: _promptError(item)).message,
     ...outbox.confirmed.where(
       (message) => message.info.sessionId == key.sessionId,
     ),
   ];
+
+  String? _promptError(OutboxItem item) => item.lastError == null
+      ? null
+      : (_client is BridgeSessionClient
+                ? (_client as BridgeSessionClient).promptError(item.messageId)
+                : null) ??
+            item.lastError;
 
   void _startPolling() {
     _pendingPoll?.cancel();
@@ -212,7 +225,14 @@ class ChatController extends Notifier<ChatState> {
           !state.liveOnTerminal &&
           state.liveKind != 'headless' &&
           (state.busy || state.requests.isNotEmpty || state.synchronizing)) {
-        unawaited(refresh());
+        unawaited(
+          refresh(
+            silent: true,
+            recentLimit: 5,
+            includeHistory:
+                !_sseHealthy && !_failures.containsKey(_messageEndpoint),
+          ),
+        );
       }
     });
   }
@@ -238,12 +258,12 @@ class ChatController extends Notifier<ChatState> {
         )) {
       _containsImagePrompt = true;
     }
-    final failure = outbox.items
+    final failedItem = outbox.items
         .where(
           (item) => item.sessionId == key.sessionId && item.lastError != null,
         )
-        .lastOrNull
-        ?.lastError;
+        .lastOrNull;
+    final failure = failedItem == null ? null : _promptError(failedItem);
     final previousError = _outboxError;
     _outboxError = outbox.storageError ?? failure;
     state = state.copyWith(
@@ -323,6 +343,37 @@ class ChatController extends Notifier<ChatState> {
 
   void _onEvent(OpencodeEvent event) {
     if (!ref.mounted) return;
+    if (event.type.startsWith('backend.')) {
+      final backend = backendForSession(key.sessionId);
+      final source = event.properties['backend'];
+      if (source !=
+          (backend == AgentBackendId.opencode ? 'opencode' : 'rc-bridge')) {
+        return;
+      }
+      if (event.type == 'backend.disconnected') {
+        _sseEpoch++;
+        _sseHealthy = false;
+        state = state.copyWith(synchronizing: true);
+        _streamError =
+            '${backend.label}: luồng sự kiện bị gián đoạn. Đang thử lại…';
+        _automation.setConnected(false);
+        _showReadFailures();
+      } else if (event.type == 'backend.connected') {
+        final hadGap = !_sseHealthy;
+        _sseEpoch++;
+        _sseHealthy = true;
+        if (hadGap) state = state.copyWith(synchronizing: true);
+        _streamError = null;
+        _showReadFailures();
+        if (hadGap) _historyInitialized = false;
+        if (_refreshing != null) {
+          _refreshAgain = true;
+        } else {
+          unawaited(refresh(silent: true));
+        }
+      }
+      return;
+    }
     if (event.type == 'reconnecting') {
       _disconnected();
     } else if (event.type == 'server.connected' ||
@@ -335,7 +386,7 @@ class ChatController extends Notifier<ChatState> {
       if (_refreshing != null) {
         _refreshAgain = true;
       } else {
-        unawaited(refresh());
+        unawaited(refresh(silent: true));
       }
     } else if (event.type == 'options.updated' && _client != null) {
       _optionsLoading = _loadOptions(_client!, _generation);
@@ -441,12 +492,17 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
-  Future<void> refresh({bool silent = false}) {
+  Future<void> refresh({
+    bool silent = false,
+    int? recentLimit,
+    bool includeHistory = true,
+  }) {
     if (_refreshing case final operation?) return operation.done;
     final client = _client;
     if (client == null || _directory.isEmpty) return Future.value();
     final generation = _generation;
     final before = state;
+    final sseEpoch = _sseEpoch;
     final directory = _directory;
     var permissionsSynced = false;
     var statusSynced = false;
@@ -456,7 +512,16 @@ class ChatController extends Notifier<ChatState> {
       // Commit each endpoint independently, even while others are retrying.
       // A failure retains that endpoint's previous state and all live events.
       await Future.wait([
-        _readPage(client, generation, directory, before, buffer, older: false),
+        if (includeHistory)
+          _readPage(
+            client,
+            generation,
+            directory,
+            before,
+            buffer,
+            older: false,
+            limit: recentLimit ?? 20,
+          ),
         _readPart(
           client,
           generation,
@@ -490,6 +555,7 @@ class ChatController extends Notifier<ChatState> {
                   resumeBlocked: session.needsRecovery,
                   liveOnTerminal: session.liveOnTerminal ?? false,
                   liveKind: session.liveKind,
+                  sessionState: session.state,
                   clearLiveKind: session.liveKind == null,
                   waitingFor: session.waitingFor,
                   clearWaitingFor: session.waitingFor == null,
@@ -564,9 +630,10 @@ class ChatController extends Notifier<ChatState> {
       ]);
       if (_current(generation) &&
           state.connected &&
+          _sseHealthy &&
+          sseEpoch == _sseEpoch &&
           permissionsSynced &&
           statusSynced) {
-        _transportFailures = 0;
         state = state.copyWith(synchronizing: false);
         _automation.setConnected(true);
         _automation.completeSynchronization();
@@ -584,14 +651,15 @@ class ChatController extends Notifier<ChatState> {
     List<OpencodeEvent> buffer, {
     required bool older,
     String? cursor,
-    int limit = 100,
+    int limit = 20,
   }) async {
+    final reader = historyClient(client);
     final unanchored = {..._unanchoredMessages};
     await _readPart(
-      client,
+      reader,
       generation,
       _messageEndpoint,
-      () => client.messagePage(
+      () => reader.messagePage(
         key.sessionId,
         directory: directory,
         before: cursor,
@@ -616,6 +684,7 @@ class ChatController extends Notifier<ChatState> {
       onFailure: () => state = older
           ? state.copyWith(loadingOlder: false)
           : state.copyWith(loading: false),
+      history: true,
     );
     // Keep repairs in the same slot/buffer. Without offsets, deltas arriving
     // during a repair may still overlap GET. Allow one further confirmation,
@@ -652,10 +721,10 @@ class ChatController extends Notifier<ChatState> {
         final eventOffset = buffer.length;
         var needsConfirmation = false;
         await _readPart(
-          client,
+          reader,
           generation,
           endpoint,
-          () => client.message(key.sessionId, id, directory: directory),
+          () => reader.message(key.sessionId, id, directory: directory),
           (message) {
             state = _reconcileMessages(
               [message],
@@ -671,6 +740,7 @@ class ChatController extends Notifier<ChatState> {
                 .confirmMessages([message]);
             if (!needsConfirmation) _unanchoredMessages.remove(id);
           },
+          history: true,
         );
         if (!_current(generation) || !needsConfirmation) break;
         if (confirmation == 2) {
@@ -694,28 +764,16 @@ class ChatController extends Notifier<ChatState> {
     Future<T> Function() read,
     void Function(T) commit, {
     void Function()? onFailure,
+    bool history = false,
   }) async {
+    final timeout = history && client is BridgeSessionClient
+        ? historyReadTimeout
+        : client.timeout;
     try {
       final result = await retryOpencodeRead(
-        () async {
-          try {
-            return await read().timeout(
-              client.timeout > const Duration(seconds: 20)
-                  ? const Duration(seconds: 20)
-                  : client.timeout,
-            );
-          } catch (error) {
-            if (_current(generation) &&
-                _isTransportFailure(error) &&
-                (state.busy || state.requests.isNotEmpty) &&
-                ++_transportFailures >= 2) {
-              _disconnected(report: true);
-            }
-            rethrow;
-          }
-        },
+        read,
         endpoint: endpoint,
-        timeout: client.timeout,
+        timeout: timeout,
         isCurrent: () => _current(generation),
       );
       if (!_current(generation)) return;
@@ -726,6 +784,18 @@ class ChatController extends Notifier<ChatState> {
       final failure = error is OpencodeRequestFailure
           ? error
           : OpencodeRequestFailure.from(error, endpoint: endpoint);
+      if (!history &&
+          const {'timeout', 'socket', 'transport'}.contains(failure.kind)) {
+        ref
+            .read(connectionManagerProvider.notifier)
+            .reportSseFailure(
+              key.serverId,
+              backend:
+                  backendForSession(key.sessionId) == AgentBackendId.opencode
+                  ? 'opencode'
+                  : 'rc-bridge',
+            );
+      }
       if (_recovering) {
         // The tunnel is being replaced and the reconnect snapshot will re-read
         // this endpoint. Surfacing the raw transport failure now would only add
@@ -754,13 +824,13 @@ class ChatController extends Notifier<ChatState> {
       ref.read(lanesControllerProvider(key.serverId)).reconnecting;
 
   bool _isTransportFailure(Object error) {
-    if (error is OpencodeHttpException) return error.statusCode >= 500;
+    if (error is OpencodeHttpException) return false;
     return error is TimeoutException ||
-        error is IOException ||
-        (error is RcBridgeException && (error.status ?? 0) >= 500);
+        error is SocketException ||
+        error is HttpException;
   }
 
-  void _disconnected({bool report = false}) {
+  void _disconnected() {
     _automation.setConnected(false);
     if (state.connected) {
       _generation++;
@@ -781,11 +851,6 @@ class ChatController extends Notifier<ChatState> {
     }
     _replyTimers.clear();
     _discardReadFailures();
-    if (report) {
-      ref
-          .read(connectionManagerProvider.notifier)
-          .reportSseFailure(key.serverId);
-    }
   }
 
   void reconnect() {
@@ -815,10 +880,13 @@ class ChatController extends Notifier<ChatState> {
       return;
     }
     state = state.copyWith(
-      error: _failures.isEmpty
-          ? null
-          : '${_failures.values.join(' ')} Bấm Tải lại để phục hồi.',
-      clearError: _failures.isEmpty,
+      error:
+          _streamError ??
+          (_failures.isEmpty
+              ? _outboxError
+              : '${backendForSession(key.sessionId).label}: ${_failures.values.join(' ')} Bấm Thử lại để phục hồi.'),
+      clearError:
+          _streamError == null && _failures.isEmpty && _outboxError == null,
     );
   }
 
@@ -913,7 +981,9 @@ class ChatController extends Notifier<ChatState> {
             !page.messages.any((m) => previousIds.contains(m.info.id)));
     if (resetCursor) {
       _seenCursors.clear();
-      _historyLimit = page.limit ?? 100;
+      // Latest-page refreshes stay small. Preserve only the window explicitly
+      // expanded by Load more, so a reconnect cannot prematurely end pagination.
+      if ((page.limit ?? 20) > _historyLimit) _historyLimit = page.limit!;
     }
     final updateCursor = older || resetCursor;
     final cursorStalled =
@@ -1014,7 +1084,7 @@ class ChatController extends Notifier<ChatState> {
     if (client == null || !state.connected) return;
     final before = state;
     final cursor = state.olderCursor;
-    final limit = cursor == null ? _historyLimit + 100 : 100;
+    final limit = cursor == null ? _historyLimit + 20 : 20;
     final directory = _directory;
     await _runHistoryOperation(generation, older: true, (buffer) async {
       await _readPage(
@@ -1040,7 +1110,10 @@ class ChatController extends Notifier<ChatState> {
     final operation = _HistoryOperation();
     // Reserve the slot before notifying listeners or starting any request.
     _refreshing = operation;
-    state = state.copyWith(loading: !older && !silent, loadingOlder: older);
+    state = state.copyWith(
+      loading: !older && !silent && state.messages.isEmpty,
+      loadingOlder: older,
+    );
     unawaited(() async {
       try {
         await read(operation.events);
@@ -1059,7 +1132,7 @@ class ChatController extends Notifier<ChatState> {
     _refreshing = null;
     if (_refreshAgain) {
       _refreshAgain = false;
-      unawaited(refresh());
+      unawaited(refresh(silent: true));
     }
   }
 
@@ -1105,6 +1178,10 @@ class ChatController extends Notifier<ChatState> {
     List<ChatImageAttachment> attachments = const [],
     void Function()? onPersisted,
   }) {
+    if (state.terminalBusy) {
+      state = state.copyWith(error: terminalBusyMessage);
+      return Future.value(false);
+    }
     if ((text.trim().isEmpty && attachments.isEmpty) || _directory.isEmpty) {
       return Future.value(false);
     }
@@ -1262,10 +1339,21 @@ class ChatController extends Notifier<ChatState> {
         requestNotice: expired
             ? 'Yêu cầu quyền đã hết hạn hoặc đã kết thúc. Đang đồng bộ lại.'
             : offline
-            ? 'Mất kết nối — không thể duyệt. Đang kết nối lại…'
+            ? '${backendForSession(key.sessionId).label}: chưa xác nhận được thao tác duyệt. Hãy thử lại.'
             : 'Không gửi được yêu cầu. Vui lòng thử lại.',
       );
-      if (offline) _disconnected(report: true);
+      if (offline) {
+        ref
+            .read(connectionManagerProvider.notifier)
+            .reportSseFailure(
+              key.serverId,
+              backend:
+                  backendForSession(key.sessionId) == AgentBackendId.opencode
+                  ? 'opencode'
+                  : 'rc-bridge',
+            );
+        unawaited(refresh(silent: true, includeHistory: false));
+      }
       if (_client != null && state.connected) {
         if (expired) {
           // The shared pending snapshot also drives badges and Auto access.

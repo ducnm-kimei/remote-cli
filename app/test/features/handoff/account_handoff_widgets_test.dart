@@ -317,4 +317,32 @@ void main() {
       isTrue,
     );
   });
+  test('both usage-limit API forms are recognized while network and authentication errors stay distinct', () {
+    for (final error in [
+      {'code': 'usage_limit'},
+      {'apiError': 'usage_limit_reached'},
+      {
+        'error': 'rate_limit',
+        'apiErrorParams': {
+          'rate_limit_info': {'status': 'rejected'},
+        },
+      },
+      {'code': 'rate_limit', 'message': "You've hit your 5-hour limit"},
+    ]) {
+      expect(isHandoffUsageLimit(error), isTrue);
+    }
+    for (final error in [
+      {'code': 'auth_required'},
+      {'code': 'connection_failed'},
+      {'code': 'rate_limit'},
+      {
+        'error': 'rate_limit',
+        'apiErrorParams': {
+          'rate_limit_info': {'status': 'allowed_warning'},
+        },
+      },
+    ]) {
+      expect(isHandoffUsageLimit(error), isFalse);
+    }
+  });
 }

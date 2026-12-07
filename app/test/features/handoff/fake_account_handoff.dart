@@ -23,6 +23,8 @@ class AccountHandoffWire extends RcBridgeClient {
   final rows = <String, Map<String, dynamic>>{};
   final received = <String, List<Map<String, dynamic>>>{};
   final packets = <String, String>{};
+  final createKeys = <String, String>{};
+  final resumeJobs = <String, Map<String, dynamic>>{};
   final permissionsFixture = <Map<String, dynamic>>[];
   final bus = StreamController<BridgeEvent>.broadcast(sync: true);
   final accountsFixture = [
@@ -43,6 +45,7 @@ class AccountHandoffWire extends RcBridgeClient {
   Completer<void>? packetGate;
   Future<void> Function(String)? onPrompt;
   bool expirePacketOnce = false;
+  bool loseResumeResponse = false;
   int packetVersion = 0;
 
   static Map<String, dynamic> sessionRow(
@@ -67,18 +70,23 @@ class AccountHandoffWire extends RcBridgeClient {
     String type, {
     String id = 'source',
     Map<String, dynamic> data = const {},
-  }) => bus.add(
-    BridgeEvent.fromJson({
-      'id': 'event-${calls.length}-$type',
-      'type': type,
-      'backend': type == 'account.limit'
-          ? ''
-          : rows[id]?['backend'] ?? 'claude',
-      'sessionId': type == 'account.limit' ? null : id,
-      'at': DateTime.now().toUtc().toIso8601String(),
-      'data': data,
-    }),
-  );
+  }) {
+    if (type == 'session.resume_failed' && resumeJobs[id] != null) {
+      resumeJobs[id] = {...resumeJobs[id]!, 'state': 'failed', 'retries': 3};
+    }
+    bus.add(
+      BridgeEvent.fromJson({
+        'id': 'event-${calls.length}-$type',
+        'type': type,
+        'backend': type == 'account.limit'
+            ? ''
+            : rows[id]?['backend'] ?? 'claude',
+        'sessionId': type == 'account.limit' ? null : id,
+        'at': DateTime.now().toUtc().toIso8601String(),
+        'data': data,
+      }),
+    );
+  }
 
   @override
   Stream<BridgeEvent> get events => bus.stream;
@@ -146,6 +154,10 @@ class AccountHandoffWire extends RcBridgeClient {
         );
       }
       final packet = body!['handoffPacketId'] as String?;
+      final key = body['idempotencyKey'] as String?;
+      if (key != null && createKeys.containsKey(key)) {
+        return rows[createKeys[key]];
+      }
       if (packet != null && packets.containsKey(packet)) {
         return rows[packets[packet]];
       }
@@ -162,6 +174,7 @@ class AccountHandoffWire extends RcBridgeClient {
         'handoffPacketId': packet,
       };
       if (packet != null) packets[packet] = id;
+      if (key != null) createKeys[key] = id;
       if (loseCreateResponse) throw TimeoutException('response lost');
       return rows[id];
     }
@@ -228,9 +241,21 @@ class AccountHandoffWire extends RcBridgeClient {
         rows[id] = {...rows[id]!, 'status': 'idle', 'state': 'idle'};
         return {'ok': true};
       case 'resume-at':
-        if (method == 'DELETE') return {'ok': true};
+        if (method == 'GET') return resumeJobs[id];
+        if (method == 'DELETE') {
+          resumeJobs.remove(id);
+          return {'ok': true};
+        }
         resumePosts++;
-        return {'sessionId': id, 'id': 'resume-stable', 'at': body!['at']};
+        resumeJobs[id] = {
+          'sessionId': id,
+          'id': 'resume-stable',
+          'at': body!['at'],
+          'state': 'pending',
+          'retries': 0,
+        };
+        if (loseResumeResponse) throw TimeoutException('lost resume response');
+        return resumeJobs[id];
     }
     throw StateError('Unexpected fixture route: $method $path');
   }

@@ -191,6 +191,32 @@ void main() {
       expect(native.prompts, 1);
     },
   );
+  test('OpenCode to bridge retries a durable create key after restart despite a renamed destination', () async {
+    wire.loseCreateResponse = true;
+    await expectLater(
+      transfer(AgentBackendId.opencode, AgentBackendId.claude),
+      throwsA(isA<TimeoutException>()),
+    );
+    expect(saved!.newId, isEmpty);
+    expect(saved!.createAttempted, isTrue);
+    final stable = saved!.messageId;
+    wire.rows['destination-1']!['title'] = 'Renamed after creation';
+    wire.loseCreateResponse = false;
+    final recovered = await HandoffService().resume(
+      client: accountHandoffClient(wire, native),
+      bridge: wire,
+      link: saved!,
+      saveLink: save,
+    );
+    expect(recovered.newId, 'claude:destination-1');
+    expect(recovered.accepted, isTrue);
+    expect(wire.creates, 1);
+    expect(wire.promptPosts, 1);
+    expect(wire.bodies['/sessions']!.map((b) => b['idempotencyKey']), [
+      stable,
+      stable,
+    ]);
+  });
   test('permission waiting blocks before packet/create; blocked accounts and visited targets rejected', () async {
     wire.permissionsFixture.add({
       'id': 'p',

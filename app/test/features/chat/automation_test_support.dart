@@ -25,10 +25,17 @@ Future<void> flushAutomation() async {
   }
 }
 
+class _AutomationBridgeWire extends RcBridgeClient {
+  _AutomationBridgeWire()
+    : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: '');
+  @override
+  Stream<BridgeEvent> get events => const Stream.empty();
+}
+
 class AutomationBridgeClient extends BridgeSessionClient {
   AutomationBridgeClient(AgentBackendId backend, {bool permissions = true})
     : super(
-        RcBridgeClient(baseUrl: Uri.parse('http://127.0.0.1:1'), password: ''),
+        _AutomationBridgeWire(),
         backend,
         BridgeBackendInfo.fromJson({
           'id': backend.name,

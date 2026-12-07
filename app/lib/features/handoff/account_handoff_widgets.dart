@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/bridge/models.dart';
 import '../../core/opencode/chat_models.dart';
@@ -30,6 +31,40 @@ Future<void> showAccountHandoff(BuildContext context, ChatKey key) =>
         ),
       ),
     );
+
+class HandoffAccountIdentity extends ConsumerWidget {
+  const HandoffAccountIdentity({super.key, required this.chatKey});
+  final ChatKey chatKey;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (backendForSession(chatKey.sessionId) != AgentBackendId.claude) {
+      return const SizedBox.shrink();
+    }
+    final snapshot = ref.watch(accountHandoffProvider(chatKey));
+    final lane = ref
+        .watch(lanesControllerProvider(chatKey.serverId))
+        .lanes[chatKey.sessionId];
+    final id = snapshot.source?.account ?? lane?.accountId;
+    final account = snapshot.accounts.where((a) => a.id == id).firstOrNull;
+    final label =
+        account?.label ??
+        snapshot.source?.accountLabel ??
+        lane?.accountLabel ??
+        id;
+    return TextButton.icon(
+      key: const ValueKey('chat-claude-account'),
+      onPressed: () => showAccountHandoff(context, chatKey),
+      icon: const Icon(Icons.account_circle_outlined, size: 16),
+      label: Text(
+        'Claude · ${label ?? (snapshot.loading ? 'Đang tải tài khoản…' : 'Chưa xác định tài khoản · thử lại')}'
+        '${account?.email == null ? '' : ' · ${account!.email}'}',
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
+  }
+}
 
 class HandoffAcknowledgementCard extends StatelessWidget {
   const HandoffAcknowledgementCard({
@@ -59,7 +94,10 @@ class HandoffChatPanel extends ConsumerWidget {
   final ChatKey chatKey;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final snapshot = ref.watch(accountHandoffProvider(chatKey));
+    final snapshot =
+        backendForSession(chatKey.sessionId) == AgentBackendId.opencode
+        ? const AccountHandoffSnapshot()
+        : ref.watch(accountHandoffProvider(chatKey));
     final chat = ref.watch(chatControllerProvider(chatKey));
     final data = ref.watch(handoffRepositoryProvider).asData?.value;
     final incoming = data?.incoming(chatKey.serverId, chatKey.sessionId);
@@ -159,6 +197,18 @@ class _AccountHandoffChoicesState extends ConsumerState<AccountHandoffChoices> {
   final _models = <String, ChatModel?>{};
   bool _working = false;
   String? _error;
+  @override
+  void initState() {
+    super.initState();
+    scheduleMicrotask(() {
+      if (mounted) {
+        unawaited(
+          ref.read(accountHandoffProvider(widget.chatKey).notifier).refresh(),
+        );
+      }
+    });
+  }
+
   Future<void> _perform(Future<void> Function() action) async {
     if (_working) return;
     setState(() {
@@ -210,6 +260,8 @@ class _AccountHandoffChoicesState extends ConsumerState<AccountHandoffChoices> {
         transfer?.transferring == true ||
         waiting ||
         busy ||
+        snapshot.loading ||
+        (snapshot.error != null && !snapshot.resumeFailed) ||
         !chat.connected ||
         resume != null;
     final depth =

@@ -37,12 +37,15 @@ import 'session_preferences.dart';
 import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
 import 'claude_accounts.dart';
+import 'claude_account_picker.dart';
 import 'session_polling.dart';
 import '../../core/notify/notification_banner.dart';
 import '../../core/agents/project_label.dart';
 import '../../core/storage/cleanup_settings.dart';
 import 'cleanup_screen.dart';
 import 'session_cleanup.dart';
+import 'project_group_preferences.dart';
+import 'project_directories.dart';
 
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -210,6 +213,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           return true;
         }).toList();
     int compare(_SessionEntry a, _SessionEntry b) {
+      final pinned = (b.flags.pinned ? 1 : 0).compareTo(a.flags.pinned ? 1 : 0);
+      if (pinned != 0) return pinned;
       final recent = b.lane.updatedAt.compareTo(a.lane.updatedAt);
       if (recent != 0) return recent;
       final attention = (b.lane.needsAttention ? 1 : 0).compareTo(
@@ -425,6 +430,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               child: const Text('＋ Session mới'),
             ),
           ),
+        if (visible.any((entry) => entry.flags.pinned))
+          GroupedSection(
+            title: 'Session ghim',
+            children: [
+              for (final entry in visible.where((entry) => entry.flags.pinned))
+                _sessionRow(entry),
+            ],
+          ),
         for (final server in servers)
           if (selectedFilter == null || selectedFilter == server.profile.id)
             _serverGroup(server, const [], showSummary: selectedFilter == null),
@@ -435,10 +448,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               padding: const EdgeInsets.all(16),
               child: Text('${server.profile.name}: ${server.state.error}'),
             ),
-        if (visible.isNotEmpty)
-          GroupedSection(
-            children: [for (final entry in visible) _sessionRow(entry)],
-          ),
+        ..._projectSections(visible, query: query),
         if (active.isEmpty && completed.isEmpty && servers.isNotEmpty)
           Padding(
             padding: const EdgeInsets.all(32),
@@ -470,10 +480,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                   ],
                 ),
               ),
-              if (_showCompleted || query.isNotEmpty)
-                for (final entry in completed) _sessionRow(entry),
             ],
           ),
+        if (_showCompleted || query.isNotEmpty)
+          ..._projectSections(completed, query: query, bucket: 'completed'),
         if (archived.isNotEmpty)
           GroupedSection(
             children: [
@@ -494,20 +504,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                   ],
                 ),
               ),
-              if (_showArchived)
-                for (var index = 0; index < archived.length; index++) ...[
-                  if (index > 0)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 16),
-                      child: Container(
-                        height: 1 / MediaQuery.devicePixelRatioOf(context),
-                        color: IosColors.resolve(IosColors.separator, context),
-                      ),
-                    ),
-                  _sessionRow(archived[index]),
-                ],
             ],
           ),
+        if (_showArchived)
+          ..._projectSections(archived, query: query, bucket: 'archived'),
         if (_editing && _selected.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 18, 16, 0),
@@ -765,6 +765,150 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ],
       ),
     );
+  }
+
+  List<Widget> _projectSections(
+    List<_SessionEntry> entries, {
+    required String query,
+    String bucket = 'active',
+  }) {
+    final collapsed =
+        ref.watch(projectGroupPreferencesProvider).asData?.value ??
+        const <String>{};
+    final byProject = <ProjectGroupKey, List<_SessionEntry>>{};
+    for (final entry in entries) {
+      final key = (
+        serverId: entry.server.profile.id,
+        directory: entry.server.state.projectDirectory(entry.lane),
+      );
+      (byProject[key] ??= []).add(entry);
+    }
+    final groups = byProject.entries.toList()
+      ..sort((a, b) {
+        final order = compareProjectGroups(
+          a.value.map((entry) => entry.lane),
+          b.value.map((entry) => entry.lane),
+        );
+        return order != 0
+            ? order
+            : projectGroupStorageKey(a.key)
+                  .compareTo(projectGroupStorageKey(b.key));
+      });
+    return [
+      for (final group in groups)
+        Builder(
+          builder: (context) {
+            final key = group.key;
+            final id = projectGroupStorageKey(key);
+            final name = sessionProjectLabel(key.directory);
+            final duplicateName = groups.any(
+              (other) =>
+                  other.key != key &&
+                  sessionProjectLabel(other.key.directory) == name,
+            );
+            final folded = query.isEmpty && collapsed.contains(id);
+            final lanes = group.value.map((entry) => entry.lane);
+            final server = group.value.first.server;
+            return GroupedSection(
+              key: ValueKey('project-group-$bucket-$id'),
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: CupertinoButton(
+                        key: ValueKey('project-toggle-$bucket-$id'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
+                        ),
+                        onPressed: () async {
+                          try {
+                            await ref
+                                .read(projectGroupPreferencesProvider.notifier)
+                                .setCollapsed(key, !collapsed.contains(id));
+                          } catch (_) {
+                            if (mounted) {
+                              _message(
+                                'Không lưu được trạng thái thu gọn. Hãy thử lại.',
+                              );
+                            }
+                          }
+                        },
+                        child: Row(
+                          children: [
+                            Icon(
+                              folded ? Icons.chevron_right : Icons.expand_more,
+                              size: 18,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: IosTypography.body.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                      color: IosColors.resolve(
+                                        IosColors.label,
+                                        context,
+                                      ),
+                                    ),
+                                  ),
+                                  if (duplicateName)
+                                    Text(
+                                      key.directory,
+                                      style: IosTypography.caption,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  Text(
+                                    '${server.profile.name} · ${group.value.length} session · ${lanes.where((lane) => lane.countsAsRunning).length} đang chạy · ${lanes.where((lane) => lane.isWaiting).length} chờ bạn',
+                                    style: IosTypography.caption.copyWith(
+                                      color: IosColors.resolve(
+                                        IosColors.secondaryLabel,
+                                        context,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    CupertinoButton(
+                      key: ValueKey('project-create-$bucket-$id'),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      onPressed:
+                          key.directory.isNotEmpty &&
+                              ref.watch(
+                                sessionSshConnectedProvider(key.serverId),
+                              )
+                          ? () => _newSession(
+                              serverId: key.serverId,
+                              directory: key.directory,
+                            )
+                          : null,
+                      child: const Icon(
+                        Icons.add,
+                        semanticLabel: 'Session mới trong dự án',
+                      ),
+                    ),
+                  ],
+                ),
+                if (!folded)
+                  for (final entry in group.value)
+                    if (bucket != 'active' || !entry.flags.pinned)
+                      _sessionRow(entry),
+              ],
+            );
+          },
+        ),
+    ];
   }
 
   Widget _sessionRow(_SessionEntry entry) {
@@ -1217,7 +1361,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     unawaited(
       ref
           .read(recentProjectProvider.notifier)
-          .remember(entry.server.profile.id, entry.lane.directory)
+          .remember(
+            entry.server.profile.id,
+            entry.server.state.projectDirectory(entry.lane),
+          )
           .catchError((Object _) {}),
     );
     openSession(context, ref, entry.key);
@@ -1402,7 +1549,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       .read(notificationBannerProvider.notifier)
       .show(InAppNotice(title: text));
 
-  Future<void> _newSession() async {
+  Future<void> _newSession({String? serverId, String? directory}) async {
     final profiles =
         ref.read(serverRepositoryProvider).asData?.value ??
         const <ServerProfile>[];
@@ -1412,6 +1559,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       return;
     }
     final initial =
+        serverId ??
         _filter ??
         profiles
             .where(
@@ -1427,6 +1575,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             child: _NewSessionSheet(
               serverProfiles: profiles,
               initialServerId: initial,
+              initialDirectory: directory,
             ),
           ),
         );
@@ -1447,9 +1596,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 }
 
 class _NewSessionSheet extends ConsumerStatefulWidget {
-  const _NewSessionSheet({required this.serverProfiles, this.initialServerId});
+  const _NewSessionSheet({
+    required this.serverProfiles,
+    this.initialServerId,
+    this.initialDirectory,
+  });
   final List<ServerProfile> serverProfiles;
   final String? initialServerId;
+  final String? initialDirectory;
 
   @override
   ConsumerState<_NewSessionSheet> createState() => _NewSessionSheetState();
@@ -1461,7 +1615,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       widget.serverProfiles.any((item) => item.id == widget.initialServerId)
       ? widget.initialServerId!
       : widget.serverProfiles.first.id;
-  String? _directory;
+  late String? _directory = widget.initialDirectory;
+  String? _directoryNotice;
+  List<OpencodeProject> _resolvedProjects = [];
   AgentBackendId _backend = AgentBackendId.opencode;
   String? _accountId;
   ChatOptions _options = const ChatOptions();
@@ -1536,23 +1692,13 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         await ref.read(lanesControllerProvider(serverId).notifier).refresh();
       }
       if (!mounted || generation != _loadGeneration) return;
-      final state = ref.read(visibleLanesProvider(serverId));
+      final state = ref.read(allBackendLanesProvider(serverId));
       final recent = await ref.read(recentProjectProvider.future);
-      final recentAccounts = await ref.read(recentClaudeAccountProvider.future);
       if (!mounted || generation != _loadGeneration) return;
-      final accounts = ref.read(claudeAccountsProvider(serverId));
-      if (!accounts.any((account) => account.id == _accountId)) {
-        _accountId =
-            accounts
-                .where((a) => a.id == recentAccounts[serverId])
-                .firstOrNull
-                ?.id ??
-            accounts.firstOrNull?.id;
-      }
       var directory =
           _directory ??
           recent[serverId] ??
-          state.projects.firstOrNull?.worktree;
+          state.creationProjects.firstOrNull?.worktree;
       if (directory == null || directory.isEmpty) {
         final ssh = ref
             .read(connectionManagerProvider.notifier)
@@ -1563,6 +1709,22 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         }
       }
       if (!mounted || generation != _loadGeneration) return;
+      if (directory != null && directory.isNotEmpty) {
+        final client = ref.read(laneClientProvider(serverId));
+        final resolvedProjects = client == null
+            ? <OpencodeProject>[]
+            : await resolveProjectDirectories(client, [directory]);
+        if (!mounted || generation != _loadGeneration) return;
+        _resolvedProjects = resolvedProjects;
+        final root = state
+            .copyWith(projects: [...state.projects, ..._resolvedProjects])
+            .normalizeDirectory(directory);
+        if (root != directory) {
+          _directoryNotice =
+              'Sẽ tạo session ở thư mục dự án gốc: $root (đã đổi từ $directory).';
+        }
+        directory = root;
+      }
       if (!_readyBackends.contains(backend)) {
         setState(() {
           _directory = directory;
@@ -1610,6 +1772,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   @override
   Widget build(BuildContext context) {
     final ready = ref.watch(sessionReadyBackendsProvider(_serverId));
+    final accounts = ref.watch(claudeAccountInfoProvider(_serverId));
+    final account = selectedClaudeAccount(
+      accounts,
+      selectedId: _accountId,
+      recentId: ref.watch(recentClaudeAccountProvider).asData?.value[_serverId],
+    );
     ref.listen(sessionReadyBackendsProvider(_serverId), (previous, next) {
       if (next.contains(_backend) && previous?.contains(_backend) != true) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1617,7 +1785,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         });
       }
     });
-    final state = ref.watch(visibleLanesProvider(_serverId));
+    final source = ref.watch(allBackendLanesProvider(_serverId));
+    final state = source.copyWith(
+      projects: [...source.projects, ..._resolvedProjects],
+    );
+    final projects = state.creationProjects;
     final profile = widget.serverProfiles.firstWhere(
       (item) => item.id == _serverId,
     );
@@ -1635,6 +1807,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                   _creating ||
                   _directory == null ||
                   !_optionsReady ||
+                  (_backend == AgentBackendId.claude &&
+                      account == null &&
+                      _createdSession == null) ||
                   !ready.contains(_backend)
               ? null
               : _create,
@@ -1677,6 +1852,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                       setState(() {
                         _serverId = widget.serverProfiles[i].id;
                         _directory = null;
+                        _directoryNotice = null;
+                        _resolvedProjects = [];
                         _accountId = null;
                         final ready = _readyBackends;
                         if (!ready.contains(_backend) && ready.isNotEmpty) {
@@ -1701,33 +1878,24 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                 unawaited(_load());
               },
             ),
-            if (_backend == AgentBackendId.claude &&
-                ref.watch(claudeAccountsProvider(_serverId)).length > 1) ...[
+            if (_backend == AgentBackendId.claude) ...[
               _label('Tài khoản Claude'),
-              GroupedSection(
-                children: [
-                  for (final account in ref.watch(
-                    claudeAccountsProvider(_serverId),
-                  ))
-                    _selectionRow(
-                      account.label,
-                      subtitle: account.configDir,
-                      selected: _accountId == account.id,
-                      enabled: !_creating && _createdSession == null,
-                      onTap: () => setState(() => _accountId = account.id),
-                    ),
-                ],
+              ClaudeAccountPicker(
+                accounts: accounts,
+                selectedId: account?.id,
+                enabled: !_creating && _createdSession == null,
+                onSelected: (id) => setState(() => _accountId = id),
+                onRetry: () =>
+                    ref.invalidate(claudeAccountInfoProvider(_serverId)),
               ),
             ],
             _label('Project'),
             GroupedSection(
               children: [
                 if (_directory != null &&
-                    !state.projects.any(
-                      (project) => project.worktree == _directory,
-                    ))
+                    !projects.any((project) => project.worktree == _directory))
                   _selectionRow(_directory!, selected: true, onTap: () {}),
-                for (final project in state.projects)
+                for (final project in projects)
                   _selectionRow(
                     sessionProjectLabel(project.worktree),
                     subtitle: project.worktree,
@@ -1745,6 +1913,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                 ),
               ],
             ),
+            if (_directoryNotice != null)
+              Padding(
+                key: const ValueKey('project-directory-notice'),
+                padding: const EdgeInsets.fromLTRB(32, 8, 32, 0),
+                child: Text(_directoryNotice!, style: IosTypography.caption),
+              ),
             _label('Bắt đầu với'),
             GroupedSection(
               children: [
@@ -1941,7 +2115,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       ),
     );
     if (value != null && mounted) {
-      setState(() => _directory = value);
+      setState(() {
+        _directory = value;
+        _directoryNotice = null;
+      });
       unawaited(_load());
     }
   }
@@ -2003,17 +2180,45 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     }
     final model = _model;
     final agent = _agent;
+    final backend = _backend;
+    final account = backend == AgentBackendId.claude
+        ? selectedClaudeAccount(
+            ref.read(claudeAccountInfoProvider(serverId)),
+            selectedId: _accountId,
+            recentId: ref
+                .read(recentClaudeAccountProvider)
+                .asData
+                ?.value[serverId],
+          )
+        : null;
+    if (backend == AgentBackendId.claude && account == null) {
+      setState(
+        () =>
+            _error = 'Hãy tải và chọn tài khoản Claude sẵn sàng trước khi tạo.',
+      );
+      return;
+    }
     final firstMessage = _message.text.trim();
     setState(() {
       _creating = true;
       _error = null;
     });
     try {
+      if (account != null) {
+        final current = (await ref.refresh(
+          claudeAccountInfoProvider(serverId).future,
+        )).where((row) => row.id == account.id).firstOrNull;
+        if (current == null || claudeAccountUnavailable(current) != null) {
+          throw StateError(
+            'Tài khoản đã chọn không còn sẵn sàng. Hãy chọn lại.',
+          );
+        }
+      }
       final controller = ref.read(lanesControllerProvider(serverId).notifier);
       final session = await controller.createLane(
         directory,
-        backend: _backend,
-        account: _backend == AgentBackendId.claude ? _accountId : null,
+        backend: backend,
+        account: account?.id,
       );
       _createdSession = session;
       if (firstMessage.isNotEmpty) {
@@ -2054,7 +2259,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         setState(() {
           _creating = false;
           _error = session == null
-              ? '$failure Hãy kiểm tra kết nối rồi thử lại.'
+              ? error is StateError
+                    ? error.message.toString()
+                    : '$failure Hãy kiểm tra kết nối rồi thử lại.'
               : 'Session đã tạo. $failure Mở chat để kiểm tra và gửi lại.';
         });
       }

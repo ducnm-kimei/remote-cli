@@ -56,6 +56,34 @@ bool accountBlocked(BridgeAccount account, DateTime now) =>
     account.limit?.blocked == true &&
     (account.limit?.resetsAt == null || account.limit!.resetsAt!.isAfter(now));
 
+bool isHandoffUsageLimit(Map<String, dynamic> error) {
+  if (error['code'] == 'usage_limit' ||
+      error['code'] == 'usage_limit_reached' ||
+      error['apiError'] == 'usage_limit_reached') {
+    return true;
+  }
+  if ((error['code'] ?? error['error']) != 'rate_limit') return false;
+  final params = error['apiErrorParams'];
+  final info = params is Map ? params['rate_limit_info'] : null;
+  if (info is Map && info['status'] == 'rejected') return true;
+  return RegExp(
+    r"hit your (?:5.hour|weekly|7.day) limit|usage limit reached",
+    caseSensitive: false,
+  ).hasMatch(error['message'] as String? ?? '');
+}
+
+DateTime? handoffLimitReset(Map<String, dynamic> error) {
+  final params = error['apiErrorParams'];
+  final info = params is Map ? params['rate_limit_info'] : null;
+  for (final row in [error, info, error['quotaLimits']]) {
+    if (row is Map<String, dynamic>) {
+      final reset = BridgeAccountLimit.fromJson(row).resetsAt;
+      if (reset != null) return reset;
+    }
+  }
+  return null;
+}
+
 List<HandoffTarget> handoffTargets({
   required List<BridgeAccount> accounts,
   required List<HandoffTarget> otherBackends,
@@ -113,9 +141,9 @@ class AccountHandoffSnapshot {
   final String? error;
   final bool loading;
   final bool resumeFailed;
-  bool get limited => source?.error['code'] == 'usage_limit';
+  bool get limited => source != null && isHandoffUsageLimit(source!.error);
   DateTime? get resetsAt =>
-      DateTime.tryParse(source?.error['resetsAt'] as String? ?? '') ??
+      handoffLimitReset(source?.error ?? {}) ??
       accounts
           .where((a) => a.id == source?.account)
           .firstOrNull

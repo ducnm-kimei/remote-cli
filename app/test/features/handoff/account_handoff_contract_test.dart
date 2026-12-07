@@ -47,6 +47,13 @@ void main() {
           'handoffPacketId': 'packet',
           'permissions': {'permissionMode': 'interactive', 'autoAccess': false},
         };
+      } else if (request.method == 'GET') {
+        body = {
+          'id': 'resume-id',
+          'at': '2030-01-01T03:30:00.000Z',
+          'state': 'pending',
+          'retries': 1,
+        };
       } else if (request.method == 'POST') {
         body = {
           'sessionId': 'source',
@@ -78,11 +85,16 @@ void main() {
       expect(created.permissions['autoAccess'], isFalse);
       final at = DateTime.parse('2030-01-01T10:30:00+07:00');
       await client.resumeAt('account:source', at: at, prompt: 'continue');
+      expect(
+        (await client.resumeStatus('account:source'))?['state'],
+        'pending',
+      );
       await client.cancelResume('account:source');
       expect(calls, [
         'POST /sessions/account%3Asource/handoff-packet',
         'POST /sessions',
         'POST /sessions/account%3Asource/resume-at',
+        'GET /sessions/account%3Asource/resume-at',
         'DELETE /sessions/account%3Asource/resume-at',
       ]);
       expect(bodies[0]['depth'], 'standard');

@@ -55,7 +55,10 @@ final sessionReadyBackendsProvider =
                 (profile?.enabledBackends.contains(id) ?? false) &&
                 (id == AgentBackendId.opencode ||
                     (id == AgentBackendId.claude &&
-                        accounts.any((account) => account.loggedIn == true)) ||
+                        accounts.any(
+                          (account) =>
+                              !account.hidden && account.loggedIn == true,
+                        )) ||
                     auth[id]?.phase == CliLoginPhase.loggedIn ||
                     connection?.backends[id]?.login ==
                         AgentLoginStatus.loggedIn ||
@@ -166,6 +169,16 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
         const ServerConnection();
     final ready = ref.watch(sessionReadyBackendsProvider(widget.serverId));
     final auth = ref.watch(cliAuthProvider(widget.serverId));
+    ref.listen(cliAuthProvider(widget.serverId), (previous, next) {
+      if (next[AgentBackendId.claude]?.phase == CliLoginPhase.loggedIn &&
+          previous?[AgentBackendId.claude]?.phase != CliLoginPhase.loggedIn) {
+        scheduleMicrotask(() {
+          if (mounted) {
+            ref.invalidate(claudeAccountInfoProvider(widget.serverId));
+          }
+        });
+      }
+    });
     final bridge = ref.watch(bridgeBackendsProvider(widget.serverId));
     final enabled = _enabledBackends();
     // First-time SSH connections pause for CLI selection. Complete that existing
