@@ -338,10 +338,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
                 child: Text(
-                  sessionProjectLabel(
-                    group.lanes.firstOrNull?.directory ??
-                        group.project.worktree,
-                  ),
+                  state.projectLabel(group.lanes.first),
                   key: ValueKey('project-${group.project.id}'),
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
@@ -367,6 +364,11 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          if (state.worktreeLabel(lane) case final label?)
+                            Text(
+                              'Worktree · $label',
+                              style: Theme.of(context).textTheme.labelSmall,
+                            ),
                           if (lane.accountLabel != null)
                             Text(lane.accountLabel!),
                           Text(

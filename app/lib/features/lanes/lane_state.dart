@@ -1,4 +1,5 @@
 import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/project_label.dart';
 import '../../core/agents/session_classification.dart';
 export '../../core/agents/session_classification.dart';
 import '../../core/opencode/models.dart';
@@ -212,6 +213,42 @@ class LaneState {
   final bool hasSnapshot;
   final bool reconnecting;
   final String? error;
+
+  OpencodeProject? _projectForLane(Lane lane) =>
+      projects.where((project) => project.id == lane.projectId).firstOrNull;
+
+  String projectLabel(Lane lane) => sessionProjectLabel(
+    lane.backend == AgentBackendId.opencode
+        ? _projectForLane(lane)?.rootDirectory ?? lane.directory
+        : lane.directory,
+  );
+
+  String? worktreeLabel(Lane lane) {
+    if (lane.backend != AgentBackendId.opencode) return null;
+    final project = _projectForLane(lane);
+    final paths =
+        [
+              if (project != null) ...[project.worktree, ...project.sandboxes],
+            ]
+            .where(
+              (path) =>
+                  path != project?.rootDirectory &&
+                  (lane.directory == path ||
+                      lane.directory.startsWith('$path/')),
+            )
+            .toList()
+          ..sort((a, b) => b.length.compareTo(a.length));
+    if (paths.isNotEmpty) {
+      return paths.first
+          .split(RegExp(r'[/\\]'))
+          .where((p) => p.isNotEmpty)
+          .last;
+    }
+    // A newly-created worktree can arrive over SSE before project.updated.
+    return RegExp(r'[/\\]\.worktrees[/\\]([^/\\]+)')
+        .firstMatch(lane.directory)
+        ?.group(1);
+  }
 
   List<Lane> get sortedLanes =>
       List.unmodifiable(lanes.values.toList()..sort(compareLanes));
