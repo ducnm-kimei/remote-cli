@@ -62,6 +62,18 @@ class SessionLinksTest(unittest.TestCase):
                 self.links.add(parent, child)
         self.assertEqual(self.links.parent("claude:child"), "claude:root")
 
+    def test_page_parent_query_batches_parameters_and_preserves_backend_ids(self):
+        expected = {"claude:account:child-%d" % index: "opencode:ses_parent-%d" % (index % 3)
+                    for index in range(1601)}
+        with self.links.connect() as db:
+            db.executemany("INSERT INTO edges VALUES (?,?)", expected.items())
+        with mock.patch.object(self.links, "connect", wraps=self.links.connect) as connect:
+            result = self.links.parents([*expected, *expected, "antigravity:agy:missing"])
+            self.assertEqual(result, expected)
+            self.assertEqual(connect.call_count, 1)
+            self.assertEqual(self.links.parents([]), {})
+            self.assertEqual(connect.call_count, 1)
+
     def test_unknown_deleted_pin_view_and_direct_child_takeover(self):
         self.links.add("claude:root", "opencode:ses_child")
         self.assertTrue(self.check("claude:root")["blocked"])
@@ -334,6 +346,19 @@ class BridgeTreeTest(unittest.TestCase):
                 self.assertEqual(self.bridge.relation_snapshot()["edges"], before)
                 self.assertFalse(self.flag(child).get("archived", False))
 
+    def test_new_handoff_without_ownership_edge_archives_only_a_leaf_and_keeps_ledger(self):
+        leaf, _ = self.transcript(age=1000)
+        parent, _ = self.transcript(age=1000)
+        child, _ = self.transcript(age=0)
+        self.bridge.session_links.add(self.bridge.relation_key("claude", parent), self.bridge.relation_key("claude", child))
+        before = self.bridge.relation_snapshot()["edges"]
+        status, result = self.archive_request(leaf, reason="handoff")
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["archived"])
+        status, result = self.archive_request(parent, reason="handoff")
+        self.assertEqual((status, result["error"]["code"]), (409, "session_children_open"))
+        self.assertEqual(self.bridge.relation_snapshot()["edges"], before)
+
     def test_handoff_keeps_siblings_other_descendants_and_their_quiet_window(self):
         parent, _ = self.transcript(age=1000)
         child, _ = self.transcript(age=0)
@@ -439,6 +464,83 @@ class BridgeTreeTest(unittest.TestCase):
         self.clock += 300
         self.scan()
         self.assertTrue(self.flag(parent)["archived"])
+
+    def test_paged_parent_metadata_uses_batch_and_preserves_cross_backend_and_same_backend(self):
+        self.bridge.auto_archive_minutes = 0
+        parent, _ = self.transcript()
+        child, _ = self.transcript()
+        cross, _ = self.transcript()
+        root = self.bridge.relation_key("claude", parent)
+        self.bridge.session_links.add(root, self.bridge.relation_key("claude", child))
+        self.bridge.session_links.add("antigravity:agy:external", self.bridge.relation_key("claude", cross))
+        self.scan()
+        links = self.bridge.session_links
+        rows, cursor = [], None
+        with mock.patch.object(links, "parent", side_effect=AssertionError("Per-session parent lookup")), \
+                mock.patch.object(links, "parents", wraps=links.parents) as parents:
+            while True:
+                page, cursor = self.bridge.session_page(limit=1, before=cursor, archived=None)
+                rows.extend(page)
+                if cursor is None:
+                    break
+            self.assertGreaterEqual(parents.call_count, 3)
+        result = {row["id"]: row.get("parentSessionId") for row in rows}
+        self.assertEqual(result, {parent: None, child: parent, cross: "antigravity:agy:external"})
+
+    def test_native_discovery_io_failure_keeps_list_and_archive_gate_until_successful_scan(self):
+        parent, transcript = self.transcript(age=1000)
+        directory = transcript.parent / transcript.stem / "subagents"
+        directory.mkdir(parents=True)
+        path = directory / "agent-pending.jsonl"
+        path.write_text('{"type":"assistant","message":{"content":[{"type":"tool_use","id":"pending"}]}}\n')
+        self.scan()
+        child = self.bridge.relation_key("claude", parent) + ":agent-pending"
+        self.assertFalse(self.bridge.relation_closed(child))
+        original_scan, original_discover = rc.os.scandir, self.bridge.discover_native_children
+        for location in (transcript.parent, transcript.parent / transcript.stem, directory):
+            for error in (FileNotFoundError, PermissionError):
+                with self.subTest(location=location.name, error=error):
+                    def scandir(value):
+                        if Path(value) == location:
+                            raise error("Synthetic scan failure")
+                        return original_scan(value)
+
+                    def discover(indexes):
+                        with mock.patch.object(rc.os, "scandir", side_effect=scandir):
+                            return original_discover(indexes)
+
+                    with mock.patch.object(self.bridge, "discover_native_children", side_effect=discover):
+                        self.scan()
+                        self.assertIn(parent, {row["id"] for row in self.bridge.sessions(archived=None)})
+                        status, result = self.archive_request(parent, reason="handoff")
+                        self.assertEqual((status, result["error"]["code"]), (409, "session_children_open"))
+                    self.assertTrue(self.bridge.relation_snapshot()["degraded"])
+                    self.bridge.discover_native_children({})
+                    self.assertTrue(self.bridge.relation_snapshot()["degraded"])
+                    self.scan()
+                    self.assertFalse(self.bridge.relation_snapshot()["degraded"])
+        self.assertFalse(self.flag(parent).get("archived", False))
+        path.write_text('{"type":"result","subtype":"success"}\n')
+        self.scan()
+        self.clock += 300
+        self.scan()
+        self.assertTrue(self.flag(parent)["archived"])
+
+    def test_missing_native_file_needs_accessible_containing_directory_as_deletion_evidence(self):
+        parent, transcript = self.transcript()
+        directory = transcript.parent / transcript.stem / "subagents"
+        directory.mkdir(parents=True)
+        path = directory / "agent-pending.jsonl"
+        path.write_text('{"type":"assistant"}\n')
+        self.scan()
+        child = self.bridge.relation_key("claude", parent) + ":agent-pending"
+        renamed = directory.with_name("unavailable")
+        directory.rename(renamed)
+        self.assertIsNone(self.bridge.relation_closed(child))
+        directory.parent.mkdir(exist_ok=True)
+        renamed.rename(directory)
+        path.unlink()
+        self.assertTrue(self.bridge.relation_closed(child))
 
 
 if __name__ == "__main__":

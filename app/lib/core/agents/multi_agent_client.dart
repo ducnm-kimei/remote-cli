@@ -40,6 +40,7 @@ class MultiAgentClient extends OpencodeClient {
     final native = _opencode;
     if (native != null) _opencode = decorate(native);
   }
+
   final Map<AgentBackendId, BridgeSessionClient> backends;
   final RcBridgeClient bridge;
   final Future<bool> Function(String sessionId, bool headless)?

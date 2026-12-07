@@ -7,6 +7,7 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/chat/chat_reducer.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/lanes/session_tree_guard.dart';
 
 class _Wire extends RcBridgeClient {
   _Wire()
@@ -178,6 +179,26 @@ void main() {
       expect(native.aborts, 1);
       expect(native.executions, 1);
       expect(native.ids, {'same-id'});
+      expect(wire.notices, ['same-id']);
+    },
+  );
+
+  test(
+    'redecorating retains the warmed watchdog and recovery receipt',
+    () async {
+      now = now.add(const Duration(minutes: 10));
+      final original = client;
+      for (var reconnect = 0; reconnect < 2; reconnect++) {
+        expect(
+          guardSessionTransport(client, (_, _) async {
+            throw StateError('Archive guard remains active');
+          }),
+          same(original),
+        );
+      }
+      await send();
+      expect(native.aborts, 1);
+      expect(native.executions, 1);
       expect(wire.notices, ['same-id']);
     },
   );

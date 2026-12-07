@@ -6,7 +6,6 @@ from unittest import mock
 
 import test_bridge as helpers
 import test_antigravity as agy_helpers
-from test_database import LockedConnection
 
 rc, wait_for = helpers.rc, helpers.wait_for
 
@@ -18,10 +17,7 @@ class AbortResumeCases:
     tearDown = helpers.BridgeTest.tearDown
 
     def lock_database(self):
-        with self.bridge.lock:
-            self.bridge.db = LockedConnection(self.bridge.db, self.bridge.lock)
-            for files in self.bridge.file_accounts.values():
-                files.db = self.bridge.db
+        helpers.lock_database(self)
 
     def hold_completion(self):
         patch = mock.patch.object(self.bridge, "completion_protected", return_value=True)

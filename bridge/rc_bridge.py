@@ -242,6 +242,9 @@ class SessionLinks:
         self.clock = clock or time.time
         self.lock = threading.RLock()
         self.degraded = False
+        self.native_degraded = False
+        self.native_unknown_projects = set()
+        self.native_scan_lock = threading.Lock()
         self.database = self.directory / "relations.sqlite3"
         with self.connect() as db:
             db.executescript("""
@@ -366,6 +369,7 @@ class SessionLinks:
         key = session_ref(key)
         except_opened = session_ref(except_opened) if except_opened else None
         with self.lock, self.connect() as db:
+            degraded = self.degraded or self.native_degraded
             edges = dict(db.execute("SELECT opened,opener FROM edges"))
             nodes = {row[0]: row[1:] for row in db.execute("SELECT id,closed_at,seen FROM nodes")}
             leases = list(db.execute("SELECT id,pid,started FROM leases"))
@@ -378,12 +382,12 @@ class SessionLinks:
         if any(owner == key for (owner,) in launches):
             return {"blocked": True, "readyAt": None, "hasChildren": True}
         if key not in children:
-            return {"blocked": self.degraded or self.held(key), "readyAt": None, "hasChildren": False}
+            return {"blocked": degraded or self.held(key), "readyAt": None, "hasChildren": False}
         visited, latest = {key}, 0
-        blocked = self.degraded
+        blocked = degraded
         todo = list(children[key])
         if todo == [except_opened]:
-            return {"blocked": self.degraded or self.held(key), "readyAt": None, "hasChildren": True}
+            return {"blocked": degraded or self.held(key), "readyAt": None, "hasChildren": True}
         while todo:
             if len(visited) > 256:
                 blocked = True
@@ -4153,6 +4157,11 @@ class Bridge:
                         continue
                 return turn.ended and not turn.pending
             except FileNotFoundError:
+                try:
+                    with os.scandir(Path(native[0]).parent):
+                        pass
+                except OSError:
+                    return None
                 return True
             except OSError:
                 return None
@@ -4227,11 +4236,18 @@ class Bridge:
         with self.session_links.connect() as db:
             return {"edges": [{"opener": ref_json(parent), "opened": ref_json(child)}
                               for child, parent in db.execute("SELECT opened,opener FROM edges")],
-                    "degraded": self.session_links.degraded}
+                    "degraded": self.session_links.degraded or self.session_links.native_degraded}
 
     def discover_native_children(self, indexes):
+        with self.session_links.native_scan_lock:
+            with self.session_links.lock:
+                self.session_links.native_degraded = True
+            self._discover_native_children(indexes)
+
+    def _discover_native_children(self, indexes):
         # Claude's own UUID/subagents/agent-ID paths are native ownership
         # metadata. No title, shared cwd or creation-time inference is used.
+        unknown = set(self.session_links.native_unknown_projects)
         for account, entries in indexes.items():
             projects = {}
             for _, filename, _ in entries:
@@ -4241,24 +4257,41 @@ class Bridge:
             # Discover every actual indexed session directory; no sampled or
             # truncated scan can incorrectly release an opener's tree guard.
             for project, ids in projects.items():
-                with os.scandir(project) as children:
-                    directories = [entry.path for entry in children
-                                   if entry.name in ids and entry.is_dir(follow_symlinks=False)]
+                project_unknown = False
+                try:
+                    with os.scandir(project) as children:
+                        directories = [entry.path for entry in children
+                                       if entry.name in ids and entry.is_dir(follow_symlinks=False)]
+                except OSError:
+                    unknown.add(project)
+                    continue
                 for child_directory in directories:
-                    native = Path(child_directory).name
-                    directory = Path(child_directory) / "subagents"
-                    if directory.is_symlink() or not directory.is_dir():
-                        continue
-                    parent = self.relation_key("claude", native if self.legacy_projects else account + ":" + native)
-                    for path in directory.glob("agent-*.jsonl"):
-                        if path.is_symlink() or not re.fullmatch(r"agent-[\w-]+\.jsonl", path.name):
-                            continue
-                        try:
-                            self.session_links.add(parent, child := parent + ":" + path.stem)
-                            with self.session_links.connect() as db:
-                                db.execute("INSERT OR REPLACE INTO native_children VALUES (?,?)", (child, str(path)))
-                        except (OSError, ValueError):
-                            continue
+                    try:
+                        with os.scandir(child_directory) as entries:
+                            subagents = [entry.path for entry in entries if entry.name == "subagents"
+                                         and entry.is_dir(follow_symlinks=False)]
+                        native = Path(child_directory).name
+                        parent = self.relation_key("claude", native if self.legacy_projects else account + ":" + native)
+                        for directory in subagents:
+                            with os.scandir(directory) as children:
+                                for entry in children:
+                                    if (not re.fullmatch(r"agent-[\w-]+\.jsonl", entry.name) or
+                                            not entry.is_file(follow_symlinks=False)):
+                                        continue
+                                    self.session_links.add(parent, child := parent + ":" + Path(entry.name).stem)
+                                    with self.session_links.connect() as db:
+                                        db.execute("INSERT OR REPLACE INTO native_children VALUES (?,?)", (child, entry.path))
+                    except (OSError, ValueError):
+                        # Missing evidence must retain the tree gate without
+                        # hiding the rest of a healthy session list.
+                        project_unknown = True
+                if project_unknown:
+                    unknown.add(project)
+                else:
+                    unknown.discard(project)
+        with self.session_links.lock:
+            self.session_links.native_unknown_projects = unknown
+            self.session_links.native_degraded = bool(unknown)
 
     def auto_archive(self, indexes, apply=True):
         """Metadata only; a bounded batch, with short per-session transactions.

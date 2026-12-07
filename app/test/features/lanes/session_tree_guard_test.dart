@@ -127,6 +127,105 @@ void main() {
 
   for (final protocol in OpencodeProtocol.values) {
     test(
+      '$protocol standalone native archive retains source pin and presence even for a leaf or takeover',
+      () async {
+        final wire = Wire(protocol)..add('ses_root');
+        String? stored;
+        final protections = <Map<String, dynamic>>[];
+        final guard = SessionTreeGuard(
+          read: () async => stored,
+          write: (value) async {
+            stored = value;
+          },
+          now: () => at,
+          protections: () => protections,
+        );
+        for (final direct in [false, true]) {
+          if (direct) wire.add('ses_target', parent: 'ses_root');
+          for (final pinned in [true, false]) {
+            protections.add({
+              'session': {'backend': 'opencode', 'id': 'ses_root'},
+              'pinned': pinned,
+              if (!pinned)
+                'until':
+                    at.add(const Duration(minutes: 5)).millisecondsSinceEpoch /
+                    1000,
+            });
+            expect(
+              await guard.allows(
+                wire,
+                lane('ses_root'),
+                takeover: direct ? 'opencode:ses_target' : null,
+              ),
+              isFalse,
+            );
+            protections.clear();
+          }
+          expect(
+            await guard.allows(
+              wire,
+              lane('ses_root'),
+              takeover: direct ? 'opencode:ses_target' : null,
+            ),
+            isTrue,
+          );
+        }
+      },
+    );
+    test(
+      '$protocol takeover requires fresh direct metadata and keeps an open sibling',
+      () async {
+        final wire = Wire(protocol)
+          ..add('ses_root')
+          ..add('ses_target');
+        String? stored;
+        final guard = SessionTreeGuard(
+          read: () async => stored,
+          write: (value) async {
+            stored = value;
+          },
+          now: () => at,
+        );
+        final local = LaneState(sessionParents: {'ses_target': 'ses_root'});
+        expect(
+          await guard.allows(
+            wire,
+            lane('ses_root'),
+            local: local,
+            takeover: 'opencode:ses_target',
+          ),
+          false,
+        );
+        wire.rows['ses_target']!['parentID'] = 'ses_root';
+        expect(
+          await guard.allows(
+            wire,
+            lane('ses_root'),
+            takeover: 'opencode:ses_target',
+          ),
+          true,
+        );
+        wire.add('ses_sibling', parent: 'ses_root');
+        expect(
+          await guard.allows(
+            wire,
+            lane('ses_root'),
+            takeover: 'opencode:ses_target',
+          ),
+          false,
+        );
+        wire.add('ses_leaf', parent: 'ses_target');
+        expect(
+          await guard.allows(
+            wire,
+            lane('ses_root'),
+            takeover: 'opencode:ses_leaf',
+          ),
+          false,
+        );
+      },
+    );
+    test(
       '$protocol snapshots persist rcParent without hiding a normal worker or changing opener on resume',
       () async {
         final wire = Wire(protocol)

@@ -51,8 +51,9 @@ class HandoffRecoveryTest(BridgeCase):
         with mock.patch.object(self.bridge, "require_session_account",
                                side_effect=rc.ApiError(409, "account_busy", "Fixture busy")):
             self.assertEqual(self.request("POST", "/sessions", self.body())[0], 409)
-        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_creates").fetchone()[0], 0)
-        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM sessions").fetchone()[0], 0)
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_creates").fetchone()[0], 0)
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM sessions").fetchone()[0], 0)
         self.assertEqual(self.request("POST", "/sessions", self.body())[0], 201)
 
     def test_create_transaction_rolls_back_session_when_key_write_fails(self):

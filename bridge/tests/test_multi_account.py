@@ -57,6 +57,29 @@ class MultiAccountTest(unittest.TestCase):
             self.bridge.close()
             self.bridge = None
 
+    def test_native_subagent_scan_keeps_account_and_project_ownership_without_inference(self):
+        native = str(uuid.uuid4())
+        paths = [self.transcript(config, native, directory=str(self.work / ("project-%d" % index)))
+                 for index, config in enumerate(self.configs[:2])]
+        for path in paths:
+            directory = path.parent / path.stem / "subagents"
+            directory.mkdir(parents=True)
+            (directory / "agent-owned.jsonl").write_text('{"type":"assistant"}\n')
+            # An unrelated directory is never ownership evidence for this parent.
+            unrelated = path.parent / "not-an-indexed-session" / "subagents"
+            unrelated.mkdir(parents=True)
+            (unrelated / "agent-unrelated.jsonl").write_text('{"type":"assistant"}\n')
+        self.open_bridge()
+        self.bridge.refresh_snapshot(force=True)
+        edges = self.bridge.relation_snapshot()["edges"]
+        expected = {
+            self.bridge.relation_key("claude", row["id"]): row["id"]
+            for row in self.bridge.sessions("claude", archived=None)
+        }
+        self.assertEqual(len(expected), 2)
+        self.assertEqual({(rc.session_ref(edge["opener"]), rc.session_ref(edge["opened"])) for edge in edges},
+                         {(parent, parent + ":agent-owned") for parent in expected})
+
     def tearDown(self):
         self.stop_bridge()
         self.temp.cleanup()

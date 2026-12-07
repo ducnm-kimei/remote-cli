@@ -26,169 +26,192 @@ import 'fake_account_handoff.dart';
 import 'handoff_service_test.dart' show SummaryRunner;
 
 void main() {
-  test('HTTP handoff archive sends reason and accepted backend reference; 409 cleanup retry never resends', () async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    final bridge = RcBridgeClient(
-      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
-      password: 'fixture',
-    );
-    const sourceId = 'account:source';
-    const destinationId = 'remote:destination';
-    final source = AccountHandoffWire.sessionRow(
-      sourceId,
-      'claude',
-      account: 'claude1',
-    );
-    final destination = AccountHandoffWire.sessionRow(
-      destinationId,
-      'antigravity',
-    );
-    final archiveBodies = <Map<String, dynamic>>[];
-    var creates = 0, prompts = 0;
-    var received = false, archived = false;
-    server.listen((request) async {
-      final raw = await utf8.decoder.bind(request).join();
-      final body = raw.isEmpty
-          ? <String, dynamic>{}
-          : jsonDecode(raw) as Map<String, dynamic>;
-      final path = request.uri.pathSegments;
-      request.response.headers.contentType = ContentType.json;
-      Object response;
-      if (path.first == 'accounts') {
-        response = [];
-      } else if (path.first == 'permissions') {
-        response = [];
-      } else if (path.first == 'session-links') {
-        response = {'degraded': false, 'edges': [
-          {'opener': {'backend': 'claude', 'id': sourceId},
-           'opened': {'backend': 'antigravity', 'id': destinationId}},
-        ]};
-      } else if (path.length == 1 && request.method == 'POST') {
-        creates++;
-        response = destination;
-      } else if (path.last == 'handoff-packet') {
-        response = {'packetId': 'p', 'continuationPrompt': 'PHA 0 → PHA 1'};
-      } else if (path.last == 'messages') {
-        response = [
-          if (received)
+  for (final tree in ['fresh', 'direct', 'worker', 'sibling']) {
+    test(
+      'HTTP handoff archive uses $tree tree and retries cleanup without resending',
+      () async {
+        final direct = tree == 'direct' || tree == 'sibling';
+        final hasWorker = tree == 'worker' || tree == 'sibling';
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final bridge = RcBridgeClient(
+          baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+          password: 'fixture',
+        );
+        const sourceId = 'claude:account:source';
+        const destinationId = 'antigravity:remote:destination';
+        final source = AccountHandoffWire.sessionRow(
+          sourceId,
+          'claude',
+          account: 'claude1',
+        );
+        final destination = AccountHandoffWire.sessionRow(
+          destinationId,
+          'antigravity',
+        );
+        final archiveBodies = <Map<String, dynamic>>[];
+        final ledger = [
+          if (direct)
             {
-              'id': 'receipt',
-              'role': 'user',
-              'createdAt': '2026-12-07T00:00:00Z',
-              'parts': <Object>[],
+              'opener': {'backend': 'claude', 'id': sourceId},
+              'opened': {'backend': 'antigravity', 'id': destinationId},
+            },
+          if (hasWorker)
+            {
+              'opener': {'backend': 'claude', 'id': sourceId},
+              'opened': {'backend': 'opencode', 'id': 'ses_worker'},
             },
         ];
-      } else if (path.last == 'prompt') {
-        prompts++;
-        received = true;
-        response = {'id': body['id'], 'accepted': true, 'duplicate': false};
-      } else if (request.method == 'PATCH') {
-        expect(path, ['sessions', sourceId]);
-        expect(received, isTrue);
-        archiveBodies.add(body);
-        if (archiveBodies.length == 1) {
-          request.response.statusCode = 409;
-          response = {
-            'error': {
-              'code': 'session_children_open',
-              'message': 'Còn phiên con đang mở.',
-            },
-          };
-        } else {
-          archived = true;
-          response = {
-            ...source,
-            'archived': true,
-            'archivedAt': '2026-12-07T01:00:00Z',
-          };
-        }
-      } else {
-        response = {
-          ...source,
-          if (archived) ...{
-            'archived': true,
-            'archivedAt': '2026-12-07T01:00:00Z',
-          },
-        };
-      }
-      request.response.write(jsonEncode(response));
-      await request.response.close();
-    });
-    final client = MultiAgentClient(
-      opencode: null,
-      bridge: bridge,
-      backends: {
-        for (final backend in [
-          AgentBackendId.claude,
-          AgentBackendId.antigravity,
-        ])
-          backend: BridgeSessionClient(
-            bridge,
-            backend,
-            BridgeBackendInfo.fromJson({
-              'id': backend.name,
-              'installed': true,
-              'capabilities': {
-                'sessions': true,
-                'history': true,
-                'prompt': true,
-                'permissions': true,
-                'archive': true,
+        var creates = 0, prompts = 0;
+        var received = false, archived = false, workerClosed = false;
+        server.listen((request) async {
+          final raw = await utf8.decoder.bind(request).join();
+          final body = raw.isEmpty
+              ? <String, dynamic>{}
+              : jsonDecode(raw) as Map<String, dynamic>;
+          final path = request.uri.pathSegments;
+          request.response.headers.contentType = ContentType.json;
+          Object response;
+          if (path.first == 'accounts') {
+            response = [];
+          } else if (path.first == 'permissions') {
+            response = [];
+          } else if (path.first == 'session-links') {
+            response = {'degraded': false, 'edges': ledger};
+          } else if (path.length == 1 && request.method == 'POST') {
+            creates++;
+            response = destination;
+          } else if (path.last == 'handoff-packet') {
+            response = {'packetId': 'p', 'continuationPrompt': 'PHA 0 → PHA 1'};
+          } else if (path.last == 'messages') {
+            response = [
+              if (received)
+                {
+                  'id': 'receipt',
+                  'role': 'user',
+                  'createdAt': '2026-12-07T00:00:00Z',
+                  'parts': <Object>[],
+                },
+            ];
+          } else if (path.last == 'prompt') {
+            prompts++;
+            received = true;
+            response = {'id': body['id'], 'accepted': true, 'duplicate': false};
+          } else if (request.method == 'PATCH') {
+            expect(path, ['sessions', sourceId]);
+            expect(received, isTrue);
+            archiveBodies.add(body);
+            if (hasWorker && !workerClosed) {
+              request.response.statusCode = 409;
+              response = {
+                'error': {
+                  'code': 'session_children_open',
+                  'message': 'Còn phiên con đang mở.',
+                },
+              };
+            } else {
+              archived = true;
+              response = {
+                ...source,
+                'archived': true,
+                'archivedAt': '2026-12-07T01:00:00Z',
+              };
+            }
+          } else {
+            response = {
+              ...source,
+              if (archived) ...{
+                'archived': true,
+                'archivedAt': '2026-12-07T01:00:00Z',
               },
-            }),
-          ),
+            };
+          }
+          request.response.write(jsonEncode(response));
+          await request.response.close();
+        });
+        final client = MultiAgentClient(
+          opencode: null,
+          bridge: bridge,
+          backends: {
+            for (final backend in [
+              AgentBackendId.claude,
+              AgentBackendId.antigravity,
+            ])
+              backend: BridgeSessionClient(
+                bridge,
+                backend,
+                BridgeBackendInfo.fromJson({
+                  'id': backend.name,
+                  'installed': true,
+                  'capabilities': {
+                    'sessions': true,
+                    'history': true,
+                    'prompt': true,
+                    'permissions': true,
+                    'archive': true,
+                  },
+                }),
+              ),
+          },
+        );
+        LaneLink? persisted;
+        Future<void> save(LaneLink link) async {
+          persisted = LaneLink.fromJson(
+            jsonDecode(jsonEncode(link.toJson())) as Map<String, dynamic>,
+          );
+        }
+
+        try {
+          final link = await HandoffService().transfer(
+            client: client,
+            bridge: bridge,
+            serverId: 'server',
+            lane: const OpencodeSession(
+              id: 'claude:$sourceId',
+              backend: AgentBackendId.claude,
+              directory: '/project',
+            ),
+            target: const HandoffTarget(
+              backend: AgentBackendId.antigravity,
+              label: 'Antigravity',
+            ),
+            reason: 'manual',
+            saveLink: save,
+          );
+          expect(link.accepted, isTrue);
+          expect(
+            link.sourceArchive,
+            hasWorker
+                ? SourceArchiveStatus.waiting
+                : SourceArchiveStatus.completed,
+          );
+          expect(persisted!.accepted, isTrue);
+          expect(archived, !hasWorker);
+          workerClosed = true;
+          final recovered = await HandoffService().resume(
+            client: client,
+            bridge: bridge,
+            link: persisted!,
+            saveLink: save,
+          );
+          expect(recovered.sourceArchive, SourceArchiveStatus.completed);
+          expect(creates, 1);
+          expect(prompts, 1);
+          expect(archiveBodies, [
+            for (var i = 0; i < (hasWorker ? 2 : 1); i++)
+              {
+                'archived': true,
+                'reason': 'handoff',
+                if (direct)
+                  'takeover': {'backend': 'antigravity', 'id': destinationId},
+              },
+          ]);
+        } finally {
+          await bridge.close();
+          await server.close(force: true);
+        }
       },
     );
-    LaneLink? persisted;
-    Future<void> save(LaneLink link) async {
-      persisted = LaneLink.fromJson(
-        jsonDecode(jsonEncode(link.toJson())) as Map<String, dynamic>,
-      );
-    }
-
-    try {
-      final link = await HandoffService().transfer(
-        client: client,
-        bridge: bridge,
-        serverId: 'server',
-        lane: const OpencodeSession(
-          id: 'claude:$sourceId',
-          backend: AgentBackendId.claude,
-          directory: '/project',
-        ),
-        target: const HandoffTarget(
-          backend: AgentBackendId.antigravity,
-          label: 'Antigravity',
-        ),
-        reason: 'manual',
-        saveLink: save,
-      );
-      expect(link.accepted, isTrue);
-      expect(link.sourceArchive, SourceArchiveStatus.waiting);
-      expect(persisted!.accepted, isTrue);
-      expect(archived, isFalse);
-      final recovered = await HandoffService().resume(
-        client: client,
-        bridge: bridge,
-        link: persisted!,
-        saveLink: save,
-      );
-      expect(recovered.sourceArchive, SourceArchiveStatus.completed);
-      expect(creates, 1);
-      expect(prompts, 1);
-      expect(archiveBodies, [
-        for (var i = 0; i < 2; i++)
-          {
-            'archived': true,
-            'reason': 'handoff',
-            'takeover': {'backend': 'antigravity', 'id': destinationId},
-          },
-      ]);
-    } finally {
-      await bridge.close();
-      await server.close(force: true);
-    }
-  });
+  }
 
   test('wire packet/create/resume/cancel preserve IDs, depth, permissions and UTC time', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

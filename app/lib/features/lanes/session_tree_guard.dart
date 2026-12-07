@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/connection/history_client.dart';
@@ -29,11 +30,17 @@ final guardedSessionClientProvider =
     Provider.family<OpencodeClient, ({String serverId, OpencodeClient source})>(
       (ref, key) => guardSessionTransport(
         key.source,
-        (id, directory) =>
-            guardAutomaticArchive(ref, key.serverId, id, directory),
-        observeMetadata: (value) => ref
-            .read(sessionTreeGuardProvider(key.serverId))
-            .observeMetadata(value),
+        (id, directory) async {
+          if (!ref.mounted) throw StateError('Kết nối bảo vệ phiên đã đóng.');
+          await guardAutomaticArchive(ref, key.serverId, id, directory);
+          if (!ref.mounted) throw StateError('Kết nối bảo vệ phiên đã đóng.');
+        },
+        observeMetadata: (value) async {
+          if (!ref.mounted) return;
+          await ref
+              .read(sessionTreeGuardProvider(key.serverId))
+              .observeMetadata(value);
+        },
       ),
     );
 
@@ -78,13 +85,18 @@ final sessionTreeGuardProvider = Provider.family<SessionTreeGuard, String>((
       }
     },
     protections: () {
-      final preferences = ref.read(sessionPreferencesProvider).asData?.value;
-      final state = ref.read(lanesControllerProvider(serverId));
-      final selected = ref.read(selectedSessionProvider);
-      final outbox = ref.read(outboxControllerProvider(serverId));
-      final at = ref.read(staleLaneClockProvider)();
-      final uri = ref.read(routerProvider.exists)
-          ? ref
+      if (!ref.mounted) throw StateError('Chưa xác minh được bảo vệ phiên.');
+      final container = ref.container;
+      final preferences = container
+          .read(sessionPreferencesProvider)
+          .asData
+          ?.value;
+      final state = container.read(lanesControllerProvider(serverId));
+      final selected = container.read(selectedSessionProvider);
+      final outbox = container.read(outboxControllerProvider(serverId));
+      final at = container.read(staleLaneClockProvider)();
+      final uri = container.read(routerProvider.exists)
+          ? container
                 .read(routerProvider)
                 .routeInformationProvider
                 .value
@@ -406,8 +418,8 @@ class SessionTreeGuard {
     }
     // A normal handoff successor is not a child in the ownership ledger. Only
     // fresh server/native relationship evidence may exempt a direct branch.
-    final verifiedTakeover = takeover != null && verifiedParents[takeover] == root
-        ? takeover : null;
+    final verifiedTakeover =
+        takeover != null && verifiedParents[takeover] == root ? takeover : null;
     await write(
       jsonEncode({
         'parents': parents,
@@ -432,7 +444,8 @@ class SessionTreeGuard {
             ],
             'states': states,
             'protections': protectionRows,
-            if (verifiedTakeover != null) 'takeover': relationRef(verifiedTakeover),
+            if (verifiedTakeover != null)
+              'takeover': relationRef(verifiedTakeover),
           },
         ),
       );
@@ -441,6 +454,15 @@ class SessionTreeGuard {
           (ready == null ||
               ready is num && now().millisecondsSinceEpoch >= ready * 1000);
     }
+    bool held(String key) => protectionRows.any(
+      (row) =>
+          row['session'] is Map &&
+          relationId(row['session']['backend'], row['session']['id']) == key &&
+          (row['pinned'] == true ||
+              row['until'] is num &&
+                  row['until'] * 1000 > now().millisecondsSinceEpoch),
+    );
+    if (held(root)) return false;
     if (descendants.isEmpty) return true;
     bool takenOver(String key) {
       final visited = <String>{};
@@ -453,21 +475,7 @@ class SessionTreeGuard {
     }
 
     final blocked = descendants.any(
-      (id) =>
-          !takenOver(id) &&
-          (closed[id] != true ||
-              protectionRows.any(
-                (row) =>
-                    row['session'] is Map &&
-                    relationId(
-                          row['session']['backend'],
-                          row['session']['id'],
-                        ) ==
-                        id &&
-                    (row['pinned'] == true ||
-                        row['until'] is num &&
-                            row['until'] * 1000 > now().millisecondsSinceEpoch),
-              )),
+      (id) => !takenOver(id) && (closed[id] != true || held(id)),
     );
     if (descendants.every(takenOver)) return true;
     if (blocked) {
@@ -498,10 +506,10 @@ OpencodeClient guardSessionTransport(
   if (native is MultiAgentClient) {
     native.decorateOpencode(
       (delegate) => guardSessionTransport(
-              delegate,
-              beforeArchive,
-              observeMetadata: observeMetadata,
-            ),
+        delegate,
+        beforeArchive,
+        observeMetadata: observeMetadata,
+      ),
     );
     return native;
   }
@@ -773,13 +781,20 @@ mixin _GuardedRequests on OpencodeClient {
   Future<void> abort(String sessionId, {required String directory}) =>
       delegate.abort(sessionId, directory: directory);
   @override
-  Future<void> reconcileStoppedTurn(String sessionId, {required String directory}) =>
-      delegate.reconcileStoppedTurn(sessionId, directory: directory);
+  Future<void> reconcileStoppedTurn(
+    String sessionId, {
+    required String directory,
+  }) => delegate.reconcileStoppedTurn(sessionId, directory: directory);
   @override
-  Future<void> sendTurn(String sessionId, String? messageId, Future<void> Function() send) =>
-      delegate.sendTurn(sessionId, messageId, send);
+  Future<void> sendTurn(
+    String sessionId,
+    String? messageId,
+    Future<void> Function() send,
+  ) => delegate.sendTurn(sessionId, messageId, send);
   @override
-  Future<void> interruptTurn(String sessionId, Future<void> Function() interrupt, {
+  Future<void> interruptTurn(
+    String sessionId,
+    Future<void> Function() interrupt, {
     Future<void> Function()? reconcile,
   }) => delegate.interruptTurn(sessionId, interrupt, reconcile: reconcile);
   @override
@@ -889,9 +904,13 @@ Future<void> guardAutomaticArchive(
   String id,
   String directory,
 ) async {
-  final client = ref.read(laneClientProvider(serverId));
+  if (!ref.mounted) throw StateError('Kết nối bảo vệ phiên đã đóng.');
+  // These callbacks run after provider construction. Read the current graph
+  // without making the transport depend on its own lane-client consumer.
+  final container = ref.container;
+  final client = container.read(laneClientProvider(serverId));
   final lane =
-      ref.read(lanesControllerProvider(serverId)).lanes[id] ??
+      container.read(lanesControllerProvider(serverId)).lanes[id] ??
       Lane(
         id: id,
         title: '',
@@ -902,40 +921,72 @@ Future<void> guardAutomaticArchive(
   if (client == null) {
     throw StateError('Chưa xác minh được cây phiên.');
   }
+  bool matches(LaneLink? link) =>
+      link != null &&
+      link.accepted &&
+      link.serverId == serverId &&
+      link.oldId == id &&
+      link.sourceBackend == lane.backend &&
+      link.directory == lane.directory;
   final contextual = Zone.current[handoffSessionArchive];
-  final link = contextual is LaneLink && contextual.serverId == serverId &&
-      contextual.oldId == id && contextual.sourceBackend == lane.backend && contextual.accepted
-      ? contextual
-      : ref
+  final retained = container
       .read(handoffRepositoryProvider)
       .asData
       ?.value
       .outgoing(serverId, id);
-  final allowed = await ref
+  final link = contextual is LaneLink && matches(contextual)
+      ? contextual
+      : matches(retained)
+      ? retained
+      : null;
+  final allowed = await container
       .read(sessionTreeGuardProvider(serverId))
       .allows(
         client,
         lane,
-        local: ref.read(lanesControllerProvider(serverId)),
+        local: container.read(lanesControllerProvider(serverId)),
         takeover: link?.takeoverReference,
       );
   if (!allowed) throw StateError('Phiên còn phiên con hoặc chưa im đủ 5 phút.');
 }
 
-Future<bool> guardNativeHandoffArchive(Ref ref, OpencodeClient client, LaneLink link) async {
-  if (!link.accepted || link.takeoverReference == null ||
-      link.sourceBackend != AgentBackendId.opencode) return false;
-  final shared = ref.read(laneClientProvider(link.serverId));
-  if (shared == null || !identical(sessionClient(shared, link.oldId), sessionClient(client, link.oldId))) {
+Future<bool> guardNativeHandoffArchive(
+  Ref ref,
+  OpencodeClient client,
+  LaneLink link,
+) async {
+  if (!ref.mounted) return false;
+  if (!link.accepted ||
+      link.takeoverReference == null ||
+      link.sourceBackend != AgentBackendId.opencode) {
     return false;
   }
-  final local = ref.read(lanesControllerProvider(link.serverId));
-  final source = local.lanes[link.oldId] ?? Lane(
-    id: link.oldId, backend: link.sourceBackend, title: link.oldTitle,
-    directory: link.directory, projectId: '', updatedAt: DateTime.fromMillisecondsSinceEpoch(0),
-  );
-  if (source.backend != link.sourceBackend || source.directory != link.directory) return false;
-  return ref.read(sessionTreeGuardProvider(link.serverId)).allows(
-    shared, source, local: local, takeover: link.takeoverReference,
-  );
+  final container = ref.container;
+  final shared = container.read(laneClientProvider(link.serverId));
+  if (shared == null ||
+      !identical(
+        sessionClient(shared, link.oldId),
+        sessionClient(client, link.oldId),
+      )) {
+    return false;
+  }
+  final local = container.read(lanesControllerProvider(link.serverId));
+  final source =
+      local.lanes[link.oldId] ??
+      Lane(
+        id: link.oldId,
+        backend: link.sourceBackend,
+        title: link.oldTitle,
+        directory: link.directory,
+        projectId: '',
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(0),
+      );
+  if (source.id != link.oldId ||
+      source.backend != link.sourceBackend ||
+      source.directory != link.directory) {
+    return false;
+  }
+  return container
+      .read(sessionTreeGuardProvider(link.serverId))
+      .allows(shared, source, local: local, takeover: link.takeoverReference);
 }

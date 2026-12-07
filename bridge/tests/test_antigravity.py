@@ -44,6 +44,7 @@ class AntigravityTest(unittest.TestCase):
         self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects",
                                 binary=str(self.work / "claude"), agy_binary=str(self.work / "agy"),
                                 agy_env=self.agy_env, heartbeat_seconds=0.05)
+        helpers.lock_database(self)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

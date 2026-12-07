@@ -112,7 +112,9 @@ class _Wire {
 
   void reconnectClient() {
     if (!shared) {
-      client = guarded ? guardSessionTransport(selected, (_, _) async {}) : selected;
+      client = guarded
+          ? guardSessionTransport(selected, (_, _) async {})
+          : selected;
       return;
     }
     client = MultiAgentClient(
@@ -301,7 +303,11 @@ void main() {
     'v2-direct-guarded',
   ]) {
     final kind = variant.split('-').first;
-    _Wire fixture() => _Wire(kind, shared: !variant.contains('-direct'), guarded: variant.contains('-guarded'));
+    _Wire fixture() => _Wire(
+      kind,
+      shared: !variant.contains('-direct'),
+      guarded: variant.contains('-guarded'),
+    );
     test(
       '$variant keeps the previous HTTP reservation until its response finishes after abort',
       () async {
@@ -314,6 +320,13 @@ void main() {
           await Future<void>.delayed(const Duration(milliseconds: 1));
         }
         await wire.client.abort(wire.id, directory: '/project');
+        if (wire.guarded) {
+          final previousClient = wire.client;
+          wire.client = guardSessionTransport(previousClient, (_, _) async {
+            throw StateError('Archive guard remains active');
+          });
+          if (wire.shared) expect(wire.client, same(previousClient));
+        }
         final retry = wire.send('old-http');
         final next = wire.send('new-after-stop');
         await Future<void>.delayed(Duration.zero);
@@ -466,11 +479,10 @@ void main() {
         baseUrl: Uri.parse('http://127.0.0.1:1'),
         password: 'fixture',
       );
-      final client = guardSessionTransport(MultiAgentClient(
-        opencode: native,
-        backends: {},
-        bridge: bridge,
-      ), (_, _) async {});
+      final client = guardSessionTransport(
+        MultiAgentClient(opencode: native, backends: {}, bridge: bridge),
+        (_, _) async {},
+      );
       final storage = FakeSecureStore();
       final lanes = FakeLanesController(
         'server',

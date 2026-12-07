@@ -41,9 +41,12 @@ class LaneHandoffState {
   final String? error;
 }
 
-final handoffServiceProvider = Provider((ref) => HandoffService(
-  canArchiveNativeSource: (client, link) => guardNativeHandoffArchive(ref, client, link),
-));
+final handoffServiceProvider = Provider(
+  (ref) => HandoffService(
+    canArchiveNativeSource: (client, link) =>
+        guardNativeHandoffArchive(ref, client, link),
+  ),
+);
 final handoffControllerProvider =
     NotifierProvider.family<
       HandoffController,

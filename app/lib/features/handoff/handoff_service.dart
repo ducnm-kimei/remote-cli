@@ -91,10 +91,12 @@ class LaneLink {
 
   Map<String, dynamic>? get takeoverTarget {
     final reference = takeoverReference;
-    return reference == null ? null : {
-      'backend': targetBackend.name,
-      'id': reference.substring(reference.indexOf(':') + 1),
-    };
+    return reference == null
+        ? null
+        : {
+            'backend': targetBackend.name,
+            'id': reference.substring(reference.indexOf(':') + 1),
+          };
   }
 
   bool get needsSourceArchive =>
@@ -702,7 +704,10 @@ class HandoffService {
         }
         if (selected is BridgeSessionClient) {
           final direct = await selected.bridge.isDirectSessionChild(
-            opener: {'backend': link.sourceBackend.name, 'id': selected.local(link.oldId)},
+            opener: {
+              'backend': link.sourceBackend.name,
+              'id': selected.local(link.oldId),
+            },
             opened: target,
           );
           archived = await selected.archiveAfterHandoff(

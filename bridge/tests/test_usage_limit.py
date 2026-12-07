@@ -11,7 +11,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from test_bridge import ROOT, rc, wait_for
+from test_bridge import ROOT, rc, wait_for, lock_database
 
 LIMIT_FIXTURES = json.loads((ROOT / "bridge/tests/fixtures/usage_limit_contract.json").read_text())
 
@@ -39,6 +39,7 @@ class BridgeCase(unittest.TestCase):
         self.bridge = rc.Bridge("fixture", state=self.work / "s", home=self.home, alias_output="",
                                 binary=str(self.fake), agy_binary=False, auto_archive_minutes=0,
                                 clock=lambda: self.clock, resume_poll_seconds=0)
+        lock_database(self)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True)
         self.thread.start()
