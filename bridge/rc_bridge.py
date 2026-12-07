@@ -3689,8 +3689,8 @@ class Bridge:
             if (self.should_restore_archive(flag, latest) or
                     flag.get("archived") and flag.get("archiveReason") == "completed" and
                     latest > (flag.get("archiveActivity") or latest) or
-                    not flag.get("archived") and self.auto_archive_minutes and latest and latest <= cutoff and
-                    latest > (flag.get("restoreHold") or 0) and (flag.get("viewedAt") or 0) < cutoff):
+                    not flag.get("archived") and self.auto_archive_minutes and latest and
+                    max(latest, flag.get("restoreHold") or 0) <= cutoff and (flag.get("viewedAt") or 0) < cutoff):
                 candidates.append((sid, source))
         changed = 0
         for sid, source in candidates:
@@ -3711,8 +3711,10 @@ class Bridge:
                     self.classify_session(source, sid in stored,
                                           any(value["request"]["sessionId"] == sid for value in self.pending.values()))
                     restore = self.should_restore_archive(flag, activity, source)
-                    eligible = (not flag.get("archived") and self.auto_archive_minutes and activity and activity <= cutoff
-                                and activity > (flag.get("restoreHold") or 0) and (flag.get("viewedAt") or 0) < cutoff
+                    # A manual restore restarts the idle window; it is not a permanent exemption.
+                    eligible = (not flag.get("archived") and self.auto_archive_minutes and activity
+                                and max(activity, flag.get("restoreHold") or 0) <= cutoff
+                                and (flag.get("viewedAt") or 0) < cutoff
                                 and not self.archive_protected(source) and getattr(self.processes, "available", True))
                     if flag.get("archiveReason") == "completed" and flag.get("archived") and not restore:
                         continue
