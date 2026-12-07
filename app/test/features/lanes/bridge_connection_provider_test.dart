@@ -53,6 +53,29 @@ class _MutableBridge extends FakeBridge {
   };
 }
 
+class _DiscoveringBridge extends FakeBridge {
+  bool discoveryPending = true;
+
+  @override
+  Map<String, dynamic> get info => {
+    ...super.info,
+    'backends': [
+      ...(super.info['backends'] as List),
+      {
+        'id': 'antigravity',
+        'installed': true,
+        'discoveryPending': discoveryPending,
+        'capabilities': {
+          'sessions': true,
+          'prompt': true,
+          'imageInput': !discoveryPending,
+          'permissions': !discoveryPending,
+        },
+      },
+    ],
+  };
+}
+
 Map<String, dynamic> _infoWithoutAntigravity(_MutableBridge fake) {
   final info = fake.info;
   return {
@@ -68,6 +91,59 @@ void main() {
     status: ConnectionStatus.ready,
     enabledBackends: {AgentBackendId.claude, AgentBackendId.antigravity},
   );
+  test('pending backend metadata keeps Claude usable and later updates capability on the same tunnel', () async {
+    final fake = _DiscoveringBridge();
+    await fake.start();
+    final tunnel = _Tunnel();
+    final manager = FakeConnectionManager({'server': ready})
+      ..sshConnections['server'] = FakeSshConnection();
+    var opens = 0;
+    final container = ProviderContainer(
+      overrides: [
+        connectionManagerProvider.overrideWith(() => manager),
+        bridgeInfoPollingProvider.overrideWithValue(
+          const BridgeInfoPolling(interval: Duration(milliseconds: 10)),
+        ),
+        openBridgeProvider.overrideWithValue((_, _) async {
+          opens++;
+          return RcBridgeConnection(
+            fake.client,
+            tunnel,
+            BridgeInfo.fromJson(fake.info),
+          );
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+    addTearDown(fake.close);
+    final completed = Completer<BridgeBackends>();
+    final subscription = container.listen(bridgeBackendsProvider('server'), (
+      _,
+      next,
+    ) {
+      final value = next.asData?.value;
+      if (value?.clients[AgentBackendId.antigravity]?.capabilities.imageInput ==
+              true &&
+          !completed.isCompleted) {
+        completed.complete(value!);
+      }
+    });
+    addTearDown(subscription.close);
+    final initial = await container.read(
+      bridgeBackendsProvider('server').future,
+    );
+    expect(initial!.clients.keys, {AgentBackendId.claude});
+    fake.discoveryPending = false;
+    final updated = await completed.future.timeout(const Duration(seconds: 2));
+    expect(
+      updated.clients[AgentBackendId.antigravity]!.capabilities.permissions,
+      isTrue,
+    );
+    expect(updated.connection, same(initial.connection));
+    expect(opens, 1);
+    expect(tunnel.closed, isFalse);
+    expect(manager.disconnectCalls, isEmpty);
+  });
   test('enabled bridge backends share one bootstrap and tunnel; disconnect closes it', () async {
     final fake = FakeBridge();
     await fake.start();

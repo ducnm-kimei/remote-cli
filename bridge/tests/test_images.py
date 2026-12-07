@@ -256,6 +256,14 @@ class AntigravityImageTest(unittest.TestCase):
     refresh = agy_helpers.AntigravityTest.refresh
     wait_rows = agy_helpers.AntigravityTest.wait_rows
 
+    def capability_info(self):
+        def ready():
+            code, info = self.request("GET", "/info?auth=false")
+            self.assertEqual(code, 200)
+            backend = info["backends"][1]
+            return backend if not backend.get("discoveryPending") else None
+        return helpers.wait_for(ready, description="Antigravity capability discovery to complete")
+
     def image(self, sid, data=PNG):
         path = attachment_root(self.work, sid, "antigravity") / "screen.png"
         path.write_bytes(data)
@@ -265,7 +273,7 @@ class AntigravityImageTest(unittest.TestCase):
         return self.request("POST", "/sessions/" + sid + "/prompt", {"id": pid, "text": text, "attachments": images})
 
     def test_acp_images_image_only_and_capability_from_initialize(self):
-        info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+        info = self.capability_info()
         self.assertTrue(info["capabilities"]["imageInput"])
         self.assertEqual(info["promptCapabilities"], {"image": True, "audio": False, "embeddedContext": True})
         sid = self.create()
@@ -291,7 +299,7 @@ class AntigravityImageTest(unittest.TestCase):
         for marker in ("agy-no-image", "agy-no-acp"):
             (self.work / marker).touch()
             self.refresh()
-            info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+            info = self.capability_info()
             self.assertFalse(info["capabilities"]["imageInput"])
             self.assertIn("ACP", info["capabilities"]["imageInputReason"])
             sid = self.create()

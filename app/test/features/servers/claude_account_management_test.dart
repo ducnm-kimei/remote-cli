@@ -405,7 +405,7 @@ void main() {
       api.gate!.complete();
       await tester.pumpAndSettle();
       expect(
-        find.textContaining('Không tải được tài khoản từ bridge'),
+        find.textContaining('Không tải được tài khoản Claude từ bridge'),
         findsOneWidget,
       );
       expect(find.text('Thử lại'), findsOneWidget);

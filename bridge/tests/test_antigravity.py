@@ -79,9 +79,19 @@ class AntigravityTest(unittest.TestCase):
         self.bridge.agy.native_at = None
         self.bridge.agy.auth_at = None
 
+    def discovered_info(self):
+        # /info now publishes metadata while bounded probes are still running.
+        # These legacy assertions concern the completed CLI result; task 091
+        # separately tests the pending response and its strict HTTP budget.
+        def ready():
+            code, info = self.request("GET", "/info")
+            self.assertEqual(code, 200)
+            agy = info["backends"][1]
+            return info if agy.get("version") and agy.get("authReason") != "checking" else None
+        return wait_for(ready, description="Antigravity discovery and auth probes to complete")
+
     def test_info_auth_and_conservative_unknown_status_without_prompt(self):
-        status, info = self.request("GET", "/info")
-        self.assertEqual(status, 200)
+        info = self.discovered_info()
         claude, agy = info["backends"]
         self.assertEqual(agy["id"], "antigravity")
         self.assertEqual(agy["version"], "1.5.25")
@@ -95,7 +105,7 @@ class AntigravityTest(unittest.TestCase):
         for auth, expected in (("false", False), ("unknown", None)):
             (self.work / "agy-auth").write_text(auth)
             self.refresh()
-            agy = self.request("GET", "/info")[1]["backends"][1]
+            agy = self.discovered_info()["backends"][1]
             if expected is None:
                 self.assertNotIn("loggedIn", agy)
             else:
@@ -117,12 +127,12 @@ class AntigravityTest(unittest.TestCase):
     def test_info_uses_task_029_status_even_when_acp_discovery_succeeds(self):
         with mock.patch.object(rc, "agy_login_status", return_value=False) as status:
             self.assertEqual(self.bridge.agy.list_native(), [])
-            self.assertFalse(self.request("GET", "/info")[1]["backends"][1]["loggedIn"])
+            self.assertFalse(self.discovered_info()["backends"][1]["loggedIn"])
             self.assertEqual(status.call_count, 1)
             self.assertEqual(status.call_args.args[0], str(self.work / "agy"))
         self.refresh()
         with mock.patch.object(rc, "agy_login_status", return_value=None):
-            self.assertNotIn("loggedIn", self.request("GET", "/info")[1]["backends"][1])
+            self.assertNotIn("loggedIn", self.discovered_info()["backends"][1])
 
     def test_auth_probe_reaps_child_when_pty_group_signal_is_denied(self):
         (self.work / "agy-auth-wait").touch()
@@ -146,7 +156,7 @@ class AntigravityTest(unittest.TestCase):
             for auth, expected in (("true", True), ("false", False)):
                 (self.work / "agy-auth").write_text(auth)
                 self.refresh()
-                agy = self.request("GET", "/info")[1]["backends"][1]
+                agy = self.discovered_info()["backends"][1]
                 self.assertIs(agy["loggedIn"], expected)
             self.assertEqual(kill_group.call_count, 2)
         self.assertTrue(processes)

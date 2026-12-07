@@ -68,6 +68,7 @@ class RcBridgeClient {
       await _request(
         'GET',
         '/info',
+        query: const {'auth': 'false'},
         requestTimeout: const Duration(seconds: 3),
         reportTransport: false,
       );

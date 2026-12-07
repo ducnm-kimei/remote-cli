@@ -7,7 +7,8 @@ import '../handoff/account_handoff_models.dart';
 
 String? claudeAccountUnavailable(BridgeAccount account) {
   if (account.hidden) return 'Tài khoản đã ẩn';
-  if (account.loggedIn != true) return 'Chưa đăng nhập';
+  if (account.loggedIn == null) return account.authStatusMessage;
+  if (account.loggedIn == false) return 'Chưa đăng nhập';
   if (account.busy) return 'Tài khoản đang đăng xuất hoặc bận';
   if (accountBlocked(account, DateTime.now())) {
     return account.limit?.resetsAt == null
@@ -66,9 +67,13 @@ class ClaudeAccountPicker extends StatelessWidget {
             ),
           )
         else if (accounts.hasError)
-          const Padding(
+          Padding(
             padding: EdgeInsets.all(16),
-            child: Text('Không tải được tài khoản Claude. Hãy thử lại.'),
+            child: Text(
+              accounts.error is BridgeAccountLoadException
+                  ? (accounts.error as BridgeAccountLoadException).message
+                  : 'Không tải được tài khoản Claude. Hãy thử lại.',
+            ),
           )
         else ...[
           if (rows.isEmpty)

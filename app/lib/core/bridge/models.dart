@@ -67,8 +67,10 @@ class BridgeBackendInfo {
   BridgeBackendInfo.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
       installed = json['installed'] as bool,
+      discoveryPending = json['discoveryPending'] == true,
       version = json['version'] as String?,
       loggedIn = json['loggedIn'] as bool?,
+      authReason = json['authReason'] as String?,
       binary = json['binary'] as String?,
       accounts = json['accounts'] == null
           ? const []
@@ -79,8 +81,10 @@ class BridgeBackendInfo {
 
   final String id;
   final bool installed;
+  final bool discoveryPending;
   final String? version;
   final bool? loggedIn;
+  final String? authReason;
   final String? binary;
   final List<BridgeAccount> accounts;
   // Absence preserves the app's legacy Claude defaults; an empty map disables all.
@@ -93,6 +97,7 @@ class BridgeAccount {
       label = json['label'] as String,
       configDir = json['configDir'] as String,
       loggedIn = json['loggedIn'] as bool?,
+      authReason = json['authReason'] as String?,
       email = json['email'] as String?,
       plan = json['plan'] as String?,
       createdBy = json['createdBy'] as String? ?? 'auto',
@@ -112,6 +117,13 @@ class BridgeAccount {
   final String label;
   final String configDir;
   final bool? loggedIn;
+  final String? authReason;
+  String get authStatusMessage => switch (authReason) {
+    'checking' =>
+      'Chưa xác minh đăng nhập: CLI đang phản hồi chậm. Hãy kiểm tra lại.',
+    'probe_failed' => 'Không xác minh được đăng nhập từ CLI. Hãy kiểm tra lại.',
+    _ => 'Chưa xác minh trạng thái đăng nhập. Hãy kiểm tra lại.',
+  };
   final String? email;
   final String? plan;
   final String createdBy;
@@ -141,6 +153,24 @@ class BridgeAccountLimit {
   final String? scope;
   final bool warning;
   final DateTime? resetsAt;
+}
+
+class BridgeAccountLoadException implements Exception {
+  const BridgeAccountLoadException(this.stage, {this.code});
+  final String stage;
+  final String? code;
+
+  String get message => switch (stage) {
+    'bridge' =>
+      'Chưa chuẩn bị được kết nối bridge để tải tài khoản Claude. Hãy thử lại.',
+    _ =>
+      code == 'unauthorized'
+          ? 'Bridge từ chối xác thực khi tải tài khoản Claude. Hãy thử lại kết nối bridge.'
+          : 'Không tải được tài khoản Claude từ bridge. Hãy thử lại.',
+  };
+
+  @override
+  String toString() => message;
 }
 
 class BridgeInfo {

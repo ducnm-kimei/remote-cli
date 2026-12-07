@@ -66,7 +66,7 @@ final bridgeTransportProvider =
         return null;
       }
       return connection;
-    });
+    }, retry: (count, error) => null);
 
 final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   ref,
@@ -103,6 +103,14 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   if (connection == null || !ref.mounted) return null;
   var info = connection.info;
   final polling = ref.read(bridgeInfoPollingProvider);
+  if (info.backends.any((backend) => backend.discoveryPending)) {
+    try {
+      info = await connection.client.info();
+    } catch (_) {
+      // Keep metadata already received through this healthy shared transport.
+    }
+    if (!ref.mounted) return null;
+  }
   // The daemon caches discovery for 30 seconds. Newly installed CLIs can be
   // absent from its first response; refresh without restarting the daemon.
   final discovery = Stopwatch()..start();
@@ -125,6 +133,14 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
     }
   }
   if (!ref.mounted) return null;
+  if (info.backends.any((backend) => backend.discoveryPending)) {
+    // Publish ready adapters immediately. Refresh pending capability discovery
+    // without replacing the transport or blocking Claude on another CLI.
+    final timer = Timer(polling.interval, () {
+      if (ref.mounted) ref.invalidateSelf();
+    });
+    ref.onDispose(timer.cancel);
+  }
   final clients = <AgentBackendId, BridgeSessionClient>{};
   for (final id in [
     if (config.$2) AgentBackendId.claude,
@@ -134,6 +150,9 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
         .where((item) => item.id == id.name && item.installed)
         .firstOrNull;
     if (backendInfo == null) continue;
+    if (id == AgentBackendId.antigravity && backendInfo.discoveryPending) {
+      continue;
+    }
     final client = BridgeSessionClient(connection.client, id, backendInfo);
     client.confirmActiveSend = (sessionId) async {
       if (!ref.mounted) return false;
