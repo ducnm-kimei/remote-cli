@@ -4,13 +4,13 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/agent_backend_id.dart';
-import '../../core/agents/cli_auth_controller.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/bridge/bridge_session_client.dart';
-import '../../core/bridge/models.dart';
+import '../../core/bridge/rc_bridge_client.dart';
 import '../../router.dart';
 import 'lanes_controller.dart';
+import 'bridge_connection_provider.dart';
 import 'session_preferences.dart';
 
 final recentClaudeAccountProvider =
@@ -28,15 +28,25 @@ final claudeAccountsProvider = Provider.family<List<BridgeAccount>, String>((
   ref,
   serverId,
 ) {
+  final checked = ref.watch(claudeAccountInfoProvider(serverId));
+  final current = checked.asData?.value;
+  if (current != null) {
+    return current.where((a) => !a.hidden && a.loggedIn == true).toList();
+  }
+  if (checked.hasError) return const [];
   final client = ref.watch(laneClientProvider(serverId));
-  return (client is MultiAgentClient
+  final cached =
+      (client is MultiAgentClient
               ? client.backends[AgentBackendId.claude]
               : client is BridgeSessionClient &&
                     client.backend == AgentBackendId.claude
               ? client
               : null)
           ?.accounts ??
-      const [];
+      const <BridgeAccount>[];
+  return cached
+      .where((account) => !account.hidden && account.loggedIn == true)
+      .toList();
 });
 
 final claudeHasMoreProvider = Provider.family<bool, String>((ref, serverId) {
@@ -134,18 +144,23 @@ Future<bool> confirmExternalSessionSend(
   return result == true;
 }
 
+final claudeAccountApiProvider = FutureProvider.family<RcBridgeClient?, String>(
+  (ref, serverId) async {
+    final connection = ref.watch(
+      connectionManagerProvider.select((states) => states[serverId]),
+    );
+    if (connection?.enabledBackends.contains(AgentBackendId.claude) != true ||
+        connection?.status != ConnectionStatus.ready) {
+      return null;
+    }
+    return (await ref.watch(bridgeTransportProvider(serverId).future))?.client;
+  },
+  retry: (count, error) => null,
+);
+
 final claudeAccountInfoProvider =
     FutureProvider.family<List<BridgeAccount>, String>((ref, serverId) async {
-      final connection = ref.watch(
-        connectionManagerProvider.select((states) => states[serverId]),
-      );
-      final ssh = ref.read(connectionManagerProvider.notifier).sshFor(serverId);
-      final binary = connection?.backends[AgentBackendId.claude]?.binary;
-      if (ssh == null ||
-          binary == null ||
-          connection?.enabledBackends.contains(AgentBackendId.claude) != true ||
-          connection?.status != ConnectionStatus.ready) {
-        return const [];
-      }
-      return ref.read(cliLoginServiceProvider)(ssh).accounts(binary);
+      final client = await ref.watch(claudeAccountApiProvider(serverId).future);
+      if (client == null) return const [];
+      return client.accounts(includeHidden: true, refresh: true);
     }, retry: (count, error) => null);
