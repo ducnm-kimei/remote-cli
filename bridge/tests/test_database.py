@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 import unittest
+from unittest import mock
 
 import test_bridge as helpers
 
@@ -49,6 +50,15 @@ class LockedConnection:
         self.check()
         return self.connection.commit()
 
+    def __enter__(self):
+        self.check()
+        self.connection.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        self.check()
+        return self.connection.__exit__(*args)
+
     def close(self):
         self.check()
         return self.connection.close()
@@ -62,6 +72,8 @@ class DatabaseTest(unittest.TestCase):
         helpers.BridgeTest.setUp(self)
         with self.bridge.lock:
             self.bridge.db = LockedConnection(self.bridge.db, self.bridge.lock)
+            for files in self.bridge.file_accounts.values():
+                files.db = self.bridge.db
         self.session = self.bridge.create({"backend": "antigravity", "directory": str(self.work)})
 
     def message(self, mid):
@@ -123,6 +135,7 @@ class DatabaseTest(unittest.TestCase):
             reader.close()
 
     def test_late_workers_cannot_access_the_closed_connection(self):
+        self.bridge.completion_watch[self.session["id"]] = None
         self.bridge.close()
         sid = self.session["id"]
         for action in (
@@ -130,7 +143,30 @@ class DatabaseTest(unittest.TestCase):
                 lambda: self.bridge.agy.link(sid, "native-fixture"),
                 lambda: self.bridge.agy.conversation(sid),
                 lambda: self.bridge.agy.managed(sid),
-                lambda: self.bridge.messages(sid, 100, None)):
+                lambda: self.bridge.messages(sid, 100, None),
+                lambda: self.bridge.auto_archive({}),
+                self.bridge.poll_completed_sessions,
+                lambda: self.bridge._process_signals({}, set(), {}, {}, {})):
             with self.assertRaises(rc.ApiError) as failure:
                 action()
+            self.assertEqual(failure.exception.code, "bridge_closed")
+
+    def test_scan_resuming_after_close_rejects_before_touching_sqlite(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def probe():
+            entered.set()
+            if not release.wait(timeout=15):
+                raise AssertionError("The scan probe was not released")
+            return {}
+
+        with mock.patch.object(rc, "process_snapshot", side_effect=probe), ThreadPoolExecutor(max_workers=1) as pool:
+            scan = pool.submit(self.bridge.refresh_snapshot, force=True)
+            try:
+                self.assertTrue(entered.wait(timeout=15))
+                self.bridge.close()
+            finally:
+                release.set()
+            with self.assertRaises(rc.ApiError) as failure:
+                scan.result(timeout=15)
             self.assertEqual(failure.exception.code, "bridge_closed")

@@ -12,6 +12,7 @@ import uuid
 from unittest import mock
 
 from test_bridge import ROOT, rc
+from test_database import LockedConnection
 
 
 class CleanupTest(unittest.TestCase):
@@ -45,6 +46,10 @@ class CleanupTest(unittest.TestCase):
     def open(self):
         self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
                                 alias_output="", binary=False, agy_binary=False)
+        with self.bridge.lock:
+            self.bridge.db = LockedConnection(self.bridge.db, self.bridge.lock)
+            for files in self.bridge.file_accounts.values():
+                files.db = self.bridge.db
         self.aid = self.bridge.default_account
         self.scoped = self.aid + ":" + self.sid
 
