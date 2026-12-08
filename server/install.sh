@@ -171,15 +171,18 @@ stop_fallback() {
 }
 
 # Prepare all rc changes before modifying any service or file.
+alias_marker="$HOME/.local/state/remote-cli/aliases-off"
 rc_paths=()
 rc_contents=()
 for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
   [[ -f "$rc" ]] || continue
   clean_content=$(strip_alias "$rc")
   block="# >>> remote-cli >>>"$'\n'"alias oc='opencode attach $base_url'"
-  # Keep the rcc aliases that share this block.
-  rcc_lines=$(grep '  # rcc$' "$rc" || true)
-  if [[ -n "$rcc_lines" ]]; then block+=$'\n'"$rcc_lines"; fi
+  # Keep the rcc aliases that share this block; setup adds them only after rcc exists.
+  if [[ ! -e "$alias_marker" ]]; then
+    rcc_lines=$(grep '  # rcc$' "$rc" || true)
+    if [[ -n "$rcc_lines" ]]; then block+=$'\n'"$rcc_lines"; fi
+  fi
   block+=$'\n'"# <<< remote-cli <<<"
   if [[ -n "$clean_content" ]]; then block="$clean_content"$'\n\n'"$block"; fi
   rc_paths+=("$rc")

@@ -232,10 +232,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       }
       if (text.trim().isEmpty) return;
       final mode = _sendNow ? TerminalQueueMode.now : TerminalQueueMode.idle;
-      if (mode == TerminalQueueMode.now &&
-          !await confirmSendNowInQueue(context)) {
-        return;
-      }
       if (!mounted) return;
       _text.clear();
       ref.read(chatPreferencesProvider(_key).notifier).draft('');

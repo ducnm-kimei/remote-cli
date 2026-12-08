@@ -967,7 +967,7 @@ analyze sạch; Dart **985 test qua, 2 skip**, Python **127 test, 3 skip**.
 rcc claude                 # như `claude`, app gửi tin được
 rcc opencode               # = opencode attach vào server chung
 rcc agy                    # chạy được, nhưng app chưa gõ vào (xem dưới)
-alias claude='rcc claude'  # tuỳ chọn; rcc không tự sửa dotfile
+alias claude='rcc claude'  # cài đặt tự thêm; tắt bằng alias-off
 ```
 
 Lệnh không tương tác (`-p`, subcommand, stdin không phải tty) chạy thẳng CLI.
@@ -995,6 +995,6 @@ Giao diện hàng đợi trong app: task 088.
 ### Cài, cập nhật, gỡ `rcc` (task 087)
 
 - Khi kết nối bridge, app tải `rcc` lên `~/.local/share/remote-cli/rcc/rcc.py` (chỉ khi nội dung khác, thay nguyên tử) và tạo lệnh `~/.local/bin/rcc`. File `rcc` không do remote-cli tạo được giữ nguyên. Lỗi ở bước này không làm hỏng kết nối.
-- `rcc --setup status|install|alias-on|alias-off` in JSON. Alias chỉ đổi khi người dùng đồng ý (`RccInstaller.setAliases`).
-- Alias nằm trong khối `# >>> remote-cli >>>`, mỗi dòng có đuôi `# rcc`. Ubuntu: `.bashrc`, `.zshrc`; macOS: `.zshrc`, `.bash_profile`. Tên người dùng đã tự định nghĩa trong các file đó được bỏ qua (alias nằm ở file `source` khác thì không phát hiện được).
-- `server/uninstall.sh` gỡ lệnh, file, alias và socket.
+- `rcc --setup status|install|alias-on|alias-off` in JSON. `install` bật alias sẵn (như `alias-on`); `alias-off` lưu dấu từ chối để lần cài/kết nối sau không bật lại, `alias-on` xoá dấu. Lỗi đọc/ghi file cấu hình shell chỉ trả `error` để app hiển thị, không làm hỏng kết nối.
+- Alias nằm trong khối `# >>> remote-cli >>>`, mỗi dòng có đuôi `# rcc`. Ubuntu: `.bashrc`, `.zshrc`; macOS: `.zshrc`, `.bash_profile`. Tên người dùng đã tự định nghĩa trong các file đó được bỏ qua (alias nằm ở file `source` khác thì không phát hiện được). Alias chỉ có hiệu lực với terminal mở sau đó.
+- `server/uninstall.sh` gỡ lệnh, file, alias, dấu từ chối và socket.
