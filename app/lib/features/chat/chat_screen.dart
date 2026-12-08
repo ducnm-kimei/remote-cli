@@ -747,9 +747,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           busy: state.busy,
           settings: handoffData?.settings ?? const HandoffSettings(),
         );
-    void openLane(String id) => context.go(
-      '/servers/${Uri.encodeComponent(widget.serverId)}/lanes/${Uri.encodeComponent(id)}',
-    );
     final serverConnection = ref.watch(
       connectionManagerProvider.select(
         (connections) =>
@@ -1064,18 +1061,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     children: [
                       if (widget.lane.backend != AgentBackendId.opencode)
                         BridgeKeychainWarning(serverId: widget.serverId),
-                      if (outgoing != null && outgoing.newId.isNotEmpty)
-                        LaneLinkBanner(
-                          link: outgoing,
-                          outgoing: true,
-                          onOpen: () => openLane(outgoing.newId),
-                        ),
-                      if (incoming != null)
-                        LaneLinkBanner(
-                          link: incoming,
-                          outgoing: false,
-                          onOpen: () => openLane(incoming.oldId),
-                        ),
                       if (transferring) const HandoffProgress(),
                       HandoffAccountIdentity(chatKey: _key),
                       HandoffChatPanel(chatKey: _key),

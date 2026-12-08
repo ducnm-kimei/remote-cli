@@ -12,6 +12,7 @@ import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/storage/session_policy_store.dart';
+import '../handoff/handoff_repository.dart';
 import '../lanes/lane_state.dart';
 import '../lanes/lanes_controller.dart';
 import 'chat_controller.dart';
@@ -236,6 +237,8 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   bool _disconnected = false;
   bool _awaitingSnapshot = false;
   bool _storageLoaded = false;
+  bool _inherited = false;
+  ProviderSubscription<SessionPermissionPolicy>? _ancestor;
   bool _badgeRefreshQueued = false;
   Object? _interrupt;
   Set<String>? _stopRequests;
@@ -266,6 +269,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     ref.onDispose(() {
       client.close();
       foreground.close();
+      _ancestor?.close();
     });
     _restoring = _restore();
     return const SessionAutomationState();
@@ -281,10 +285,13 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
           .read(sessionPolicyStoreProvider)
           .read(sessionPolicyKey(key));
       if (!ref.mounted) return;
+      _inherited = saved.inherited;
+      final inherited = _inherited ? await _inheritPolicy() : null;
+      if (!ref.mounted) return;
       _storageLoaded = true;
       state = state.copyWith(
         loaded: true,
-        policy: saved.policy,
+        policy: inherited ?? saved.policy,
         attempts: saved.attempts,
       );
       _process();
@@ -304,6 +311,53 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     }
   }
 
+  /// Follows the parent session, or the session this one continues, until the
+  /// user picks a mode here. Returns null when there is none to follow.
+  Future<SessionPermissionPolicy?> _inheritPolicy() async {
+    try {
+      Map<String, String> parents = const {};
+      Map<String, Lane> lanes = const {};
+      if (ref.read(laneClientProvider(key.serverId)) != null) {
+        final snapshot = ref.read(lanesControllerProvider(key.serverId));
+        parents = snapshot.sessionParents;
+        lanes = snapshot.lanes;
+      }
+      final links = await ref.read(handoffRepositoryProvider.future);
+      if (!ref.mounted) return null;
+      String? parentOf(String id) =>
+          parents[id] ??
+          lanes[id]?.parentSessionId ??
+          links.incoming(key.serverId, id)?.oldId;
+      final parent = parentOf(key.sessionId);
+      // A cycle would leave two sessions waiting for each other.
+      final seen = {key.sessionId};
+      for (String? id = parent; id != null; id = parentOf(id)) {
+        if (!seen.add(id)) return null;
+      }
+      if (parent == null) return null;
+      final provider = sessionAutomationProvider((
+        serverId: key.serverId,
+        sessionId: parent,
+      ));
+      final source = ref.read(provider.notifier);
+      await source.restored;
+      if (!ref.mounted) return null;
+      _ancestor?.close();
+      _ancestor = ref.container.listen(
+        provider.select((value) => value.policy),
+        (_, next) {
+          if (!ref.mounted || !_inherited) return;
+          state = state.copyWith(policy: next);
+          _process();
+        },
+      );
+      return source.currentPolicy;
+    } catch (_) {
+      // Unknown lineage never grants automatic access.
+      return null;
+    }
+  }
+
   Future<void> setAutoAccess(bool value) => _setPolicy(autoAccess: value);
   Future<void> setAutoMerge(bool value) => _setPolicy(autoMerge: value);
 
@@ -313,6 +367,8 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     if (!_storageLoaded) return;
     if (!ref.mounted || state.saving) return;
     final before = state.policy;
+    final wasInherited = _inherited;
+    _inherited = false;
     state = state.copyWith(
       saving: true,
       policy: SessionPermissionPolicy(
@@ -327,6 +383,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       state = state.copyWith(saving: false);
       _process();
     } catch (_) {
+      _inherited = wasInherited;
       if (ref.mounted) {
         state = state.copyWith(
           saving: false,
@@ -343,6 +400,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     final record = SessionPolicyRecord(
       policy: state.policy,
       attempts: state.attempts,
+      inherited: _inherited,
     );
     final write = _writes.then(
       (_) => store.write(sessionPolicyKey(key), record),

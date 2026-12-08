@@ -107,11 +107,8 @@ extension AccountHandoffActions on HandoffController {
           sessionAutomationProvider(sourceKey).notifier,
         );
         await automation.restored;
-        final policy =
-            (await ref
-                    .read(sessionPolicyStoreProvider)
-                    .read(sessionPolicyKey(sourceKey)))
-                .policy;
+        // Includes a mode the source itself inherited.
+        final policy = automation.currentPolicy;
         final link = await ref
             .read(handoffServiceProvider)
             .transfer(

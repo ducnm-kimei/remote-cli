@@ -279,11 +279,12 @@ class HandoffPacketTest(BridgeCase):
         sid = self.source()
         aid = next(a for a in self.bridge.accounts if a != self.bridge.default_account)
         packet = self.packet(sid, account=aid)
-        body = {"backend": "claude", "account": aid, "directory": str(self.repo), "handoffPacketId": packet["packetId"], "autoAccess": True}
+        body = {"backend": "claude", "account": aid, "directory": str(self.repo), "handoffPacketId": packet["packetId"], "autoAccess": True, "title": "Tên phiên nguồn"}
         code, target = self.request("POST", "/sessions", body)
         self.assertEqual(code, 201)
         self.assertEqual(target["account"], aid)
         self.assertEqual(target["handoffFrom"], sid)
+        self.assertEqual(target["title"], "Tên phiên nguồn")
         self.assertFalse(target["permissions"]["autoAccess"])
         self.assertFalse(self.bridge.session(sid)["archived"])
         self.restart()

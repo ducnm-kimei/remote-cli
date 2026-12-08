@@ -15,7 +15,7 @@ const link = LaneLink(
   oldId: 'old',
   newId: 'new',
   oldTitle: 'Task',
-  newTitle: 'Task (tiếp 1)',
+  newTitle: 'Task',
   directory: '/p',
   messageId: 'm',
   summary: 'summary',
@@ -68,35 +68,6 @@ void main() {
       expect(normal.style?.color, isNot(Colors.red));
     },
   );
-  testWidgets('old and new lane banners navigate in opposite directions', (
-    tester,
-  ) async {
-    var opened = '';
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: Column(
-            children: [
-              LaneLinkBanner(
-                link: link,
-                outgoing: true,
-                onOpen: () => opened = 'new',
-              ),
-              LaneLinkBanner(
-                link: link,
-                outgoing: false,
-                onOpen: () => opened = 'old',
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('Lane này đã chuyển sang › Task (tiếp 1)'));
-    expect(opened, 'new');
-    await tester.tap(find.text('← Tiếp nối từ Task'));
-    expect(opened, 'old');
-  });
   testWidgets('handoff context starts collapsed and expands on tap', (
     tester,
   ) async {
@@ -110,28 +81,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('full handoff text'), findsOneWidget);
   });
-  testWidgets(
-    'successor banner separates pending source archive from successful handoff',
-    (tester) async {
-      var opened = false;
-      final pending = link.copyWith(sourceArchive: SourceArchiveStatus.failed);
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: LaneLinkBanner(
-              link: pending,
-              outgoing: false,
-              onOpen: () => opened = true,
-            ),
-          ),
-        ),
-      );
-      expect(find.text('← Tiếp nối từ Task'), findsOneWidget);
-      expect(find.text(pending.archiveMessage!), findsOneWidget);
-      await tester.tap(find.text('← Tiếp nối từ Task'));
-      expect(opened, true);
-    },
-  );
   testWidgets('transfer shows progress', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(home: Scaffold(body: HandoffProgress())),
