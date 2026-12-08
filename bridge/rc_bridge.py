@@ -3608,8 +3608,10 @@ class CodexRPC:
         self.lock = threading.Lock()
         self.pending, self.updates = {}, queue.Queue()
         self.closed = threading.Event()
-        self.process = subprocess.Popen([binary, "-c", 'approval_policy="untrusted"',
-            "-c", 'approvals_reviewer="user"', "-c", 'sandbox_mode="read-only"', "app-server", "--listen", "stdio://"],
+        # Codex 0.161 rejects the global approval_policy key and exits before answering initialize.
+        # The policy is sent per request (approvalPolicy="untrusted" on thread/start and turn/start).
+        self.process = subprocess.Popen([binary, "-c", 'approvals_reviewer="user"',
+            "-c", 'sandbox_mode="read-only"', "app-server", "--listen", "stdio://"],
             cwd=str(adapter.bridge.state), env=environment, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
             bufsize=1, start_new_session=True)
