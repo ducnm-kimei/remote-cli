@@ -16,6 +16,7 @@ import signal
 import socket
 import struct
 import sys
+import tempfile
 import termios
 import time
 import tty
@@ -356,7 +357,7 @@ def attach_opencode(arguments):
         pass  # The server answered, for example by asking for its password.
     except (OSError, ValueError):
         sys.stderr.write("rcc: không thấy server OpenCode tại %s. Mở app để khởi động server, "
-                         "hoặc chạy `opencode` nếu không cần điều khiển từ app.\n" % url)
+                         "hoặc chạy `command opencode` nếu không cần điều khiển từ app.\n" % url)
         return 1
     directory = os.getcwd()
     if arguments and os.path.isdir(arguments[0]):
@@ -364,7 +365,164 @@ def attach_opencode(arguments):
     os.execvp("opencode", ["opencode", "attach", url, "--dir", directory] + arguments)
 
 
+LAUNCHER_MARK = "# remote-cli rcc launcher"
+# Runs the CLI directly when rcc itself is gone, so an alias never breaks it.
+LAUNCHER = """#!/bin/sh
+%s
+app="$HOME/.local/share/remote-cli/rcc/rcc.py"
+if [ -f "$app" ]; then exec python3 "$app" "$@"; fi
+exec "$@"
+""" % LAUNCHER_MARK
+BLOCK_START, BLOCK_END = "# >>> remote-cli >>>", "# <<< remote-cli <<<"
+ALIAS_MARK = "  # rcc"
+ALIASES = ("claude", "agy", "opencode")
+
+
+def read_text(path):
+    try:
+        with open(path, "rb") as stream:
+            return stream.read().decode("utf-8", "surrogateescape")
+    except FileNotFoundError:
+        return None
+
+
+def write_atomic(path, text, mode):
+    """Replace the file a symlink points to, keeping the link itself."""
+    path = os.path.realpath(path)
+    try:
+        mode = os.stat(path).st_mode & 0o7777
+    except FileNotFoundError:
+        pass
+    descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(text.encode("utf-8", "surrogateescape"))
+            os.fchmod(stream.fileno(), mode)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def split_block(text):
+    """(lines outside the remote-cli block, lines inside it); broken markers are refused."""
+    outside, inside, within = [], [], False
+    for line in text.split("\n"):
+        if line in (BLOCK_START, BLOCK_END):
+            if within == (line == BLOCK_START):
+                raise ValueError("broken_markers")
+            within = line == BLOCK_START
+        else:
+            (inside if within else outside).append(line)
+    if within:
+        raise ValueError("broken_markers")
+    return outside, inside
+
+
+def rc_files(home):
+    names = (".zshrc", ".bash_profile") if sys.platform == "darwin" else (".bashrc", ".zshrc")
+    return [os.path.join(home, name) for name in names]
+
+
+def user_defined(home):
+    """Names the user already aliases or wraps in a function: never overridden."""
+    found = set()
+    for name in (".zshenv", ".zprofile", ".zshrc", ".profile", ".bash_profile", ".bashrc", ".bash_aliases"):
+        text = read_text(os.path.join(home, name))
+        if text is None:
+            continue
+        try:
+            lines = split_block(text)[0]
+        except ValueError:
+            lines = text.split("\n")
+        for line in lines:
+            for command in ALIASES:
+                if re.match(r"\s*(?:alias\s+(?:-\S+\s+)*%s=|function\s+%s\b|%s\s*\(\s*\))" % ((command,) * 3), line):
+                    found.add(command)
+    return found
+
+
+def set_aliases(home, enabled):
+    paths = [path for path in rc_files(home) if os.path.exists(path)]
+    shell = os.path.basename(os.environ.get("SHELL", ""))
+    own = {"zsh": ".zshrc", "bash": ".bash_profile" if sys.platform == "darwin" else ".bashrc"}.get(shell)
+    if enabled and own and os.path.join(home, own) not in paths:
+        # A new .bash_profile would stop bash from reading an existing .profile.
+        if not (own == ".bash_profile" and os.path.exists(os.path.join(home, ".profile"))):
+            paths.append(os.path.join(home, own))
+    wanted = [name for name in ALIASES if name not in user_defined(home)] if enabled else []
+    changes = []
+    for path in paths:  # Check every file before writing any of them.
+        text = read_text(path) or ""
+        outside, inside = split_block(text)
+        block = [line for line in inside if not line.endswith(ALIAS_MARK)]
+        block += ["alias %s='\"$HOME/.local/bin/rcc\" %s'%s" % (name, name, ALIAS_MARK) for name in wanted]
+        if block == inside:
+            continue
+        lines = text.split("\n")
+        if BLOCK_START in lines:
+            start, end = lines.index(BLOCK_START), lines.index(BLOCK_END)
+            lines[start:end + 1] = [BLOCK_START] + block + [BLOCK_END] if block else []
+            result = "\n".join(lines)
+        else:
+            separator = "" if not text else "\n" if text.endswith("\n") else "\n\n"
+            result = text + separator + "\n".join([BLOCK_START] + block + [BLOCK_END]) + "\n"
+        changes.append((path, result))
+    for path, result in changes:
+        write_atomic(path, result, 0o644)
+
+
+def setup_status(home):
+    launcher = os.path.join(home, ".local", "bin", "rcc")
+    ours = LAUNCHER_MARK in (read_text(launcher) or "") if os.path.isfile(launcher) else False
+    taken = user_defined(home)
+    enabled, mentioned = set(), False
+    for path in rc_files(home) + [os.path.join(home, ".profile"), os.path.join(home, ".zprofile")]:
+        try:
+            outside, inside = split_block(read_text(path) or "")
+        except ValueError:
+            continue
+        enabled.update(name for name in ALIASES for line in inside
+                       if line.startswith("alias %s=" % name) and line.endswith(ALIAS_MARK))
+        mentioned = mentioned or any(".local/bin" in line and not line.lstrip().startswith("#") for line in outside)
+    directory = os.path.dirname(launcher)
+    return {"installed": ours, "conflict": os.path.lexists(launcher) and not ours,
+            "inPath": mentioned or directory in os.environ.get("PATH", "").split(os.pathsep),
+            "aliases": {name: "user" if name in taken else "on" if name in enabled else "off" for name in ALIASES}}
+
+
+def setup(action):
+    home = os.path.expanduser("~")
+    launcher = os.path.join(home, ".local", "bin", "rcc")
+    error = None
+    try:
+        if action == "install":
+            if not os.path.lexists(launcher) or os.path.isfile(launcher) and LAUNCHER_MARK in read_text(launcher):
+                os.makedirs(os.path.dirname(launcher), exist_ok=True)
+                if read_text(launcher) != LAUNCHER:
+                    write_atomic(launcher, LAUNCHER, 0o755)
+                os.chmod(launcher, 0o755)
+        elif action in ("alias-on", "alias-off"):
+            if action == "alias-on" and not setup_status(home)["installed"]:
+                error = "not_installed"
+            else:
+                set_aliases(home, action == "alias-on")
+        elif action != "status":
+            return 2
+        result = setup_status(home)
+    except ValueError:
+        result, error = setup_status(home), "broken_markers"
+    except OSError:
+        result, error = {}, "write_failed"
+    if error:
+        result["error"] = error
+    print(json.dumps(result))
+    return 0
+
+
 def main(argv):
+    if len(argv) == 2 and argv[0] == "--setup":
+        return setup(argv[1])
     if not argv or argv[0] not in ("claude", "agy", "opencode"):
         sys.stderr.write("Cách dùng: rcc claude|agy|opencode [tham số của CLI]\n")
         return 2

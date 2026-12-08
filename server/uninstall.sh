@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   printf '%s\n' \
     'Cách dùng: server/uninstall.sh [--dry-run] [--help]' \
-    'Gỡ dịch vụ remote-cli và khối alias oc; giữ lại log và dữ liệu opencode.' \
+    'Gỡ dịch vụ remote-cli, rcc và khối alias; giữ lại log và dữ liệu opencode.' \
     '  --dry-run  In thao tác và nội dung file; không thay đổi máy.'
 }
 
@@ -62,7 +62,7 @@ strip_alias() {
 
 rc_paths=()
 rc_contents=()
-for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
   [[ -f "$rc" ]] || continue
   content=$(strip_alias "$rc")
   if [[ "$content" != "$(< "$rc")" ]]; then
@@ -124,6 +124,19 @@ case "$platform" in
     ;;
   *) printf 'Lỗi: chưa hỗ trợ hệ điều hành %s.\n' "$platform" >&2; exit 1 ;;
 esac
+
+# rcc: only the launcher this project wrote, its own files and leftover sockets.
+launcher="$HOME/.local/bin/rcc"
+if [[ -f "$launcher" ]] && grep -qx '# remote-cli rcc launcher' "$launcher"; then run rm -f "$launcher"; fi
+rcc_dir="$HOME/.local/share/remote-cli/rcc"
+if [[ -d "$rcc_dir" ]]; then run rm -rf "$rcc_dir"; fi
+pty_dir="$HOME/.remotecli/pty"
+if [[ -d "$pty_dir" ]]; then
+  for leftover in "$pty_dir"/*.sock "$pty_dir"/*.json; do
+    if [[ -e "$leftover" ]]; then run rm -f "$leftover"; fi
+  done
+  run rmdir "$pty_dir" || true
+fi
 
 for ((index = 0; index < ${#rc_paths[@]}; index++)); do
   if ((dry_run)); then
