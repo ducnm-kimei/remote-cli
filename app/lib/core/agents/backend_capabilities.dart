@@ -33,8 +33,17 @@ class BackendCapabilities {
     AgentBackendId backend,
     Map<String, dynamic>? values,
   ) {
-    // Setup only until the Codex session/approval adapters are implemented.
-    if (backend == AgentBackendId.codex) return const BackendCapabilities();
+    if (backend == AgentBackendId.codex) {
+      if (values?['protocol'] != 'app-server-v2-0.161.0') {
+        return const BackendCapabilities();
+      }
+      return BackendCapabilities(
+        sessions: values?['sessions'] == true,
+        history: values?['history'] == true,
+        prompt: values?['prompt'] == true,
+        interrupt: values?['interrupt'] == true,
+      );
+    }
     final claude = backend == AgentBackendId.claude;
     bool supported(String key) => values == null ? claude : values[key] == true;
     return BackendCapabilities(

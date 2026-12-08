@@ -4,7 +4,7 @@ import 'package:remote_cli/core/agents/backend_capabilities.dart';
 import 'package:remote_cli/core/bridge/models.dart';
 
 void main() {
-  test('Codex setup disables every session capability even for an unfamiliar bridge advertisement', () {
+  test('Codex requires the verified protocol and keeps unsupported features disabled', () {
     for (final values in <Map<String, dynamic>?>[
       null,
       {},
@@ -35,6 +35,30 @@ void main() {
     }
     expect(backendForSession('codex:fixture-thread'), AgentBackendId.codex);
     expect(AgentBackendId.parse('future-cli'), isNull);
+    final supported = BackendCapabilities.bridge(AgentBackendId.codex, {
+      'protocol': 'app-server-v2-0.161.0',
+      'sessions': true,
+      'history': true,
+      'prompt': true,
+      'interrupt': true,
+      'permissions': true,
+      'models': true,
+      'imageInput': true,
+    });
+    expect([
+      supported.sessions,
+      supported.history,
+      supported.prompt,
+      supported.interrupt,
+    ], everyElement(isTrue));
+    expect([
+      supported.permissions,
+      supported.models,
+      supported.imageInput,
+      supported.rename,
+      supported.delete,
+      supported.handoff,
+    ], everyElement(isFalse));
   });
 
   test(

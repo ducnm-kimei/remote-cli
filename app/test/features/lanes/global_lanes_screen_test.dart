@@ -1403,7 +1403,7 @@ void main() {
               find.byKey(const ValueKey('session-cli-codex')),
             )
             .onPressed,
-        isNull,
+        isNotNull,
       );
       await tester.tap(find.text('vps-prod').last);
       await tester.pumpAndSettle();

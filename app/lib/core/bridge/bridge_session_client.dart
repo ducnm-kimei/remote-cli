@@ -26,12 +26,15 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       serverArchive = info.capabilities?['archive'] == true,
       serverCompletion = info.capabilities?['complete'] == true,
       diskCleanup = info.capabilities?['diskCleanup'] == true,
-      capabilities = BackendCapabilities.bridge(backend, info.capabilities),
+      _capabilities = BackendCapabilities.bridge(backend, info.capabilities),
       super(baseUrl: bridge.baseUrl, timeout: bridge.timeout);
 
   final RcBridgeClient bridge;
   final AgentBackendId backend;
-  final BackendCapabilities capabilities;
+  final BackendCapabilities _capabilities;
+  bool _codexUnsupported = false;
+  BackendCapabilities get capabilities =>
+      _codexUnsupported ? const BackendCapabilities() : _capabilities;
   final List<BridgeAccount> _initialAccounts;
   List<BridgeAccount> get accounts =>
       bridge.accountSnapshot ?? _initialAccounts;
@@ -465,7 +468,8 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     _promptErrors.remove(promptId);
     try {
       var session = _sessions[local(sessionId)];
-      if (backend == AgentBackendId.claude && session?.liveOnTerminal == true) {
+      if (backend == AgentBackendId.codex ||
+          backend == AgentBackendId.claude && session?.liveOnTerminal == true) {
         session = await refreshSession(sessionId);
       }
       void checkTerminalBusy(BridgeSession? session) {
@@ -540,6 +544,14 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         await send();
       }
     } on RcBridgeException catch (error) {
+      if (backend == AgentBackendId.codex &&
+          error.code == 'codex_protocol_unsupported') {
+        _codexUnsupported = true;
+        throw BridgePromptException(
+          error.status ?? 502,
+          'Giao thức Codex chưa được hỗ trợ',
+        );
+      }
       if (const {
         'terminal_busy',
         'session_stopping',
@@ -741,6 +753,10 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           'status': {'type': data['status'], 'state': ?data['state']},
         });
       case 'session.error':
+        if (backend == AgentBackendId.codex &&
+            data['code'] == 'codex_protocol_unsupported') {
+          _codexUnsupported = true;
+        }
         if (data['code'] == 'usage_limit') {
           // Quota has its own destination card and durable handoff notice. Keep
           // the shared status authoritative without a second generic error alert.

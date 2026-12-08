@@ -1,4 +1,4 @@
-# Codex CLI — khảo sát và thiết lập (097)
+# Codex CLI — khảo sát, thiết lập và phiên (097–098)
 
 ## Mốc đã khảo sát
 
@@ -61,10 +61,12 @@ Phiên bản tối thiểu cho thiết lập là **0.161.0 stable**. Chỉ nhậ
 được báo rõ, chặn đăng nhập tự động. Bộ cài ghim 0.161.0 để tái lập mốc đã
 khảo sát. Không tự nâng cấp một Codex đã tồn tại.
 
-Trong 097, **mọi capability phiên của Codex đều false**, kể cả bridge quảng
-cáo true: sessions/history/prompt/interrupt/permissions/models/agents/handoff,
-rename/delete/image input. Onboarding/cài đặt giải thích chỉ hỗ trợ thiết lập;
-bộ chọn CLI cho phiên hiển thị Codex ở trạng thái tắt.
+097 chỉ bật thiết lập. Từ 098, bridge chỉ bật sessions/history/prompt/interrupt/
+stream/resume sau khi binary đúng 0.161.0 stable, SHA-256 của schema v2 sinh
+bởi binary đúng mốc ở trên, và handshake có đủ các trường bắt buộc. App yêu
+cầu capability `protocol=app-server-v2-0.161.0`; bridge cũ/không nhận ra schema
+giữ điều khiển tắt. Permissions/models/agents/handoff/rename/delete/image input
+vẫn tắt cho Codex.
 
 098/099 phải kiểm tra version và schema/handshake của binary đích, có fixture
 cho mỗi protocol được hỗ trợ trước khi bật capability tương ứng. Version đạt
@@ -107,7 +109,7 @@ chạy biết backend mới. Bridge có SSH auth helper Codex (device auth/statu
 từ chối save key/accounts) và discovery tuỳ chọn `/info?includeCodex=1`.
 Không yêu cầu tham số này thì giữ nguyên hai entry bridge Claude/Antigravity
 cho app cũ; query mới bị bridge cũ bỏ qua cũng không ảnh hưởng thiết lập.
-Discovery Codex có worker/deadline/cache riêng, chỉ trả capability false;
+Discovery Codex có worker/deadline/cache riêng;
 không chặn probe hay phiên Claude/Antigravity. Backend phiên lạ vẫn bị từ chối
 trước khi chọn adapter, không rơi vào nhánh “else Antigravity”.
 
@@ -115,3 +117,54 @@ Các test dùng fake SSH/PTY/process và thư mục tạm trong worktree; mã th
 test được sinh lúc chạy, không có mã/tài khoản/credential/transcript thật.
 Chưa smoke cài hoặc đăng nhập trên server/tài khoản thật; không có model turn
 thật trong khảo sát này. Kiểm tra đầy đủ do script điều phối chạy sau task.
+
+## Phiên và chat (098)
+
+- App hỏi discovery với `includeCodex=1`, chọn Codex trong form tạo phiên,
+  dùng cwd đã chọn. Bridge sở hữu một app-server stdio chung, ID HTTP có dạng
+  `cdx:<native-thread-id>`, ID app `codex:cdx:<native-thread-id>`.
+- Danh sách đi hết cursor `thread/list`, gồm nguồn cli/vscode/exec/appServer;
+  metadata câu trả lời từ `thread/turns/list`, chỉ lấy agentMessage cuối của
+  turn completed, bỏ commentary, tool-only, failed/interrupted/inProgress.
+  Thứ tự và cursor HTTP dùng mốc completion + ID ổn định theo 095; không dùng
+  updatedAt/mtime, tool delta hay thời điểm app vừa nhận làm mốc câu trả lời.
+- Lịch sử dùng `thread/read` không includeTurns, `thread/turns/list` và
+  `thread/items/list` có cursor. Overlay SQLite giữ đoạn stream chưa flush và
+  thông báo từ chối quyền. Không tự mở rollout, DB hay auth storage của Codex.
+- Gửi mới tiếp tục đúng threadId, `excludeTurns:true`, rồi `turn/start` với
+  clientUserMessageId của outbox. Receipt/idempotency lưu trước khi gửi để
+  retry/restart không chạy trùng prompt. App không suy ra hoàn tất từ
+  item/completed: chỉ turn/completed mới ghi turnComplete/completion.
+- `turn/interrupt` đợi đúng turn/completed interrupted trước khi cho gửi lại;
+  timeout giữ trạng thái chặn. Khởi động lại bridge khôi phục lịch sử/receipt/
+  completion qua API native và SQLite; không tự gửi lại lượt cũ.
+  Sau lượt đã xác nhận kết thúc, `thread/unsubscribe` nhả thread và lease;
+  lượt tiếp theo resume lại đúng ID, không giữ writer của phiên terminal idle.
+- Terminal giữ native ID (kể cả TUI idle) luôn chỉ xem, không có nút tiếp quản.
+  Kiểm tra process ngay trước resume và start; Codex writer không xác định ID
+  chặn mọi gửi Codex, probe process lỗi cũng chặn. Lease flock trong state giữ
+  một writer bridge cho mỗi thread qua nhiều bridge process. Chỉ đóng terminal
+  rồi mới tiếp tục trên app; bridge không kill tiến trình terminal.
+- Dùng approvalPolicy untrusted, approvalsReviewer user, sandbox read-only, networkAccess false và
+  kiểm tra policy hiệu lực ở start/resume. Command/file approval trả decline;
+  permissions approval trả permissions rỗng, scope turn. Hiện thông báo từ
+  chối trong chat; không có pending approval hay tự duyệt. Request lạ trả lỗi,
+  ngắt transport và tắt điều khiển Codex. Frame/enum điều khiển không nhận ra
+  cũng tắt Codex với thông báo “Giao thức Codex chưa được hỗ trợ”.
+
+Fixture `bridge/tests/fake_codex.py` chỉ ghi state/audit tổng hợp trong thư mục
+tạm của worktree. `test_codex_sessions.py` kiểm tra native pagination, lịch sử,
+delta/tool, completion, interrupt/resume, restart, idempotency, terminal idle/
+process không xác định, lease, schema/handshake sai, request lạ và sandbox sai.
+Test Flutter kiểm tra capability gate, adapter, thứ tự response, picker/list,
+terminal chỉ xem và discovery dùng chung tunnel. Chưa smoke model/terminal thật;
+không đọc credential/transcript thật. Bản mới hơn chỉ được bật sau khi khảo sát
+schema và thêm fixture tương ứng. Process TUI không công bố thread ID làm chặn
+bảo thủ mọi phiên Codex; không suy đoán thread theo cwd hoặc thời gian.
+
+Kiểm tra trong worktree 098: `flutter analyze` không có issue; 81 test Flutter
+trong các file capability/adapter/response metadata/discovery/picker/list/chat
+terminal đều pass; golden chọn CLI đã cập nhật theo mô tả sandbox mới. Nhóm
+Codex sessions/setup có 29 test fake pass; 20 test hồi quy response order và
+terminal takeover pass. `git diff --check` sạch. Không chạy `scripts/verify.sh`
+theo yêu cầu giao việc; gate toàn bộ do script điều phối thực hiện.
