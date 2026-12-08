@@ -14,20 +14,25 @@ class BackendCapabilities {
     this.delete = false,
     this.imageInput = false,
     this.imageInputReason,
+    this.compact = false,
+    this.compactReason,
   });
 
-  const BackendCapabilities.opencode({this.imageInput = true})
-    : sessions = true,
-      history = true,
-      prompt = true,
-      interrupt = true,
-      permissions = true,
-      models = true,
-      agents = true,
-      handoff = true,
-      rename = true,
-      delete = true,
-      imageInputReason = null;
+  const BackendCapabilities.opencode({
+    this.imageInput = true,
+    this.compact = true,
+    this.compactReason,
+  }) : sessions = true,
+       history = true,
+       prompt = true,
+       interrupt = true,
+       permissions = true,
+       models = true,
+       agents = true,
+       handoff = true,
+       rename = true,
+       delete = true,
+       imageInputReason = null;
 
   factory BackendCapabilities.bridge(
     AgentBackendId backend,
@@ -42,6 +47,10 @@ class BackendCapabilities {
         history: values?['history'] == true,
         prompt: values?['prompt'] == true,
         interrupt: values?['interrupt'] == true,
+        compact: values?['compact'] == true,
+        compactReason: values?['compact'] == true
+            ? null
+            : 'Chưa xác minh được nén context qua giao thức Codex trên server.',
       );
     }
     final claude = backend == AgentBackendId.claude;
@@ -63,6 +72,10 @@ class BackendCapabilities {
       imageInputReason: values?['imageInputReason'] is String
           ? values!['imageInputReason'] as String
           : null,
+      compact: values?['compact'] == true,
+      compactReason: values?['compact'] == true
+          ? null
+          : values?['compactReason'] as String? ?? 'Bridge chưa xác minh CLI hỗ trợ nén context. Hãy cập nhật bridge/CLI.',
     );
   }
 
@@ -70,6 +83,8 @@ class BackendCapabilities {
   final bool agents, handoff, rename, delete;
   final bool imageInput;
   final String? imageInputReason;
+  final bool compact;
+  final String? compactReason;
 }
 
 AgentBackendId backendForSession(String id) {

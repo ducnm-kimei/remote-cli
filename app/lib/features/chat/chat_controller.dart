@@ -19,6 +19,8 @@ import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/opencode_v2_client.dart';
 import '../../core/opencode/request_failure.dart';
 import '../lanes/lanes_controller.dart';
+import '../handoff/handoff_controller.dart';
+import '../handoff/handoff_repository.dart';
 import '../progress/progress_state.dart';
 import 'chat_reducer.dart';
 import 'chat_state.dart';
@@ -313,7 +315,7 @@ class ChatController extends Notifier<ChatState> {
       error: _outboxError,
       clearError: _outboxError == null,
     );
-    state = state.copyWith(replying: {}, stopping: false);
+    state = state.copyWith(replying: {}, stopping: false, compacting: false);
     if (client is BridgeSessionClient) {
       final failure = client.authFailure(key.sessionId);
       if (failure != null) {
@@ -1218,6 +1220,7 @@ class ChatController extends Notifier<ChatState> {
     List<ChatImageAttachment> attachments = const [],
     void Function()? onPersisted,
   }) {
+    if (state.compacting) return Future.value(false);
     if (state.terminalBusy) {
       state = state.copyWith(error: terminalBusyMessage);
       return Future.value(false);
@@ -1307,6 +1310,55 @@ class ChatController extends Notifier<ChatState> {
 
   Future<void> discardFailed(String id) =>
       ref.read(outboxControllerProvider(key.serverId).notifier).discard(id);
+
+  Future<void> compact() async {
+    final client = _requireClient();
+    final handoff = ref.read(
+      handoffControllerProvider(key.serverId),
+    )[key.sessionId];
+    final data = ref.read(handoffRepositoryProvider).asData?.value;
+    if (state.busy ||
+        state.requests.isNotEmpty ||
+        state.compacting ||
+        state.liveOnTerminal ||
+        state.liveKind != null ||
+        state.resumeBlocked ||
+        _sends.isNotEmpty ||
+        handoff?.transferring == true ||
+        data?.outgoing(key.serverId, key.sessionId, includePending: true) !=
+            null) {
+      throw StateError('Phiên đang bận; hãy chờ trước khi nén context.');
+    }
+    final preferences = ref.read(chatPreferencesProvider(key));
+    final model =
+        preferences.model ?? state.lastModel ?? state.options.defaultModel;
+    final generation = _generation;
+    state = state.copyWith(compacting: true);
+    try {
+      await client.compactSession(
+        key.sessionId,
+        directory: _directory,
+        model: model,
+      );
+    } finally {
+      if (_current(generation)) {
+        final refreshing = _refreshing;
+        if (refreshing != null) await refreshing.done;
+        if (_current(generation)) {
+          try {
+            await refresh(silent: true);
+          } finally {
+            if (_current(generation)) state = state.copyWith(compacting: false);
+          }
+        }
+      }
+    }
+    if (_current(generation)) {
+      await ref
+          .read(handoffControllerProvider(key.serverId).notifier)
+          .inspect(key.sessionId, selectedModel: model);
+    }
+  }
 
   Future<void> stop() async {
     if (state.stopping) return;

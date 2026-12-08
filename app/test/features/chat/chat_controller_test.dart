@@ -80,6 +80,46 @@ void main() {
     await flush();
   }
 
+  test('compaction requires a tap and blocks duplicate actions and sends while pending', () async {
+    await start();
+    expect(client.compactions, 0);
+    client.compactionGate = Completer<void>();
+    final operation = controller().compact();
+    expect(state().compacting, isTrue);
+    await expectLater(controller().compact(), throwsStateError);
+    expect(await controller().send('next'), isFalse);
+    expect(client.compactions, 1);
+    client.compactionGate!.complete();
+    await operation;
+    expect(state().compacting, isFalse);
+    expect(client.prompts, isEmpty);
+  });
+
+  test('compaction refuses running sessions and pending permissions', () async {
+    await start();
+    lanes.emitEvent(
+      chatEvent('session.status', {
+        'status': {'type': 'busy'},
+      }),
+    );
+    await expectLater(controller().compact(), throwsStateError);
+    lanes.emitEvent(
+      chatEvent('session.status', {
+        'status': {'type': 'idle'},
+      }),
+    );
+    lanes.emitEvent(
+      chatEvent('permission.asked', {
+        'id': 'per_1',
+        'permission': 'bash',
+        'patterns': ['pwd'],
+      }),
+    );
+    expect(state().requests, hasLength(1));
+    await expectLater(controller().compact(), throwsStateError);
+    expect(client.compactions, 0);
+  });
+
   test('loads directory-scoped history, pending requests and config; reconnect refreshes', () async {
     client.history = [textMessage('msg_a', 'old')];
     client.permissionList = [

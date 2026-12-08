@@ -43,6 +43,7 @@ import 'chat_controller.dart';
 import 'chat_image_picker.dart';
 import 'agent_timeline.dart';
 import 'chat_controls.dart';
+import 'context_budget_warning.dart';
 import 'chat_state.dart';
 import 'message_view.dart';
 import 'model_picker.dart';
@@ -759,6 +760,36 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         preferences.model ?? state.lastModel ?? state.options.defaultModel;
     final agent =
         preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
+    final contextActionBlocked =
+        state.busy ||
+        state.compacting ||
+        !state.canReply ||
+        state.requests.isNotEmpty ||
+        state.resumeBlocked ||
+        state.liveOnTerminal ||
+        state.liveKind != null ||
+        transferring ||
+        outgoing != null;
+    void handoffNow() {
+      if (widget.lane.backend != AgentBackendId.opencode) {
+        unawaited(showAccountHandoff(context, _key));
+        return;
+      }
+      unawaited(
+        _perform(() async {
+          await ref
+              .read(handoffControllerProvider(widget.serverId).notifier)
+              .transfer(
+                widget.lane.id,
+                model: model,
+                agent: agent,
+                manual: true,
+              );
+        }),
+      );
+    }
+
+    void compactNow() => unawaited(_perform(() => _controller.compact()));
     final serverName =
         ref
             .watch(serverRepositoryProvider)
@@ -955,13 +986,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           onPressed: () => _chooseAgent(state, agent),
                         ),
                       ),
-                    if (capabilities.handoff &&
-                        (widget.lane.backend == AgentBackendId.opencode ||
-                            lastUsage(state.messages) != null))
+                    if (capabilities.compact ||
+                        capabilities.handoff &&
+                            (widget.lane.backend == AgentBackendId.opencode ||
+                                lastUsage(state.messages) != null))
                       Flexible(
                         flex: 2,
                         child: ChatContextControl(
                           decision: decision,
+                          usageKnown:
+                              widget.lane.backend == AgentBackendId.opencode ||
+                              lastUsage(state.messages) != null,
                           budget: handoffData?.settings.budget ?? 150000,
                           onTap: () => showCupertinoDialog<void>(
                             context: context,
@@ -969,53 +1004,40 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               title: const Text('Context của lane'),
                               content: Text(
                                 '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
-                                '${widget.lane.backend == AgentBackendId.opencode ? 'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo.' : 'Chọn tài khoản/CLI đích để bàn giao khi phiên rảnh.'} Không ngắt agent đang chạy.',
+                                '${widget.lane.backend == AgentBackendId.opencode ? 'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo.' : 'Chọn tài khoản/CLI đích để bàn giao khi phiên rảnh.'} Không ngắt agent đang chạy.'
+                                '${capabilities.compact ? '\nNén context trong phiên hiện tại khi bạn bấm Nén.' : '\n${capabilities.compactReason ?? 'CLI chưa hỗ trợ nén context.'}'}',
                               ),
                               actions: [
                                 CupertinoDialogAction(
                                   onPressed: () => Navigator.pop(dialogContext),
                                   child: const Text('Đóng'),
                                 ),
-                                CupertinoDialogAction(
-                                  onPressed:
-                                      state.busy ||
-                                          transferring ||
-                                          outgoing != null ||
-                                          !state.connected
-                                      ? null
-                                      : () {
-                                          Navigator.pop(dialogContext);
-                                          if (widget.lane.backend !=
-                                              AgentBackendId.opencode) {
-                                            unawaited(
-                                              showAccountHandoff(context, _key),
-                                            );
-                                            return;
-                                          }
-                                          unawaited(
-                                            _perform(() async {
-                                              await ref
-                                                  .read(
-                                                    handoffControllerProvider(
-                                                      widget.serverId,
-                                                    ).notifier,
-                                                  )
-                                                  .transfer(
-                                                    widget.lane.id,
-                                                    model: model,
-                                                    agent: agent,
-                                                    manual: true,
-                                                  );
-                                            }),
-                                          );
-                                        },
-                                  child: Text(
-                                    widget.lane.backend ==
-                                            AgentBackendId.opencode
-                                        ? 'Tóm tắt & chuyển lane ngay'
-                                        : 'Chuyển tài khoản/CLI…',
+                                if (capabilities.compact)
+                                  CupertinoDialogAction(
+                                    key: const ValueKey('compact-context'),
+                                    onPressed: contextActionBlocked
+                                        ? null
+                                        : () {
+                                            Navigator.pop(dialogContext);
+                                            compactNow();
+                                          },
+                                    child: const Text('Nén'),
                                   ),
-                                ),
+                                if (capabilities.handoff)
+                                  CupertinoDialogAction(
+                                    onPressed: contextActionBlocked
+                                        ? null
+                                        : () {
+                                            Navigator.pop(dialogContext);
+                                            handoffNow();
+                                          },
+                                    child: Text(
+                                      widget.lane.backend ==
+                                              AgentBackendId.opencode
+                                          ? 'Tóm tắt & chuyển lane ngay'
+                                          : 'Chuyển tài khoản/CLI…',
+                                    ),
+                                  ),
                               ],
                             ),
                           ),
@@ -1047,6 +1069,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       if (transferring) const HandoffProgress(),
                       HandoffAccountIdentity(chatKey: _key),
                       HandoffChatPanel(chatKey: _key),
+                      ContextBudgetWarning(
+                        decision: decision,
+                        capabilities: capabilities,
+                        blocked: contextActionBlocked,
+                        compacting: state.compacting,
+                        onCompact: compactNow,
+                        onHandoff: handoffNow,
+                      ),
                       if (handoff?.error case final error?)
                         Padding(
                           padding: const EdgeInsets.all(8),

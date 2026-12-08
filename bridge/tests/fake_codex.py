@@ -104,6 +104,25 @@ for line in sys.stdin:
         items.reverse()
         offset = int(params.get("cursor") or 0)
         reply(rid, data=items[offset:offset + 2], nextCursor=str(offset + 2) if len(items) > offset + 2 else None)
+    elif method == "thread/compact/start":
+        native = params["threadId"]
+        thread = threads[native]
+        turn = {"id": str(uuid.uuid4()), "status": "inProgress", "startedAt": int(time.time()), "items": []}
+        thread["turns"].append(turn)
+        active[native] = turn
+        save()
+        reply(rid)
+        notify("turn/started", threadId=native, turn=dict(turn))
+        item = {"type": "contextCompaction", "id": "compact-" + turn["id"]}
+        turn["items"].append(item)
+        notify("item/started", threadId=native, turnId=turn["id"], item=item)
+        if mode != "compact-no-boundary":
+            notify("item/completed", threadId=native, turnId=turn["id"], item=item)
+        if mode == "compact-hold":
+            continue
+        turn.update(status="failed" if mode == "compact-error" else "completed", completedAt=int(time.time()))
+        save()
+        notify("turn/completed", threadId=native, turn=turn)
     elif method == "turn/start":
         native = params["threadId"]
         thread = threads[native]

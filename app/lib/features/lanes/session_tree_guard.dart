@@ -778,6 +778,17 @@ mixin _GuardedRequests on OpencodeClient {
     attachments: attachments,
   );
   @override
+  bool get supportsContextCompaction => delegate.supportsContextCompaction;
+  @override
+  String? get contextCompactionUnavailableReason =>
+      delegate.contextCompactionUnavailableReason;
+  @override
+  Future<void> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) => delegate.compactSession(sessionId, directory: directory, model: model);
+  @override
   Future<void> abort(String sessionId, {required String directory}) =>
       delegate.abort(sessionId, directory: directory);
   @override

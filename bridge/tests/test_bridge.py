@@ -181,6 +181,10 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(body["error"]["code"], "unauthorized")
         status, body = self.request("GET", "/info")
         self.assertEqual(status, 200)
+        def discovered():
+            value = self.request("GET", "/info")[1]
+            return value if value["backends"][0]["capabilities"].get("compact") else None
+        body = wait_for(discovered, description="native headless compact command discovery")
         self.assertEqual(body["backends"][0]["version"], "2.1.337")
         self.assertTrue(body["backends"][0]["loggedIn"])
         image_input = body["backends"][0]["capabilities"].pop("imageInput")
@@ -189,7 +193,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(body["backends"][0]["capabilities"], {
             "sessions": True, "prompt": True, "interrupt": True, "models": True,
             "stream": True, "resume": True, "permissions": True, "history": True, "permissionMode": "interactive",
-            "archive": True, "complete": True, "diskCleanup": True})
+            "archive": True, "complete": True, "diskCleanup": True, "compact": True})
         self.assertEqual(self.request("GET", "/missing")[0], 404)
         self.assertEqual(self.request("POST", "/sessions", {"backend": "other"})[0], 400)
         self.assertEqual(self.request("POST", "/sessions", {"backend": "claude", "directory": "relative"})[0], 400)

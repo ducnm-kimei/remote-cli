@@ -1327,7 +1327,7 @@ def auth_message(backend):
 CODEX_MIN_VERSION = "0.161.0"
 CODEX_CAPABILITIES = {key: False for key in (
     "sessions", "history", "prompt", "interrupt", "permissions", "models", "agents",
-    "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup")}
+    "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup", "compact")}
 CODEX_PROTOCOL = "app-server-v2-0.161.0"
 CODEX_SCHEMA_SHA256 = "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6"
 
@@ -3121,6 +3121,8 @@ class AntigravityAdapter:
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                              "stream": False, "resume": False, "permissions": False,
                              "history": True, "permissionMode": "configured-rules", "imageInput": False,
+                             "compact": False,
+                             "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json.",
                              "imageInputReason": "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."}
 
     def record_initialize(self, initialized):
@@ -3764,7 +3766,7 @@ class CodexAdapter:
             self.connect()
             profile.update(setupOnly=False, compatibility=CODEX_PROTOCOL, controlReason=None,
                 capabilities=dict(CODEX_CAPABILITIES, **{key: True for key in
-                    ("sessions", "history", "prompt", "interrupt", "stream", "resume")},
+                    ("sessions", "history", "prompt", "interrupt", "stream", "resume", "compact")},
                     protocol=CODEX_PROTOCOL, permissionMode="deny"))
         except ApiError:
             profile.update(compatibility="unsupported_protocol", controlReason=codex_protocol_error().message)
@@ -4144,6 +4146,7 @@ class CodexTurn:
         self.turn_done.set()
         self.items, self.turn_id = {}, None
         self.started = now()
+        self.compacting, self.compaction_confirmed = False, False
 
     def emit(self, method, data):
         self.bridge.bus.emit(method, self.sid, data, "codex")
@@ -4169,6 +4172,15 @@ class CodexTurn:
                 self.bridge.store_message(self.sid, user)
 
     def consume(self, method, params):
+        if self.compacting and method == "turn/started" and self.turn_id is None:
+            turn = params.get("turn", {})
+            if not isinstance(turn.get("id"), str) or turn.get("status") != "inProgress":
+                raise codex_protocol_error()
+            self.turn_id = turn["id"]
+        if (self.compacting and method == "thread/compacted" and self.turn_id is not None and
+                params.get("turnId") == self.turn_id):
+            self.compaction_confirmed = True
+            return
         if method == "denied":
             mid = "denied:" + str(params.get("itemId", uuid.uuid4()))
             message = {"id": mid, "role": "system", "createdAt": now(), "parts": [{"id": mid + ":text",
@@ -4180,6 +4192,8 @@ class CodexTurn:
             return
         if method in ("item/started", "item/completed"):
             item = params["item"]
+            if self.compacting and method == "item/completed" and item.get("type") == "contextCompaction":
+                self.compaction_confirmed = True
             if item["type"] == "userMessage":
                 return
             message = self.adapter.message(item, {"status": "inProgress", "items": []}, self.started)
@@ -4238,6 +4252,13 @@ class CodexTurn:
         self.stopping = False
         self.last_used = time.monotonic()
         self.emit("session.status", {"status": self.status, "state": self.state})
+        if self.compacting:
+            if status == "completed" and self.compaction_confirmed:
+                self.emit("session.compacted", {"method": "thread/compact/start"})
+            else:
+                self.emit("session.error", {"code": "compaction_unconfirmed",
+                    "message": "Codex chưa xác nhận nén context thành công."})
+            self.compacting = False
         if protocol_failed:
             self.emit("session.error", {"code": "codex_protocol_unsupported", "message": codex_protocol_error().message})
 
@@ -5691,6 +5712,35 @@ class Bridge:
                 result["version"] = match.group()
         return result
 
+    def claude_compaction_profile(self):
+        # Independent discovery keeps a slow command probe off the version/auth
+        # deadline. Control initialization sends no user prompt and runs no model.
+        binary = self.binary or (find_claude() if not self.claude_disabled else None)
+        result = {"compact": False}
+        if not binary:
+            return result
+        try:
+            probe = subprocess.run([binary, "-p", "--input-format", "stream-json",
+                "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+                "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'],
+                cwd=str(self.state), env=self.credentials.environment("claude"),
+                input=encode({"type": "control_request", "request_id": "rc-compact-probe",
+                              "request": {"subtype": "initialize"}}) + "\n",
+                capture_output=True, text=True, timeout=8)
+            if probe.returncode:
+                return result
+            for line in probe.stdout.splitlines():
+                row = json.loads(line)
+                response = row.get("response", {}) if isinstance(row, dict) else {}
+                if (row.get("type") == "control_response" and response.get("subtype") == "success" and
+                        response.get("request_id") == "rc-compact-probe"):
+                    commands = response.get("response", {}).get("commands", [])
+                    result["compact"] = any(isinstance(command, dict) and command.get("name") == "compact"
+                                            for command in commands)
+        except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
+            pass  # Unknown/older CLI stays disabled; never try a prompt as a probe.
+        return result
+
     def info(self, check_auth=True, include_codex=False):
         deadline = time.monotonic() + 1 if check_auth else 0
         with self.lock:
@@ -5698,6 +5748,7 @@ class Bridge:
             refresh = self.info_cache is None
         profile_signature = self.credentials.signature("claude")
         self.account_probes.start("profile", profile_signature, self.claude_profile)
+        self.account_probes.start("compaction", profile_signature, self.claude_compaction_profile)
         agy_signature = self.credentials.signature("antigravity")
         self.backend_probes.start("profile", None, lambda: self.agy.info(check_auth=False),
                                   refresh=self.agy.profile_at is None, force=self.agy.profile_at is None)
@@ -5710,9 +5761,11 @@ class Bridge:
                 lambda: self.codex.info(check_auth), refresh=True)
         accounts = self.claude_account_info(check_auth, refresh, deadline)
         discovery = self.account_probes.read("profile", profile_signature, deadline)
+        compaction = self.account_probes.read("compaction", profile_signature) or {}
         agy_discovery = self.backend_probes.read("profile", None, deadline)
         profile, agy_profile = discovery or {}, agy_discovery or {}
         discovery_pending = discovery is None or self.account_probes.pending("profile", profile_signature)
+        discovery_pending = discovery_pending or self.account_probes.pending("compaction", profile_signature)
         agy_pending = agy_discovery is None or self.backend_probes.pending("profile", None)
         agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
         codex = self.codex_probes.read(check_auth, self.codex_binary, deadline) if include_codex else None
@@ -5726,7 +5779,10 @@ class Bridge:
                        "capabilities": {"sessions": True, "prompt": True, "interrupt": True, "models": True,
                                         "stream": True, "resume": True, "permissions": True,
                                         "history": True, "permissionMode": "interactive",
+                                        "compact": compaction.get("compact") is True,
                                         "imageInput": bool(self.binary) and CLAUDE_IMAGE_INPUT}}
+            if not backend["capabilities"]["compact"]:
+                backend["capabilities"]["compactReason"] = "Claude Code chưa xác nhận /compact trong chế độ stream-json trên server này."
             if not backend["capabilities"]["imageInput"]:
                 backend["capabilities"]["imageInputReason"] = "Claude Code chưa được xác nhận đọc ảnh trên server này."
             if self.binary:
@@ -7018,7 +7074,53 @@ class Bridge:
             if not closing.wait(max(0, deadline - time.monotonic())):
                 raise ApiError(503, "session_stopping", "Chưa xác nhận được lượt đã dừng; tin nhắn được giữ để thử lại.")
 
-    def _prompt(self, session, body, pid, text, model, images):
+    def compact(self, sid):
+        sid = self.session_id(sid)
+        self.inspect_session(sid, force=True)
+        with self.lock:
+            backend = self.session(sid)["backend"]
+        if backend == "antigravity":
+            raise ApiError(501, "compaction_unsupported", self.agy.capabilities["compactReason"])
+        if backend == "claude" and not self.claude_compaction_profile().get("compact"):
+            raise ApiError(501, "compaction_unsupported", "Claude Code chưa xác nhận /compact trong chế độ stream-json.")
+        if backend not in ("claude", "codex"):
+            raise ApiError(501, "compaction_unsupported", "CLI chưa hỗ trợ nén context qua bridge.")
+        self.inspect_session(sid, force=True)
+        with self.lock:
+            session = self.session(sid)
+            runtime = self.runtimes.get(sid)
+            if (session.get("status") in ("busy", "active") or session.get("state") in ("running", "waiting") or
+                    session.get("liveOnTerminal") or session.get("liveKind") or
+                    sid in self.completion_closures or session.get("needsRecovery") or session.get("recoveryContext") or
+                    runtime and (runtime.status == "busy" or runtime.stopping) or
+                    any(value["request"]["sessionId"] == sid for value in self.pending.values())):
+                raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ phản hồi; chưa thể nén context.")
+            if backend == "codex":
+                with self.codex.checked():
+                    self.codex.load(session)
+                    value = self.codex.session(sid)
+                    self.codex.require_write(value)
+                    if value["status"] in ("busy", "active"):
+                        raise ApiError(409, "session_busy", "Phiên Codex đang bận; chưa thể nén context.")
+                    runtime = CodexTurn(self.codex, session)
+                    runtime.compacting = True
+                    runtime.status, runtime.state = "busy", "running"
+                    runtime.turn_done.clear()
+                    self.runtimes[sid] = runtime
+                    runtime.emit("session.status", {"status": "busy", "state": "running"})
+                    try:
+                        self.codex.call("thread/compact/start", {"threadId": session["nativeId"]})
+                    except ApiError:
+                        runtime.finish("failed")
+                        raise
+            else:
+                if self.recovery_tools(session):
+                    raise ApiError(409, "session_busy", "Phiên cần khôi phục lượt công cụ trước khi nén context.")
+                pid = "compact:" + str(uuid.uuid4())
+                self._prompt(session, {}, pid, "/compact", None, (), compaction=True)
+            return {"accepted": True}
+
+    def _prompt(self, session, body, pid, text, model, images, compaction=False):
         # The caller holds the bridge lock and owns all image snapshots until
         # stdin has flushed; images never enter a runtime, worker, SSE or SQLite.
         sid, backend = session["id"], session["backend"]
@@ -7071,6 +7173,8 @@ class Bridge:
                 raise ApiError(401, "auth_required", auth_message("antigravity"))
         requested_model = model or session.get("model")
         orphaned = self.recovery_tools(session) if backend == "claude" else set()
+        if compaction and (orphaned or session.get("recoveryContext")):
+            raise ApiError(409, "session_recovery_required", "Phiên cần hoàn tất khôi phục trước khi nén context.")
         if runtime and (runtime.process is None or runtime.process.poll() is not None or
                         runtime.model != requested_model or not getattr(runtime, "reusable", True) or
                         getattr(runtime, "auth_signature", None) !=
@@ -7131,6 +7235,8 @@ class Bridge:
         self.bus.emit("session.updated", sid, session, backend)
         # The outbox keeps this unconfirmed until the turn has passed auth.
         runtime.pending_user = user
+        if backend == "claude":
+            runtime.compacting, runtime.compaction_confirmed = compaction, False
         runtime.begin()
         try:
             context = session.pop("recoveryContext", None)
@@ -7420,6 +7526,7 @@ def claude_tool_pairing_error(row):
 
 class ClaudeProcess:
     backend = "claude"
+    compacting = compaction_confirmed = False
 
     def __init__(self, bridge, session, model, resume):
         self.bridge, self.sid, self.model = bridge, session["id"], model
@@ -7430,6 +7537,7 @@ class ClaudeProcess:
         self.interrupted, self.stopping = False, False
         self.current, self.blocks, self.tools = None, {}, {}
         self.completed = set()
+        self.compacting, self.compaction_confirmed = False, False
         self.turn_done = threading.Event()
         self.turn_done.set()
         config = {"mcpServers": {"rcbridge": {"command": sys.executable,
@@ -7539,6 +7647,11 @@ class ClaudeProcess:
             return
         if self.status != "busy":
             return
+        if (self.compacting and kind == "system" and row.get("subtype") == "compact_boundary" and
+                row.get("session_id", self.native_id) == self.native_id and
+                row.get("compact_metadata", {}).get("trigger") == "manual"):
+            self.compaction_confirmed = True
+            return
         if error_frame:
             self.fail("claude_error", "Claude Code không hoàn thành lượt chạy.")
             return
@@ -7646,13 +7759,21 @@ class ClaudeProcess:
                     part["resultKnown"] = False
                     self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
                     self.bridge.store_message(self.sid, message)
-            self.complete_message(self.current, interrupted, turn_complete=not interrupted and not unfinished and
+            self.complete_message(self.current, interrupted, turn_complete=not self.compacting and not interrupted and not unfinished and
                                   final_visible_text(self.current))
         self.status, self.last_used = "idle", time.monotonic()
         state = "stopped" if interrupted or unfinished else "finished" if self.current and any(
             part.get("type") == "text" and part.get("text") for part in self.current["parts"]) else "idle"
         self.bridge.save_turn_state(self.sid, state)
         self.successful_completion = state == "finished"
+        if self.compacting:
+            self.successful_completion = False
+            if self.compaction_confirmed and not interrupted:
+                self.emit("session.compacted", {"method": "/compact"})
+            elif not interrupted:
+                self.emit("session.error", {"code": "compaction_unconfirmed",
+                    "message": "Claude Code chưa xác nhận nén context thành công."})
+            self.compacting = False
         self.turn_done.set()
         self.emit("session.status", {"status": "idle", "state": state})
 
@@ -8313,6 +8434,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.delete_disk(self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "prompt":
                     self.respond(202, bridge.prompt(path[1], self.body()))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "compact":
+                    self.body()
+                    self.respond(202, bridge.compact(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
                     self.respond(200, bridge.schedule_resume(path[1], self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "handoff-packet":
