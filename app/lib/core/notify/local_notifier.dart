@@ -233,9 +233,12 @@ class LocalNotifier
   Future<void> _show(NotificationIntent intent) async {
     if (!supported) return;
     final backend = intent.target.backend;
-    final logo = (await rootBundle.load(backend.asset)).buffer.asUint8List();
+    final asset = backend.asset;
+    final logo = asset == null
+        ? null
+        : (await rootBundle.load(asset)).buffer.asUint8List();
     File? logoFile;
-    if (Platform.isIOS) {
+    if (Platform.isIOS && logo != null) {
       logoFile = _logoFiles[backend];
       if (logoFile == null || !await logoFile.exists()) {
         final directory = await Directory.systemTemp.createTemp('rc-cli-logo-');
@@ -293,7 +296,7 @@ class LocalNotifier
           enableVibration: !intent.silent,
           onlyAlertOnce: intent.silent,
           groupKey: intent.target.threadIdentifier,
-          largeIcon: ByteArrayAndroidBitmap(logo),
+          largeIcon: logo == null ? null : ByteArrayAndroidBitmap(logo),
           styleInformation: BigTextStyleInformation(intent.body),
           actions: [
             for (final action in intent.actions)

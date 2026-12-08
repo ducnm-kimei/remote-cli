@@ -4,6 +4,39 @@ import 'package:remote_cli/core/agents/backend_capabilities.dart';
 import 'package:remote_cli/core/bridge/models.dart';
 
 void main() {
+  test('Codex setup disables every session capability even for an unfamiliar bridge advertisement', () {
+    for (final values in <Map<String, dynamic>?>[
+      null,
+      {},
+      {
+        'sessions': true,
+        'history': true,
+        'prompt': true,
+        'interrupt': true,
+        'permissions': true,
+        'models': true,
+        'imageInput': true,
+      },
+    ]) {
+      final caps = BackendCapabilities.bridge(AgentBackendId.codex, values);
+      expect([
+        caps.sessions,
+        caps.history,
+        caps.prompt,
+        caps.interrupt,
+        caps.permissions,
+        caps.models,
+        caps.agents,
+        caps.handoff,
+        caps.rename,
+        caps.delete,
+        caps.imageInput,
+      ], everyElement(isFalse));
+    }
+    expect(backendForSession('codex:fixture-thread'), AgentBackendId.codex);
+    expect(AgentBackendId.parse('future-cli'), isNull);
+  });
+
   test(
     'info keeps distinct capabilities and unknown login for each backend',
     () {

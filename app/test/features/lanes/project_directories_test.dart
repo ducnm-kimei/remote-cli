@@ -208,7 +208,11 @@ void main() {
       final controller = fixture.container.read(
         lanesControllerProvider('server').notifier,
       );
-      for (final backend in AgentBackendId.values) {
+      for (final backend in [
+        AgentBackendId.opencode,
+        AgentBackendId.claude,
+        AgentBackendId.antigravity,
+      ]) {
         for (final directory in [
           '$_root/.worktrees/task',
           '$_root/.claude/worktrees/task',

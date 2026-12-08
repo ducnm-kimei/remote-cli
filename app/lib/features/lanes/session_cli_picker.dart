@@ -4,6 +4,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/agent_backend.dart';
+import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
 import '../../core/agents/cli_logo.dart';
@@ -219,6 +220,9 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
               Builder(
                 builder: (context) {
                   final backend = connection.backends[id];
+                  final setupOnly =
+                      id == AgentBackendId.codex &&
+                      !BackendCapabilities.bridge(id, null).sessions;
                   final login = auth[id];
                   final isReady = ready.contains(id);
                   final adding = _preparing == id;
@@ -259,7 +263,9 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
                       login?.phase == CliLoginPhase.loggedIn &&
                       !bridge.isLoading &&
                       !isReady;
-                  final status = !connected
+                  final status = setupOnly
+                      ? 'Chưa hỗ trợ phiên Codex. Cài và đăng nhập trong cài đặt CLI.'
+                      : !connected
                       ? [
                           'Cần kết nối server',
                           ?connection.error?.message,
@@ -301,7 +307,8 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
                       vertical: 12,
                     ),
                     onPressed:
-                        !widget.enabled ||
+                        setupOnly ||
+                            !widget.enabled ||
                             _preparing != null ||
                             (connection.isBusy &&
                                 connection.cliSetup !=
@@ -350,7 +357,7 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
                             CupertinoIcons.check_mark,
                             color: IosColors.accent,
                           )
-                        else if (!isReady)
+                        else if (!isReady && !setupOnly)
                           Text(action),
                       ],
                     ),

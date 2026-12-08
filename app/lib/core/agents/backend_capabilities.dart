@@ -33,6 +33,8 @@ class BackendCapabilities {
     AgentBackendId backend,
     Map<String, dynamic>? values,
   ) {
+    // Setup only until the Codex session/approval adapters are implemented.
+    if (backend == AgentBackendId.codex) return const BackendCapabilities();
     final claude = backend == AgentBackendId.claude;
     bool supported(String key) => values == null ? claude : values[key] == true;
     return BackendCapabilities(
