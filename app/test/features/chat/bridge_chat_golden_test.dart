@@ -210,7 +210,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.runAsync(
         () => precacheImage(
-          AssetImage(AgentBackendId.claude.asset),
+          AssetImage(AgentBackendId.claude.asset!),
           tester.element(find.byType(ChatScreen)),
         ),
       );

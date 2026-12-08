@@ -1246,6 +1246,11 @@ class BackendCredentials:
 
     def environment(self, backend, base=None):
         environment = dict(os.environ if base is None else base)
+        if backend == "codex":
+            # ChatGPT only. No remote-cli key file, token inspection or API key login.
+            for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+                environment.pop(key, None)
+            return environment
         value = self.read(backend)
         if value:
             environment.pop(self.VARIABLES[backend], None)
@@ -1261,10 +1266,16 @@ class BackendCredentials:
     def command(self, backend, binary, login=False):
         if backend == "claude":
             return [binary, "auth", "login"] if login else [binary, "auth", "status", "--json"]
-        return [binary]
+        if backend == "antigravity":
+            return [binary]
+        if backend == "codex":
+            return [binary, "login", "--device-auth" if login else "status"]
+        raise ValueError("Backend không được hỗ trợ.")
 
     def status(self, backend, binary, base=None):
         environment = self.environment(backend, base)
+        if backend == "codex":
+            return codex_login_status(binary, environment)
         if self.read(backend).get("method") == "apiKey":
             # Configured is not a billable provider/API validation request.
             return {"loggedIn": True, "method": "apiKey"}
@@ -1308,7 +1319,63 @@ def oauth_required(text):
 
 
 def auth_message(backend):
-    return ("Claude Code" if backend == "claude" else "Antigravity") + " trên server chưa đăng nhập"
+    return {"claude": "Claude Code", "antigravity": "Antigravity", "codex": "Codex"}.get(
+        backend, "CLI") + " trên server chưa đăng nhập"
+
+
+CODEX_MIN_VERSION = "0.161.0"
+CODEX_CAPABILITIES = {key: False for key in (
+    "sessions", "history", "prompt", "interrupt", "permissions", "models", "agents",
+    "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup")}
+
+
+def codex_login_status(binary, environment):
+    """0.161.0 reports on stderr. Never expose its raw output (API key prefixes included)."""
+    try:
+        result = subprocess.run([binary, "login", "status"], env=environment,
+                                capture_output=True, text=True, timeout=20)
+        output = (result.stdout + "\n" + result.stderr).strip()
+        if result.returncode == 0 and output == "Logged in using ChatGPT":
+            return {"loggedIn": True, "method": "chatgpt"}
+        if result.returncode == 1 and output == "Not logged in":
+            return {"loggedIn": False}
+        if result.returncode == 0 and (re.fullmatch(r"Logged in using an API key(?: - [^\r\n]+)?", output)
+                or output in ("Logged in using access token", "Logged in using personal access token",
+                              "Logged in using workload identity")):
+            return {"loggedIn": False, "authReason": "chatgpt_required"}
+        return {"loggedIn": None, "authReason": "unsupported_status"}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"loggedIn": None, "authReason": "probe_failed"}
+
+
+def codex_profile(binary=None, check_auth=True, environment=None):
+    binary = None if binary is False else binary or find_codex()
+    info = {"id": "codex", "installed": binary is not None, "minimumVersion": CODEX_MIN_VERSION,
+            "capabilities": dict(CODEX_CAPABILITIES), "setupOnly": True,
+            "controlReason": "Hiện hỗ trợ cài đặt và đăng nhập; chưa hỗ trợ phiên Codex."}
+    if not binary:
+        return info
+    info["binary"] = binary
+    environment = BackendCredentials().environment("codex", environment)
+    try:
+        result = subprocess.run([binary, "--version"], env=environment,
+                                capture_output=True, text=True, timeout=8)
+        match = re.fullmatch(r"codex-cli (\d+\.\d+\.\d+)", result.stdout.strip())
+        if result.returncode != 0 or not match:
+            info["controlReason"] = "Không nhận ra phiên bản Codex. Đã tắt điều khiển và đăng nhập tự động."
+            info["compatibility"] = "unknown_version"
+            return info
+        info["version"] = match[1]
+        if tuple(map(int, match[1].split("."))) < tuple(map(int, CODEX_MIN_VERSION.split("."))):
+            info["controlReason"] = "Codex cần phiên bản " + CODEX_MIN_VERSION + " trở lên. Hãy cập nhật CLI trên server."
+            info["compatibility"] = "too_old"
+            return info
+        info["compatibility"] = "setup_only"
+        if check_auth:
+            info.update(codex_login_status(binary, environment))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        info.update(compatibility="probe_failed", controlReason="Không xác minh được phiên bản Codex.")
+    return info
 
 
 def read_auth_output(stream, backend, reject, diagnostic=None):
@@ -1412,6 +1479,8 @@ def agy_login_status(binary, environment):
 def auth_cli(args):
     """SSH-only helper: status is a boolean; secrets travel exclusively via stdin."""
     try:
+        if args.auth_backend == "codex" and args.auth_action not in ("status", "login"):
+            raise ValueError("Codex only supports ChatGPT device login")
         config = getattr(args, "auth_config_dir", None)
         if config and (args.auth_backend != "claude" or not os.path.isabs(config)):
             raise ValueError("Invalid account directory")
@@ -1425,8 +1494,10 @@ def auth_cli(args):
             credentials.save(args.auth_backend, sys.stdin.read(8194).strip())
             print('{"ok":true}')
             return 0
-        binary = args.auth_binary or (find_claude() if args.auth_backend == "claude"
-                                      else shutil.which("agy") or str(Path.home() / ".local/bin/agy"))
+        finders = {"claude": find_claude, "antigravity": find_agy, "codex": find_codex}
+        binary = args.auth_binary or finders[args.auth_backend]()
+        if not binary:
+            raise ValueError("CLI is not installed")
         if args.auth_action == "accounts":
             def probe(account):
                 config = account["configDir"]
@@ -1447,7 +1518,8 @@ def auth_cli(args):
         if args.auth_action == "status":
             print(encode(credentials.status(args.auth_backend, binary, base)))
             return 0
-        credentials.save(args.auth_backend)  # Explicitly switch away from API key.
+        if args.auth_backend != "codex":
+            credentials.save(args.auth_backend)  # Explicitly switch away from API key.
         environment = credentials.environment(args.auth_backend, base)
         environment.update(BROWSER="false", NO_COLOR="1", TERM="xterm-256color")
         os.execvpe(binary, credentials.command(args.auth_backend, binary, login=True), environment)
@@ -2733,6 +2805,10 @@ def find_agy():
     return find_cli("agy", [Path.home() / ".local/bin/agy"])
 
 
+def find_codex():
+    return find_cli("codex", [Path.home() / ".local/bin/codex"])
+
+
 def find_cli(name, locations):
     # SSH non-interactive shells often omit the install directory from PATH.
     candidates = [shutil.which(name)] + [str(path) for path in locations]
@@ -3498,7 +3574,7 @@ class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
                  home=None, alias_output=None, auto_archive_minutes=5, auto_archive_dry_run=False,
-                 clock=None, resume_poll_seconds=0.5):
+                 clock=None, resume_poll_seconds=0.5, codex_binary=None):
         if type(auto_archive_minutes) is not int or auto_archive_minutes < 0:
             raise ValueError("auto_archive_minutes must be a nonnegative integer")
         self.auto_archive_minutes = auto_archive_minutes
@@ -3516,6 +3592,8 @@ class Bridge:
         self.closed = threading.Event()
         self.account_probes = DiscoveryProbes(self.closed, 4)
         self.backend_probes = DiscoveryProbes(self.closed, 1)
+        self.codex_probes = DiscoveryProbes(self.closed, 1)
+        self.codex_binary = codex_binary
         # HTTP, CLI readers and the reaper share this connection. The same RLock
         # guards execute, cursor consumption, commit and close, including callers
         # outside HTTP. SQLite's timeout also bounds contention with other processes.
@@ -4936,7 +5014,7 @@ class Bridge:
                 result["version"] = match.group()
         return result
 
-    def info(self, check_auth=True):
+    def info(self, check_auth=True, include_codex=False):
         deadline = time.monotonic() + 1 if check_auth else 0
         with self.lock:
             self.check_open()
@@ -4949,6 +5027,10 @@ class Bridge:
         if check_auth:
             self.backend_probes.start("auth", agy_signature,
                 lambda: {"loggedIn": self.agy.login_status()}, refresh=True, force=self.agy.auth_at is None)
+        # Opt-in keeps old apps' discovery unchanged and avoids probing an unused CLI.
+        if include_codex:
+            self.codex_probes.start(check_auth, self.codex_binary,
+                lambda: codex_profile(self.codex_binary, check_auth), refresh=True)
         accounts = self.claude_account_info(check_auth, refresh, deadline)
         discovery = self.account_probes.read("profile", profile_signature, deadline)
         agy_discovery = self.backend_probes.read("profile", None, deadline)
@@ -4956,6 +5038,7 @@ class Bridge:
         discovery_pending = discovery is None or self.account_probes.pending("profile", profile_signature)
         agy_pending = agy_discovery is None or self.backend_probes.pending("profile", None)
         agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
+        codex = self.codex_probes.read(check_auth, self.codex_binary, deadline) if include_codex else None
         with self.lock:
             self.check_open()
             self.binary = profile.get("binary", self.binary)
@@ -4996,6 +5079,13 @@ class Bridge:
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(archive=True, complete=True)
+            if include_codex:
+                result["backends"].append(dict(codex if codex and "id" in codex else {
+                    "id": "codex", "installed": bool(self.codex_binary),
+                    "capabilities": dict(CODEX_CAPABILITIES), "setupOnly": True,
+                    "controlReason": "Không xác minh được Codex; điều khiển đang tắt." if codex else
+                                     "Đang xác minh phiên bản Codex; điều khiển đang tắt."},
+                    discoveryPending=codex is None or self.codex_probes.pending(check_auth, self.codex_binary)))
             backend["capabilities"]["diskCleanup"] = True
             if not check_auth:
                 # SSH login flows perform their own background check. Health
@@ -6559,6 +6649,7 @@ class Bridge:
             runtime.stop()
         self.account_probes.close()
         self.backend_probes.close()
+        self.codex_probes.close()
         self.mcp.shutdown()
         self.mcp.server_close()
         self.mcp_thread.join(timeout=3)
@@ -7409,7 +7500,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.events()
                     return
                 if path == ["info"]:
-                    result = bridge.info(check_auth=query.get("auth") != ["false"])
+                    result = bridge.info(check_auth=query.get("auth") != ["false"],
+                                         include_codex=query.get("includeCodex") == ["1"])
                     result = dict(result, backends=[dict(backend, accounts=[row for row in backend["accounts"]
                         if query.get("includeHidden") == ["1"] or not row["hidden"]])
                         if backend["id"] == "claude" else backend for backend in result["backends"]])
@@ -7664,7 +7756,7 @@ def main():
     parser.add_argument("--socket", help=argparse.SUPPRESS)
     parser.add_argument("--session", help=argparse.SUPPRESS)
     parser.add_argument("--auth-action", choices=("status", "save", "login", "accounts"), help=argparse.SUPPRESS)
-    parser.add_argument("--auth-backend", choices=("claude", "antigravity"), help=argparse.SUPPRESS)
+    parser.add_argument("--auth-backend", choices=("claude", "antigravity", "codex"), help=argparse.SUPPRESS)
     parser.add_argument("--auth-binary", help=argparse.SUPPRESS)
     parser.add_argument("--auth-config-dir", help=argparse.SUPPRESS)
     args = parser.parse_args()

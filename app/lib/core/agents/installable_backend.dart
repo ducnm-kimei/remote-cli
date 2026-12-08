@@ -24,10 +24,49 @@ class InstallableBackend implements AgentBackend {
   @override
   bool get supportsControl => false;
 
-  String get binaryName => id == AgentBackendId.claude ? 'claude' : 'agy';
-  String get installScript => id == AgentBackendId.claude
-      ? 'curl -fsSL https://claude.ai/install.sh | bash'
-      : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+  String get binaryName => switch (id) {
+    AgentBackendId.opencode => throw UnsupportedError('Use OpencodeBackend.'),
+    AgentBackendId.claude => 'claude',
+    AgentBackendId.antigravity => 'agy',
+    AgentBackendId.codex => 'codex',
+  };
+  String get installScript => switch (id) {
+    AgentBackendId.opencode => throw UnsupportedError('Use OpencodeBackend.'),
+    AgentBackendId.claude => 'curl -fsSL https://claude.ai/install.sh | bash',
+    AgentBackendId.antigravity =>
+      'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    AgentBackendId.codex =>
+      r'''
+set -eu
+for rc_tool in tar mktemp; do
+  if ! command -v "$rc_tool" >/dev/null 2>&1; then
+    printf 'Thiếu %s để cài Codex. Không cần Node hoặc sudo.\n' "$rc_tool" >&2
+    exit 20
+  fi
+done
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1; then
+  printf 'Cần sha256sum, shasum hoặc openssl để kiểm tra bộ cài Codex.\n' >&2
+  exit 20
+fi
+export CODEX_NON_INTERACTIVE=1 CODEX_RELEASE=0.161.0
+export CODEX_INSTALL_DIR="$HOME/.local/bin"
+printf 'Đang tải bộ cài Codex chính thức của OpenAI (không cần Node/sudo)…\n'
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL --connect-timeout 15 --max-time 60 https://chatgpt.com/codex/install.sh | sh
+elif command -v wget >/dev/null 2>&1; then
+  wget -q -T 60 -O - https://chatgpt.com/codex/install.sh | sh
+else
+  printf 'Cần curl hoặc wget để tải Codex từ OpenAI. Không cần Node hoặc sudo.\n' >&2
+  exit 20
+fi
+''',
+  };
+
+  String get _extraLookupCandidates => switch (id) {
+    AgentBackendId.opencode => throw UnsupportedError('Use OpencodeBackend.'),
+    AgentBackendId.claude => '"\$HOME/.claude/local/claude" ',
+    AgentBackendId.antigravity || AgentBackendId.codex => '',
+  };
 
   String get installCommand => OpencodeBootstrap.loginShellCommand(
     'bash -o pipefail -c ${shellQuote(installScript)}',
@@ -36,7 +75,7 @@ class InstallableBackend implements AgentBackend {
   String get lookupCommand => OpencodeBootstrap.loginShellCommand(
     'rc_binary=\$(command -v $binaryName 2>/dev/null || true); '
     'for rc_candidate in "\$rc_binary" "\$HOME/.local/bin/$binaryName" '
-    '${id == AgentBackendId.claude ? '"\$HOME/.claude/local/claude" ' : ''}'
+    '$_extraLookupCandidates'
     '; do if [ -f "\$rc_candidate" ] && [ -x "\$rc_candidate" ]; then '
     'printf "__RC_BINARY__%s\\n" "\$rc_candidate"; exit 0; fi; done; exit 1',
   );
@@ -59,15 +98,18 @@ class InstallableBackend implements AgentBackend {
     }
     final binary = match.group(1)!;
     final result = await ssh.exec('${shellQuote(binary)} --version');
-    final version = RegExp(r'\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?')
-        .firstMatch(result.stdout)
-        ?.group(0);
+    final version = parseVersion(result);
     return AgentBackendState(
       availability: AgentAvailability.installed,
       binary: binary,
       version: version,
     );
   }
+
+  String? parseVersion(ExecResult result) =>
+      RegExp(r'\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?')
+          .firstMatch(result.stdout)
+          ?.group(0);
 
   @override
   Future<AgentBackendState> install(
@@ -84,7 +126,9 @@ class InstallableBackend implements AgentBackend {
           .timeout(cliInstallTimeout);
       if (result.exitCode != 0) {
         throw AgentInstallFailure(
-          'Cài ${id.label} thất bại. Kiểm tra Internet và thử lại.',
+          id == AgentBackendId.codex && result.exitCode == 20
+              ? 'Server thiếu công cụ để cài Codex. Xem chi tiết; không cần Node hoặc sudo.'
+              : 'Cài ${id.label} thất bại. Kiểm tra Internet và thử lại.',
           '${result.stdout}\n${result.stderr}',
         );
       }

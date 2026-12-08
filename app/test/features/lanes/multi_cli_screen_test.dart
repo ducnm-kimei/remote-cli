@@ -36,7 +36,9 @@ void main() {
     );
     await tester.runAsync(() async {
       for (final id in AgentBackendId.values) {
-        await precacheImage(AssetImage(id.asset), context);
+        if (id.asset case final asset?) {
+          await precacheImage(AssetImage(asset), context);
+        }
       }
     });
     await tester.pumpAndSettle();
@@ -78,6 +80,9 @@ void main() {
                         availability: AgentAvailability.installed,
                         binary: '/remote/bin/agy',
                         version: '1.0.0',
+                      ),
+                      AgentBackendId.codex: AgentBackendState(
+                        availability: AgentAvailability.missing,
                       ),
                     },
                   )
@@ -230,7 +235,7 @@ void main() {
       expect(find.text('Chọn CLI'), findsOneWidget);
       expect(find.text('Chưa cài'), findsOneWidget);
       expect(find.textContaining('1.19.6'), findsOneWidget);
-      expect(find.byType(CliLogo), findsNWidgets(3));
+      expect(find.byType(CliLogo), findsNWidgets(4));
       await loadLogos(tester);
       await tester.tap(find.byKey(const ValueKey('select-cli-claude')));
       await tester.pumpAndSettle();
@@ -307,35 +312,36 @@ void main() {
     },
   );
 
-  testWidgets('new session offers all three CLI with their status', (
-    tester,
-  ) async {
-    final container = await setup(tester);
-    await tester.pumpWidget(
-      UncontrolledProviderScope(
-        container: container,
-        child: const SheetTestApp(
-          home: GlobalLanesScreen(initialServerId: 'one'),
+  testWidgets(
+    'new session offers implemented CLI and disables Codex sessions',
+    (tester) async {
+      final container = await setup(tester);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const SheetTestApp(
+            home: GlobalLanesScreen(initialServerId: 'one'),
+          ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('new-session')));
-    await tester.pumpAndSettle();
-    final sheet = find.byKey(const ValueKey('new-session-capture'));
-    expect(
-      find.descendant(of: sheet, matching: find.byType(CliLogo)),
-      findsNWidgets(3),
-    );
-    expect(
-      find.descendant(of: sheet, matching: find.text('opencode')),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(of: sheet, matching: find.text('Claude Code')),
-      findsOneWidget,
-    );
-  });
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await tester.pumpAndSettle();
+      final sheet = find.byKey(const ValueKey('new-session-capture'));
+      expect(
+        find.descendant(of: sheet, matching: find.byType(CliLogo)),
+        findsNWidgets(4),
+      );
+      expect(
+        find.descendant(of: sheet, matching: find.text('opencode')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: sheet, matching: find.text('Claude Code')),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets('notification banner uses the CLI logo from its payload', (
     tester,

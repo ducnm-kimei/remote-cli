@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../features/servers/server_repository.dart';
 import '../agents/agent_backend.dart';
 import '../agents/cli_operation_log.dart';
+import '../agents/codex_backend.dart';
 import '../agents/installable_backend.dart';
 import '../agents/opencode_backend.dart';
 import '../util/redact.dart';
@@ -138,6 +139,7 @@ final agentBackendsProvider = Provider<Map<AgentBackendId, AgentBackend>>(
     AgentBackendId.antigravity: const InstallableBackend(
       AgentBackendId.antigravity,
     ),
+    AgentBackendId.codex: const CodexBackend(),
   },
 );
 
@@ -405,7 +407,12 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         );
         await attempt.cancellation.bind(attempt.backendAnswer!.future);
         attempt.backendAnswer = null;
-        await _prepareEnabledBackends(serverId, attempt, installOpencode: true);
+        await _prepareEnabledBackends(
+          serverId,
+          attempt,
+          installOpencode: true,
+          installCodex: true,
+        );
         attempt.cliSetup = CliSetupPhase.complete;
       } else {
         await _prepareEnabledBackends(serverId, attempt);
@@ -602,6 +609,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         serverId,
         attempt,
         installOpencode: attempt.opencode == null,
+        installCodex: true,
       );
       attempt.cliSetup = CliSetupPhase.complete;
       if (selected.contains(AgentBackendId.opencode) &&
@@ -643,6 +651,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     String id,
     _ConnectionAttempt attempt, {
     bool installOpencode = false,
+    bool installCodex = false,
   }) async {
     final backends = ref.read(agentBackendsProvider);
     for (final backendId in attempt.enabledBackends) {
@@ -655,6 +664,10 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             ? await attempt.cancellation.bind(backend.detect(attempt.ssh!))
             : cached;
         if (!detected.installed) {
+          if (backendId == AgentBackendId.codex && !installCodex) {
+            attempt.backends[backendId] = detected;
+            continue;
+          }
           attempt.cliSetup = CliSetupPhase.preparing;
           attempt.backends[backendId] = const AgentBackendState(
             availability: AgentAvailability.installing,

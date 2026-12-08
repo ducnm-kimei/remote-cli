@@ -19,7 +19,7 @@ import 'automation_test_support.dart';
 
 void main() {
   const oc = AgentBackendId.opencode;
-  for (final backend in AgentBackendId.values) {
+  for (final backend in automationBackends) {
     test(
       '${backend.name}: Auto merge adds guidance only to subsequent enabled sends',
       () async {
@@ -43,7 +43,7 @@ void main() {
       },
     );
   }
-  for (final backend in AgentBackendId.values) {
+  for (final backend in automationBackends) {
     for (final access in [false, true]) {
       for (final merge in [false, true]) {
         test(
@@ -240,15 +240,15 @@ void main() {
   test('all backends with colliding raw request IDs remain isolated', () async {
     final h = AutomationHarness();
     addTearDown(h.dispose);
-    for (final backend in AgentBackendId.values) {
+    for (final backend in automationBackends) {
       await h.open(backend);
       await h.automation(backend).setAutoAccess(true);
     }
-    for (final backend in AgentBackendId.values) {
+    for (final backend in automationBackends) {
       h.ask(h.request(backend, 'same'));
     }
     await flushAutomation();
-    for (final backend in AgentBackendId.values) {
+    for (final backend in automationBackends) {
       expect(h.replies(backend).single['id'], h.requestId(backend, 'same'));
     }
   });
@@ -343,7 +343,7 @@ void main() {
     () async {
       final h = AutomationHarness();
       addTearDown(h.dispose);
-      for (final backend in AgentBackendId.values) {
+      for (final backend in automationBackends) {
         await h.automation(backend).setAutoAccess(true);
         final request = h.request(backend, 'empty-directory');
         h.automation(backend).observe(request, '');

@@ -11,7 +11,7 @@ import 'automation_test_support.dart';
 
 void main() {
   const oc = AgentBackendId.opencode;
-  for (final backend in AgentBackendId.values) {
+  for (final backend in automationBackends) {
     test(
       '${backend.name}: ten Bash approvals only update transient progress once',
       () async {

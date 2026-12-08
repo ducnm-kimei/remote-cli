@@ -221,6 +221,24 @@ void main() {
     expect(find.byType(CupertinoActionSheet), findsOneWidget);
   }
 
+  Future<void> revealNewSessionControl(
+    WidgetTester tester,
+    Finder control,
+  ) async {
+    await tester.scrollUntilVisible(
+      control,
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byKey(const ValueKey('new-session-scroll')),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.pumpAndSettle();
+    expect(control.hitTestable(), findsOneWidget);
+  }
+
   double contrastRatio(Color foreground, Color background) {
     final foregroundLuminance = foreground.computeLuminance();
     final backgroundLuminance = background.computeLuminance();
@@ -1379,21 +1397,31 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('new-session')));
       await tester.pumpAndSettle();
       expect(find.text('Session mới'), findsOneWidget);
+      expect(
+        tester
+            .widget<CupertinoButton>(
+              find.byKey(const ValueKey('session-cli-codex')),
+            )
+            .onPressed,
+        isNull,
+      );
       await tester.tap(find.text('vps-prod').last);
       await tester.pumpAndSettle();
       expect(find.text('/srv/api'), findsOneWidget);
+      await revealNewSessionControl(tester, find.text('Model'));
       await tester.tap(find.text('Model'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('gpt-6.1-sol').last);
       await tester.pumpAndSettle();
+      await revealNewSessionControl(tester, find.text('Agent'));
       await tester.tap(find.text('Agent'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('plan'));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(
+      await revealNewSessionControl(
+        tester,
         find.byKey(const ValueKey('first-session-message')),
       );
-      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('first-session-message')));
       await tester.enterText(
         find.byKey(const ValueKey('first-session-message')),
@@ -1441,6 +1469,10 @@ void main() {
       vps.failPrompt = true;
       await tester.tap(find.byKey(const ValueKey('new-session')));
       await tester.pumpAndSettle();
+      await revealNewSessionControl(
+        tester,
+        find.byKey(const ValueKey('first-session-message')),
+      );
       await tester.enterText(
         find.byKey(const ValueKey('first-session-message')),
         'Câu hỏi cần thử lại',
@@ -1483,6 +1515,10 @@ void main() {
       vps.promptGate = Completer<void>();
       await tester.tap(find.byKey(const ValueKey('new-session')));
       await tester.pumpAndSettle();
+      await revealNewSessionControl(
+        tester,
+        find.byKey(const ValueKey('first-session-message')),
+      );
       await tester.enterText(
         find.byKey(const ValueKey('first-session-message')),
         'Tiếp tục khi rời chat',

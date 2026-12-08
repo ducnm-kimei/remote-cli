@@ -32,6 +32,7 @@ class _Tunnel implements PortForwarder {
 
 class _InstallSsh extends FakeSshConnection {
   bool claudeInstalled = false;
+  bool codexInstalled = false;
   bool failInstall = false;
   final commands = <String>[];
   final timeouts = <Duration>[];
@@ -49,13 +50,23 @@ class _InstallSsh extends FakeSshConnection {
     if (command.startsWith('test -f')) return execOutput('');
     if (command.endsWith('--version')) {
       return execOutput(
-        command.contains('claude') ? 'Claude Code 2.1.0' : '1.19.6',
+        command.contains('claude')
+            ? 'Claude Code 2.1.0'
+            : command.contains('codex')
+            ? 'codex-cli 0.161.0'
+            : '1.19.6',
       );
     }
     if (command.contains('__RC_BINARY__')) {
+      if (command.contains('command -v codex') && codexInstalled) {
+        return execOutput('__RC_BINARY__/remote/.local/bin/codex\n');
+      }
       return command.contains('claude') && claudeInstalled
           ? execOutput('__RC_BINARY__/remote/.local/bin/claude\n')
           : execOutput('', exitCode: 1);
+    }
+    if (command.endsWith(' login status')) {
+      return execOutput('', exitCode: 1, stderr: 'Not logged in');
     }
     return execOutput('');
   }
@@ -80,7 +91,11 @@ class _InstallSsh extends FakeSshConnection {
         stderr: 'password=${testPasswordSecret.password}',
       );
     }
-    claudeInstalled = true;
+    if (command.contains('chatgpt.com/codex/install.sh')) {
+      codexInstalled = true;
+    } else {
+      claudeInstalled = true;
+    }
     return execOutput('Installed\n');
   }
 }
@@ -408,5 +423,51 @@ void main() {
     expect(log.text, 'Downloading');
     log.add('${value.substring(8)}\n');
     expect(log.text, 'Downloading\npassword=[đã ẩn]');
+  });
+
+  test('missing Codex on reconnect waits for a click; install and retry preserve the existing CLI connection', () async {
+    final selected = {AgentBackendId.opencode, AgentBackendId.codex};
+    await repository.save(
+      profile.withBackends(selected),
+      secret: testPasswordSecret,
+    );
+    await manager.connect(profile.id);
+    final client = manager.clientFor(profile.id);
+    final tunnel = manager.tunnelFor(profile.id) as _Tunnel;
+    expect(
+      ssh.commands.any((c) => c.contains('chatgpt.com/codex/install.sh')),
+      isFalse,
+    );
+    expect(
+      container
+          .read(connectionManagerProvider)[profile.id]!
+          .backends[AgentBackendId.codex]!
+          .availability,
+      AgentAvailability.missing,
+    );
+    ssh.failInstall = true;
+    await manager.selectBackends(profile.id, selected);
+    expect(
+      container
+          .read(connectionManagerProvider)[profile.id]!
+          .backends[AgentBackendId.codex]!
+          .availability,
+      AgentAvailability.failed,
+    );
+    expect(manager.clientFor(profile.id), same(client));
+    ssh.failInstall = false;
+    await manager.selectBackends(profile.id, selected);
+    final ready = container.read(connectionManagerProvider)[profile.id]!;
+    expect(ready.status, ConnectionStatus.ready);
+    expect(
+      ready.backends[AgentBackendId.codex]!.availability,
+      AgentAvailability.installed,
+    );
+    expect(ready.readyBackends, {AgentBackendId.opencode});
+    expect(manager.clientFor(profile.id), same(client));
+    expect(manager.tunnelFor(profile.id), same(tunnel));
+    expect(tunnel.closed, isFalse);
+    expect(ssh.closed, isFalse);
+    expect(openCalls, 1);
   });
 }
