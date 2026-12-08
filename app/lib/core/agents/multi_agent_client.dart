@@ -425,6 +425,7 @@ class MultiAgentClient extends OpencodeClient {
               : 'idle',
           'state': busy ? 'running' : 'idle',
           'origin': signal.origin?.name,
+          'autoArchiveEligible': signal.autoArchiveEligible,
           'liveKind': signal.liveKind,
           'liveOnTerminal': signal.liveOnTerminal,
           'parentSessionId': signal.parentSessionId,
@@ -624,6 +625,10 @@ class MultiAgentClient extends OpencodeClient {
   }) => sendTurn(sessionId, messageId, () async {
     final external = await _confirmOpencode(sessionId);
     if (!external) await recoverDeadOpenCode(sessionId, directory: directory);
+    if (backendForSession(sessionId) == AgentBackendId.opencode &&
+        bridge.processSignals) {
+      await bridge.markSessionInteractive(sessionId);
+    }
     await forSession(sessionId).promptAsync(
       sessionId,
       directory: directory,
@@ -655,6 +660,10 @@ class MultiAgentClient extends OpencodeClient {
   }) => sendTurn(sessionId, messageId, () async {
     final external = await _confirmOpencode(sessionId);
     if (!external) await recoverDeadOpenCode(sessionId, directory: directory);
+    if (backendForSession(sessionId) == AgentBackendId.opencode &&
+        bridge.processSignals) {
+      await bridge.markSessionInteractive(sessionId);
+    }
     await forSession(sessionId).promptWithAttachments(
       sessionId,
       directory: directory,

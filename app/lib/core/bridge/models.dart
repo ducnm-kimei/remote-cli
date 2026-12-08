@@ -213,6 +213,7 @@ class BridgeSession {
           : const [],
       status = BridgeSessionStatus.values.byName(json['status'] as String),
       origin = SessionOrigin.parse(json['origin']),
+      autoArchiveEligible = json['autoArchiveEligible'] == true,
       state = AgentSessionState.parse(json['state']),
       liveOnTerminal = json['liveOnTerminal'] is bool
           ? json['liveOnTerminal'] as bool
@@ -246,6 +247,7 @@ class BridgeSession {
   final List<String> assistantResponseIds;
   final BridgeSessionStatus status;
   final SessionOrigin? origin;
+  final bool autoArchiveEligible;
   final AgentSessionState? state;
   final bool? liveOnTerminal;
   final String? liveKind;

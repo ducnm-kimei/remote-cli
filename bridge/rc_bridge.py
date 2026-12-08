@@ -2497,7 +2497,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 9
+    METADATA_VERSION = 10
 
     def __init__(self, projects, db=None):
         self.projects = Path(projects)
@@ -2571,6 +2571,8 @@ class ClaudeFiles:
                     return dict(value)
         directory, title, created, model = "", "", None, None
         entrypoint, turn, last_user_at, last_limit = None, ClaudeTurnMetadata(), 0, None
+        interactive = previous.get("interactiveSession", False)
+        pending_todos = previous.get("unfinishedTodos", False)
         response = ClaudeResponseMetadata()
         with path.open("rb") as stream:
             head = stream.read(16384)
@@ -2597,6 +2599,15 @@ class ClaudeFiles:
                     directory = directory or row.get("cwd", "")
                     created = created or row.get("timestamp")
                     entrypoint = row.get("entrypoint") or entrypoint
+                    interactive = interactive or row.get("entrypoint") in ("cli", "claude-desktop")
+                    for part in content_of(row):
+                        if part.get("type") == "tool_use" and part.get("name") == "TodoWrite":
+                            inputs = part.get("input")
+                            todos = inputs.get("todos") if isinstance(inputs, dict) else None
+                            unfinished = not isinstance(todos, list) or any(not isinstance(todo, dict) or
+                                todo.get("status") not in ("completed", "cancelled") for todo in todos)
+                            if unfinished or index == 1 or info.st_size <= 32768:
+                                pending_todos = unfinished
                     if row.get("type") == "custom-title":
                         title = row.get("customTitle") or title
                     elif index == 0 and row.get("type") == "user" and not title and not row.get("isMeta"):
@@ -2648,7 +2659,9 @@ class ClaudeFiles:
                    "directory": directory, "createdAt": created or timestamp(info.st_mtime),
                    "updatedAt": timestamp(info.st_mtime), "status": "idle",
                      "origin": session_origin(entrypoint), "state": turn.state, "turnEnded": turn.ended,
-                     "lastUserAt": last_user_at,
+                     "lastUserAt": last_user_at, "unfinishedTodos": pending_todos,
+                     "interactiveSession": interactive,
+                     "autoArchiveEligible": entrypoint == "sdk-cli" and not interactive,
                      "metadataVersion": self.METADATA_VERSION}
         session["createdAtTrusted"] = bool(timestamp_seconds(created))
         if scanned:
@@ -4516,6 +4529,7 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS claude_recovery (path TEXT PRIMARY KEY, mtime INTEGER,
                     size INTEGER, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS session_provenance (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS account_limits (account TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS resume_jobs (session TEXT PRIMARY KEY, at REAL NOT NULL,
                     prompt TEXT NOT NULL, prompt_id TEXT NOT NULL, retries INTEGER NOT NULL DEFAULT 0,
@@ -5393,16 +5407,19 @@ class Bridge:
         self.db.execute("INSERT OR IGNORE INTO session_flags(id) VALUES (?)", (sid,))
         self.db.execute("UPDATE session_flags SET activity_at=? WHERE id=?", (time.time(), sid))
 
-    def view_session(self, sid, strict=True):
+    def view_session(self, sid, strict=True, interactive=False):
         sid = self.session_id(sid)
         if not (re.fullmatch(r"(?:[0-9a-f]{16}:)?" + UUID_PATTERN, sid) or
                 re.fullmatch(r"agy:(?:bridge:)?[\w-]{1,128}", sid) or
-                re.fullmatch(r"cdx:" + UUID_PATTERN, sid)):
+                re.fullmatch(r"cdx:" + UUID_PATTERN, sid) or
+                re.fullmatch(r"ses_[\w-]{1,128}", sid)):
             if not strict:
                 return {"ok": False}
             raise ApiError(400, "invalid_session", "ID phiên không hợp lệ.")
         with self.lock:
             self.check_open()
+            if interactive:
+                self.remember_session_provenance(sid, False)
             self.db.execute("INSERT OR IGNORE INTO session_flags(id) VALUES (?)", (sid,))
             self.db.execute("UPDATE session_flags SET viewed_at=? WHERE id=?", (time.time(), sid))
             self.db.commit()
@@ -5431,10 +5448,57 @@ class Bridge:
         # completion uses explicit app protections, so those reads cannot hold a
         # finished leaf open or restart its quiet window on every status poll.
         return (session.get("state") != "finished" or session.get("status") != "idle" or
+                session.get("error") or self.unfinished_todos(session) or
                 sid in self.process_live or
                 self.session_links.held(self.relation_key(session["backend"], sid)) or
                 self.relation_protected(session) or
                 any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+
+    def unfinished_todos(self, session):
+        if session.get("unfinishedTodos"):
+            return True
+        if session.get("backend") != "claude":
+            return False
+        root = Path(self.accounts[self.account_for(session)]["configDir"])
+        native = session.get("nativeId", session["id"].split(":")[-1])
+        try:
+            directory = safe_artifact(root, "todos")
+            if not directory.exists():
+                return False
+            for path in directory.iterdir():
+                if path.name != native + ".json" and not re.fullmatch(
+                        re.escape(native) + r"-agent-[\w-]+\.json", path.name):
+                    continue
+                path = safe_artifact(root, "todos/" + path.name)
+                if path.stat().st_size > 1024 * 1024:
+                    return True
+                rows = json.loads(path.read_text())
+                if not isinstance(rows, list) or any(not isinstance(row, dict) or
+                        row.get("status") not in ("completed", "cancelled") for row in rows):
+                    return True
+        except (OSError, ValueError, ApiError):
+            return True
+        return False
+
+    def remember_session_provenance(self, sid, automated):
+        """Interactive ownership is permanent; a later headless resume cannot undo it."""
+        with self.lock:
+            self.check_open()
+            kind = "oneshot" if automated else "interactive"
+            row = self.db.execute("SELECT kind FROM session_provenance WHERE id=?", (sid,)).fetchone()
+            if row and row[0] in (kind, "interactive"):
+                return
+            with self.db:
+                self.db.execute("INSERT INTO session_provenance VALUES (?,?) ON CONFLICT(id) DO UPDATE "
+                                "SET kind=CASE WHEN kind='interactive' THEN kind ELSE excluded.kind END", (sid, kind))
+
+    def automated_session(self, session):
+        sid = session["id"]
+        with self.lock:
+            self.check_open()
+            row = self.db.execute("SELECT kind FROM session_provenance WHERE id=?", (sid,)).fetchone()
+        return bool(row and row[0] == "oneshot" and session.get("origin") not in ("app", "desktop") and
+                    not session.get("interactiveSession"))
 
     def relation_key(self, backend, id):
         key = session_ref({"backend": backend, "id": id})
@@ -5628,6 +5692,10 @@ class Bridge:
                 sid = aliases.get(key, key)
                 sources[sid] = {"id": sid, "backend": "claude", "account": aid, "nativeId": native,
                                 "updatedAt": timestamp(info.st_mtime), "status": "idle", "state": "idle"}
+                cached = self.file_accounts[aid].cache.get(name)
+                if cached and cached[0] == (info.st_mtime_ns, info.st_size):
+                    sources[sid].update(cached[1], id=sid, account=aid, nativeId=native)
+                    sources[sid]["completionSignature"] = cached[0]
                 paths[sid] = name
         for sid, value in agy.items():
             sources[sid] = {key: value[key] for key in ("id", "backend", "updatedAt", "status", "state")}
@@ -5673,6 +5741,8 @@ class Bridge:
                     if not stat.S_ISREG(info.st_mode):
                         continue
                     source["updatedAt"] = latest_timestamp(source["updatedAt"], timestamp(info.st_mtime))
+                    if source.get("completionSignature") != (info.st_mtime_ns, info.st_size):
+                        source.update(state="idle", turnEnded=False)
                 with self.lock:
                     self.check_open()
                     flag = self.flag(sid)
@@ -5680,8 +5750,12 @@ class Bridge:
                     self.classify_session(source, sid in stored,
                                           any(value["request"]["sessionId"] == sid for value in self.pending.values()))
                     restore = self.should_restore_archive(flag, activity, source)
-                    # A manual restore restarts the idle window; it is not a permanent exemption.
+                    # Restore holds and successful-turn evidence also apply to the legacy timer.
                     eligible = (not flag.get("archived") and self.auto_archive_minutes and activity
+                                and source.get("autoArchiveEligible") is True and source.get("state") == "finished"
+                                and (source.get("backend") != "claude" or source.get("turnEnded") is True)
+                                and not source.get("error") and not self.unfinished_todos(source)
+                                and (not flag.get("restoreHold") or source.get("lastUserAt", 0) > flag["restoreHold"])
                                 and max(activity, flag.get("restoreHold") or 0) <= cutoff
                                 and (flag.get("viewedAt") or 0) < cutoff
                                 and not self.archive_protected(source) and getattr(self.processes, "available", True))
@@ -5692,7 +5766,7 @@ class Bridge:
                     if self.auto_archive_dry_run:
                         changed += 1
                         continue
-                    self.set_archive(sid, not restore, activity)
+                    self.set_archive(sid, not restore, activity, reason=None if restore else "completed")
                     changed += 1
                     # Only publish already known full metadata, never read a transcript.
                     value = stored.get(sid) or agy.get(sid)
@@ -5759,6 +5833,13 @@ class Bridge:
                     sid = owner
             if not sid:
                 continue
+            if pid in exact and getattr(processes, "available", True):
+                if not row["headless"] or row.get("resumed"):
+                    # A resumed process alone cannot prove this was a generated job.
+                    if not row["headless"] or not self.automated_session({"id": sid}):
+                        self.remember_session_provenance(sid, False)
+                else:
+                    self.remember_session_provenance(sid, True)
             pids[pid] = sid
             if target and sid != target:
                 continue
@@ -6041,6 +6122,10 @@ class Bridge:
             session["origin"] = "app"
         session.setdefault("origin", "terminal")
         sid = session["id"]
+        if app_owned or session["origin"] in ("app", "desktop") or session.get("interactiveSession"):
+            self.remember_session_provenance(sid, False)
+        elif session.get("autoArchiveEligible") is True:
+            self.remember_session_provenance(sid, True)
         runtime = self.runtimes.get(sid)
         session.pop("liveKind", None)
         session.pop("waitingFor", None)
@@ -6069,6 +6154,8 @@ class Bridge:
                 if session.get("state") in ("running", "waiting"):
                     session["state"] = "idle"
             job = jobs.get(native, {})
+            if job and not session.get("interactiveSession") and session["origin"] not in ("app", "desktop"):
+                self.remember_session_provenance(sid, True)
             if not runtime or runtime.status != "busy":
                 if job.get("state") == "blocked" or job.get("needs"):
                     waiting = True
@@ -6083,7 +6170,8 @@ class Bridge:
                 elif not signal_row or signal_row["state"] != "running":
                     job_state = job.get("state")
                     state = {"done": "finished", "stopped": "stopped"}.get(job_state) if isinstance(job_state, str) else None
-                    if state:
+                    if state and not session.get("error") and (state == "stopped" or
+                            session.get("state") == "finished" and session.get("turnEnded") is True):
                         session.update(state=state, status="idle")
         elif session.get("backend") == "antigravity":
             native = self.agy.conversation(sid)
@@ -6145,6 +6233,9 @@ class Bridge:
                 if ((error.get("resetsAt") is None or timestamp_seconds(error["resetsAt"]) > self.clock()) and
                         not self.account_limit(self.account_for(session))["blocked"]):
                     self.set_account_limit(self.account_for(session), error)
+        session["autoArchiveEligible"] = self.automated_session(session)
+        if session["autoArchiveEligible"]:
+            session["origin"] = "workflow"
         return session
 
     def terminal_transcript_busy(self, session):
@@ -6407,9 +6498,10 @@ class Bridge:
             if backend == "opencode":
                 self.opencode_watch.update(sid for sid, value in self.process_live.items()
                                            if value["backend"] == "opencode")
-                return [dict(value, id=sid, title="OpenCode", directory="", createdAt=self.scanned_at,
-                             updatedAt=self.scanned_at, origin="workflow" if value["liveKind"] == "headless" else "terminal")
-                        for sid, value in self.process_live.items() if value["backend"] == "opencode"], None
+                ids = {sid for sid, value in self.process_live.items() if value["backend"] == "opencode"}
+                ids.update(sid for sid, in self.db.execute("SELECT id FROM session_provenance WHERE kind='oneshot'")
+                           if sid.startswith("ses_"))
+                return [self._session(sid, check_recovery=False) for sid in sorted(ids)], None
             sessions, more = {}, False
             app_ids = {self.session_id(row[0]) for row in self.db.execute(
                 "SELECT id FROM sessions UNION SELECT session FROM prompts")}
@@ -6571,6 +6663,8 @@ class Bridge:
                 raise ApiError(503, "process_probe_unavailable", "Chưa xác minh được tiến trình CLI.")
             return dict(self.process_live.get(sid, {}), id=sid, backend="opencode", title="OpenCode",
                         directory="", createdAt=self.scanned_at or now(), updatedAt=self.scanned_at or now(),
+                        autoArchiveEligible=self.automated_session({"id": sid}),
+                        origin="workflow" if self.automated_session({"id": sid}) else "terminal",
                         **({} if sid in self.process_live else {"status": "idle", "state": "idle", "liveOnTerminal": False}))
         # Non-HTTP embedders can read a newly created transcript directly. This
         # lookup is scoped to the requested UUID; it does not rebuild the list.
@@ -6653,6 +6747,9 @@ class Bridge:
                 raise ApiError(409, "session_children_open", "Phiên còn phiên con hoặc chưa im đủ 5 phút.")
             self.set_archive(session["id"], body["archived"], self.activity_time(session, self.flag(session["id"])),
                              manual=not automatic, reason=body.get("reason") if automatic else None)
+            if not body["archived"] and not automatic:
+                self.remember_session_provenance(session["id"], False)
+                session["autoArchiveEligible"] = False
             self.apply_flags(session, restore=False)
             self.bus.emit("session.updated", session["id"], session, session["backend"])
             return session
@@ -6674,6 +6771,8 @@ class Bridge:
             flag = self.flag(sid)
             if flag.get("archived"):
                 return session
+            if session.get("autoArchiveEligible") is not True:
+                raise ApiError(409, "session_not_automated", "Chỉ tự lưu trữ phiên tự sinh đã được xác minh.")
             activity = self.activity_time(session, flag)
             restore_hold = flag.get("restoreHold")
             if (expected is not None and timestamp_seconds(expected) != timestamp_seconds(session["updatedAt"]) or
@@ -6709,6 +6808,7 @@ class Bridge:
                 if flag.get("archived"):
                     return current  # A concurrent explicit archive keeps its provenance.
                 if (not getattr(self.processes, "available", True) or
+                        current.get("autoArchiveEligible") is not True or
                         flag.get("restoreHold") != restore_hold or
                         current.get("state") != "finished" or self.completion_protected(current) or
                         current.get("lastUserAt", 0) > activity):
@@ -6772,7 +6872,8 @@ class Bridge:
                     self.completion_watch[sid] = signature  # Rotate fairly through large lists.
                     if signature != previous:
                         self.bus.emit("session.updated", sid, value, value["backend"])
-                    eligible = not value["archived"] and value.get("state") == "finished"
+                    eligible = (not value["archived"] and value.get("state") == "finished" and
+                                value.get("autoArchiveEligible") is True)
                 if eligible:
                     self.complete_session(sid, value["updatedAt"], fresh=True)
             except ApiError as error:
@@ -7668,6 +7769,10 @@ class Bridge:
     def _reap(self):
         codex_archive_at = 0
         while not self.closed.wait(min(2, max(0.05, self.idle_seconds / 2))):
+            try:
+                self.poll_completed_sessions()
+            except (ApiError, OSError, ValueError):
+                pass
             expired = []
             with self.lock:
                 for pending in list(self.pending.values()):
@@ -8696,7 +8801,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "recover":
                     self.respond(200, bridge.recover(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "view":
-                    self.respond(200, bridge.view_session(path[1]))
+                    body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
+                    self.respond(200, bridge.view_session(path[1], interactive=body.get("interactive") is True))
                 elif len(path) == 3 and path[0] == "permissions" and path[2] == "reply":
                     self.respond(200, bridge.reply(path[1], self.body()))
                 else:

@@ -993,6 +993,7 @@ class AccountSession extends OpencodeSession {
     'terminalActive': source.status == BridgeSessionStatus.active,
     'bridgeStatus': source.status.name,
     'origin': ?source.origin?.name,
+    'autoArchiveEligible': source.autoArchiveEligible,
     'state': ?source.state?.name,
     'remoteArchived': ?source.archived,
     'archivedBy': source.archivedBy,
