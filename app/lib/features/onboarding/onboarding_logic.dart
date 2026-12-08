@@ -38,6 +38,9 @@ class AssistantProviderDraft {
           entry.key: masked.restore(entry.value, references: references),
       },
       setAsDefault: profile.setAsDefault,
+      maxTurns: profile.maxTurns,
+      contextLimit: profile.contextLimit,
+      outputLimit: profile.outputLimit,
     );
   }
 }

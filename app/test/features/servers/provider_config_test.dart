@@ -211,6 +211,67 @@ void main() {
     expect(source['provider']['xingchi'], {'name': 'Old'});
   });
 
+  test('adds default limits and compaction when installing a provider', () {
+    final merged = ProviderConfigMerger.install(<String, dynamic>{}, profile());
+    final provider = merged['provider']['xingchi'] as Map;
+    expect(provider['models']['gpt-6.1-sol']['limit'], {
+      'context': 162000,
+      'output': 32000,
+    });
+    expect(merged['compaction'], {'auto': true, 'prune': true});
+  });
+
+  test(
+    'preserves customized model fields, limits and compaction on reinstall',
+    () {
+      final source = <String, dynamic>{
+        'compaction': {'auto': false, 'prune': false, 'custom': true},
+        'provider': {
+          'xingchi': {
+            'npm': 'old/npm',
+            'customProviderField': 'keep',
+            'models': {
+              'gpt-6.1-sol': {
+                'name': 'Custom label',
+                'limit': {'context': 1000, 'output': 2000},
+                'customModelField': 'keep',
+              },
+            },
+          },
+        },
+      };
+
+      final merged = ProviderConfigMerger.install(source, profile());
+      final provider = merged['provider']['xingchi'] as Map;
+      expect(merged['compaction'], source['compaction']);
+      expect(provider['customProviderField'], 'keep');
+      expect(provider['models']['gpt-6.1-sol'], {
+        'name': 'Custom label',
+        'limit': {'context': 1000, 'output': 2000},
+        'customModelField': 'keep',
+      });
+      expect(provider['models']['gpt-mini']['limit'], {
+        'context': 162000,
+        'output': 32000,
+      });
+    },
+  );
+
+  test(
+    'preview serializes the same merged config that installation writes',
+    () {
+      final source = <String, dynamic>{
+        'theme': 'dark',
+        'compaction': {'auto': false},
+      };
+      final installed = ProviderConfigMerger.install(source, profile());
+      final preview = jsonDecode(
+        ProviderConfigMerger.preview(profile(), config: source),
+      );
+      expect(preview, installed);
+    },
+  );
+
   test('sets model only when the selected profile requests it', () {
     final config = {'model': 'keep/me'};
     expect(ProviderConfigMerger.install(config, profile())['model'], 'keep/me');

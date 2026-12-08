@@ -360,26 +360,6 @@ class _ProviderProfilesScreenState
   }
 
   Future<void> _installProfile(ProviderProfile profile) async {
-    final confirmation = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Cài ${profile.name} lên server?'),
-        content: SingleChildScrollView(
-          child: SelectableText(ProviderConfigMerger.preview(profile)),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Huỷ'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Xác nhận'),
-          ),
-        ],
-      ),
-    );
-    if (confirmation != true) return;
     final serverId = _selectedServerId;
     if (serverId == null) {
       _message('Chọn server trước khi cài provider.');
@@ -387,6 +367,7 @@ class _ProviderProfilesScreenState
     }
     final manager = ref.read(connectionManagerProvider.notifier);
     if (!await _ensureSsh(serverId)) {
+      if (!mounted) return;
       _message(
         'Không kết nối được server để cài provider. Kiểm tra log kết nối.',
       );
@@ -402,6 +383,32 @@ class _ProviderProfilesScreenState
       _message('Cấu hình provider bằng CLI trên server: `opencode auth`');
       return;
     }
+    String preview;
+    try {
+      preview = await ProviderInstaller().preview(ssh, profile);
+    } catch (error) {
+      _message(_providerError(error));
+      return;
+    }
+    if (!mounted) return;
+    final confirmation = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Cài ${profile.name} lên server?'),
+        content: SingleChildScrollView(child: SelectableText(preview)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Huỷ'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Xác nhận'),
+          ),
+        ],
+      ),
+    );
+    if (confirmation != true) return;
     setState(() => _busy = true);
     try {
       final secret = await ref

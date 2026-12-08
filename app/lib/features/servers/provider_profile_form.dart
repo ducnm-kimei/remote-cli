@@ -69,6 +69,14 @@ class _ProviderProfileFormDialogState
   late final _maxTurns = TextEditingController(
     text: widget.profile?.maxTurns?.toString() ?? '',
   );
+  late final _contextLimit = TextEditingController(
+    text: (widget.profile?.contextLimit ?? ProviderProfile.defaultContextLimit)
+        .toString(),
+  );
+  late final _outputLimit = TextEditingController(
+    text: (widget.profile?.outputLimit ?? ProviderProfile.defaultOutputLimit)
+        .toString(),
+  );
   late String _npm =
       widget.profile?.npm ?? ProviderNpm.openaiCompatible.packageName;
   late bool _setAsDefault = widget.profile?.setAsDefault ?? false;
@@ -91,6 +99,8 @@ class _ProviderProfileFormDialogState
     _defaultModel.dispose();
     _secret.dispose();
     _maxTurns.dispose();
+    _contextLimit.dispose();
+    _outputLimit.dispose();
     for (final header in _headers) {
       header.dispose();
     }
@@ -305,6 +315,34 @@ class _ProviderProfileFormDialogState
                             ? null
                             : 'Nhập số nguyên lớn hơn 0.',
                       ),
+                      const SizedBox(height: 8),
+                      TextFormField(
+                        key: const ValueKey('provider-context-limit'),
+                        controller: _contextLimit,
+                        enabled: !_saving,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Giới hạn context (token)',
+                        ),
+                        validator: (value) =>
+                            (int.tryParse(value?.trim() ?? '') ?? 0) > 0
+                            ? null
+                            : 'Nhập số nguyên lớn hơn 0.',
+                      ),
+                      const SizedBox(height: 8),
+                      TextFormField(
+                        key: const ValueKey('provider-output-limit'),
+                        controller: _outputLimit,
+                        enabled: !_saving,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Giới hạn output (token)',
+                        ),
+                        validator: (value) =>
+                            (int.tryParse(value?.trim() ?? '') ?? 0) > 0
+                            ? null
+                            : 'Nhập số nguyên lớn hơn 0.',
+                      ),
                       Text(
                         'Headers',
                         style: Theme.of(context).textTheme.titleMedium,
@@ -446,6 +484,8 @@ class _ProviderProfileFormDialogState
     headers: _headerValues,
     setAsDefault: widget.allowSetDefault && _setAsDefault,
     maxTurns: int.tryParse(_maxTurns.text.trim()),
+    contextLimit: int.tryParse(_contextLimit.text.trim()) ?? 0,
+    outputLimit: int.tryParse(_outputLimit.text.trim()) ?? 0,
   );
 
   Future<void> _fetchModels() async {
