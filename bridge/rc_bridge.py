@@ -5,6 +5,7 @@ import argparse
 import base64
 import copy
 import calendar
+import collections
 from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
 import fcntl
@@ -1330,6 +1331,12 @@ CODEX_CAPABILITIES = {key: False for key in (
     "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup", "compact")}
 CODEX_PROTOCOL = "app-server-v2-0.161.0"
 CODEX_SCHEMA_SHA256 = "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6"
+# A failed Codex handshake blocks new attempts only for this long, then the bridge probes again.
+CODEX_UNSUPPORTED_COOLDOWN = 20
+CODEX_DIAGNOSTIC_SECRET = re.compile(r"(sk-|key-|Bearer\s+)\S+|[A-Za-z0-9_\-]{32,}", re.IGNORECASE)
+
+def redact_diagnostic(text):
+    return CODEX_DIAGNOSTIC_SECRET.sub("<redacted>", text)
 
 
 def codex_protocol_error():
@@ -3613,8 +3620,11 @@ class CodexRPC:
         self.process = subprocess.Popen([binary, "-c", 'approvals_reviewer="user"',
             "-c", 'sandbox_mode="read-only"', "app-server", "--listen", "stdio://"],
             cwd=str(adapter.bridge.state), env=environment, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
             bufsize=1, start_new_session=True)
+        self.stderr_tail = collections.deque(maxlen=12)
+        self.stderr_reader = threading.Thread(target=self.read_stderr, daemon=True)
+        self.stderr_reader.start()
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.worker = threading.Thread(target=self.dispatch, daemon=True)
         self.reader.start()
@@ -3680,6 +3690,19 @@ class CodexRPC:
                     self.process.terminate()
                 except OSError:
                     pass
+
+    def read_stderr(self):
+        try:
+            for line in self.process.stderr:
+                self.stderr_tail.append(redact_diagnostic(line.strip()[:300]))
+        except (OSError, ValueError):
+            pass
+
+    def diagnostic(self):
+        if self.process.poll() is not None:
+            self.stderr_reader.join(timeout=1)
+        lines = list(self.stderr_tail)[-4:]
+        return "exit=%s stderr=%s" % (self.process.poll(), " | ".join(lines) or "(none)")
 
     def read(self):
         try:
@@ -3747,16 +3770,23 @@ class CodexAdapter:
         self.setup_lock = threading.Lock()
         self.loaded, self.leases, self.response_versions = set(), {}, {}
         self.model_options, self.models_at = [], 0
-        self.unsupported = False
+        self._unsupported_until = 0.0
+
+    @property
+    def unsupported(self):
+        return time.monotonic() < self._unsupported_until
+
+    @unsupported.setter
+    def unsupported(self, value):
+        self._unsupported_until = time.monotonic() + CODEX_UNSUPPORTED_COOLDOWN if value else 0.0
 
     def connect(self):
         with self.setup_lock:
             if self.unsupported:
                 raise codex_protocol_error()
-            if self.rpc is not None:
-                if self.rpc.closed.is_set():
-                    raise codex_protocol_error()
+            if self.rpc is not None and not self.rpc.closed.is_set():
                 return self.rpc
+            self.rpc = None
             profile = codex_profile(self.bridge.codex_binary, check_auth=False)
             if not profile.get("installed"):
                 raise ApiError(503, "codex_missing", "Không tìm thấy Codex trên server.")
@@ -3781,8 +3811,10 @@ class CodexAdapter:
                     raise codex_protocol_error()
                 rpc.write({"method": "initialized", "params": {}})
                 return rpc
-            except (ApiError, OSError, ValueError, subprocess.TimeoutExpired):
+            except (ApiError, OSError, ValueError, subprocess.TimeoutExpired) as error:
                 self.unsupported = True
+                detail = self.rpc.diagnostic() if self.rpc else "handshake=before-spawn"
+                self.bridge.log.info("codex.connect_failed reason=%s %s", type(error).__name__, detail)
                 if self.rpc:
                     self.rpc.invalidate()
                 raise codex_protocol_error() from None
