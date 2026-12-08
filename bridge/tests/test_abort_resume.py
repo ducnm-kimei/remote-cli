@@ -1,5 +1,5 @@
 """Owned CLI abort/resend contract over HTTP and deterministic subprocesses."""
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import unittest
 from unittest import mock
@@ -75,23 +75,38 @@ class AbortResumeCases:
 
         def slow_stop(interrupt=False):
             entered.set()
-            if not release.wait(5):
+            if not release.wait(20):
                 raise OSError("fake stop deadline")
             real_stop(interrupt=interrupt)
 
         with mock.patch.object(runtime, "stop", side_effect=slow_stop) as stop, ThreadPoolExecutor(max_workers=4) as pool:
             stopping = pool.submit(self.interrupt, sid)
-            self.assertTrue(entered.wait(5))
-            duplicate_stop = pool.submit(self.interrupt, sid)
-            sending = pool.submit(self.prompt, sid, "next", "new")
-            retry = pool.submit(self.prompt, sid, "next", "new")
             try:
-                with self.assertRaises(TimeoutError):
-                    sending.result(timeout=.1)
-                self.assertIsNone(runtime.process.poll())
-                with self.bridge.lock:
-                    self.assertIsNone(self.bridge.db.execute(
-                        "SELECT 1 FROM prompts WHERE session=? AND id='new'", (sid,)).fetchone())
+                self.assertTrue(entered.wait(20))
+                closing = self.bridge.completion_closures[sid]
+                real_wait = closing.wait
+                arrived, callers, arrival_lock = threading.Event(), set(), threading.Lock()
+
+                def wait_close(timeout=None):
+                    with arrival_lock:
+                        callers.add(threading.get_ident())
+                        if len(callers) == 3:
+                            arrived.set()
+                    return real_wait(timeout)
+
+                with mock.patch.object(closing, "wait", side_effect=wait_close):
+                    duplicate_stop = pool.submit(self.interrupt, sid)
+                    sending = pool.submit(self.prompt, sid, "next", "new")
+                    retry = pool.submit(self.prompt, sid, "next", "new")
+                    # All three HTTP handlers must join the old closure before
+                    # it is released; a late interrupt could stop the *new* turn.
+                    self.assertTrue(arrived.wait(20))
+                    self.assertFalse(sending.done())
+                    self.assertFalse(retry.done())
+                    self.assertIsNone(runtime.process.poll())
+                    with self.bridge.lock:
+                        self.assertIsNone(self.bridge.db.execute(
+                            "SELECT 1 FROM prompts WHERE session=? AND id='new'", (sid,)).fetchone())
             finally:
                 release.set()
             self.assertEqual(stopping.result()[0], 200)

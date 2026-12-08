@@ -99,6 +99,7 @@ class AutoArchiveTest(unittest.TestCase):
         runtime.process.poll.return_value = 0
         self.bridge.runtimes[sid] = runtime
         closed = mock.Mock()
+        closed.is_set.return_value = False
         closed.wait.side_effect = [False, True]
         with mock.patch.object(self.bridge, "closed", closed), mock.patch.object(
                 self.bridge, "complete_session") as complete, mock.patch.object(
@@ -368,6 +369,7 @@ class AutoArchiveTest(unittest.TestCase):
             runtime.process.poll.return_value = 0
         runtime.stop.side_effect = stop
         closed = mock.Mock()
+        closed.is_set.return_value = False
         closed.wait.side_effect = [False, True]
         try:
             with mock.patch.object(self.bridge, "closed", closed):
