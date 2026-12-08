@@ -717,15 +717,12 @@ class BridgeTest(unittest.TestCase):
             status, receipt = self.prompt(sid, text, pid)
             self.assertEqual(status, 202)
             self.assertFalse(receipt["duplicate"])
-            # Successful completion can close/remove the runtime before this
-            # observer runs. A confirmed user message survives that cleanup.
+            # Wait for confirmation before checking the finished session stays available.
             wait_for(lambda: any(row["id"] == pid and not row.get("pending") for row in
                                  self.request("GET", "/sessions/" + sid + "/messages")[1]),
                      description="retried prompt to be confirmed in history")
-            wait_for(lambda: self.request("GET", "/sessions/" + sid)[1].get("archived"),
-                     description="successful auth retry to auto-complete")
-            self.assertNotIn(sid, self.bridge.runtimes)
-            self.idle(sid)  # The shared observer must also work after runtime cleanup.
+            self.idle(sid)
+            self.assertFalse(self.request("GET", "/sessions/" + sid)[1].get("archived"))
             self.assertTrue(self.prompt(sid, text, pid)[1]["duplicate"])
             messages = self.request("GET", "/sessions/" + sid + "/messages")[1]
             self.assertEqual(len([row for row in messages if row["id"] == pid]), 1)

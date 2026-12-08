@@ -375,7 +375,13 @@ class CompletionPipeTest(unittest.TestCase):
         sid = self.create()
         self.assertEqual(self.prompt(sid)[0], 202)
         with self.bridge.lock:
-            process = self.bridge.runtimes[sid].process
+            runtime = self.bridge.runtimes[sid]
+            process = runtime.process
+        wait_for(runtime.turn_done.is_set, description="owned process to finish its turn")
+        session = self.request("GET", "/sessions/" + sid)[1]
+        status, result = self.request("PATCH", "/sessions/" + sid, {
+            "archived": True, "reason": "completed", "expectedUpdatedAt": session["updatedAt"]})
+        self.assertEqual(status, 200, result)
         def archived():
             with self.bridge.lock:
                 return self.bridge.flag(sid).get("archived")

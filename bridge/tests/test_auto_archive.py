@@ -36,6 +36,7 @@ class AutoArchiveTest(unittest.TestCase):
         self.open()
 
     def open(self, **options):
+        options.setdefault("auto_archive_minutes", 5)
         self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
                                 alias_output="", binary=False, agy_binary=False, **options)
 
@@ -76,6 +77,40 @@ class AutoArchiveTest(unittest.TestCase):
             text = log.read_text()
             self.assertIn("sessions.auto_archive count=1", text)
             self.assertNotIn("PRIVATE TITLE", text)
+
+    def test_default_keeps_completed_sessions_after_one_idle_hour_and_reaps_processes(self):
+        self.bridge.close()
+        self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
+                                alias_output="", binary=False, agy_binary=False)
+        self.assertEqual(self.bridge.auto_archive_minutes, 0)
+        sid, path = self.transcript(age=0)
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        self.scan()
+        self.assertEqual(self.value(sid)["state"], "finished")
+        self.clock += 3600
+        self.scan()
+        runtime = mock.Mock(sid=sid, status="idle", stopping=False,
+                            successful_completion=True, last_used=time.monotonic() - 3600)
+        runtime.turn_done.is_set.return_value = True
+        runtime.process.poll.return_value = 0
+        self.bridge.runtimes[sid] = runtime
+        closed = mock.Mock()
+        closed.wait.side_effect = [False, True]
+        with mock.patch.object(self.bridge, "closed", closed), mock.patch.object(
+                self.bridge, "complete_session") as complete, mock.patch.object(
+                self.bridge, "poll_completed_sessions") as poll:
+            self.bridge._reap()
+        complete.assert_not_called()
+        poll.assert_not_called()
+        runtime.stop.assert_called_once()
+        self.assertNotIn(sid, self.bridge.runtimes)
+        self.assertFalse(self.flag(sid).get("archived", False))
+        self.assertIn(sid, [row["id"] for row in self.bridge.sessions(archived=False)])
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.bridge.archive(sid, {"archived": True})
+        self.assertEqual(self.flag(sid)["archivedBy"], "manual")
+        self.bridge.archive(sid, {"archived": False})
+        self.assertFalse(self.value(sid)["archived"])
 
     def test_live_registry_headless_runtime_turn_and_waiting_protect(self):
         registry, _ = self.transcript(age=5000)

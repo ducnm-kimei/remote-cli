@@ -3573,7 +3573,7 @@ def login_session_info(home):
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
-                 home=None, alias_output=None, auto_archive_minutes=5, auto_archive_dry_run=False,
+                 home=None, alias_output=None, auto_archive_minutes=0, auto_archive_dry_run=False,
                  clock=None, resume_poll_seconds=0.5, codex_binary=None):
         if type(auto_archive_minutes) is not int or auto_archive_minutes < 0:
             raise ValueError("auto_archive_minutes must be a nonnegative integer")
@@ -6594,15 +6594,11 @@ class Bridge:
 
     def _reap(self):
         while not self.closed.wait(min(2, max(0.05, self.idle_seconds / 2))):
-            expired, completed = [], []
+            expired = []
             with self.lock:
                 for sid, runtime in list(self.runtimes.items()):
                     idle = min(self.idle_seconds, self.auto_archive_minutes * 60) if self.auto_archive_minutes else self.idle_seconds
                     done = getattr(runtime, "turn_done", None)
-                    if (getattr(runtime, "successful_completion", False) is True and
-                            not runtime.stopping and done is not None and done.is_set()):
-                        completed.append(sid)
-                        continue
                     if (runtime.status != "busy" and (done is None or done.is_set()) and
                             not self.relation_protected({"backend": "antigravity" if sid.startswith("agy:") else "claude", "id": sid}) and
                             time.monotonic() - runtime.last_used >= idle):
@@ -6616,15 +6612,6 @@ class Bridge:
                     if (self.runtimes.get(runtime.sid) is runtime and
                             (runtime.process is None or runtime.process.poll() is not None)):
                         self.runtimes.pop(runtime.sid)
-            for sid in completed:
-                try:
-                    self.complete_session(sid)
-                except (ApiError, OSError, ValueError):
-                    pass  # A resumed turn/pending request wins over completion.
-            try:
-                self.poll_completed_sessions()
-            except Exception:
-                pass  # Preserve the last known state after transient discovery failures.
 
     def close(self):
         with self.lock:
@@ -7746,8 +7733,8 @@ def main():
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--port", type=int, default=4097)
-    parser.add_argument("--auto-archive-minutes", type=int, default=5,
-                        help="Archive inactive Claude/Antigravity sessions after N minutes (0 disables).")
+    parser.add_argument("--auto-archive-minutes", type=int, default=0,
+                        help="Archive inactive Claude/Antigravity sessions after N minutes (default: 0, disabled).")
     parser.add_argument("--auto-archive-dry-run", action="store_true",
                         help="Count auto-archive candidates without changing archive flags.")
     parser.add_argument("--check-listener", action="store_true", help=argparse.SUPPRESS)
