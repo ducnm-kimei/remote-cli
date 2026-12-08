@@ -238,7 +238,8 @@ class BridgeSession {
       permissions = json['permissions'] is Map
           ? bridgeObject(json['permissions'])
           : const {},
-      handoffPacketId = json['handoffPacketId'] as String?;
+      handoffPacketId = json['handoffPacketId'] as String?,
+      warning = json['warning'] as String?;
 
   final String id;
   final String backend;
@@ -268,6 +269,7 @@ class BridgeSession {
   final DateTime? restoredAt;
   final Map<String, dynamic> error, permissions;
   final String? handoffPacketId;
+  final String? warning;
 
   bool get terminalBusy =>
       backend == 'codex' && (liveOnTerminal == true || liveKind != null) ||

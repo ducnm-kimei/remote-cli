@@ -192,4 +192,46 @@ class SessionCleanupService {
           .setFlags(key, archived: archived);
     }
   }
+  Future<String?> forceArchive(SessionKey key, Lane lane) async {
+    final current =
+        ref.read(allBackendLanesProvider(key.serverId)).lanes[lane.key] ?? lane;
+    final client = sessionClientFor(
+      ref.read(laneClientProvider(key.serverId)),
+      current,
+    );
+    if (client == null) throw StateError('Server chưa kết nối.');
+    if (!capabilitiesFor(client, current.id).forceArchive) {
+      throw StateError('Server cũ chưa hỗ trợ đóng phiên.');
+    }
+    if (current.backend == AgentBackendId.opencode) {
+      try {
+        await client.abort(current.id, directory: current.directory);
+      } catch (_) {
+        // The turn may already be gone; archive still has to proceed.
+      }
+      await ref
+          .read(lanesControllerProvider(key.serverId).notifier)
+          .archiveLane(current, restore: false);
+      await ref
+          .read(sessionPreferencesProvider.notifier)
+          .setFlags(key, archived: false);
+      return null;
+    }
+    if (client is! BridgeSessionClient) {
+      throw StateError('Server cũ chưa hỗ trợ đóng phiên.');
+    }
+    final closed = await client.bridge.archiveSession(
+      client.local(current.id),
+      true,
+      force: true,
+    );
+    ref
+        .read(lanesControllerProvider(key.serverId).notifier)
+        .updateBridgeSession(client.normalizeSession(closed));
+    await ref
+        .read(sessionPreferencesProvider.notifier)
+        .setFlags(key, archived: false);
+    return closed.warning;
+  }
+
 }

@@ -4,6 +4,27 @@ import 'package:remote_cli/core/agents/backend_capabilities.dart';
 import 'package:remote_cli/core/bridge/models.dart';
 
 void main() {
+  test('force archive needs the explicit new server capability', () {
+    expect(const BackendCapabilities.opencode().forceArchive, isTrue);
+    expect(
+      BackendCapabilities.bridge(AgentBackendId.claude, {
+        'archive': true,
+        'forceArchive': true,
+      }).forceArchive,
+      isTrue,
+    );
+    expect(
+      BackendCapabilities.bridge(AgentBackendId.claude, {
+        'archive': true,
+      }).forceArchive,
+      isFalse,
+    );
+    expect(
+      BackendCapabilities.bridge(AgentBackendId.claude, null).forceArchive,
+      isFalse,
+    );
+  });
+
   test('Codex requires the verified protocol and keeps unsupported features disabled', () {
     for (final values in <Map<String, dynamic>?>[
       null,

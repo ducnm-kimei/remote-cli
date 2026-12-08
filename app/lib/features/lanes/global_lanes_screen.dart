@@ -16,6 +16,7 @@ import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/cli_logo.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/models.dart' show RcBridgeException;
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../ui/shell/session_selection.dart';
@@ -1365,6 +1366,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           lane.backend == AgentBackendId.opencode && capabilities.handoff,
       canDelete: capabilities.delete,
       canArchive: lane.backend != AgentBackendId.codex || capabilities.archive,
+      canForceClose:
+          capabilities.forceArchive &&
+          !isSessionArchived(lane, flags) &&
+          (lane.isRunning || lane.isWaiting || lane.status == LaneStatus.error),
     );
     if (!mounted || action == null) return;
     final key = entry.key;
@@ -1410,24 +1415,65 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         }
       case SessionAction.archive:
         await _archive(entry);
+      case SessionAction.forceClose:
+        if (await confirmForceArchive(context) && mounted) {
+          await _forceArchive(entry);
+        }
       case SessionAction.delete:
         if (await confirmSessionDeletion(context, 1)) await _delete(entry);
     }
   }
 
   Future<void> _archive(_SessionEntry entry) async {
+    final archive = !isSessionArchived(entry.lane, entry.flags);
     try {
       await ref
           .read(sessionCleanupProvider)
-          .setArchived(
-            entry.key,
-            entry.lane,
-            !isSessionArchived(entry.lane, entry.flags),
-          );
-    } catch (_) {
-      if (mounted) {
-        _message('Không lưu trữ được session. Hãy thử lại.');
+          .setArchived(entry.key, entry.lane, archive);
+    } catch (error) {
+      if (!mounted) return;
+      final canForce =
+          archive &&
+          capabilitiesFor(
+            ref.read(laneClientProvider(entry.server.profile.id)),
+            entry.lane.id,
+          ).forceArchive;
+      if (canForce && _busyArchiveError(error)) {
+        if (await confirmForceArchive(context) && mounted) {
+          await _forceArchive(entry);
+        }
+        return;
       }
+      _message('Không lưu trữ được session. Hãy thử lại.');
+    }
+  }
+
+  bool _busyArchiveError(Object error) {
+    if (error is StateError) {
+      final text = error.message.toLowerCase();
+      return text.contains('đang chạy') || text.contains('chờ');
+    }
+    return error is RcBridgeException &&
+        const {
+          'session_busy',
+          'terminal_busy',
+          'session_active',
+        }.contains(error.code);
+  }
+
+  Future<void> _forceArchive(_SessionEntry entry) async {
+    try {
+      final warning = await ref
+          .read(sessionCleanupProvider)
+          .forceArchive(entry.key, entry.lane);
+      if (!mounted) return;
+      _message(
+        warning == null
+            ? 'Đã đóng phiên. Lịch sử vẫn được giữ.'
+            : 'Đã lưu trữ phiên nhưng chưa xác định được tiến trình để dừng. Hãy kiểm tra terminal.',
+      );
+    } catch (_) {
+      if (mounted) _message('Không đóng được phiên. Hãy thử lại.');
     }
   }
 

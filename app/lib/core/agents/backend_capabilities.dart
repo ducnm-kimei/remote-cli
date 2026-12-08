@@ -15,6 +15,7 @@ class BackendCapabilities {
     this.imageInput = false,
     this.imageInputReason,
     this.archive = false,
+    this.forceArchive = false,
     this.compact = false,
     this.compactReason,
     this.terminalQueue = false,
@@ -35,6 +36,7 @@ class BackendCapabilities {
        rename = true,
        delete = true,
        archive = true,
+       forceArchive = true,
        terminalQueue = false,
        imageInputReason = null;
 
@@ -56,6 +58,7 @@ class BackendCapabilities {
         rename: values?['rename'] == true,
         delete: values?['delete'] == true,
         archive: values?['archive'] == true,
+        forceArchive: values?['forceArchive'] == true,
         imageInput: values?['imageInput'] == true,
         imageInputReason: values?['imageInputReason'] is String
             ? values!['imageInputReason'] as String
@@ -85,6 +88,7 @@ class BackendCapabilities {
       imageInputReason: values?['imageInputReason'] is String
           ? values!['imageInputReason'] as String
           : null,
+      forceArchive: values?['forceArchive'] == true,
       compact: values?['compact'] == true,
       compactReason: values?['compact'] == true
           ? null
@@ -97,6 +101,7 @@ class BackendCapabilities {
   final bool agents, handoff, rename, delete;
   final bool imageInput;
   final bool archive;
+  final bool forceArchive;
   final String? imageInputReason;
   final bool compact;
   final String? compactReason;
