@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -14,12 +15,26 @@ class CodexWire extends RcBridgeClient {
   final calls = <(String, String, Map<String, dynamic>?)>[];
   final histories = <String?>[];
   final pages = <String?>[];
+  final pending = <Map<String, dynamic>>[];
+  final stream = StreamController<BridgeEvent>.broadcast();
+  String title = 'Codex fixture';
+  bool archived = false;
   bool external = false;
+
+  @override
+  Stream<BridgeEvent> get events => stream.stream;
+
+  @override
+  Future<void> close() async {
+    await stream.close();
+    await super.close();
+  }
 
   Map<String, dynamic> sessionRow(String id) => {
     'id': id,
     'backend': 'codex',
-    'title': 'Codex fixture',
+    'title': title,
+    'archived': archived,
     'directory': '/fixture',
     'createdAt': '2026-12-08T00:00:00Z',
     'createdAtTrusted': true,
@@ -40,6 +55,30 @@ class CodexWire extends RcBridgeClient {
     void Function(HttpHeaders)? onResponse,
   }) async {
     calls.add((method, path, body));
+    if (path == '/models') {
+      expect(query, {'backend': 'codex'});
+      return [
+        {
+          'model': 'fixture-model',
+          'displayName': 'Fixture Vision',
+          'inputModalities': ['text', 'image'],
+          'isDefault': true,
+        },
+        {
+          'model': 'fixture-text',
+          'displayName': 'Fixture Text',
+          'inputModalities': ['text'],
+          'isDefault': false,
+        },
+      ];
+    }
+    if (path == '/permissions') return pending.toList();
+    if (path.startsWith('/permissions/') && path.endsWith('/reply')) {
+      pending.removeWhere(
+        (row) => row['id'] == Uri.decodeComponent(path.split('/')[2]),
+      );
+      return {'ok': true};
+    }
     if (path == '/sessions' && method == 'POST') {
       expect(body!['backend'], 'codex');
       expect(body['directory'], '/fixture');
@@ -50,7 +89,17 @@ class CodexWire extends RcBridgeClient {
       return {'id': body!['id'], 'accepted': true, 'duplicate': false};
     }
     if (path.endsWith('/interrupt')) return {'ok': true};
-    if (path == '/sessions/cdx%3Anative') return sessionRow('cdx:native');
+    if (path == '/sessions/cdx%3Anative') {
+      if (method == 'PATCH') {
+        title = body?['title'] as String? ?? title;
+        archived = body?['archived'] as bool? ?? archived;
+      }
+      if (method == 'DELETE') {
+        expect(body, {'confirmed': true});
+        return {'ok': true};
+      }
+      return sessionRow('cdx:native');
+    }
     throw StateError('Unexpected fixture request: $method $path');
   }
 
@@ -65,6 +114,7 @@ class CodexWire extends RcBridgeClient {
     bool refresh = false,
   }) async {
     expect(backend, 'codex');
+    if (archived) return const BridgeSessionPage([], null);
     pages.add(before);
     return BridgeSessionPage([
       BridgeSession.fromJson(
@@ -114,6 +164,13 @@ void main() {
           'history': true,
           'prompt': true,
           'interrupt': true,
+          'permissions': true,
+          'models': true,
+          'rename': true,
+          'delete': true,
+          'imageInput': true,
+          'archive': true,
+          'complete': true,
         },
       }),
     );

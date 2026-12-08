@@ -33,6 +33,7 @@ class Lane {
     this.accountLabel,
     this.terminalActive = false,
     this.origin,
+    this.autoArchiveEligible = false,
     this.sessionState,
     this.remoteArchived,
     this.archivedBy,
@@ -50,6 +51,7 @@ class Lane {
   final String? accountLabel;
   final bool terminalActive;
   final SessionOrigin? origin;
+  final bool autoArchiveEligible;
   final AgentSessionState? sessionState;
   final bool? remoteArchived;
   final String? archivedBy;
@@ -124,6 +126,7 @@ class Lane {
     String? accountLabel,
     bool? terminalActive,
     SessionOrigin? origin,
+    bool? autoArchiveEligible,
     AgentSessionState? sessionState,
     bool? remoteArchived,
     String? archivedBy,
@@ -140,6 +143,7 @@ class Lane {
     accountLabel: accountLabel ?? this.accountLabel,
     terminalActive: terminalActive ?? this.terminalActive,
     origin: origin ?? this.origin,
+    autoArchiveEligible: autoArchiveEligible ?? this.autoArchiveEligible,
     sessionState: sessionState ?? this.sessionState,
     remoteArchived: remoteArchived ?? this.remoteArchived,
     archivedBy: archivedBy ?? this.archivedBy,

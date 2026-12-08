@@ -177,6 +177,11 @@ class SessionCleanupService {
           .read(sessionPreferencesProvider.notifier)
           .setFlags(key, archived: false);
     } else {
+      if (current.backend == AgentBackendId.codex) {
+        throw StateError(
+          'Codex chưa báo hỗ trợ lưu trữ phiên trên server. Hãy kết nối lại để cập nhật.',
+        );
+      }
       if (bulk && current.backend == AgentBackendId.opencode) {
         throw StateError(
           'opencode cũ chưa hỗ trợ lưu trữ phía server; đã bỏ qua.',

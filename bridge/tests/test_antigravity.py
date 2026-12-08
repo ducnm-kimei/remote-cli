@@ -101,7 +101,8 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(agy["capabilities"], {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                                                "stream": True, "resume": True, "permissions": True,
                                                "history": True, "permissionMode": "interactive", "imageInput": True,
-                                                "archive": True, "complete": True})
+                                               "archive": True, "complete": True, "compact": False,
+                                               "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json."})
         for auth, expected in (("false", False), ("unknown", None)):
             (self.work / "agy-auth").write_text(auth)
             self.refresh()

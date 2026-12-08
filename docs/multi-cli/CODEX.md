@@ -1,4 +1,4 @@
-# Codex CLI — khảo sát, thiết lập và phiên (097–098)
+# Codex CLI — khảo sát, thiết lập và tính năng phiên (097–099)
 
 ## Mốc đã khảo sát
 
@@ -65,8 +65,8 @@ khảo sát. Không tự nâng cấp một Codex đã tồn tại.
 stream/resume sau khi binary đúng 0.161.0 stable, SHA-256 của schema v2 sinh
 bởi binary đúng mốc ở trên, và handshake có đủ các trường bắt buộc. App yêu
 cầu capability `protocol=app-server-v2-0.161.0`; bridge cũ/không nhận ra schema
-giữ điều khiển tắt. Permissions/models/agents/handoff/rename/delete/image input
-vẫn tắt cho Codex.
+giữ điều khiển tắt. Từ 099 bật thêm quyền, model, ảnh, đổi tên, lưu trữ và xoá
+theo giao thức bên dưới; agents/handoff/diskCleanup vẫn tắt.
 
 098/099 phải kiểm tra version và schema/handshake của binary đích, có fixture
 cho mỗi protocol được hỗ trợ trước khi bật capability tương ứng. Version đạt
@@ -146,9 +146,8 @@ thật trong khảo sát này. Kiểm tra đầy đủ do script điều phối 
   một writer bridge cho mỗi thread qua nhiều bridge process. Chỉ đóng terminal
   rồi mới tiếp tục trên app; bridge không kill tiến trình terminal.
 - Dùng approvalPolicy untrusted, approvalsReviewer user, sandbox read-only, networkAccess false và
-  kiểm tra policy hiệu lực ở start/resume. Command/file approval trả decline;
-  permissions approval trả permissions rỗng, scope turn. Hiện thông báo từ
-  chối trong chat; không có pending approval hay tự duyệt. Request lạ trả lỗi,
+  kiểm tra policy hiệu lực ở start/resume. Trong 098 mọi approval bị từ chối;
+  099 chuyển sang duyệt từng yêu cầu trên app như phần sau. Request lạ trả lỗi,
   ngắt transport và tắt điều khiển Codex. Frame/enum điều khiển không nhận ra
   cũng tắt Codex với thông báo “Giao thức Codex chưa được hỗ trợ”.
 
@@ -168,3 +167,59 @@ terminal đều pass; golden chọn CLI đã cập nhật theo mô tả sandbox 
 Codex sessions/setup có 29 test fake pass; 20 test hồi quy response order và
 terminal takeover pass. `git diff --check` sạch. Không chạy `scripts/verify.sh`
 theo yêu cầu giao việc; gate toàn bộ do script điều phối thực hiện.
+
+## Quyền và tính năng ngang hàng (099)
+
+Nguồn đối chiếu bổ sung là các type được sinh trong
+[schema TypeScript v2 của tag rust-v0.161.0](https://github.com/openai/codex/tree/rust-v0.161.0/codex-rs/app-server-protocol/schema/typescript/v2)
+và union `ClientRequest.ts` của cùng tag. Không chạy CLI/model hay đọc dữ liệu
+xác thực/lịch sử thật để xác minh các tính năng này.
+
+| Tính năng | API native và hành vi trên app |
+| --- | --- |
+| Duyệt hoặc từ chối | Request command/file trả `accept` hoặc `decline` vào đúng JSON-RPC request ID; không dùng itemId/approvalId thay ID callback |
+| Quyền bổ sung | Hiển thị profile được yêu cầu; đồng ý trả đúng profile, bỏ các giá trị null, `scope:turn`; từ chối trả profile rỗng |
+| Tự duyệt | Dùng `permission_automation_policy.dart`, Auto access và Auto merge mặc định tắt, chỉ chạy khi app đang mở theo chính sách hiện có |
+| Model | `model/list` có cursor, chỉ model không hidden; gửi ID `model` vào `thread/start`/`turn/start`, không hardcode danh sách model Claude |
+| Ảnh | `inputModalities` của catalog quyết định capability; model chỉ nhận text tắt nút ảnh kèm lý do; `turn/start.input` dùng `image.url` data URL từ snapshot ảnh đã kiểm tra |
+| Đổi tên | `thread/name/set` với native threadId; tên được CLI lưu, không có alias thay thế trong app |
+| Lưu trữ/khôi phục | `thread/archive`/`thread/unarchive`; hai danh sách native archived và chưa archived đồng bộ flags của bridge |
+| Xoá vĩnh viễn | Xác nhận trong action sheet; HTTP DELETE còn bắt buộc `confirmed:true`; archive native trước `thread/delete`, chỉ dọn overlay sau khi native trả thành công |
+| Không bật | Agents, bàn giao phiên và diskCleanup; bridge cũ hoặc protocol chưa xác minh giữ các thao tác tắt, không lưu trữ giả bằng cờ local cho Codex |
+
+“Luôn cho phép” được ẩn trên card và thông báo Codex. Native có quyết định theo
+session và amendment với phạm vi riêng; adapter chỉ duyệt từng yêu cầu, tự duyệt
+theo chính sách phiên vẫn gửi `once`. Không tự thêm execpolicy/network amendment.
+Lệnh không có command rõ ràng, stdin approval, managed-network approval,
+fileChange không phân tích được hoặc có grantRoot, và profile quyền bổ sung
+luôn cần duyệt tay. Lệnh shell có command được phân loại bằng parser chung,
+bao gồm tách merge khỏi access và chặn cú pháp/đăng nhập không phân tích được.
+Đề xuất execpolicy/network amendment không được áp dụng khi trả `accept`;
+chúng không thay thế command trong việc phân loại tự duyệt.
+
+Pending approval không chặn reader/dispatcher của app-server. Bridge phát
+`permission.requested/resolved` và trạng thái waiting/running; GET permissions
+cho phép đồng bộ lại khi reconnect. Hết hạn, interrupt, turn kết thúc hoặc mất
+transport đều giải quyết pending, không duyệt ID đã hết hiệu lực. Yêu cầu ngoài
+turn do bridge sở hữu (bao gồm discovery/history) bị từ chối.
+
+`turn/completed` hợp lệ phát completion và idle qua luồng thông báo chung của
+app. Phiên thành công có thể đi qua chính sách hoàn tất hiện có. Lưu trữ do
+không hoạt động dùng `autoArchiveMinutes` của bridge, kiểm tra lại metadata native,
+pending, process terminal, viewedAt, restoreHold, cây phiên và dry-run trước khi
+gọi archive; worker kiểm tra mỗi phút và khi refresh chủ động. Gửi tiếp phiên đã
+archived gọi unarchive native rồi resume đúng ID.
+Terminal đang giữ phiên vẫn chỉ xem, không nhận approval hay bị sửa/xoá qua app.
+
+Ảnh chỉ ở snapshot và stdin của lượt gửi, không vào SSE/SQLite/log; lịch sử hiện
+nhãn ảnh. Digest chống gửi trùng bao gồm model và hash/nội dung ảnh theo thứ tự.
+Fixture Python/Dart kiểm tra quyết định quyền, tự duyệt, thông báo, timeout/
+disconnect, model/ảnh, thao tác native, xác nhận xoá, các guard tự lưu trữ và
+capability bật/tắt. Chưa smoke các thao tác với tài khoản hay model thật.
+
+Kiểm tra 099: `flutter analyze --no-pub` không có issue; các test Flutter liên
+quan đến Codex, quyền/tự duyệt, thông báo, ảnh, terminal và quản lý phiên đều
+qua, gồm golden chọn CLI đã cập nhật. Có 93 test Python fake qua trong nhóm
+Codex và hồi quy quyền/hoàn tất/lưu trữ/thứ tự phản hồi; test ảnh kiểm tra thêm
+ID part không trùng khi khôi phục tin có cả chữ và ảnh. Không chạy
+`scripts/verify.sh` theo yêu cầu; script điều phối thực hiện gate toàn bộ.

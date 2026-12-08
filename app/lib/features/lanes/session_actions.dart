@@ -11,6 +11,7 @@ Future<SessionAction?> showSessionActions(
   bool canRename = true,
   bool canSummarize = true,
   bool canDelete = true,
+  bool canArchive = true,
 }) => showCupertinoModalPopup<SessionAction>(
   context: context,
   builder: (context) => CupertinoActionSheet(
@@ -22,7 +23,8 @@ Future<SessionAction?> showSessionActions(
         SessionAction.pin: pinned ? 'Bỏ ghim' : 'Ghim lên đầu',
         if (canSummarize)
           SessionAction.summarize: 'Tóm tắt & tiếp tục ở session mới',
-        SessionAction.archive: archived ? 'Bỏ lưu trữ' : 'Lưu trữ',
+        if (canArchive)
+          SessionAction.archive: archived ? 'Bỏ lưu trữ' : 'Lưu trữ',
         if (canDelete) SessionAction.delete: 'Xoá session',
       }.entries)
         CupertinoActionSheetAction(

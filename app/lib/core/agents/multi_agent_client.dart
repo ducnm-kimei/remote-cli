@@ -425,6 +425,7 @@ class MultiAgentClient extends OpencodeClient {
               : 'idle',
           'state': busy ? 'running' : 'idle',
           'origin': signal.origin?.name,
+          'autoArchiveEligible': signal.autoArchiveEligible,
           'liveKind': signal.liveKind,
           'liveOnTerminal': signal.liveOnTerminal,
           'parentSessionId': signal.parentSessionId,
@@ -624,6 +625,10 @@ class MultiAgentClient extends OpencodeClient {
   }) => sendTurn(sessionId, messageId, () async {
     final external = await _confirmOpencode(sessionId);
     if (!external) await recoverDeadOpenCode(sessionId, directory: directory);
+    if (backendForSession(sessionId) == AgentBackendId.opencode &&
+        bridge.processSignals) {
+      await bridge.markSessionInteractive(sessionId);
+    }
     await forSession(sessionId).promptAsync(
       sessionId,
       directory: directory,
@@ -655,6 +660,10 @@ class MultiAgentClient extends OpencodeClient {
   }) => sendTurn(sessionId, messageId, () async {
     final external = await _confirmOpencode(sessionId);
     if (!external) await recoverDeadOpenCode(sessionId, directory: directory);
+    if (backendForSession(sessionId) == AgentBackendId.opencode &&
+        bridge.processSignals) {
+      await bridge.markSessionInteractive(sessionId);
+    }
     await forSession(sessionId).promptWithAttachments(
       sessionId,
       directory: directory,
@@ -671,6 +680,15 @@ class MultiAgentClient extends OpencodeClient {
       bridge.reportRecoveryNotice('opencode', sessionId, promptId: messageId);
     }
   });
+
+  @override
+  Future<void> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) =>
+      forSession(sessionId)
+          .compactSession(sessionId, directory: directory, model: model);
 
   @override
   Future<void> abort(String sessionId, {required String directory}) {
@@ -789,6 +807,8 @@ BackendCapabilities capabilitiesFor(OpencodeClient? client, String id) {
     final selected = client is MultiAgentClient ? client.opencode : client;
     return BackendCapabilities.opencode(
       imageInput: selected?.supportsImageInput ?? true,
+      compact: selected?.supportsContextCompaction ?? false,
+      compactReason: selected?.contextCompactionUnavailableReason,
     );
   }
   final selected = client is MultiAgentClient

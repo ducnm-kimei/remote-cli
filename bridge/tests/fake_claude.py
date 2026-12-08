@@ -19,6 +19,13 @@ if "--version" in sys.argv:
 if sys.argv[1:3] == ["auth", "status"]:
     send({"loggedIn": True, "authMethod": "oauth_token"})
     sys.exit(0)
+if "--no-session-persistence" in sys.argv:
+    row = json.loads(sys.stdin.readline())
+    assert row["type"] == "control_request" and row["request"]["subtype"] == "initialize"
+    commands = [] if Path("compact-disabled").exists() else [{"name": "compact", "description": "Compact history"}]
+    send({"type": "control_response", "response": {"subtype": "success", "request_id": row["request_id"],
+          "response": {"commands": commands}}})
+    sys.exit(0)
 
 sid = sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else sys.argv[sys.argv.index("--resume") + 1]
 config = json.loads(Path(sys.argv[sys.argv.index("--mcp-config") + 1]).read_text())
@@ -50,6 +57,13 @@ for line in sys.stdin:
         Path("received.json").write_text(json.dumps(message))
     with Path("prompts.count").open("a") as counter:
         counter.write("1\n")
+    if text == "/compact":
+        Path("compact-request.json").write_text(json.dumps(message))
+        if not Path("compact-no-boundary").exists():
+            send({"type": "system", "subtype": "compact_boundary", "session_id": sid,
+                  "compact_metadata": {"trigger": "manual", "pre_tokens": 160000}})
+        send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False})
+        continue
     if text == "crash":
         sys.exit(2)
     if text.startswith("auth-") and not Path("auth-enabled").exists():

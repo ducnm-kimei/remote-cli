@@ -81,6 +81,8 @@ final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
 final sessionCompletionSchedulerProvider =
     Provider<void Function(void Function())>((ref) => scheduleMicrotask);
 
+// The legacy inactivity sweeper stays disabled. Successful generated sessions
+// use the separate completion/provenance gate below.
 final autoSessionArchiveEnabledProvider = Provider<bool>((ref) => false);
 
 // One retained controller/SSE stream per server, also while visiting another route.
@@ -362,7 +364,7 @@ class LanesController extends Notifier<LaneState> {
 
   void _scheduleCompletion() {
     if (_completionScheduled || _completing || !ref.mounted) return;
-    if (!ref.read(autoSessionArchiveEnabledProvider)) return;
+    if (!state.lanes.values.any(_completionEligible)) return;
     _completionScheduled = true;
     // Run after the current event batch. CLI checks, not a quiet timer, decide
     // success. No route-bound timer or extra SSE connection is needed.
@@ -436,7 +438,8 @@ class LanesController extends Notifier<LaneState> {
         return;
       }
       if (fresh.state != AgentSessionState.finished ||
-          fresh.status != BridgeSessionStatus.idle) {
+          fresh.status != BridgeSessionStatus.idle ||
+          !fresh.autoArchiveEligible) {
         updateBridgeSession(selected.normalizeSession(fresh));
         return;
       }
@@ -447,7 +450,11 @@ class LanesController extends Notifier<LaneState> {
     final shared = _client;
     if (shared is MultiAgentClient && shared.bridge.processSignals) {
       final signal = await shared.bridge.session(lane.id);
-      if (!current() || signal.liveKind == 'headless') return;
+      if (!current() ||
+          !signal.autoArchiveEligible ||
+          signal.liveKind == 'headless') {
+        return;
+      }
     }
     if (!await (_archiveSupport[selected] ??= selected
         .supportsSessionArchive())) {
@@ -518,6 +525,10 @@ class LanesController extends Notifier<LaneState> {
       final afterStatuses = await selected.sessionStatus(
         directory: lane.directory,
       );
+      final afterSignal =
+          shared is MultiAgentClient && shared.bridge.processSignals
+          ? await shared.bridge.session(lane.id)
+          : null;
       final latest = _current(generation) ? state.lanes[lane.id] : null;
       // The archive's own SSE frame can change updatedAt/archivedAt. Check
       // actual turn identity and work status rather than rejecting that frame.
@@ -527,6 +538,9 @@ class LanesController extends Notifier<LaneState> {
             latest.copyWith(restore: true, remoteArchived: false),
           ) &&
           afterStatuses[lane.id]?.isBusy != true &&
+          (afterSignal == null ||
+              afterSignal.autoArchiveEligible &&
+                  afterSignal.liveKind != 'headless') &&
           successfulSessionTurn(after.messages)?.info.id ==
               finalMessage.info.id;
     } catch (_) {

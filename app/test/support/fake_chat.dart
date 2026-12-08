@@ -116,6 +116,18 @@ class FakeChatClient extends FakeLaneClient {
   final replies = <Map<String, dynamic>>[];
   final historyDirectories = <String>[];
   int aborts = 0;
+  int compactions = 0;
+  Completer<void>? compactionGate;
+  @override
+  Future<void> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) async {
+    compactions++;
+    if (compactionGate != null) await compactionGate!.future;
+  }
+
   bool failPrompt = false;
   bool failReply = false;
   Completer<void>? promptGate;

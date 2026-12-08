@@ -132,6 +132,8 @@ LaneState laneSnapshot({
           : null,
       terminalActive: statuses[session.id]?.type == 'active',
       origin: session is AccountSession ? session.source.origin : null,
+      autoArchiveEligible:
+          session is AccountSession && session.source.autoArchiveEligible,
       sessionState: session is AccountSession ? session.source.state : null,
       remoteArchived: session is AccountSession
           ? session.source.archived
@@ -294,6 +296,10 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       terminalActive:
           info['terminalActive'] as bool? ?? old?.terminalActive ?? false,
       origin: SessionOrigin.parse(info['origin']) ?? old?.origin,
+      autoArchiveEligible:
+          info['autoArchiveEligible'] as bool? ??
+          old?.autoArchiveEligible ??
+          false,
       sessionState: AgentSessionState.parse(info['state']) ?? old?.sessionState,
       remoteArchived: info['remoteArchived'] as bool? ?? old?.remoteArchived,
       archivedBy: info.containsKey('archivedBy')

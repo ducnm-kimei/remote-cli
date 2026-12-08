@@ -29,6 +29,7 @@ class ChatState {
     this.waitingFor,
     this.requestNotice,
     this.stopping = false,
+    this.compacting = false,
     this.error,
     this.sessionError,
     this.authRequired = false,
@@ -90,9 +91,10 @@ class ChatState {
               sessionState == AgentSessionState.waiting);
   final String? waitingFor;
   final String? requestNotice;
-  bool get canReply => connected && !synchronizing && !stopping;
+  bool get canReply => connected && !synchronizing && !stopping && !compacting;
   bool get active => connected && !synchronizing && busy;
   final bool stopping;
+  final bool compacting;
   final String? error;
   final String? sessionError;
   final bool authRequired;
@@ -176,6 +178,7 @@ class ChatState {
     bool clearWaitingFor = false,
     String? requestNotice,
     bool? stopping,
+    bool? compacting,
     String? error,
     String? sessionError,
     bool? authRequired,
@@ -212,6 +215,7 @@ class ChatState {
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     requestNotice: requestNotice ?? this.requestNotice,
     stopping: stopping ?? this.stopping,
+    compacting: compacting ?? this.compacting,
     error: clearError ? null : error ?? this.error,
     sessionError: clearSessionError ? null : sessionError ?? this.sessionError,
     authRequired: authRequired ?? this.authRequired,

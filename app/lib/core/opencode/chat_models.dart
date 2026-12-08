@@ -102,22 +102,30 @@ bool providerUnauthorized(Object? value) {
 }
 
 class ChatModel {
-  const ChatModel({required this.providerId, required this.modelId, this.name});
+  const ChatModel({
+    required this.providerId,
+    required this.modelId,
+    this.name,
+    this.imageInput,
+  });
 
   final String providerId;
   final String modelId;
   final String? name;
+  final bool? imageInput;
   String get id => '$providerId/$modelId';
 
   factory ChatModel.fromJson(Map<String, dynamic> json) => ChatModel(
     providerId: jsonString(json['providerID']) ?? '',
     modelId: jsonString(json['modelID']) ?? jsonString(json['id']) ?? '',
     name: jsonString(json['name']),
+    imageInput: json['imageInput'] is bool ? json['imageInput'] as bool : null,
   );
 
   Map<String, dynamic> toJson() => {
     'providerID': providerId,
     'modelID': modelId,
+    'imageInput': ?imageInput,
   };
 }
 
@@ -344,6 +352,10 @@ class PermissionRequest extends ChatRequest {
   final List<String> patterns;
   final List<String> always;
   final Map<String, dynamic> metadata;
+
+  bool allowsReply(PermissionReply reply) =>
+      metadata['supportedReplies'] is! List ||
+      (metadata['supportedReplies'] as List).contains(reply.name);
 
   factory PermissionRequest.fromJson(Map<String, dynamic> json) =>
       PermissionRequest(

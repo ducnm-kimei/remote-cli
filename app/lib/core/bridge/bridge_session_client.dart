@@ -23,9 +23,11 @@ class BridgePromptException extends OpencodeHttpException {
 class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   BridgeSessionClient(this.bridge, this.backend, BridgeBackendInfo info)
     : _initialAccounts = info.accounts,
-      serverArchive = info.capabilities?['archive'] == true,
-      serverCompletion = info.capabilities?['complete'] == true,
-      diskCleanup = info.capabilities?['diskCleanup'] == true,
+      _serverArchive = info.capabilities?['archive'] == true,
+      _serverCompletion = info.capabilities?['complete'] == true,
+      diskCleanup =
+          backend != AgentBackendId.codex &&
+          info.capabilities?['diskCleanup'] == true,
       _capabilities = BackendCapabilities.bridge(backend, info.capabilities),
       super(baseUrl: bridge.baseUrl, timeout: bridge.timeout);
 
@@ -38,8 +40,14 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final List<BridgeAccount> _initialAccounts;
   List<BridgeAccount> get accounts =>
       bridge.accountSnapshot ?? _initialAccounts;
-  final bool serverArchive;
-  final bool serverCompletion;
+  final bool _serverArchive;
+  final bool _serverCompletion;
+  bool get serverArchive =>
+      _serverArchive &&
+      (backend != AgentBackendId.codex || capabilities.archive);
+  bool get serverCompletion =>
+      _serverCompletion &&
+      (backend != AgentBackendId.codex || capabilities.sessions);
   final bool diskCleanup;
   Future<bool> Function(String sessionId)? confirmActiveSend;
   String? confirmationLiveKind;
@@ -185,6 +193,28 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   @override
   bool get supportsImageInput => capabilities.imageInput;
 
+  @override
+  bool get supportsContextCompaction => capabilities.compact;
+  @override
+  String? get contextCompactionUnavailableReason => capabilities.compactReason;
+
+  @override
+  Future<void> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) => runContextCompaction(
+    sessionId,
+    directory: directory,
+    compact: () async {
+      await bridge.request(
+        'POST',
+        '/sessions/${Uri.encodeComponent(local(sessionId))}/compact',
+        body: {},
+      );
+    },
+  );
+
   OpencodeSession normalizeSession(BridgeSession session) {
     _sessions[session.id] = session;
     _statuses[session.id] = session.status.name;
@@ -222,7 +252,25 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     DateTime? archivedAt,
     bool restore = false,
   }) async {
-    if (!serverArchive || title != null) {
+    if (title != null) {
+      if (!capabilities.rename) {
+        throw StateError('CLI chưa hỗ trợ đổi tên phiên.');
+      }
+      final session = normalizeSession(
+        BridgeSession.fromJson(
+          bridgeObject(
+            await bridge.request(
+              'PATCH',
+              '/sessions/${Uri.encodeComponent(local(id))}',
+              body: {'title': title},
+            ),
+          ),
+        ),
+      );
+      _snapshot = null;
+      return session;
+    }
+    if (!serverArchive) {
       throw StateError('Bridge chưa hỗ trợ thao tác này.');
     }
     final session = normalizeSession(
@@ -230,6 +278,18 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     );
     _snapshot = null;
     return session;
+  }
+
+  @override
+  Future<void> deleteSession(String id, {required String directory}) async {
+    if (!capabilities.delete) throw StateError('CLI chưa hỗ trợ xoá phiên.');
+    await bridge.request(
+      'DELETE',
+      '/sessions/${Uri.encodeComponent(local(id))}',
+      body: {'confirmed': true},
+    );
+    _sessions.remove(local(id));
+    _snapshot = null;
   }
 
   @override
@@ -408,14 +468,48 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   @override
-  Future<ChatOptions> chatOptions({required String directory}) async =>
-      ChatOptions(
-        models: [
-          if (capabilities.models)
-            for (final id in ['sonnet', 'haiku', 'opus'])
-              ChatModel(providerId: backend.name, modelId: id, name: id),
-        ],
-      );
+  Future<ChatOptions> chatOptions({required String directory}) async {
+    if (backend == AgentBackendId.codex && capabilities.models) {
+      try {
+        final response = await bridge.request(
+          'GET',
+          '/models',
+          query: {'backend': 'codex'},
+        );
+        if (response is! List) {
+          throw const FormatException('Danh sách model Codex không hợp lệ.');
+        }
+        final rows = response.map(bridgeObject).toList();
+        ChatModel model(Map<String, dynamic> row) => ChatModel(
+          providerId: backend.name,
+          modelId: row['model'] as String,
+          name: row['displayName'] as String,
+          imageInput:
+              row['inputModalities'] is List &&
+              (row['inputModalities'] as List).contains('image'),
+        );
+        return ChatOptions(
+          models: rows.map(model).toList(),
+          defaultModel: rows
+              .where((row) => row['isDefault'] == true)
+              .map(model)
+              .firstOrNull,
+        );
+      } on RcBridgeException catch (error) {
+        if (error.code == 'codex_protocol_unsupported') {
+          _codexUnsupported = true;
+        }
+        rethrow;
+      }
+    }
+    return ChatOptions(
+      models: [
+        if (capabilities.models)
+          for (final id in ['sonnet', 'haiku', 'opus'])
+            ChatModel(providerId: backend.name, modelId: id, name: id),
+      ],
+    );
+  }
 
   @override
   Future<void> promptAsync(
@@ -579,7 +673,9 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           error.message == 'Claude Code chỉ nhận ảnh tối đa 5 MB mỗi ảnh.'
               ? error.message
               : error.code == 'image_input_unsupported'
-              ? 'Backend này chưa hỗ trợ nhận ảnh. Hãy kết nối lại để cập nhật.'
+              ? backend == AgentBackendId.codex
+                    ? 'Model Codex đã chọn không hỗ trợ nhận ảnh.'
+                    : 'Backend này chưa hỗ trợ nhận ảnh. Hãy kết nối lại để cập nhật.'
               : 'Ảnh đính kèm không hợp lệ. Hãy chọn lại ảnh rồi gửi.',
         );
       }
@@ -620,6 +716,12 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     }
     if (attachments.isNotEmpty && !capabilities.imageInput) {
       throw BridgePromptException(400, 'Backend này chưa hỗ trợ nhận ảnh.');
+    }
+    if (backend == AgentBackendId.codex && model?.imageInput == false) {
+      throw BridgePromptException(
+        400,
+        'Model Codex đã chọn không hỗ trợ nhận ảnh.',
+      );
     }
     if (backend == AgentBackendId.claude &&
         attachments.any((image) => image.sizeBytes > maxClaudeImageBytes)) {
@@ -772,6 +874,8 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         });
       case 'session.resume_failed':
         yield normalized(event.type, data);
+      case 'session.compacted':
+        yield normalized('message.refresh', {});
       case 'session.recovered':
         final message = data['message'];
         if (message is String && message.isNotEmpty) {
@@ -889,6 +993,7 @@ class AccountSession extends OpencodeSession {
     'terminalActive': source.status == BridgeSessionStatus.active,
     'bridgeStatus': source.status.name,
     'origin': ?source.origin?.name,
+    'autoArchiveEligible': source.autoArchiveEligible,
     'state': ?source.state?.name,
     'remoteArchived': ?source.archived,
     'archivedBy': source.archivedBy,

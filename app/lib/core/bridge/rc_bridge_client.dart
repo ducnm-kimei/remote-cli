@@ -381,6 +381,19 @@ class RcBridgeClient {
     await request('POST', '${_sessionPath(id)}/view');
   }
 
+  Future<void> markSessionInteractive(String id) async {
+    try {
+      await request(
+        'POST',
+        '${_sessionPath(id)}/view',
+        body: {'interactive': true},
+      );
+    } on RcBridgeException catch (error) {
+      // Older bridges cannot grant generated-session archive eligibility.
+      if (error.status != 404) rethrow;
+    }
+  }
+
   Future<BridgeSession> archiveSession(
     String id,
     bool archived, {
