@@ -22,6 +22,7 @@ class BackendCapabilities {
   const BackendCapabilities.opencode({
     this.imageInput = true,
     this.compact = true,
+    this.compactReason,
   }) : sessions = true,
        history = true,
        prompt = true,
