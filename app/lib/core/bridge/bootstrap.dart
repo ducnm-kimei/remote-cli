@@ -215,7 +215,8 @@ if not started:
 import hashlib, os, pathlib, sys, tempfile
 source = sys.stdin.buffer.read()
 target = pathlib.Path.home() / '.local/share/remote-cli/bridge/rc_bridge.py'
-same = target.exists() and hashlib.sha256(target.read_bytes()).digest() == hashlib.sha256(source).digest()
+digest = hashlib.sha256(source).hexdigest()
+same = target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == digest
 if not same:
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, name = tempfile.mkstemp(dir=str(target.parent))
@@ -227,7 +228,7 @@ if not same:
         os.replace(name, str(target))
     finally:
         if os.path.exists(name): os.unlink(name)
-print('unchanged' if same else 'changed')
+print('unchanged' if same else 'changed', digest)
 ''';
 
   Future<T> _bind<T>(Future<T> operation) =>
@@ -305,7 +306,10 @@ print('unchanged' if same else 'changed')
             'Nếu là ứng dụng khác, hãy đổi cổng của ứng dụng đó. Sau đó kết nối lại.',
       );
     }
-    final stopped = await _exec(stopListenerCommand);
+    // Stopping allows 15s for the daemon plus 3s for its children.
+    final stopped = await _bind(
+      executor.exec(stopListenerCommand, timeout: const Duration(seconds: 30)),
+    );
     if (stopped.exitCode != 0) {
       throw const RcBridgeException(
         'restart_failed',
@@ -329,8 +333,9 @@ print('unchanged' if same else 'changed')
       );
     }
     final uploaded = await _stdin(uploadCommand, await loadScript());
-    if (uploaded.exitCode != 0 ||
-        !{'changed', 'unchanged'}.contains(uploaded.stdout.trim())) {
+    final upload = RegExp(r'^(?:changed|unchanged) ([0-9a-f]{64})$')
+        .firstMatch(uploaded.stdout.trim());
+    if (uploaded.exitCode != 0 || upload == null) {
       throw const RcBridgeException(
         'upload_failed',
         'Không tải được rc-bridge lên server.',
@@ -341,7 +346,9 @@ print('unchanged' if same else 'changed')
     if (initial.$1 != null &&
         compareSemver(initial.$1!.version, '1.3.0') >= 0 &&
         !forceRestart &&
-        uploaded.stdout.trim() == 'unchanged') {
+        // Compare the running code, not the file: an interrupted update leaves
+        // the new file on disk with the old process still serving.
+        initial.$1!.scriptSha256 == upload[1]) {
       // Migrate only legacy daemons without session metadata. A known fallback
       // stays alive across reconnects until the user explicitly restarts it.
       final needsAqua =

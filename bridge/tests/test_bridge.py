@@ -2,6 +2,7 @@ import base64
 import faulthandler
 import http.client
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -183,6 +184,9 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(body["error"]["code"], "unauthorized")
         status, body = self.request("GET", "/info")
         self.assertEqual(status, 200)
+        # The app restarts a bridge whose loaded code differs from its bundled copy.
+        script = Path(__file__).resolve().parents[1] / "rc_bridge.py"
+        self.assertEqual(body["scriptSha256"], hashlib.sha256(script.read_bytes()).hexdigest())
         def discovered():
             value = self.request("GET", "/info")[1]
             return value if value["backends"][0]["capabilities"].get("compact") else None
