@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -26,7 +27,9 @@ class CodexSessionsTest(unittest.TestCase):
             "#!/usr/bin/env python3", "#!" + sys.executable, 1))
         fake.chmod(0o700)
         self.bridge.codex_binary = str(fake)
-        self.schema = mock.patch.object(rc, "CODEX_SCHEMA_SHA256", hashlib.sha256(SCHEMA).hexdigest())
+        self.surveyed_protocols = dict(rc.CODEX_PROTOCOLS)
+        self.schema = mock.patch.object(rc, "CODEX_PROTOCOLS", {
+            hashlib.sha256(SCHEMA).hexdigest(): rc.CODEX_PROTOCOL})
         self.schema.start()
         # Sanitize ownership discovery rather than inspecting the developer's processes.
         self.processes = rc.ProcessSnapshot({123: {"ppid": 1, "started": 1}})
@@ -547,7 +550,7 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertNotIn("lastAssistantResponseAt", value)
 
     def test_schema_mismatch_fails_before_handshake_or_prompt(self):
-        with mock.patch.object(rc, "CODEX_SCHEMA_SHA256", "0" * 64):
+        with mock.patch.object(rc, "CODEX_PROTOCOLS", {"0" * 64: "app-server-v2-unknown"}):
             code, error = self.request("POST", "/sessions", {"backend": "codex", "directory": str(self.work)})
         self.assertEqual(code, 502)
         self.assertEqual(error["error"]["code"], "codex_protocol_unsupported")
@@ -591,7 +594,62 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/sessions?backend=codex")[0], 502)
         self.assertTrue(self.bridge.codex.unsupported)
 
+    def test_surveyed_hashes_accept_both_versions_and_reject_unknown(self):
+        self.assertEqual(self.surveyed_protocols[
+            "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6"], "app-server-v2-0.161.0")
+        self.assertEqual(self.surveyed_protocols[
+            "d60a49a16685d533adca034f43a5782668c1fc67f752fd774482dd5b838adea6"], "app-server-v2-0.174.0")
+        schema = b'{"fixture":"codex-v2-0.174.0"}\n'
+        with mock.patch.dict(os.environ, {"CODEX_FIXTURE_VERSION": "0.174.0"}), mock.patch.object(
+                rc, "CODEX_PROTOCOLS", {hashlib.sha256(schema).hexdigest(): "app-server-v2-0.174.0"}):
+            info = self.bridge.codex.info(False)
+        self.assertFalse(info["setupOnly"])
+        self.assertEqual(info["compatibility"], "app-server-v2-0.174.0")
+        self.assertEqual(info["capabilities"]["protocol"], "app-server-v2-0.174.0")
+
+    def test_partial_answer_phase_is_accepted_without_becoming_the_final_answer(self):
+        at = int(time.time()) - 600
+        turns = [{"id": "partial-turn", "status": "completed", "startedAt": at - 1, "completedAt": at,
+                  "items": [{"id": "partial-answer", "type": "agentMessage", "text": "Still growing",
+                             "phase": "partial_answer"}]}]
+        sid = self.native_thread(turns=turns)
+        value = self.request("GET", "/sessions/" + sid)[1]
+        self.assertFalse(self.bridge.codex.unsupported)
+        self.assertNotEqual(value.get("lastAssistantResponseId"), "partial-answer")
+
+    def test_daemon_and_unrelated_cwd_writers_do_not_block_display_write_or_archive(self):
+        sid, archived = self.native_thread(), self.native_thread()
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "server": True}
+        self.processes[789] = {"ppid": 1, "backend": "codex", "nativeId": None,
+                               "cwd": str(self.work / "other")}
+        for session in (sid, archived):
+            value = self.request("GET", "/sessions/" + session)[1]
+            self.assertFalse(value.get("liveOnTerminal"))
+            self.assertFalse(value.get("liveKind"))
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.done(sid)
+        self.bridge.auto_archive_minutes = 1
+        with self.bridge.lock, mock.patch.object(rc.time, "time", return_value=time.time() + 3600):
+            self.assertGreaterEqual(self.bridge.codex.archive_inactive(), 1)
+        with self.bridge.lock:
+            self.assertTrue(self.bridge.flag(archived)["archived"])
+
+    def test_unidentified_writer_blocks_only_the_same_working_directory(self):
+        sid = self.create()
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None,
+                               "cwd": str(self.work / "other")}
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.done(sid)
+        self.processes[789] = {"ppid": 1, "backend": "codex", "nativeId": None, "cwd": str(self.work)}
+        self.assertEqual(self.prompt(sid)[0], 409)
+        with mock.patch.object(rc, "process_cwd", return_value=None):
+            del self.processes[789]
+            self.processes[101] = {"ppid": 1, "backend": "codex", "nativeId": None}
+            self.assertEqual(self.prompt(sid)[0], 409)
+
     def test_process_identity_never_treats_prompt_as_a_session_id(self):
+        self.assertTrue(rc.process_identity("codex app-server --listen unix://fixture")["server"])
+        self.assertFalse(rc.process_identity("codex exec")["server"])
         native = str(uuid.uuid4())
         self.assertEqual(rc.process_identity("codex resume " + native)["nativeId"], native)
         self.assertEqual(rc.process_identity("codex exec resume " + native)["nativeId"], native)

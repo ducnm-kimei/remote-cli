@@ -65,7 +65,7 @@ class CodexUnsupportedRetryTest(unittest.TestCase):
         profile = {"installed": True, "version": rc.CODEX_MIN_VERSION, "binary": str(self.binary)}
         self.patches = [
             mock.patch.object(rc, "codex_profile", lambda *a, **k: dict(profile)),
-            mock.patch.object(rc, "CODEX_SCHEMA_SHA256", hashlib.sha256(SCHEMA).hexdigest()),
+            mock.patch.object(rc, "CODEX_PROTOCOLS", {hashlib.sha256(SCHEMA).hexdigest(): rc.CODEX_PROTOCOL}),
         ]
         for patch in self.patches:
             patch.start()
