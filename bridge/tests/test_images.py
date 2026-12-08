@@ -105,15 +105,25 @@ class ImageTest(unittest.TestCase):
         helpers.wait_for(lambda: self.bridge.runtimes[sid].status == "error")
         self.assertFalse(any(row["id"] == "auth-image" for row in self.request("GET", "/sessions/" + sid + "/messages")[1]))
         (self.work / "auth-enabled").touch()
-        self.assertFalse(self.send(sid, [image], pid="auth-image", text="auth-json")[1]["duplicate"])
-        # Observe durable confirmation even when auto-completion already removed
-        # the successful retry's runtime before this request returns.
+        (self.work / "received-image.json").unlink()
+        status, receipt = self.send(sid, [image], pid="auth-image", text="auth-json")
+        self.assertEqual(status, 202, receipt)
+        self.assertFalse(receipt["duplicate"])
         helpers.wait_for(lambda: any(row["id"] == "auth-image" and not row.get("pending") for row in
                                      self.request("GET", "/sessions/" + sid + "/messages")[1]),
                          description="retried image prompt to be confirmed in history")
-        helpers.wait_for(lambda: self.request("GET", "/sessions/" + sid)[1].get("archived"),
-                         description="successful image auth retry to auto-complete")
-        self.assertNotIn(sid, self.bridge.runtimes)
+        self.idle(sid)
+        session = self.request("GET", "/sessions/" + sid)[1]
+        self.assertEqual((session["state"], session["status"]), ("finished", "idle"))
+        self.assertFalse(session["archived"])
+        self.assertIn(sid, [row["id"] for row in self.request("GET", "/sessions?backend=claude")[1]])
+        received = helpers.wait_json(self.work / "received-image.json", lambda row:
+                                     row.get("message", {}).get("content", [{}])[0].get("text") == "auth-json",
+                                     description="retried Claude image prompt")
+        self.assertEqual(received["message"]["content"], [
+            {"type": "text", "text": "auth-json"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                         "data": base64.b64encode(PNG).decode()}}])
         self.assertTrue(self.send(sid, [image], pid="auth-image", text="auth-json")[1]["duplicate"])
 
     def test_bad_metadata_never_reads_payload_or_records_prompt(self):
