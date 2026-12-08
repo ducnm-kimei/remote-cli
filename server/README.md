@@ -27,7 +27,10 @@ server/install.sh
 
 Bộ cài chờ tối đa 15 giây để `GET /global/health` trả HTTP 200, rồi in phiên bản
 và lệnh attach. Chạy lại để cập nhật binary (ví dụ sau khi đổi phiên bản nvm),
-cổng và alias. Khối alias cũ được thay thế, không nhân đôi. Chỉ những file
+cổng và alias. Khối alias cũ được thay thế, không nhân đôi; các dòng alias rcc đã
+có được giữ nguyên (trừ khi có dấu `~/.local/state/remote-cli/aliases-off`).
+Script này không cài rcc và không tự thêm alias rcc; việc bật alias do
+`rcc --setup install` (app gọi sau khi đã cài launcher) thực hiện. Chỉ những file
 `~/.zshrc` / `~/.bashrc` đang tồn tại mới được sửa.
 
 Nếu cổng đã có một server chạy ngoài dịch vụ của bộ cài, lần cài thật sẽ dừng

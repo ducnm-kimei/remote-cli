@@ -35,10 +35,10 @@ TERMINAL_REPLY = re.compile(
 CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t|[1-9])+\Z")
 # Subcommands and flags that never open the interactive screen.
 NON_INTERACTIVE = {
-    "claude": {"-p", "--print", "-v", "--version", "-h", "--help", "agents", "auth", "auto-mode", "doctor",
-               "install", "mcp", "plugin", "plugins", "project", "setup-token", "update", "upgrade"},
-    "agy": {"-p", "--print", "-v", "--version", "-h", "--help", "help", "install", "models", "plugin",
-            "plugins", "update", "changelog"},
+    "claude": {"-p", "--print", "-v", "--version", "-h", "--help", "agents", "auth", "auto-mode", "config",
+               "doctor", "install", "mcp", "plugin", "plugins", "project", "setup-token", "update", "upgrade"},
+    "agy": {"-p", "--print", "-v", "--version", "-h", "--help", "auth", "changelog", "config", "doctor",
+            "help", "install", "mcp", "models", "plugin", "plugins", "update"},
 }
 
 
@@ -491,6 +491,23 @@ def setup_status(home):
             "aliases": {name: "user" if name in taken else "on" if name in enabled else "off" for name in ALIASES}}
 
 
+def alias_marker(home):
+    """Remembers that the user turned aliases off, so installs do not re-enable them."""
+    return os.path.join(home, ".local", "state", "remote-cli", "aliases-off")
+
+
+def set_alias_refusal(home, refused):
+    path = alias_marker(home)
+    if refused:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, "off\n", 0o600)
+    else:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
 def setup(action):
     home = os.path.expanduser("~")
     launcher = os.path.join(home, ".local", "bin", "rcc")
@@ -502,10 +519,13 @@ def setup(action):
                 if read_text(launcher) != LAUNCHER:
                     write_atomic(launcher, LAUNCHER, 0o755)
                 os.chmod(launcher, 0o755)
+                if not os.path.exists(alias_marker(home)):
+                    set_aliases(home, True)
         elif action in ("alias-on", "alias-off"):
             if action == "alias-on" and not setup_status(home)["installed"]:
                 error = "not_installed"
             else:
+                set_alias_refusal(home, action == "alias-off")
                 set_aliases(home, action == "alias-on")
         elif action != "status":
             return 2
@@ -513,7 +533,11 @@ def setup(action):
     except ValueError:
         result, error = setup_status(home), "broken_markers"
     except OSError:
-        result, error = {}, "write_failed"
+        try:
+            result = setup_status(home)
+        except OSError:
+            result = {}
+        error = "write_failed"
     if error:
         result["error"] = error
     print(json.dumps(result))

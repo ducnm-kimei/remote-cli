@@ -10,6 +10,7 @@ import select
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import termios
@@ -269,6 +270,81 @@ class WrappedTerminalTest(unittest.TestCase):
         self.start()
         self.assertEqual(self.request(v=99, op="send", text="x")["error"], "unsupported_protocol")
         self.assertEqual(self.received(), b"")
+
+
+class DirectPassThroughTest(unittest.TestCase):
+    """Without a tty rcc must exec the real CLI unchanged, never a wrapper."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="rcc-", dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        body = "#!/bin/sh\nprintf 'name=%s\\n' \"$(basename \"$0\")\"\nprintf 'args=%s\\n' \"$*\"\ncat\n"
+        for name in ("claude", "agy", "opencode"):
+            path = self.bin / name
+            path.write_text(body)
+            path.chmod(0o755)
+        self.queue = self.root / "queue"
+
+    def run_rcc(self, backend, arguments, data=b"", extra=None):
+        environment = dict(os.environ, PATH="%s:%s" % (self.bin, os.environ["PATH"]),
+                           RCC_DIR=str(self.queue), **(extra or {}))
+        return subprocess.run([sys.executable, "-B", str(RCC), backend] + list(arguments),
+                              input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=environment, timeout=10)
+
+    def test_direct_flags_and_admin_commands_keep_argv_stdin_and_exit_code(self):
+        cases = {
+            "claude": (["-p"], ["--print"], ["--version"], ["--help"], ["mcp", "list"],
+                       ["config", "get", "x"], ["update"], ["doctor"], ["auth", "status"]),
+            "opencode": (["auth", "login"], ["--version"], ["--help"], ["run", "x"]),
+            "agy": (["--version"], ["--help"], ["models"], ["config"], ["update"]),
+        }
+        for backend, argument_sets in cases.items():
+            for arguments in argument_sets:
+                with self.subTest(backend=backend, arguments=arguments):
+                    done = self.run_rcc(backend, arguments, data=b"typed\n")
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn(("name=%s\n" % backend).encode(), done.stdout)
+                    self.assertIn(("args=%s\n" % " ".join(arguments)).encode(), done.stdout)
+                    self.assertIn(b"typed\n", done.stdout)
+        self.assertFalse(self.queue.exists())
+
+    def test_exit_code_survives_an_alias(self):
+        fake = self.bin / "claude"
+        fake.write_text("#!/bin/sh\nexit 3\n")
+        done = self.run_rcc("claude", ["-p"])
+        self.assertEqual(done.returncode, 3)
+
+    def test_a_missing_queue_falls_back_to_the_cli(self):
+        cli = self.bin / "claude"
+        cli.write_text("#!/bin/sh\nprintf 'direct\\n'\nexit 4\n")
+        cli.chmod(0o755)
+        not_a_directory = self.root / "queue-is-a-file"
+        not_a_directory.write_text("")
+        environment = dict(os.environ, PATH="%s:%s" % (self.bin, os.environ["PATH"]),
+                           RCC_DIR=str(not_a_directory))
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        child = subprocess.Popen([sys.executable, "-B", str(RCC), "claude"],
+                                 stdin=slave, stdout=slave, stderr=slave, env=environment)
+        os.close(slave)
+        output, deadline = b"", time.monotonic() + 10
+        try:
+            while child.poll() is None and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.05)[0]:
+                    try:
+                        output += os.read(master, 65536)
+                    except OSError:
+                        break
+            self.assertEqual(child.wait(timeout=2), 4)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        self.assertIn(b"direct", output)
 
 
 class TermiosTest(unittest.TestCase):

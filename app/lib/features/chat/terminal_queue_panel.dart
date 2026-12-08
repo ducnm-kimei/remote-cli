@@ -88,34 +88,6 @@ class TerminalQueuePanel extends StatelessWidget {
   );
 }
 
-/// `now` can only stop a turn that already produced a reply or tool call, so
-/// the copy never promises an immediate stop.
-Future<bool> confirmSendNowInQueue(BuildContext context) async =>
-    await showCupertinoDialog<bool>(
-      context: context,
-      builder: (context) => CupertinoAlertDialog(
-        title: const Text('Dừng và gửi ngay?'),
-        content: const Text(
-          'App sẽ cố dừng lượt đang chạy rồi gửi tin. Chỉ dừng được khi lượt đã '
-          'có câu trả lời hoặc lời gọi tool; lệnh đang dở có thể để file sửa '
-          'dở dang. Nếu chưa dừng được, tin sẽ chờ đến khi terminal rảnh.',
-        ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Huỷ'),
-          ),
-          CupertinoDialogAction(
-            key: const ValueKey('confirm-send-now'),
-            isDestructiveAction: true,
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Dừng và gửi'),
-          ),
-        ],
-      ),
-    ) ==
-    true;
-
 Future<bool> confirmCancelUncertainQueueItem(BuildContext context) async =>
     await showCupertinoDialog<bool>(
       context: context,

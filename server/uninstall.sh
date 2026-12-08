@@ -130,6 +130,8 @@ launcher="$HOME/.local/bin/rcc"
 if [[ -f "$launcher" ]] && grep -qx '# remote-cli rcc launcher' "$launcher"; then run rm -f "$launcher"; fi
 rcc_dir="$HOME/.local/share/remote-cli/rcc"
 if [[ -d "$rcc_dir" ]]; then run rm -rf "$rcc_dir"; fi
+alias_marker="$HOME/.local/state/remote-cli/aliases-off"
+if [[ -e "$alias_marker" ]]; then run rm -f "$alias_marker"; fi
 pty_dir="$HOME/.remotecli/pty"
 if [[ -d "$pty_dir" ]]; then
   for leftover in "$pty_dir"/*.sock "$pty_dir"/*.json; do

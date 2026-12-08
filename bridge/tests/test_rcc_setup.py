@@ -110,10 +110,31 @@ class SetupTest(unittest.TestCase):
     def test_broken_markers_change_nothing(self):
         (self.home / ".bashrc").write_text("# >>> remote-cli >>>\nkeep\n")
         (self.home / ".zshrc").write_text("fine\n")
-        self.setup_action("install")
+        value = self.setup_action("install")
+        self.assertEqual((value["installed"], value.get("error")), (True, "broken_markers"))
         self.assertEqual(self.setup_action("alias-on")["error"], "broken_markers")
         self.assertEqual((self.read(".bashrc"), self.read(".zshrc")),
                          ("# >>> remote-cli >>>\nkeep\n", "fine\n"))
+
+    def test_install_enables_aliases_and_alias_off_survives_reinstall(self):
+        (self.home / ".bashrc").write_text("export A=1\n")
+        self.assertEqual(self.setup_action("install")["aliases"],
+                         {"claude": "on", "agy": "on", "opencode": "on"})
+        self.setup_action("alias-off")
+        marker = self.home / ".local/state/remote-cli/aliases-off"
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.setup_action("install")["aliases"],
+                         {"claude": "off", "agy": "off", "opencode": "off"})
+        self.setup_action("alias-on")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.setup_action("install")["aliases"],
+                         {"claude": "on", "agy": "on", "opencode": "on"})
+
+    def test_a_write_failure_still_installs_the_launcher(self):
+        with mock.patch.object(rcc, "set_aliases", side_effect=OSError("denied")):
+            value = self.setup_action("install")
+        self.assertEqual((value["installed"], value.get("error")), (True, "write_failed"))
+        self.assertTrue(os.access(str(self.launcher), os.X_OK))
 
 
 class ServerScriptTest(unittest.TestCase):
@@ -153,9 +174,13 @@ class ServerScriptTest(unittest.TestCase):
                     path.write_text(rcc.LAUNCHER)
                 block = ("before\n# >>> remote-cli >>>\nalias claude='x'  # rcc\n# <<< remote-cli <<<\n")
                 (self.home / ".bash_profile").write_text(block)
+                marker = self.home / ".local/state/remote-cli/aliases-off"
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text("off\n")
                 done = self.script("uninstall.sh", platform)
                 self.assertEqual(done.returncode, 0, done.stdout)
-                self.assertEqual([path.exists() for path in (launcher, app, sockets)], [False] * 3)
+                self.assertEqual([path.exists() for path in (launcher, app, sockets, marker)],
+                                 [False] * 4)
                 self.assertEqual((self.home / ".bash_profile").read_text(), "before\n")
         launcher.write_text("mine\n")
         self.script("uninstall.sh", "Linux")
@@ -169,6 +194,23 @@ class ServerScriptTest(unittest.TestCase):
         written = done.stdout.split(".zshrc ---")[-1]
         self.assertIn("alias claude='x'  # rcc", done.stdout)
         self.assertNotIn("alias oc='old'", written)
+
+    def test_installer_never_adds_rcc_aliases_itself(self):
+        (self.home / ".zshrc").write_text("export A=1\n")
+        done = self.script("install.sh", "Darwin", "--dry-run")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        for name in ("claude", "agy", "opencode"):
+            self.assertNotIn("alias %s=" % name, done.stdout)
+
+    def test_installer_drops_rcc_aliases_after_refusal(self):
+        (self.home / ".zshrc").write_text(
+            "# >>> remote-cli >>>\nalias claude='x'  # rcc\n# <<< remote-cli <<<\n")
+        marker = self.home / ".local/state/remote-cli/aliases-off"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("off\n")
+        done = self.script("install.sh", "Darwin", "--dry-run")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("alias claude=", done.stdout)
 
 
 if __name__ == "__main__":

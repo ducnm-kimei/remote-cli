@@ -534,7 +534,7 @@ class _ConnectionStep extends StatelessWidget {
   }
 }
 
-/// Optional shell aliases are off by default; changing them always asks first.
+/// Shell aliases are enabled by setup; the switch turns them off or on again.
 class _RccAliasRow extends ConsumerStatefulWidget {
   const _RccAliasRow({required this.serverId, required this.rcc});
 
@@ -550,33 +550,6 @@ class _RccAliasRowState extends ConsumerState<_RccAliasRow> {
   bool _busy = false;
 
   Future<void> _toggle(bool value) async {
-    if (value) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Bật alias rcc?'),
-          content: const Text(
-            'Thêm khối "# >>> remote-cli >>>" vào file cấu hình shell '
-            '(~/.zshrc, ~/.bashrc; macOS dùng ~/.zshrc và ~/.bash_profile) '
-            'để gõ "claude" hoặc "opencode" là mở qua rcc. '
-            'Alias bạn đã tự định nghĩa được giữ nguyên. Bạn có thể tắt lại '
-            'bất cứ lúc nào.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Huỷ'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Bật alias'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-    }
-    if (!mounted) return;
     final ssh = ref
         .read(connectionManagerProvider.notifier)
         .sshFor(widget.serverId);
@@ -612,7 +585,8 @@ class _RccAliasRowState extends ConsumerState<_RccAliasRow> {
       contentPadding: EdgeInsets.zero,
       title: const Text('Alias rcc trong shell'),
       subtitle: Text(
-        'Mặc định tắt. Bật để gõ "claude"/"opencode" là mở qua rcc, dùng được hàng đợi tin nhắn khi terminal bận.'
+        'Gõ "claude"/"opencode" là mở qua rcc, dùng được hàng đợi tin nhắn khi terminal bận. '
+        'Alias chỉ có hiệu lực với terminal mở sau đó.'
         '${problem == null ? '' : '\n$problem'}',
       ),
       trailing: _busy
