@@ -29,11 +29,13 @@ class BridgeBackends {
     this.clients, {
     this.pendingBackends = const {},
     this.discoveryTimedOut = false,
+    this.controlReasons = const {},
   });
   final RcBridgeConnection connection;
   final Map<AgentBackendId, BridgeSessionClient> clients;
   final Set<AgentBackendId> pendingBackends;
   final bool discoveryTimedOut;
+  final Map<AgentBackendId, String> controlReasons;
 }
 
 class BridgeInfoPolling {
@@ -157,14 +159,18 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
         available(AgentBackendId.claude),
         available(AgentBackendId.antigravity),
         state?.enabledBackends.contains(AgentBackendId.opencode) == true,
+        available(AgentBackendId.codex),
       );
     }),
   );
-  if (!config.$1 || (!config.$2 && !config.$3 && !config.$4)) return null;
+  if (!config.$1 || (!config.$2 && !config.$3 && !config.$4 && !config.$5)) {
+    return null;
+  }
   final backends = ref.read(connectionManagerProvider)[serverId]?.backends;
   final needed = {
     if (config.$2) AgentBackendId.claude,
     if (config.$3) AgentBackendId.antigravity,
+    if (config.$5) AgentBackendId.codex,
   };
   final expected = {
     for (final id in needed)
@@ -243,7 +249,8 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
         .firstOrNull;
     var client = discovery.clients[id];
     if (backendInfo != null &&
-        !(id == AgentBackendId.antigravity && backendInfo.discoveryPending)) {
+        !((id == AgentBackendId.antigravity || id == AgentBackendId.codex) &&
+            backendInfo.discoveryPending)) {
       if (client == null ||
           !mapEquals(
             discovery.adapterInfo[id]?.capabilities,
@@ -270,11 +277,18 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
     if (client.capabilities.sessions) clients[id] = client;
   }
   discovery.published = true;
+  final controlReasons = <AgentBackendId, String>{};
+  for (final backend in discovery.info.backends) {
+    final id = AgentBackendId.parse(backend.id);
+    final reason = backend.controlReason;
+    if (id != null && reason != null) controlReasons[id] = reason;
+  }
   return BridgeBackends(
     connection,
     clients,
     pendingBackends: unresolved,
     discoveryTimedOut: unresolved.isNotEmpty && remaining <= Duration.zero,
+    controlReasons: controlReasons,
   );
 }, retry: (count, error) => null);
 

@@ -81,6 +81,8 @@ final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
 final sessionCompletionSchedulerProvider =
     Provider<void Function(void Function())>((ref) => scheduleMicrotask);
 
+final autoSessionArchiveEnabledProvider = Provider<bool>((ref) => false);
+
 // One retained controller/SSE stream per server, also while visiting another route.
 final lanesControllerProvider =
     NotifierProvider.family<LanesController, LaneState, String>(
@@ -314,13 +316,15 @@ class LanesController extends Notifier<LaneState> {
     scheduleMicrotask(() {
       if (ref.mounted) {
         ref.read(outboxControllerProvider(serverId));
-        _idleArchiver = createOpencodeIdleArchiver(
-          ref,
-          serverId,
-          lanes: () => state,
-          enabled: () => !_completing && _refreshing == null,
-          onUpdated: _onEvent,
-        );
+        if (ref.read(autoSessionArchiveEnabledProvider)) {
+          _idleArchiver = createOpencodeIdleArchiver(
+            ref,
+            serverId,
+            lanes: () => state,
+            enabled: () => !_completing && _refreshing == null,
+            onUpdated: _onEvent,
+          );
+        }
         _setClient(ref.read(laneClientProvider(serverId)));
       }
     });
@@ -358,6 +362,7 @@ class LanesController extends Notifier<LaneState> {
 
   void _scheduleCompletion() {
     if (_completionScheduled || _completing || !ref.mounted) return;
+    if (!ref.read(autoSessionArchiveEnabledProvider)) return;
     _completionScheduled = true;
     // Run after the current event batch. CLI checks, not a quiet timer, decide
     // success. No route-bound timer or extra SSE connection is needed.
@@ -936,9 +941,7 @@ class LanesController extends Notifier<LaneState> {
     _transitions.add(
       LaneTransition(event: event, before: before, after: state),
     );
-    if (backendForSession(event.sessionID ?? '') == AgentBackendId.opencode) {
-      ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
-    }
+    ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
   }
 
   Future<void> _resolveLiveProjectDirectory(String directory) async {

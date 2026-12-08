@@ -101,7 +101,6 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
   void onEvent(OpencodeEvent event) {
     final id = event.sessionID;
     if (id == null || _transfers.containsKey(id)) return;
-    if (backendForSession(id) != AgentBackendId.opencode) return;
     final outgoing = ref
         .read(handoffRepositoryProvider)
         .asData
@@ -131,7 +130,11 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
       unawaited(
         inspect(id)
             .then((decision) async {
-              if (decision.reactive && decision.canTransfer) await transfer(id);
+              if (backendForSession(id) == AgentBackendId.opencode &&
+                  decision.reactive &&
+                  decision.canTransfer) {
+                await transfer(id);
+              }
             })
             .catchError((Object _) {
               // Re-evaluate from an authoritative snapshot at the next send/reconnect.
@@ -141,9 +144,6 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
   }
 
   Future<HandoffDecision> inspect(String id, {ChatModel? selectedModel}) {
-    if (backendForSession(id) != AgentBackendId.opencode) {
-      return Future.value(const HandoffDecision());
-    }
     if (!capabilitiesFor(ref.read(laneClientProvider(serverId)), id).handoff) {
       return Future.value(const HandoffDecision());
     }
@@ -157,7 +157,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     String id, {
     ChatModel? selectedModel,
   }) async {
-    final client = _client;
+    final client = sessionClient(ref.read(laneClientProvider(serverId)), id);
     final lanes = ref.read(lanesControllerProvider(serverId));
     final lane = lanes.lanes[id];
     if (client == null ||
@@ -200,24 +200,44 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
           .read(handoffRepositoryProvider.notifier)
           .limit(model.providerId, learned);
     }
-    final profiles = await ref.read(providerRepositoryProvider.future);
-    final declared = profiles
-        .where((p) => p.providerKey == model?.providerId)
-        .firstOrNull
-        ?.maxTurns;
+    int? declared;
+    if (client is! BridgeSessionClient) {
+      final profiles = await ref.read(providerRepositoryProvider.future);
+      declared = profiles
+          .where((p) => p.providerKey == model?.providerId)
+          .firstOrNull
+          ?.maxTurns;
+    }
     ProviderModelInfo? metadata;
     try {
-      final catalog = await client.providerCatalog();
-      metadata = catalog.providers
-          .where((p) => p.id == model?.providerId)
-          .firstOrNull
-          ?.models[model?.modelId];
+      if (client is! BridgeSessionClient) {
+        final catalog = await client.providerCatalog();
+        metadata = catalog.providers
+            .where((p) => p.id == model?.providerId)
+            .firstOrNull
+            ?.models[model?.modelId];
+      }
     } catch (_) {
       // Unknown context limits still use the absolute budget and error limits.
     }
-    final busy =
-        (await client.sessionStatus(directory: lane.directory))[id]?.isBusy ==
-        true;
+    final bool busy;
+    if (client is BridgeSessionClient) {
+      // Inspect only this session. sessionStatus enumerates every backend
+      // session and can also reuse an older list than the live chat snapshot.
+      final snapshot = await client.refreshSession(id);
+      busy =
+          snapshot.status == BridgeSessionStatus.busy ||
+          snapshot.status == BridgeSessionStatus.active ||
+          snapshot.state == AgentSessionState.running ||
+          snapshot.state == AgentSessionState.waiting ||
+          snapshot.waitingFor != null ||
+          snapshot.liveOnTerminal == true ||
+          snapshot.liveKind != null;
+    } else {
+      busy =
+          (await client.sessionStatus(directory: lane.directory))[id]?.isBusy ==
+          true;
+    }
     final decision = const HandoffPolicy().evaluate(
       contextTokens: usage?.contextTokens ?? 0,
       turns: modelTurns(history),
@@ -269,6 +289,9 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
       throw StateError('Lane đã được chuyển. Hãy mở lane kế tiếp.');
     }
     if (!decision.canTransfer) return false;
+    // Bridge handoffs use the existing account/CLI chooser. It preserves the
+    // user's destination and ownership checks instead of silently picking one.
+    if (backendForSession(id) != AgentBackendId.opencode) return false;
     final link = await transfer(id, pending: text, model: model, agent: agent);
     if (link == null) throw StateError('Chưa chuyển được lane. Hãy thử lại.');
     return true;

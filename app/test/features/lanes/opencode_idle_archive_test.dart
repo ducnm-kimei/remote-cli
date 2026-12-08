@@ -761,6 +761,7 @@ void main() {
         );
         ProviderContainer create() => ProviderContainer(
           overrides: [
+            autoSessionArchiveEnabledProvider.overrideWithValue(true),
             secureStoreProvider.overrideWithValue(store),
             laneClientProvider('server')
                 .overrideWith((ref) => ref.watch(connection)),

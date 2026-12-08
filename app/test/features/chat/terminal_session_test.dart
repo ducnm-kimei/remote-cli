@@ -123,6 +123,7 @@ BridgeSessionClient _client(_MetadataBridge bridge) => BridgeSessionClient(
     'id': bridge.backend,
     'installed': true,
     'capabilities': {
+      if (bridge.backend == 'codex') 'protocol': 'app-server-v2-0.161.0',
       'sessions': true,
       'prompt': true,
       'history': true,
@@ -140,13 +141,125 @@ Future<void> _pumpDelivery(WidgetTester tester) async {
 Lane _lane(BridgeSessionClient client, _MetadataBridge bridge) => laneSnapshot(
   projects: const [],
   sessions: [client.normalizeSession(bridge.row)],
-  statuses: {'claude:native': OpencodeSessionStatus(type: bridge.status)},
+  statuses: {
+    '${bridge.backend}:native': OpencodeSessionStatus(type: bridge.status),
+  },
   permissions: const [],
   questions: const [],
   previous: LaneState(),
-).lanes['claude:native']!;
+).lanes['${bridge.backend}:native']!;
 
 void main() {
+  testWidgets(
+    'Codex terminal chat disables composer, shows history and resumes after exit',
+    (tester) async {
+      final bridge = _MetadataBridge()..backend = 'codex';
+      bridge.history.add(
+        BridgeMessage.fromJson({
+          'id': 'denied',
+          'role': 'system',
+          'createdAt': '2026-12-08T00:00:00Z',
+          'parts': [
+            {
+              'id': 'denied-text',
+              'type': 'text',
+              'text': 'Đã từ chối yêu cầu quyền Codex.',
+            },
+          ],
+        }),
+      );
+      final client = _client(bridge);
+      final lane = _lane(client, bridge);
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(FakeSecureStore()),
+          progressPromptProvider.overrideWith((ref) async => null),
+          laneClientProvider('server').overrideWithValue(client),
+          lanesControllerProvider('server').overrideWith(
+            () => FakeLanesController(
+              'server',
+              LaneState(lanes: {lane.id: lane}),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(bridge.close);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: IosTheme.material(Brightness.light),
+            home: ChatScreen(serverId: 'server', lane: lane),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Hãy đóng phiên terminal để tiếp tục'),
+        findsOneWidget,
+      );
+      expect(find.text('Đã từ chối yêu cầu quyền Codex.'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('chat-input')))
+            .enabled,
+        isFalse,
+      );
+      bridge.live = false;
+      bridge.kind = null;
+      bridge.status = 'idle';
+      const key = (serverId: 'server', sessionId: 'codex:native');
+      await container.read(chatControllerProvider(key).notifier).refresh();
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('chat-input')))
+            .enabled,
+        isTrue,
+      );
+      expect(find.byKey(const ValueKey('terminal-live-banner')), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      container.dispose();
+      await tester.pump();
+    },
+  );
+  test('Codex terminal stays read only while idle and resumes after its process exits', () async {
+    final bridge = _MetadataBridge()..backend = 'codex';
+    final client = _client(bridge);
+    client.normalizeSession(bridge.row);
+    var confirmations = 0;
+    client.confirmActiveSend = (_) async {
+      confirmations++;
+      return true;
+    };
+    for (final kind in ['interactive', 'headless']) {
+      bridge.kind = kind;
+      await expectLater(
+        client.promptAsync(
+          'codex:native',
+          directory: '/project',
+          text: 'draft',
+        ),
+        throwsA(isA<BridgePromptException>()),
+      );
+    }
+    expect(bridge.confirmed, isEmpty);
+    expect(confirmations, 0);
+    final state = ChatState(sessionId: 'codex:native', liveOnTerminal: true);
+    expect(state.externalReadOnly, isTrue);
+    expect(state.terminalBusy, isTrue);
+    bridge.live = false;
+    bridge.kind = null;
+    bridge.status = 'idle';
+    await client.promptAsync(
+      'codex:native',
+      directory: '/project',
+      text: 'draft',
+    );
+    expect(bridge.confirmed, [false]);
+    await bridge.close();
+  });
   test('live idle does not count as running, waiting counts separately, old bridge keeps defaults', () async {
     final bridge = _MetadataBridge()..state = 'running';
     final client = _client(bridge);

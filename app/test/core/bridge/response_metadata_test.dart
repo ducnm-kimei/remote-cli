@@ -8,7 +8,11 @@ import 'package:remote_cli/features/lanes/lane_state.dart';
 
 void main() {
   final original = DateTime.utc(2026, 12, 8);
-  for (final backend in [AgentBackendId.claude, AgentBackendId.antigravity]) {
+  for (final backend in [
+    AgentBackendId.claude,
+    AgentBackendId.antigravity,
+    AgentBackendId.codex,
+  ]) {
     test(
       '${backend.name} preserves final/interrupted metadata without inventing historical completion',
       () {

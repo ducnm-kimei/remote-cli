@@ -90,7 +90,11 @@ class _CodexBridge extends FakeBridge {
           'id': 'codex',
           'installed': true,
           'loggedIn': true,
-          'capabilities': {'sessions': true, 'prompt': true},
+          'capabilities': {
+            'sessions': true,
+            'prompt': true,
+            'protocol': 'app-server-v2-0.161.0',
+          },
         },
     ],
   };
@@ -109,7 +113,7 @@ Map<String, dynamic> _infoWithoutAntigravity(_MutableBridge fake) {
 void main() {
   for (final includeCodex in [false, true]) {
     test(
-      'new app ignores Codex session discovery with old/new bridge; includeCodex=$includeCodex',
+      'Codex discovery is additive and keeps the same bridge; includeCodex=$includeCodex',
       () async {
         final fake = _CodexBridge(includeCodex);
         await fake.start();
@@ -143,16 +147,25 @@ void main() {
                 BridgeInfo.fromJson(fake.info),
               );
             }),
+            bridgeInfoPollingProvider.overrideWithValue(
+              const BridgeInfoPolling(timeout: Duration.zero),
+            ),
           ],
         );
         addTearDown(container.dispose);
         final result = await container.read(
           bridgeBackendsProvider('server').future,
         );
-        expect(result!.clients.keys, {AgentBackendId.claude});
-        expect(result.pendingBackends, isEmpty);
+        expect(result!.clients.keys.toSet(), {
+          AgentBackendId.claude,
+          if (includeCodex) AgentBackendId.codex,
+        });
+        expect(result.pendingBackends, {
+          if (!includeCodex) AgentBackendId.codex,
+        });
         expect(container.read(controllableBackendsProvider('server')), {
           AgentBackendId.claude,
+          if (includeCodex) AgentBackendId.codex,
         });
         expect(opens, 1);
         expect(tunnel.closed, isFalse);

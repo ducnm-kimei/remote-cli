@@ -72,6 +72,7 @@ class BridgeBackendInfo {
       loggedIn = json['loggedIn'] as bool?,
       authReason = json['authReason'] as String?,
       binary = json['binary'] as String?,
+      controlReason = json['controlReason'] as String?,
       accounts = json['accounts'] == null
           ? const []
           : bridgeList(json['accounts'], BridgeAccount.fromJson),
@@ -86,6 +87,7 @@ class BridgeBackendInfo {
   final bool? loggedIn;
   final String? authReason;
   final String? binary;
+  final String? controlReason;
   final List<BridgeAccount> accounts;
   // Absence preserves the app's legacy Claude defaults; an empty map disables all.
   final BridgeCapabilities? capabilities;
@@ -261,11 +263,12 @@ class BridgeSession {
   final String? handoffPacketId;
 
   bool get terminalBusy =>
+      backend == 'codex' && (liveOnTerminal == true || liveKind != null) ||
       backend == 'claude' &&
-      liveOnTerminal == true &&
-      liveKind != 'headless' &&
-      (state == AgentSessionState.running ||
-          state == AgentSessionState.waiting);
+          liveOnTerminal == true &&
+          liveKind != 'headless' &&
+          (state == AgentSessionState.running ||
+              state == AgentSessionState.waiting);
 }
 
 class BridgeSessionPage {
@@ -305,6 +308,9 @@ class BridgeMessage {
       turnComplete = json['turnComplete'] == true,
       interrupted = json['interrupted'] == true,
       finish = json['finish'] as String?,
+      tokens = json['tokens'] is Map<String, dynamic>
+          ? Map.unmodifiable(bridgeObject(json['tokens']))
+          : const {},
       parts = bridgeList(json['parts'], BridgePart.fromJson);
 
   final String id;
@@ -315,6 +321,7 @@ class BridgeMessage {
   final bool turnComplete;
   final bool interrupted;
   final String? finish;
+  final Map<String, dynamic> tokens;
   final List<BridgePart> parts;
 }
 

@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Synthetic 0.161.0 app-server. State and audit stay inside its fixture cwd."""
+import json
+from pathlib import Path
+import sys
+import time
+import uuid
+
+SCHEMA = b'{"fixture":"codex-v2-0.161.0"}\n'
+
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.161.0")
+    sys.exit(0)
+if sys.argv[1:] == ["login", "status"]:
+    print("Logged in using ChatGPT", file=sys.stderr)
+    sys.exit(0)
+if "generate-json-schema" in sys.argv:
+    directory = Path(sys.argv[sys.argv.index("--out") + 1])
+    (directory / "codex_app_server_protocol.v2.schemas.json").write_bytes(SCHEMA)
+    sys.exit(0)
+
+root = Path.cwd()
+store, audit = root / "codex-fixture.json", root / "codex-audit.jsonl"
+mode_path = root / "codex-mode.txt"
+mode = mode_path.read_text() if mode_path.exists() else ""
+threads = json.loads(store.read_text()) if store.exists() else {}
+initialized, sequence = False, 0
+active = {}
+
+
+def save():
+    store.write_text(json.dumps(threads))
+
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+
+def notify(method, **params):
+    send({"method": method, "params": params})
+
+
+def reply(rid, **result):
+    send({"id": rid, "result": result})
+
+
+def safe(thread):
+    return {"thread": thread, "approvalPolicy": "untrusted", "approvalsReviewer": "user",
+            "sandbox": {"type": "readOnly", "networkAccess": False}}
+
+
+for line in sys.stdin:
+    row = json.loads(line)
+    with audit.open("a") as stream:
+        stream.write(json.dumps(row) + "\n")
+    method, params, rid = row.get("method"), row.get("params", {}), row.get("id")
+    if method == "initialize":
+        value = {"userAgent": "codex-fixture", "codexHome": str(root), "platformFamily": "unix", "platformOs": "fixture"}
+        if mode == "handshake":
+            del value["platformOs"]
+        reply(True if mode == "boolean-id" else rid, **value)
+    elif method == "initialized":
+        initialized = True
+    elif method and not initialized:
+        send({"id": rid, "error": {"code": -32600, "message": "Initialize first"}})
+    elif method == "thread/start":
+        native = str(uuid.uuid4())
+        at = int(time.time())
+        thread = {"id": native, "cwd": params["cwd"], "createdAt": at, "updatedAt": at,
+                  "status": {"type": "idle"}, "preview": "", "name": None, "turns": []}
+        threads[native] = thread
+        save()
+        value = safe(thread)
+        if mode == "unsafe":
+            value["sandbox"] = {"type": "dangerFullAccess"}
+        if mode == "reviewer":
+            value["approvalsReviewer"] = "auto_review"
+        reply(rid, **value)
+    elif method == "thread/list":
+        if mode == "method":
+            send({"id": rid, "error": {"code": -32601, "message": "Method not available"}})
+            continue
+        values = sorted(threads.values(), key=lambda value: value["updatedAt"], reverse=True)
+        if mode == "enum":
+            values = [dict(value, status={"type": "futureControl"}) for value in values]
+        if params.get("cwd"):
+            values = [value for value in values if value["cwd"] == params["cwd"]]
+        offset = int(params.get("cursor") or 0)
+        # Force multiple native pages regardless of requested limit.
+        reply(rid, data=values[offset:offset + 2], nextCursor=str(offset + 2) if len(values) > offset + 2 else None)
+    elif method in ("thread/read", "thread/resume"):
+        thread = threads[params["threadId"]]
+        reply(rid, **safe(dict(thread, turns=[])))
+    elif method == "thread/unsubscribe":
+        reply(rid, status="unsubscribed")
+    elif method == "thread/turns/list":
+        turns = list(reversed(threads[params["threadId"]]["turns"]))
+        offset = int(params.get("cursor") or 0)
+        reply(rid, data=turns[offset:offset + 2], nextCursor=str(offset + 2) if len(turns) > offset + 2 else None)
+    elif method == "thread/items/list":
+        items = [{"turnId": turn["id"], "item": item, "startedAtMs": turn["startedAt"] * 1000 + index,
+                  "completedAtMs": (turn.get("completedAt") or turn["startedAt"]) * 1000}
+                 for turn in threads[params["threadId"]]["turns"] for index, item in enumerate(turn["items"])]
+        items.reverse()
+        offset = int(params.get("cursor") or 0)
+        reply(rid, data=items[offset:offset + 2], nextCursor=str(offset + 2) if len(items) > offset + 2 else None)
+    elif method == "turn/start":
+        native = params["threadId"]
+        thread = threads[native]
+        turn_id = str(uuid.uuid4())
+        text = params["input"][0]["text"]
+        user = {"type": "userMessage", "id": "user-" + turn_id, "clientId": params["clientUserMessageId"],
+                "content": params["input"]}
+        turn = {"id": turn_id, "status": "inProgress", "startedAt": int(time.time()) + len(thread["turns"]), "items": [user]}
+        thread["turns"].append(turn)
+        thread["updatedAt"] += 1
+        save()
+        active[native] = turn
+        reply(rid, turn=dict(turn, status="futureStatus" if text == "bad-start" else "inProgress", items=[]))
+        notify("turn/started", threadId=native, turn=dict(turn, items=[]))
+        if text == "malformed":
+            send(["invalid frame"])
+            continue
+        if text in ("approval", "file-approval", "permissions", "unknown-request"):
+            request_method = {"approval": "item/commandExecution/requestApproval", "file-approval": "item/fileChange/requestApproval",
+                              "permissions": "item/permissions/requestApproval", "unknown-request": "item/future/requestApproval"}[text]
+            send({"id": "server-approval", "method": request_method,
+                  "params": {"threadId": native, "turnId": turn_id, "itemId": "approval-item"}})
+            continue
+        tool = {"type": "commandExecution", "id": "tool-" + turn_id, "command": "fixture-read", "cwd": thread["cwd"],
+                "commandActions": [], "status": "inProgress", "aggregatedOutput": ""}
+        turn["items"].append(tool)
+        notify("item/started", threadId=native, turnId=turn_id, item=tool)
+        notify("item/commandExecution/outputDelta", threadId=native, turnId=turn_id, itemId=tool["id"], delta="fixture output")
+        tool.update(status="completed", aggregatedOutput="fixture output")
+        notify("item/completed", threadId=native, turnId=turn_id, item=tool)
+        item = {"type": "agentMessage", "id": "answer-" + turn_id, "text": "", "phase": "final_answer"}
+        turn["items"].append(item)
+        notify("item/started", threadId=native, turnId=turn_id, item=item)
+        notify("item/agentMessage/delta", threadId=native, turnId=turn_id, itemId=item["id"], delta="Fixture answer")
+        item["text"] = "Fixture answer"
+        notify("item/completed", threadId=native, turnId=turn_id, item=item)
+        if text == "hold":
+            save()
+            continue
+        turn.update(status="completed", completedAt=turn["startedAt"] + 1)
+        save()
+        notify("turn/completed", threadId=native, turn=turn)
+    elif method == "turn/interrupt":
+        native = params["threadId"]
+        turn = active[native]
+        assert params["turnId"] == turn["id"]
+        turn.update(status="interrupted", completedAt=turn["startedAt"] + 1)
+        save()
+        reply(rid)
+        notify("turn/completed", threadId=native, turn=turn)
+    elif rid == "server-approval":
+        for native, turn in active.items():
+            if turn["status"] == "inProgress":
+                turn.update(status="completed", completedAt=int(time.time()))
+                save()
+                notify("turn/completed", threadId=native, turn=turn)
+    elif method:
+        send({"id": rid, "error": {"code": -32601, "message": "Unknown fixture method"}})

@@ -13,6 +13,7 @@ import 'package:remote_cli/features/chat/message_view.dart';
 import 'package:remote_cli/features/chat/request_cards.dart';
 import 'package:remote_cli/features/handoff/account_handoff_controller.dart';
 import 'package:remote_cli/features/handoff/account_handoff_models.dart';
+import 'package:remote_cli/features/handoff/account_handoff_widgets.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
@@ -49,13 +50,14 @@ class _GoldenBridgeWire extends RcBridgeClient {
 }
 
 class _FixtureClient extends BridgeSessionClient {
-  _FixtureClient(this.history)
+  _FixtureClient(this.history, {this.busy = true})
     : super(
         _GoldenBridgeWire(),
         AgentBackendId.claude,
         BridgeBackendInfo.fromJson({'id': 'claude', 'installed': true}),
       );
   final List<Map<String, dynamic>> history;
+  final bool busy;
   @override
   Future<BridgeSession> refreshSession(String id) async =>
       BridgeSession.fromJson({
@@ -63,7 +65,7 @@ class _FixtureClient extends BridgeSessionClient {
         'backend': 'claude',
         'title': 'Rà soát đăng nhập',
         'directory': FakeBridge.directory,
-        'status': 'busy',
+        'status': busy ? 'busy' : 'idle',
         'createdAt': '2026-12-05T10:00:00Z',
         'updatedAt': '2026-12-05T10:02:00Z',
       });
@@ -83,22 +85,83 @@ class _FixtureClient extends BridgeSessionClient {
   @override
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
-  }) async => {_id: const OpencodeSessionStatus(type: 'busy')};
+  }) async => {_id: OpencodeSessionStatus(type: busy ? 'busy' : 'idle')};
   @override
   Future<List<PermissionRequest>> permissionRequests({
     required String directory,
   }) async => [
-    PermissionRequest(
-      id: 'claude:permission-1',
-      sessionId: _id,
-      permission: 'Read',
-      patterns: const ['/home/user/project/sample.txt'],
-    ),
+    if (busy)
+      PermissionRequest(
+        id: 'claude:permission-1',
+        sessionId: _id,
+        permission: 'Read',
+        patterns: const ['/home/user/project/sample.txt'],
+      ),
   ];
 }
 
 void main() {
   setUpAll(loadSheetTestFonts);
+  testWidgets(
+    'Claude measured context shows its budget warning and opens the handoff chooser',
+    (tester) async {
+      usePhoneViewport(tester);
+      final history = await tester.runAsync(claudeBridgeFixture);
+      history!.last['tokens'] = {
+        'input': 2,
+        'output': 8,
+        'reasoning': 0,
+        'cache': {'read': 150000, 'write': 222},
+      };
+      final client = _FixtureClient(history, busy: false);
+      final lane = Lane(
+        id: _id,
+        backend: AgentBackendId.claude,
+        title: 'Rà soát đăng nhập',
+        directory: FakeBridge.directory,
+        projectId: 'bridge:${FakeBridge.directory}',
+        updatedAt: DateTime.utc(2026, 12, 5, 10, 2),
+      );
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(FakeSecureStore()),
+          accountHandoffProvider((serverId: 'server', sessionId: _id))
+              .overrideWith(_GoldenAccountHandoff.new),
+          laneClientProvider('server').overrideWithValue(client),
+          lanesControllerProvider('server').overrideWith(
+            () => FakeLanesController('server', LaneState(lanes: {_id: lane})),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(client.bridge.close);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: SheetTestApp(
+            home: ChatScreen(serverId: 'server', lane: lane),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('context-meter')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('context-meter')));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(SnackBar),
+          matching: find.textContaining('ngân sách 150K'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Context của lane'), findsOneWidget);
+      await tester.tap(find.text('Chuyển tài khoản/CLI…'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AccountHandoffChoices), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets(
     'Claude history has collapsed activity, permission card and supported controls',
     (tester) async {
@@ -163,6 +226,7 @@ void main() {
       );
       expect(find.byTooltip('Chọn agent'), findsNothing);
       expect(find.byTooltip('Chọn model'), findsOneWidget);
+      expect(find.byKey(const ValueKey('context-meter')), findsNothing);
       expect(find.text('Claude · claude1'), findsOneWidget);
       await expectLater(
         find.byKey(const ValueKey('sheet-test-capture')),

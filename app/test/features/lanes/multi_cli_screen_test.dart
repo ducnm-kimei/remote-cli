@@ -49,6 +49,7 @@ void main() {
     bool selecting = false,
     bool withAccounts = false,
     bool singleAccounts = false,
+    bool withCodex = false,
   }) async {
     usePhoneViewport(tester);
     tester.view.physicalSize = const Size(430, 1100);
@@ -134,6 +135,10 @@ void main() {
     final agy = lane(AgentBackendId.antigravity, 'Dựng giao diện', 30);
     final container = ProviderContainer(
       overrides: [
+        if (withCodex)
+          sessionReadyBackendsProvider(
+            'one',
+          ).overrideWithValue({AgentBackendId.opencode, AgentBackendId.codex}),
         if (withAccounts || singleAccounts) ...[
           for (final id in ['one', 'two']) ...[
             claudeAccountInfoProvider(id).overrideWith(
@@ -181,7 +186,7 @@ void main() {
             'one',
             LaneState(
               projects: [
-                if (withAccounts || singleAccounts)
+                if (withAccounts || singleAccounts || withCodex)
                   OpencodeProject(id: 'fixture', worktree: '/workspace/demo'),
               ],
               lanes: {oc.id: oc},
@@ -204,6 +209,12 @@ void main() {
         ),
         additionalBackendLanesProvider('one').overrideWithValue({
           AgentBackendId.claude: LaneState(lanes: {cc.id: cc}),
+          if (withCodex)
+            AgentBackendId.codex: LaneState(
+              lanes: {
+                'shared-id': lane(AgentBackendId.codex, 'Codex fixture', 15),
+              },
+            ),
         }),
         additionalBackendLanesProvider('two').overrideWithValue({
           AgentBackendId.antigravity: LaneState(lanes: {agy.id: agy}),
@@ -312,10 +323,38 @@ void main() {
     },
   );
 
+  testWidgets('new session offers all four CLIs for setup', (tester) async {
+    final container = await setup(tester);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const SheetTestApp(
+          home: GlobalLanesScreen(initialServerId: 'one'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('new-session')));
+    await tester.pumpAndSettle();
+    final sheet = find.byKey(const ValueKey('new-session-capture'));
+    expect(
+      find.descendant(of: sheet, matching: find.byType(CliLogo)),
+      findsNWidgets(4),
+    );
+    expect(
+      find.descendant(of: sheet, matching: find.text('opencode')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: sheet, matching: find.text('Claude Code')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets(
-    'new session offers implemented CLI and disables Codex sessions',
+    'Codex appears in the list and can be selected for a new session',
     (tester) async {
-      final container = await setup(tester);
+      final container = await setup(tester, withCodex: true);
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: container,
@@ -325,21 +364,34 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('session-row-one/codex:shared-id'));
+      expect(row, findsOneWidget);
+      expect(
+        tester
+            .widget<CliLogo>(
+              find.descendant(of: row, matching: find.byType(CliLogo)),
+            )
+            .backend,
+        AgentBackendId.codex,
+      );
       await tester.tap(find.byKey(const ValueKey('new-session')));
       await tester.pumpAndSettle();
-      final sheet = find.byKey(const ValueKey('new-session-capture'));
+      final picker = find.byKey(const ValueKey('session-cli-codex'));
+      await tester.ensureVisible(picker);
+      await tester.tap(picker);
+      await tester.pumpAndSettle();
       expect(
-        find.descendant(of: sheet, matching: find.byType(CliLogo)),
-        findsNWidgets(4),
-      );
-      expect(
-        find.descendant(of: sheet, matching: find.text('opencode')),
+        find.descendant(
+          of: picker,
+          matching: find.byIcon(CupertinoIcons.check_mark),
+        ),
         findsOneWidget,
       );
       expect(
-        find.descendant(of: sheet, matching: find.text('Claude Code')),
+        find.byKey(const ValueKey('first-session-message')),
         findsOneWidget,
       );
+      expect(tester.takeException(), isNull);
     },
   );
 
