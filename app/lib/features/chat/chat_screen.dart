@@ -17,6 +17,8 @@ import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
 import '../../core/bridge/bridge_session_client.dart'
     show maxClaudeImageBytes, terminalBusyMessage;
+import '../../core/bridge/models.dart'
+    show TerminalQueueItem, TerminalQueueItemState, TerminalQueueMode;
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
@@ -52,6 +54,8 @@ import 'session_automation.dart';
 import 'session_automation_controls.dart';
 import 'permission_automation_policy.dart';
 import 'session_view_heartbeat.dart';
+import 'terminal_queue_controller.dart';
+import 'terminal_queue_panel.dart';
 
 class _AutoApprovalProgress extends ConsumerWidget {
   const _AutoApprovalProgress({required this.chatKey});
@@ -115,8 +119,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   bool _atBottom = true;
   bool _newMessages = false;
   bool _pickingImage = false;
+  bool _sendNow = false;
   final _requestKeys = <String, GlobalKey>{};
   ChatKey get _key => (serverId: widget.serverId, sessionId: widget.lane.id);
+  TerminalQueueKey get _queueKey =>
+      (serverId: widget.serverId, sessionId: widget.lane.id);
   ChatController get _controller =>
       ref.read(chatControllerProvider(_key).notifier);
 
@@ -196,14 +203,68 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  bool get _queueMode {
+    final state = ref.read(chatControllerProvider(_key));
+    final capabilities = capabilitiesFor(
+      ref.read(laneClientProvider(widget.serverId)),
+      widget.lane.id,
+    );
+    return capabilities.terminalQueue &&
+        state.liveOnTerminal &&
+        state.liveKind != 'headless';
+  }
+
   Future<void> _send() async {
-    if (ref.read(chatControllerProvider(_key)).terminalBusy) {
+    final text = _text.text;
+    final attachments = ref.read(chatPreferencesProvider(_key)).attachments;
+    final state = ref.read(chatControllerProvider(_key));
+    if (_queueMode) {
+      if (attachments.isNotEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Hàng đợi terminal chỉ nhận tin nhắn văn bản.'),
+          ),
+        );
+        return;
+      }
+      if (text.trim().isEmpty) return;
+      final mode = _sendNow ? TerminalQueueMode.now : TerminalQueueMode.idle;
+      if (mode == TerminalQueueMode.now &&
+          !await confirmSendNowInQueue(context)) {
+        return;
+      }
+      if (!mounted) return;
+      _text.clear();
+      ref.read(chatPreferencesProvider(_key).notifier).draft('');
+      final sent = await ref
+          .read(terminalQueueControllerProvider(_queueKey).notifier)
+          .enqueue(text, mode: mode);
+      if (!mounted) return;
+      if (!sent) {
+        _text.text = text;
+        ref.read(chatPreferencesProvider(_key).notifier).draft(text);
+        setState(() {});
+        final error = ref
+            .read(terminalQueueControllerProvider(_queueKey))
+            .error;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error ?? 'Không đưa được tin vào hàng đợi terminal.'),
+          ),
+        );
+      } else {
+        _atBottom = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _bottom();
+        });
+      }
+      return;
+    }
+    if (state.terminalBusy) {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text(terminalBusyMessage)));
       return;
     }
-    final text = _text.text;
-    final attachments = ref.read(chatPreferencesProvider(_key)).attachments;
     if (text.trim().isEmpty && attachments.isEmpty) return;
     final priorIds = ref
         .read(chatControllerProvider(_key))
@@ -241,6 +302,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 : 'Không gửi được tin nhắn. Bấm Gửi lại dưới tin để thử lại.',
           ),
         ),
+      );
+    }
+  }
+
+  Future<void> _cancelQueueItem(TerminalQueueItem item) async {
+    if (item.state == TerminalQueueItemState.unknown &&
+        !await confirmCancelUncertainQueueItem(context)) {
+      return;
+    }
+    if (!mounted) return;
+    final ok = await ref
+        .read(terminalQueueControllerProvider(_queueKey).notifier)
+        .cancel(item.id);
+    if (!ok && mounted) {
+      final error = ref.read(terminalQueueControllerProvider(_queueKey)).error;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error ?? 'Không huỷ được tin đang chờ.')),
       );
     }
   }
@@ -701,6 +779,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ref.watch(laneClientProvider(widget.serverId)),
       widget.lane.id,
     );
+    final queueMode =
+        capabilities.terminalQueue &&
+        state.liveOnTerminal &&
+        state.liveKind != 'headless';
+    final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
+    final queueItems = queueState.items;
     final permissions = state.requests.whereType<PermissionRequest>().toList();
     // Excluding permissions before grouping also keeps activity blocks stable
     // when a request is anchored between two tool calls.
@@ -761,8 +845,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final modelImageInput =
         widget.lane.backend != AgentBackendId.codex ||
         catalogModel?.imageInput == true;
-    final canAttachImage = capabilities.imageInput && modelImageInput;
-    final imageInputReason = capabilities.imageInput && !modelImageInput
+    final canAttachImage =
+        capabilities.imageInput && modelImageInput && !queueMode;
+    final imageInputReason = queueMode
+        ? 'Hàng đợi terminal chỉ nhận văn bản.'
+        : capabilities.imageInput && !modelImageInput
         ? 'Model Codex đã chọn không hỗ trợ nhận ảnh.'
         : capabilities.imageInputReason ?? 'Backend này chưa hỗ trợ nhận ảnh';
     final agent =
@@ -940,9 +1027,29 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ? 'Phiên Codex đang mở ở terminal — chỉ xem. Hãy đóng phiên terminal để tiếp tục.'
                         : widget.lane.backend != AgentBackendId.claude
                         ? 'Phiên đang mở ở terminal.'
+                        : queueMode
+                        ? 'Phiên mở qua rcc — tin nhắn vào hàng đợi terminal, gửi khi rảnh hoặc chọn gửi ngay.'
                         : state.terminalBusy
                         ? terminalBusyMessage
                         : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
+                  ),
+                ),
+              if (state.liveOnTerminal &&
+                  !accountLimited &&
+                  !queueMode &&
+                  widget.lane.backend == AgentBackendId.claude)
+                Padding(
+                  key: const ValueKey('rcc-queue-hint'),
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  child: Text(
+                    'Mở phiên bằng "rcc claude" để gửi tin khi terminal bận.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: IosColors.resolve(
+                        IosColors.secondaryLabel,
+                        context,
+                      ),
+                    ),
                   ),
                 ),
               if (state.liveKind == 'headless' && !accountLimited)
@@ -1368,6 +1475,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ),
                       ),
                       _AutoApprovalProgress(chatKey: _key),
+                      TerminalQueuePanel(
+                        items: queueItems,
+                        reason: (item) => terminalQueueReason(
+                          item,
+                          liveOnTerminal: state.liveOnTerminal,
+                          sessionState: state.sessionState,
+                          waitingForPermission: state.requests.isNotEmpty,
+                        ),
+                        onCancel: _cancelQueueItem,
+                      ),
                       Container(
                         padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
                         decoration: BoxDecoration(
@@ -1385,6 +1502,44 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            if (queueMode)
+                              Padding(
+                                key: const ValueKey('queue-mode'),
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: SizedBox(
+                                  width: double.infinity,
+                                  child: CupertinoSlidingSegmentedControl<bool>(
+                                    groupValue: _sendNow,
+                                    onValueChanged: (value) {
+                                      if (value != null) {
+                                        setState(() => _sendNow = value);
+                                      }
+                                    },
+                                    children: const {
+                                      false: Padding(
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 4,
+                                        ),
+                                        child: Text(
+                                          'Gửi khi rảnh',
+                                          style: TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                      true: Padding(
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 4,
+                                        ),
+                                        child: Text(
+                                          'Dừng và gửi ngay',
+                                          style: TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    },
+                                  ),
+                                ),
+                              ),
                             if (preferences.attachments.isNotEmpty)
                               SizedBox(
                                 height: 76,
@@ -1539,7 +1694,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 4),
-                                if (capabilities.prompt &&
+                                if (!queueMode &&
+                                    capabilities.prompt &&
                                     (capabilities.handoff || state.stopping) &&
                                     state.busy &&
                                     (_text.text.trim().isNotEmpty ||
@@ -1575,14 +1731,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     busy: state.stopping,
                                     icon: Icons.stop_rounded,
                                     label: 'Dừng agent',
+                                  ),
+                                if (queueMode)
+                                  ChatComposerButton(
+                                    key: const ValueKey('queue-send'),
+                                    label: _sendNow
+                                        ? 'Dừng và gửi ngay'
+                                        : 'Gửi khi rảnh',
+                                    primary: true,
+                                    onPressed:
+                                        !transferring &&
+                                            outgoing == null &&
+                                            _text.text.trim().isNotEmpty
+                                        ? _send
+                                        : null,
+                                    icon: _sendNow
+                                        ? Icons.bolt_rounded
+                                        : Icons.schedule_rounded,
                                   )
-                                else
+                                else if (!state.busy)
                                   ChatComposerButton(
                                     key: const ValueKey('chat-send'),
                                     onPressed:
                                         capabilities.prompt &&
                                             !state.externalReadOnly &&
-                                            !state.busy &&
                                             !transferring &&
                                             outgoing == null &&
                                             (widget.lane.backend !=
