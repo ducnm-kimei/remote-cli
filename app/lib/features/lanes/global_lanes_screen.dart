@@ -1381,6 +1381,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       canSummarize:
           lane.backend == AgentBackendId.opencode && capabilities.handoff,
       canDelete: capabilities.delete,
+      canArchive: lane.backend != AgentBackendId.codex || capabilities.archive,
     );
     if (!mounted || action == null) return;
     final key = entry.key;

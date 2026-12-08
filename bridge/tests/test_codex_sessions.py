@@ -1,8 +1,10 @@
-"""098 contract tests: fake binary, native API history, no credentials or real transcripts."""
+"""098/099 contracts: fake native API, no credentials or real transcripts."""
+import base64
 import hashlib
 import json
 from pathlib import Path
 import sys
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -60,10 +62,12 @@ class CodexSessionsTest(unittest.TestCase):
         info = self.bridge.codex.info(False)
         self.assertFalse(info["setupOnly"])
         caps = info["capabilities"]
-        for key in ("sessions", "history", "prompt", "interrupt", "resume", "stream"):
+        for key in ("sessions", "history", "prompt", "interrupt", "resume", "stream", "permissions", "models",
+                    "rename", "delete", "imageInput", "archive", "complete"):
             self.assertTrue(caps[key])
-        for key in ("permissions", "models", "rename", "delete", "imageInput", "handoff"):
+        for key in ("agents", "handoff", "diskCleanup"):
             self.assertFalse(caps[key])
+        self.assertEqual(caps["permissionMode"], "interactive")
         shared.wait_for(lambda: len(self.audit()) >= 2, description="initialized notification persisted by fake")
         frames = self.audit()
         self.assertEqual([row["method"] for row in frames[:2]], ["initialize", "initialized"])
@@ -200,23 +204,224 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertEqual(len([row for row in self.audit() if row.get("method") == "turn/start"]), 2)
         self.assertEqual(self.request("POST", "/sessions/" + sid + "/view", {})[0], 200)
 
-    def test_permission_requests_are_denied_visible_and_durable(self):
-        sid = self.create()
-        self.prompt(sid, "approval")
-        self.done(sid)
-        approval = next(row for row in self.audit() if row.get("id") == "server-approval")
-        self.assertEqual(approval["result"], {"decision": "decline"})
-        self.assertEqual(self.bridge.permissions(), [])
-        history = self.request("GET", "/sessions/" + sid + "/messages")[1]
-        self.assertTrue(any("Đã từ chối" in part.get("text", "") for row in history for part in row["parts"]))
+    def approval(self, sid, text="approval"):
+        self.assertEqual(self.prompt(sid, text)[0], 202)
+        shared.wait_for(lambda: self.bridge.permissions(), timeout=5, description="Codex approval in app")
+        pending = self.request("GET", "/permissions")[1]
+        self.assertEqual(len(pending), 1)
+        return pending[0]
 
-    def test_file_and_additional_permissions_are_never_granted(self):
+    def test_permission_approval_and_rejection_use_exact_native_request_id(self):
+        sid = self.create()
+        for decision, expected in (("once", "accept"), ("reject", "decline")):
+            request = self.approval(sid)
+            self.assertEqual(request["backend"], "codex")
+            self.assertEqual(request["sessionId"], sid)
+            self.assertEqual(request["input"]["command"], "git status")
+            self.assertFalse(request["input"]["requiresManualApproval"])
+            self.assertEqual(self.bridge.runtimes[sid].state, "waiting")
+            path = "/permissions/" + request["id"] + "/reply"
+            self.assertEqual(self.request("POST", path, {"decision": "always"})[0], 400)
+            self.assertEqual(self.request("POST", path, {"decision": decision})[0], 200)
+            self.done(sid)
+            self.assertEqual([row["result"] for row in self.audit() if row.get("id") == "server-approval"][-1],
+                             {"decision": expected})
+            self.assertEqual(self.request("POST", path, {"decision": decision})[0], 404)
+            self.assertEqual(self.bridge.permissions(), [])
+        frames = shared.wait_frames(self.channel, lambda frames: sum(row["type"] == "permission.resolved" for row in frames) == 2)
+        self.assertEqual(sum(row["type"] == "permission.requested" for row in frames), 2)
+
+    def test_file_and_additional_permissions_ask_and_reply_without_amendments(self):
         sid = self.create()
         for text in ("file-approval", "permissions"):
-            self.prompt(sid, text)
+            request = self.approval(sid, text)
+            self.assertEqual(request["input"]["requiresManualApproval"], text == "permissions")
+            self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "once"})[0], 200)
             self.done(sid)
         results = [row["result"] for row in self.audit() if row.get("id") == "server-approval"]
-        self.assertEqual(results, [{"decision": "decline"}, {"permissions": {}, "scope": "turn"}])
+        self.assertEqual(results, [{"decision": "accept"}, {"permissions": {"network": {"enabled": True}}, "scope": "turn"}])
+
+    def test_unparsed_commands_and_terminal_input_are_marked_for_manual_review(self):
+        sid = self.create()
+        for text in ("unsafe-approval", "stdin-approval"):
+            request = self.approval(sid, text)
+            self.assertTrue(request["input"]["requiresManualApproval"])
+            self.assertEqual(request["input"]["supportedReplies"], ["once", "reject"])
+            self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "reject"})
+            self.done(sid)
+
+    def test_permission_timeout_interrupt_and_disconnect_clear_pending_requests(self):
+        sid = self.create()
+        request = self.approval(sid)
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/interrupt", {})[0], 200)
+        self.assertEqual(self.bridge.permissions(), [])
+        self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "once"})[0], 404)
+        self.bridge.permission_seconds = 0
+        self.approval(sid)
+        self.done(sid)
+        self.assertEqual(self.bridge.permissions(), [])
+        self.assertEqual([row["result"] for row in self.audit() if row.get("id") == "server-approval"][-1], {"decision": "decline"})
+        self.bridge.permission_seconds = 30
+        self.approval(sid)
+        self.bridge.codex.rpc.invalidate()
+        self.done(sid)
+        self.assertEqual(self.bridge.permissions(), [])
+
+    def test_discovery_requests_never_obtain_permission(self):
+        self.bridge.codex.connect()
+        params = {"threadId": str(uuid.uuid4()), "turnId": "history", "itemId": "item"}
+        self.bridge.codex.request({"id": "server-approval", "method": "item/commandExecution/requestApproval", "params": params})
+        shared.wait_for(lambda: any(row.get("id") == "server-approval" for row in self.audit()), timeout=5)
+        self.assertEqual(self.bridge.permissions(), [])
+        self.assertEqual(self.audit()[-1]["result"], {"decision": "decline"})
+
+    def test_native_models_images_rename_archive_restore_and_confirmed_delete(self):
+        sid = self.create()
+        code, models = self.request("GET", "/models?backend=codex")
+        self.assertEqual(code, 200)
+        self.assertEqual([row["model"] for row in models], ["fixture-model", "fixture-text"])
+        self.assertEqual(self.prompt(sid, model="unknown")[0], 400)
+        image_bytes = b"\x89PNG\r\n\x1a\nfixture image"
+        token = base64.urlsafe_b64encode(("codex:" + sid).encode()).decode().rstrip("=")
+        root = self.work / ".remotecli-attachments" / token
+        root.mkdir(parents=True)
+        path = root / "fixture.png"
+        path.write_bytes(image_bytes)
+        image = {"path": str(path), "mime": "image/png"}
+        pid = str(uuid.uuid4())
+        self.assertEqual(self.prompt(sid, "", pid, model="fixture-model", attachments=[image])[0], 202)
+        self.done(sid)
+        sent = next(row["params"] for row in self.audit() if row.get("method") == "turn/start")
+        self.assertEqual(sent["model"], "fixture-model")
+        self.assertEqual(sent["input"], [{"type": "image", "url": "data:image/png;base64," + base64.b64encode(image_bytes).decode()}])
+        self.assertTrue(self.prompt(sid, "", pid, model="fixture-model", attachments=[image])[1]["duplicate"])
+        path.write_bytes(image_bytes + b"changed")
+        self.assertEqual(self.prompt(sid, "", pid, model="fixture-model", attachments=[image])[0], 409)
+        self.assertEqual(self.prompt(sid, "", model="fixture-text", attachments=[image])[0], 400)
+        self.assertEqual(self.prompt(sid, "Describe", model="fixture-model", attachments=[image])[0], 202)
+        self.done(sid)
+        history = self.request("GET", "/sessions/" + sid + "/messages")[1]
+        self.assertNotIn("data:image", json.dumps(history))
+        self.assertTrue(any("Ảnh đính kèm" in part.get("text", "") for row in history for part in row["parts"]))
+        for message in history:
+            ids = [part["id"] for part in message["parts"]]
+            self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(self.request("PATCH", "/sessions/" + sid, {"title": "Tên phiên mới"})[1]["title"], "Tên phiên mới")
+        self.assertTrue(self.request("PATCH", "/sessions/" + sid, {"archived": True})[1]["archived"])
+        self.assertEqual(self.request("GET", "/sessions?backend=codex")[1], [])
+        self.assertEqual(self.request("GET", "/sessions?backend=codex&archived=1")[1][0]["id"], sid)
+        self.assertFalse(self.request("PATCH", "/sessions/" + sid, {"archived": False})[1]["archived"])
+        self.assertEqual(self.request("DELETE", "/sessions/" + sid, {})[1]["error"]["code"], "confirmation_required")
+        self.assertEqual(self.request("DELETE", "/sessions/" + sid, {"confirmed": True})[0], 200)
+        self.assertEqual(self.request("GET", "/sessions?backend=codex&archived=1")[1], [])
+        self.assertTrue(any(row.get("method") == "thread/delete" and row["params"]["threadId"] == sid[4:] for row in self.audit()))
+
+    def test_text_only_catalog_disables_images_with_reason(self):
+        (self.state / "codex-mode.txt").write_text("text-models")
+        caps = self.bridge.codex.info(False)["capabilities"]
+        self.assertFalse(caps["imageInput"])
+        self.assertIn("văn bản", caps["imageInputReason"])
+        self.assertTrue(caps["models"])
+
+    def test_create_title_and_model_are_persisted_by_the_native_api(self):
+        code, value = self.request("POST", "/sessions", {"backend": "codex", "directory": str(self.work),
+            "title": "Fixture named session", "model": "fixture-text"})
+        self.assertEqual(code, 201, value)
+        restored = self.request("GET", "/sessions/" + value["id"])[1]
+        self.assertEqual(restored["title"], "Fixture named session")
+        self.assertEqual(restored["model"], "fixture-text")
+        self.assertEqual(self.request("POST", "/sessions", {"backend": "codex", "directory": str(self.work),
+            "model": "unlisted"})[0], 400)
+
+    def test_restart_clears_waiting_permissions_without_replaying_or_leaving_the_session_busy(self):
+        sid = self.create()
+        request = self.approval(sid)
+        self.assertEqual(self.request("GET", "/sessions/" + sid)[1]["state"], "waiting")
+        self.bridge.close()
+        self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=False,
+            agy_binary=False, codex_binary=str(self.work / "codex"), auto_archive_minutes=0)
+        shared.lock_database(self)
+        self.server.bridge = self.bridge
+        value = self.request("GET", "/sessions/" + sid)[1]
+        self.assertNotIn(value["state"], ("running", "waiting"))
+        self.assertEqual(self.bridge.permissions(), [])
+        self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "once"})[0], 404)
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.done(sid)
+
+    def test_successful_completion_archives_natively_and_next_prompt_restores(self):
+        sid = self.create()
+        self.prompt(sid)
+        self.done(sid)
+        value = self.request("GET", "/sessions/" + sid)[1]
+        code, archived = self.request("PATCH", "/sessions/" + sid,
+            {"archived": True, "reason": "completed", "expectedUpdatedAt": value["updatedAt"]})
+        self.assertEqual(code, 200, archived)
+        self.assertTrue(archived["archived"])
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.done(sid)
+        self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["archived"])
+        methods = [row.get("method") for row in self.audit()]
+        self.assertIn("thread/archive", methods)
+        self.assertIn("thread/unarchive", methods)
+
+    def test_pending_approval_blocks_idle_archive_even_after_the_idle_window(self):
+        sid = self.create()
+        request = self.approval(sid)
+        with self.bridge.lock, mock.patch.object(rc.time, "time", return_value=time.time() + 3600):
+            self.bridge.auto_archive_minutes = 1
+            self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+        self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "reject"})
+        self.done(sid)
+
+    def test_terminal_and_waiting_sessions_block_mutations(self):
+        sid = self.create()
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": sid[4:]}
+        for method, body in (("PATCH", {"title": "new"}), ("PATCH", {"archived": True}), ("DELETE", {"confirmed": True})):
+            self.assertEqual(self.request(method, "/sessions/" + sid, body)[0], 409)
+        del self.processes[456]
+        request = self.approval(sid)
+        for method, body in (("PATCH", {"title": "new"}), ("PATCH", {"archived": True}), ("DELETE", {"confirmed": True})):
+            self.assertEqual(self.request(method, "/sessions/" + sid, body)[0], 409)
+        self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "reject"})
+        self.done(sid)
+
+    def test_approval_cannot_grant_after_a_terminal_writer_appears(self):
+        sid = self.create()
+        request = self.approval(sid)
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": sid[4:]}
+        self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "once"})[0], 409)
+        self.assertTrue(self.bridge.permissions())
+        self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply", {"decision": "reject"})[0], 200)
+        self.done(sid)
+        self.assertEqual([row["result"] for row in self.audit() if row.get("id") == "server-approval"][-1], {"decision": "decline"})
+
+    def test_inactive_archive_obeys_view_restore_pending_terminal_and_dry_run_guards(self):
+        sid = self.create()
+        self.bridge.auto_archive_minutes = 1
+        future = time.time() + 600
+        with self.bridge.lock, mock.patch.object(rc.time, "time", return_value=future):
+            self.processes.available = False
+            self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+            self.processes.available = True
+            self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": sid[4:]}
+            self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+            del self.processes[456]
+            self.bridge.view_session(sid)
+            self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+            self.bridge.db.execute("UPDATE session_flags SET viewed_at=0 WHERE id=?", (sid,))
+            self.bridge.db.commit()
+            self.bridge.auto_archive_dry_run = True
+            self.assertEqual(self.bridge.codex.archive_inactive(), 1)
+            self.assertFalse(self.bridge.flag(sid).get("archived"))
+            self.bridge.auto_archive_dry_run = False
+            self.assertEqual(self.bridge.codex.archive_inactive(), 1)
+            self.assertTrue(self.bridge.flag(sid)["archived"])
+            self.bridge.set_archive(sid, False, time.time() - 600, manual=True)
+            self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.done(sid)
+        self.assertTrue(self.bridge.runtimes[sid].successful_completion)
 
     def test_active_older_session_is_in_first_page_once_without_promoting_it(self):
         ids = [self.create() for _ in range(5)]

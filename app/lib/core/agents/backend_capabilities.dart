@@ -14,6 +14,7 @@ class BackendCapabilities {
     this.delete = false,
     this.imageInput = false,
     this.imageInputReason,
+    this.archive = false,
   });
 
   const BackendCapabilities.opencode({this.imageInput = true})
@@ -27,6 +28,7 @@ class BackendCapabilities {
       handoff = true,
       rename = true,
       delete = true,
+      archive = true,
       imageInputReason = null;
 
   factory BackendCapabilities.bridge(
@@ -42,6 +44,15 @@ class BackendCapabilities {
         history: values?['history'] == true,
         prompt: values?['prompt'] == true,
         interrupt: values?['interrupt'] == true,
+        permissions: values?['permissions'] == true,
+        models: values?['models'] == true,
+        rename: values?['rename'] == true,
+        delete: values?['delete'] == true,
+        archive: values?['archive'] == true,
+        imageInput: values?['imageInput'] == true,
+        imageInputReason: values?['imageInputReason'] is String
+            ? values!['imageInputReason'] as String
+            : 'Codex chưa báo hỗ trợ nhận ảnh. Hãy kết nối lại để cập nhật.',
       );
     }
     final claude = backend == AgentBackendId.claude;
@@ -69,6 +80,7 @@ class BackendCapabilities {
   final bool sessions, history, prompt, interrupt, permissions, models;
   final bool agents, handoff, rename, delete;
   final bool imageInput;
+  final bool archive;
   final String? imageInputReason;
 }
 

@@ -817,7 +817,11 @@ class SessionAutomationHub {
           if (event.type.startsWith('backend.')) {
             final source = event.properties['backend'];
             final backends = source == 'rc-bridge'
-                ? {AgentBackendId.claude, AgentBackendId.antigravity}
+                ? {
+                    AgentBackendId.claude,
+                    AgentBackendId.antigravity,
+                    AgentBackendId.codex,
+                  }
                 : {?AgentBackendId.parse(source)};
             for (final backend in backends) {
               final scope = (serverId, backend);

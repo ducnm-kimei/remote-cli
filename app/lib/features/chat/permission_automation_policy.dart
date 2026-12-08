@@ -830,6 +830,9 @@ AutomatedPermissionKind permissionKind(PermissionRequest request) {
 }
 
 PermissionManualReason? permissionManualReason(PermissionRequest request) {
+  if (request.metadata['requiresManualApproval'] == true) {
+    return PermissionManualReason.unsafeCommand;
+  }
   for (final metadata in [
     request.metadata,
     jsonObject(request.metadata['input']),
@@ -891,12 +894,14 @@ List<String> _permissionCommands(PermissionRequest request) {
 bool shouldAutoApprove(
   SessionPermissionPolicy policy,
   PermissionRequest request,
-) => switch (permissionKind(request)) {
-  AutomatedPermissionKind.access => policy.autoAccess,
-  AutomatedPermissionKind.merge =>
-    policy.autoMerge && (policy.autoAccess || _onlyMergeRequest(request)),
-  AutomatedPermissionKind.manual => false,
-};
+) =>
+    request.allowsReply(PermissionReply.once) &&
+    switch (permissionKind(request)) {
+      AutomatedPermissionKind.access => policy.autoAccess,
+      AutomatedPermissionKind.merge =>
+        policy.autoMerge && (policy.autoAccess || _onlyMergeRequest(request)),
+      AutomatedPermissionKind.manual => false,
+    };
 
 String autoPermissionLabel(PermissionRequest request) =>
     permissionMergeLabel(request) ??

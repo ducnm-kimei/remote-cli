@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
@@ -417,6 +419,27 @@ class PermissionCard extends StatelessWidget {
             ),
           if (path != null)
             _PermissionDetails(key: ValueKey('${request.id}-path'), text: path),
+          if (jsonString(input['grantRoot']) case final String root)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-root'),
+              text: 'Gốc được yêu cầu: $root',
+            ),
+          if (jsonString(input['environmentId']) case final String environment)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-environment'),
+              text: 'Môi trường: $environment',
+            ),
+          if (input['permissions'] is Map)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-permissions'),
+              text: const JsonEncoder.withIndent('  ')
+                  .convert(input['permissions']),
+            ),
+          if (jsonString(input['reason']) case final String reason)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-reason'),
+              text: reason,
+            ),
           if (scope.isNotEmpty && scope != command && scope != path)
             _PermissionDetails(
               key: ValueKey('${request.id}-scope'),
@@ -428,7 +451,10 @@ class PermissionCard extends StatelessWidget {
           PrimaryButton(
             key: ValueKey('${request.id}-once'),
             busy: enabled && replying == PermissionReply.once.name,
-            onPressed: !enabled || replying != null
+            onPressed:
+                !enabled ||
+                    replying != null ||
+                    !request.allowsReply(PermissionReply.once)
                 ? null
                 : () => onReply(PermissionReply.once),
             child: const Text(
@@ -440,10 +466,13 @@ class PermissionCard extends StatelessWidget {
           Row(
             children: [
               for (final (reply, label) in [
-                (PermissionReply.always, 'Luôn cho phép'),
+                if (request.allowsReply(PermissionReply.always))
+                  (PermissionReply.always, 'Luôn cho phép'),
                 (PermissionReply.reject, 'Từ chối'),
               ]) ...[
-                if (reply == PermissionReply.reject) const SizedBox(width: 8),
+                if (reply == PermissionReply.reject &&
+                    request.allowsReply(PermissionReply.always))
+                  const SizedBox(width: 8),
                 Expanded(
                   child: SecondaryButton(
                     key: ValueKey('${request.id}-${reply.name}'),
@@ -473,7 +502,10 @@ class PermissionCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           Text(
-            '“Luôn cho phép” áp dụng cho ${alwaysScope.isEmpty ? 'quyền này' : _permissionPreview(alwaysScope)} đến khi server khởi động lại.',
+            request.allowsReply(PermissionReply.always)
+                ? '“Luôn cho phép” áp dụng cho ${alwaysScope.isEmpty ? 'quyền này' : _permissionPreview(alwaysScope)} đến khi server khởi động lại.'
+                : jsonString(input['approvalScopeReason']) ??
+                      'CLI chỉ hỗ trợ duyệt từng yêu cầu.',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(

@@ -44,21 +44,57 @@ void main() {
       'permissions': true,
       'models': true,
       'imageInput': true,
+      'rename': true,
+      'delete': true,
+      'agents': true,
+      'handoff': true,
+      'archive': true,
     });
     expect([
       supported.sessions,
       supported.history,
       supported.prompt,
       supported.interrupt,
-    ], everyElement(isTrue));
-    expect([
       supported.permissions,
       supported.models,
       supported.imageInput,
       supported.rename,
       supported.delete,
-      supported.handoff,
-    ], everyElement(isFalse));
+      supported.archive,
+    ], everyElement(isTrue));
+    expect([supported.handoff, supported.agents], everyElement(isFalse));
+    for (final key in [
+      'sessions',
+      'history',
+      'prompt',
+      'interrupt',
+      'permissions',
+      'models',
+      'imageInput',
+      'rename',
+      'delete',
+      'archive',
+    ]) {
+      final caps = BackendCapabilities.bridge(AgentBackendId.codex, {
+        'protocol': 'app-server-v2-0.161.0',
+        key: true,
+      });
+      expect(
+        {
+          'sessions': caps.sessions,
+          'history': caps.history,
+          'prompt': caps.prompt,
+          'interrupt': caps.interrupt,
+          'permissions': caps.permissions,
+          'models': caps.models,
+          'imageInput': caps.imageInput,
+          'rename': caps.rename,
+          'delete': caps.delete,
+          'archive': caps.archive,
+        }.entries.where((entry) => entry.value).map((entry) => entry.key),
+        [key],
+      );
+    }
   });
 
   test(

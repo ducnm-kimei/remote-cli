@@ -757,6 +757,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
     final model =
         preferences.model ?? state.lastModel ?? state.options.defaultModel;
+    final catalogModel = state.options.models
+        .where((option) => option.id == model?.id)
+        .firstOrNull;
+    final modelImageInput =
+        widget.lane.backend != AgentBackendId.codex ||
+        catalogModel?.imageInput == true;
+    final canAttachImage = capabilities.imageInput && modelImageInput;
+    final imageInputReason = capabilities.imageInput && !modelImageInput
+        ? 'Model Codex đã chọn không hỗ trợ nhận ảnh.'
+        : capabilities.imageInputReason ?? 'Backend này chưa hỗ trợ nhận ảnh';
     final agent =
         preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
     final serverName =
@@ -1435,14 +1445,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 ),
                                 ChatComposerButton(
                                   key: const ValueKey('chat-attach-image'),
-                                  label: capabilities.imageInput
+                                  label: canAttachImage
                                       ? 'Đính kèm ảnh'
-                                      : capabilities.imageInputReason ??
-                                            'Backend này chưa hỗ trợ nhận ảnh',
+                                      : imageInputReason,
                                   icon: Icons.image_outlined,
                                   busy: _pickingImage,
                                   onPressed:
-                                      !capabilities.imageInput ||
+                                      !canAttachImage ||
                                           transferring ||
                                           outgoing != null ||
                                           _pickingImage
@@ -1524,7 +1533,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     key: const ValueKey('chat-send-busy'),
                                     label: 'Gửi tin nhắn',
                                     primary: true,
-                                    onPressed: !transferring && outgoing == null
+                                    onPressed:
+                                        !transferring &&
+                                            outgoing == null &&
+                                            (widget.lane.backend !=
+                                                    AgentBackendId.codex ||
+                                                preferences
+                                                    .attachments
+                                                    .isEmpty ||
+                                                canAttachImage)
                                         ? _send
                                         : null,
                                     icon: Icons.arrow_upward_rounded,
@@ -1553,6 +1570,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             !state.busy &&
                                             !transferring &&
                                             outgoing == null &&
+                                            (widget.lane.backend !=
+                                                    AgentBackendId.codex ||
+                                                preferences
+                                                    .attachments
+                                                    .isEmpty ||
+                                                canAttachImage) &&
                                             (_text.text.trim().isNotEmpty ||
                                                 preferences
                                                     .attachments

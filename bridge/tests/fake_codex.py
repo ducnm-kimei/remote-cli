@@ -67,7 +67,8 @@ for line in sys.stdin:
         native = str(uuid.uuid4())
         at = int(time.time())
         thread = {"id": native, "cwd": params["cwd"], "createdAt": at, "updatedAt": at,
-                  "status": {"type": "idle"}, "preview": "", "name": None, "turns": []}
+                  "status": {"type": "idle"}, "preview": "", "name": None, "turns": [],
+                  "model": params.get("model", "fixture-model"), "archived": False}
         threads[native] = thread
         save()
         value = safe(thread)
@@ -81,6 +82,7 @@ for line in sys.stdin:
             send({"id": rid, "error": {"code": -32601, "message": "Method not available"}})
             continue
         values = sorted(threads.values(), key=lambda value: value["updatedAt"], reverse=True)
+        values = [value for value in values if value.get("archived", False) == params.get("archived", False)]
         if mode == "enum":
             values = [dict(value, status={"type": "futureControl"}) for value in values]
         if params.get("cwd"):
@@ -93,6 +95,27 @@ for line in sys.stdin:
         reply(rid, **safe(dict(thread, turns=[])))
     elif method == "thread/unsubscribe":
         reply(rid, status="unsubscribed")
+    elif method == "model/list":
+        models = [{"id": "fixture-id", "model": "fixture-model", "displayName": "Fixture Vision", "hidden": False,
+                   "inputModalities": ["text"] if mode == "text-models" else ["text", "image"], "isDefault": True},
+                  {"id": "text-id", "model": "fixture-text", "displayName": "Fixture Text", "hidden": False,
+                   "inputModalities": ["text"], "isDefault": False}]
+        offset = int(params.get("cursor") or 0)
+        reply(rid, data=models[offset:offset + 1], nextCursor="1" if offset == 0 else None)
+    elif method == "thread/name/set":
+        threads[params["threadId"]]["name"] = params["name"]
+        save()
+        reply(rid)
+    elif method in ("thread/archive", "thread/unarchive"):
+        thread = threads[params["threadId"]]
+        thread["archived"] = method == "thread/archive"
+        save()
+        reply(rid, **({"thread": thread} if method == "thread/unarchive" else {}))
+    elif method == "thread/delete":
+        assert threads[params["threadId"]]["archived"]
+        del threads[params["threadId"]]
+        save()
+        reply(rid)
     elif method == "thread/turns/list":
         turns = list(reversed(threads[params["threadId"]]["turns"]))
         offset = int(params.get("cursor") or 0)
@@ -108,7 +131,8 @@ for line in sys.stdin:
         native = params["threadId"]
         thread = threads[native]
         turn_id = str(uuid.uuid4())
-        text = params["input"][0]["text"]
+        text = next((part["text"] for part in params["input"] if part["type"] == "text"), "")
+        thread["model"] = params.get("model", thread["model"])
         user = {"type": "userMessage", "id": "user-" + turn_id, "clientId": params["clientUserMessageId"],
                 "content": params["input"]}
         turn = {"id": turn_id, "status": "inProgress", "startedAt": int(time.time()) + len(thread["turns"]), "items": [user]}
@@ -121,11 +145,24 @@ for line in sys.stdin:
         if text == "malformed":
             send(["invalid frame"])
             continue
-        if text in ("approval", "file-approval", "permissions", "unknown-request"):
-            request_method = {"approval": "item/commandExecution/requestApproval", "file-approval": "item/fileChange/requestApproval",
-                              "permissions": "item/permissions/requestApproval", "unknown-request": "item/future/requestApproval"}[text]
+        if text in ("approval", "unsafe-approval", "stdin-approval", "file-approval", "permissions", "unknown-request"):
+            request_method = {"file-approval": "item/fileChange/requestApproval",
+                              "permissions": "item/permissions/requestApproval", "unknown-request": "item/future/requestApproval"}.get(
+                                  text, "item/commandExecution/requestApproval")
+            details = {"kind": "writeStdin" if text == "stdin-approval" else "command", "environmentId": None,
+                       "cwd": thread["cwd"], "startedAtMs": int(time.time() * 1000)}
+            if text == "approval":
+                details["command"] = "git status"
+                details["proposedExecpolicyAmendment"] = ["git", "status"]
+            if text == "permissions":
+                details["permissions"] = {"network": {"enabled": True}, "fileSystem": None}
+            if text == "file-approval":
+                item = {"type": "fileChange", "id": "approval-item", "status": "inProgress",
+                        "changes": [{"path": str(root / "fixture.dart"), "kind": {"type": "update"}, "diff": "fixture change"}]}
+                turn["items"].append(item)
+                notify("item/started", threadId=native, turnId=turn_id, item=item)
             send({"id": "server-approval", "method": request_method,
-                  "params": {"threadId": native, "turnId": turn_id, "itemId": "approval-item"}})
+                  "params": {"threadId": native, "turnId": turn_id, "itemId": "approval-item", **details}})
             continue
         tool = {"type": "commandExecution", "id": "tool-" + turn_id, "command": "fixture-read", "cwd": thread["cwd"],
                 "commandActions": [], "status": "inProgress", "aggregatedOutput": ""}
@@ -157,6 +194,14 @@ for line in sys.stdin:
     elif rid == "server-approval":
         for native, turn in active.items():
             if turn["status"] == "inProgress":
+                for tool in turn["items"]:
+                    if tool.get("status") == "inProgress":
+                        tool["status"] = "declined" if row.get("result", {}).get("decision") in ("decline", "cancel") else "completed"
+                        notify("item/completed", threadId=native, turnId=turn["id"], item=tool)
+                item = {"type": "agentMessage", "id": "approval-answer-" + turn["id"], "text": "Fixture approval handled", "phase": "final_answer"}
+                turn["items"].append(item)
+                notify("item/started", threadId=native, turnId=turn["id"], item=item)
+                notify("item/completed", threadId=native, turnId=turn["id"], item=item)
                 turn.update(status="completed", completedAt=int(time.time()))
                 save()
                 notify("turn/completed", threadId=native, turn=turn)
