@@ -641,6 +641,7 @@ class _CliLoginCardState extends State<CliLoginCard> {
       final state = flow.state;
       final error = state.error ?? state.urlError;
       final id = flow.id;
+      final deviceAuth = id == AgentBackendId.codex;
       final running = state.phase == CliLoginPhase.running;
       if (state.phase == CliLoginPhase.loggedIn) {
         return ListTile(
@@ -712,6 +713,16 @@ class _CliLoginCardState extends State<CliLoginCard> {
                   ),
               ],
               if (running) ...[
+                if (deviceAuth) ...[
+                  const Text(
+                    'Đăng nhập tài khoản ChatGPT trên trang thiết bị, rồi nhập mã dưới đây.',
+                  ),
+                  if (state.deviceCode case final code?)
+                    SelectableText(
+                      code,
+                      key: const ValueKey('login-device-code-codex'),
+                    ),
+                ],
                 if (state.output.isNotEmpty)
                   Container(
                     constraints: const BoxConstraints(maxHeight: 180),
@@ -767,44 +778,57 @@ class _CliLoginCardState extends State<CliLoginCard> {
                     onPressed: _startLogin,
                     child: const Text('Thử lại'),
                   ),
-                TextField(
-                  key: ValueKey('login-code-${id.name}'),
-                  controller: _code,
-                  obscureText: true,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: InputDecoration(
-                    labelText: 'Dán mã',
-                    helperText: state.awaitingCode
-                        ? 'CLI đang chờ mã xác nhận'
-                        : 'Dán mã hoặc URL chuyển hướng khi CLI yêu cầu',
+                if (!deviceAuth) ...[
+                  TextField(
+                    key: ValueKey('login-code-${id.name}'),
+                    controller: _code,
+                    obscureText: true,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    decoration: InputDecoration(
+                      labelText: 'Dán mã',
+                      helperText: state.awaitingCode
+                          ? 'CLI đang chờ mã xác nhận'
+                          : 'Dán mã hoặc URL chuyển hướng khi CLI yêu cầu',
+                    ),
+                    onSubmitted: (_) => _sendCode(),
                   ),
-                  onSubmitted: (_) => _sendCode(),
-                ),
-                FilledButton(onPressed: _sendCode, child: const Text('Gửi mã')),
+                  FilledButton(
+                    onPressed: _sendCode,
+                    child: const Text('Gửi mã'),
+                  ),
+                ],
                 Wrap(
                   spacing: 8,
                   children: [
-                    IconButton(
-                      tooltip: 'Lựa chọn trước',
-                      onPressed: () => flow.sendControl('\x1b[A'),
-                      icon: const Icon(Icons.arrow_upward),
-                    ),
-                    IconButton(
-                      tooltip: 'Lựa chọn tiếp',
-                      onPressed: () => flow.sendControl('\x1b[B'),
-                      icon: const Icon(Icons.arrow_downward),
-                    ),
-                    TextButton(
-                      onPressed: () => flow.sendControl('\r'),
-                      child: const Text('Enter'),
-                    ),
+                    if (!deviceAuth) ...[
+                      IconButton(
+                        tooltip: 'Lựa chọn trước',
+                        onPressed: () => flow.sendControl('\x1b[A'),
+                        icon: const Icon(Icons.arrow_upward),
+                      ),
+                      IconButton(
+                        tooltip: 'Lựa chọn tiếp',
+                        onPressed: () => flow.sendControl('\x1b[B'),
+                        icon: const Icon(Icons.arrow_downward),
+                      ),
+                      TextButton(
+                        onPressed: () => flow.sendControl('\r'),
+                        child: const Text('Enter'),
+                      ),
+                    ],
                     TextButton(
                       onPressed: flow.verify,
                       child: const Text('Tôi đã đăng nhập'),
                     ),
                   ],
                 ),
+                if (deviceAuth)
+                  TextButton(
+                    key: const ValueKey('login-cancel-codex'),
+                    onPressed: flow.chooseLogin,
+                    child: const Text('Huỷ đăng nhập'),
+                  ),
               ],
               if (!state.busy) ...[
                 if (state.phase == CliLoginPhase.loggedIn)
@@ -816,16 +840,19 @@ class _CliLoginCardState extends State<CliLoginCard> {
                   onPressed: _startLogin,
                   icon: const Icon(Icons.person_outline),
                   label: Text(
-                    state.canContinue
+                    deviceAuth
+                        ? 'Đăng nhập bằng ChatGPT'
+                        : state.canContinue
                         ? 'Đăng nhập lại bằng tài khoản'
                         : 'Tài khoản (khuyến nghị)',
                   ),
                 ),
-                TextButton(
-                  onPressed: () => setState(() => _apiKey = !_apiKey),
-                  child: const Text('Dùng API key'),
-                ),
-                if (_apiKey) ...[
+                if (!deviceAuth)
+                  TextButton(
+                    onPressed: () => setState(() => _apiKey = !_apiKey),
+                    child: const Text('Dùng API key'),
+                  ),
+                if (_apiKey && !deviceAuth) ...[
                   TextField(
                     key: ValueKey('login-key-${id.name}'),
                     controller: _key,
@@ -833,9 +860,11 @@ class _CliLoginCardState extends State<CliLoginCard> {
                     autocorrect: false,
                     enableSuggestions: false,
                     decoration: InputDecoration(
-                      labelText: id == AgentBackendId.claude
-                          ? 'ANTHROPIC_API_KEY'
-                          : 'GEMINI_API_KEY',
+                      labelText: switch (id) {
+                        AgentBackendId.claude => 'ANTHROPIC_API_KEY',
+                        AgentBackendId.antigravity => 'GEMINI_API_KEY',
+                        AgentBackendId.opencode || AgentBackendId.codex => '',
+                      },
                     ),
                     onSubmitted: (_) => _saveKey(),
                   ),

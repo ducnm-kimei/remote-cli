@@ -19,6 +19,13 @@ import '../../support/fake_chat.dart';
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 
+// These fixtures exercise implemented session adapters; Codex is setup only.
+const automationBackends = [
+  AgentBackendId.opencode,
+  AgentBackendId.claude,
+  AgentBackendId.antigravity,
+];
+
 Future<void> flushAutomation() async {
   for (var index = 0; index < 12; index++) {
     await Future<void>.delayed(Duration.zero);
@@ -120,7 +127,7 @@ class AutomationHarness {
       'server',
       LaneState(
         lanes: {
-          for (final backend in AgentBackendId.values)
+          for (final backend in automationBackends)
             session(backend): lane(backend),
         },
       ),
@@ -198,7 +205,13 @@ class AutomationHarness {
         session(backend): OpencodeSessionStatus(type: value),
       };
     } else {
-      (backend == AgentBackendId.claude ? claude : antigravity).status = value;
+      final client = switch (backend) {
+        AgentBackendId.claude => claude,
+        AgentBackendId.antigravity => antigravity,
+        AgentBackendId.opencode || AgentBackendId.codex =>
+          throw UnsupportedError('No fixture session adapter'),
+      };
+      client.status = value;
     }
     lanes.emitEvent(
       OpencodeEvent(
@@ -216,6 +229,7 @@ class AutomationHarness {
         AgentBackendId.opencode => opencode.replies,
         AgentBackendId.claude => claude.replies,
         AgentBackendId.antigravity => antigravity.replies,
+        AgentBackendId.codex => throw UnsupportedError('Codex is setup only'),
       };
   SessionAutomationController automation(AgentBackendId backend) =>
       container.read(sessionAutomationProvider(key(backend)).notifier);

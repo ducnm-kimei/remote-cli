@@ -168,6 +168,8 @@ void main() {
       expect(find.byKey(const ValueKey('cli-selection')), findsOneWidget);
       expect(find.byKey(const ValueKey('select-cli-opencode')), findsOneWidget);
       expect(find.byKey(const ValueKey('select-cli-claude')), findsOneWidget);
+      expect(find.byKey(const ValueKey('select-cli-codex')), findsOneWidget);
+      expect(find.byKey(const ValueKey('cli-logo-codex')), findsOneWidget);
       expect(
         find.byKey(const ValueKey('select-cli-antigravity')),
         findsOneWidget,

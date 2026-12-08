@@ -222,7 +222,11 @@ void main() {
       final picker = find.byType(SessionCliPicker);
       expect(
         find.descendant(of: picker, matching: find.byType(CliLogo)),
-        findsNWidgets(3),
+        findsNWidgets(4),
+      );
+      expect(
+        tester.widget<CupertinoButton>(_cli(AgentBackendId.codex)).onPressed,
+        isNull,
       );
       expect(
         find.descendant(

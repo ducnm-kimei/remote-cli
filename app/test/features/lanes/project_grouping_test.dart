@@ -139,7 +139,7 @@ void main() {
     expect(state.groups, hasLength(3));
     expect(
       state.groups.singleWhere((group) => group.project.worktree == root).lanes,
-      hasLength(12),
+      hasLength(16),
     );
     expect(
       state.groups.where((group) => group.project.name == 'shop'),

@@ -9,6 +9,7 @@ import '../bridge/models.dart';
 import '../opencode/bootstrap.dart';
 import '../ssh/ssh_connector.dart';
 import 'agent_backend.dart';
+import 'codex_backend.dart';
 
 enum CliLoginPhase {
   checking,
@@ -28,6 +29,14 @@ bool _allowedLoginUri(Uri uri, AgentBackendId backendId) {
   if (uri.scheme != 'https' || uri.toString().length > _maxLoginUrlLength) {
     return false;
   }
+  if (backendId == AgentBackendId.codex) {
+    return uri.host == 'auth.openai.com' &&
+        uri.path == '/codex/device' &&
+        uri.userInfo.isEmpty &&
+        uri.port == 443 &&
+        !uri.hasQuery &&
+        !uri.hasFragment;
+  }
   if (backendId == AgentBackendId.claude) return true;
   if (uri.userInfo.isNotEmpty || uri.port != 443) return false;
   final host = uri.host.toLowerCase();
@@ -45,6 +54,7 @@ bool _allowedLoginUri(Uri uri, AgentBackendId backendId) {
 /// Claude trusts CLI-provided HTTPS links; other backends keep OAuth validation.
 bool isCompleteLoginUrl(Uri uri, {required AgentBackendId backendId}) {
   if (!_allowedLoginUri(uri, backendId)) return false;
+  if (backendId == AgentBackendId.codex) return true;
   if (backendId == AgentBackendId.claude) return true;
   if (uri.hasFragment) return false;
   if (uri.host == 'auth.openai.com' &&
@@ -79,6 +89,7 @@ class CliLoginState {
     this.detail,
     this.apiKey = false,
     this.rechecking = false,
+    this.deviceCode,
   });
 
   final AgentBackendId backendId;
@@ -90,6 +101,8 @@ class CliLoginState {
   final String? detail;
   final bool apiKey;
   final bool rechecking;
+  // Short-lived UI data. Never copy this into operation logs or diagnostics.
+  final String? deviceCode;
 
   bool get canOpenUrl =>
       url != null && isCompleteLoginUrl(url!, backendId: backendId);
@@ -112,7 +125,9 @@ class CliLoginState {
       : phase == CliLoginPhase.checking
       ? 'Đang kiểm tra đăng nhập…'
       : phase == CliLoginPhase.unknown
-      ? 'Chưa xác định trạng thái đăng nhập'
+      ? backendId == AgentBackendId.codex
+            ? 'Không nhận ra trạng thái đăng nhập Codex. Hãy kiểm tra phiên bản CLI.'
+            : 'Chưa xác định trạng thái đăng nhập'
       : 'Chưa đăng nhập';
 }
 
@@ -143,6 +158,14 @@ class LoginOutput {
   bool awaitingCode = false;
   bool succeeded = false;
   bool failed = false;
+
+  String? get deviceCode =>
+      backendId == AgentBackendId.codex &&
+          url?.toString() == codexDeviceLoginUrl
+      ? RegExp(
+          r'(?:^|\n)2\. Enter this one-time code \(expires in 15 minutes\)\n[ \t]*([A-Z0-9-]{8,32})[ \t]*\n',
+        ).firstMatch(_plain)?.group(1)
+      : null;
 
   void hide(String value) {
     if (value.isNotEmpty) _known.add(value);
@@ -202,6 +225,16 @@ class LoginOutput {
     if (_plain.length > 32768) _plain = _plain.substring(_plain.length - 32768);
     _findUrls();
     if (_hasHyperlink) url = _hyperlinkUrl;
+    if (backendId == AgentBackendId.codex) {
+      awaitingCode = false; // The user enters the code on ChatGPT, never stdin.
+      succeeded = RegExp(r'(?:^|\n)Successfully logged in(?:\n|$)')
+          .hasMatch(_plain);
+      failed = RegExp(
+        r'error logging in with device code|device auth timed out|device auth failed|device code request failed|expired code',
+        caseSensitive: false,
+      ).hasMatch(_plain);
+      return;
+    }
     awaitingCode = RegExp(
       r'(?:paste|enter|dán|nhập)[^\n]{0,80}(?:code|mã|url)|(?:code|mã)[^\n]{0,40}:',
       caseSensitive: false,
@@ -304,6 +337,11 @@ class LoginOutput {
   }
 
   String get display {
+    if (backendId == AgentBackendId.codex) {
+      return deviceCode == null
+          ? 'Đang chờ mã thiết bị từ Codex…'
+          : 'Nhập mã thiết bị trên trang ChatGPT. Mã hết hạn sau 15 phút.';
+    }
     var safe = _plain;
     // Hide every fragment, including an incomplete URL or an untrusted host.
     for (final (start, end) in _urlSpans.reversed) {
@@ -396,22 +434,37 @@ class CliLoginService {
     }
   }
 
-  String command(
-    AgentBackendId id,
-    String action,
-    String binary,
-  ) => OpencodeBootstrap.loginShellCommand(
-    '${action == 'login' ? 'stty -echo; exec ' : ''}'
-    'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" '
-    '--auth-action $action --auth-backend ${id.name} '
-    '--auth-binary ${shellQuote(binary)}'
-    '${configDir == null ? '' : ' --auth-config-dir ${shellQuote(configDir!)}'}',
-  );
+  String command(AgentBackendId id, String action, String binary) {
+    if (id == AgentBackendId.codex) {
+      final invocation = switch (action) {
+        'status' => '${shellQuote(binary)} login status',
+        'login' =>
+          'stty -echo; exec env BROWSER=false NO_COLOR=1 '
+              '${shellQuote(binary)} login --device-auth',
+        _ => throw UnsupportedError('Codex chỉ hỗ trợ tài khoản ChatGPT.'),
+      };
+      return OpencodeBootstrap.loginShellCommand(invocation);
+    }
+    return OpencodeBootstrap.loginShellCommand(
+      '${action == 'login' ? 'stty -echo; exec ' : ''}'
+      'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" '
+      '--auth-action $action --auth-backend ${id.name} '
+      '--auth-binary ${shellQuote(binary)}'
+      '${configDir == null ? '' : ' --auth-config-dir ${shellQuote(configDir!)}'}',
+    );
+  }
 
   Future<(AgentLoginStatus, bool)> status(
     AgentBackendId id,
     String binary,
   ) async {
+    if (id == AgentBackendId.codex) {
+      final result = await ssh.exec(
+        command(id, 'status', binary),
+        timeout: const Duration(seconds: 20),
+      );
+      return (parseCodexLoginStatus(result), false);
+    }
     await prepare();
     final result = await ssh.exec(
       command(id, 'status', binary),
@@ -447,11 +500,16 @@ class CliLoginService {
   }
 
   Future<SshPtySession> open(AgentBackendId id, String binary) async {
-    await prepare();
+    if (id != AgentBackendId.codex) await prepare();
     return ssh.openInteractive(command(id, 'login', binary), width: ptyWidth);
   }
 
   Future<void> saveKey(AgentBackendId id, String binary, String key) async {
+    if (id == AgentBackendId.codex) {
+      throw UnsupportedError(
+        'Codex chỉ hỗ trợ đăng nhập bằng tài khoản ChatGPT.',
+      );
+    }
     if (key.isEmpty ||
         key.length > 8192 ||
         RegExp(r'[\s\x00-\x1f\x7f]').hasMatch(key)) {
@@ -474,9 +532,11 @@ class CliLoginFlow extends ChangeNotifier {
     this.id,
     this.binary,
     this.service, {
-    this.timeout = const Duration(minutes: 5),
+    Duration? timeout,
     bool previouslyLoggedIn = false,
-  }) : state = CliLoginState(
+  }) : timeout =
+           timeout ?? Duration(minutes: id == AgentBackendId.codex ? 15 : 5),
+       state = CliLoginState(
          backendId: id,
          phase: previouslyLoggedIn
              ? CliLoginPhase.loggedIn
@@ -567,7 +627,11 @@ class CliLoginFlow extends ChangeNotifier {
     _publish(CliLoginState(backendId: id, phase: CliLoginPhase.running));
     _deadline = Timer(timeout, () {
       if (generation == _generation) {
-        _fail('Đăng nhập quá thời gian chờ (5 phút). Hãy thử lại.');
+        _fail(
+          id == AgentBackendId.codex
+              ? 'Mã thiết bị đã hết hạn (15 phút). Hãy thử lại.'
+              : 'Đăng nhập quá thời gian chờ (5 phút). Hãy thử lại.',
+        );
       }
     });
     try {
@@ -590,6 +654,7 @@ class CliLoginFlow extends ChangeNotifier {
                   output: _output.display,
                   url: _output.url,
                   awaitingCode: _output.awaitingCode,
+                  deviceCode: _output.deviceCode,
                 ),
               );
               if (_output.failed) {
@@ -624,13 +689,16 @@ class CliLoginFlow extends ChangeNotifier {
     } catch (_) {
       if (!_disposed && generation == _generation) {
         _fail(
-          'Không mở được PTY đăng nhập. Kiểm tra SSH và Python 3.8 trở lên rồi thử lại.',
+          id == AgentBackendId.codex
+              ? 'Không mở được đăng nhập thiết bị Codex. Kiểm tra SSH và phiên bản CLI rồi thử lại.'
+              : 'Không mở được PTY đăng nhập. Kiểm tra SSH và Python 3.8 trở lên rồi thử lại.',
         );
       }
     }
   }
 
   Future<void> submitCode(String code) async {
+    if (id == AgentBackendId.codex) return;
     if (state.phase != CliLoginPhase.running || _pty == null || _verifying) {
       return;
     }
@@ -649,6 +717,7 @@ class CliLoginFlow extends ChangeNotifier {
   }
 
   Future<void> sendControl(String value) async {
+    if (id == AgentBackendId.codex) return;
     if (state.phase != CliLoginPhase.running || _pty == null) return;
     // Allow only the controls needed by first-run trust/theme/auth selectors.
     if (!['\r', '\x1b[A', '\x1b[B'].contains(value)) return;
@@ -697,6 +766,12 @@ class CliLoginFlow extends ChangeNotifier {
   }
 
   Future<void> saveKey(String key) async {
+    if (id == AgentBackendId.codex) {
+      _fail(
+        'Codex chỉ hỗ trợ đăng nhập bằng tài khoản ChatGPT qua mã thiết bị.',
+      );
+      return;
+    }
     if (state.busy) return;
     await _stop();
     final generation = ++_generation;
