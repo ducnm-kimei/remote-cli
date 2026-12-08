@@ -121,6 +121,40 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('archived list only keeps sessions archived within one hour', (
+    tester,
+  ) async {
+    await setup(tester);
+    Lane archived(String id, Duration ago) => Lane(
+      id: id,
+      title: id,
+      directory: '/fixture',
+      projectId: 'p',
+      updatedAt: now.subtract(const Duration(days: 2)),
+      archivedAt: now.subtract(ago),
+    );
+    final controller = container.read(
+      lanesControllerProvider('server').notifier,
+    ) as FakeLanesController;
+    controller.state = controller.state.copyWith(
+      lanes: {
+        for (final lane in [
+          archived('ses_recent', const Duration(minutes: 59)),
+          archived('ses_edge', const Duration(hours: 1)),
+          archived('ses_old', const Duration(minutes: 61)),
+        ])
+          lane.key: lane,
+      },
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Đã lưu trữ trong 1 giờ (2)'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('archived-sessions')));
+    await tester.pumpAndSettle();
+    expect(find.text('ses_recent'), findsOneWidget);
+    expect(find.text('ses_edge'), findsOneWidget);
+    expect(find.text('ses_old'), findsNothing);
+  });
+
   testWidgets(
     'default folds completed and old sessions, keeps live and old-daemon/opencode rows, counts correctly',
     (tester) async {
