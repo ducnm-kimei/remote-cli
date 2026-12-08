@@ -26,11 +26,6 @@ import urllib.request
 PROTOCOL = 1
 MAX_REQUEST = 256 * 1024
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
-# Replies the terminal sends by itself: cursor position, focus, device attributes,
-# mode reports, OSC and DCS answers. They are not the user typing.
-TERMINAL_REPLY = re.compile(
-    rb"\x1b\[\??\d+(?:;\d+)*R|\x1b\[[IO]|\x1b\[[?>]\d*(?:;\d+)*c|\x1b\[\?\d+(?:;\d+)*\$y|"
-    rb"\x1b\[\?\d+u|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\")
 # Keys that answer a permission or question card without touching the input box.
 CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t|[1-9])+\Z")
 # Subcommands and flags that never open the interactive screen.
@@ -56,32 +51,186 @@ class Draft:
         self.dirty = False
         self.entered = False  # Enter was pressed; waiting for proof that it submitted.
         self.in_paste = False
+        self.pending = b""  # The start of a sequence split across two reads.
+        self.known_state = False  # The CLI has reported idle/busy (or waiting) at least once.
 
     def typed(self, data, state):
-        data = TERMINAL_REPLY.sub(b"", data)
-        if state == "waiting" and not self.in_paste and CARD_KEYS.match(data):
+        data = self.pending + data
+        self.pending = b""
+        dialog = state == "unknown" and not self.known_state
+        if state != "unknown":
+            self.known_state = True
+        # Before the first real state, keys only navigate the startup dialog.
+        # A lone Escape stays buffered so a split ESC [ B still combines.
+        if (not self.in_paste and data != b"\x1b" and CARD_KEYS.match(data) and
+                (state == "waiting" or dialog)):
             return
         idle = state == "idle"
         while data:
             if self.in_paste:
                 end = data.find(PASTE_END)
                 if end < 0:
+                    # Keep only the tail that could be the start of the end marker.
+                    self.pending = data[-(len(PASTE_END) - 1):]
                     return
                 self.in_paste, data = False, data[end + len(PASTE_END):]
             elif data.startswith(PASTE_START):
                 self.dirty, self.entered, self.in_paste = True, False, True
                 data = data[len(PASTE_START):]
-            elif data[:1] == b"\x03" and idle:
+            elif data[:1] == b"\x1b":
+                parsed = self._escape(data, idle)
+                if parsed is None:
+                    self.pending = data
+                    return
+                kind, length = parsed
+                data = data[length:]
+                if kind == "dirty":
+                    self.dirty, self.entered = True, False
+                elif kind == "enter":
+                    self.entered = self.dirty and idle
+                elif kind == "clear" and idle:
+                    self.dirty = self.entered = False
+                # "noop" and "keep" leave the draft exactly as it was.
+            elif data[:1] == b"\x03":
                 # Ctrl-C clears the box only while idle; during a turn it interrupts.
-                self.dirty = self.entered = False
+                if idle:
+                    self.dirty = self.entered = False
                 data = data[1:]
             elif data[:1] == b"\r":
                 # Enter may pick a menu entry or answer a card instead of sending.
                 self.entered = self.dirty and idle
                 data = data[1:]
+            elif data[:1] in (b"\x7f", b"\x08"):
+                # Backspace/Delete only edit text that is already there.
+                data = data[1:]
             else:
                 self.dirty, self.entered = True, False
-                data = data[2 if data.startswith(b"\x1b\r") else 1:]
+                data = data[1:]
+
+    def _escape(self, data, idle):
+        """Classify one escape sequence: (kind, length), or None when it is split."""
+        if len(data) < 2:
+            return None  # A lone Escape, or the first byte of a sequence.
+        prefix = data[1:2]
+        if prefix == b"\x1b":
+            # Two Escapes in a row: the first was a lone Escape pressed earlier.
+            return "noop", 1
+        if prefix == b"[":
+            return self._csi(data)
+        if prefix == b"O":
+            return self._ss3(data)
+        if prefix in (b"]", b"P", b"_", b"^", b"X"):
+            return self._control_string(data, prefix)
+        if prefix == b"\\":
+            return "noop", 2
+        # Escape plus an ordinary key is Alt/Meta: it may edit text, never trust it.
+        return "dirty", 1
+
+    def _csi(self, data):
+        if len(data) < 3:
+            return None
+        if data[2:3] == b"M":
+            # X10 mouse reports carry exactly three raw bytes after ESC [ M.
+            return ("noop", 6) if len(data) >= 6 else None
+        index = 2
+        while index < len(data):
+            byte = data[index]
+            if 0x20 <= byte <= 0x3F:
+                index += 1
+                continue
+            if 0x40 <= byte <= 0x7E:
+                return self._csi_kind(data[2:index], data[index:index + 1]), index + 1
+            return "dirty", 1  # Not a well-formed CSI; the byte itself may be typed.
+        return None
+
+    def _csi_kind(self, body, final):
+        if final in (b"n", b"R", b"y", b"t", b"c"):
+            # Window ops, mode/cursor/device answers: the terminal's own reports.
+            return "noop"
+        if body[:1] in (b"?", b">"):
+            # CSI ? u is the terminal's kitty-flags report, not a key.
+            return "noop" if final == b"u" else "dirty"
+        if final == b"u":
+            return self._kitty_kind(body)
+        if body[:1] == b"<":
+            return "noop" if final in (b"M", b"m") else "dirty"
+        if final in (b"A", b"B"):
+            return "dirty"  # Up/Down recall history into the input box.
+        if final in (b"C", b"D", b"H", b"F", b"Z", b"I", b"O"):
+            return "noop"
+        if final in (b"P", b"Q", b"R", b"S"):
+            return "noop"  # Function keys.
+        if final == b"~":
+            return self._tilde_kind(body)
+        return "dirty"
+
+    def _kitty_kind(self, body):
+        """CSI u: a printable key types, a control key does not."""
+        if not body:
+            return "dirty"
+        fields = body.split(b";", 1)
+        code = fields[0].split(b":", 1)[0]
+        if not code.isdigit():
+            return "dirty"
+        value = int(code)
+        modifiers = 1
+        if len(fields) > 1:
+            modifier = fields[1].split(b":", 1)[0]
+            if modifier and not modifier.isdigit():
+                return "dirty"
+            if modifier:
+                modifiers = int(modifier)
+        if value == 13:
+            return "enter"
+        if value in (8, 127):
+            return "keep"
+        if value == 9:
+            return "dirty"  # Tab inserts text/completion.
+        if value == 27 or value < 32:
+            return "noop"
+        if value >= 0xE000:
+            return "noop"  # Kitty maps functional keys into the private-use range.
+        if (modifiers - 1) & 4:
+            return "noop"  # A Ctrl+key shortcut, not text.
+        return "dirty"
+
+    def _tilde_kind(self, body):
+        number = body.split(b";", 1)[0]
+        if not number.isdigit():
+            return "dirty"
+        value = int(number)
+        if value in (1, 2, 4, 5, 6, 7, 8) or 11 <= value <= 24:
+            return "noop"  # Home, Insert, End, PageUp/Down and function keys.
+        if value == 3:
+            return "keep"  # Delete only edits text that is already there.
+        return "dirty"
+
+    def _ss3(self, data):
+        if len(data) < 3:
+            return None
+        final, length = data[2:3], 3
+        if final.isdigit():
+            while length < len(data) and data[length:length + 1].isdigit():
+                length += 1
+            if length >= len(data):
+                return None
+            final = data[length:length + 1]
+            length += 1
+        if final in (b"A", b"B"):
+            return "dirty", length  # Up/Down recall history.
+        if final in (b"C", b"D", b"H", b"F", b"P", b"Q", b"R", b"S"):
+            return "noop", length
+        return "dirty", length
+
+    def _control_string(self, data, prefix):
+        end = data.find(b"\x1b\\", 2)
+        if prefix == b"]":
+            bell = data.find(b"\x07", 2)
+            if bell >= 0 and (end < 0 or bell < end):
+                return "noop", bell + 1
+        if end < 0:
+            return None
+        return "noop", end + 2
 
     def observe(self, state):
         # A turn that starts after Enter is the proof that the draft was sent.

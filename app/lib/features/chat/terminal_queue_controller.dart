@@ -183,6 +183,7 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
       id: newMessageId(),
       text: value,
       state: TerminalQueueItemState.sending,
+      mode: mode,
       createdAt: DateTime.now().toUtc(),
     );
     _posting.add(item.id);
@@ -336,6 +337,14 @@ String terminalQueueReason(
   }
   if (!liveOnTerminal) {
     return 'Terminal không còn mở; tin chờ đến khi phiên rcc mở lại.';
+  }
+  switch (item.reason) {
+    case 'terminal_draft':
+      return 'Terminal đang có chữ gõ dở nên chưa dừng được.';
+    case 'permission_prompt':
+      return 'Terminal đang chờ phê duyệt quyền nên chưa dừng được.';
+    case 'waiting_response':
+      return 'Lượt chạy chưa có phản hồi nên chưa dừng được.';
   }
   if (waitingForPermission || sessionState == AgentSessionState.waiting) {
     return 'Đang chờ bạn phê duyệt quyền.';

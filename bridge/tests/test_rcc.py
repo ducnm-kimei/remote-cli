@@ -75,10 +75,69 @@ class SanitizeAndDraftTest(unittest.TestCase):
         self.assertFalse(draft.dirty)
 
     def test_text_arrows_and_paste_are_drafts(self):
-        for data in (b"h", b"\x1b[A", b"\x1b[200~x\x1b[201~", b"\x1b\r", b"\x7f"):
+        for data in (b"h", b"\x1b[A", b"\x1bOA", b"\x1b[B", b"\x1bOB", b"\t",
+                     b"\x1b[200~x\x1b[201~", b"\x1b\r"):
             draft = rcc.Draft()
             draft.typed(data, "idle")
             self.assertTrue(draft.dirty, data)
+
+    def test_backspace_and_delete_only_keep_an_existing_draft(self):
+        for data in (b"\x7f", b"\x08", b"\x1b[3~"):
+            draft = rcc.Draft()
+            draft.typed(data, "idle")
+            self.assertFalse(draft.dirty, data)
+            draft.typed(b"abc", "idle")
+            draft.typed(data, "idle")
+            self.assertTrue(draft.dirty, data)
+
+    def test_mouse_terminal_replies_and_control_keys_are_not_typing(self):
+        cases = (
+            b"\x1b[<64;10;5M", b"\x1b[<64;10;5m", b"\x1b[M !!",
+            b"\x1b[8;40;120t", b"\x1b[6;18;9t", b"\x1b[4;10;20t", b"\x1b[?997;1n",
+            b"\x1b_Gi=31;OK\x1b\\", b"\x1b", b"\x1b[Z",
+            b"\x1b[D", b"\x1b[C", b"\x1b[H", b"\x1b[F", b"\x1b[1~", b"\x1b[4~",
+            b"\x1b[5~", b"\x1b[6~", b"\x1b[2~", b"\x1b[15~", b"\x1b[1;2P",
+            b"\x1b[1;5D", b"\x1bOP", b"\x1bOQ",
+        )
+        for data in cases:
+            draft = rcc.Draft()
+            draft.typed(data, "idle")
+            self.assertFalse(draft.dirty, data)
+            self.assertFalse(draft.entered, data)
+
+    def test_split_sequences_never_look_like_typing(self):
+        cases = (
+            (b"\x1b[<64;", b"10;5M"),
+            (b"\x1b[", b"Z"),
+            (b"\x1b", b"[M !!"),
+            (b"\x1b[?997", b";1n"),
+            (b"\x1b", b"\x1b[I"),
+        )
+        for chunks in cases:
+            draft = rcc.Draft()
+            for chunk in chunks:
+                draft.typed(chunk, "idle")
+            self.assertFalse(draft.dirty, chunks)
+        draft = rcc.Draft()
+        draft.typed(b"\x1b[200~one", "idle")
+        draft.typed(b" two\x1b[201~", "idle")
+        self.assertTrue(draft.dirty)
+
+    def test_unrecognised_sequences_are_still_treated_as_typing(self):
+        for data in (b"\x1b[999z", b"\x1bOX", b"\x1b[1;2K"):
+            draft = rcc.Draft()
+            draft.typed(data, "idle")
+            self.assertTrue(draft.dirty, data)
+
+    def test_kitty_protocol_separates_typing_from_control_keys(self):
+        for data in (b"\x1b[97u", b"\x1b[97;2u", b"\x1b[9u"):
+            draft = rcc.Draft()
+            draft.typed(data, "idle")
+            self.assertTrue(draft.dirty, data)
+        for data in (b"\x1b[27u", b"\x1b[99;5u", b"\x1b[1;5C", b"\x1b[127u", b"\x1b[57364u"):
+            draft = rcc.Draft()
+            draft.typed(data, "idle")
+            self.assertFalse(draft.dirty, data)
 
     def test_enter_clears_only_after_a_turn_starts(self):
         draft = rcc.Draft()
@@ -98,6 +157,29 @@ class SanitizeAndDraftTest(unittest.TestCase):
         draft.typed(b"later\r", "busy")
         draft.observe("busy")
         self.assertTrue(draft.dirty)
+
+    def test_startup_dialog_keys_do_not_dirty_before_the_first_known_state(self):
+        draft = rcc.Draft()
+        for data in (b"\x1bP>|iTerm2 3.4.20\x1b\\\x1b[?5u\x1b[?62;4c",
+                     b"\x1b[?2026;4$y", b"\x1b[?1016;4$y\x1b[?62;4c", b"\x1b[B", b"\r"):
+            draft.typed(data, "unknown")
+        self.assertFalse(draft.dirty)
+        self.assertFalse(draft.entered)
+
+    def test_unknown_after_a_known_state_still_treats_arrows_as_a_draft(self):
+        draft = rcc.Draft()
+        draft.typed(b"\x1b[B", "idle")  # First real state: Down recalls history.
+        self.assertTrue(draft.dirty)
+        draft.typed(b"\x03", "idle")
+        self.assertFalse(draft.dirty)
+        draft.typed(b"\x1b[B", "unknown")
+        self.assertTrue(draft.dirty)
+
+    def test_startup_text_and_paste_are_still_drafts(self):
+        for data in (b"x", b"\x1b[200~one\x1b[201~"):
+            draft = rcc.Draft()
+            draft.typed(data, "unknown")
+            self.assertTrue(draft.dirty, data)
 
     def test_keys_that_answer_a_card_are_not_a_draft(self):
         draft = rcc.Draft()
