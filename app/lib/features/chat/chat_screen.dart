@@ -31,6 +31,9 @@ import '../servers/cli_login_steps.dart';
 import '../lanes/lane_state.dart';
 import '../lanes/bridge_keychain_warning.dart';
 import '../lanes/lanes_controller.dart';
+import '../lanes/backend_lanes.dart';
+import '../lanes/session_actions.dart';
+import '../lanes/session_cleanup.dart';
 import '../lanes/stale_lane_monitor.dart';
 import '../lanes/session_polling.dart';
 import '../handoff/handoff_controller.dart';
@@ -593,12 +596,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       );
 
   Future<void> _more() async {
+    final lane =
+        ref
+            .read(allBackendLanesProvider(widget.serverId))
+            .lanes[widget.lane.key] ??
+        widget.lane;
+    final capabilities = capabilitiesFor(
+      ref.read(laneClientProvider(widget.serverId)),
+      lane.id,
+    );
+    final canForceClose =
+        capabilities.forceArchive &&
+        (lane.isRunning || lane.isWaiting || lane.status == LaneStatus.error);
     final action = await showCupertinoModalPopup<String>(
       context: context,
       builder: (context) => CupertinoActionSheet(
         title: const Text('Thao tác với chat'),
         actions: [
           SessionAutomationControls(chatKey: _key),
+          if (canForceClose)
+            CupertinoActionSheetAction(
+              isDestructiveAction: true,
+              onPressed: () => Navigator.pop(context, 'force-close'),
+              child: const Text('Đóng phiên'),
+            ),
           CupertinoActionSheetAction(
             onPressed: () => Navigator.pop(context, 'account-handoff'),
             child: const Text('Chuyển tài khoản/CLI…'),
@@ -623,6 +644,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     if (!mounted || action == null) return;
     if (action == 'reload') {
       await _controller.reload();
+    } else if (action == 'force-close') {
+      if (!await confirmForceArchive(context) || !mounted) return;
+      await _forceClose(lane);
     } else if (action == 'account-handoff') {
       await showAccountHandoff(context, _key);
     } else {
@@ -634,6 +658,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             if (action == 'install' || action == 'remove') 'action': action,
           },
         ).toString(),
+      );
+    }
+  }
+
+  Future<void> _forceClose(Lane lane) async {
+    try {
+      final warning = await ref
+          .read(sessionCleanupProvider)
+          .forceArchive(_key, lane);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            warning == null ? 'Đã đóng phiên. Lịch sử vẫn được giữ.' : 'Đã lưu trữ phiên nhưng chưa xác định được tiến trình để dừng. Hãy kiểm tra terminal.',
+          ),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Không đóng được phiên. Hãy thử lại.')),
       );
     }
   }

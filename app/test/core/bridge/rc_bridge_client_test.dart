@@ -49,6 +49,26 @@ void main() {
     unawaited(request.response.close());
   }
 
+  test(
+    'force archive sends only archived and force and keeps the warning',
+    () async {
+      server.listen((request) async {
+        final raw = await utf8.decoder.bind(request).join();
+        bodies.add(jsonDecode(raw) as Map<String, dynamic>);
+        respond(request, {
+          ...session,
+          'archived': true,
+          'archivedBy': 'manual',
+          'warning': 'process_not_identified',
+        });
+      });
+      final closed = await client.archiveSession('s1', true, force: true);
+      expect(bodies.single, {'archived': true, 'force': true});
+      expect(closed.archived, isTrue);
+      expect(closed.warning, 'process_not_identified');
+    },
+  );
+
   test('account APIs authenticate, preserve metadata and encode management requests', () async {
     final account = {
       'id': 'account',

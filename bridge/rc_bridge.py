@@ -1566,7 +1566,8 @@ def auth_message(backend):
 CODEX_MIN_VERSION = "0.161.0"
 CODEX_CAPABILITIES = {key: False for key in (
     "sessions", "history", "prompt", "interrupt", "permissions", "models", "agents",
-    "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup", "compact")}
+    "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup",
+    "compact", "forceArchive")}
 CODEX_PROTOCOL = "app-server-v2-0.161.0"
 # Surveyed schemas only. An unknown hash is rejected even if --version looks recent.
 CODEX_PROTOCOLS = {
@@ -2255,6 +2256,7 @@ def process_identity(command):
                 "server": server}
     headless = False
     sid = None
+    found = set()
     flags = ({"--session-id", "--resume", "-r"} if backend == "claude" else
              {"--conversation", "--resume", "-r"} if backend == "antigravity" else
              {"--session", "-s", "--continue"})
@@ -2270,6 +2272,7 @@ def process_identity(command):
         if word in flags:
             if index + 1 < len(words) and re.fullmatch(pattern, words[index + 1]):
                 sid = words[index + 1]
+                found.add(sid)
                 index += 2
                 continue
             index += 1
@@ -2284,7 +2287,11 @@ def process_identity(command):
         elif not word.startswith("-") or word == "--":
             break
         index += 1
-    return {"backend": backend, "nativeId": sid, "headless": headless}
+    result = {"backend": backend, "nativeId": sid, "headless": headless}
+    if len(found) > 1:
+        # A process owning multiple sessions must never be stopped for one of them.
+        result["shared"] = True
+    return result
 
 
 class ProcessSnapshot(dict):
@@ -2383,6 +2390,46 @@ def matches_process_start(pid, value, actual):
     # Older Linux and macOS releases used epoch seconds/ms or lstart strings.
     expected = {start_second(value), start_second(value, local=True)} - {None}
     return any(abs(int(actual) - second) <= 2 for second in expected)
+
+
+def session_cli_processes(processes, session, excluded):
+    """External CLI processes tied to one exact backend/session, never shared ones."""
+    backend = session.get("backend")
+    native = session.get("nativeId") or session.get("id", "").split(":")[-1]
+    found = {}
+    if not getattr(processes, "available", True) or not backend or not native:
+        return found
+    for pid, row in processes.items():
+        if pid in excluded or row.get("server") or row.get("shared"):
+            continue
+        if row.get("backend") == backend and row.get("nativeId") == native:
+            found[pid] = row
+    return found
+
+
+def stop_session_cli_process(pid, started, grace=2.0):
+    """SIGTERM then SIGKILL one PID after matching its start time (PID reuse guard)."""
+    actual = process_started(pid)
+    if not matches_process_start(pid, started, actual):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    actual = process_started(pid)
+    if matches_process_start(pid, started, actual):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return True
 
 
 def start_second(value, local=False):
@@ -4100,7 +4147,7 @@ class CodexAdapter:
             profile.update(setupOnly=False, compatibility=self.protocol, controlReason=None,
                 capabilities=dict(CODEX_CAPABILITIES, **{key: True for key in
                     ("sessions", "history", "prompt", "interrupt", "stream", "resume", "permissions",
-                     "models", "rename", "delete", "archive", "complete", "compact")},
+                     "models", "rename", "delete", "archive", "complete", "compact", "forceArchive")},
                     protocol=self.protocol, permissionMode="interactive", imageInput=image_input,
                     **({} if image_input else {"imageInputReason": "Model Codex hiện có chỉ nhận văn bản."})))
         except ApiError:
@@ -4589,6 +4636,25 @@ class CodexAdapter:
             lease = self.leases.pop(sid, None)
             if lease:
                 lease.close()
+
+    def force_archive(self, sid):
+        """Close one Codex turn regardless of protection, then archive its thread."""
+        value = self.session(sid)
+        runtime = self.bridge.runtimes.get(sid)
+        if runtime is not None and runtime.status == "busy":
+            runtime.stopping = True
+            self.bridge.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
+            try:
+                self.call("turn/interrupt", {"threadId": value["nativeId"], "turnId": runtime.turn_id})
+            except ApiError:
+                pass
+            runtime.turn_done.wait(8)
+        self.call("thread/archive", {"threadId": value["nativeId"]})
+        self.bridge.runtimes.pop(sid, None)
+        self.loaded.discard(sid)
+        lease = self.leases.pop(sid, None)
+        if lease:
+            lease.close()
 
     def delete(self, sid, body):
         if body.get("confirmed") is not True:
@@ -5235,12 +5301,16 @@ class Bridge:
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(session_flags)")}
             for name, kind in (("archived_by", "TEXT"), ("archived_at", "TEXT"), ("restored_at", "TEXT"),
                                ("activity_at", "REAL"), ("viewed_at", "REAL"), ("archive_activity", "REAL"),
-                               ("restore_hold", "REAL"), ("archive_reason", "TEXT")):
+                               ("restore_hold", "REAL"), ("archive_reason", "TEXT"),
+                               ("force_closed_at", "REAL")):
                 if name not in columns:
                     self.db.execute("ALTER TABLE session_flags ADD COLUMN " + name + " " + kind)
             self.db.execute("UPDATE session_flags SET archive_activity=? WHERE archived=1 AND archive_activity IS NULL",
                             (time.time(),))
             self.db.commit()
+        with self.lock:
+            self.force_closed = {row[0]: row[1] for row in self.db.execute(
+                "SELECT id,force_closed_at FROM session_flags WHERE archived=1 AND force_closed_at IS NOT NULL")}
         self.legacy_projects = projects is not None
         self.home = Path(home or Path.home())
         self.account_registry = AccountRegistry(self.state, self.home)
@@ -6051,9 +6121,10 @@ class Bridge:
 
     def flag(self, sid):
         row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
-                              "archive_activity,restore_hold,archive_reason FROM session_flags WHERE id=?", (sid,)).fetchone()
+                              "archive_activity,restore_hold,archive_reason,force_closed_at"
+                              " FROM session_flags WHERE id=?", (sid,)).fetchone()
         return dict(zip(("archived", "archivedBy", "archivedAt", "restoredAt", "activityAt", "viewedAt",
-                         "archiveActivity", "restoreHold", "archiveReason"), row)) if row else {}
+                         "archiveActivity", "restoreHold", "archiveReason", "forceClosedAt"), row)) if row else {}
 
     def activity_time(self, session, flag):
         modified = timestamp_seconds(session.get("updatedAt"))
@@ -6074,8 +6145,9 @@ class Bridge:
                 self.db.execute("UPDATE session_flags SET archived=1,archived_by=?,archived_at=?,archive_activity=?,archive_reason=? WHERE id=?",
                                 ("manual" if manual else "auto", at, activity, reason, sid))
             else:
-                self.db.execute("UPDATE session_flags SET archived=0,restored_at=?,restore_hold=? WHERE id=?",
+                self.db.execute("UPDATE session_flags SET archived=0,restored_at=?,restore_hold=?,force_closed_at=NULL WHERE id=?",
                                 (at, time.time() if manual else None, sid))
+                self.force_closed.pop(sid, None)
         backend = "codex" if sid.startswith("cdx:") else "antigravity" if sid.startswith("agy:") else "claude"
         self.session_links.observe(self.relation_key(backend, sid), archived, self.clock())
 
@@ -7036,7 +7108,7 @@ class Bridge:
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
-                item.setdefault("capabilities", {}).update(archive=True, complete=True)
+                item.setdefault("capabilities", {}).update(archive=True, complete=True, forceArchive=True)
             backend["capabilities"]["terminalQueue"] = True
             if include_codex:
                 result["backends"].append(dict(codex if codex and "id" in codex else {
@@ -7174,6 +7246,16 @@ class Bridge:
                 if ((error.get("resetsAt") is None or timestamp_seconds(error["resetsAt"]) > self.clock()) and
                         not self.account_limit(self.account_for(session))["blocked"]):
                     self.set_account_limit(self.account_for(session), error)
+        if self.force_closed.get(sid) is not None:
+            # Old status data must not make a force-closed session look live;
+            # a real runtime/process signal clears the marker for future turns.
+            if runtime or external or signal_row:
+                self.force_closed.pop(sid, None)
+                self.db.execute("UPDATE session_flags SET force_closed_at=NULL WHERE id=?", (sid,))
+            else:
+                session.update(status="idle", state="idle", liveOnTerminal=False)
+                session.pop("waitingFor", None)
+                session.pop("liveKind", None)
         session["autoArchiveEligible"] = self.automated_session(session)
         if session["autoArchiveEligible"]:
             session["origin"] = "workflow"
@@ -7753,6 +7835,11 @@ class Bridge:
                 raise ApiError(400, "invalid_request", "Hãy đổi tên và lưu trữ phiên Codex riêng từng thao tác.")
             with self.lock, self.codex.checked():
                 return self.codex.rename(sid, body["title"])
+        if body.get("force") is not None:
+            if (body.get("force") is not True or body.get("archived") is not True or
+                    "reason" in body or set(body) != {"archived", "force"}):
+                raise ApiError(400, "invalid_request", "Đóng phiên cần archived=true, force=true và không kèm lý do.")
+            return self.force_archive(sid)
         if type(body.get("archived")) is not bool:
             raise ApiError(400, "invalid_request", "Cần cờ archived đúng hoặc sai.")
         takeover = None
@@ -7790,6 +7877,121 @@ class Bridge:
             self.apply_flags(session, restore=False)
             self.bus.emit("session.updated", session["id"], session, session["backend"])
             return session
+
+    def _claude_registry_processes(self, session, processes, excluded):
+        """PIDs that this account's fresh Claude registry maps to exactly this session.
+
+        The registry wins over argv: an interactive claude often has no session ID
+        in its command line, and a PID registered to another session is never used.
+        """
+        account = self.account_for(session)
+        native = session.get("nativeId") or session["id"].split(":")[-1]
+        signals = ClaudeSignals(self.accounts[account]["configDir"])
+        try:
+            signals.snapshot(excluded, processes=processes, session_id=native)
+        except (OSError, ValueError):
+            return {}
+        found = {}
+        for pid, sid in signals.pids.items():
+            row = processes.get(pid)
+            if sid != native or pid in excluded or not row or row.get("shared"):
+                continue
+            found[pid] = row
+        return found
+
+    def _force_stop_external(self, session):
+        """Stop only external CLI processes bound to this exact session; return a warning flag."""
+        processes = process_snapshot()
+        if not getattr(processes, "available", True):
+            return bool(session.get("liveOnTerminal") or session.get("liveKind") ==
+                        "headless" or session.get("id") in self.process_live)
+        with self.lock:
+            excluded = excluded_processes(processes, {os.getpid()})
+            excluded |= {runtime.process.pid for runtime in self.runtimes.values()
+                         if getattr(runtime, "process", None) is not None}
+            excluded |= {process.pid for process in self.helper_processes}
+        if session.get("backend") == "claude":
+            candidates = self._claude_registry_processes(session, processes, excluded)
+        else:
+            candidates = session_cli_processes(processes, session, excluded)
+        stopped = sum(1 for pid, row in candidates.items()
+                      if stop_session_cli_process(pid, row.get("started")))
+        live = bool(session.get("id") in self.process_live or session.get("liveOnTerminal") or
+                    session.get("liveKind") == "headless")
+        return bool((live and not stopped) or stopped < len(candidates))
+
+    def _force_mark_archive(self, sid):
+        with self.lock:
+            self.check_open()
+            closed_at = time.time()
+            self.force_closed[sid] = closed_at
+            # Drop stale in-memory evidence before re-reading, so old status
+            # cannot clear the force marker or make the session look live.
+            self.process_live.pop(sid, None)
+            self.last_live.pop(sid, None)
+            self.missing_since.pop(sid, None)
+            native = sid.split(":")[-1]
+            for snapshot in self.signal_snapshots.values():
+                if isinstance(snapshot[1], dict):
+                    snapshot[1].pop(native, None)
+            current = self.session(sid, check_recovery=False)
+            flag = self.flag(sid)
+            self.set_archive(sid, True, self.activity_time(current, flag), manual=True, native=False)
+            self.db.execute("UPDATE session_flags SET force_closed_at=? WHERE id=?", (closed_at, sid))
+            self.db.commit()
+            self.apply_flags(current, restore=False)
+            self.bus.emit("session.updated", sid, current, current["backend"])
+            return current
+
+    def force_archive(self, sid):
+        sid = self.session_id(sid)
+        if sid.startswith("cdx:"):
+            with self.lock:
+                session = self.session(sid, check_recovery=False)
+                self.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
+            warning = self._force_stop_external(session)
+            with self.codex.checked():
+                self.codex.force_archive(sid)
+            current = self._force_mark_archive(sid)
+        else:
+            with self.lock:
+                session = self.session(sid, check_recovery=False)
+                sid = session["id"]
+                runtime = self.runtimes.get(sid)
+                if runtime is not None:
+                    runtime.stopping = True
+                self.reject_permissions(sid, "Phiên đã được đóng.", cancelled=True)
+            try:
+                for row in self.terminal_queue.rows(sid):
+                    if row["state"] == "queued":
+                        try:
+                            self.terminal_queue.cancel(sid, row["id"])
+                        except ApiError:
+                            pass
+            except Exception as error:
+                log_internal_error(self.log, "sessions.force_archive_queue_error", error)
+            if runtime is not None:
+                try:
+                    runtime.stop()
+                except Exception as error:
+                    log_internal_error(self.log, "sessions.force_archive_runtime_error", error)
+                with self.lock:
+                    if self.runtimes.get(sid) is runtime:
+                        self.runtimes.pop(sid, None)
+                    self.save_turn_state(sid, "stopped")
+                native = session.get("nativeId", sid.split(":")[-1])
+                with self.lock:
+                    snapshot = self.signal_snapshots.get(self.account_for(session))
+                    if snapshot and isinstance(snapshot[1], dict):
+                        snapshot[1].pop(native, None)
+            warning = self._force_stop_external(session)
+            current = self._force_mark_archive(sid)
+        result = dict(current)
+        if warning:
+            result["warning"] = "process_not_identified"
+        self.log.info("sessions.force_archive backend=%s warning=%s",
+                      current.get("backend", "-"), warning and "process_not_identified" or "-")
+        return result
 
     def complete_session(self, sid, expected=None, fresh=False):
         """Close an owned, successful turn and archive with an activity guard."""

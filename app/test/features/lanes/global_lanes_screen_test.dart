@@ -1344,9 +1344,10 @@ void main() {
       await tester.tap(find.text('Lưu trữ'));
       await tester.pumpAndSettle();
       expect(mac.updates, isEmpty);
-
-      await tester.tap(find.byTooltip('Đóng thông báo'));
+      expect(find.text('Đóng phiên?'), findsOneWidget);
+      await tester.tap(find.text('Huỷ'));
       await tester.pumpAndSettle();
+
       await tester.tap(find.byKey(const ValueKey('edit-sessions')));
       await tester.pumpAndSettle();
       for (final id in ['mac/question', 'mac/idle']) {

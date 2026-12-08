@@ -399,12 +399,18 @@ class RcBridgeClient {
     bool archived, {
     String? reason,
     Map<String, dynamic>? takeover,
+    bool force = false,
   }) async => BridgeSession.fromJson(
     bridgeObject(
       await request(
         'PATCH',
         _sessionPath(id),
-        body: {'archived': archived, 'reason': ?reason, 'takeover': ?takeover},
+        body: {
+          'archived': archived,
+          if (force) 'force': true,
+          if (!force) 'reason': ?reason,
+          if (!force) 'takeover': ?takeover,
+        },
       ),
     ),
   );
