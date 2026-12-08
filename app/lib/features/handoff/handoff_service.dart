@@ -379,7 +379,7 @@ class HandoffService {
         true) {
       throw StateError('Lane đã chạy trở lại; sẽ kiểm tra sau khi rảnh.');
     }
-    final title = nextLaneTitle(lane.title);
+    final title = keptLaneTitle(lane.title);
     registry?.beginHandoffTarget(title);
     late OpencodeSession next;
     try {

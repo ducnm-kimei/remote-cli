@@ -164,7 +164,7 @@ extension _AccountTransfer on HandoffService {
         oldId: lane.id,
         newId: '',
         oldTitle: lane.title,
-        newTitle: '${nextLaneTitle(lane.title)} [bg:$messageId]',
+        newTitle: keptLaneTitle(lane.title),
         directory: lane.directory,
         messageId: messageId,
         summary: redactHandoff(summary),
@@ -344,6 +344,9 @@ extension _AccountTransfer on HandoffService {
         ? client.forBackend(link.targetBackend)
         : client;
     OpencodeSession? created;
+    // OpenCode has no idempotency key: create under a unique title so a lost
+    // response can be matched, then give the session its real name back.
+    final markedTitle = '${link.newTitle} [bg:${link.messageId}]';
     if (link.targetBackend == AgentBackendId.opencode) {
       // Native create APIs lack idempotency keys. A durable, unique title recovers
       // a lost response, including the crash between create and saving the ID.
@@ -353,7 +356,7 @@ extension _AccountTransfer on HandoffService {
               directory: link.directory,
             )).map(destination.normalizeSession).toList()
           : await destination.sessions(link.directory);
-      created = rows.where((s) => s.title == link.newTitle).firstOrNull;
+      created = rows.where((s) => s.title == markedTitle).firstOrNull;
       if (created == null && link.createAttempted) {
         throw StateError(
           'Chưa xác nhận được kết quả tạo phiên đích. Hãy kết nối lại để đối chiếu; liên kết đã được giữ.',
@@ -374,11 +377,8 @@ extension _AccountTransfer on HandoffService {
       }
       link = link.copyWith(createAttempted: true);
       await saveLink(link);
-      final expectedTitle =
-          link.packetBacked && link.targetBackend != AgentBackendId.opencode
-          ? link.targetBackend == AgentBackendId.claude
-                ? 'Claude Code'
-                : 'Antigravity'
+      final expectedTitle = link.targetBackend == AgentBackendId.opencode
+          ? markedTitle
           : link.newTitle;
       registry?.beginHandoffTarget(expectedTitle);
       try {
@@ -394,7 +394,7 @@ extension _AccountTransfer on HandoffService {
         if (link.targetBackend == AgentBackendId.opencode) {
           created = await destination.createSession(
             link.directory,
-            title: link.newTitle,
+            title: markedTitle,
             askToolPermission: true,
           );
         } else {
@@ -428,8 +428,19 @@ extension _AccountTransfer on HandoffService {
         registry?.endHandoffTarget(expectedTitle);
       }
     }
-    link = link.copyWith(newId: created.id, newTitle: created.title);
+    link = link.copyWith(newId: created.id);
     await saveLink(link);
+    if (created.title == markedTitle) {
+      try {
+        await destination.updateSession(
+          created.id,
+          directory: link.directory,
+          title: link.newTitle,
+        );
+      } catch (_) {
+        // Cosmetic only: the handoff must not fail because of a rename.
+      }
+    }
     _completed['${link.serverId}/${link.oldId}'] = link;
     return link;
   }

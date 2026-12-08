@@ -8,10 +8,8 @@ import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/bridge/rc_bridge_client.dart';
-import '../../core/storage/session_policy_store.dart';
 import '../chat/chat_controller.dart';
-import '../chat/session_automation.dart'
-    show sessionPolicyKey, sessionAutomationProvider;
+import '../chat/session_automation.dart' show sessionAutomationProvider;
 import 'account_handoff_models.dart';
 import 'handoff_notifications.dart';
 
