@@ -4535,6 +4535,281 @@ class CodexTurn:
         self.stopping = True
 
 
+class TerminalQueue:
+    """Messages for sessions that run under rcc, typed once and only when safe.
+
+    A row is committed as "sending" before any keystroke, so a crash can leave it
+    "unknown" but never type it a second time. Message text is never logged.
+    """
+
+    PROTOCOL = 1
+    LIMIT = 20
+
+    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0):
+        self.bridge, self.directory = bridge, Path(directory)
+        self.tick, self.confirm_seconds = tick, confirm_seconds
+        self.wake = threading.Event()
+        self.delivery = threading.Lock()
+        with bridge.lock, bridge.db:
+            bridge.db.execute("CREATE TABLE IF NOT EXISTS terminal_queue (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                              " id TEXT NOT NULL, session TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL,"
+                              " error TEXT, created TEXT NOT NULL, UNIQUE(session, id))")
+            bridge.db.execute("UPDATE terminal_queue SET state='unknown', error='inject_not_delivered'"
+                              " WHERE state='sending'")
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def call(self, path, **request):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with client:
+            client.settimeout(15)
+            client.connect(str(path))
+            client.sendall(json.dumps(dict(request, v=self.PROTOCOL)).encode() + b"\n")
+            data = b""
+            while b"\n" not in data and len(data) < 65536:
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        value = json.loads(data)
+        if not isinstance(value, dict):
+            raise ValueError("Invalid rcc reply")
+        return value
+
+    def terminals(self):
+        """Metadata of live rcc wrappers; files of dead wrappers are removed."""
+        found = []
+        try:
+            info = os.lstat(self.directory)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return found
+            names = sorted(os.listdir(self.directory))
+        except OSError:
+            return found
+        for name in names:
+            if not re.fullmatch(r"\d+\.json", name):
+                continue
+            path = self.directory / name
+            try:
+                value = json.loads(path.read_bytes()[:65536])
+                wrapper = value["wrapper"]
+                if type(wrapper) is not int or wrapper <= 1:
+                    continue
+                try:
+                    os.kill(wrapper, 0)
+                except ProcessLookupError:
+                    path.unlink()
+                    path.with_suffix(".sock").unlink()
+                    continue
+                if value["backend"] == "claude" and value["protocol"] == self.PROTOCOL:
+                    found.append(dict(value, socket=path.with_suffix(".sock")))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return found
+
+    def find(self, session):
+        """(socket, status) of the one terminal that runs this exact session, else None."""
+        if session.get("backend") != "claude":
+            return None
+        native = session.get("nativeId", session["id"].split(":")[-1])
+        config = os.path.realpath(self.bridge.accounts[self.bridge.account_for(session)]["configDir"])
+        matches = []
+        for terminal in self.terminals():
+            if os.path.realpath(str(terminal.get("configDir"))) != config:
+                continue
+            try:
+                status = self.call(terminal["socket"], op="status")
+            except (OSError, ValueError):
+                continue
+            if status.get("ok") and status.get("session") == native:
+                matches.append((terminal["socket"], status))
+        # Two terminals on one session: there is no telling which one the user means.
+        return matches[0] if len(matches) == 1 else None
+
+    def rows(self, sid):
+        return [{"id": row[0], "text": row[1], "state": row[2], "error": row[3], "createdAt": row[4]}
+                for row in self.bridge.db.execute(
+                    "SELECT id,text,state,error,created FROM terminal_queue WHERE session=? ORDER BY seq", (sid,))]
+
+    def list(self, sid):
+        session = self.bridge.session(sid, check_recovery=False)
+        terminal = self.find(session)
+        with self.bridge.lock:
+            return {"injectable": True if terminal else None, "items": self.rows(session["id"])}
+
+    def add(self, sid, body):
+        pid, text, mode = body.get("id"), body.get("text"), body.get("mode", "idle")
+        if (not isinstance(pid, str) or not re.fullmatch(r"[\w-]{1,80}", pid) or mode not in ("idle", "now") or
+                not isinstance(text, str) or not text.strip() or len(text.encode("utf-8", "replace")) > 32768):
+            raise ApiError(400, "invalid_request", "Tin nhắn trong hàng đợi không hợp lệ.")
+        session = self.bridge.session(sid, check_recovery=False)
+        sid = session["id"]
+        terminal = self.find(session)
+        with self.bridge.lock:
+            self.bridge.check_open()
+            existing = [row for row in self.rows(sid) if row["id"] == pid]
+            if existing:
+                return existing[0]
+            if not terminal:
+                raise ApiError(409, "terminal_unavailable", "Phiên này không chạy qua rcc nên app không gõ vào được.")
+            with self.bridge.db:
+                # Finished rows are history for the app; keep only the newest few.
+                self.bridge.db.execute(
+                    "DELETE FROM terminal_queue WHERE session=? AND state='delivered' AND seq NOT IN "
+                    "(SELECT seq FROM terminal_queue WHERE session=? ORDER BY seq DESC LIMIT ?)",
+                    (sid, sid, self.LIMIT))
+                if self.bridge.db.execute("SELECT count(*) FROM terminal_queue WHERE session=? AND state='queued'",
+                                          (sid,)).fetchone()[0] >= self.LIMIT:
+                    raise ApiError(409, "queue_full", "Hàng đợi đã đầy; hãy huỷ bớt tin.")
+                self.bridge.db.execute(
+                    "INSERT INTO terminal_queue (id,session,text,state,created) VALUES (?,?,?,'queued',?)",
+                    (pid, sid, text, now()))
+        # Otherwise "now" simply waits until the terminal is idle.
+        if mode == "now" and self.responded(session):
+            # rcc presses Escape only during a running turn, never on a permission card.
+            try:
+                self.call(terminal[0], op="interrupt")
+            except (OSError, ValueError):
+                pass
+        self.wake.set()
+        with self.bridge.lock:
+            return [row for row in self.rows(sid) if row["id"] == pid][0]
+
+    def cancel(self, sid, pid):
+        sid = self.bridge.session(sid, check_recovery=False)["id"]
+        with self.bridge.lock, self.bridge.db:
+            row = self.bridge.db.execute("SELECT state FROM terminal_queue WHERE session=? AND id=?",
+                                         (sid, pid)).fetchone()
+            if not row:
+                raise ApiError(404, "queue_item_not_found", "Không tìm thấy tin trong hàng đợi.")
+            if row[0] == "sending":
+                raise ApiError(409, "queue_item_sending", "Tin đang được gõ vào terminal, không huỷ được nữa.")
+            self.bridge.db.execute("DELETE FROM terminal_queue WHERE session=? AND id=?", (sid, pid))
+        return {"ok": True}
+
+    def mark(self, seq, state, error=None, expected="sending"):
+        with self.bridge.lock, self.bridge.db:
+            return self.bridge.db.execute("UPDATE terminal_queue SET state=?, error=? WHERE seq=? AND state=?",
+                                          (state, error, seq, expected)).rowcount
+
+    def transcript(self, session):
+        files = self.bridge.file_accounts[self.bridge.account_for(session)]
+        native = files.find(session.get("nativeId", session["id"].split(":")[-1]))
+        return Path(native[1]) if native else None
+
+    def delivered(self, path, offset, text):
+        """A new user row with this text proves that Claude took the message."""
+        wanted = " ".join(text.split())[:200]
+        end = time.monotonic() + self.confirm_seconds
+        while not self.bridge.closed.is_set():
+            try:
+                with path.open("rb") as stream:
+                    stream.seek(offset)
+                    data = stream.read(4 * 1024 * 1024)
+                for raw in data.splitlines():
+                    try:
+                        row = json.loads(raw)
+                        if row.get("type") != "user" or row.get("isSidechain"):
+                            continue
+                        content = row["message"]["content"]
+                        if not isinstance(content, str):
+                            content = " ".join(part.get("text", "") for part in content
+                                               if isinstance(part, dict) and part.get("type") == "text")
+                        if wanted in " ".join(content.split()):
+                            return True
+                    except (ValueError, AttributeError, KeyError, TypeError):
+                        continue
+            except OSError:
+                pass
+            if time.monotonic() >= end:
+                break
+            self.bridge.closed.wait(0.2)
+        return False
+
+    def responded(self, session):
+        """Whether the running turn already shows text or a tool call.
+
+        Escape before that makes Claude put the old prompt back into the input
+        box, where the next message would be appended to it.
+        """
+        try:
+            path = self.transcript(session)
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - 1024 * 1024))
+                lines = stream.read().splitlines()
+        except (OSError, AttributeError, KeyError):
+            return False
+        for raw in reversed(lines):
+            try:
+                row = json.loads(raw)
+                if row.get("isSidechain") or row.get("type") not in ("user", "assistant"):
+                    continue
+                content = row["message"]["content"]
+                if row["type"] == "assistant":
+                    if any(part.get("type") in ("text", "tool_use") for part in content):
+                        return True
+                elif isinstance(content, str) or not any(part.get("type") == "tool_result" for part in content):
+                    return False  # The newest prompt has no answer yet.
+            except (ValueError, AttributeError, KeyError, TypeError):
+                continue
+        return False
+
+    def deliver(self):
+        """Try the oldest waiting message of each session once."""
+        with self.delivery:
+            with self.bridge.lock:
+                if self.bridge.closed.is_set():
+                    return
+                waiting = {}
+                for seq, sid, text in self.bridge.db.execute(
+                        "SELECT seq,session,text FROM terminal_queue WHERE state='queued' ORDER BY seq"):
+                    waiting.setdefault(sid, (seq, text))
+            for sid, (seq, text) in waiting.items():
+                try:
+                    session = self.bridge.session(sid, check_recovery=False)
+                    terminal = self.find(session)
+                    if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                        continue
+                    path = self.transcript(session)
+                    if path is None:
+                        continue
+                    offset = path.stat().st_size
+                except (ApiError, OSError, KeyError):
+                    continue
+                if not self.mark(seq, "sending", expected="queued"):
+                    continue  # Cancelled meanwhile.
+                try:
+                    reply = self.call(terminal[0], op="send", text=text)
+                except (OSError, ValueError):
+                    self.mark(seq, "unknown", "inject_not_delivered")
+                    continue
+                if reply.get("ok"):
+                    if self.delivered(path, offset, text):
+                        self.mark(seq, "delivered")
+                    else:
+                        self.mark(seq, "unknown", "inject_not_delivered")
+                elif reply.get("typed") is False and reply.get("error") in ("terminal_busy", "terminal_draft"):
+                    self.mark(seq, "queued")  # Nothing was typed, so it is safe to wait.
+                else:
+                    # The text may be sitting in the input box: never type it again.
+                    self.mark(seq, "failed", str(reply.get("error") or "inject_not_delivered")[:40])
+                self.bridge.log.info("terminal.queue attempt session=%s", sid.split(":")[-1][:8])
+
+    def run(self):
+        while not self.bridge.closed.is_set():
+            self.wake.wait(self.tick)
+            self.wake.clear()
+            try:
+                self.deliver()
+            except Exception as error:  # The worker must survive; queued rows stay on disk.
+                if not self.bridge.closed.is_set():
+                    self.bridge.log.info("terminal.queue_error type=%s", type(error).__name__)
+
+    def close(self):
+        self.wake.set()
+        self.thread.join(timeout=2)
+
+
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -4698,6 +4973,7 @@ class Bridge:
         self.scanner.start()
         self.resume_timer = threading.Thread(target=self._resume_tick, daemon=True)
         self.resume_timer.start()
+        self.terminal_queue = TerminalQueue(self, self.home / ".remotecli" / "pty")
         self.log.info("bridge.started version=%s", VERSION)
 
     def account_credentials(self, account):
@@ -6177,6 +6453,7 @@ class Bridge:
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(archive=True, complete=True)
+            backend["capabilities"]["terminalQueue"] = True
             if include_codex:
                 result["backends"].append(dict(codex if codex and "id" in codex else {
                     "id": "codex", "installed": bool(self.codex_binary),
@@ -8005,6 +8282,7 @@ class Bridge:
         self.reaper.join(timeout=3)
         self.scanner.join(timeout=3)
         self.resume_timer.join(timeout=3)
+        self.terminal_queue.close()
         # Helpers have been killed; wait for their finally blocks before SQLite closes.
         with self.handoff_lock:
             pass
@@ -8907,6 +9185,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = bridge.messages(path[1], limit, query.get("before", [None])[0])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
                     result = bridge.resume_status(path[1])
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":
+                    result = bridge.terminal_queue.list(path[1])
                 elif len(path) == 2 and path[0] == "sessions":
                     if not path[1].startswith("ses_"):
                         bridge.view_session(path[1], strict=False)
@@ -8924,7 +9204,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, result)
             elif self.command == "DELETE":
-                if len(path) == 2 and path[0] == "accounts":
+                if len(path) == 4 and path[0] == "sessions" and path[2] == "queue":
+                    self.respond(200, bridge.terminal_queue.cancel(path[1], path[3]))
+                elif len(path) == 2 and path[0] == "accounts":
                     self.respond(200, bridge.hide_account(path[1], query.get("mode", ["hide"])[0]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
                     self.respond(200, bridge.cancel_resume(path[1]))
@@ -8968,6 +9250,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.interrupt(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "recover":
                     self.respond(200, bridge.recover(path[1]))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":
+                    self.respond(202, bridge.terminal_queue.add(path[1], self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "view":
                     body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
                     self.respond(200, bridge.view_session(path[1], interactive=body.get("interactive") is True))
