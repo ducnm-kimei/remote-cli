@@ -14,6 +14,8 @@ CODEX_HOME="$PWD/docs/multi-cli/.codex-survey" codex app-server generate-json-sc
 
 SHA-256 của `codex_app_server_protocol.v2.schemas.json` đã sinh:
 `62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6`.
+Mốc 0.174.0 dùng bộ schema đã sinh sẵn từ server thật, SHA-256:
+`d60a49a16685d533adca034f43a5782668c1fc67f752fd774482dd5b838adea6`.
 Không dùng `--experimental`; help vẫn đánh dấu cả app-server và generator là
 experimental. Schema sinh theo binary đang chạy là nguồn cho adapter tiếp theo.
 
@@ -62,11 +64,14 @@ Phiên bản tối thiểu cho thiết lập là **0.161.0 stable**. Chỉ nhậ
 khảo sát. Không tự nâng cấp một Codex đã tồn tại.
 
 097 chỉ bật thiết lập. Từ 098, bridge chỉ bật sessions/history/prompt/interrupt/
-stream/resume sau khi binary đúng 0.161.0 stable, SHA-256 của schema v2 sinh
-bởi binary đúng mốc ở trên, và handshake có đủ các trường bắt buộc. App yêu
-cầu capability `protocol=app-server-v2-0.161.0`; bridge cũ/không nhận ra schema
-giữ điều khiển tắt. Từ 099 bật thêm quyền, model, ảnh, đổi tên, lưu trữ và xoá
-theo giao thức bên dưới; agents/handoff/diskCleanup vẫn tắt.
+stream/resume sau khi binary có version tối thiểu 0.161.0, SHA-256 của schema v2
+thuộc danh sách đã khảo sát, và handshake có đủ các trường bắt buộc. Danh sách
+này gắn mỗi hash với tên giao thức: `62f227e8…40bba6` là
+`app-server-v2-0.161.0`, `d60a49a1…38adea6` là `app-server-v2-0.174.0`. Hash
+lạ vẫn bị từ chối như cũ; version đạt ngưỡng không tự chứng minh tương thích.
+App nhận capability `protocol` theo tên giao thức tương ứng; bridge cũ/không
+nhận ra schema giữ điều khiển tắt. Từ 099 bật thêm quyền, model, ảnh, đổi tên,
+lưu trữ và xoá theo giao thức bên dưới; agents/handoff/diskCleanup vẫn tắt.
 
 098/099 phải kiểm tra version và schema/handshake của binary đích, có fixture
 cho mỗi protocol được hỗ trợ trước khi bật capability tương ứng. Version đạt
@@ -75,6 +80,37 @@ enum mới ảnh hưởng điều khiển, frame sai kiểu hoặc handshake l�
 thức Codex chưa được hỗ trợ”, tắt điều khiển Codex, giữ các backend khác.
 Có thể bỏ qua trường bổ sung vô hại; không đoán ý nghĩa request/approval lạ,
 không fallback sang exec hay TUI. Không gửi prompt khi chưa xác minh.
+
+## Đối chiếu schema 0.161.0 và 0.174.0
+
+Khảo sát offline hai bộ schema đã sinh sẵn (`schema-0.161.0` và
+`schema-0.174.0`), không chạy model hay đọc dữ liệu thật. Chỉ các method,
+notification và server request mà bridge dùng được đối chiếu; thay đổi chỉ là
+trường tuỳ chọn trừ khi ghi rõ.
+
+| Thành phần bridge dùng | 0.161.0 | 0.174.0 | Xử lý |
+| --- | --- | --- | --- |
+| `initialize` / `initialized` | `InitializeParams` | Thêm `InitializeCapabilities.requiredHumanApproval` (cần `experimentalApi`, mặc định tắt) | Giữ `experimentalApi:false`; không gửi trường mới |
+| `model/list` | `ModelListParams` | Thêm `modelProvider` tuỳ chọn; `Model`/response không đổi | Không gửi trường mới |
+| `thread/list` | Cursor, cwd, archived, sort, sourceKinds | Thêm `currentAccountOnly`, `includedThreadIds`, `excludedThreadIds`; đổi mô tả `useStateDbOnly`; response không đổi | Không dùng trường mới, giữ nguyên phân trang/2 bucket archived |
+| `thread/read`, `thread/start`, `thread/resume` | Cùng params/response | Không đổi | Giữ nguyên |
+| `thread/name/set`, `thread/archive`, `thread/unarchive`, `thread/delete`, `thread/unsubscribe` | Cùng params/response | Không đổi | Giữ nguyên |
+| `thread/turns/list`, `thread/compact/start` | Cùng params/response | Không đổi | Giữ nguyên |
+| `thread/items/list` | Cursor/limit/sort | Thêm `deferOutput` tuỳ chọn; item có thêm `startedAtMs`/`completedAtMs` tuỳ chọn | Bỏ qua trường mới |
+| `turn/start` | `TurnStartParams` | Thêm `parentTurnId`, `rootTurnId` tuỳ chọn; `approvalPolicy`/`approvalsReviewer`/`sandboxPolicy` không đổi | Không gửi trường mới; giữ `untrusted`/`user`/`readOnly`+`networkAccess:false` |
+| `turn/interrupt` | Cùng params/response | Không đổi | Giữ nguyên |
+| Notification `turn/started`, `turn/completed` | `Turn` | Thêm `rootTurnId` tuỳ chọn; trạng thái/`completedAt` không đổi | Bỏ qua trường mới |
+| Notification `item/started`, `item/completed` | `ThreadItem` | Thêm thời điểm item; `ItemCompletedNotification` thêm `contentTokenCount`; `AgentMessage` thêm `delivery`, `memoryCitation`, `moderation`, `questions` tuỳ chọn | Bỏ qua trường mới |
+| Delta `item/agentMessage/delta`, `item/reasoning/*`, `item/commandExecution/outputDelta` | Cùng params | Không đổi | Giữ nguyên |
+| `MessagePhase` | `commentary`, `final_answer` | Thêm `partial_answer` (“stable text, có thể còn output sau”) | Chấp nhận `partial_answer`, nhưng không coi là câu trả lời cuối; chỉ `final_answer`/phase cũ `null` được chọn làm kết quả |
+| `thread/compacted` | Có | Có | Giữ nguyên |
+| Server request `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval` | Cùng params | Không đổi | Giữ duyệt từng yêu cầu |
+| Notification mới | — | `thread/readState/changed`, `thread/search/partial`, `thread/section/changed` | Bỏ qua; không ảnh hưởng điều khiển |
+| Client method mới | — | `account/securitySetup/read`, `feedback/save`, `modelProvider/*`, `thread/attachmentOwner/list` | Ngoài phạm vi, không gọi |
+
+`AskForApproval`, `ApprovalsReviewer`, `SandboxPolicy`, `SandboxMode` không
+đổi giữa hai bản, nên chính sách quyền/sandbox giữ nguyên mức chặt nhất đang
+dùng. Không có method/notification/server request nào bị loại bỏ.
 
 ## Phát hiện, cài và đăng nhập
 
@@ -141,8 +177,12 @@ thật trong khảo sát này. Kiểm tra đầy đủ do script điều phối 
   Sau lượt đã xác nhận kết thúc, `thread/unsubscribe` nhả thread và lease;
   lượt tiếp theo resume lại đúng ID, không giữ writer của phiên terminal idle.
 - Terminal giữ native ID (kể cả TUI idle) luôn chỉ xem, không có nút tiếp quản.
-  Kiểm tra process ngay trước resume và start; Codex writer không xác định ID
-  chặn mọi gửi Codex, probe process lỗi cũng chặn. Lease flock trong state giữ
+  Kiểm tra process ngay trước resume và start. Tiến trình `codex app-server`
+  (daemon hoặc listener) không giữ thread nào. Writer không rõ ID chỉ giữ các
+  thread cùng thư mục làm việc (so sánh `os.path.realpath` để bỏ qua symlink);
+  chỉ khi không đọc được cwd mới coi là giữ tất cả. Cùng quy tắc áp dụng cho
+  hiển thị terminal, quyền ghi và tự lưu trữ;
+  probe process lỗi cũng chặn. Lease flock trong state giữ
   một writer bridge cho mỗi thread qua nhiều bridge process. Chỉ đóng terminal
   rồi mới tiếp tục trên app; bridge không kill tiến trình terminal.
 - Dùng approvalPolicy untrusted, approvalsReviewer user, sandbox read-only, networkAccess false và
@@ -158,8 +198,9 @@ process không xác định, lease, schema/handshake sai, request lạ và sandb
 Test Flutter kiểm tra capability gate, adapter, thứ tự response, picker/list,
 terminal chỉ xem và discovery dùng chung tunnel. Chưa smoke model/terminal thật;
 không đọc credential/transcript thật. Bản mới hơn chỉ được bật sau khi khảo sát
-schema và thêm fixture tương ứng. Process TUI không công bố thread ID làm chặn
-bảo thủ mọi phiên Codex; không suy đoán thread theo cwd hoặc thời gian.
+schema và thêm fixture tương ứng. Process TUI không công bố thread ID chỉ chặn
+các phiên cùng cwd; không suy đoán thread theo thời gian hay theo ID không có
+trong argv. `codex app-server` thường trực không chặn phiên nào.
 
 Kiểm tra trong worktree 098: `flutter analyze` không có issue; 81 test Flutter
 trong các file capability/adapter/response metadata/discovery/picker/list/chat

@@ -1385,7 +1385,11 @@ CODEX_CAPABILITIES = {key: False for key in (
     "sessions", "history", "prompt", "interrupt", "permissions", "models", "agents",
     "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup", "compact")}
 CODEX_PROTOCOL = "app-server-v2-0.161.0"
-CODEX_SCHEMA_SHA256 = "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6"
+# Surveyed schemas only. An unknown hash is rejected even if --version looks recent.
+CODEX_PROTOCOLS = {
+    "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6": "app-server-v2-0.161.0",
+    "d60a49a16685d533adca034f43a5782668c1fc67f752fd774482dd5b838adea6": "app-server-v2-0.174.0",
+}
 # A failed Codex handshake blocks new attempts only for this long, then the bridge probes again.
 CODEX_UNSUPPORTED_COOLDOWN = 20
 CODEX_DIAGNOSTIC_SECRET = re.compile(r"(sk-|key-|Bearer\s+)\S+|[A-Za-z0-9_\-]{32,}", re.IGNORECASE)
@@ -2060,9 +2064,12 @@ def process_identity(command):
         # All other Codex writers remain ambiguous and conservatively block sends.
         if args and args[0] in ("login", "logout", "--version", "--help", "completion"):
             return {}
+        # The daemon and stdio listener own no thread; they are not session writers.
+        server = bool(args) and args[0] == "app-server"
         offset = 1 if args[:1] == ["resume"] else 2 if args[:2] == ["exec", "resume"] else None
         native = args[offset] if offset is not None and len(args) > offset and re.fullmatch(UUID_PATTERN, args[offset]) else None
-        return {"backend": "codex", "nativeId": native, "headless": bool(args and args[0] in ("exec", "app-server"))}
+        return {"backend": "codex", "nativeId": native, "headless": bool(args and args[0] in ("exec", "app-server")),
+                "server": server}
     headless = False
     sid = None
     flags = ({"--session-id", "--resume", "-r"} if backend == "claude" else
@@ -3847,6 +3854,7 @@ class CodexAdapter:
         self.setup_lock = threading.Lock()
         self.loaded, self.leases, self.response_versions = set(), {}, {}
         self.model_options, self.models_at = [], 0
+        self.protocol = CODEX_PROTOCOL
         self._unsupported_until = 0.0
 
     @property
@@ -3867,7 +3875,7 @@ class CodexAdapter:
             profile = codex_profile(self.bridge.codex_binary, check_auth=False)
             if not profile.get("installed"):
                 raise ApiError(503, "codex_missing", "Không tìm thấy Codex trên server.")
-            if profile.get("version") != CODEX_MIN_VERSION or not profile.get("binary"):
+            if profile.get("version") is None or not profile.get("binary"):
                 raise codex_protocol_error()
             binary = profile["binary"]
             environment = self.bridge.credentials.environment("codex")
@@ -3878,8 +3886,10 @@ class CodexAdapter:
                         env=environment, cwd=str(self.bridge.state), stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL, timeout=8)
                     schema = Path(directory) / "codex_app_server_protocol.v2.schemas.json"
-                    if result.returncode or hashlib.sha256(schema.read_bytes()).hexdigest() != CODEX_SCHEMA_SHA256:
+                    protocol = CODEX_PROTOCOLS.get(hashlib.sha256(schema.read_bytes()).hexdigest())
+                    if result.returncode or protocol is None:
                         raise codex_protocol_error()
+                self.protocol = protocol
                 rpc = self.rpc = CodexRPC(self, binary, environment)
                 reply = rpc.call("initialize", {"clientInfo": {"name": "remote_cli", "version": VERSION},
                     "capabilities": {"experimentalApi": False}})
@@ -3904,11 +3914,11 @@ class CodexAdapter:
             self.connect()
             models = self.models()
             image_input = any("image" in model["inputModalities"] for model in models)
-            profile.update(setupOnly=False, compatibility=CODEX_PROTOCOL, controlReason=None,
+            profile.update(setupOnly=False, compatibility=self.protocol, controlReason=None,
                 capabilities=dict(CODEX_CAPABILITIES, **{key: True for key in
                     ("sessions", "history", "prompt", "interrupt", "stream", "resume", "permissions",
                      "models", "rename", "delete", "archive", "complete", "compact")},
-                    protocol=CODEX_PROTOCOL, permissionMode="interactive", imageInput=image_input,
+                    protocol=self.protocol, permissionMode="interactive", imageInput=image_input,
                     **({} if image_input else {"imageInputReason": "Model Codex hiện có chỉ nhận văn bản."})))
         except ApiError:
             profile.update(compatibility="unsupported_protocol", controlReason=codex_protocol_error().message)
@@ -4015,14 +4025,16 @@ class CodexAdapter:
         if not isinstance(turn.get("items"), list) or turn.get("itemsView", "full") != "full":
             raise codex_protocol_error()
         for item in turn["items"]:
-            if item.get("type") == "agentMessage" and item.get("phase") not in (None, "commentary", "final_answer"):
+            # 0.174.0 adds partial_answer: stable text that may still be followed by more output.
+            if item.get("type") == "agentMessage" and item.get("phase") not in (
+                    None, "commentary", "partial_answer", "final_answer"):
                 raise codex_protocol_error()
         if turn.get("status") != "completed":
             return None
         if any(item.get("status") == "inProgress" for item in turn["items"]):
             return None
         return next((item for item in reversed(turn["items"]) if item.get("type") == "agentMessage"
-            and item.get("phase") != "commentary" and isinstance(item.get("text"), str) and item["text"].strip()), None)
+            and item.get("phase") in (None, "final_answer") and isinstance(item.get("text"), str) and item["text"].strip()), None)
 
     def response_metadata(self, value):
         native, version = value["nativeId"], value["updatedAt"]
@@ -4065,7 +4077,7 @@ class CodexAdapter:
     def decorate(self, value, processes=None):
         sid = value["id"]
         # Process ownership is independent of turn activity, including an idle TUI.
-        live, _ = self.external(value["nativeId"], processes)
+        live, _ = self.external(value["nativeId"], value.get("directory"), processes)
         if live:
             value.update(liveOnTerminal=True, liveKind="interactive", status="active", state="running")
         return self.bridge.apply_flags(value, restore=False)
@@ -4105,16 +4117,29 @@ class CodexAdapter:
         return [value for value in selected if (not directory or value["directory"] == directory) and
                 (archived is None or value["archived"] == archived)], None
 
-    def external(self, native, processes=None):
+    def external(self, native, directory=None, processes=None):
         processes = process_snapshot() if processes is None else processes
         roots = [self.rpc.process.pid] if self.rpc else []
         excluded = excluded_processes(processes, roots)
-        live = any(row.get("backend") == "codex" and pid not in excluded and
-            row.get("nativeId") in (None, native) for pid, row in processes.items())
-        return live, getattr(processes, "available", True)
+        for pid, row in processes.items():
+            if pid in excluded or row.get("backend") != "codex" or row.get("server"):
+                continue  # The daemon/listener owns no thread.
+            owner = row.get("nativeId")
+            if owner == native:
+                return True, getattr(processes, "available", True)
+            if owner is not None:
+                continue
+            # An unidentified writer only blocks threads in its own working directory.
+            # Cache the probe on the snapshot: one lsof per process, not per thread.
+            cwd = row["cwd"] if "cwd" in row else row.setdefault("cwd", process_cwd(pid))
+            # lsof resolves symlinks while the thread cwd may not; compare real paths.
+            if (cwd is None or directory is None or
+                    os.path.realpath(cwd) == os.path.realpath(directory)):
+                return True, getattr(processes, "available", True)
+        return False, getattr(processes, "available", True)
 
     def require_write(self, value):
-        live, available = self.external(value["nativeId"])
+        live, available = self.external(value["nativeId"], value.get("directory"))
         if not available:
             raise ApiError(503, "process_probe_unavailable", "Chưa xác minh được tiến trình Codex.")
         if live or value.get("liveOnTerminal") or value.get("liveKind"):
@@ -4192,7 +4217,8 @@ class CodexAdapter:
                 if part.get("type") in ("image", "localImage"):
                     parts.append({"id": mid + ":" + str(len(parts)), "type": "text", "text": "📎 Ảnh đính kèm"})
         elif kind == "agentMessage":
-            if not isinstance(item["text"], str) or item.get("phase") not in (None, "commentary", "final_answer"):
+            if not isinstance(item["text"], str) or item.get("phase") not in (
+                    None, "commentary", "partial_answer", "final_answer"):
                 raise codex_protocol_error()
             parts = [{"id": mid + ":text", "type": "text", "text": item["text"]}]
         elif kind == "reasoning":
@@ -4283,7 +4309,7 @@ class CodexAdapter:
                     runtime.status != "busy" or params.get("turnId") != runtime.turn_id or runtime.sid not in self.loaded):
                 self.rpc.write({"id": frame["id"], "result": denied})
                 return
-            live, available = self.external(native)
+            live, available = self.external(native, getattr(runtime, "directory", None))
             if live or not available:
                 self.rpc.write({"id": frame["id"], "result": denied})
                 return
@@ -4418,7 +4444,7 @@ class CodexAdapter:
                     continue
                 with self.checked():
                     current = self.session(sid)
-                    live, available = self.external(current["nativeId"])
+                    live, available = self.external(current["nativeId"], current.get("directory"))
                     if (not available or live or self.bridge.archive_protected(current) or
                             self.bridge.activity_time(current, flag) > cutoff):
                         continue
@@ -4479,7 +4505,7 @@ class CodexTurn:
 
     def __init__(self, adapter, value):
         self.adapter, self.bridge, self.sid = adapter, adapter.bridge, value["id"]
-        self.native = value["nativeId"]
+        self.native, self.directory = value["nativeId"], value.get("directory")
         self.status, self.state, self.stopping = "idle", "idle", False
         self.last_used = time.monotonic()
         self.turn_done = threading.Event()
