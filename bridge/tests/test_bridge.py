@@ -876,6 +876,7 @@ class HistoryTest(unittest.TestCase):
             valid = "python3 " + str(Path(rc.__file__).absolute()) + " --port 4097"
             probe.side_effect = [subprocess.CompletedProcess([], 0, valid, ""),
                                  subprocess.CompletedProcess([], 0, "/usr/bin/python3\n", ""),
+                                 subprocess.CompletedProcess([], 0, "", ""),  # process-tree snapshot (ps -A)
                                  subprocess.CompletedProcess([], 0, "python3 other.py", "")]
             self.assertEqual(rc.manage_listener(4097, True), 73)
             kill.assert_not_called()
@@ -901,7 +902,9 @@ class HistoryTest(unittest.TestCase):
             probe.reset_mock()
             kill.side_effect = [None, ProcessLookupError()]
             self.assertEqual(rc.manage_listener(4097, True), 0)
-            self.assertEqual(probe.call_count, 4)
+            # identity (2) + process-tree snapshot (1) + re-verify before SIGTERM (2)
+            self.assertEqual(probe.call_count, 5)
+            self.assertEqual(probe.call_args_list[2].args[0][:3], ["ps", "-A", "-o"])
             self.assertEqual(kill.call_args_list, [mock.call(123, rc.signal.SIGTERM), mock.call(123, 0)])
 
 

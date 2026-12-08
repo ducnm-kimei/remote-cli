@@ -8971,6 +8971,69 @@ def is_bridge_command(command, script, port):
         return False
 
 
+LISTENER_STOP_GRACE = 15  # seconds; Bridge.close() can take several seconds per active runtime
+BRIDGE_OWNED_CHILD = re.compile(r"rc_bridge\.py --mcp-stdio|(^|/)claude( |$)")
+
+
+def descendant_pids(roots):
+    """All descendants of roots, from one `ps` snapshot. Orphans re-parent, so take this before stopping."""
+    probe = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5)
+    if probe.returncode:
+        raise ValueError("process table unavailable")
+    children = {}
+    for line in probe.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, stack = [], list(roots)
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in found:
+                found.append(child)
+                stack.append(child)
+    return found
+
+
+def owned_child(pid):
+    """True only for a process whose live command is the bridge's Claude runtime or its MCP helper."""
+    probe = subprocess.run(["ps", "-p", str(pid), "-ww", "-o", "command="], capture_output=True, text=True, timeout=3)
+    return probe.returncode == 0 and bool(BRIDGE_OWNED_CHILD.search(probe.stdout.strip()))
+
+
+def signal_child(pid, signum):
+    try:
+        if os.getpgid(pid) == pid:  # Claude runs as its own process group; never signal a shared group.
+            os.killpg(pid, signum)
+        else:
+            os.kill(pid, signum)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_owned_children(candidates, grace=3):
+    """SIGTERM, then SIGKILL, the bridge-owned processes among candidates that are still alive."""
+    owned = [pid for pid in candidates if _alive(pid) and owned_child(pid)]
+    for pid in owned:
+        signal_child(pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and any(_alive(pid) for pid in owned):
+        time.sleep(0.05)
+    for pid in owned:
+        if _alive(pid) and owned_child(pid):
+            signal_child(pid, signal.SIGKILL)
+    return owned
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def manage_listener(port, stop):
     """Fail closed; never use a PID file or a broad pkill pattern."""
     try:
@@ -8991,11 +9054,13 @@ def manage_listener(port, stop):
         if not all(verified(pid) for pid in pids):
             return 73
         if stop:
+            # Snapshot after identity checks and before any signal: children re-parent to launchd once the daemon exits.
+            children = descendant_pids(pids)
             for pid in pids:
                 if not verified(pid):
                     return 73
                 os.kill(pid, signal.SIGTERM)
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + LISTENER_STOP_GRACE
             for pid in pids:
                 while time.monotonic() < deadline:
                     try:
@@ -9008,6 +9073,7 @@ def manage_listener(port, stop):
                     if not verified(pid):
                         return 73
                     os.kill(pid, signal.SIGKILL)
+            stop_owned_children(children)
         return 0
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return 73
