@@ -287,7 +287,7 @@ void main() {
   });
 
   testWidgets(
-    'worktree lanes keep the repository group and name their sandbox',
+    'worktree lanes join the repository group without a worktree label',
     (tester) async {
       const root = '/workspace/remote-cli';
       const sandbox = '$root/.worktrees/081';
@@ -313,7 +313,7 @@ void main() {
         ),
       );
       expect(find.text('remote-cli'), findsOneWidget);
-      expect(find.text('Worktree · 081'), findsOneWidget);
+      expect(find.textContaining('Worktree'), findsNothing);
       expect(find.text('001'), findsNothing);
     },
   );

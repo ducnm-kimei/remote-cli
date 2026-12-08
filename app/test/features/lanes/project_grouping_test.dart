@@ -153,11 +153,6 @@ void main() {
       state.lanes.values.map((lane) => lane.directory),
       lanes.map((lane) => lane.directory),
     );
-    for (final lane in lanes.where(
-      (lane) => lane.directory == '/external/feature',
-    )) {
-      expect(state.worktreeLabel(lane), 'feature');
-    }
   });
 
   test('project order uses the latest response while badges retain state', () {

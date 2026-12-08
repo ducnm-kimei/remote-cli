@@ -177,36 +177,39 @@ void main() {
   });
   tearDown(() async => wire.close());
 
-  test('Codex creates in the selected directory and pages native sessions and history', () async {
-    final created = await client.createSession('/fixture');
-    expect(created.id, 'codex:cdx:native');
-    expect(created.backend, AgentBackendId.codex);
-    expect((await client.sessions('')).single.id, created.id);
-    expect(client.hasMore, isTrue);
-    expect((await client.loadMore()).single.id, 'codex:cdx:older');
-    expect(client.hasMore, isFalse);
-    expect(wire.pages, [null, 'next']);
-    final history = await client.messagePage(
-      created.id,
-      directory: '/fixture',
-      limit: 1,
-    );
-    expect(history.messages.single.info.turnComplete, isTrue);
-    await client.messagePage(
-      created.id,
-      directory: '/fixture',
-      before: history.nextCursor,
-    );
-    expect(wire.histories, [null, 'answer']);
-    await client.promptAsync(
-      created.id,
-      directory: '/fixture',
-      text: 'Continue',
-      messageId: 'prompt',
-    );
-    await client.abort(created.id, directory: '/fixture');
-    expect(wire.calls.any((call) => call.$2.endsWith('/interrupt')), isTrue);
-  });
+  test(
+    'Codex limits the list and keeps pagination for native history',
+    () async {
+      final created = await client.createSession('/fixture');
+      expect(created.id, 'codex:cdx:native');
+      expect(created.backend, AgentBackendId.codex);
+      expect((await client.sessions('')).single.id, created.id);
+      expect(client.hasMore, isFalse);
+      expect(await client.loadMore(), isEmpty);
+      expect(client.hasMore, isFalse);
+      expect(wire.pages, [null]); // One window; no older page is requested.
+      final history = await client.messagePage(
+        created.id,
+        directory: '/fixture',
+        limit: 1,
+      );
+      expect(history.messages.single.info.turnComplete, isTrue);
+      await client.messagePage(
+        created.id,
+        directory: '/fixture',
+        before: history.nextCursor,
+      );
+      expect(wire.histories, [null, 'answer']);
+      await client.promptAsync(
+        created.id,
+        directory: '/fixture',
+        text: 'Continue',
+        messageId: 'prompt',
+      );
+      await client.abort(created.id, directory: '/fixture');
+      expect(wire.calls.any((call) => call.$2.endsWith('/interrupt')), isTrue);
+    },
+  );
 
   test('tool progress and item completion preserve ordering until the turn completes', () {
     final session = client.normalizeSession(

@@ -235,7 +235,9 @@ void main() {
       );
       expect(
         calls,
-        contains('GET /sessions?backend=claude&order=assistant_response'),
+        contains(
+          'GET /sessions?backend=claude&limit=50&order=assistant_response',
+        ),
       );
       expect(
         calls.any((call) => call.contains('before=cursor+%2B%2F')),

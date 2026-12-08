@@ -2689,10 +2689,11 @@ class ClaudeFiles:
                             (key, *signature, directory, encode(session)))
         return session
 
-    def sessions(self, limit=200, before=None, directory=None, response_order=False):
+    def sessions(self, limit=200, before=None, directory=None, response_order=False, ids=None, quick=False):
         found = {}
-        candidates = [entry for entry in self.entries(directory) if not before or
-                      (timestamp(entry[2].st_mtime), Path(entry[1]).stem) < tuple(before)]
+        candidates = [entry for entry in self.entries(directory)
+                      if (ids is None or Path(entry[1]).stem in ids) and (not before or
+                          (timestamp(entry[2].st_mtime), Path(entry[1]).stem) < tuple(before))]
         self.more = len(candidates) > limit
         selected = candidates if response_order else candidates[:limit]
         if response_order:
@@ -2706,7 +2707,8 @@ class ClaudeFiles:
                     # The discovery index can be older than an external turn.
                     # Stat is cheap; unchanged signatures never reopen content.
                     info = path.stat()
-                session = self.metadata(path, info, check_recovery=not response_order, bounded=response_order)
+                session = self.metadata(path, info, check_recovery=not (response_order or quick),
+                                        bounded=response_order or quick)
                 self.paths[path.stem] = path
                 if not session["directory"] or (directory and directory != session["directory"]):
                     continue
@@ -3994,7 +3996,6 @@ class CodexAdapter:
         return self.bridge.apply_flags(value, restore=False)
 
     def session_page(self, limit, before, directory, archived):
-        boundary, sent = None, set()
         if before:
             try:
                 position = json.loads(base64.urlsafe_b64decode(before).decode())
@@ -4003,34 +4004,31 @@ class CodexAdapter:
                         type(boundary[0]) not in (int, float) or not isinstance(boundary[1], str) or
                         not isinstance(position["live"], list) or not all(isinstance(sid, str) for sid in position["live"])):
                     raise ValueError()
-                sent = set(position["live"])
             except (ValueError, UnicodeError, TypeError, KeyError):
                 raise ApiError(400, "invalid_cursor", "Con trỏ danh sách Codex không hợp lệ.") from None
-        params = {"limit": 200, "sortKey": "updated_at", "sortDirection": "desc", "archived": bool(archived),
+            return [], None
+        params = {"limit": 50, "sortKey": "updated_at", "sortDirection": "desc",
             "sourceKinds": ["cli", "vscode", "exec", "appServer"], **({"cwd": directory} if directory else {})}
-        rows = []
+        rows = {}
         processes = process_snapshot()
-        for page in self.pages("thread/list", params):
-            for thread in page:
-                value = self.normalize(thread)
-                self.response_metadata(value)
-                if bool(self.bridge.flag(value["id"]).get("archived")) != bool(archived):
-                    self.bridge.set_archive(value["id"], bool(archived),
-                        self.bridge.activity_time(value, self.bridge.flag(value["id"])), native=False)
-                self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
-                value = self.decorate(value, processes)
-                if value["id"] not in sent and (boundary is None or response_sort_key(value) > tuple(boundary)):
-                    rows.append(value)
+        # Native lists contain metadata only. Select across both buckets before
+        # loading any turn history, including old active/waiting threads.
+        for bucket in (False, True):
+            for page in self.pages("thread/list", dict(params, archived=bucket)):
+                for thread in page:
+                    value = self.normalize(thread)
+                    flag = self.bridge.flag(value["id"])
+                    if bool(flag.get("archived")) != bucket:
+                        self.bridge.set_archive(value["id"], bucket,
+                            self.bridge.activity_time(value, flag), native=False)
+                    rows[value["id"]] = self.decorate(value, processes)
+        selected = self.bridge.list_window(rows.values(), limit)
+        for value in selected:
+            self.response_metadata(value)
+            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
         self.bridge.db.commit()
-        rows.sort(key=response_sort_key)
-        page = rows[:limit]
-        extra = [value for value in rows[limit:] if value.get("status") in ("busy", "active") or
-                 value.get("state") in ("running", "waiting") or value.get("liveOnTerminal")] if not before else []
-        sent.update(value["id"] for value in extra)
-        more = any(value["id"] not in sent for value in rows[limit:])
-        cursor = base64.urlsafe_b64encode(encode({"response": response_sort_key(page[-1]),
-            "live": sorted(sent)}).encode()).decode() if more and page else None
-        return sorted(page + extra, key=response_sort_key), cursor
+        return [value for value in selected if (not directory or value["directory"] == directory) and
+                (archived is None or value["archived"] == archived)], None
 
     def external(self, native, processes=None):
         processes = process_snapshot() if processes is None else processes
@@ -4346,8 +4344,7 @@ class CodexAdapter:
                 with self.checked():
                     current = self.session(sid)
                     live, available = self.external(current["nativeId"])
-                    if (not available or live or current.get("autoArchiveEligible") is not True or
-                            self.bridge.completion_protected(current) or self.bridge.archive_protected(current) or
+                    if (not available or live or self.bridge.archive_protected(current) or
                             self.bridge.activity_time(current, flag) > cutoff):
                         continue
                     if not self.bridge.auto_archive_dry_run:
@@ -4536,7 +4533,7 @@ class CodexTurn:
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
-                 home=None, alias_output=None, auto_archive_minutes=0, auto_archive_dry_run=False,
+                 home=None, alias_output=None, auto_archive_minutes=5, auto_archive_dry_run=False,
                  clock=None, resume_poll_seconds=0.5, codex_binary=None):
         if type(auto_archive_minutes) is not int or auto_archive_minutes < 0:
             raise ValueError("auto_archive_minutes must be a nonnegative integer")
@@ -4596,6 +4593,8 @@ class Bridge:
                     session TEXT UNIQUE NOT NULL);
                 CREATE TABLE IF NOT EXISTS handoff_helpers (native TEXT PRIMARY KEY, account TEXT NOT NULL,
                     directory TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS project_roots (directory TEXT PRIMARY KEY, root TEXT NOT NULL,
+                    worktree TEXT NOT NULL);
             """)
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(session_flags)")}
             for name, kind in (("archived_by", "TEXT"), ("archived_at", "TEXT"), ("restored_at", "TEXT"),
@@ -5482,6 +5481,19 @@ class Bridge:
         return (self.own_archive_protected(session) or self.relation_protected(session) or
                 self.session_links.held(self.relation_key(session["backend"], session["id"])))
 
+    def inactivity_protected(self, session):
+        sid = session["id"]
+        runtime = self.runtimes.get(sid)
+        return bool(session.get("state") in ("running", "waiting") or
+                    session.get("status") in ("busy", "active") or
+                    self.process_live.get(sid, {}).get("liveKind") == "headless" or
+                    runtime and (runtime.status == "busy" or runtime.stopping or
+                        runtime.process is not None and runtime.process.poll() is None or
+                        getattr(runtime, "turn_done", None) is not None and not runtime.turn_done.is_set()) or
+                    any(value["request"]["sessionId"] == sid for value in self.pending.values()) or
+                    self.relation_protected(session) or
+                    self.session_links.held(self.relation_key(session["backend"], sid)))
+
     def own_archive_protected(self, session):
         sid = session["id"]
         runtime = self.runtimes.get(sid)
@@ -5818,13 +5830,9 @@ class Bridge:
                     restore = self.should_restore_archive(flag, activity, source)
                     # Restore holds and successful-turn evidence also apply to the legacy timer.
                     eligible = (not flag.get("archived") and self.auto_archive_minutes and activity
-                                and source.get("autoArchiveEligible") is True and source.get("state") == "finished"
-                                and (source.get("backend") != "claude" or source.get("turnEnded") is True)
-                                and not source.get("error") and not self.unfinished_todos(source)
-                                and (not flag.get("restoreHold") or source.get("lastUserAt", 0) > flag["restoreHold"])
                                 and max(activity, flag.get("restoreHold") or 0) <= cutoff
                                 and (flag.get("viewedAt") or 0) < cutoff
-                                and not self.archive_protected(source) and getattr(self.processes, "available", True))
+                                and not self.inactivity_protected(source) and getattr(self.processes, "available", True))
                     if flag.get("archiveReason") == "completed" and flag.get("archived") and not restore:
                         continue
                     if not restore and not eligible:
@@ -5832,7 +5840,7 @@ class Bridge:
                     if self.auto_archive_dry_run:
                         changed += 1
                         continue
-                    self.set_archive(sid, not restore, activity, reason=None if restore else "completed")
+                    self.set_archive(sid, not restore, activity, reason=None if restore else "inactive")
                     changed += 1
                     # Only publish already known full metadata, never read a transcript.
                     value = stored.get(sid) or agy.get(sid)
@@ -6509,6 +6517,21 @@ class Bridge:
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     pass
                 with self.lock:
+                    if root and worktree:
+                        self.db.execute("INSERT OR REPLACE INTO project_roots VALUES (?,?,?)",
+                                        (directory, root, worktree))
+                        self.db.execute("INSERT OR REPLACE INTO project_roots VALUES (?,?,?)",
+                                        (worktree, root, worktree))
+                        self.db.commit()
+                    else:
+                        # Keep successful mappings across deletion and restarts.
+                        row = self.db.execute("SELECT root,worktree FROM project_roots WHERE directory=?",
+                                              (directory,)).fetchone()
+                        if not row:
+                            row = self.db.execute("SELECT root,worktree FROM project_roots WHERE ? LIKE worktree || '/%' "
+                                                  "ORDER BY length(worktree) DESC LIMIT 1", (directory,)).fetchone()
+                        if row:
+                            root, worktree = row
                     if len(self.project_roots_cache) >= 4096:
                         self.project_roots_cache.clear()
                     self.project_roots_cache[directory] = (time.monotonic(), root, worktree)
@@ -6532,7 +6555,31 @@ class Bridge:
             except OSError:
                 pass
 
+    def list_window(self, rows, limit=50):
+        """The same account window serves main/archive/search, with live extras."""
+        groups = {}
+        waiting = {value["request"]["sessionId"] for value in self.pending.values()}
+        for value in rows:
+            key = (value["backend"], value.get("account", ""))
+            groups.setdefault(key, []).append(value)
+        result = []
+        for values in groups.values():
+            values.sort(key=lambda row: (row["updatedAt"], row["id"]), reverse=True)
+            count = min(limit, 50)
+            result.extend(values[:count])
+            result.extend(value for value in values[count:] if
+                          value.get("status") in ("busy", "active") or value.get("state") in ("running", "waiting") or
+                          value.get("liveKind") == "headless" or value["id"] in waiting or
+                          getattr(self.runtimes.get(value["id"]), "status", None) == "busy")
+        return sorted(result, key=lambda row: (row["updatedAt"], row["id"]), reverse=True)
+
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False, order=None):
+        # A directory query is a targeted lookup (handoff, recovery), not the list screen:
+        # it keeps full pagination so older sessions of that directory stay findable.
+        return self._session_page(backend, limit, before, directory, account, archived, refresh, order,
+                                  listing=directory is None)
+
+    def _session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False, order=None, listing=False):
         if backend not in (None, "claude", "antigravity", "opencode", "codex"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         if not isinstance(limit, int) or not 1 <= limit <= 1000:
@@ -6545,7 +6592,7 @@ class Bridge:
                 if refresh:
                     self.codex.archive_inactive()
                 return self.codex.session_page(limit, before, directory, archived)
-        response_order = order == "assistant_response"
+        response_order = not listing and order == "assistant_response"
         cursors = {}
         if before:
             try:
@@ -6558,6 +6605,8 @@ class Bridge:
                 raise ApiError(400, "invalid_cursor", "Con trỏ danh sách session không hợp lệ.")
         if account is not None and account not in self.accounts:
             raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
+        if listing and before:
+            return [], None
         self.refresh_snapshot(refresh)
         with self.lock:
             self.check_open()
@@ -6572,6 +6621,8 @@ class Bridge:
             app_ids = {self.session_id(row[0]) for row in self.db.execute(
                 "SELECT id FROM sessions UNION SELECT session FROM prompts")}
             waiting_ids = {value["request"]["sessionId"] for value in self.pending.values()}
+            stored_rows = {sid: json.loads(raw) for sid, raw in self.db.execute("SELECT id,value FROM sessions")}
+            listed_ids = set()
             boundaries = {}
             if backend != "antigravity":
                 for aid, files in self.file_accounts.items():
@@ -6579,8 +6630,43 @@ class Bridge:
                         continue
                     cursor = cursors.get(aid)
                     native_cursor = [cursor[0], cursor[1].split(":")[-1]] if cursor else None
-                    for value, _ in files.sessions(limit, None if response_order else native_cursor, directory,
-                                                   response_order=response_order).values():
+                    selected_ids = None
+                    read_limit = limit
+                    if listing:
+                        candidates = {row["id"]: dict(row) for row in stored_rows.values()
+                                      if row.get("backend") == "claude" and row.get("account", self.default_account) == aid}
+                        aliases = {row.get("nativeId", sid.split(":")[-1]): sid for sid, row in candidates.items()}
+                        for _, name, info in files.entries():
+                            native = Path(name).stem
+                            sid = aliases.get(native, native if self.legacy_projects else aid + ":" + native)
+                            row = candidates.setdefault(sid, {"id": sid, "backend": "claude", "account": aid,
+                                "nativeId": native, "updatedAt": timestamp(info.st_mtime)})
+                            row["updatedAt"] = latest_timestamp(row["updatedAt"], timestamp(info.st_mtime))
+                        for native, signal in self.claude_signals[aid].live_sessions.items():
+                            sid = aliases.get(native, native if self.legacy_projects else aid + ":" + native)
+                            row = candidates.setdefault(sid, self.scoped_session(signal, aid))
+                            row.update(status=signal.get("status", "idle"), state=signal.get("state", "idle"))
+                        _, signals, jobs = getattr(self, "signal_snapshots", {}).get(aid, (False, {}, {}))
+                        for sid, row in candidates.items():
+                            native = row.get("nativeId", sid.split(":")[-1])
+                            signal, job = signals.get(native, {}), jobs.get(native, {})
+                            if signal.get("state") in ("running", "waiting"):
+                                row["state"] = signal["state"]
+                            if job.get("state") == "blocked" or job.get("needs"):
+                                row["state"] = "waiting"
+                            elif job.get("state") in ("running", "working"):
+                                row["state"] = "running"
+                            if sid in getattr(self, "process_live", {}):
+                                row.update(self.process_live[sid])
+                            if sid in waiting_ids:
+                                row["state"] = "waiting"
+                        selected = self.list_window(candidates.values(), limit)
+                        listed_ids.update(row["id"] for row in selected)
+                        selected_ids = {row.get("nativeId", row["id"].split(":")[-1]) for row in selected}
+                        read_limit = len(selected_ids)
+                    for value, _ in files.sessions(read_limit, None if response_order else native_cursor, directory,
+                                                   response_order=response_order, ids=selected_ids,
+                                                   quick=listing and order is not None).values():
                         if value["id"] in self.terminal_ids:
                             value["status"] = "active"
                         value = self.scoped_session(value, aid)
@@ -6591,7 +6677,7 @@ class Bridge:
                             continue
                         value = self.scoped_session(value, aid)
                         sessions.setdefault(value["id"], value)
-                    if files.more and files.boundary:
+                    if not listing and files.more and files.boundary:
                         boundary = list(files.boundary)
                         if not self.legacy_projects:
                             boundary[1] = aid + ":" + boundary[1]
@@ -6622,6 +6708,8 @@ class Bridge:
                     aid = stored.setdefault("account", self.default_account)
                     if aid not in self.accounts or self.accounts[aid]["hidden"] or (account and account != aid):
                         continue
+                    if listing and sid not in listed_ids:
+                        continue
                     stored["accountLabel"] = self.accounts[aid]["label"]
                     if (sid not in sessions and aid in boundaries and
                             (stored["updatedAt"], stored["id"]) < tuple(boundaries[aid])):
@@ -6648,11 +6736,19 @@ class Bridge:
                                                 for sid, value in sessions.items())
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids, parents=parents)
-                if not response_order:
+                # Listing keeps the caller's order contract: response order skips the recovery scan.
+                if order is None if listing else not response_order:
                     self.refresh_recovery(value)
             result = []
             for sid, value in sessions.items():
                 self.apply_flags(value)
+            if listing:
+                page = self.list_window(sessions.values(), limit)
+                page = [value for value in page if archived is None or value["archived"] == archived]
+                for value in page:
+                    self.resolve_title(value)
+                self.db.commit()
+                return page, None
             if response_order:
                 boundary = cursors.get("response-v1")
                 boundary_key = (-timestamp_seconds(boundary[0]), boundary[1]) if boundary else None
@@ -6938,10 +7034,8 @@ class Bridge:
                     self.completion_watch[sid] = signature  # Rotate fairly through large lists.
                     if signature != previous:
                         self.bus.emit("session.updated", sid, value, value["backend"])
-                    eligible = (not value["archived"] and value.get("state") == "finished" and
-                                value.get("autoArchiveEligible") is True)
-                if eligible:
-                    self.complete_session(sid, value["updatedAt"], fresh=True)
+                # Inactivity archiving uses the five-minute snapshot sweep.
+                # Completion polling only publishes state and response updates.
             except ApiError as error:
                 if error.status == 404:
                     with self.lock:
@@ -6956,7 +7050,7 @@ class Bridge:
         with self.lock:
             # Consume one native page, including archived sessions, without walking
             # artifact trees for the remaining thousands of transcripts.
-            rows, cursor = self.session_page("claude", limit, before, account=account, archived=None)
+            rows, cursor = self._session_page("claude", limit, before, account=account, archived=None)
             sessions = {row["id"]: row for row in rows}
             opened = claude_open_files()
             items, totals, jobs_truncated = [], [], False
@@ -9088,8 +9182,8 @@ def main():
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--port", type=int, default=4097)
-    parser.add_argument("--auto-archive-minutes", type=int, default=0,
-                        help="Archive inactive Claude/Antigravity sessions after N minutes (default: 0, disabled).")
+    parser.add_argument("--auto-archive-minutes", type=int, default=5,
+                        help="Archive inactive sessions after N minutes (default: 5; 0 disables).")
     parser.add_argument("--auto-archive-dry-run", action="store_true",
                         help="Count auto-archive candidates without changing archive flags.")
     parser.add_argument("--check-listener", action="store_true", help=argparse.SUPPRESS)

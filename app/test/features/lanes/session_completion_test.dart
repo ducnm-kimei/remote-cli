@@ -253,8 +253,7 @@ class _Harness {
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         laneClientProvider('server').overrideWithValue(client),
         sseClientFactoryProvider.overrideWithValue((uri) => sse),
-        if (autoArchive)
-          autoSessionArchiveEnabledProvider.overrideWithValue(true),
+        autoSessionArchiveEnabledProvider.overrideWithValue(autoArchive),
         staleLaneClockProvider.overrideWithValue(() => clock),
         opencodeIdleArchiveTimerProvider.overrideWithValue((_, callback) {
           final timer = _TestTimer(callback);
@@ -272,7 +271,7 @@ class _Harness {
   final sse = FakeSseClient(Uri.parse('http://127.0.0.1:1'));
   final timers = <_TestTimer>[];
   final idleTimers = <_TestTimer>[];
-  DateTime clock = _at.add(const Duration(seconds: 2));
+  DateTime clock = _at.add(const Duration(minutes: 6));
   late final ProviderContainer container;
   LanesController get controller =>
       container.read(lanesControllerProvider('server').notifier);
@@ -420,7 +419,7 @@ void main() {
 
   for (final protocol in OpencodeProtocol.values) {
     test(
-      'OpenCode $protocol keeps an answered session in the main list after one idle hour by default',
+      'OpenCode $protocol allows explicit disabling of the idle sweeper',
       () async {
         final client = _CompletionClient(protocol, automated: false)
           ..statuses['ses_done'] = const OpencodeSessionStatus(type: 'busy');
@@ -525,6 +524,8 @@ void main() {
         properties: {'sessionID': 'ses_done'},
       ),
     );
+    harness.clock = harness.clock.add(const Duration(minutes: 6));
+    await harness.controller.refresh();
     await harness.complete();
     expect(harness.lane.archivedAt, isNotNull);
     expect(harness.lane.archivedBy, 'auto');
@@ -631,7 +632,7 @@ void main() {
 
   for (final backend in [AgentBackendId.claude, AgentBackendId.antigravity]) {
     test(
-      '$backend keeps a completed session in the main list after one idle hour by default',
+      '$backend relies on the bridge inactivity policy for app sessions',
       () async {
         final wire = _CompletionWire(backend)
           ..automated = false
