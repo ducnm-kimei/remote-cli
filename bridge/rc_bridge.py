@@ -4823,6 +4823,9 @@ class TerminalQueue:
 
     PROTOCOL = 1
     LIMIT = 20
+    AUTO_USER_PREFIXES = (
+        "<local-command-caveat>", "<command-name>", "<command-message>", "<command-args>",
+        "<local-command-stdout>", "<local-command-stderr>", "<system-reminder>", "[Request interrupted")
 
     def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0):
         self.bridge, self.directory = bridge, Path(directory)
@@ -4832,7 +4835,13 @@ class TerminalQueue:
         with bridge.lock, bridge.db:
             bridge.db.execute("CREATE TABLE IF NOT EXISTS terminal_queue (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
                               " id TEXT NOT NULL, session TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL,"
-                              " error TEXT, created TEXT NOT NULL, UNIQUE(session, id))")
+                              " error TEXT, created TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'idle',"
+                              " interrupted INTEGER NOT NULL DEFAULT 0, UNIQUE(session, id))")
+            columns = {row[1] for row in bridge.db.execute("PRAGMA table_info(terminal_queue)")}
+            if "mode" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN mode TEXT NOT NULL DEFAULT 'idle'")
+            if "interrupted" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0")
             bridge.db.execute("UPDATE terminal_queue SET state='unknown', error='inject_not_delivered'"
                               " WHERE state='sending'")
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -4906,15 +4915,34 @@ class TerminalQueue:
         return matches[0] if len(matches) == 1 else None
 
     def rows(self, sid):
-        return [{"id": row[0], "text": row[1], "state": row[2], "error": row[3], "createdAt": row[4]}
+        return [{"id": row[0], "text": row[1], "state": row[2], "error": row[3], "createdAt": row[4],
+                 "mode": row[5]}
                 for row in self.bridge.db.execute(
-                    "SELECT id,text,state,error,created FROM terminal_queue WHERE session=? ORDER BY seq", (sid,))]
+                    "SELECT id,text,state,error,created,mode FROM terminal_queue WHERE session=? ORDER BY seq",
+                    (sid,))]
 
     def list(self, sid):
         session = self.bridge.session(sid, check_recovery=False)
         terminal = self.find(session)
+        status = terminal[1] if terminal else None
         with self.bridge.lock:
-            return {"injectable": True if terminal else None, "items": self.rows(session["id"])}
+            items = self.rows(session["id"])
+        for item in items:
+            item["reason"] = self.waiting_reason(session, item, status)
+        return {"injectable": True if terminal else None, "items": items}
+
+    def waiting_reason(self, session, item, status):
+        """Why a queued message cannot be typed/interrupted yet, or None."""
+        if item.get("state") != "queued" or not status:
+            return None
+        if status.get("draft") is True:
+            return "terminal_draft"
+        state = status.get("state")
+        if state == "waiting":
+            return "permission_prompt"
+        if item.get("mode") == "now" and state == "busy" and not self.responded(session):
+            return "waiting_response"
+        return None
 
     def add(self, sid, body):
         pid, text, mode = body.get("id"), body.get("text"), body.get("mode", "idle")
@@ -4941,18 +4969,47 @@ class TerminalQueue:
                                           (sid,)).fetchone()[0] >= self.LIMIT:
                     raise ApiError(409, "queue_full", "Hàng đợi đã đầy; hãy huỷ bớt tin.")
                 self.bridge.db.execute(
-                    "INSERT INTO terminal_queue (id,session,text,state,created) VALUES (?,?,?,'queued',?)",
-                    (pid, sid, text, now()))
-        # Otherwise "now" simply waits until the terminal is idle.
-        if mode == "now" and self.responded(session):
-            # rcc presses Escape only during a running turn, never on a permission card.
-            try:
-                self.call(terminal[0], op="interrupt")
-            except (OSError, ValueError):
-                pass
+                    "INSERT INTO terminal_queue (id,session,text,state,created,mode)"
+                    " VALUES (?,?,?,'queued',?,?)", (pid, sid, text, now(), mode))
+        if mode == "now":
+            self.interrupt_queued(session, terminal)
         self.wake.set()
         with self.bridge.lock:
             return [row for row in self.rows(sid) if row["id"] == pid][0]
+
+    def interrupt_queued(self, session, terminal=None):
+        """Press Escape once for the oldest `now` message, only when that is safe."""
+        terminal = terminal or self.find(session)
+        if not terminal:
+            return
+        status = terminal[1]
+        # Never Escape on a permission card, with a draft, or before any answer.
+        if status.get("state") != "busy" or status.get("draft") is not False:
+            return
+        sid = session["id"]
+        with self.bridge.lock:
+            row = self.bridge.db.execute(
+                "SELECT seq,interrupted FROM terminal_queue WHERE session=? AND state='queued'"
+                " AND mode='now' ORDER BY seq LIMIT 1", (sid,)).fetchone()
+        if not row or row[1] or not self.responded(session):
+            return  # The oldest `now` message already had its one Escape.
+        # Claim the attempt first, so a concurrent add/worker cannot Escape twice.
+        with self.bridge.lock, self.bridge.db:
+            claimed = self.bridge.db.execute(
+                "UPDATE terminal_queue SET interrupted=1 WHERE seq=? AND state='queued' AND interrupted=0",
+                (row[0],)).rowcount
+        if not claimed:
+            return
+        try:
+            reply = self.call(terminal[0], op="interrupt")
+        except (OSError, ValueError):
+            return  # It may have reached the terminal; never risk a second Escape.
+        if not reply.get("ok"):
+            # rcc refuses before writing, so a later tick may try again.
+            with self.bridge.lock, self.bridge.db:
+                self.bridge.db.execute(
+                    "UPDATE terminal_queue SET interrupted=0 WHERE seq=? AND state='queued' AND interrupted=1",
+                    (row[0],))
 
     def cancel(self, sid, pid):
         sid = self.bridge.session(sid, check_recovery=False)["id"]
@@ -5021,17 +5078,32 @@ class TerminalQueue:
         for raw in reversed(lines):
             try:
                 row = json.loads(raw)
-                if row.get("isSidechain") or row.get("type") not in ("user", "assistant"):
+                if (row.get("isSidechain") or row.get("isMeta") or
+                        row.get("isVisibleInTranscriptOnly") is True or
+                        row.get("type") not in ("user", "assistant")):
                     continue
                 content = row["message"]["content"]
                 if row["type"] == "assistant":
                     if any(part.get("type") in ("text", "tool_use") for part in content):
                         return True
-                elif isinstance(content, str) or not any(part.get("type") == "tool_result" for part in content):
-                    return False  # The newest prompt has no answer yet.
+                elif not self.auto_inserted(content):
+                    if isinstance(content, str) or not any(part.get("type") == "tool_result" for part in content):
+                        return False  # The newest real prompt has no answer yet.
             except (ValueError, AttributeError, KeyError, TypeError):
                 continue
         return False
+
+    @classmethod
+    def auto_inserted(cls, content):
+        """Rows Claude writes as `type: user` that are not the user's prompt."""
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = " ".join(part.get("text", "") for part in content
+                            if isinstance(part, dict) and part.get("type") == "text")
+        else:
+            text = ""
+        return text.lstrip().startswith(cls.AUTO_USER_PREFIXES)
 
     def deliver(self):
         """Try the oldest waiting message of each session once."""
@@ -5040,14 +5112,19 @@ class TerminalQueue:
                 if self.bridge.closed.is_set():
                     return
                 waiting = {}
-                for seq, sid, text in self.bridge.db.execute(
-                        "SELECT seq,session,text FROM terminal_queue WHERE state='queued' ORDER BY seq"):
-                    waiting.setdefault(sid, (seq, text))
-            for sid, (seq, text) in waiting.items():
+                for seq, sid, text, mode in self.bridge.db.execute(
+                        "SELECT seq,session,text,mode FROM terminal_queue WHERE state='queued' ORDER BY seq"):
+                    current = waiting.get(sid)
+                    if current is None or (mode == "now" and current[2] != "now"):
+                        waiting[sid] = (seq, text, mode)
+            for sid, (seq, text, _mode) in waiting.items():
                 try:
                     session = self.bridge.session(sid, check_recovery=False)
                     terminal = self.find(session)
-                    if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                    if not terminal:
+                        continue
+                    self.interrupt_queued(session, terminal)
+                    if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
                         continue
                     path = self.transcript(session)
                     if path is None:

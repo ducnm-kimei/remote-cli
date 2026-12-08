@@ -58,11 +58,15 @@ TerminalQueueItem item(
   String id,
   TerminalQueueItemState state, {
   String? error,
+  TerminalQueueMode mode = TerminalQueueMode.idle,
+  String? reason,
 }) => TerminalQueueItem(
   id: id,
   text: 'text $id',
   state: state,
   error: error,
+  mode: mode,
+  reason: reason,
   createdAt: DateTime.utc(2026, 12, 9),
 );
 
@@ -204,6 +208,47 @@ void main() {
     );
   });
 
+  test('bridge reason and mode are parsed and shown in Vietnamese', () {
+    final parsed = TerminalQueueItem.fromJson({
+      'id': 'now',
+      'text': 'gấp',
+      'state': 'queued',
+      'mode': 'now',
+      'reason': 'terminal_draft',
+      'createdAt': '2026-12-09T00:00:00.000Z',
+    });
+    expect(parsed.mode, TerminalQueueMode.now);
+    expect(parsed.reason, 'terminal_draft');
+    expect(
+      terminalQueueReason(parsed, liveOnTerminal: true),
+      'Terminal đang có chữ gõ dở nên chưa dừng được.',
+    );
+    expect(
+      terminalQueueReason(
+        item(
+          'p',
+          TerminalQueueItemState.queued,
+          mode: TerminalQueueMode.now,
+          reason: 'permission_prompt',
+        ),
+        liveOnTerminal: true,
+      ),
+      'Terminal đang chờ phê duyệt quyền nên chưa dừng được.',
+    );
+    expect(
+      terminalQueueReason(
+        item(
+          'w',
+          TerminalQueueItemState.queued,
+          mode: TerminalQueueMode.now,
+          reason: 'waiting_response',
+        ),
+        liveOnTerminal: true,
+      ),
+      'Lượt chạy chưa có phản hồi nên chưa dừng được.',
+    );
+  });
+
   test(
     'enqueue starts in sending, defaults to idle, and persists it',
     () async {
@@ -232,6 +277,10 @@ void main() {
       final saved = await TerminalQueueStore(setup.store)
           .read(key.serverId, key.sessionId);
       expect(saved.map((item) => item.text), ['xin chào', 'gấp']);
+      expect(saved.map((item) => item.mode), [
+        TerminalQueueMode.idle,
+        TerminalQueueMode.now,
+      ]);
       expect(saved.first.state, TerminalQueueItemState.sending);
     },
   );
