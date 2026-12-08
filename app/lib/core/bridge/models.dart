@@ -405,9 +405,11 @@ class TerminalQueueItem {
         text: json['text'] as String? ?? '',
         state: TerminalQueueItemState.parse(json['state']),
         error: json['error'] as String?,
-        mode: TerminalQueueMode.values
-            .where((mode) => mode.name == json['mode'])
-            .firstOrNull ?? TerminalQueueMode.idle,
+        mode:
+            TerminalQueueMode.values
+                .where((mode) => mode.name == json['mode'])
+                .firstOrNull ??
+            TerminalQueueMode.idle,
         reason: json['reason'] is String ? json['reason'] as String : null,
         createdAt:
             DateTime.tryParse(json['createdAt'] as String? ?? '') ??
