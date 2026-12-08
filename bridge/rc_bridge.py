@@ -6073,7 +6073,7 @@ class Bridge:
             return {"edges": [{"opener": ref_json(parent), "opened": ref_json(child)}
                               for child, parent in db.execute("SELECT opened,opener FROM edges")],
                     "degraded": self.session_links.degraded or self.session_links.native_degraded or
-                                bool(self.session_links.native_unknown_projects or self.session_links.native_unknown_sessions)}
+                                bool(self.session_links.native_unknown_projects)}
 
     def discover_native_children(self, indexes):
         with self.session_links.native_scan_lock:
@@ -6158,8 +6158,6 @@ class Bridge:
             self.session_links.native_projects.update({key: project for _, key, _ in relations})
             self.session_links.native_projects[parent] = project
             self.session_links.native_unknown_sessions.discard(parent)
-            self.session_links.native_scan_completed = True
-            self.session_links.native_degraded = False
         return added
 
     def _discover_native_children(self, indexes):

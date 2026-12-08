@@ -211,6 +211,53 @@ class NativeDiscoveryTest(unittest.TestCase):
         self.assertEqual(self.bridge.auto_archive(indexes), 1)
         self.assertTrue(self.flag(bad)["archived"])
 
+    def test_local_session_scan_does_not_complete_the_global_scan(self):
+        parent, transcript = self.transcript()
+        self.child(transcript)
+        links = self.bridge.session_links
+        key = self.bridge.relation_key("claude", parent)
+        entered, release = threading.Event(), threading.Event()
+        discover = self.bridge._discover_native_children
+
+        def blocked(indexes):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("Scan was not released")
+            return discover(indexes)
+
+        with mock.patch.object(self.bridge, "_discover_native_children", side_effect=blocked), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            scanning = pool.submit(self.bridge.discover_native_children, self.indexes())
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(links.native_degraded)
+                self.assertFalse(links.native_scan_completed)
+                # Opening one chat while the first full scan is still running
+                # must not lift the safety gate for every other session.
+                self.assertEqual(self.bridge.discover_session_children(parent), 1)
+                self.assertTrue(links.native_degraded)
+                self.assertFalse(links.native_scan_completed)
+                self.assertTrue(links.check(key, lambda *_: True)["blocked"])
+            finally:
+                release.set()
+            scanning.result(timeout=5)
+        self.assertFalse(links.native_degraded)
+        self.assertTrue(links.native_scan_completed)
+
+    def test_missing_transcript_blocks_only_that_session_not_the_global_snapshot(self):
+        self.bridge.refresh_snapshot(force=True)
+        links = self.bridge.session_links
+        key = self.bridge.relation_key("claude", "not-yet-written")
+        self.assertEqual(self.bridge.discover_session_children("not-yet-written"), 0)
+        self.assertIn(key, links.native_unknown_sessions)
+        self.assertTrue(links.check(key, lambda *_: True)["blocked"])
+        # A brand-new session without a transcript blocks only itself; it must
+        # never make the app treat every session's archive as globally degraded.
+        self.assertFalse(self.bridge.relation_snapshot()["degraded"])
+        with links.lock:
+            links.native_unknown_projects.add(self.project)
+        self.assertTrue(self.bridge.relation_snapshot()["degraded"])
+
     def test_late_running_child_is_discovered_by_every_archive_preflight(self):
         for operation in ("inactive", "bulk", "completion", "relation"):
             with self.subTest(operation=operation):
