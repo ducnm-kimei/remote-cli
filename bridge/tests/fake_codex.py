@@ -68,7 +68,7 @@ for line in sys.stdin:
         at = int(time.time())
         thread = {"id": native, "cwd": params["cwd"], "createdAt": at, "updatedAt": at,
                   "status": {"type": "idle"}, "preview": "", "name": None, "turns": [],
-                  "model": params.get("model", "fixture-model"), "archived": False}
+                  "source": "appServer", "model": params.get("model", "fixture-model"), "archived": False}
         threads[native] = thread
         save()
         value = safe(thread)

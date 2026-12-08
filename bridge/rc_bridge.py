@@ -3885,6 +3885,14 @@ class CodexAdapter:
         runtime = self.bridge.runtimes.get(sid)
         if runtime:
             value.update(status=runtime.status, state=runtime.state)
+        source = thread.get("source")
+        if value["origin"] in ("app", "desktop") or source in ("cli", "vscode", "appServer"):
+            self.bridge.remember_session_provenance(sid, False)
+        elif source == "exec":
+            self.bridge.remember_session_provenance(sid, True)
+        value["autoArchiveEligible"] = self.bridge.automated_session(value)
+        if value["autoArchiveEligible"]:
+            value["origin"] = "workflow"
         return value
 
     def turns(self, native):
@@ -3910,12 +3918,22 @@ class CodexAdapter:
         cached_version, cached_at = self.response_versions.get(native, (None, 0))
         if cached_version == version and (timestamp_seconds(version) < time.time() - 5 or time.monotonic() - cached_at < 2):
             return
+        latest = True
+        native_idle = value["id"] not in self.bridge.runtimes and value["status"] == "idle"
+        if native_idle:
+            value.update(state="idle", turnEnded=False)
         for page in self.pages("thread/turns/list", {"threadId": native, "limit": 20,
                 "sortDirection": "desc", "itemsView": "full"}):
             for turn in page:
                 if turn.get("status") not in ("completed", "interrupted", "failed", "inProgress"):
                     raise codex_protocol_error()
                 item = self.final_item(turn)
+                if latest and native_idle:
+                    # An older successful response cannot complete the latest turn.
+                    successful = item is not None and type(turn.get("completedAt")) is int
+                    value.update(state="finished" if successful else "stopped" if turn["status"] in
+                                 ("interrupted", "failed") else "idle", turnEnded=turn["status"] != "inProgress")
+                latest = False
                 if item and type(turn.get("completedAt")) is int:
                     merge_response(value, {"lastAssistantResponseId": item["id"],
                         "lastAssistantResponseAt": timestamp(turn["completedAt"])})
@@ -4294,7 +4312,8 @@ class CodexAdapter:
                 with self.checked():
                     current = self.session(sid)
                     live, available = self.external(current["nativeId"])
-                    if (not available or live or self.bridge.archive_protected(current) or
+                    if (not available or live or current.get("autoArchiveEligible") is not True or
+                            self.bridge.completion_protected(current) or self.bridge.archive_protected(current) or
                             self.bridge.activity_time(current, flag) > cutoff):
                         continue
                     if not self.bridge.auto_archive_dry_run:
@@ -5693,6 +5712,19 @@ class Bridge:
                 sources[sid] = {"id": sid, "backend": "claude", "account": aid, "nativeId": native,
                                 "updatedAt": timestamp(info.st_mtime), "status": "idle", "state": "idle"}
                 cached = self.file_accounts[aid].cache.get(name)
+                if cached is None:
+                    # Restore only signature-matched metadata; scans never open transcripts.
+                    with self.lock:
+                        row = self.db.execute("SELECT value FROM claude_metadata WHERE path=? AND mtime=? AND size=?",
+                                              (name, info.st_mtime_ns, info.st_size)).fetchone()
+                        if row:
+                            try:
+                                value = json.loads(row[0])
+                                if value.get("metadataVersion") == ClaudeFiles.METADATA_VERSION:
+                                    cached = ((info.st_mtime_ns, info.st_size), value)
+                                    self.file_accounts[aid].cache[name] = cached
+                            except (ValueError, AttributeError):
+                                pass
                 if cached and cached[0] == (info.st_mtime_ns, info.st_size):
                     sources[sid].update(cached[1], id=sid, account=aid, nativeId=native)
                     sources[sid]["completionSignature"] = cached[0]

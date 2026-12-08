@@ -278,28 +278,56 @@ class BridgeTreeTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
-    def test_idle_parent_waits_until_child_archives_then_five_minutes_and_manual_bypasses(self):
+    def test_generated_parent_waits_until_child_archives_then_five_minutes_across_restart(self):
         parent, _ = self.transcript(age=1000)
-        child, path = self.transcript(age=0)
+        child, _ = self.transcript(age=0)
+        self.bridge.session_links.add("claude:" + parent, "claude:" + child)
+        self.scan()
+        self.assertTrue(self.value(parent)["autoArchiveEligible"])
+        self.assertFalse(self.flag(parent).get("archived", False))
+        self.clock += 300
+        self.scan()
+        self.assertTrue(self.flag(child)["archived"])
+        self.assertFalse(self.flag(parent).get("archived", False))
+        self.clock += 299
+        self.scan()
+        self.assertFalse(self.flag(parent).get("archived", False))
+        self.bridge.close()
+        self.open()
+        self.clock += 1
+        original_open = rc.Path.open
+        def metadata_only(path, *args, **kwargs):
+            self.assertNotEqual(path.suffix, ".jsonl", "Scan reopened a transcript")
+            return original_open(path, *args, **kwargs)
+        with mock.patch.object(rc.Path, "open", metadata_only):
+            self.scan()
+        self.assertTrue(self.flag(parent)["archived"])
+
+    def test_manual_archive_bypasses_open_child_and_restore_keeps_parent_interactive(self):
+        parent, _ = self.transcript(age=1000)
+        child, _ = self.transcript(age=0)
         self.bridge.session_links.add("claude:" + parent, "claude:" + child)
         self.scan()
         self.assertFalse(self.flag(parent).get("archived", False))
-        # Manual archive is still possible with an open child.
         self.bridge.archive(parent, {"archived": True})
         self.assertTrue(self.flag(parent)["archived"])
+        self.assertEqual(self.flag(parent)["archivedBy"], "manual")
+        self.assertFalse(self.flag(child).get("archived", False))
         self.bridge.archive(parent, {"archived": False})
+        self.assertFalse(self.value(parent)["autoArchiveEligible"])
         self.clock += 300
         self.scan()
         self.assertTrue(self.flag(child)["archived"])
         self.assertFalse(self.flag(parent)["archived"])
-        self.clock += 299
+        self.clock += 300
         self.scan()
         self.assertFalse(self.flag(parent)["archived"])
         self.bridge.close()
         self.open()
-        self.clock += 1
+        self.clock += 3600
         self.scan()
-        self.assertTrue(self.flag(parent)["archived"])
+        self.assertFalse(self.flag(parent)["archived"])
+        self.assertFalse(self.value(parent)["autoArchiveEligible"])
 
     def test_completion_does_not_skip_unarchived_idle_child_and_unknown_is_held(self):
         parent, _ = self.transcript(age=1000)

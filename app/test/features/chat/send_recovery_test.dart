@@ -16,9 +16,21 @@ class _Wire extends RcBridgeClient {
   }
   String? liveKind;
   bool probeFails = false;
+  bool claimFails = false;
+  Completer<void>? claimGate;
   void Function()? onProbe;
+  final claims = <String>[];
   final notices = <String?>[];
   var blocked = 0, probes = 0;
+
+  @override
+  Future<void> markSessionInteractive(String id) async {
+    claims.add(id);
+    await claimGate?.future;
+    if (claimFails) {
+      throw const RcBridgeException('claim_failed', 'Chưa xác minh nguồn gốc');
+    }
+  }
 
   @override
   Future<BridgeSession> session(String id) async {
@@ -179,9 +191,59 @@ void main() {
       expect(native.aborts, 1);
       expect(native.executions, 1);
       expect(native.ids, {'same-id'});
+      // Each send can repeat the idempotent interactive claim.
+      expect(wire.claims, ['ses_root', 'ses_root']);
       expect(wire.notices, ['same-id']);
     },
   );
+
+  for (final textOnly in [false, true]) {
+    test(
+      'interactive provenance is claimed before native delivery ($textOnly)',
+      () async {
+        now = now.add(const Duration(minutes: 10));
+        wire.claimGate = Completer<void>();
+        final pending = send(textOnly: textOnly);
+        try {
+          await Future<void>.delayed(Duration.zero);
+          expect(wire.claims, ['ses_root']);
+          expect(native.aborts, 1);
+          expect(native.promptCalls, 0);
+          expect(native.executions, 0);
+        } finally {
+          wire.claimGate!.complete();
+          await pending;
+        }
+        expect(native.promptCalls, 1);
+        expect(native.executions, 1);
+        expect(wire.notices, ['same-id']);
+      },
+    );
+
+    test(
+      'failed provenance claim blocks delivery and allows explicit retry ($textOnly)',
+      () async {
+        now = now.add(const Duration(minutes: 10));
+        wire.claimFails = true;
+        await expectLater(
+          send(textOnly: textOnly),
+          throwsA(isA<RcBridgeException>()),
+        );
+        expect(wire.claims, ['ses_root']);
+        expect(native.aborts, 1);
+        expect(native.promptCalls, 0);
+        expect(native.executions, 0);
+        expect(wire.notices, isEmpty);
+        wire.claimFails = false;
+        await send(textOnly: !textOnly);
+        expect(wire.claims, ['ses_root', 'ses_root']);
+        expect(native.aborts, 1);
+        expect(native.promptCalls, 1);
+        expect(native.executions, 1);
+        expect(wire.notices, ['same-id']);
+      },
+    );
+  }
 
   test(
     'redecorating retains the warmed watchdog and recovery receipt',

@@ -44,6 +44,20 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertEqual(code, 201, value)
         return value["id"]
 
+    def native_thread(self, source="exec", turns=None):
+        self.assertIsNone(self.bridge.codex.rpc, "Seed native threads before starting the fixture server")
+        native = str(uuid.uuid4())
+        at = int(time.time()) - 600
+        path = self.state / "codex-fixture.json"
+        threads = json.loads(path.read_text()) if path.exists() else {}
+        threads[native] = {"id": native, "cwd": str(self.work), "createdAt": at, "updatedAt": at,
+            "status": {"type": "idle"}, "preview": "Generated fixture", "name": None, "source": source,
+            "model": "fixture-model", "archived": False, "turns": turns if turns is not None else [
+                {"id": "native-turn", "status": "completed", "startedAt": at - 1, "completedAt": at,
+                 "items": [{"id": "native-answer", "type": "agentMessage", "text": "Fixture answer", "phase": "final_answer"}]}]}
+        path.write_text(json.dumps(threads))
+        return "cdx:" + native
+
     def prompt(self, sid, text="answer", pid=None, **extra):
         return self.request("POST", "/sessions/" + sid + "/prompt", {"id": pid or str(uuid.uuid4()), "text": text, **extra})
 
@@ -349,21 +363,96 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertEqual(self.prompt(sid)[0], 202)
         self.done(sid)
 
-    def test_successful_completion_archives_natively_and_next_prompt_restores(self):
+    def test_app_completion_stays_open_and_manual_native_archive_restores_on_next_prompt(self):
         sid = self.create()
-        self.prompt(sid)
+        self.assertEqual(self.prompt(sid)[0], 202)
         self.done(sid)
         value = self.request("GET", "/sessions/" + sid)[1]
-        code, archived = self.request("PATCH", "/sessions/" + sid,
+        self.assertEqual(value["origin"], "app")
+        self.assertFalse(value["autoArchiveEligible"])
+        self.assertEqual(value["state"], "finished")
+        code, error = self.request("PATCH", "/sessions/" + sid,
             {"archived": True, "reason": "completed", "expectedUpdatedAt": value["updatedAt"]})
+        self.assertEqual((code, error["error"]["code"]), (409, "session_not_automated"))
+        self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["archived"])
+        self.assertFalse(any(row.get("method") == "thread/archive" for row in self.audit()))
+        with self.bridge.lock, mock.patch.object(rc.time, "time", return_value=time.time() + 3600):
+            self.bridge.auto_archive_minutes = 1
+            self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+        code, archived = self.request("PATCH", "/sessions/" + sid, {"archived": True})
         self.assertEqual(code, 200, archived)
         self.assertTrue(archived["archived"])
+        self.assertEqual(archived["archivedBy"], "manual")
         self.assertEqual(self.prompt(sid)[0], 202)
         self.done(sid)
         self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["archived"])
         methods = [row.get("method") for row in self.audit()]
         self.assertIn("thread/archive", methods)
         self.assertIn("thread/unarchive", methods)
+
+    def test_only_explicit_exec_source_is_eligible_for_native_completion(self):
+        sources = ("exec", "cli", "vscode", "appServer", "unknown", None, {"custom": "exec"})
+        sessions = [(source, self.native_thread(source)) for source in sources]
+        for source, sid in sessions:
+            with self.subTest(source=source):
+                value = self.request("GET", "/sessions/" + sid)[1]
+                self.assertEqual(value["state"], "finished")
+                self.assertEqual(value["autoArchiveEligible"], source == "exec")
+                code, result = self.request("PATCH", "/sessions/" + sid,
+                    {"archived": True, "reason": "completed", "expectedUpdatedAt": value["updatedAt"]})
+                self.assertEqual(code, 200 if source == "exec" else 409, result)
+                if source != "exec":
+                    self.assertEqual(result["error"]["code"], "session_not_automated")
+
+    def test_generated_completion_survives_restart_and_app_resume_keeps_session_open(self):
+        sid = self.native_thread()
+        self.assertTrue(self.request("GET", "/sessions/" + sid)[1]["autoArchiveEligible"])
+        self.bridge.close()
+        self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=False,
+            agy_binary=False, codex_binary=str(self.work / "codex"), auto_archive_minutes=0)
+        shared.lock_database(self)
+        self.server.bridge = self.bridge
+        value = self.request("GET", "/sessions/" + sid)[1]
+        self.assertTrue(value["autoArchiveEligible"])
+        code, archived = self.request("PATCH", "/sessions/" + sid,
+            {"archived": True, "reason": "completed", "expectedUpdatedAt": value["updatedAt"]})
+        self.assertEqual(code, 200, archived)
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.flag(sid)["archiveReason"], "completed")
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.done(sid)
+        value = self.request("GET", "/sessions/" + sid)[1]
+        self.assertFalse(value["archived"])
+        self.assertFalse(value["autoArchiveEligible"])
+        code, error = self.request("PATCH", "/sessions/" + sid,
+            {"archived": True, "reason": "completed", "expectedUpdatedAt": value["updatedAt"]})
+        self.assertEqual((code, error["error"]["code"]), (409, "session_not_automated"))
+        self.assertIn("thread/unarchive", [row.get("method") for row in self.audit()])
+
+    def test_old_success_cannot_archive_a_failed_or_unfinished_latest_native_turn(self):
+        at = int(time.time()) - 600
+        previous = {"id": "previous", "status": "completed", "startedAt": at - 2, "completedAt": at - 1,
+            "items": [{"id": "previous-answer", "type": "agentMessage", "text": "Old success", "phase": "final_answer"}]}
+        cases = [(status, "final_answer") for status in ("failed", "interrupted", "inProgress")]
+        cases += [("completed", "commentary")]
+        sessions = []
+        for status, phase in cases:
+            current = {"id": "latest", "status": status, "startedAt": at, "completedAt": at + 1,
+                "items": [{"id": "latest-answer", "type": "agentMessage", "text": "Partial", "phase": phase}]}
+            sessions.append((status, phase, self.native_thread(turns=[previous, current])))
+        for status, phase, sid in sessions:
+            with self.subTest(status=status, phase=phase):
+                value = self.request("GET", "/sessions/" + sid)[1]
+                self.assertTrue(value["autoArchiveEligible"])
+                self.assertNotEqual(value["state"], "finished")
+                self.assertEqual(value["lastAssistantResponseId"], "previous-answer")
+                code, error = self.request("PATCH", "/sessions/" + sid,
+                    {"archived": True, "reason": "completed", "expectedUpdatedAt": value["updatedAt"]})
+                self.assertEqual((code, error["error"]["code"]), (409, "completion_changed"))
+        with self.bridge.lock, mock.patch.object(rc.time, "time", return_value=time.time() + 3600):
+            self.bridge.auto_archive_minutes = 1
+            self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+        self.assertFalse(any(row.get("method") == "thread/archive" for row in self.audit()))
 
     def test_pending_approval_blocks_idle_archive_even_after_the_idle_window(self):
         sid = self.create()
@@ -397,7 +486,8 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertEqual([row["result"] for row in self.audit() if row.get("id") == "server-approval"][-1], {"decision": "decline"})
 
     def test_inactive_archive_obeys_view_restore_pending_terminal_and_dry_run_guards(self):
-        sid = self.create()
+        sid = self.native_thread()
+        self.assertTrue(self.request("GET", "/sessions/" + sid)[1]["autoArchiveEligible"])
         self.bridge.auto_archive_minutes = 1
         future = time.time() + 600
         with self.bridge.lock, mock.patch.object(rc.time, "time", return_value=future):

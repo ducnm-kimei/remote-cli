@@ -150,7 +150,7 @@ class OfficialStateTest(unittest.TestCase):
         self.open_bridge()
         wire = self.bridge.default_account + ":" + sid
         marker = uuid.uuid4().hex + uuid.uuid4().hex
-        for state, expected in (("done", "finished"), ("stopped", "stopped"), ("blocked", "waiting")):
+        for state, expected in (("done", "running"), ("stopped", "stopped"), ("blocked", "waiting")):
             self.job("linked", sid, state=state, detail="Review", tokens={"output": marker})
             self.assertEqual(self.current(wire)["state"], expected)
         self.job("linked", state="busy", linkScanPath=str(transcript),
@@ -178,6 +178,21 @@ class OfficialStateTest(unittest.TestCase):
         with mock.patch.object(rc.json, "loads", side_effect=loads):
             self.bridge.claude_signals[self.bridge.default_account].snapshot()
         self.assertFalse(any(marker in str(text) for text in decoded))
+
+    def test_done_job_requires_a_successfully_completed_transcript(self):
+        sid = str(uuid.uuid4())
+        transcript = self.transcript(self.configs[0], sid, age=0)
+        self.job("linked", sid, state="done")
+        self.open_bridge()
+        wire = self.bridge.default_account + ":" + sid
+        value = self.current(wire)
+        self.assertEqual(value["state"], "running")
+        self.assertFalse(value["turnEnded"])
+        with transcript.open("a") as stream:
+            stream.write('{"type":"result","subtype":"success"}\n')
+        value = self.current(wire)
+        self.assertEqual((value["state"], value["status"]), ("finished", "idle"))
+        self.assertTrue(value["turnEnded"])
 
     def test_key_never_opened_and_symlinks_cannot_escape_config(self):
         child, started = self.sleeper()
