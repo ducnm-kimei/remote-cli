@@ -1566,7 +1566,101 @@ def normal_message(row, outputs=None):
         parts.append(part)
     if not parts:
         return None
-    return {"id": mid, "role": role, "createdAt": row.get("timestamp") or now(), "parts": parts}
+    result = {"id": mid, "role": role, "createdAt": row.get("timestamp") or timestamp(0), "parts": parts}
+    message = row.get("message", {})
+    reason = message.get("stop_reason") if isinstance(message, dict) else None
+    if role == "assistant":
+        result.update(finish=reason, interrupted=bool(row.get("interrupted") or row.get("error") or
+                      row.get("is_error") or row.get("isApiErrorMessage")))
+        if reason in ("end_turn", "stop_sequence") and not result["interrupted"] and timestamp_seconds(row.get("timestamp")):
+            result.update(completedAt=row["timestamp"], turnComplete=True)
+    return result
+
+
+def merge_response(target, incoming):
+    """Keep response identity and its original clock, independently of activity."""
+    mid, at = incoming.get("lastAssistantResponseId"), incoming.get("lastAssistantResponseAt")
+    previous = target.get("assistantResponseIds", [])
+    if (isinstance(mid, str) and mid and mid != target.get("lastAssistantResponseId") and mid not in previous and
+            timestamp_seconds(at) > timestamp_seconds(target.get("lastAssistantResponseAt"))):
+        ids = [target["lastAssistantResponseId"]] if target.get("lastAssistantResponseId") else []
+        ids.extend(previous)
+        ids.extend(incoming.get("assistantResponseIds", []))
+        target["assistantResponseIds"] = list(dict.fromkeys(ids))[:64]
+        target.update(lastAssistantResponseId=mid, lastAssistantResponseAt=timestamp(timestamp_seconds(at)))
+    return target
+
+
+def response_sort_key(session):
+    at = session.get("lastAssistantResponseAt")
+    if not timestamp_seconds(at):
+        at = session.get("createdAt") if session.get("createdAtTrusted") else None
+    return -timestamp_seconds(at), session["id"]
+
+
+def final_visible_text(message):
+    parts = message.get("parts", [])
+    last_tool = max((i for i, part in enumerate(parts) if part.get("type") == "tool"), default=-1)
+    return any(part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip()
+               for part in parts[last_tool + 1:])
+
+
+class ClaudeResponseMetadata:
+    """Verified answers in a bounded transcript window; never guess missing time."""
+    def __init__(self):
+        self.latest, self.candidate = {}, None
+        self.pending = set()
+        self.responses = {}
+
+    def commit(self):
+        if self.candidate and self.candidate.get("terminal") and not self.pending:
+            merge_response(self.latest, self.candidate)
+            self.responses[self.candidate["lastAssistantResponseId"]] = self.candidate["lastAssistantResponseAt"]
+
+    def consume(self, row):
+        if row.get("isSidechain") or row.get("parent_tool_use_id") or row.get("isMeta"):
+            return
+        kind, parts = row.get("type"), content_of(row)
+        message = row.get("message")
+        message = message if isinstance(message, dict) else {}
+        reason = message.get("stop_reason") or row.get("stop_reason") or row.get("stopReason")
+        failed = (row.get("isApiErrorMessage") or row.get("error") or row.get("is_error") or row.get("interrupted") or
+                  kind in ("error", "interrupt", "interrupted") or
+                  str(row.get("subtype", "")).startswith(("error", "interrupt")) or
+                  reason in ("interrupt", "interrupted", "cancelled", "error"))
+        if failed or kind == "user" and any(isinstance(p.get("text"), str) and
+                p["text"].startswith("[Request interrupted") for p in parts):
+            self.candidate = None
+            return
+        if kind == "user":
+            results = [p for p in parts if p.get("type") == "tool_result"]
+            if results:
+                for part in results:
+                    self.pending.discard(part.get("tool_use_id"))
+            else:
+                self.commit()
+                self.candidate, self.pending = None, set()
+        elif kind == "assistant":
+            mid = message_id(row)
+            if self.candidate and self.candidate["lastAssistantResponseId"] != mid:
+                self.candidate = None
+            calls = [p for p in parts if p.get("type") == "tool_use"]
+            self.pending.update(p.get("id", "unknown") for p in calls)
+            text = any(p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"].strip() for p in parts)
+            at = row.get("timestamp")
+            if text and mid and timestamp_seconds(at) > 0:
+                self.candidate = dict(self.candidate or {}, lastAssistantResponseId=mid,
+                                      lastAssistantResponseAt=at, terminal=reason in ("end_turn", "stop_sequence"))
+            elif self.candidate and reason in ("end_turn", "stop_sequence"):
+                self.candidate["terminal"] = True
+            if calls or reason not in (None, "end_turn", "stop_sequence"):
+                self.candidate = None
+        elif kind == "result" and self.candidate:
+            self.candidate["terminal"] = reason in (None, "end_turn", "stop_sequence") and not self.pending
+
+    def finish(self):
+        self.commit()
+        return self.latest
 
 
 def claude_config_path(value, home):
@@ -2257,7 +2351,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 7
+    METADATA_VERSION = 8
 
     def __init__(self, projects, db=None):
         self.projects = Path(projects)
@@ -2308,13 +2402,17 @@ class ClaudeFiles:
         return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                       reverse=True)
 
-    def metadata(self, path, info, check_recovery=False):
+    def metadata(self, path, info, check_recovery=False, bounded=False):
         key = str(path)
         signature = (info.st_mtime_ns, info.st_size)
         cached = self.cache.get(key)
+        previous = dict(cached[1]) if cached else {}
         if cached and cached[0] == signature:
             return dict(cached[1])
         if self.db:
+            old = self.db.execute("SELECT value FROM claude_metadata WHERE path=?", (key,)).fetchone()
+            if old:
+                previous = json.loads(old[0])
             row = self.db.execute("SELECT value FROM claude_metadata WHERE path=? AND mtime=? AND size=?",
                                   (key, *signature)).fetchone()
             if row:
@@ -2325,6 +2423,7 @@ class ClaudeFiles:
                     return dict(value)
         directory, title, created, model = "", "", None, None
         entrypoint, turn, last_user_at, last_limit = None, ClaudeTurnMetadata(), 0, None
+        response = ClaudeResponseMetadata()
         with path.open("rb") as stream:
             head = stream.read(16384)
             tail = b""
@@ -2337,6 +2436,9 @@ class ClaudeFiles:
                 self.orphaned_tools(path, stream=stream)
         for index, window in enumerate((head, tail)):
             if index and info.st_size > 32768:
+                # Preserve verified older answers, but not unfinished candidates
+                # across a gap in the bounded history window.
+                response.candidate, response.pending = None, set()
                 turn = ClaudeTurnMetadata()  # A gap is not evidence about the last turn.
                 last_limit = None
             for raw in window.splitlines():
@@ -2353,6 +2455,7 @@ class ClaudeFiles:
                         title = next((p.get("text", "").strip()[:120] for p in content_of(row)
                                       if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
+                    response.consume(row)
                     # Reuse the already loaded head/tail. Historical text-only
                     # resets are relative to the event, not each bridge restart.
                     limit = usage_limit(row, at=timestamp_seconds(row.get("timestamp")) or info.st_mtime)
@@ -2369,9 +2472,10 @@ class ClaudeFiles:
                 except (ValueError, UnicodeError, AttributeError, TypeError):
                     pass
         if not (tail or head).endswith(b"\n"):
+            response.candidate = None
             turn.state = "idle"  # An incomplete final record may still be streaming.
             turn.ended = False
-        if not title and info.st_size > len(head):
+        if not bounded and not title and info.st_size > len(head):
             # A long slash-command preamble can push the first real request out
             # of the head window. Stream only until that request, once per cache
             # version; ordinary lists retain their 32 KiB head/tail budget.
@@ -2392,7 +2496,12 @@ class ClaudeFiles:
                    "updatedAt": timestamp(info.st_mtime), "status": "idle",
                      "origin": session_origin(entrypoint), "state": turn.state, "turnEnded": turn.ended,
                      "lastUserAt": last_user_at,
-                    "metadataVersion": self.METADATA_VERSION}
+                     "metadataVersion": self.METADATA_VERSION}
+        session["createdAtTrusted"] = bool(timestamp_seconds(created))
+        if previous.get("createdAtTrusted") and timestamp_seconds(previous.get("createdAt")):
+            session.update(createdAt=previous["createdAt"], createdAtTrusted=True)
+        merge_response(session, previous)
+        merge_response(session, response.finish())
         if model:
             session["model"] = model
         if last_limit:
@@ -2403,18 +2512,24 @@ class ClaudeFiles:
                             (key, *signature, directory, encode(session)))
         return session
 
-    def sessions(self, limit=200, before=None, directory=None):
+    def sessions(self, limit=200, before=None, directory=None, response_order=False):
         found = {}
         candidates = [entry for entry in self.entries(directory) if not before or
                       (timestamp(entry[2].st_mtime), Path(entry[1]).stem) < tuple(before)]
         self.more = len(candidates) > limit
-        selected = candidates[:limit]
+        selected = candidates if response_order else candidates[:limit]
+        if response_order:
+            self.more = False
         self.boundary = ([timestamp(selected[-1][2].st_mtime), Path(selected[-1][1]).stem]
                          if selected else None)
         for _, name, info in selected:
             path = Path(name)
             try:
-                session = self.metadata(path, info, check_recovery=True)
+                if response_order:
+                    # The discovery index can be older than an external turn.
+                    # Stat is cheap; unchanged signatures never reopen content.
+                    info = path.stat()
+                session = self.metadata(path, info, check_recovery=not response_order, bounded=response_order)
                 self.paths[path.stem] = path
                 if not session["directory"] or (directory and directory != session["directory"]):
                     continue
@@ -2456,8 +2571,10 @@ class ClaudeFiles:
 
     def messages(self, path, limit, before=None):
         outputs, result, seen = {}, [], set()
+        evidence = []
         waiting = before is not None
         for row in json_rows(path, reverse=True, max_record=MAX_IMAGE_RECORD):
+            evidence.append(row)
             for part in content_of(row):
                 if part.get("type") == "tool_result":
                     outputs[part.get("tool_use_id")] = part
@@ -2480,7 +2597,16 @@ class ClaudeFiles:
                 break
             result.append(message)
             seen.add(mid)
+        metadata = ClaudeResponseMetadata()
+        for row in reversed(evidence):
+            metadata.consume(row)
+        metadata.finish()
         for message in result:
+            if message["role"] == "assistant":
+                message.pop("completedAt", None)
+                message["turnComplete"] = False
+                if message["id"] in metadata.responses and final_visible_text(message):
+                    message.update(completedAt=metadata.responses[message["id"]], turnComplete=True)
             for index, part in enumerate(message["parts"]):
                 if part["type"] != "tool":
                     part["id"] = message["id"] + ":" + str(index)
@@ -3072,7 +3198,8 @@ class AntigravityAdapter:
                 # Unknown metadata is not new activity, including after restart.
                 modified = timestamp(0)
             result[sid] = {"id": sid, "backend": "antigravity", "directory": directory,
-                           "title": row.get("title") or "Antigravity", "createdAt": modified,
+                           "title": row.get("title") or "Antigravity", "createdAt": row.get("createdAt") if timestamp_seconds(row.get("createdAt")) else timestamp(0),
+                           "createdAtTrusted": bool(timestamp_seconds(row.get("createdAt"))),
                            "updatedAt": modified,
                            "status": row.get("status") if row.get("status") in ("busy", "active", "error") else "idle",
                            "origin": row.get("origin") if row.get("origin") in ("terminal", "desktop", "background")
@@ -5130,11 +5257,14 @@ class Bridge:
                  "sandboxes": sorted(path for path in paths if path != root)}
                 for root, paths in sorted(roots.items())]
 
-    def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False):
+    def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False, order=None):
         if backend not in (None, "claude", "antigravity", "opencode"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         if not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–1000.")
+        if order not in (None, "assistant_response"):
+            raise ApiError(400, "invalid_order", "Thứ tự danh sách không được hỗ trợ.")
+        response_order = order == "assistant_response"
         cursors = {}
         if before:
             try:
@@ -5167,7 +5297,8 @@ class Bridge:
                         continue
                     cursor = cursors.get(aid)
                     native_cursor = [cursor[0], cursor[1].split(":")[-1]] if cursor else None
-                    for value, _ in files.sessions(limit, native_cursor, directory).values():
+                    for value, _ in files.sessions(limit, None if response_order else native_cursor, directory,
+                                                   response_order=response_order).values():
                         if value["id"] in self.terminal_ids:
                             value["status"] = "active"
                         value = self.scoped_session(value, aid)
@@ -5213,6 +5344,7 @@ class Bridge:
                         continue
                 # Claude's mtime wins once a native transcript exists.
                 if sid in sessions:
+                    merge_response(stored, sessions[sid])
                     if stored["updatedAt"] < sessions[sid]["updatedAt"] or "state" not in stored:
                         stored["state"] = sessions[sid].get("state", "idle")
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
@@ -5231,10 +5363,28 @@ class Bridge:
                                                 for sid, value in sessions.items())
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids, parents=parents)
-                self.refresh_recovery(value)
+                if not response_order:
+                    self.refresh_recovery(value)
             result = []
             for sid, value in sessions.items():
                 self.apply_flags(value)
+            if response_order:
+                boundary = cursors.get("response-v1")
+                boundary_key = (-timestamp_seconds(boundary[0]), boundary[1]) if boundary else None
+                rows = sorted((value for value in sessions.values()
+                               if (not directory or value["directory"] == directory) and
+                               (archived is None or value["archived"] == archived) and
+                               (boundary_key is None or response_sort_key(value) > boundary_key)), key=response_sort_key)
+                page = rows[:limit]
+                # Recovery retains its existing exact semantics, only for rows
+                # actually returned. Metadata discovery never scans transcripts in full.
+                for value in page:
+                    self.refresh_recovery(value)
+                cursor = None
+                if len(rows) > limit and page:
+                    key = response_sort_key(page[-1])
+                    cursor = base64.urlsafe_b64encode(encode({"response-v1": [timestamp(-key[0]), key[1]]}).encode()).decode()
+                return page, cursor
             for aid in list(self.accounts) + ["antigravity"]:
                 rows = sorted((row for row in sessions.values()
                                if row.get("account", "antigravity") == aid
@@ -5286,6 +5436,7 @@ class Bridge:
                     value.pop("error", None)  # A flushed bridge success beats an older native limit.
                 session = dict(value, **session) if session else value
                 session["lastUserAt"] = last_user_at
+                merge_response(session, value)
                 session["updatedAt"] = latest_timestamp(session["updatedAt"], value["updatedAt"])
                 if not real_user_title(session["title"]):
                     session["title"] = value["title"]
@@ -5746,6 +5897,7 @@ class Bridge:
         session = {"id": ("agy:bridge:" if backend == "antigravity" else "") + str(uuid.uuid4()),
                    "backend": backend, "directory": directory,
                    "title": body.get("title", "Claude Code" if backend == "claude" else "Antigravity"), "createdAt": now(),
+                   "createdAtTrusted": True,
                    "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle"}
         if "model" in body:
             session["model"] = body["model"]
@@ -5803,7 +5955,7 @@ class Bridge:
             session = {"id": ("agy:bridge:" if target["backend"] == "antigravity" else "") + native,
                        "backend": target["backend"], "directory": directory,
                        "title": "Claude Code" if target["backend"] == "claude" else "Antigravity",
-                       "createdAt": now(), "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle",
+                       "createdAt": now(), "createdAtTrusted": True, "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle",
                        "handoffFrom": source["id"], "handoffPacketId": pid, "permissions": packet["permissions"],
                        "handoffAnchors": {key: packet[key] for key in ("goal", "currentRequest", "userTurns", "constraints")}}
             if target["backend"] == "claude":
@@ -5822,6 +5974,14 @@ class Bridge:
             self.check_open()
             self.db.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?)", (sid, message["id"], encode(message)))
             self.record_activity(sid)
+            if (message.get("role") == "assistant" and message.get("turnComplete") is True and
+                    not message.get("interrupted") and timestamp_seconds(message.get("completedAt")) > 0 and
+                    final_visible_text(message)):
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                if row:
+                    value = json.loads(row[0])
+                    merge_response(value, {"lastAssistantResponseId": message["id"], "lastAssistantResponseAt": message["completedAt"]})
+                    self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
 
     def messages(self, sid, limit, before):
@@ -6389,11 +6549,21 @@ class ClaudeProcess:
             self.emit("message.created", dict(self.current, parts=[]))
         return self.current
 
-    def complete_message(self, message, interrupted=False):
+    def complete_message(self, message, interrupted=False, turn_complete=False):
+        message.setdefault("completedAt", now())
+        message.update(interrupted=interrupted, turnComplete=turn_complete and not interrupted)
+        if turn_complete:
+            message["finish"] = "end_turn"
         self.bridge.store_message(self.sid, message)
         if message["id"] not in self.completed:
             self.completed.add(message["id"])
-            self.emit("message.completed", {"messageId": message["id"], "interrupted": interrupted})
+            # Absolute content precedes final evidence, including reconnects
+            # which observed only a suffix delta.
+            for part in message["parts"]:
+                self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
+            self.emit("message.completed", {"messageId": message["id"], "interrupted": interrupted,
+                      "completedAt": message["completedAt"], "turnComplete": message["turnComplete"],
+                      "finish": message.get("finish")})
 
     def consume(self, row):
         kind = row.get("type")
@@ -6524,7 +6694,8 @@ class ClaudeProcess:
                     part["resultKnown"] = False
                     self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
                     self.bridge.store_message(self.sid, message)
-            self.complete_message(self.current, interrupted)
+            self.complete_message(self.current, interrupted, turn_complete=not interrupted and not unfinished and
+                                  final_visible_text(self.current))
         self.status, self.last_used = "idle", time.monotonic()
         state = "stopped" if interrupted or unfinished else "finished" if self.current and any(
             part.get("type") == "text" and part.get("text") for part in self.current["parts"]) else "idle"
@@ -7122,7 +7293,7 @@ class Handler(BaseHTTPRequestHandler):
                     result, cursor = bridge.session_page(query.get("backend", [None])[0], limit,
                         query.get("before", [None])[0], query.get("directory", [None])[0],
                         query.get("account", [None])[0], archived=query.get("archived") == ["1"],
-                        refresh=query.get("refresh") == ["1"])
+                        refresh=query.get("refresh") == ["1"], order=query.get("order", [None])[0])
                     headers = {"X-RC-Scanned-At": bridge.scanned_at}
                     if cursor:
                         headers["X-RC-Next-Cursor"] = cursor

@@ -233,6 +233,78 @@ void main() {
     return (lighter + .05) / (darker + .05);
   }
 
+  for (final filter in ['', '?serverId=mac']) {
+    testWidgets(
+      'response order survives status, project and pin changes with server filter $filter',
+      (tester) async {
+        await show(
+          tester,
+          location: '/chat$filter',
+          emptyMacSessions: true,
+          size: const Size(1024, 1500),
+        );
+        final controller = container.read(
+          lanesControllerProvider('mac').notifier,
+        );
+        OpencodeSession row(String id, String directory, int response) =>
+            OpencodeSession.fromJson({
+              'id': id,
+              'directory': directory,
+              'title': id,
+              'time': {
+                'created': now.millisecondsSinceEpoch,
+                'updated': now.millisecondsSinceEpoch,
+              },
+              'lastAssistantResponseId': '$id-$response',
+              'lastAssistantResponseAt': now
+                  .add(Duration(seconds: response))
+                  .toIso8601String(),
+            });
+        controller.updateBridgeSession(row('older', '/fixture/a', 1));
+        controller.updateBridgeSession(row('newer', '/fixture/b', 2));
+        controller.updateBridgeSession(row('same-project', '/fixture/a', 3));
+        await tester.pumpAndSettle();
+        Finder lane(String id) => find.byKey(ValueKey('session-row-mac/$id'));
+        void above(String a, String b) => expect(
+          tester.getTopLeft(lane(a)).dy,
+          lessThan(tester.getTopLeft(lane(b)).dy),
+        );
+        above('same-project', 'older');
+        above('older', 'newer'); // Project A uses its latest response.
+        streams['mac']!.emit(
+          OpencodeEvent(
+            type: 'permission.asked',
+            properties: {'sessionID': 'older', 'id': 'request'},
+            receivedAt: now.add(const Duration(hours: 1)),
+          ),
+        );
+        streams['mac']!.emit(
+          OpencodeEvent(
+            type: 'session.status',
+            properties: {
+              'sessionID': 'older',
+              'status': {'type': 'busy'},
+            },
+            receivedAt: now.add(const Duration(hours: 1)),
+          ),
+        );
+        await tester.pumpAndSettle();
+        above('same-project', 'older');
+        above('older', 'newer');
+        controller.updateBridgeSession(row('newer', '/fixture/b', 4));
+        await tester.pumpAndSettle();
+        above('newer', 'same-project');
+        await container.read(sessionPreferencesProvider.notifier).setFlags((
+          serverId: 'mac',
+          sessionId: 'older',
+        ), pinned: true);
+        await tester.pumpAndSettle();
+        above('older', 'newer');
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets(
     'sandbox sessions show the repository label and a small worktree badge',
     (tester) async {

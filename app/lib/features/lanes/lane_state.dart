@@ -4,6 +4,7 @@ import '../../core/agents/session_classification.dart';
 export '../../core/agents/session_classification.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/todo.dart';
+import 'assistant_response.dart';
 
 enum LaneStatus { idle, busy, error }
 
@@ -14,6 +15,9 @@ class Lane {
     required this.directory,
     required this.projectId,
     required this.updatedAt,
+    this.createdAt,
+    this.lastAssistantResponse,
+    this.responseEvidence = const {},
     this.status = LaneStatus.idle,
     this.pendingPermission = 0,
     this.pendingQuestion = 0,
@@ -66,6 +70,10 @@ class Lane {
   final int pendingPermission;
   final int pendingQuestion;
   final DateTime updatedAt;
+  final DateTime? createdAt;
+  final AssistantResponse? lastAssistantResponse;
+  DateTime? get lastAssistantResponseAt => lastAssistantResponse?.at;
+  final Map<String, ResponseEvidence> responseEvidence;
   final String? lastError;
   final DateTime? busySince;
   final DateTime? archivedAt;
@@ -98,6 +106,9 @@ class Lane {
     int? pendingPermission,
     int? pendingQuestion,
     DateTime? updatedAt,
+    DateTime? createdAt,
+    AssistantResponse? lastAssistantResponse,
+    Map<String, ResponseEvidence>? responseEvidence,
     String? lastError,
     DateTime? busySince,
     bool clearError = false,
@@ -145,6 +156,11 @@ class Lane {
     pendingPermission: pendingPermission ?? this.pendingPermission,
     pendingQuestion: pendingQuestion ?? this.pendingQuestion,
     updatedAt: updatedAt ?? this.updatedAt,
+    createdAt: this.createdAt ?? createdAt,
+    lastAssistantResponse:
+        this.lastAssistantResponse?.advance(lastAssistantResponse) ??
+        lastAssistantResponse,
+    responseEvidence: responseEvidence ?? this.responseEvidence,
     lastError: clearError ? null : lastError ?? this.lastError,
     busySince: busySince ?? this.busySince,
     archivedAt: restore ? null : archivedAt ?? this.archivedAt,
@@ -164,16 +180,14 @@ class StaleLaneNotice {
 }
 
 int compareLanes(Lane a, Lane b) {
-  int priority(Lane lane) => lane.needsAttention
-      ? 0
-      : lane.status == LaneStatus.busy
-      ? 1
-      : 2;
-  final order = priority(a).compareTo(priority(b));
-  if (order != 0) return order;
-  final recent = b.updatedAt.compareTo(a.updatedAt);
-  return recent != 0 ? recent : a.id.compareTo(b.id);
+  final recent = laneResponseTime(b).compareTo(laneResponseTime(a));
+  return recent != 0 ? recent : a.key.compareTo(b.key);
 }
+
+DateTime laneResponseTime(Lane lane) =>
+    lane.lastAssistantResponseAt ??
+    lane.createdAt ??
+    DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
 
 class LaneGroup {
   const LaneGroup(this.project, this.lanes);
@@ -186,13 +200,12 @@ class LaneGroup {
 }
 
 int compareProjectGroups(Iterable<Lane> a, Iterable<Lane> b) {
-  bool attention(Iterable<Lane> lanes) =>
-      lanes.any((lane) => lane.isWaiting || lane.status == LaneStatus.error);
-  final priority = (attention(b) ? 1 : 0).compareTo(attention(a) ? 1 : 0);
-  if (priority != 0) return priority;
   DateTime latest(Iterable<Lane> lanes) => lanes
-      .expand((lane) => [lane.updatedAt, lane.lastActivityAt ?? lane.updatedAt])
-      .reduce((a, b) => a.isAfter(b) ? a : b);
+      .map(laneResponseTime)
+      .fold(
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        (a, b) => a.isAfter(b) ? a : b,
+      );
   return latest(b).compareTo(latest(a));
 }
 
