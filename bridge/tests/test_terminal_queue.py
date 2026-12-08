@@ -1,0 +1,292 @@
+"""072: queued terminal messages are typed once, only when rcc says it is safe."""
+
+import base64
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+
+from test_bridge import ROOT, rc
+from test_rcc import FAKE_CLI, RCC
+
+
+class FakeTerminal:
+    """The rcc side of the socket, with scripted state."""
+
+    def __init__(self, directory, config, session, transcript):
+        self.state, self.draft, self.reply, self.record = "idle", False, None, True
+        self.session, self.transcript, self.sent, self.interrupts = session, transcript, [], 0
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.meta = directory / ("%d.json" % os.getpid())
+        self.path = self.meta.with_suffix(".sock")
+        self.meta.write_text(json.dumps({"protocol": 1, "pid": os.getpid(), "wrapper": os.getpid(),
+                                         "backend": "claude", "configDir": str(config)}))
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(str(self.path))
+        self.server.listen(8)
+        self.server.settimeout(0.1)
+        self.closed = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.closed.is_set():
+            try:
+                connection, _ = self.server.accept()
+            except socket.timeout:
+                continue
+            with connection:
+                connection.settimeout(2)
+                request = json.loads(connection.makefile("rb").readline())
+                if request["op"] == "status":
+                    value = {"ok": True, "state": self.state, "draft": self.draft, "session": self.session}
+                elif request["op"] == "interrupt":
+                    self.interrupts += 1
+                    value = {"ok": True}
+                else:
+                    self.sent.append(request["text"])
+                    value = self.reply or {"ok": True}
+                    if value["ok"] and self.record:
+                        with self.transcript.open("a") as stream:
+                            stream.write(json.dumps({"type": "user", "message": {"content": request["text"]}}) + "\n")
+                connection.sendall(json.dumps(value).encode() + b"\n")
+
+    def close(self):
+        self.closed.set()
+        self.thread.join(timeout=2)
+        self.server.close()
+
+
+class QueueTest(unittest.TestCase):
+    def setUp(self):
+        # /tmp keeps unix socket paths short enough for macOS.
+        temp = tempfile.TemporaryDirectory(prefix="tq-", dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name).resolve()
+        self.home = self.work / "h"
+        self.config = self.home / ".claude"
+        project = self.config / "projects/fixture"
+        project.mkdir(parents=True)
+        self.native = str(uuid.uuid4())
+        self.transcript = project / (self.native + ".jsonl")
+        self.transcript.write_text(json.dumps({"type": "user", "cwd": str(self.work),
+                                               "message": {"content": "Start"}}) + "\n")
+        self.bridge = self.server = None
+        self.addCleanup(self.stop_bridge)
+        self.open_bridge()
+
+    def open_bridge(self):
+        self.bridge = rc.Bridge("fixture", state=self.work / "s", home=self.home, alias_output="",
+                                binary=False, agy_binary=False, auto_archive_minutes=0)
+        queue = self.bridge.terminal_queue
+        queue.tick, queue.confirm_seconds = 3600, 0.5  # Tests drive deliveries themselves.
+        queue.wake.set()
+        self.queue = queue
+        self.sid = self.bridge.default_account + ":" + self.native
+
+    def stop_bridge(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+        if self.bridge:
+            self.bridge.close()
+            self.bridge = None
+
+    def terminal(self):
+        terminal = FakeTerminal(self.queue.directory, self.config, self.native, self.transcript)
+        self.addCleanup(terminal.close)
+        return terminal
+
+    def add(self, text="hello", mode="idle", pid="m1"):
+        # Hold the worker so assertions see each step.
+        with self.queue.delivery:
+            return self.queue.add(self.sid, {"id": pid, "text": text, "mode": mode})
+
+    def item(self):
+        return self.queue.list(self.sid)["items"][0]
+
+    def settle(self):
+        self.queue.deliver()
+
+    def test_without_rcc_the_message_is_refused(self):
+        self.assertIsNone(self.queue.list(self.sid)["injectable"])
+        with self.assertRaises(rc.ApiError) as raised:
+            self.add()
+        self.assertEqual(raised.exception.code, "terminal_unavailable")
+
+    def test_waits_while_busy_waiting_or_drafting_then_types_once(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.add()
+        for state, draft in (("busy", False), ("waiting", False), ("unknown", False), ("idle", True)):
+            terminal.state, terminal.draft = state, draft
+            self.settle()
+            self.assertEqual((self.item()["state"], terminal.sent), ("queued", []))
+        terminal.state, terminal.draft = "idle", False
+        self.settle()
+        self.settle()
+        self.assertEqual(terminal.sent, ["hello"])
+        self.assertEqual(self.item()["state"], "delivered")
+        self.assertEqual(self.add()["state"], "delivered")  # Same id is not queued twice.
+
+    def test_unconfirmed_or_half_typed_messages_are_never_retried(self):
+        terminal = self.terminal()
+        terminal.record = False
+        self.add()
+        self.settle()
+        self.settle()
+        self.assertEqual((self.item()["state"], self.item()["error"], len(terminal.sent)),
+                         ("unknown", "inject_not_delivered", 1))
+        terminal.reply = {"ok": False, "error": "terminal_busy", "typed": True}
+        self.add("second", pid="m2")
+        self.settle()
+        self.settle()
+        self.assertEqual(self.queue.list(self.sid)["items"][1]["state"], "failed")
+        self.assertEqual(len(terminal.sent), 2)
+
+    def test_refusal_before_typing_stays_queued(self):
+        terminal = self.terminal()
+        terminal.reply = {"ok": False, "error": "terminal_draft", "typed": False}
+        self.add()
+        self.settle()
+        self.assertEqual(self.item()["state"], "queued")
+
+    def test_send_now_interrupts_and_cancel_removes(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.add(mode="now")
+        self.assertEqual(terminal.interrupts, 0)  # No answer yet: Escape would restore the old prompt.
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}) + "\n")
+            stream.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result"}]}}) + "\n")
+        self.queue.cancel(self.sid, "m1")
+        self.add(mode="now")
+        self.assertEqual(terminal.interrupts, 1)
+        self.queue.cancel(self.sid, "m1")
+        terminal.state = "idle"
+        self.settle()
+        self.assertEqual((self.queue.list(self.sid)["items"], terminal.sent), ([], []))
+
+    def test_restart_keeps_queued_rows_and_never_resends_a_sending_row(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.add()
+        self.add("second", pid="m2")
+        with self.bridge.lock, self.bridge.db:
+            self.bridge.db.execute("UPDATE terminal_queue SET state='sending' WHERE id='m1'")
+        self.stop_bridge()
+        self.open_bridge()
+        items = self.queue.list(self.sid)["items"]
+        self.assertEqual([row["state"] for row in items], ["unknown", "queued"])
+        terminal.state = "idle"
+        self.settle()
+        self.assertEqual(terminal.sent, ["second"])
+
+    def test_two_terminals_or_another_account_never_receive_it(self):
+        terminal = self.terminal()
+        meta = json.loads(terminal.meta.read_text())
+        terminal.meta.write_text(json.dumps(dict(meta, configDir=str(self.work / "other"))))
+        self.assertIsNone(self.queue.list(self.sid)["injectable"])
+
+    def test_meta_of_a_dead_wrapper_is_removed(self):
+        self.queue.directory.mkdir(parents=True, mode=0o700)
+        child = subprocess.Popen([sys.executable, "-c", ""])
+        child.wait(timeout=10)
+        meta = self.queue.directory / "1234.json"
+        meta.write_text(json.dumps({"wrapper": child.pid, "protocol": 1, "backend": "claude"}))
+        meta.with_suffix(".sock").write_text("")
+        self.assertEqual(self.queue.terminals(), [])
+        self.assertEqual(list(self.queue.directory.iterdir()), [])
+
+    def test_http_add_list_cancel(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.server = rc.BridgeHTTPServer(0, self.bridge)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+        def request(method, path, body=None):
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+            try:
+                connection.request(method, path, body=json.dumps(body) if body else None, headers={
+                    "Authorization": "Basic " + base64.b64encode(b"rc:fixture").decode(),
+                    "Content-Type": "application/json"})
+                response = connection.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                connection.close()
+
+        base = "/sessions/" + self.sid + "/queue"
+        self.assertEqual(request("POST", base, {"id": "web", "text": "hi"})[0], 202)
+        self.assertEqual(request("POST", base, {"id": "bad", "text": " "})[0], 400)
+        code, value = request("GET", base)
+        self.assertEqual((code, value["injectable"], [row["id"] for row in value["items"]]), (200, True, ["web"]))
+        self.assertEqual(request("DELETE", base + "/web")[0], 200)
+        self.assertEqual(request("DELETE", base + "/web")[0], 404)
+
+    def test_end_to_end_through_the_real_rcc(self):
+        bin_directory = self.work / "bin"
+        bin_directory.mkdir()
+        fake = bin_directory / "claude"
+        # Same fake CLI, reporting this session and writing the transcript on Enter.
+        source = FAKE_CLI.replace("/usr/bin/env python3", sys.executable, 1).replace(
+            '"fake-session"', repr(self.native)).replace("        data += chunk\n", """        data += chunk
+        if chunk.endswith(b"\\r"):
+            text = data.split(b"\\x1b[200~")[1].split(b"\\x1b[201~")[0].decode()
+            open(os.environ["FAKE_TRANSCRIPT"], "a").write(json.dumps({"type": "user", "message": {"content": text}}) + "\\n")
+""")
+        fake.write_text(source)
+        fake.chmod(0o755)
+        master, slave = os.openpty()
+        environment = dict(os.environ, PATH="%s:%s" % (bin_directory, os.environ["PATH"]),
+                           CLAUDE_CONFIG_DIR=str(self.config), RCC_DIR=str(self.queue.directory),
+                           FAKE_STATE=str(self.work / "state"), FAKE_RECORD=str(self.work / "record"),
+                           FAKE_TRANSCRIPT=str(self.transcript))
+        process = subprocess.Popen([sys.executable, "-B", str(RCC), "claude"], stdin=slave, stdout=slave,
+                                   stderr=slave, env=environment)
+        stopped = threading.Event()
+
+        def drain():
+            import select
+            while not stopped.is_set():
+                if select.select([master], [], [], 0.05)[0]:
+                    try:
+                        os.read(master, 65536)
+                    except OSError:
+                        return
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+
+        def finish():
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            stopped.set()
+            reader.join(timeout=2)
+            os.close(master)
+            os.close(slave)
+
+        self.addCleanup(finish)
+        end = time.monotonic() + 10
+        while not self.queue.list(self.sid)["injectable"] and time.monotonic() < end:
+            time.sleep(0.05)
+        self.queue.confirm_seconds = 5
+        self.add("line one\nline two")
+        self.settle()
+        self.assertEqual(self.item()["state"], "delivered")
+
+
+if __name__ == "__main__":
+    unittest.main()

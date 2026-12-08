@@ -958,3 +958,36 @@ analyze sạch; Dart **985 test qua, 2 skip**, Python **127 test, 3 skip**.
 - **029** Đăng nhập tương tác trên màn kết nối (PTY qua SSH, bắt URL, ô nhập code) cho claude/agy/opencode auth. depends 027.
 - **030** Adapter Antigravity trong bridge. depends 028.
 - **031** Nối UI: lane Claude/Antigravity trong danh sách + chat (timeline 024, quyền, dừng, outbox 026) qua bridge. depends 027, 028.
+
+## Điều khiển phiên terminal: `rcc` và hàng đợi (task 072)
+
+`bridge/rcc` chạy CLI trong pty để terminal và app dùng **cùng một phiên**.
+
+```bash
+rcc claude                 # như `claude`, app gửi tin được
+rcc opencode               # = opencode attach vào server chung
+rcc agy                    # chạy được, nhưng app chưa gõ vào (xem dưới)
+alias claude='rcc claude'  # tuỳ chọn; rcc không tự sửa dotfile
+```
+
+Lệnh không tương tác (`-p`, subcommand, stdin không phải tty) chạy thẳng CLI.
+
+**Socket:** `~/.remotecli/pty/<pid>.sock` và `<pid>.json` (thư mục 0700, socket 0600, kiểm cùng uid). Giao thức một dòng JSON, có `v: 1`: `status`, `send`, `interrupt`.
+
+**Chỉ gõ khi chắc chắn an toàn:** file phiên của Claude báo `idle`, và không có chữ gõ dở. Dán xong kiểm lại rồi mới Enter; nếu trạng thái đổi thì không Enter. `agy` chưa có tín hiệu idle/xin quyền đáng tin nên `injectable: null`.
+
+**Hàng đợi** (bridge, lưu trong SQLite):
+
+| API | Việc |
+|---|---|
+| `GET /sessions/{id}/queue` | `{injectable, items}` |
+| `POST /sessions/{id}/queue` `{id, text, mode}` | `mode`: `idle` (mặc định) hoặc `now` |
+| `DELETE /sessions/{id}/queue/{itemId}` | huỷ tin chưa gửi |
+
+Trạng thái tin: `queued`, `sending`, `delivered`, `unknown` (không xác nhận được), `failed` (chữ có thể còn trong ô nhập). Tin `unknown`/`failed` không bao giờ tự gửi lại.
+
+**Giới hạn của `now`:** chỉ bấm Esc khi lượt đang chạy đã có câu trả lời hoặc lời gọi tool trong transcript. Đo với Claude 2.1.339: Esc trước thời điểm đó khiến Claude trả câu cũ về ô nhập và tin sau bị dính vào. Khi không dừng được, tin chờ đến lúc rảnh. Lượt chỉ sinh văn bản thường chỉ ghi transcript khi xong, nên cũng chờ.
+
+OpenCode không đi qua `rcc` hay hàng đợi này: app gửi và dừng bằng API của server chung.
+
+Cài `rcc` lên server: task 087. Giao diện hàng đợi trong app: task 088.
