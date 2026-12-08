@@ -183,6 +183,103 @@ class RouteScaleTest(unittest.TestCase):
         self.assertLess(p95, 1.0, durations)
 
 
+class RevalidationTest(unittest.TestCase):
+    setUp = archives.AutoArchiveTest.setUp
+    open = archives.AutoArchiveTest.open
+    transcript = archives.AutoArchiveTest.transcript
+    value = archives.AutoArchiveTest.value
+    flag = archives.AutoArchiveTest.flag
+    scan = archives.AutoArchiveTest.scan
+
+    def test_completion_rechecks_new_runtime_started_during_relation_scan(self):
+        sid, _ = self.transcript(age=0)
+
+        def inject(session):
+            with self.bridge.lock:
+                self.bridge.runtimes[sid] = mock.Mock(status="busy", backend="claude", sid=sid)
+            return False
+
+        with mock.patch.object(self.bridge, "relation_hold", side_effect=inject):
+            with self.assertRaises(rc.ApiError):
+                self.bridge.complete_session(sid)
+        self.assertFalse(self.flag(sid).get("archived", False))
+        self.assertIn(sid, self.bridge.runtimes)
+
+    def test_completion_rechecks_same_runtime_starting_a_new_turn(self):
+        sid, _ = self.transcript(age=0)
+        runtime = mock.Mock(status="idle", stopping=False, process=None, successful_completion=True,
+                            backend="claude", sid=sid, last_used=time.monotonic())
+        runtime.turn_done.is_set.return_value = True
+        self.bridge.runtimes[sid] = runtime
+
+        def inject(session):
+            runtime.successful_completion = False
+            return False
+
+        with mock.patch.object(self.bridge, "relation_hold", side_effect=inject):
+            with self.assertRaises(rc.ApiError):
+                self.bridge.complete_session(sid)
+        runtime.stop.assert_not_called()
+        self.assertFalse(self.flag(sid).get("archived", False))
+
+    def test_completion_preserves_manual_archive_created_during_relation_scan(self):
+        sid, _ = self.transcript(age=0)
+
+        def inject(session):
+            self.bridge.set_archive(sid, True, self.clock, manual=True)
+            return False
+
+        with mock.patch.object(self.bridge, "relation_hold", side_effect=inject):
+            result = self.bridge.complete_session(sid)
+        self.assertTrue(result["archived"])
+        self.assertEqual(self.flag(sid)["archivedBy"], "manual")
+
+    def test_auto_archive_rechecks_a_view_taken_during_relation_scan(self):
+        sid, _ = self.transcript(age=600)
+
+        def inject(session):
+            self.bridge.view_session(sid)
+            return None
+
+        with mock.patch.object(self.bridge, "relation_hold_detail", side_effect=inject):
+            self.scan()
+        self.assertFalse(self.flag(sid).get("archived", False))
+
+    def test_auto_archive_rechecks_a_runtime_that_started_during_relation_scan(self):
+        sid, _ = self.transcript(age=600)
+        runtime = mock.Mock(status="busy", backend="claude", sid=sid)
+
+        def inject(session):
+            self.bridge.runtimes[sid] = runtime
+            return None
+
+        with mock.patch.object(self.bridge, "relation_hold_detail", side_effect=inject):
+            self.scan()
+        self.assertFalse(self.flag(sid).get("archived", False))
+
+    def test_reap_rechecks_turn_done_after_relation_scan(self):
+        sid, _ = self.transcript(age=0)
+        runtime = mock.Mock(sid=sid, backend="claude", status="idle", stopping=False,
+                            last_used=time.monotonic() - 3600, process=mock.Mock())
+        runtime.process.poll.return_value = 0
+        runtime.turn_done.is_set.return_value = True
+        self.bridge.runtimes[sid] = runtime
+
+        def inject(session):
+            runtime.turn_done.is_set.return_value = False
+            return False
+
+        closed = mock.Mock()
+        closed.is_set.return_value = False
+        closed.wait.side_effect = [False, True]
+        with mock.patch.object(self.bridge, "closed", closed), \
+                mock.patch.object(self.bridge, "relation_protected", side_effect=inject), \
+                mock.patch.object(self.bridge, "poll_completed_sessions"):
+            self.bridge._reap()
+        runtime.stop.assert_not_called()
+        self.assertIn(sid, self.bridge.runtimes)
+
+
 class StaleNativeAgentTest(unittest.TestCase):
     setUp = archives.AutoArchiveTest.setUp
     open = archives.AutoArchiveTest.open
@@ -202,16 +299,30 @@ class StaleNativeAgentTest(unittest.TestCase):
         parent_key = self.bridge.relation_key("claude", parent)
         child_key = parent_key + ":agent-pending"
         self.bridge.session_links.merge_native_children([(parent_key, child_key, str(path))])
+        # No process scan yet: an empty registry proves nothing.
         self.assertFalse(self.bridge.relation_closed(child_key))
+        old = datetime.datetime.now().timestamp() - 1860
+        os.utime(path, (old, old))
+        self.assertFalse(self.bridge.relation_closed(child_key))
+        # A failed probe is also unknown, never evidence that the parent died.
+        unavailable = rc.ProcessSnapshot()
+        unavailable.available = False
+        self.bridge.processes = unavailable
+        self.assertFalse(self.bridge.relation_closed(child_key))
+        # A successful scan with no parent process plus 30 quiet minutes closes it.
+        self.bridge.processes = rc.ProcessSnapshot()
+        self.assertTrue(self.bridge.relation_closed(child_key))
         # A live parent lease keeps the previous fail-closed behaviour.
         with self.bridge.session_links.connect() as db:
             db.execute("INSERT OR REPLACE INTO leases VALUES (?,?,?)", (parent_key, os.getpid(), 100))
-        old = datetime.datetime.now().timestamp() - 1860
-        os.utime(path, (old, old))
         with mock.patch.object(rc, "process_started", return_value=100):
             self.assertFalse(self.bridge.relation_closed(child_key))
         with self.bridge.session_links.connect() as db:
             db.execute("DELETE FROM leases WHERE id=?", (parent_key,))
+        # A live registry entry is equally decisive.
+        self.bridge.process_live[parent] = {"liveKind": "headless"}
+        self.assertFalse(self.bridge.relation_closed(child_key))
+        del self.bridge.process_live[parent]
         self.assertTrue(self.bridge.relation_closed(child_key))
         # A recently written interrupted child is still unknown/open.
         os.utime(path, None)

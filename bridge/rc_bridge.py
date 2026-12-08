@@ -407,7 +407,11 @@ class SessionLinks:
                 mtime = self.directory.stat().st_mtime_ns
             except OSError:
                 mtime = None
-            if not force and mtime is not None and mtime == self.imported_mtime:
+            now = time.time()
+            # Coarse filesystems can report the same mtime for two writes in one
+            # tick. Only trust a cached mtime once it has aged past that window.
+            if (not force and mtime is not None and mtime == self.imported_mtime and
+                    now - mtime / 1_000_000_000 >= 1):
                 return
             self.degraded = False
             for path in self.directory.glob("*.json"):
@@ -428,7 +432,8 @@ class SessionLinks:
                             db.execute("DELETE FROM launches WHERE token=?", (path.stem,))
                 except (OSError, ValueError, KeyError, TypeError):
                     self.degraded = True
-            self.imported_mtime = mtime
+            self.imported_mtime = (mtime if mtime is not None and
+                                   time.time() - mtime / 1_000_000_000 >= 1 else None)
 
     def observe(self, key, closed, at=None):
         key = session_ref(key)
@@ -6225,6 +6230,10 @@ class Bridge:
         match = re.search(r":agent-[\w-]+$", key)
         if not match:
             return False
+        # Before the first process scan (or when `ps` failed) an empty registry
+        # proves nothing; keep the old fail-closed behaviour.
+        if not getattr(self.processes, "available", False):
+            return False
         parent = key[:match.start()]
         try:
             if self.session_links.held(parent):
@@ -6562,13 +6571,33 @@ class Bridge:
                 if reason:
                     held[reason] += 1
                     continue
-                if self.auto_archive_dry_run:
-                    changed += 1
-                    continue
                 with self.lock:
                     self.check_open()
                     flag = self.flag(sid)
-                    if not restore and (flag.get("archived") or self.inactivity_local_reason(source)):
+                    activity = self.activity_time(source, flag)
+                    self.classify_session(source, sid in stored,
+                                          any(value["request"]["sessionId"] == sid for value in self.pending.values()),
+                                          parents=parents)
+                    restore = self.should_restore_archive(flag, activity, source)
+                    # Restore holds and successful-turn evidence also apply to the legacy timer.
+                    if flag.get("archiveReason") == "completed" and flag.get("archived") and not restore:
+                        continue
+                    reason = None
+                    if not restore:
+                        if flag.get("archived"):
+                            continue
+                        reason = self.inactivity_age_reason(source, flag, cutoff)
+                        if reason is None and not getattr(self.processes, "available", True):
+                            reason = "process_probe"
+                        if reason is None:
+                            reason = self.inactivity_local_reason(source)
+                    elif not flag.get("archived"):
+                        continue
+                    if reason:
+                        held[reason] += 1
+                        continue
+                    if self.auto_archive_dry_run:
+                        changed += 1
                         continue
                     self.set_archive(sid, not restore, activity, reason=None if restore else "inactive")
                     changed += 1
@@ -7647,7 +7676,10 @@ class Bridge:
             session = self.session(sid, check_recovery=False)
             if body["archived"] and self.own_archive_protected(session):
                 raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ; không thể lưu trữ.")
-            self.set_archive(session["id"], body["archived"], self.activity_time(session, self.flag(session["id"])),
+            existing = self.flag(session["id"])
+            if body["archived"] and existing.get("archived") and existing.get("archivedBy") == "manual":
+                return session  # Keep a manual archive created during the relation scan.
+            self.set_archive(session["id"], body["archived"], self.activity_time(session, existing),
                              manual=not automatic, reason=body.get("reason") if automatic else None)
             if not body["archived"] and not automatic:
                 self.remember_session_provenance(session["id"], False)
@@ -7665,6 +7697,8 @@ class Bridge:
             if sid.startswith("agy:"):
                 self.agy.conversation_statuses()
         runtime = None
+        restore_hold = None
+        activity = 0
         with self.lock:
             if not getattr(self.processes, "available", True):
                 raise ApiError(503, "process_probe_unavailable", "Chưa xác minh được tiến trình CLI.")
@@ -7691,14 +7725,34 @@ class Bridge:
         # Relation scanning/reading runs after the bridge lock is released.
         if local_blocked or self.relation_hold(session):
             raise ApiError(409, "session_busy", "Phiên vẫn còn tác vụ hoặc quyền đang chờ.")
-        with self.lock:
-            if runtime is not None and self.runtimes.get(sid) is not runtime:
-                raise ApiError(409, "completion_changed", "Phiên đã có lượt chạy mới.")
-            if runtime:
-                # Keep ownership/stopping visible until graceful EOF has flushed.
-                runtime.stopping = True
-                self.completion_closures[sid] = threading.Event()
         try:
+            # Re-check every condition after the unlocked relation scan and
+            # before mutating ownership.
+            with self.lock:
+                current = self.session(sid, check_recovery=False)
+                flag = self.flag(sid)
+                if flag.get("archived"):
+                    return current
+                if self.runtimes.get(sid) is not runtime:
+                    raise ApiError(409, "completion_changed", "Phiên đã có lượt chạy mới.")
+                if runtime and (getattr(runtime, "successful_completion", False) is not True or
+                                runtime.stopping or not runtime.turn_done.is_set()):
+                    raise ApiError(409, "session_busy", "Phiên vẫn còn lượt chạy đang chờ.")
+                activity = self.activity_time(current, flag)
+                if (not getattr(self.processes, "available", True) or
+                        current.get("autoArchiveEligible") is not True or
+                        flag.get("restoreHold") != restore_hold or
+                        current.get("state") != "finished" or current.get("status") != "idle" or
+                        self.completion_local_protected(current) or
+                        expected is not None and timestamp_seconds(expected) != timestamp_seconds(current["updatedAt"]) or
+                        activity <= (flag.get("restoreHold") or 0) or
+                        flag.get("restoreHold") and current.get("lastUserAt") and
+                        current["lastUserAt"] <= flag["restoreHold"]):
+                    raise ApiError(409, "completion_changed", "Phiên đã có lượt chạy mới.")
+                if runtime:
+                    # Keep ownership/stopping visible until graceful EOF has flushed.
+                    runtime.stopping = True
+                    self.completion_closures[sid] = threading.Event()
             if runtime:
                 runtime.stop()
                 if session["backend"] == "antigravity":
@@ -7710,6 +7764,8 @@ class Bridge:
                     if runtime.process is not None and runtime.process.poll() is None:
                         raise ApiError(409, "session_busy", "Tiến trình CLI chưa đóng.")
                     self.runtimes.pop(sid)
+                if self.runtimes.get(sid) is not None:
+                    raise ApiError(409, "completion_changed", "Phiên đã có lượt chạy mới.")
                 current = self.session(sid, check_recovery=False)
                 flag = self.flag(sid)
                 if flag.get("archived"):
@@ -7718,16 +7774,41 @@ class Bridge:
                     not getattr(self.processes, "available", True) or
                     current.get("autoArchiveEligible") is not True or
                     flag.get("restoreHold") != restore_hold or
-                    current.get("state") != "finished" or
+                    current.get("state") != "finished" or current.get("status") != "idle" or
                     self.completion_local_protected(current) or
+                    expected is not None and timestamp_seconds(expected) != timestamp_seconds(current["updatedAt"]) or
+                    self.activity_time(current, flag) <= (flag.get("restoreHold") or 0) or
+                    flag.get("restoreHold") and current.get("lastUserAt") and
+                    current["lastUserAt"] <= flag["restoreHold"] or
                     current.get("lastUserAt", 0) > activity)
             if local_blocked or self.relation_hold(current):
                 raise ApiError(409, "completion_changed", "Phiên đã có lượt chạy mới.")
             with self.lock:
-                self.set_archive(sid, True, self.activity_time(current, flag), reason="completed")
-                self.apply_flags(current, restore=False)
-                self.bus.emit("session.updated", sid, current, current["backend"])
-                return current
+                # Re-check everything immediately before the write. A new turn,
+                # view, manual archive or runtime may have appeared while the
+                # relation scan ran without the bridge lock.
+                if self.runtimes.get(sid) is not None:
+                    raise ApiError(409, "completion_changed", "Phiên đã có lượt chạy mới.")
+                final = self.session(sid, check_recovery=False)
+                flag = self.flag(sid)
+                if flag.get("archived"):
+                    return final  # Preserve a concurrent explicit/manual archive.
+                final_activity = self.activity_time(final, flag)
+                if (not getattr(self.processes, "available", True) or
+                        final.get("autoArchiveEligible") is not True or
+                        flag.get("restoreHold") != restore_hold or
+                        final.get("state") != "finished" or final.get("status") != "idle" or
+                        self.completion_local_protected(final) or
+                        expected is not None and timestamp_seconds(expected) != timestamp_seconds(final["updatedAt"]) or
+                        final_activity <= (flag.get("restoreHold") or 0) or
+                        flag.get("restoreHold") and final.get("lastUserAt") and
+                        final["lastUserAt"] <= flag["restoreHold"] or
+                        final.get("lastUserAt", 0) > activity):
+                    raise ApiError(409, "completion_changed", "Phiên đã có lượt chạy mới.")
+                self.set_archive(sid, True, final_activity, reason="completed")
+                self.apply_flags(final, restore=False)
+                self.bus.emit("session.updated", sid, final, final["backend"])
+                return final
         finally:
             if runtime:
                 with self.lock:
@@ -8707,7 +8788,12 @@ class Bridge:
                 if self.relation_protected(session):
                     continue
                 with self.lock:
-                    if self.runtimes.get(sid) is not runtime or runtime.status == "busy":
+                    if self.runtimes.get(sid) is not runtime:
+                        continue
+                    idle = min(self.idle_seconds, self.auto_archive_minutes * 60) if self.auto_archive_minutes else self.idle_seconds
+                    done = getattr(runtime, "turn_done", None)
+                    if (runtime.status == "busy" or (done is not None and not done.is_set()) or
+                            time.monotonic() - runtime.last_used < idle):
                         continue
                     # Keep ownership until the OS process has actually exited.
                     # A simultaneous archive scan must still see stopping/alive.
