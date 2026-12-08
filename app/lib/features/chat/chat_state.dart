@@ -79,12 +79,15 @@ class ChatState {
   final bool liveOnTerminal;
   final String? liveKind;
   final AgentSessionState? sessionState;
+  bool get externalReadOnly =>
+      sessionId.startsWith('codex:') && (liveOnTerminal || liveKind != null);
   bool get terminalBusy =>
+      externalReadOnly ||
       sessionId.startsWith('claude:') &&
-      liveOnTerminal &&
-      liveKind != 'headless' &&
-      (sessionState == AgentSessionState.running ||
-          sessionState == AgentSessionState.waiting);
+          liveOnTerminal &&
+          liveKind != 'headless' &&
+          (sessionState == AgentSessionState.running ||
+              sessionState == AgentSessionState.waiting);
   final String? waitingFor;
   final String? requestNotice;
   bool get canReply => connected && !synchronizing && !stopping;

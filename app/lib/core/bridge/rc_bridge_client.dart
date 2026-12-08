@@ -181,7 +181,11 @@ class RcBridgeClient {
       await measureConnectionStep(
         _log,
         'bridge.info',
-        () => request('GET', '/info', query: {'auth': '$checkAuth'}),
+        () => request(
+          'GET',
+          '/info',
+          query: {'auth': '$checkAuth', 'includeCodex': '1'},
+        ),
       ),
     );
     processSignals = json['processSignals'] == true;

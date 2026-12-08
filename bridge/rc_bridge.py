@@ -7,6 +7,7 @@ import copy
 import calendar
 from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
+import fcntl
 from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError as FutureTimeout
 import hashlib
 import hmac
@@ -220,7 +221,7 @@ def session_ref(value):
     if isinstance(value, str) and ":" in value:
         backend, sid = value.split(":", 1)
         value = {"backend": backend, "id": sid}
-    if (not isinstance(value, dict) or value.get("backend") not in ("opencode", "claude", "antigravity")
+    if (not isinstance(value, dict) or value.get("backend") not in ("opencode", "claude", "antigravity", "codex")
             or not isinstance(value.get("id"), str) or not re.fullmatch(r"[\w:-]{1,200}", value["id"])):
         raise ValueError("Invalid session reference")
     return value["backend"] + ":" + value["id"]
@@ -1327,6 +1328,12 @@ CODEX_MIN_VERSION = "0.161.0"
 CODEX_CAPABILITIES = {key: False for key in (
     "sessions", "history", "prompt", "interrupt", "permissions", "models", "agents",
     "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup")}
+CODEX_PROTOCOL = "app-server-v2-0.161.0"
+CODEX_SCHEMA_SHA256 = "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6"
+
+
+def codex_protocol_error():
+    return ApiError(502, "codex_protocol_unsupported", "Giao thức Codex chưa được hỗ trợ")
 
 
 def codex_login_status(binary, environment):
@@ -1923,9 +1930,18 @@ def process_identity(command):
     if (binary in ("node", "bun", "bash", "sh") or is_python_interpreter(binary)) and len(words) > 1:
         words = words[1:]
         binary = Path(words[0]).name
-    backend = {"claude": "claude", "agy": "antigravity", "opencode": "opencode"}.get(binary)
+    backend = {"claude": "claude", "agy": "antigravity", "opencode": "opencode", "codex": "codex"}.get(binary)
     if backend is None:
         return {}
+    if backend == "codex":
+        args = words[1:]
+        # Only positional IDs after the resume subcommand identify a native thread.
+        # All other Codex writers remain ambiguous and conservatively block sends.
+        if args and args[0] in ("login", "logout", "--version", "--help", "completion"):
+            return {}
+        offset = 1 if args[:1] == ["resume"] else 2 if args[:2] == ["exec", "resume"] else None
+        native = args[offset] if offset is not None and len(args) > offset and re.fullmatch(UUID_PATTERN, args[offset]) else None
+        return {"backend": "codex", "nativeId": native, "headless": bool(args and args[0] in ("exec", "app-server"))}
     headless = False
     sid = None
     flags = ({"--session-id", "--resume", "-r"} if backend == "claude" else
@@ -3519,6 +3535,665 @@ def login_session_info(home):
     return {"session": session, "keychain": keychain}
 
 
+class CodexRPC:
+    """Responses never acquire the bridge lock: HTTP callers may hold it while calling."""
+    def __init__(self, adapter, binary, environment):
+        self.adapter, self.sequence = adapter, 0
+        self.lock = threading.Lock()
+        self.pending, self.updates = {}, queue.Queue()
+        self.closed = threading.Event()
+        self.process = subprocess.Popen([binary, "-c", 'approval_policy="untrusted"',
+            "-c", 'approvals_reviewer="user"', "-c", 'sandbox_mode="read-only"', "app-server", "--listen", "stdio://"],
+            cwd=str(adapter.bridge.state), env=environment, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+            bufsize=1, start_new_session=True)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.worker = threading.Thread(target=self.dispatch, daemon=True)
+        self.reader.start()
+        self.worker.start()
+
+    def write(self, frame):
+        with self.lock:
+            if self.closed.is_set():
+                raise codex_protocol_error()
+            self.process.stdin.write(encode(frame) + "\n")
+            self.process.stdin.flush()
+
+    def call(self, method, params, timeout=8):
+        with self.lock:
+            self.sequence += 1
+            rid = self.sequence
+            reply = self.pending[rid] = queue.Queue(1)
+        try:
+            self.write({"id": rid, "method": method, "params": params})
+            frame = reply.get(timeout=timeout)
+            if not isinstance(frame, dict) or "error" in frame or not isinstance(frame.get("result"), dict):
+                raise codex_protocol_error()
+            return frame["result"]
+        except (queue.Empty, OSError, ValueError):
+            self.invalidate()
+            raise codex_protocol_error() from None
+        finally:
+            with self.lock:
+                self.pending.pop(rid, None)
+
+    def invalidate(self):
+        self.closed.set()
+        with self.lock:
+            for reply in self.pending.values():
+                if reply.empty():
+                    reply.put_nowait(None)
+        self.updates.put(None)
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    self.process.terminate()
+                except OSError:
+                    pass
+
+    def read(self):
+        try:
+            while not self.closed.is_set():
+                line = self.process.stdout.readline(MAX_RECORD + 1)
+                if not line or len(line) > MAX_RECORD:
+                    break
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    break
+                if "method" in row:
+                    if not isinstance(row["method"], str) or not isinstance(row.get("params", {}), dict):
+                        break
+                    if "id" in row:
+                        # 098 never grants permissions, including during history/discovery.
+                        if type(row["id"]) not in (int, str):
+                            break
+                        method = row["method"]
+                        result = ({"decision": "decline"} if method in (
+                            "item/commandExecution/requestApproval", "item/fileChange/requestApproval") else
+                            {"permissions": {}, "scope": "turn"} if method == "item/permissions/requestApproval" else None)
+                        if result is None:
+                            self.write({"id": row["id"], "error": {"code": -32601, "message": "Unsupported request"}})
+                            self.updates.put(("unsupported", row["params"]))
+                            break
+                        self.write({"id": row["id"], "result": result})
+                        self.updates.put(("denied", row["params"]))
+                    else:
+                        self.updates.put((row["method"], row.get("params", {})))
+                else:
+                    if type(row.get("id")) not in (int, str) or ("result" in row) == ("error" in row):
+                        break
+                    with self.lock:
+                        reply = self.pending.get(row["id"])
+                        if reply is not None and reply.empty():
+                            reply.put_nowait(row)
+        except (OSError, ValueError, UnicodeError, TypeError):
+            pass
+        finally:
+            self.invalidate()
+            self.process.stdout.close()
+
+    def dispatch(self):
+        while True:
+            update = self.updates.get()
+            if update is None:
+                if not self.adapter.bridge.closed.is_set():
+                    self.adapter.failed()
+                return
+            try:
+                self.adapter.notification(*update)
+            except (ApiError, KeyError, ValueError, TypeError, AttributeError):
+                self.invalidate()
+
+    def close(self):
+        self.invalidate()
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=2)
+        self.process.stdin.close()
+        if threading.current_thread() is not self.reader:
+            self.reader.join(timeout=2)
+        if threading.current_thread() is not self.worker:
+            self.worker.join(timeout=2)
+
+
+class CodexAdapter:
+    def __init__(self, bridge):
+        self.bridge, self.rpc = bridge, None
+        self.setup_lock = threading.Lock()
+        self.loaded, self.leases, self.response_versions = set(), {}, {}
+        self.unsupported = False
+
+    def connect(self):
+        with self.setup_lock:
+            if self.unsupported:
+                raise codex_protocol_error()
+            if self.rpc is not None:
+                if self.rpc.closed.is_set():
+                    raise codex_protocol_error()
+                return self.rpc
+            profile = codex_profile(self.bridge.codex_binary, check_auth=False)
+            if not profile.get("installed"):
+                raise ApiError(503, "codex_missing", "Không tìm thấy Codex trên server.")
+            if profile.get("version") != CODEX_MIN_VERSION or not profile.get("binary"):
+                raise codex_protocol_error()
+            binary = profile["binary"]
+            environment = self.bridge.credentials.environment("codex")
+            try:
+                # A version string alone cannot prove compatibility. Only the surveyed schema is enabled.
+                with tempfile.TemporaryDirectory(prefix="codex-schema-", dir=str(self.bridge.state)) as directory:
+                    result = subprocess.run([binary, "app-server", "generate-json-schema", "--out", directory],
+                        env=environment, cwd=str(self.bridge.state), stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=8)
+                    schema = Path(directory) / "codex_app_server_protocol.v2.schemas.json"
+                    if result.returncode or hashlib.sha256(schema.read_bytes()).hexdigest() != CODEX_SCHEMA_SHA256:
+                        raise codex_protocol_error()
+                rpc = self.rpc = CodexRPC(self, binary, environment)
+                reply = rpc.call("initialize", {"clientInfo": {"name": "remote_cli", "version": VERSION},
+                    "capabilities": {"experimentalApi": False}})
+                if any(not isinstance(reply.get(key), str) or not reply[key] for key in
+                       ("userAgent", "codexHome", "platformFamily", "platformOs")):
+                    raise codex_protocol_error()
+                rpc.write({"method": "initialized", "params": {}})
+                return rpc
+            except (ApiError, OSError, ValueError, subprocess.TimeoutExpired):
+                self.unsupported = True
+                if self.rpc:
+                    self.rpc.invalidate()
+                raise codex_protocol_error() from None
+
+    def info(self, check_auth=True):
+        profile = codex_profile(self.bridge.codex_binary, check_auth)
+        if not profile.get("installed"):
+            return profile
+        try:
+            self.connect()
+            profile.update(setupOnly=False, compatibility=CODEX_PROTOCOL, controlReason=None,
+                capabilities=dict(CODEX_CAPABILITIES, **{key: True for key in
+                    ("sessions", "history", "prompt", "interrupt", "stream", "resume")},
+                    protocol=CODEX_PROTOCOL, permissionMode="deny"))
+        except ApiError:
+            profile.update(compatibility="unsupported_protocol", controlReason=codex_protocol_error().message)
+        return profile
+
+    def call(self, method, params):
+        try:
+            return self.connect().call(method, params)
+        except ApiError as error:
+            if error.code == "codex_protocol_unsupported":
+                self.unsupported = True
+                if self.rpc:
+                    self.rpc.invalidate()
+            raise
+
+    @contextmanager
+    def checked(self):
+        try:
+            yield
+        except (ApiError, KeyError, ValueError, TypeError, AttributeError) as error:
+            if isinstance(error, ApiError) and error.code != "codex_protocol_unsupported":
+                raise
+            self.unsupported = True
+            if self.rpc:
+                self.rpc.invalidate()
+            raise codex_protocol_error() from None
+
+    def pages(self, method, params, maximum=1000):
+        cursor, seen = None, set()
+        for _ in range(maximum):
+            page = self.call(method, dict(params, cursor=cursor))
+            rows, following = page.get("data"), page.get("nextCursor")
+            if not isinstance(rows, list) or (following is not None and not isinstance(following, str)):
+                raise codex_protocol_error()
+            yield rows
+            if following is None:
+                return
+            if following in seen or not rows:
+                raise codex_protocol_error()
+            seen.add(following)
+            cursor = following
+        raise codex_protocol_error()
+
+    def normalize(self, thread):
+        if (not isinstance(thread, dict) or not isinstance(thread.get("id"), str) or
+                not re.fullmatch(UUID_PATTERN, thread["id"]) or not isinstance(thread.get("cwd"), str) or
+                not os.path.isabs(thread["cwd"]) or any(type(thread.get(key)) is not int for key in ("createdAt", "updatedAt"))):
+            raise codex_protocol_error()
+        status = thread.get("status", {}).get("type")
+        if status not in ("notLoaded", "idle", "active", "systemError"):
+            raise codex_protocol_error()
+        if status == "active" and (not isinstance(thread["status"].get("activeFlags"), list) or
+                any(flag not in ("waitingOnApproval", "waitingOnUserInput") for flag in thread["status"]["activeFlags"])):
+            raise codex_protocol_error()
+        sid = "cdx:" + thread["id"]
+        stored = self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        value = json.loads(stored[0]) if stored else {}
+        value.update(id=sid, nativeId=thread["id"], backend="codex", directory=thread["cwd"],
+            title=thread.get("name") or value.get("title") or thread.get("preview") or "Codex",
+            createdAt=timestamp(thread["createdAt"]), createdAtTrusted=True, updatedAt=timestamp(thread["updatedAt"]),
+            status="active" if status == "active" else "error" if status == "systemError" else "idle")
+        value.setdefault("origin", "terminal")
+        value.setdefault("state", "idle")
+        value.update(liveOnTerminal=False, liveKind=None)
+        if status == "active" and sid not in self.loaded:
+            value.update(liveOnTerminal=True, liveKind="interactive", state="running")
+        runtime = self.bridge.runtimes.get(sid)
+        if runtime:
+            value.update(status=runtime.status, state="running" if runtime.status == "busy" else runtime.state)
+        return value
+
+    def turns(self, native):
+        return [turn for page in self.pages("thread/turns/list", {"threadId": native,
+            "limit": 100, "sortDirection": "desc", "itemsView": "full"}) for turn in page]
+
+    @staticmethod
+    def final_item(turn):
+        if not isinstance(turn.get("items"), list) or turn.get("itemsView", "full") != "full":
+            raise codex_protocol_error()
+        for item in turn["items"]:
+            if item.get("type") == "agentMessage" and item.get("phase") not in (None, "commentary", "final_answer"):
+                raise codex_protocol_error()
+        if turn.get("status") != "completed":
+            return None
+        if any(item.get("status") == "inProgress" for item in turn["items"]):
+            return None
+        return next((item for item in reversed(turn["items"]) if item.get("type") == "agentMessage"
+            and item.get("phase") != "commentary" and isinstance(item.get("text"), str) and item["text"].strip()), None)
+
+    def response_metadata(self, value):
+        native, version = value["nativeId"], value["updatedAt"]
+        cached_version, cached_at = self.response_versions.get(native, (None, 0))
+        if cached_version == version and (timestamp_seconds(version) < time.time() - 5 or time.monotonic() - cached_at < 2):
+            return
+        for page in self.pages("thread/turns/list", {"threadId": native, "limit": 20,
+                "sortDirection": "desc", "itemsView": "full"}):
+            for turn in page:
+                if turn.get("status") not in ("completed", "interrupted", "failed", "inProgress"):
+                    raise codex_protocol_error()
+                item = self.final_item(turn)
+                if item and type(turn.get("completedAt")) is int:
+                    merge_response(value, {"lastAssistantResponseId": item["id"],
+                        "lastAssistantResponseAt": timestamp(turn["completedAt"])})
+                    self.response_versions[native] = (version, time.monotonic())
+                    return
+        self.response_versions[native] = (version, time.monotonic())
+
+    def session(self, sid):
+        result = self.call("thread/read", {"threadId": sid[4:], "includeTurns": False})
+        value = self.normalize(result.get("thread"))
+        if value["id"] != sid:
+            raise codex_protocol_error()
+        self.response_metadata(value)
+        self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
+        self.bridge.db.commit()
+        return self.decorate(value)
+
+    def decorate(self, value, processes=None):
+        sid = value["id"]
+        # Process ownership is independent of turn activity, including an idle TUI.
+        live, _ = self.external(value["nativeId"], processes)
+        if live:
+            value.update(liveOnTerminal=True, liveKind="interactive", status="active", state="running")
+        return self.bridge.apply_flags(value)
+
+    def session_page(self, limit, before, directory, archived):
+        boundary, sent = None, set()
+        if before:
+            try:
+                position = json.loads(base64.urlsafe_b64decode(before).decode())
+                boundary = position["response"]
+                if (not isinstance(boundary, list) or len(boundary) != 2 or
+                        type(boundary[0]) not in (int, float) or not isinstance(boundary[1], str) or
+                        not isinstance(position["live"], list) or not all(isinstance(sid, str) for sid in position["live"])):
+                    raise ValueError()
+                sent = set(position["live"])
+            except (ValueError, UnicodeError, TypeError, KeyError):
+                raise ApiError(400, "invalid_cursor", "Con trỏ danh sách Codex không hợp lệ.") from None
+        params = {"limit": 200, "sortKey": "updated_at", "sortDirection": "desc", "archived": bool(archived),
+            "sourceKinds": ["cli", "vscode", "exec", "appServer"], **({"cwd": directory} if directory else {})}
+        rows = []
+        processes = process_snapshot()
+        for page in self.pages("thread/list", params):
+            for thread in page:
+                value = self.normalize(thread)
+                self.response_metadata(value)
+                self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
+                value = self.decorate(value, processes)
+                if value["id"] not in sent and (boundary is None or response_sort_key(value) > tuple(boundary)):
+                    rows.append(value)
+        self.bridge.db.commit()
+        rows.sort(key=response_sort_key)
+        page = rows[:limit]
+        extra = [value for value in rows[limit:] if value.get("status") in ("busy", "active") or
+                 value.get("state") in ("running", "waiting") or value.get("liveOnTerminal")] if not before else []
+        sent.update(value["id"] for value in extra)
+        more = any(value["id"] not in sent for value in rows[limit:])
+        cursor = base64.urlsafe_b64encode(encode({"response": response_sort_key(page[-1]),
+            "live": sorted(sent)}).encode()).decode() if more and page else None
+        return sorted(page + extra, key=response_sort_key), cursor
+
+    def external(self, native, processes=None):
+        processes = process_snapshot() if processes is None else processes
+        roots = [self.rpc.process.pid] if self.rpc else []
+        excluded = excluded_processes(processes, roots)
+        live = any(row.get("backend") == "codex" and pid not in excluded and
+            row.get("nativeId") in (None, native) for pid, row in processes.items())
+        return live, getattr(processes, "available", True)
+
+    def require_write(self, value):
+        live, available = self.external(value["nativeId"])
+        if not available:
+            raise ApiError(503, "process_probe_unavailable", "Chưa xác minh được tiến trình Codex.")
+        if live or value.get("liveOnTerminal") or value.get("liveKind"):
+            raise ApiError(409, "terminal_busy", "Phiên Codex đang do terminal điều khiển — chỉ xem. Hãy đóng phiên terminal để tiếp tục.")
+
+    def load(self, value):
+        self.require_write(value)
+        sid = value["id"]
+        if sid in self.loaded:
+            return
+        path = self.bridge.state / (sid.replace(":", "-") + ".lock")
+        lease = path.open("a")
+        os.chmod(path, 0o600)
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lease.close()
+            raise ApiError(409, "terminal_busy", "Phiên Codex đang được bridge khác điều khiển — chỉ xem.") from None
+        try:
+            reply = self.call("thread/resume", {"threadId": value["nativeId"], "excludeTurns": True,
+                "approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandbox": "read-only"})
+            self.verify_safe(reply, value["nativeId"])
+            self.require_write(self.normalize(reply["thread"]))
+            self.loaded.add(sid)
+            self.leases[sid] = lease
+        except BaseException:
+            lease.close()
+            raise
+
+    def verify_safe(self, reply, native=None):
+        value = self.normalize(reply.get("thread"))
+        policy = reply.get("sandbox", {})
+        if (reply.get("approvalPolicy") != "untrusted" or reply.get("approvalsReviewer") != "user" or policy.get("type") != "readOnly" or
+                policy.get("networkAccess") is not False or native and value["nativeId"] != native):
+            self.unsupported = True
+            raise codex_protocol_error()
+        return value
+
+    def create(self, body, create_key):
+        reply = self.call("thread/start", {"cwd": body["directory"], "approvalPolicy": "untrusted",
+            "approvalsReviewer": "user", "sandbox": "read-only", "ephemeral": False})
+        value = self.verify_safe(reply)
+        if value["directory"] != body["directory"]:
+            raise codex_protocol_error()
+        value.update(origin="app", title=body.get("title", "Codex"))
+        self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (value["id"], encode(value)))
+        if create_key:
+            self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, value["id"]))
+        self.bridge.db.commit()
+        self.bridge.bus.emit("session.created", value["id"], value, "codex")
+        self.release(value["id"])
+        return value
+
+    def release(self, sid):
+        result = self.call("thread/unsubscribe", {"threadId": sid[4:]})
+        if result.get("status") not in ("notLoaded", "notSubscribed", "unsubscribed"):
+            self.unsupported = True
+            raise codex_protocol_error()
+        self.loaded.discard(sid)
+        lease = self.leases.pop(sid, None)
+        if lease:
+            lease.close()
+
+    @staticmethod
+    def message(item, turn, created, completed=None):
+        kind, mid = item["type"], item["id"]
+        role = "user" if kind == "userMessage" else "assistant"
+        if kind == "userMessage":
+            parts = [{"id": mid + ":text", "type": "text", "text": "\n".join(
+                part["text"] for part in item["content"] if part.get("type") == "text")}]
+        elif kind == "agentMessage":
+            if not isinstance(item["text"], str) or item.get("phase") not in (None, "commentary", "final_answer"):
+                raise codex_protocol_error()
+            parts = [{"id": mid + ":text", "type": "text", "text": item["text"]}]
+        elif kind == "reasoning":
+            parts = [{"id": mid + ":text", "type": "reasoning", "text": "\n".join(item.get("summary", []) + item.get("content", []))}]
+        elif kind in ("commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch"):
+            status = item.get("status", "completed")
+            if status not in ("inProgress", "completed", "failed", "declined", "interrupted"):
+                raise codex_protocol_error()
+            parts = [{"id": mid + ":tool", "type": "tool", "tool": item.get("tool", kind),
+                "input": item.get("arguments", item.get("command", item.get("changes", item.get("query")))),
+                "output": item.get("aggregatedOutput", item.get("result")),
+                "status": "running" if status == "inProgress" else "completed" if status == "completed" else "error"}]
+        elif kind in ("hookPrompt", "plan", "functionCallOutput", "subAgentActivity",
+                      "imageView", "sleep", "imageGeneration", "enteredReviewMode", "exitedReviewMode", "contextCompaction"):
+            return None
+        else:
+            raise codex_protocol_error()
+        result = {"id": mid, "role": role, "createdAt": created, "parts": parts}
+        if completed:
+            result.update(completedAt=completed, interrupted=role != "user" and turn["status"] in ("failed", "interrupted"),
+                turnComplete=bool(CodexAdapter.final_item(turn) and CodexAdapter.final_item(turn)["id"] == mid),
+                finish="end_turn" if turn["status"] == "completed" else "interrupted")
+        return result
+
+    def messages(self, value, limit, before):
+        turns = {turn["id"]: turn for turn in self.turns(value["nativeId"])}
+        local_cutoff = None
+        if before:
+            cursor = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (value["id"], before)).fetchone()
+            cursor = json.loads(cursor[0]) if cursor else None
+            if cursor and cursor["role"] == "system":
+                local_cutoff = cursor["createdAt"]
+        result, found = [], before is None or local_cutoff is not None
+        for page in self.pages("thread/items/list", {"threadId": value["nativeId"], "limit": 100, "sortDirection": "desc"}):
+            for entry in page:
+                item, turn = entry["item"], turns[entry["turnId"]]
+                mid = item.get("clientId") or item["id"] if item.get("type") == "userMessage" else item["id"]
+                if not found:
+                    found = mid == before
+                    continue
+                created = timestamp(entry["startedAtMs"] / 1000) if type(entry.get("startedAtMs")) is int else timestamp(turn.get("startedAt") or timestamp_seconds(value["createdAt"]))
+                if local_cutoff and created >= local_cutoff:
+                    continue
+                completed = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else None
+                message = self.message(item, turn, created, completed)
+                if message:
+                    message["id"] = mid
+                    if mid != item["id"]:
+                        for part in message["parts"]:
+                            part["id"] = mid + ":text"
+                    result.append(message)
+                    if len(result) == limit:
+                        return self.overlay(value["id"], list(reversed(result)), limit, before)
+        return self.overlay(value["id"], list(reversed(result)), limit, before)
+
+    def overlay(self, sid, native, limit, before):
+        stored = [json.loads(row[0]) for row in self.bridge.db.execute(
+            "SELECT value FROM messages WHERE session=? ORDER BY rowid DESC LIMIT ?", (sid, limit * 2))]
+        cutoff = None
+        if before:
+            row = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (sid, before)).fetchone()
+            cutoff = json.loads(row[0])["createdAt"] if row else None
+            if cutoff is None:
+                # Native cursor timestamps are stable even when item timestamps are absent.
+                cutoff = native[-1]["createdAt"] if native else None
+        merged = {message["id"]: message for message in native}
+        for message in reversed(stored):
+            if native and message["id"] not in merged and message["role"] != "system" and message["createdAt"] < native[0]["createdAt"]:
+                continue
+            if message["id"] != before and (not before or cutoff and message["createdAt"] < cutoff):
+                # Persisted native completion takes precedence over a partial bridge overlay.
+                if message["id"] not in merged or not merged[message["id"]].get("completedAt"):
+                    merged[message["id"]] = message
+        return sorted(merged.values(), key=lambda message: message["createdAt"])[-limit:]
+
+    def notification(self, method, params):
+        with self.bridge.lock:
+            if self.bridge.closed.is_set():
+                return
+            native = params.get("threadId")
+            runtime = self.bridge.runtimes.get("cdx:" + native) if isinstance(native, str) else None
+            if method == "unsupported":
+                if runtime:
+                    runtime.consume("denied", params)
+                self.unsupported = True
+                raise codex_protocol_error()
+            if method != "denied" and (self.unsupported or self.rpc and self.rpc.closed.is_set()):
+                return
+            if runtime and runtime.status == "busy":
+                runtime.consume(method, params)
+
+    def failed(self):
+        with self.bridge.lock:
+            self.unsupported = True
+            if self.bridge.closed.is_set():
+                return
+            for runtime in self.bridge.runtimes.values():
+                if runtime.backend == "codex" and runtime.status == "busy":
+                    runtime.finish("failed")
+                    self.bridge.bus.emit("session.error", runtime.sid, {
+                        "code": "codex_protocol_unsupported", "message": codex_protocol_error().message}, "codex")
+
+    def interrupt(self, sid):
+        with self.bridge.lock:
+            value = self.session(sid)
+            self.require_write(value)
+            runtime = self.bridge.runtimes.get(sid)
+            if not runtime or runtime.status != "busy":
+                return {"ok": True}
+            runtime.stopping = True
+            self.call("turn/interrupt", {"threadId": value["nativeId"], "turnId": runtime.turn_id})
+        if not runtime.turn_done.wait(8):
+            raise ApiError(503, "interrupt_failed", "Chưa xác nhận được lượt Codex đã dừng.")
+        return {"ok": True}
+
+    def close(self):
+        with self.setup_lock:
+            if self.rpc:
+                self.rpc.close()
+        for lease in self.leases.values():
+            lease.close()
+
+
+class CodexTurn:
+    backend, process, reader, worker = "codex", None, None, None
+    successful_completion = False  # Completion/archive policy is outside 098.
+
+    def __init__(self, adapter, value):
+        self.adapter, self.bridge, self.sid = adapter, adapter.bridge, value["id"]
+        self.native = value["nativeId"]
+        self.status, self.state, self.stopping = "idle", "idle", False
+        self.last_used = time.monotonic()
+        self.turn_done = threading.Event()
+        self.turn_done.set()
+        self.items, self.turn_id = {}, None
+        self.started = now()
+
+    def emit(self, method, data):
+        self.bridge.bus.emit(method, self.sid, data, "codex")
+
+    def send(self, pid, text):
+        self.status, self.state, self.stopping = "busy", "running", False
+        self.turn_done.clear()
+        self.items, self.started = {}, now()
+        self.emit("session.status", {"status": "busy", "state": "running"})
+        result = self.adapter.call("turn/start", {"threadId": self.native, "clientUserMessageId": pid,
+            "input": [{"type": "text", "text": text, "text_elements": []}], "approvalPolicy": "untrusted",
+            "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly", "networkAccess": False}})
+        turn = result.get("turn", {})
+        if not isinstance(turn.get("id"), str) or turn.get("status") != "inProgress":
+            raise codex_protocol_error()
+        self.turn_id = turn["id"]
+        if type(turn.get("startedAt")) is int:
+            self.started = timestamp(turn["startedAt"])
+            row = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (self.sid, pid)).fetchone()
+            if row:
+                user = json.loads(row[0])
+                user["createdAt"] = self.started
+                self.bridge.store_message(self.sid, user)
+
+    def consume(self, method, params):
+        if method == "denied":
+            mid = "denied:" + str(params.get("itemId", uuid.uuid4()))
+            message = {"id": mid, "role": "system", "createdAt": now(), "parts": [{"id": mid + ":text",
+                "type": "text", "text": "Đã từ chối yêu cầu quyền Codex. Phiên chạy trong sandbox chỉ đọc; ứng dụng chưa hỗ trợ duyệt quyền."}]}
+            self.bridge.store_message(self.sid, message)
+            self.emit("message.created", message)
+            return
+        if method.startswith(("item/", "turn/")) and params.get("turnId", params.get("turn", {}).get("id")) != self.turn_id:
+            return
+        if method in ("item/started", "item/completed"):
+            item = params["item"]
+            if item["type"] == "userMessage":
+                return
+            message = self.adapter.message(item, {"status": "inProgress", "items": []}, self.started)
+            if message:
+                fresh = item["id"] not in self.items
+                self.items[item["id"]] = (item, message)
+                if fresh:
+                    self.emit("message.created", dict(message, parts=[]))
+                for part in message["parts"]:
+                    self.emit("part.updated", {"messageId": message["id"], "part": part})
+                self.bridge.store_message(self.sid, message)
+        elif method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/commandExecution/outputDelta"):
+            item_id, delta = params["itemId"], params["delta"]
+            if not isinstance(delta, str):
+                raise codex_protocol_error()
+            owner = self.items.get(item_id)
+            if owner:
+                item, message = owner
+                part = message["parts"][0]
+                if part["type"] == "tool":
+                    part["output"] = (part.get("output") or "") + delta
+                    self.emit("part.updated", {"messageId": item_id, "part": part})
+                else:
+                    part["text"] += delta
+                    self.emit("part.delta", {"messageId": item_id, "partId": part["id"], "type": part["type"], "delta": delta})
+                self.bridge.store_message(self.sid, message)
+        elif method == "turn/completed":
+            turn = params["turn"]
+            if turn["status"] not in ("completed", "interrupted", "failed"):
+                raise codex_protocol_error()
+            self.finish(turn["status"], turn)
+
+    def finish(self, status, turn=None):
+        turn = turn or {"status": status, "items": [item for item, _ in self.items.values()]}
+        turn = dict(turn, items=[item for item, _ in self.items.values()])
+        at = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else now()
+        final = self.adapter.final_item(turn)
+        for item, message in self.items.values():
+            message.update(completedAt=at, interrupted=status != "completed",
+                turnComplete=bool(final and final["id"] == item["id"]),
+                finish="end_turn" if status == "completed" else "interrupted")
+            self.bridge.store_message(self.sid, message)
+            for part in message["parts"]:
+                self.emit("part.updated", {"messageId": message["id"], "part": part})
+            self.emit("message.completed", dict({key: message[key] for key in
+                ("completedAt", "interrupted", "turnComplete", "finish")}, messageId=message["id"]))
+        self.status, self.state = "error" if status == "failed" else "idle", "finished" if final else "stopped"
+        self.bridge.save_turn_state(self.sid, self.state, self.status)
+        protocol_failed = False
+        if self.adapter.rpc and not self.adapter.rpc.closed.is_set() and not self.adapter.unsupported:
+            try:
+                self.adapter.release(self.sid)
+            except ApiError:
+                protocol_failed = True
+        self.turn_done.set()
+        self.stopping = False
+        self.last_used = time.monotonic()
+        self.emit("session.status", {"status": self.status, "state": self.state})
+        if protocol_failed:
+            self.emit("session.error", {"code": "codex_protocol_unsupported", "message": codex_protocol_error().message})
+
+    def stop(self):
+        self.stopping = True
+
+
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -3644,6 +4319,7 @@ class Bridge:
             self.helper_ids = {row[0] for row in self.db.execute("SELECT native FROM handoff_helpers")}
         self.agy = AntigravityAdapter(self, agy_binary, agy_env)
         self.runtimes = {}
+        self.codex = CodexAdapter(self)
         self.logging_out = set()
         self.completion_watch = {}
         self.completion_closures = {}
@@ -4444,7 +5120,8 @@ class Bridge:
     def view_session(self, sid, strict=True):
         sid = self.session_id(sid)
         if not (re.fullmatch(r"(?:[0-9a-f]{16}:)?" + UUID_PATTERN, sid) or
-                re.fullmatch(r"agy:(?:bridge:)?[\w-]{1,128}", sid)):
+                re.fullmatch(r"agy:(?:bridge:)?[\w-]{1,128}", sid) or
+                re.fullmatch(r"cdx:" + UUID_PATTERN, sid)):
             if not strict:
                 return {"ok": False}
             raise ApiError(400, "invalid_session", "ID phiên không hợp lệ.")
@@ -4979,7 +5656,7 @@ class Bridge:
         # Opt-in keeps old apps' discovery unchanged and avoids probing an unused CLI.
         if include_codex:
             self.codex_probes.start(check_auth, self.codex_binary,
-                lambda: codex_profile(self.codex_binary, check_auth), refresh=True)
+                lambda: self.codex.info(check_auth), refresh=True)
         accounts = self.claude_account_info(check_auth, refresh, deadline)
         discovery = self.account_probes.read("profile", profile_signature, deadline)
         agy_discovery = self.backend_probes.read("profile", None, deadline)
@@ -5388,12 +6065,16 @@ class Bridge:
                 pass
 
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False, order=None):
-        if backend not in (None, "claude", "antigravity", "opencode"):
+        if backend not in (None, "claude", "antigravity", "opencode", "codex"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         if not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–1000.")
         if order not in (None, "assistant_response"):
             raise ApiError(400, "invalid_order", "Thứ tự danh sách không được hỗ trợ.")
+        if backend == "codex":
+            with self.lock, self.codex.checked():
+                self.check_open()
+                return self.codex.session_page(limit, before, directory, archived)
         response_order = order == "assistant_response"
         cursors = {}
         if before:
@@ -5462,6 +6143,8 @@ class Bridge:
                         sessions[sid] = value
             for sid, value in self.db.execute("SELECT id,value FROM sessions"):
                 stored = json.loads(value)
+                if stored["backend"] == "codex":
+                    continue  # Codex has its own opt-in, paginated native discovery.
                 if backend is not None and stored["backend"] != backend:
                     continue
                 if stored["backend"] == "claude":
@@ -5565,6 +6248,9 @@ class Bridge:
 
     def _session(self, sid, check_recovery=True):
         self.check_open()
+        if sid.startswith("cdx:"):
+            with self.codex.checked():
+                return self.codex.session(sid)
         if sid.split(":")[-1] in self.helper_ids:
             raise ApiError(404, "session_not_found", "Không tìm thấy session.")
         if sid.startswith("ses_"):
@@ -6039,7 +6725,7 @@ class Bridge:
 
     def _create(self, body, create_key=None):
         backend = body.get("backend")
-        if backend not in ("claude", "antigravity"):
+        if backend not in ("claude", "antigravity", "codex"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         directory = body.get("directory")
         if not isinstance(directory, str) or not os.path.isabs(directory) or not os.path.isdir(directory):
@@ -6047,6 +6733,12 @@ class Bridge:
         for key in ("model", "title"):
             if key in body and (not isinstance(body[key], str) or not body[key].strip()):
                 raise ApiError(400, "invalid_request", "Model hoặc tiêu đề không hợp lệ.")
+        if backend == "codex":
+            if any(key in body for key in ("model", "permissions", "account")):
+                raise ApiError(400, "unsupported_capability", "Codex chưa hỗ trợ tuỳ chọn này.")
+            with self.lock, self.codex.checked():
+                self.check_open()
+                return self.codex.create(body, create_key)
         session = {"id": ("agy:bridge:" if backend == "antigravity" else "") + str(uuid.uuid4()),
                    "backend": backend, "directory": directory,
                    "title": body.get("title", "Claude Code" if backend == "claude" else "Antigravity"), "createdAt": now(),
@@ -6141,6 +6833,9 @@ class Bridge:
         sid = self.session_id(sid)
         with self.lock:
             session = self.session(sid)
+            if session["backend"] == "codex":
+                with self.codex.checked():
+                    return self.codex.messages(session, limit, before)
             if session["backend"] == "antigravity":
                 return self.agy.messages(session, limit, before)
             files = self.file_accounts[self.account_for(session)]
@@ -6270,6 +6965,9 @@ class Bridge:
         # The caller holds the bridge lock and owns all image snapshots until
         # stdin has flushed; images never enter a runtime, worker, SSE or SQLite.
         sid, backend = session["id"], session["backend"]
+        if backend == "codex":
+            with self.codex.checked():
+                return self.codex_prompt(session, pid, text, model, images)
         if backend == "claude" and self.account_for(session) in self.logging_out:
             raise ApiError(409, "account_busy", "Tài khoản đang đăng xuất. Hãy chờ rồi thử lại.")
         if backend == "claude" and self.accounts[self.account_for(session)]["hidden"]:
@@ -6394,8 +7092,48 @@ class Bridge:
         return {"id": pid, "accepted": True, "duplicate": False,
                 "recovered": session.get("recoveryPromptId") == pid}
 
+    def codex_prompt(self, session, pid, text, model, images):
+        if model or images:
+            raise ApiError(400, "unsupported_capability", "Codex chưa hỗ trợ model hoặc ảnh đính kèm.")
+        sid = session["id"]
+        digest = hashlib.sha256(encode([text, model]).encode()).hexdigest()
+        prior = self.db.execute("SELECT digest FROM prompts WHERE session=? AND id=?", (sid, pid)).fetchone()
+        if prior:
+            if prior[0] != digest:
+                raise ApiError(409, "id_conflict", "ID đã được dùng cho nội dung khác.")
+            return {"id": pid, "accepted": True, "duplicate": True}
+        runtime = self.runtimes.get(sid)
+        if runtime and (runtime.status == "busy" or runtime.stopping):
+            raise ApiError(409, "session_busy", "Phiên Codex đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
+        self.codex.load(session)
+        self.codex.require_write(self.codex.session(sid))
+        runtime = CodexTurn(self.codex, session)
+        self.runtimes[sid] = runtime
+        self.db.execute("INSERT INTO prompts VALUES (?,?,?,?)", (sid, pid, digest, pid))
+        user = {"id": pid, "role": "user", "createdAt": now(), "parts": [
+            {"id": pid + ":text", "type": "text", "text": text}]}
+        self.store_message(sid, user)
+        session.update(origin="app", state="idle", status="idle", title=text[:120] if session["title"] == "Codex" else session["title"])
+        self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
+        self.db.commit()
+        self.bus.emit("message.created", sid, user, "codex")
+        self.bus.emit("session.updated", sid, session, "codex")
+        try:
+            runtime.send(pid, text)
+        except ApiError:
+            self.codex.unsupported = True
+            if self.codex.rpc:
+                self.codex.rpc.invalidate()
+            runtime.finish("failed")
+            self.bus.emit("session.error", sid, {"code": "codex_protocol_unsupported",
+                "message": codex_protocol_error().message}, "codex")
+        return {"id": pid, "accepted": True, "duplicate": False}
+
     def interrupt(self, sid):
         sid = self.session_id(sid)
+        if sid.startswith("cdx:"):
+            with self.codex.checked():
+                return self.codex.interrupt(sid)
         with self.lock:
             session = self.session(sid)
             runtime = self.runtimes.get(sid)
@@ -6540,6 +7278,8 @@ class Bridge:
             expired, completed = [], []
             with self.lock:
                 for sid, runtime in list(self.runtimes.items()):
+                    if runtime.backend == "codex":
+                        continue
                     idle = min(self.idle_seconds, self.auto_archive_minutes * 60) if self.auto_archive_minutes else self.idle_seconds
                     done = getattr(runtime, "turn_done", None)
                     if (getattr(runtime, "successful_completion", False) is True and
@@ -6590,6 +7330,7 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
+        self.codex.close()
         self.account_probes.close()
         self.backend_probes.close()
         self.codex_probes.close()

@@ -226,7 +226,7 @@ void main() {
       );
       expect(
         tester.widget<CupertinoButton>(_cli(AgentBackendId.codex)).onPressed,
-        isNull,
+        isNotNull,
       );
       expect(
         find.descendant(
@@ -378,7 +378,7 @@ void main() {
         'online': const ServerConnection(status: ConnectionStatus.ready),
       })..chooseOnConnect = true;
       await _show(tester, manager, LoginSsh(), offline: true);
-      expect(find.text('Cần kết nối server'), findsNWidgets(3));
+      expect(find.text('Cần kết nối server'), findsNWidgets(4));
       expect(tester.widget<CupertinoButton>(_create).onPressed, isNull);
       await tester.tap(_cli(AgentBackendId.claude));
       await tester.pumpAndSettle();

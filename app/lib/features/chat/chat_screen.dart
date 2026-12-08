@@ -605,7 +605,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     AgentTimeline transcript,
   ) => switch (item) {
     UserTimelineItem(:final message) =>
-      isHandoffMessage(message)
+      widget.lane.backend == AgentBackendId.codex &&
+              message.info.role == 'system'
+          ? Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Text(message.text, style: IosTypography.caption),
+            )
+          : isHandoffMessage(message)
           ? HandoffContextCard(text: message.text)
           : MessageView(
               message: message,
@@ -889,7 +895,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     vertical: 8,
                   ),
                   child: Text(
-                    widget.lane.backend != AgentBackendId.claude
+                    state.externalReadOnly
+                        ? 'Phiên Codex đang mở ở terminal — chỉ xem. Hãy đóng phiên terminal để tiếp tục.'
+                        : widget.lane.backend != AgentBackendId.claude
                         ? 'Phiên đang mở ở terminal.'
                         : state.terminalBusy
                         ? terminalBusyMessage
@@ -1434,6 +1442,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     controller: _text,
                                     enabled:
                                         capabilities.prompt &&
+                                        !state.externalReadOnly &&
                                         !transferring &&
                                         outgoing == null,
                                     minLines: 1,
@@ -1510,7 +1519,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   ChatComposerButton(
                                     key: const ValueKey('chat-stop'),
                                     onPressed:
-                                        !state.connected || state.stopping
+                                        !state.connected ||
+                                            state.stopping ||
+                                            state.externalReadOnly
                                         ? null
                                         : () => unawaited(
                                             _perform(_controller.stop),
@@ -1524,6 +1535,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     key: const ValueKey('chat-send'),
                                     onPressed:
                                         capabilities.prompt &&
+                                            !state.externalReadOnly &&
                                             !state.busy &&
                                             !transferring &&
                                             outgoing == null &&

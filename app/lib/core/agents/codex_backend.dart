@@ -6,7 +6,7 @@ import 'installable_backend.dart';
 
 const minSupportedCodex = '0.161.0';
 const codexSetupOnly =
-    'Hiện hỗ trợ cài đặt và đăng nhập; chưa hỗ trợ phiên Codex.';
+    'Phiên Codex dùng sandbox chỉ đọc; yêu cầu quyền sẽ bị từ chối.';
 const codexDeviceLoginUrl = 'https://auth.openai.com/codex/device';
 
 AgentLoginStatus parseCodexLoginStatus(ExecResult result) {
