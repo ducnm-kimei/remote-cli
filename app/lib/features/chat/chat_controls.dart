@@ -77,7 +77,8 @@ class ChatContextControl extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final limit = decision.contextLimit > 0 ? decision.contextLimit : budget;
+    final knownWindow = decision.contextLimit > 0;
+    final limit = knownWindow ? decision.contextLimit : budget;
     final fraction = limit > 0
         ? (decision.contextTokens / limit).clamp(0.0, 1.0)
         : 0.0;
@@ -91,21 +92,32 @@ class ChatContextControl extends StatelessWidget {
     );
     return Semantics(
       label:
-          'Context ${tokenLabel(decision.contextTokens)}${limit > 0 ? ' trên ${tokenLabel(limit)}, ${(fraction * 100).round()} phần trăm' : ''}',
+          'Context ${tokenLabel(decision.contextTokens)}${knownWindow
+              ? ' trên ${tokenLabel(limit)}, ${(fraction * 100).round()} phần trăm'
+              : budget > 0
+              ? ', ngân sách ${tokenLabel(budget)}'
+              : ', chưa rõ cửa sổ model'}',
       child: ChatControl(
         key: const ValueKey('context-meter'),
         label: tokenLabel(decision.contextTokens),
-        tooltip: 'Context của lane',
+        tooltip: knownWindow
+            ? 'Context của lane'
+            : 'Context ${tokenLabel(decision.contextTokens)}${budget > 0 ? ' / ngân sách ${tokenLabel(budget)}' : ' · chưa rõ cửa sổ model'}',
         onPressed: onTap,
         child: SizedBox(
           width: 22,
           height: 4,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(2),
-            child: LinearProgressIndicator(
-              value: fraction,
-              color: color,
-              backgroundColor: IosColors.resolve(IosColors.separator, context),
+            child: ExcludeSemantics(
+              child: LinearProgressIndicator(
+                value: fraction,
+                color: color,
+                backgroundColor: IosColors.resolve(
+                  IosColors.separator,
+                  context,
+                ),
+              ),
             ),
           ),
         ),

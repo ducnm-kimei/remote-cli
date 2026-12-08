@@ -16,6 +16,9 @@ import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/chat/agent_timeline.dart';
+import 'package:remote_cli/features/handoff/handoff_controller.dart';
+import 'package:remote_cli/features/handoff/handoff_policy.dart';
+import 'package:remote_cli/features/handoff/handoff_repository.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/settings/settings_controller.dart';
@@ -109,6 +112,81 @@ void main() {
     chat.close();
     container.dispose();
     await fake.close();
+  });
+
+  test('Claude history uses measured input and cache for budget warnings with no guessed model window', () async {
+    expect(chat.read().lastAssistant?.tokens, isEmpty); // Legacy bridge.
+    fake.history.last['tokens'] = {
+      'input': 2,
+      'output': 8,
+      'reasoning': 0,
+      'cache': {'read': 2014, 'write': 222},
+    };
+    await container.read(chatControllerProvider(key).notifier).reload();
+    expect(chat.read().lastAssistant?.contextTokens, 2238);
+    await container.read(handoffRepositoryProvider.future);
+    await container
+        .read(handoffRepositoryProvider.notifier)
+        .settings(const HandoffSettings(budget: 2000));
+    final decision = await container
+        .read(handoffControllerProvider('server').notifier)
+        .inspect(id);
+    expect(decision.contextTokens, 2238);
+    expect(decision.contextLimit, 0);
+    expect(decision.trigger, HandoffTrigger.budget);
+    expect(decision.warning, isTrue);
+    expect(fake.requests.any((path) => path.contains('/provider')), isFalse);
+  });
+
+  test('SSE usage snapshots replace counters, survive completion and trigger a Claude idle warning', () async {
+    final now = DateTime.now().toUtc().toIso8601String();
+    final message = <String, dynamic>{
+      'id': 'usage-answer',
+      'role': 'assistant',
+      'createdAt': now,
+      'parts': [
+        {'id': 'usage-text', 'type': 'text', 'text': 'Done'},
+      ],
+    };
+    final tokens = <String, dynamic>{
+      'input': 2,
+      'output': 99,
+      'reasoning': 83,
+      'cache': {'read': 150000, 'write': 687},
+    };
+    await fake.emit('session.status', {'status': 'busy'});
+    await fake.emit('message.created', message);
+    for (var i = 0; i < 2; i++) {
+      await fake.emit('message.updated', {
+        'messageId': message['id'],
+        'tokens': tokens,
+      });
+    }
+    await until(() => chat.read().lastAssistant?.contextTokens == 150689);
+    final answer = chat.read().lastAssistant!;
+    expect(answer.totalTokens, 150871);
+    expect(
+      chat.read().messages.where((m) => m.info.id == message['id']),
+      hasLength(1),
+    );
+    fake.history.add({...message, 'tokens': tokens});
+    await fake.emit('message.completed', {
+      'messageId': message['id'],
+      'completedAt': now,
+      'turnComplete': true,
+      'interrupted': false,
+      'tokens': tokens,
+    });
+    await fake.emit('session.status', {'status': 'idle'});
+    await until(
+      () =>
+          container
+              .read(handoffControllerProvider('server'))[id]
+              ?.decision
+              .trigger ==
+          HandoffTrigger.budget,
+    );
+    expect(chat.read().lastAssistant?.tokens, tokens);
   });
 
   test('HTTP/SSE merges colliding IDs, loads fixture, outbox sends model and streams completion', () async {

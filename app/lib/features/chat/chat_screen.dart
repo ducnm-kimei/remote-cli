@@ -138,7 +138,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       });
     }
     scheduleMicrotask(() {
-      if (mounted && widget.lane.backend == AgentBackendId.opencode) {
+      if (mounted) {
         unawaited(
           ref
               .read(handoffControllerProvider(widget.serverId).notifier)
@@ -731,11 +731,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final transferring =
         (handoff?.transferring ?? false) || incoming?.accepted == false;
     final decision =
-        handoff?.decision ??
+        (widget.lane.backend == AgentBackendId.opencode
+            ? handoff?.decision
+            : null) ??
         const HandoffPolicy().evaluate(
-          contextTokens: state.lastAssistant?.contextTokens ?? 0,
+          contextTokens: lastUsage(state.messages)?.contextTokens ?? 0,
           turns: 0,
           busy: state.busy,
+          settings: handoffData?.settings ?? const HandoffSettings(),
         );
     void openLane(String id) => context.go(
       '/servers/${Uri.encodeComponent(widget.serverId)}/lanes/${Uri.encodeComponent(id)}',
@@ -805,7 +808,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              '${current!.reason} Sẽ tóm tắt khi gửi tin tiếp theo.',
+              '${current!.reason} ${widget.lane.backend == AgentBackendId.opencode ? 'Sẽ tóm tắt khi gửi tin tiếp theo.' : 'Chọn chuyển tài khoản/CLI để bàn giao.'}',
             ),
           ),
         );
@@ -945,7 +948,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ),
                       ),
                     if (capabilities.handoff &&
-                        widget.lane.backend == AgentBackendId.opencode)
+                        (widget.lane.backend == AgentBackendId.opencode ||
+                            lastUsage(state.messages) != null))
                       Flexible(
                         flex: 2,
                         child: ChatContextControl(
@@ -957,7 +961,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               title: const Text('Context của lane'),
                               content: Text(
                                 '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
-                                'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo. Không ngắt agent đang chạy.',
+                                '${widget.lane.backend == AgentBackendId.opencode ? 'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo.' : 'Chọn tài khoản/CLI đích để bàn giao khi phiên rảnh.'} Không ngắt agent đang chạy.',
                               ),
                               actions: [
                                 CupertinoDialogAction(
@@ -973,6 +977,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       ? null
                                       : () {
                                           Navigator.pop(dialogContext);
+                                          if (widget.lane.backend !=
+                                              AgentBackendId.opencode) {
+                                            unawaited(
+                                              showAccountHandoff(context, _key),
+                                            );
+                                            return;
+                                          }
                                           unawaited(
                                             _perform(() async {
                                               await ref
@@ -990,8 +1001,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             }),
                                           );
                                         },
-                                  child: const Text(
-                                    'Tóm tắt & chuyển lane ngay',
+                                  child: Text(
+                                    widget.lane.backend ==
+                                            AgentBackendId.opencode
+                                        ? 'Tóm tắt & chuyển lane ngay'
+                                        : 'Chuyển tài khoản/CLI…',
                                   ),
                                 ),
                               ],

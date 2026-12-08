@@ -197,6 +197,7 @@ class MessageInfo {
     return [
       tokens['input'],
       tokens['output'],
+      tokens['reasoning'],
       cache['read'],
       cache['write'],
     ].whereType<num>().fold(0, (sum, value) => sum + value.toInt());

@@ -936,9 +936,7 @@ class LanesController extends Notifier<LaneState> {
     _transitions.add(
       LaneTransition(event: event, before: before, after: state),
     );
-    if (backendForSession(event.sessionID ?? '') == AgentBackendId.opencode) {
-      ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
-    }
+    ref.read(handoffControllerProvider(serverId).notifier).onEvent(event);
   }
 
   Future<void> _resolveLiveProjectDirectory(String directory) async {

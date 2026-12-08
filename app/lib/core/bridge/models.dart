@@ -305,6 +305,9 @@ class BridgeMessage {
       turnComplete = json['turnComplete'] == true,
       interrupted = json['interrupted'] == true,
       finish = json['finish'] as String?,
+      tokens = json['tokens'] is Map<String, dynamic>
+          ? Map.unmodifiable(bridgeObject(json['tokens']))
+          : const {},
       parts = bridgeList(json['parts'], BridgePart.fromJson);
 
   final String id;
@@ -315,6 +318,7 @@ class BridgeMessage {
   final bool turnComplete;
   final bool interrupted;
   final String? finish;
+  final Map<String, dynamic> tokens;
   final List<BridgePart> parts;
 }
 

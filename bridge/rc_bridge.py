@@ -1550,6 +1550,46 @@ def message_id(row):
     return str((message.get("id") if isinstance(message, dict) else None) or row.get("uuid") or "")
 
 
+def claude_tokens(usage, previous=None):
+    """Absolute per-API-message counters, not block/turn totals or estimates.
+
+    Claude includes thinking in output_tokens; OpenCode keeps it separately.
+    Partial snapshots may omit fields or repeat an earlier output count.
+    """
+    if not isinstance(usage, dict):
+        return previous
+    details = usage.get("output_tokens_details")
+    details = details if isinstance(details, dict) else {}
+    values = {key: value for key, value in usage.items() if type(value) is int and value >= 0}
+    thinking = details.get("thinking_tokens")
+    if not any(key in values for key in ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                                        "cache_creation_input_tokens")):
+        return previous
+    prior = previous or {}
+    cache = prior.get("cache", {})
+    output = max(values.get("output_tokens", 0), prior.get("output", 0) + prior.get("reasoning", 0))
+    reasoning = max(thinking if type(thinking) is int and thinking >= 0 else 0, prior.get("reasoning", 0))
+    reasoning = min(reasoning, output)
+    return {"input": values.get("input_tokens", prior.get("input", 0)),
+            "output": output - reasoning, "reasoning": reasoning,
+            "cache": {"read": values.get("cache_read_input_tokens", cache.get("read", 0)),
+                      "write": values.get("cache_creation_input_tokens", cache.get("write", 0))}}
+
+
+def claude_message_usage(row):
+    """Return only measured request usage; result/modelUsage aggregates overlap."""
+    if row.get("isSidechain") or row.get("parent_tool_use_id") or row.get("isMeta"):
+        return None, None
+    event = row.get("event", {}) if row.get("type") == "stream_event" else {}
+    message = event.get("message", {}) if event.get("type") == "message_start" else row.get("message", {})
+    if row.get("type") == "assistant" or event.get("type") == "message_start":
+        if isinstance(message, dict):
+            return message.get("id") or message_id(row), message.get("usage")
+    elif event.get("type") == "message_delta":
+        return row.get("api_message_id"), event.get("usage")
+    return None, None
+
+
 def normal_message(row, outputs=None):
     role = row.get("type")
     if role not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta"):
@@ -1585,6 +1625,9 @@ def normal_message(row, outputs=None):
     message = row.get("message", {})
     reason = message.get("stop_reason") if isinstance(message, dict) else None
     if role == "assistant":
+        tokens = claude_tokens(message.get("usage")) if isinstance(message, dict) else None
+        if tokens is not None:
+            result["tokens"] = tokens
         result.update(finish=reason, interrupted=bool(row.get("interrupted") or row.get("error") or
                       row.get("is_error") or row.get("isApiErrorMessage")))
         if reason in ("end_turn", "stop_sequence") and not result["interrupted"] and timestamp_seconds(row.get("timestamp")):
@@ -2597,10 +2640,16 @@ class ClaudeFiles:
 
     def messages(self, path, limit, before=None):
         outputs, result, seen = {}, [], set()
+        usage = {}
         evidence = []
         waiting = before is not None
         for row in json_rows(path, reverse=True, max_record=MAX_IMAGE_RECORD):
             evidence.append(row)
+            usage_id, counters = claude_message_usage(row)
+            if usage_id and counters is not None:
+                # Read backwards: retain the fullest output snapshot, never sum
+                # repeated assistant blocks from the same API message.
+                usage[usage_id] = claude_tokens(counters, usage.get(usage_id))
             for part in content_of(row):
                 if part.get("type") == "tool_result":
                     outputs[part.get("tool_use_id")] = part
@@ -2629,6 +2678,8 @@ class ClaudeFiles:
         metadata.finish()
         for message in result:
             if message["role"] == "assistant":
+                if usage.get(message["id"]) is not None:
+                    message["tokens"] = usage[message["id"]]
                 message.pop("completedAt", None)
                 message["turnComplete"] = False
                 if message["id"] in metadata.responses and final_visible_text(message):
@@ -6106,6 +6157,12 @@ class Bridge:
                     cutoff = json.loads(cursor[0])["createdAt"] if cursor else None
             for row in stored:
                 if row["id"] != before and (not before or (cutoff and row["createdAt"] < cutoff)):
+                    native_tokens = merged.get(row["id"], {}).get("tokens")
+                    saved_tokens = row.get("tokens")
+                    if native_tokens and (not saved_tokens or
+                            native_tokens["output"] + native_tokens["reasoning"] >
+                            saved_tokens.get("output", 0) + saved_tokens.get("reasoning", 0)):
+                        row["tokens"] = native_tokens
                     merged[row["id"]] = row
             return sorted(merged.values(), key=lambda item: item["createdAt"])[-limit:]
 
@@ -6626,7 +6683,15 @@ class ClaudeProcess:
                 self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
             self.emit("message.completed", {"messageId": message["id"], "interrupted": interrupted,
                       "completedAt": message["completedAt"], "turnComplete": message["turnComplete"],
-                      "finish": message.get("finish")})
+                      "finish": message.get("finish"),
+                      **({"tokens": message["tokens"]} if "tokens" in message else {})})
+
+    def update_usage(self, message, usage):
+        tokens = claude_tokens(usage, message.get("tokens"))
+        if tokens is not None and tokens != message.get("tokens"):
+            message["tokens"] = tokens
+            self.bridge.store_message(self.sid, message)
+            self.emit("message.updated", {"messageId": message["id"], "tokens": tokens})
 
     def consume(self, row):
         kind = row.get("type")
@@ -6663,8 +6728,12 @@ class ClaudeProcess:
             etype = event.get("type")
             index = event.get("index", 0)
             if etype == "message_start":
-                self._message(event.get("message", {}).get("id") or str(uuid.uuid4()))
+                message = self._message(event.get("message", {}).get("id") or str(uuid.uuid4()))
+                self.update_usage(message, event.get("message", {}).get("usage"))
                 self.blocks = {}
+            elif etype == "message_delta" and self.current:
+                if row.get("api_message_id", self.current["id"]) == self.current["id"]:
+                    self.update_usage(self.current, event.get("usage"))
             elif etype == "content_block_start":
                 message = self._message(self.current["id"] if self.current else str(uuid.uuid4()))
                 block = event.get("content_block", {})
@@ -6706,6 +6775,7 @@ class ClaudeProcess:
             normalized = normal_message(row)
             if normalized:
                 message = self._message(normalized["id"])
+                self.update_usage(message, row.get("message", {}).get("usage"))
                 for part in normalized["parts"]:
                     # Actual Claude emits one assistant record per block, resetting
                     # its local content index. Preserve the stream's block IDs.
