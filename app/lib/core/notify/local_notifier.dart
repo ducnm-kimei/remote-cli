@@ -68,13 +68,17 @@ Future<void> showActionFailure(
   ),
 );
 
+enum NotificationPermissionState { unknown, granted, denied }
+
 abstract interface class NotificationGateway {
   bool get supported;
   Future<NotificationPayload?> initialize({
     required void Function(NotificationPayload) onOpen,
     required void Function(PendingNotificationAction) onAction,
   });
+  Future<NotificationPermissionState> checkPermissionState();
   Future<bool> requestPermission();
+  Future<void> openNotificationSettings();
   Future<void> show(NotificationIntent intent);
   Future<void> cancelAction(PendingNotificationAction action);
   Future<void> actionFailed(PendingNotificationAction action);
