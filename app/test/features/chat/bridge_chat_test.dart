@@ -165,9 +165,13 @@ void main() {
       'type': 'text',
       'delta': 'pong',
     }, eventId: 'one-delta');
+    final completedAt = DateTime.now().toUtc();
     await fake.emit('message.completed', {
       'messageId': 'answer',
       'interrupted': false,
+      'completedAt': completedAt.toIso8601String(),
+      'turnComplete': true,
+      'finish': 'end_turn',
     });
     await until(
       () => chat.read().messages.any(
@@ -180,6 +184,18 @@ void main() {
     );
     expect(answer.text, 'pong');
     expect(answer.parts.first.type, 'reasoning');
+    expect(
+      answer.info.completedAt?.millisecondsSinceEpoch,
+      completedAt.millisecondsSinceEpoch,
+    );
+    expect(
+      container
+          .read(lanesControllerProvider('server'))
+          .lanes[id]!
+          .lastAssistantResponse
+          ?.id,
+      'answer',
+    );
     await fake.emit('session.status', {'status': 'idle'});
     await until(() => !chat.read().busy);
   });

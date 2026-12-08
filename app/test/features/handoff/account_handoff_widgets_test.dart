@@ -2,8 +2,12 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:remote_cli/core/agents/agent_backend.dart'
+    show AgentAvailability, AgentBackendState;
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/bridge/models.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
@@ -13,12 +17,15 @@ import 'package:remote_cli/features/handoff/account_handoff_models.dart';
 import 'package:remote_cli/features/handoff/account_handoff_widgets.dart';
 import 'package:remote_cli/features/handoff/handoff_transcript.dart';
 import 'package:remote_cli/features/handoff/handoff_widgets.dart';
+import 'package:remote_cli/features/lanes/claude_accounts.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/servers/connection_screen.dart';
 import 'package:remote_cli/ui/widgets/grouped_row.dart';
 import 'package:remote_cli/ui/widgets/grouped_section.dart';
 
 import '../../support/fake_lanes.dart';
+import '../../support/fake_connection_manager.dart';
 import '../../support/fake_secure_store.dart';
 import 'fake_account_handoff.dart';
 
@@ -30,6 +37,7 @@ class AccountHandoffSnapshotFixture extends AccountHandoffController {
   final AccountHandoffSnapshot snapshot;
   final AccountHandoffWire wire;
   final retriedGroups = <AgentBackendId>[];
+  AccountHandoffSnapshot? refreshedSnapshot;
   @override
   AccountHandoffSnapshot build() => snapshot;
   @override
@@ -39,6 +47,7 @@ class AccountHandoffSnapshotFixture extends AccountHandoffController {
   @override
   Future<void> refreshGroup(AgentBackendId backend) async {
     retriedGroups.add(backend);
+    if (refreshedSnapshot case final refreshed?) state = refreshed;
   }
 }
 
@@ -133,6 +142,22 @@ void main() {
     final container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        connectionManagerProvider.overrideWith(
+          () => FakeConnectionManager({
+            'server': const ServerConnection(
+              status: ConnectionStatus.ready,
+              enabledBackends: {AgentBackendId.claude},
+              backends: {
+                AgentBackendId.claude: AgentBackendState(
+                  availability: AgentAvailability.installed,
+                  binary: '/fixture/claude',
+                ),
+              },
+            ),
+          }),
+        ),
+        claudeAccountInfoProvider('server')
+            .overrideWith((ref) async => data.accounts),
         laneClientProvider('server').overrideWithValue(
           accountHandoffClient(wire, AccountHandoffNativeClient(wire)),
         ),
@@ -355,6 +380,138 @@ void main() {
     expect(targets[1].disabledReason, contains('đăng nhập'));
     expect(targets[2].enabled, isTrue);
   });
+  for (final rootSession in [false, true]) {
+    for (final hidden in [false, true]) {
+      testWidgets(
+        '${hidden ? 'restore' : 'login'} opens account management above the sheet and refreshes on return (rootSession=$rootSession)',
+        (tester) async {
+          final available = snapshot();
+          final accounts = [
+            for (final row in wire.accountsFixture)
+              BridgeAccount.fromJson({
+                ...row,
+                if (row['id'] == 'claude2') ...{
+                  'hidden': hidden,
+                  'loggedIn': hidden,
+                },
+              }),
+          ];
+          final data = available.copyWith(
+            accounts: accounts,
+            targets: handoffTargets(
+              accounts: accounts,
+              otherBackends: available.targets
+                  .where((target) => target.backend != AgentBackendId.claude)
+                  .toList(),
+              visited: {},
+              sourceIdentity: 'claude:claude1',
+              now: DateTime.now(),
+            ),
+          );
+          final container = await show(tester, data);
+          final root = GlobalKey<NavigatorState>();
+          final router = GoRouter(
+            navigatorKey: root,
+            initialLocation: rootSession
+                ? '/chat/session/server/claude%3Asource'
+                : '/chat',
+            routes: [
+              StatefulShellRoute.indexedStack(
+                builder: (_, _, shell) => shell,
+                branches: [
+                  StatefulShellBranch(
+                    routes: [
+                      GoRoute(
+                        path: '/chat',
+                        builder: (_, _) => const Scaffold(
+                          body: HandoffChatPanel(chatKey: accountChatKey),
+                        ),
+                        routes: [
+                          GoRoute(
+                            path: 'session/:server/:session',
+                            parentNavigatorKey: root,
+                            builder: (_, _) => const Scaffold(
+                              body: HandoffChatPanel(chatKey: accountChatKey),
+                            ),
+                          ),
+                        ],
+                      ),
+                      GoRoute(
+                        path: '/servers/:id',
+                        builder: (_, state) => ConnectionScreen(
+                          serverId: state.pathParameters['id']!,
+                          autoLeaveOnReady:
+                              state.uri.queryParameters['details'] != '1',
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          );
+          addTearDown(router.dispose);
+          await tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: container,
+              child: MaterialApp.router(routerConfig: router),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Chuyển').last);
+          await tester.pumpAndSettle();
+          final target = find.byKey(
+            const ValueKey('handoff-target-claude:claude2'),
+          );
+          expect(tester.widget<GroupedRow>(target).onTap, isNull);
+          final recovery = find.byKey(
+            const ValueKey('handoff-recover-claude:claude2'),
+          );
+          await tester.ensureVisible(recovery);
+          await tester.tap(recovery);
+          await tester.pumpAndSettle();
+          final management = find.byType(ConnectionScreen);
+          expect(management, findsOneWidget);
+          final screen = tester.widget<ConnectionScreen>(management);
+          expect(screen.serverId, 'server');
+          expect(screen.autoLeaveOnReady, isFalse);
+          if (hidden) {
+            final hiddenAccounts = find.byKey(
+              const ValueKey('hidden-claude-accounts'),
+            );
+            await tester.ensureVisible(hiddenAccounts);
+            await tester.tap(hiddenAccounts);
+            await tester.pumpAndSettle();
+            final restore = find.descendant(
+              of: hiddenAccounts,
+              matching: find.text('Khôi phục'),
+            );
+            await tester.ensureVisible(restore);
+            expect(restore.hitTestable(), findsOneWidget);
+          } else {
+            final login = find.descendant(
+              of: find.byKey(const ValueKey('claude-account-claude2')),
+              matching: find.text('Đăng nhập'),
+            );
+            await tester.ensureVisible(login);
+            expect(login.hitTestable(), findsOneWidget);
+          }
+          final fixture = container.read(
+            accountHandoffProvider(accountChatKey).notifier,
+          ) as AccountHandoffSnapshotFixture;
+          fixture.refreshedSnapshot = available;
+          Navigator.of(tester.element(management)).pop();
+          await tester.pumpAndSettle();
+          expect(find.byType(AccountHandoffChoices), findsOneWidget);
+          expect(fixture.retriedGroups, [AgentBackendId.claude]);
+          expect(tester.widget<GroupedRow>(target).onTap, isNotNull);
+          expect(recovery, findsNothing);
+          expect(wire.creates, 0);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+  }
   testWidgets('chat limit is a compact banner that opens choices in a sheet', (
     tester,
   ) async {

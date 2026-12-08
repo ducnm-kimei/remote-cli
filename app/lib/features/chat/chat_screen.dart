@@ -680,7 +680,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
-    final accountLimited = widget.lane.backend != AgentBackendId.opencode &&
+    final accountLimited =
+        widget.lane.backend != AgentBackendId.opencode &&
         ref.watch(accountHandoffProvider(_key)).limited;
     final automationError = ref.watch(
       sessionAutomationProvider(_key).select((automation) => automation.error),

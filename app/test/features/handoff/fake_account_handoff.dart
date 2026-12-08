@@ -131,7 +131,14 @@ class AccountHandoffWire extends RcBridgeClient {
         ],
       };
     }
-    if (path == '/accounts') return accountsFixture;
+    if (path == '/accounts') {
+      return accountsFixture
+          .where(
+            (account) =>
+                query['includeHidden'] == '1' || account['hidden'] != true,
+          )
+          .toList();
+    }
     if (path == '/permissions') return permissionsFixture;
     if (path == '/session-links') return {'degraded': false, 'edges': edges};
     if (path == '/sessions' && method == 'GET') {
@@ -393,10 +400,11 @@ class AccountHandoffNativeClient extends OpencodeClient {
       throw StateError('Fixture offline');
     }
     return const ChatOptions(
-        models: [accountHandoffModel],
-        defaultModel: accountHandoffModel,
-      );
+      models: [accountHandoffModel],
+      defaultModel: accountHandoffModel,
+    );
   }
+
   @override
   Future<ProviderCatalog> providerCatalog() async => ProviderCatalog.fromJson({
     'connected': wire.nativeLoggedIn ? ['paid'] : [],

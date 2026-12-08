@@ -464,7 +464,10 @@ done
         await _delay(_min(pollInterval, wait));
       }
     }
-    if (allowRestart && !restarting && healthTimedOut && started.exitCode == 0) {
+    if (allowRestart &&
+        !restarting &&
+        healthTimedOut &&
+        started.exitCode == 0) {
       return ensureServer(
         knownBinary: binary,
         knownVersion: version,

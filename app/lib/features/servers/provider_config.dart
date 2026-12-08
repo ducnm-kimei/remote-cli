@@ -75,7 +75,8 @@ class ProviderConfigMerger {
     };
     final preview = const JsonEncoder.withIndent('  ').convert(changes);
     return ProviderProfile.looksLikeApiKey(profile.providerKey)
-        ? preview.replaceAll(profile.providerKey, '<provider-id>') : preview;
+        ? preview.replaceAll(profile.providerKey, '<provider-id>')
+        : preview;
   }
 
   static Map<String, dynamic> decode(String source) {
@@ -212,8 +213,12 @@ class ProviderInstaller {
       }
       final oldKey = await _readOptional(sftp, keyPath);
       if (oldKey != null) {
-        keyBackupPath = await _backup(sftp, directory, oldKey,
-          filename: '${profile.providerKey}.key');
+        keyBackupPath = await _backup(
+          sftp,
+          directory,
+          oldKey,
+          filename: '${profile.providerKey}.key',
+        );
       }
       await sftp.writeText(keyPath, secret, mode: 0x180);
       try {
@@ -236,15 +241,18 @@ class ProviderInstaller {
     final application = await const ProviderApplier().apply(
       ssh: ssh,
       client: client,
-      changes: [ProviderChange(
-        providerKey: profile.providerKey,
-        modelIds: profile.models.toSet(),
-        shouldExist: true,
-      )],
+      changes: [
+        ProviderChange(
+          providerKey: profile.providerKey,
+          modelIds: profile.models.toSet(),
+          shouldExist: true,
+        ),
+      ],
       onOutput: onOutput,
     );
     return ProviderInstallResult(
-      backupPath: backupPath, keyBackupPath: keyBackupPath,
+      backupPath: backupPath,
+      keyBackupPath: keyBackupPath,
       application: application,
     );
   }
@@ -277,8 +285,12 @@ class ProviderInstaller {
       backupPath = await _backup(sftp, directory, source);
       final oldKey = await _readOptional(sftp, keyPath);
       if (oldKey != null) {
-        keyBackupPath = await _backup(sftp, directory, oldKey,
-          filename: '$providerKey.key');
+        keyBackupPath = await _backup(
+          sftp,
+          directory,
+          oldKey,
+          filename: '$providerKey.key',
+        );
       }
       await _writeAtomically(
         sftp,
@@ -296,7 +308,8 @@ class ProviderInstaller {
       onOutput: onOutput,
     );
     return ProviderInstallResult(
-      backupPath: backupPath, keyBackupPath: keyBackupPath,
+      backupPath: backupPath,
+      keyBackupPath: keyBackupPath,
       application: application,
     );
   }

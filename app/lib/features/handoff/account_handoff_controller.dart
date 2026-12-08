@@ -372,7 +372,8 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
       }
       if (backend == AgentBackendId.claude) {
         final accounts =
-            await daemon?.accounts(refresh: true) ?? <BridgeAccount>[];
+            await daemon?.accounts(includeHidden: true, refresh: true) ??
+            <BridgeAccount>[];
         if (!ref.mounted) return;
         state = state.copyWith(accounts: accounts);
       } else {
@@ -438,10 +439,13 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
           }
         } catch (_) {
           if (ref.mounted) {
-            state = state.copyWith(groupErrors: {
-              ...state.groupErrors,
-              backend: 'Không tải được model gần nhất của ${backend.label}. Hãy thử lại.',
-            });
+            state = state.copyWith(
+              groupErrors: {
+                ...state.groupErrors,
+                backend:
+                    'Không tải được model gần nhất của ${backend.label}. Hãy thử lại.',
+              },
+            );
           }
         }
         if (!ref.mounted) return;

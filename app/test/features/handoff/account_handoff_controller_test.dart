@@ -21,6 +21,60 @@ Future<void> settleAccountHandoff() async {
 }
 
 void main() {
+  test('account group includes hidden and logged-out destinations with recovery reasons', () async {
+    final wire = AccountHandoffWire();
+    addTearDown(wire.close);
+    addTearDown(wire.bus.close);
+    wire.accountsFixture[1]['hidden'] = true;
+    wire.accountsFixture.add({
+      ...wire.accountsFixture.first,
+      'id': 'logged-out',
+      'label': 'Logged out',
+      'loggedIn': false,
+    });
+    final lane = Lane(
+      id: resumeKey.sessionId,
+      backend: AgentBackendId.claude,
+      accountId: 'claude1',
+      title: 'Task',
+      directory: '/project',
+      projectId: 'p',
+      updatedAt: DateTime.now(),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        laneClientProvider('server').overrideWithValue(
+          accountHandoffClient(wire, AccountHandoffNativeClient(wire)),
+        ),
+        lanesControllerProvider('server').overrideWith(
+          () =>
+              FakeLanesController('server', LaneState(lanes: {lane.id: lane})),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    final subscription = container.listen(
+      accountHandoffProvider(resumeKey),
+      (_, _) {},
+    );
+    addTearDown(subscription.close);
+    await settleAccountHandoff();
+    final targets = container.read(accountHandoffProvider(resumeKey)).targets;
+    final hidden = targets
+        .where((target) => target.account == 'claude2')
+        .firstOrNull;
+    expect(hidden, isNotNull);
+    expect(hidden?.disabledReason, 'Tài khoản đã ẩn');
+    expect(hidden?.recoveryAction, 'Khôi phục');
+    final loggedOut = targets.singleWhere(
+      (target) => target.account == 'logged-out',
+    );
+    expect(loggedOut.enabled, isFalse);
+    expect(loggedOut.disabledReason, 'Chưa đăng nhập');
+    expect(loggedOut.recoveryAction, 'Đăng nhập');
+    expect(targets.any((target) => target.identity == 'opencode:'), isTrue);
+  });
   for (final failure in ['/info', '/accounts', 'native-options']) {
     test(
       '$failure failure preserves independent handoff destinations',
@@ -60,19 +114,33 @@ void main() {
         await settleAccountHandoff();
         final snapshot = container.read(accountHandoffProvider(resumeKey));
         expect(snapshot.limited, isTrue);
-        expect(snapshot.targets.map((t) => t.identity), contains(failure == 'native-options' ? 'claude:claude2' : 'opencode:'));
+        expect(
+          snapshot.targets.map((t) => t.identity),
+          contains(
+            failure == 'native-options' ? 'claude:claude2' : 'opencode:',
+          ),
+        );
         expect(
           snapshot.targets.map((t) => t.identity),
           contains(failure == '/info' ? 'claude:claude2' : 'antigravity:'),
         );
-        final failedGroup = failure == '/info' ? AgentBackendId.antigravity : failure == '/accounts' ? AgentBackendId.claude : AgentBackendId.opencode;
+        final failedGroup = failure == '/info'
+            ? AgentBackendId.antigravity
+            : failure == '/accounts'
+            ? AgentBackendId.claude
+            : AgentBackendId.opencode;
         expect(snapshot.groupErrors.keys, [failedGroup]);
         final previousCalls = wire.calls.length;
         wire.failedPaths.clear();
-        await container.read(accountHandoffProvider(resumeKey).notifier).refreshGroup(failedGroup);
+        await container
+            .read(accountHandoffProvider(resumeKey).notifier)
+            .refreshGroup(failedGroup);
         final recovered = container.read(accountHandoffProvider(resumeKey));
         expect(recovered.groupErrors, isEmpty);
-        expect(recovered.targets.map((t) => t.identity), containsAll(['claude:claude2', 'opencode:', 'antigravity:']));
+        expect(
+          recovered.targets.map((t) => t.identity),
+          containsAll(['claude:claude2', 'opencode:', 'antigravity:']),
+        );
         final retries = wire.calls.skip(previousCalls);
         expect(retries.contains('GET /accounts'), failure == '/accounts');
         expect(retries.contains('GET /info'), failure == '/info');

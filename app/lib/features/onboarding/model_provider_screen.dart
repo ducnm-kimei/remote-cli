@@ -384,11 +384,16 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
       final application = await const ProviderApplier().apply(
         client: client,
         ssh: _ssh,
-        changes: [ProviderChange(
-          providerKey: provider.id, shouldExist: true, auth: true,
-        )],
+        changes: [
+          ProviderChange(
+            providerKey: provider.id,
+            shouldExist: true,
+            auth: true,
+          ),
+        ],
       );
-      ref.read(pendingProviderApplicationsProvider.notifier)
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
           .record(widget.serverId, application);
       if (!application.applied) {
         _message(application.message);
@@ -422,7 +427,8 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
         await _suggestDefault('${provider.id}/${selectedModel.first.id}');
       }
     } on ProviderApplyException catch (error) {
-      ref.read(pendingProviderApplicationsProvider.notifier)
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
           .failed(widget.serverId, error);
       _message(error.message);
     } catch (_) {
@@ -504,18 +510,27 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
         application = await const ProviderApplier().apply(
           client: client,
           ssh: _ssh,
-          changes: [ProviderChange(
-            providerKey: provider.id, shouldExist: false, auth: true,
-          )],
+          changes: [
+            ProviderChange(
+              providerKey: provider.id,
+              shouldExist: false,
+              auth: true,
+            ),
+          ],
         );
       }
-      ref.read(pendingProviderApplicationsProvider.notifier)
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
           .record(widget.serverId, application);
       await _refresh();
-      _message(application.applied
-          ? 'Đã đăng xuất ${provider.name}.' : application.message);
+      _message(
+        application.applied
+            ? 'Đã đăng xuất ${provider.name}.'
+            : application.message,
+      );
     } on ProviderApplyException catch (error) {
-      ref.read(pendingProviderApplicationsProvider.notifier)
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
           .failed(widget.serverId, error);
       _message(error.message);
     } catch (_) {
@@ -1149,24 +1164,33 @@ class _OAuthSetupScreenState extends ConsumerState<OAuthSetupScreen> {
     final result = await const ProviderApplier().apply(
       client: client,
       ssh: ref.read(connectionManagerProvider.notifier).sshFor(widget.serverId),
-      changes: [ProviderChange(
-        providerKey: widget.providerId, shouldExist: true, auth: true,
-      )],
+      changes: [
+        ProviderChange(
+          providerKey: widget.providerId,
+          shouldExist: true,
+          auth: true,
+        ),
+      ],
     );
     if (!mounted || _cancelled) return;
-    ref.read(pendingProviderApplicationsProvider.notifier)
+    ref
+        .read(pendingProviderApplicationsProvider.notifier)
         .record(widget.serverId, result);
     await widget.onDone();
     if (mounted) {
-      _message(result.applied
-          ? 'Đã đăng nhập ${widget.providerName}.' : result.message);
+      _message(
+        result.applied
+            ? 'Đã đăng nhập ${widget.providerName}.'
+            : result.message,
+      );
       Navigator.pop(context, result.applied);
     }
   }
 
   void _savedLoginError(ProviderApplyException error) {
     if (!mounted) return;
-    ref.read(pendingProviderApplicationsProvider.notifier)
+    ref
+        .read(pendingProviderApplicationsProvider.notifier)
         .failed(widget.serverId, error);
     setState(() => _error = error.message);
   }
@@ -1731,7 +1755,8 @@ class _ProviderAssistantScreenState
         profile: checkedProfile,
         secret: secret,
       );
-      ref.read(pendingProviderApplicationsProvider.notifier)
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
           .record(widget.serverId, installation.application);
       if (!installation.application.applied) {
         if (mounted) {
@@ -1763,7 +1788,8 @@ class _ProviderAssistantScreenState
         );
       }
     } on ProviderApplyException catch (error) {
-      ref.read(pendingProviderApplicationsProvider.notifier)
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
           .failed(widget.serverId, error);
       if (mounted) setState(() => _error = error.message);
     } catch (error) {

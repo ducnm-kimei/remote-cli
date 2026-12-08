@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart';
 
 import '../storage/secure_store.dart';
 import '../agents/agent_backend_id.dart';
@@ -68,7 +69,7 @@ Future<void> showActionFailure(
   ),
 );
 
-enum NotificationPermissionState { unknown, granted, denied }
+enum NotificationPermissionState { unknown, granted, denied, unsupported }
 
 abstract interface class NotificationGateway {
   bool get supported;
@@ -179,6 +180,26 @@ class LocalNotifier
       return null;
     }
     return NotificationPayload.decode(response?.payload);
+  }
+
+  @override
+  Future<NotificationPermissionState> checkPermissionState() async {
+    if (!supported) return NotificationPermissionState.unsupported;
+    final value = await _categories.invokeMethod<String>('getPermissionState');
+    return switch (value) {
+      'unknown' => NotificationPermissionState.unknown,
+      'granted' => NotificationPermissionState.granted,
+      'denied' => NotificationPermissionState.denied,
+      _ => throw StateError('Invalid notification permission state'),
+    };
+  }
+
+  @override
+  Future<void> openNotificationSettings() async {
+    if (!supported) return;
+    if (!await Geolocator.openAppSettings()) {
+      throw StateError('Cannot open app settings');
+    }
   }
 
   @override

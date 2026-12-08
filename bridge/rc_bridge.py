@@ -1071,7 +1071,7 @@ class DiscoveryProbes:
         future = entry.get("future")
         if future is not None and future.done():
             if not future.cancelled() and entry["revision"] == entry["runningRevision"]:
-                entry["value"], entry["at"] = future.result(), time.monotonic()
+                entry["value"], entry["at"] = future.result()
                 entry["undelivered"] = True
             entry["future"] = None
 
@@ -1099,13 +1099,21 @@ class DiscoveryProbes:
                   time.monotonic() - max(entry["at"], entry["deliveredAt"]) >= 0.25)
             if entry["future"] is not None or not due:
                 return False
-            entry.update(value=None, undelivered=False, runningRevision=entry["revision"], started=time.monotonic())
+            # A refresh must not revoke a still-fresh verified result while a
+            # replacement probe is pending. Invalidation/signature changes and
+            # read's original TTL still make stale auth unavailable immediately.
+            if age >= 30 or unknown:
+                entry["value"] = None
+            entry.update(undelivered=False, runningRevision=entry["revision"], started=time.monotonic())
             def run():
                 try:
-                    return probe()
+                    value = probe()
                 except Exception:
                     # Never retain exception text or raw subprocess/auth output.
-                    return {"probeError": True}
+                    value = {"probeError": True}
+                # Capture freshness in the worker. A future may sit completed
+                # until the next HTTP request; delivery must not renew its TTL.
+                return value, time.monotonic()
             entry["future"] = self.pool.submit(run)
             return True
 
@@ -1123,6 +1131,8 @@ class DiscoveryProbes:
             if entry is None or entry["signature"] != signature:
                 return None
             self.finish(entry)
+            if entry["value"] is not None and time.monotonic() - entry["at"] >= 30:
+                return None
             if consume and entry["value"] is not None and entry["undelivered"]:
                 entry.update(undelivered=False, deliveredAt=time.monotonic())
             return dict(entry["value"]) if entry["value"] is not None else None
@@ -1132,6 +1142,11 @@ class DiscoveryProbes:
             for entry in self.entries.values():
                 entry.update(value=None, at=0, started=0, deliveredAt=0,
                              undelivered=False, revision=entry["revision"] + 1)
+
+    def pending(self, key, signature):
+        with self.lock:
+            entry = self.entries.get(key)
+            return bool(entry is not None and entry["signature"] == signature and entry["future"] is not None)
 
     def close(self):
         with self.lock:
@@ -4876,6 +4891,8 @@ class Bridge:
         discovery = self.account_probes.read("profile", profile_signature, deadline)
         agy_discovery = self.backend_probes.read("profile", None, deadline)
         profile, agy_profile = discovery or {}, agy_discovery or {}
+        discovery_pending = discovery is None or self.account_probes.pending("profile", profile_signature)
+        agy_pending = agy_discovery is None or self.backend_probes.pending("profile", None)
         agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
         with self.lock:
             self.check_open()
@@ -4883,7 +4900,7 @@ class Bridge:
             diagnostics = {"claudeProcStartMismatches": sum(
                 signals.proc_start_mismatches for signals in self.claude_signals.values())}
             backend = {"id": "claude", "installed": self.binary is not None,
-                       "discoveryPending": discovery is None,
+                       "discoveryPending": discovery_pending,
                        "capabilities": {"sessions": True, "prompt": True, "interrupt": True, "models": True,
                                         "stream": True, "resume": True, "permissions": True,
                                         "history": True, "permissionMode": "interactive",
@@ -4905,7 +4922,7 @@ class Bridge:
             with self.agy.profile_state_lock:
                 agy["capabilities"] = dict(self.agy.capabilities)
                 agy["promptCapabilities"] = dict(self.agy.prompt_capabilities)
-            agy["discoveryPending"] = agy_discovery is None
+            agy["discoveryPending"] = agy_pending
             if type(agy_auth.get("loggedIn")) is bool:
                 agy["loggedIn"] = agy_auth["loggedIn"]
             else:

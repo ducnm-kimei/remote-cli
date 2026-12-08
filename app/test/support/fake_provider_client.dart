@@ -14,7 +14,12 @@ class FakeProviderClient extends OpencodeClient {
   final checkedDirectories = <String?>[];
   final providers = <String, Set<String>>{};
   final failedDirectories = <String?>{};
+  final failedPermissions = <String?>{};
+  final failedQuestions = <String?>{};
   bool failDiscovery = false;
+  bool failGlobalDiscovery = false;
+  bool failVerification = false;
+  bool failDispose = false;
   int disposeCalls = 0;
   void Function()? onDispose;
 
@@ -25,7 +30,10 @@ class FakeProviderClient extends OpencodeClient {
   }
 
   @override
-  Future<List<OpencodeSession>?> globalSessions() async => globalList;
+  Future<List<OpencodeSession>?> globalSessions() async {
+    if (failGlobalDiscovery) throw StateError('Fixture discovery failed');
+    return globalList;
+  }
 
   @override
   Future<List<OpencodeSession>> sessions(String directory) async =>
@@ -43,19 +51,31 @@ class FakeProviderClient extends OpencodeClient {
   }
 
   @override
-  Future<List<PendingRequest>> pendingPermissions({String? directory}) async =>
-      permissions[directory] ?? [];
+  Future<List<PendingRequest>> pendingPermissions({String? directory}) async {
+    if (failedPermissions.contains(directory)) {
+      throw StateError('Fixture permissions unavailable');
+    }
+    return permissions[directory] ?? [];
+  }
 
   @override
-  Future<List<PendingRequest>> pendingQuestions({String? directory}) async =>
-      questions[directory] ?? [];
+  Future<List<PendingRequest>> pendingQuestions({String? directory}) async {
+    if (failedQuestions.contains(directory)) {
+      throw StateError('Fixture questions unavailable');
+    }
+    return questions[directory] ?? [];
+  }
 
   @override
   Future<void> disposeProviders() async {
     disposeCalls++;
+    if (failDispose) throw StateError('Fixture reload failed');
     onDispose?.call();
   }
 
   @override
-  Future<Map<String, Set<String>>> configuredProviders() async => providers;
+  Future<Map<String, Set<String>>> configuredProviders() async {
+    if (failVerification) throw StateError('Fixture verification failed');
+    return providers;
+  }
 }

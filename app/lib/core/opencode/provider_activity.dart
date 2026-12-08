@@ -11,7 +11,7 @@ class ProviderActivity {
 
   String get description => complete
       ? 'Có $count session đang chạy hoặc chờ quyền/câu hỏi.'
-      : 'Có ít nhất $count session đang chạy hoặc chờ quyền/câu hỏi. '
+      : '${count == 0 ? 'Chưa xác định được số session đang chạy hoặc chờ quyền/câu hỏi.' : 'Có ít nhất $count session đang chạy hoặc chờ quyền/câu hỏi.'} '
             'Không kiểm tra được toàn bộ session trên server.';
 
   bool covers(ProviderActivity other) =>
@@ -28,11 +28,18 @@ Future<ProviderActivity> loadProviderActivity(OpencodeClient client) async {
   try {
     projects = await client.projects();
     for (final project in projects) {
-      directories.addAll([
+      if (project.worktree.isEmpty) complete = false;
+      for (final path in [
         project.worktree,
         project.rootDirectory,
         ...project.sandboxes,
-      ].where((path) => path.isNotEmpty));
+      ]) {
+        if (!path.startsWith('/')) {
+          complete = false;
+        } else {
+          directories.add(path);
+        }
+      }
     }
   } catch (_) {
     complete = false;
@@ -40,7 +47,7 @@ Future<ProviderActivity> loadProviderActivity(OpencodeClient client) async {
 
   void includeSessions(List<OpencodeSession> sessions) {
     for (final session in sessions) {
-      if (session.id.isEmpty || session.directory.isEmpty) {
+      if (session.id.isEmpty || !session.directory.startsWith('/')) {
         complete = false;
       } else {
         directories.add(session.directory);
@@ -89,7 +96,9 @@ Future<ProviderActivity> loadProviderActivity(OpencodeClient client) async {
           }
         }),
         checked(() async {
-          final requests = await client.pendingPermissions(directory: directory);
+          final requests = await client.pendingPermissions(
+            directory: directory,
+          );
           active.addAll(requests.map((request) => request.sessionId));
         }),
         checked(() async {

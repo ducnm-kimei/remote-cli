@@ -105,7 +105,14 @@ void main() {
       usePhoneViewport(tester);
       tester.view.physicalSize = const Size(430, 1100);
       final history = await tester.runAsync(claudeBridgeFixture);
-      final client = _FixtureClient(history!);
+      // This scenario has a completed answer before the pending permission.
+      // The adapter requires original completion evidence from the bridge.
+      history!.last.addAll({
+        'completedAt': history.last['createdAt'],
+        'turnComplete': true,
+        'finish': 'end_turn',
+      });
+      final client = _FixtureClient(history);
       final lane = Lane(
         id: _id,
         backend: AgentBackendId.claude,

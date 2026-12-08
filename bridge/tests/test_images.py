@@ -330,7 +330,7 @@ class AntigravityImageTest(unittest.TestCase):
                         info = self.request("GET", "/info?auth=false")[1]["backends"][1]
                         self.assertTrue(info["discoveryPending"])
                         self.assertFalse(info["capabilities"]["imageInput"])
-                        self.assertFalse(info["promptCapabilities"]["image"])
+                        self.assertEqual(info["promptCapabilities"], {})
                     else:
                         code, body = self.send(sid, [image], pid="during-refresh")
                         self.assertEqual(code, 202, body)

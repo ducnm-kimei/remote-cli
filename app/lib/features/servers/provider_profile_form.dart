@@ -154,7 +154,9 @@ class _ProviderProfileFormDialogState
                         enabled: !_saving,
                         autocorrect: false,
                         enableSuggestions: false,
-                        obscureText: ProviderProfile.looksLikeApiKey(_providerKey.text),
+                        obscureText: ProviderProfile.looksLikeApiKey(
+                          _providerKey.text,
+                        ),
                         onChanged: (_) => setState(() {}),
                         decoration: const InputDecoration(
                           labelText: 'Khoá provider',
@@ -212,7 +214,9 @@ class _ProviderProfileFormDialogState
                         },
                       ),
                       if (_npm == ProviderNpm.anthropic.packageName &&
-                          !(Uri.tryParse(_baseURL.text.trim())?.pathSegments.contains('v1') ?? false))
+                          !(Uri.tryParse(_baseURL.text.trim())?.pathSegments
+                                  .contains('v1') ??
+                              false))
                         const Text(
                           'NPM Anthropic thường cần Base URL có /v1. Kiểm tra URL của nhà cung cấp trước khi lưu.',
                           key: ValueKey('provider-anthropic-url-warning'),

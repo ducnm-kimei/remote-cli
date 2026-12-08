@@ -127,7 +127,8 @@ class _ProviderProfilesScreenState
                 if (_busy) const LinearProgressIndicator(),
                 if (_selectedServerId != null)
                   ProviderApplyNotice(
-                    serverId: _selectedServerId!, enabled: !_busy,
+                    serverId: _selectedServerId!,
+                    enabled: !_busy,
                   ),
                 if (serverList.isEmpty)
                   const Expanded(
@@ -346,7 +347,7 @@ class _ProviderProfilesScreenState
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
                   title: Text(item.name),
-                                  subtitle: Text(item.displayProviderKey),
+                  subtitle: Text(item.displayProviderKey),
                 ),
               ),
           ],
@@ -415,13 +416,18 @@ class _ProviderProfilesScreenState
         profile: profile,
         secret: secret,
       );
-      ref.read(pendingProviderApplicationsProvider.notifier)
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
           .record(serverId, result.application);
-      _message(result.application.applied
-          ? 'Đã cài provider ${profile.displayProviderKey}.'
-          : result.application.message);
+      _message(
+        result.application.applied
+            ? 'Đã cài provider ${profile.displayProviderKey}.'
+            : result.application.message,
+      );
     } on ProviderApplyException catch (error) {
-      ref.read(pendingProviderApplicationsProvider.notifier).failed(serverId, error);
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
+          .failed(serverId, error);
       _message(error.message);
     } catch (error) {
       _message(_providerError(error));
@@ -468,7 +474,9 @@ class _ProviderProfilesScreenState
             for (final entry in installed.entries)
               SimpleDialogOption(
                 onPressed: () => Navigator.pop(context, entry.key),
-                child: Text('${entry.key} · ${entry.value.join(', ')}'),
+                child: Text(
+                  '${ProviderProfile.displayKey(entry.key)} · ${entry.value.join(', ')}',
+                ),
               ),
           ],
         ),
@@ -477,7 +485,9 @@ class _ProviderProfilesScreenState
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text('Gỡ $providerKey khỏi server?'),
+          title: Text(
+            'Gỡ ${ProviderProfile.displayKey(providerKey)} khỏi server?',
+          ),
           content: const Text('Cấu hình sẽ được sao lưu trước khi thay đổi.'),
           actions: [
             TextButton(
@@ -498,12 +508,18 @@ class _ProviderProfilesScreenState
         client: client,
         providerKey: providerKey,
       );
-      ref.read(pendingProviderApplicationsProvider.notifier)
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
           .record(serverId, result.application);
-      _message(result.application.applied
-          ? 'Đã gỡ provider.' : result.application.message);
+      _message(
+        result.application.applied
+            ? 'Đã gỡ provider.'
+            : result.application.message,
+      );
     } on ProviderApplyException catch (error) {
-      ref.read(pendingProviderApplicationsProvider.notifier).failed(serverId, error);
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
+          .failed(serverId, error);
       _message(error.message);
     } catch (error) {
       _message(_providerError(error));

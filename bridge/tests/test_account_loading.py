@@ -10,6 +10,72 @@ import test_accounts_registry as registry
 from test_bridge import lock_database, rc, wait_for
 
 
+class DiscoveryProbeTtlTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.clock = mock.patch.object(rc.time, "monotonic", side_effect=lambda: self.now)
+        self.clock.start()
+        self.probes = rc.DiscoveryProbes(threading.Event(), workers=1)
+        self.addCleanup(self.clock.stop)
+        self.addCleanup(self.probes.close)
+
+    def completed_probe(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def held():
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("Auth probe was not released")
+            return {"loggedIn": True}
+
+        self.probes.start("account", "fixture", held)
+        self.assertTrue(entered.wait(2))
+        release.set()
+        self.probes.entries["account"]["future"].result(timeout=2)
+
+    def test_delayed_delivery_does_not_extend_completed_auth_ttl(self):
+        self.completed_probe()
+        self.now = 129.9
+        self.assertIs(self.probes.read("account", "fixture")["loggedIn"], True)
+        self.now = 130.0
+        self.assertTrue(self.probes.start("account", "fixture", lambda: {"loggedIn": False}))
+        self.assertIs(self.probes.read("account", "fixture", deadline=131)["loggedIn"], False)
+
+    def test_expired_undelivered_auth_is_rechecked(self):
+        self.completed_probe()
+        self.now = 130.0
+        self.assertTrue(self.probes.start("account", "fixture", lambda: {"loggedIn": False}, refresh=True))
+        self.assertIs(self.probes.read("account", "fixture", deadline=131)["loggedIn"], False)
+
+    def test_passive_read_does_not_deliver_expired_auth(self):
+        self.completed_probe()
+        self.assertIs(self.probes.read("account", "fixture")["loggedIn"], True)
+        self.now = 130.0
+        self.assertIsNone(self.probes.read("account", "fixture", consume=False))
+
+    def test_refresh_preserves_verified_auth_only_until_its_original_ttl(self):
+        self.completed_probe()
+        self.assertIs(self.probes.read("account", "fixture")["loggedIn"], True)
+        entered, release = threading.Event(), threading.Event()
+
+        def held():
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("Refresh was not released")
+            return {"loggedIn": False}
+
+        self.now = 101.0
+        self.assertTrue(self.probes.start("account", "fixture", held, refresh=True))
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.probes.read("account", "fixture"), {"loggedIn": True})
+            self.now = 130.0
+            self.assertIsNone(self.probes.read("account", "fixture"))
+        finally:
+            release.set()
+        self.assertIs(self.probes.read("account", "fixture", deadline=131)["loggedIn"], False)
+
+
 class AccountLoadingTest(unittest.TestCase):
     setUp = registry.AccountsRegistryTest.setUp
     tearDown = registry.AccountsRegistryTest.tearDown

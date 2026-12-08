@@ -2,7 +2,9 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/background/background_keeper.dart';
+import '../../core/notify/local_notifier.dart';
 import '../../core/notify/notification_intent.dart';
+import '../../core/notify/notification_permission.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/grouped_page.dart';
 import '../../ui/widgets/widgets.dart';
@@ -24,6 +26,25 @@ class SettingsScreen extends ConsumerStatefulWidget {
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String? _serverId;
   bool _saving = false;
+  bool _enablingNotifications = false;
+
+  Future<void> _enableNotifications() async {
+    setState(() => _enablingNotifications = true);
+    String? issue;
+    try {
+      final actual = await ref
+          .read(notificationPermissionProvider.notifier)
+          .enable();
+      if (actual == NotificationPermissionState.unknown) {
+        issue = 'Chưa xin được quyền thông báo. Hãy thử lại khi app đang mở.';
+      }
+    } catch (_) {
+      issue = 'Không bật được thông báo. Hãy thử lại hoặc mở Cài đặt của điện thoại → Remote CLI.';
+    } finally {
+      if (mounted) setState(() => _enablingNotifications = false);
+    }
+    if (mounted && issue != null) await _message(issue);
+  }
 
   Future<void> _save(Future<void> Function() operation) async {
     setState(() => _saving = true);
@@ -111,6 +132,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       );
 
   List<Widget> _content(AppSettings settings) {
+    final permission = ref.watch(notificationPermissionProvider);
+    final permissionState = permission.asData?.value;
     final servers = ref.watch(serverRepositoryProvider).asData?.value ?? [];
     final selected = servers.any((server) => server.id == _serverId)
         ? _serverId
@@ -171,6 +194,53 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           'Mặc định báo khi có lane mới, agent cần bạn, xong việc hoặc chuyển lane. Nếu bật tiến độ, mỗi lane có một thông báo im lặng, cập nhật tối đa mỗi 30 giây.',
         ),
         children: [
+          GroupedRow(
+            key: const ValueKey('notification-permission-status'),
+            title: const Text('Quyền thông báo'),
+            subtitle: Text(
+              permission.when(
+                loading: () => 'Đang kiểm tra quyền…',
+                error: (_, _) => 'Không đọc được quyền thông báo',
+                data: (value) => switch (value) {
+                  NotificationPermissionState.unknown => 'Chưa được cấp quyền',
+                  NotificationPermissionState.granted => 'Đã được cấp quyền',
+                  NotificationPermissionState.denied =>
+                    'Đã từ chối — bật trong Cài đặt của điện thoại',
+                  NotificationPermissionState.unsupported =>
+                    'Thiết bị này không hỗ trợ thông báo',
+                },
+              ),
+            ),
+            trailing: permission.isLoading || _enablingNotifications
+                ? const CupertinoActivityIndicator()
+                : null,
+          ),
+          if (permissionState == NotificationPermissionState.unknown ||
+              permissionState == NotificationPermissionState.denied)
+            GroupedRow(
+              key: const ValueKey('notification-permission-enable'),
+              title: Text(
+                permissionState == NotificationPermissionState.denied
+                    ? 'Mở Cài đặt thông báo'
+                    : 'Bật thông báo',
+              ),
+              chevron: true,
+              onTap: _enablingNotifications ? null : _enableNotifications,
+            ),
+          if (permission.hasError)
+            GroupedRow(
+              key: const ValueKey('notification-permission-retry'),
+              title: const Text('Thử lại kiểm tra quyền thông báo'),
+              onTap: () async {
+                try {
+                  await ref
+                      .read(notificationPermissionProvider.notifier)
+                      .refresh();
+                } catch (_) {
+                  // Keep the status and retry row visible on another read error.
+                }
+              },
+            ),
           if (servers.isNotEmpty)
             _value(
               'notification-server',

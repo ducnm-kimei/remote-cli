@@ -34,6 +34,23 @@ import flutter_local_notifications
       }
     FlutterMethodChannel(name: "rc.notifications", binaryMessenger: registrar.messenger())
       .setMethodCallHandler { call, result in
+        if call.method == "getPermissionState" {
+          UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let state: String
+            switch settings.authorizationStatus {
+            case .notDetermined: state = "unknown"
+            case .denied: state = "denied"
+            case .authorized, .provisional, .ephemeral: state = "granted"
+            @unknown default:
+              DispatchQueue.main.async {
+                result(FlutterError(code: "unknown_permission", message: "Unknown notification authorization status", details: nil))
+              }
+              return
+            }
+            DispatchQueue.main.async { result(state) }
+          }
+          return
+        }
         if call.method == "getCategories" {
           let center = UNUserNotificationCenter.current()
           center.getNotificationCategories { categories in

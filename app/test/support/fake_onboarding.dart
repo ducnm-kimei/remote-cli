@@ -128,8 +128,9 @@ class FakeOnboardingClient extends OpencodeClient {
   }
 
   @override
-  Future<List<PendingRequest>> pendingQuestions({String? directory}) async =>
-      [...questions];
+  Future<List<PendingRequest>> pendingQuestions({String? directory}) async => [
+    ...questions,
+  ];
 
   @override
   Future<OAuthAuthorization> authorizeProvider({

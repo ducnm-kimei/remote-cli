@@ -16,6 +16,7 @@ import '../../ui/widgets/grouped_section.dart';
 import '../chat/chat_controller.dart';
 import '../chat/chat_state.dart';
 import '../lanes/lanes_controller.dart';
+import '../servers/connection_screen.dart';
 import 'account_handoff_controller.dart';
 import 'account_handoff_models.dart';
 import 'handoff_controller.dart';
@@ -190,7 +191,10 @@ class HandoffChatPanel extends ConsumerWidget {
                     vertical: 8,
                   ),
                   onPressed: () => showAccountHandoff(context, chatKey),
-                  child: Text(outgoing?.accepted == false ? 'Tiếp tục' : 'Chuyển', style: IosTypography.caption),
+                  child: Text(
+                    outgoing?.accepted == false ? 'Tiếp tục' : 'Chuyển',
+                    style: IosTypography.caption,
+                  ),
                 ),
               ],
             ),
@@ -273,8 +277,14 @@ class _AccountHandoffChoicesState extends ConsumerState<AccountHandoffChoices> {
   }
 
   Future<void> _manageAccount() async {
-    await context.push(
-      '/servers/${Uri.encodeComponent(widget.chatKey.serverId)}?details=1',
+    // Keep management above the sheet and the session's root navigator route.
+    await Navigator.of(context, rootNavigator: true).push<void>(
+      CupertinoPageRoute(
+        builder: (_) => ConnectionScreen(
+          serverId: widget.chatKey.serverId,
+          autoLeaveOnReady: false,
+        ),
+      ),
     );
     if (mounted) {
       await ref

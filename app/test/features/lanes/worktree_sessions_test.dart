@@ -198,6 +198,26 @@ void _expectSessions(_Harness harness) {
   expect(canAutoCompleteSession(lane, const SessionFlags()), isFalse);
 }
 
+void _expectResponseReads(_Server server, Set<String> ids) {
+  final reads = server.requests
+      .where(
+        (uri) =>
+            uri.path.endsWith('/message') &&
+            uri.queryParameters['limit'] == '20',
+      )
+      .toList();
+  expect(reads.map((uri) => uri.path.split('/')[2]), unorderedEquals(ids));
+  expect(reads.length, lessThanOrEqualTo(8));
+  for (final uri in reads) {
+    expect(
+      uri.queryParameters['directory'],
+      server.rows.singleWhere(
+        (row) => row['id'] == uri.path.split('/')[2],
+      )['directory'],
+    );
+  }
+}
+
 void main() {
   test('root and sandbox paths group under the most specific repository', () {
     final projects = [
@@ -242,7 +262,8 @@ void main() {
     await harness.start();
     _expectSessions(harness);
     expect(server.count('/experimental/session'), 1);
-    expect(server.requests, hasLength(13));
+    _expectResponseReads(server, {'root', 'archived', 'handoff', 'onboarding'});
+    expect(server.requests, hasLength(17));
   });
 
   test(
@@ -266,11 +287,19 @@ void main() {
           {_root, _sandbox, '$_root/.worktrees/082'},
         );
       }
-      // 1 project + 2 pages + 3 live endpoints * 3 directories + history/todo.
-      expect(server.requests, hasLength(14));
+      // 1 project + 2 pages + 9 live requests + 4 response windows + activity/todo.
+      _expectResponseReads(server, {
+        'root',
+        'archived',
+        'handoff',
+        'onboarding',
+      });
+      expect(server.requests, hasLength(18));
 
       server.rows.add(_session('fresh', '$_root/.worktrees/083'));
+      server.requests.clear();
       await harness.controller.refresh();
+      _expectResponseReads(server, {'fresh'});
       expect(harness.state.lanes['fresh']!.projectId, 'repo');
       expect(harness.state.worktreeLabel(harness.state.lanes['fresh']!), '083');
 
@@ -313,11 +342,13 @@ void main() {
       {_root, _deleted, ...server.sandboxes},
     );
     // The unsupported probe is paid once per client connection.
-    expect(server.requests, hasLength(30));
+    _expectResponseReads(server, {'root', 'archived', 'handoff', 'onboarding'});
+    expect(server.requests, hasLength(34));
     server.requests.clear();
     await harness.controller.refresh();
     _expectSessions(harness);
     expect(server.count('/experimental/session'), 0);
+    _expectResponseReads(server, {});
     expect(server.requests, hasLength(29));
   });
 

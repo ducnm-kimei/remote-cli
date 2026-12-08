@@ -22,6 +22,7 @@ class AppSettings {
   final Set<NotificationKind> disabledKinds;
   final Map<String, Set<NotificationKind>> serverDisabledKinds;
   final bool keepBackgroundConnection;
+  // Retained for storage compatibility; OS authorization controls prompting.
   final bool notificationPermissionRequested;
   final bool autoConnectOnLaunch;
   final Set<String> lastConnectedServerIds;

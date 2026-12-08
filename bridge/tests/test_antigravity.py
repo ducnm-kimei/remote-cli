@@ -401,7 +401,9 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(self.request("POST", "/permissions/agy/reply", {"decision": "once"})[0], 404)
         events = self.frames(channel, sid)
         self.assertFalse(any(row["type"].startswith("permission.") for row in events))
-        tools = [row["data"]["part"] for row in events if row["type"] == "part.updated"]
+        tools = [row["data"]["part"] for row in events if row["type"] == "part.updated"
+                 and row["data"]["part"]["type"] == "tool"]
+        self.assertTrue(tools)
         self.assertEqual(tools[-1]["status"], "error")
         self.assertEqual(self.bridge.runtimes[sid].status, "idle")
 

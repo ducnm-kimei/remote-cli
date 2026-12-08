@@ -23,54 +23,164 @@ ProviderProfile profile({bool setAsDefault = false}) => ProviderProfile(
 
 void main() {
   for (final removing in [false, true]) {
-    test('${removing ? 'remove' : 'install'} never disposes or restarts while another directory is busy', () async {
-      final client = FakeProviderClient()
-        ..globalList = const [
-          OpencodeSession(id: 'cli-attach', directory: '/fixture/other'),
-        ]
-        ..statuses['/fixture/other'] = {
-          'cli-attach': const OpencodeSessionStatus(type: 'busy'),
-        };
-      final commands = <String>[];
-      final ssh = FakeSshConnection()
-        ..sftp = (FakeRemoteSftp()
-          ..files['/fixture/.config/opencode/opencode.json'] =
-              '{"provider":{"xingchi":{"name":"Old"}}}'
-          ..files['/fixture/.config/opencode/xingchi.key'] = 'fixture-old')
-        ..execHandler = (command) {
-          commands.add(command);
-          if (command == 'printf %s "\$HOME"') return execOutput('/fixture');
-          if (command == OpencodeBootstrap.restartCommand) {
-            if (removing) {
-              client.providers.clear();
-            } else {
-              client.providers['xingchi'] = profile().models.toSet();
+    test(
+      '${removing ? 'remove' : 'install'} never disposes or restarts while another directory is busy',
+      () async {
+        final client = FakeProviderClient()
+          ..globalList = const [
+            OpencodeSession(id: 'cli-attach', directory: '/fixture/other'),
+          ]
+          ..statuses['/fixture/other'] = {
+            'cli-attach': const OpencodeSessionStatus(type: 'busy'),
+          };
+        final commands = <String>[];
+        final ssh = FakeSshConnection()
+          ..sftp = (FakeRemoteSftp()
+            ..files['/fixture/.config/opencode/opencode.json'] =
+                '{"provider":{"xingchi":{"name":"Old"}}}'
+            ..files['/fixture/.config/opencode/xingchi.key'] = 'fixture-old')
+          ..execHandler = (command) {
+            commands.add(command);
+            if (command == 'printf %s "\$HOME"') return execOutput('/fixture');
+            if (command == OpencodeBootstrap.restartCommand) {
+              if (removing) {
+                client.providers.clear();
+              } else {
+                client.providers['xingchi'] = profile().models.toSet();
+              }
             }
-          }
-          if (command == OpencodeBootstrap.loginLookup) {
-            return execOutput('/fixture/bin/opencode');
-          }
-          if (command == OpencodeBootstrap.healthCommand) {
-            return execOutput('{"healthy":true,"version":"1.19.6"}\n200');
-          }
-          return execOutput('');
-        };
-      if (removing) client.providers['xingchi'] = profile().models.toSet();
-      final installer = ProviderInstaller();
-      if (removing) {
-        await installer.remove(ssh: ssh, client: client, providerKey: 'xingchi');
-      } else {
-        await installer.install(
-          ssh: ssh,
-          client: client,
-          profile: profile(),
-          secret: 'fixture-new',
+            if (command == OpencodeBootstrap.loginLookup) {
+              return execOutput('/fixture/bin/opencode');
+            }
+            if (command == OpencodeBootstrap.healthCommand) {
+              return execOutput('{"healthy":true,"version":"1.19.6"}\n200');
+            }
+            return execOutput('');
+          };
+        if (removing) client.providers['xingchi'] = profile().models.toSet();
+        final installer = ProviderInstaller();
+        final result = removing
+            ? await installer.remove(
+                ssh: ssh,
+                client: client,
+                providerKey: 'xingchi',
+              )
+            : await installer.install(
+                ssh: ssh,
+                client: client,
+                profile: profile(),
+                secret: 'fixture-new',
+              );
+        expect(client.disposeCalls, 0);
+        expect(commands, isNot(contains(OpencodeBootstrap.restartCommand)));
+        expect(result.application.applied, isFalse);
+        expect(result.application.activity.count, 1);
+        expect(
+          result.application.message,
+          contains('Đã lưu. Sẽ có hiệu lực khi khởi động lại opencode'),
         );
-      }
-      expect(client.disposeCalls, 0);
-      expect(commands, isNot(contains(OpencodeBootstrap.restartCommand)));
-    });
+        final sftp = ssh.sftp!;
+        expect(
+          sftp.files[result.backupPath],
+          '{"provider":{"xingchi":{"name":"Old"}}}',
+        );
+        expect(sftp.files[result.keyBackupPath], 'fixture-old');
+        expect(sftp.modes[result.backupPath], 0x180);
+        expect(sftp.modes[result.keyBackupPath], 0x180);
+        const configPath = '/fixture/.config/opencode/opencode.json';
+        const keyPath = '/fixture/.config/opencode/xingchi.key';
+        final config = jsonDecode(sftp.files[configPath]!) as Map;
+        expect((config['provider'] as Map).containsKey('xingchi'), !removing);
+        expect(sftp.files[keyPath], removing ? isNull : 'fixture-new');
+      },
+    );
+
+    test(
+      '${removing ? 'remove' : 'install'} saves with backup when activity is unverifiable',
+      () async {
+        final client = FakeProviderClient()
+          ..failedQuestions.add('/fixture/project');
+        final sftp = FakeRemoteSftp()
+          ..files['/fixture/.config/opencode/opencode.json'] =
+              '{"provider":{"xingchi":{}}}'
+          ..files['/fixture/.config/opencode/xingchi.key'] = 'fixture-old';
+        final commands = <String>[];
+        final ssh = FakeSshConnection()
+          ..sftp = sftp
+          ..execHandler = (command) {
+            commands.add(command);
+            return execOutput('/fixture');
+          };
+        final result = removing
+            ? await ProviderInstaller().remove(
+                ssh: ssh,
+                client: client,
+                providerKey: 'xingchi',
+              )
+            : await ProviderInstaller().install(
+                ssh: ssh,
+                client: client,
+                profile: profile(),
+                secret: 'fixture-new',
+              );
+        expect(result.application.applied, isFalse);
+        expect(result.application.activity.complete, isFalse);
+        expect(
+          result.application.message,
+          contains('Không kiểm tra được toàn bộ'),
+        );
+        expect(sftp.files[result.backupPath], isNotNull);
+        expect(sftp.files[result.keyBackupPath], 'fixture-old');
+        expect(client.disposeCalls, 0);
+        expect(commands, ['printf %s "\$HOME"']);
+      },
+    );
+
+    test(
+      '${removing ? 'remove' : 'install'} reloads immediately when every directory is idle',
+      () async {
+        final client = FakeProviderClient();
+        if (removing) client.providers['xingchi'] = profile().models.toSet();
+        client.onDispose = () {
+          if (removing) {
+            client.providers.remove('xingchi');
+          } else {
+            client.providers['xingchi'] = profile().models.toSet();
+          }
+        };
+        final ssh = FakeSshConnection()
+          ..sftp = (FakeRemoteSftp()
+            ..files['/fixture/.config/opencode/opencode.json'] =
+                '{"provider":{"xingchi":{}}}')
+          ..execHandler = (_) => execOutput('/fixture');
+        final result = removing
+            ? await ProviderInstaller().remove(
+                ssh: ssh,
+                client: client,
+                providerKey: 'xingchi',
+              )
+            : await ProviderInstaller().install(
+                ssh: ssh,
+                client: client,
+                profile: profile(),
+                secret: 'fixture-new',
+              );
+        expect(result.application.applied, isTrue);
+        expect(client.disposeCalls, 1);
+      },
+    );
   }
+
+  test(
+    'preview masks an API-like provider ID including its key file reference',
+    () {
+      final preview = ProviderConfigMerger.preview(
+        profile().copyWithForTest(providerKey: 'sk-fixture-provider-id'),
+      );
+      expect(preview, isNot(contains('sk-fixture-provider-id')));
+      expect(preview, contains('<provider-id>'));
+    },
+  );
 
   test('installs provider while preserving unrelated config and providers', () {
     final source = <String, dynamic>{

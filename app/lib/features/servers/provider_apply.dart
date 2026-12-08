@@ -19,7 +19,8 @@ class ProviderChange {
   Future<bool> verified(OpencodeClient client) async => auth
       ? (await client.providerCatalog()).connectedIds.contains(providerKey) ==
             shouldExist
-      : await client.hasProvider(providerKey, modelIds: modelIds) == shouldExist;
+      : await client.hasProvider(providerKey, modelIds: modelIds) ==
+            shouldExist;
 }
 
 class ProviderApplyResult {
@@ -68,8 +69,7 @@ class ProviderApplier {
     var activity = await loadProviderActivity(client);
     Future<bool> allowed() async {
       if (activity.idle || approved?.covers(activity) == true) return true;
-      if (confirmInterruption == null ||
-          !await confirmInterruption(activity)) {
+      if (confirmInterruption == null || !await confirmInterruption(activity)) {
         return false;
       }
       approved = activity;
