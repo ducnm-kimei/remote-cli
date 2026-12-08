@@ -193,6 +193,28 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   @override
   bool get supportsImageInput => capabilities.imageInput;
 
+  @override
+  bool get supportsContextCompaction => capabilities.compact;
+  @override
+  String? get contextCompactionUnavailableReason => capabilities.compactReason;
+
+  @override
+  Future<void> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) => runContextCompaction(
+    sessionId,
+    directory: directory,
+    compact: () async {
+      await bridge.request(
+        'POST',
+        '/sessions/${Uri.encodeComponent(local(sessionId))}/compact',
+        body: {},
+      );
+    },
+  );
+
   OpencodeSession normalizeSession(BridgeSession session) {
     _sessions[session.id] = session;
     _statuses[session.id] = session.status.name;
@@ -852,6 +874,8 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         });
       case 'session.resume_failed':
         yield normalized(event.type, data);
+      case 'session.compacted':
+        yield normalized('message.refresh', {});
       case 'session.recovered':
         final message = data['message'];
         if (message is String && message.isNotEmpty) {

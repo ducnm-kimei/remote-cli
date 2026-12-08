@@ -50,14 +50,40 @@ class _GoldenBridgeWire extends RcBridgeClient {
 }
 
 class _FixtureClient extends BridgeSessionClient {
-  _FixtureClient(this.history, {this.busy = true})
-    : super(
-        _GoldenBridgeWire(),
-        AgentBackendId.claude,
-        BridgeBackendInfo.fromJson({'id': 'claude', 'installed': true}),
-      );
+  _FixtureClient(
+    this.history, {
+    this.busy = true,
+    bool compactSupported = false,
+  }) : super(
+         _GoldenBridgeWire(),
+         AgentBackendId.claude,
+         BridgeBackendInfo.fromJson({
+           'id': 'claude',
+           'installed': true,
+           if (compactSupported)
+             'capabilities': {
+               'sessions': true,
+               'history': true,
+               'prompt': true,
+               'interrupt': true,
+               'permissions': true,
+               'models': true,
+               'compact': true,
+             },
+         }),
+       );
   final List<Map<String, dynamic>> history;
   final bool busy;
+  int compactions = 0;
+  @override
+  Future<void> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) async {
+    compactions++;
+  }
+
   @override
   Future<BridgeSession> refreshSession(String id) async =>
       BridgeSession.fromJson({
@@ -113,7 +139,11 @@ void main() {
         'reasoning': 0,
         'cache': {'read': 150000, 'write': 222},
       };
-      final client = _FixtureClient(history, busy: false);
+      final client = _FixtureClient(
+        history,
+        busy: false,
+        compactSupported: true,
+      );
       final lane = Lane(
         id: _id,
         backend: AgentBackendId.claude,
@@ -145,6 +175,14 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('context-meter')), findsOneWidget);
+      expect(client.compactions, 0);
+      expect(
+        find.byKey(const ValueKey('context-budget-warning')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('compact-context-warning')));
+      await tester.pumpAndSettle();
+      expect(client.compactions, 1);
       await tester.tap(find.byKey(const ValueKey('context-meter')));
       await tester.pumpAndSettle();
       expect(
@@ -155,6 +193,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Context của lane'), findsOneWidget);
+      expect(find.byKey(const ValueKey('compact-context')), findsOneWidget);
       await tester.tap(find.text('Chuyển tài khoản/CLI…'));
       await tester.pumpAndSettle();
       expect(find.byType(AccountHandoffChoices), findsOneWidget);

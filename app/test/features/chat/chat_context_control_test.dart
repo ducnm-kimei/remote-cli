@@ -5,6 +5,29 @@ import 'package:remote_cli/features/handoff/handoff_policy.dart';
 
 void main() {
   testWidgets(
+    'native compaction remains reachable before the CLI reports usage',
+    (tester) async {
+      var tapped = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ChatContextControl(
+              decision: const HandoffDecision(),
+              budget: 150000,
+              usageKnown: false,
+              onTap: () => tapped = true,
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Context'), findsOneWidget);
+      expect(find.text('0'), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('context-meter')));
+      expect(tapped, isTrue);
+    },
+  );
+  testWidgets(
     'unknown model window describes the budget without a context percentage',
     (tester) async {
       final semantics = tester.ensureSemantics();

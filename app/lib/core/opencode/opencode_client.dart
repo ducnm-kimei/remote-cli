@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'models.dart';
+import 'message_id.dart';
 import 'chat_models.dart';
 import 'onboarding_models.dart';
 import 'semver.dart';
@@ -169,6 +170,8 @@ class OpencodeClient {
   bool get supportsTodos => true;
   bool get supportsProviderLogin => true;
   bool get supportsDefaultModelUpdate => true;
+  bool get supportsContextCompaction => true;
+  String? get contextCompactionUnavailableReason => null;
 
   // Keep the transport's const construction and identity stable when settings
   // change. The resolver also covers deferred delivery after a lane handoff.
@@ -604,6 +607,75 @@ class OpencodeClient {
       },
     );
   });
+
+  Future<void> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) => runContextCompaction(
+    sessionId,
+    directory: directory,
+    compact: () async {
+      if (protocol == OpencodeProtocol.v2) {
+        await request(
+          'POST',
+          '/session/${Uri.encodeComponent(sessionId)}/compact',
+          body: {'id': newMessageId(), 'delivery': 'queue'},
+        );
+        return;
+      }
+      final selected =
+          model ?? (await chatOptions(directory: directory)).defaultModel;
+      if (selected == null) {
+        throw StateError('Hãy chọn model trước khi nén context.');
+      }
+      final result = await request(
+        'POST',
+        '/session/${Uri.encodeComponent(sessionId)}/summarize',
+        query: {'directory': directory},
+        body: {
+          'providerID': selected.providerId,
+          'modelID': selected.modelId,
+          'auto': false,
+        },
+        requestTimeout: const Duration(minutes: 2),
+      );
+      if (result != true) {
+        throw StateError('CLI chưa xác nhận yêu cầu nén context.');
+      }
+    },
+  );
+
+  Future<void> runContextCompaction(
+    String sessionId, {
+    required String directory,
+    required Future<void> Function() compact,
+  }) {
+    if (!supportsContextCompaction) {
+      throw UnsupportedError(
+        contextCompactionUnavailableReason ?? 'CLI chưa hỗ trợ nén context.',
+      );
+    }
+    final actions = _actions;
+    if (actions.queues.containsKey(sessionId) ||
+        actions.interrupts.containsKey(sessionId) ||
+        actions.unconfirmed.containsKey(sessionId)) {
+      throw StateError('Phiên đang bận; hãy chờ trước khi nén context.');
+    }
+    return sendTurn(sessionId, null, () async {
+      final statuses = await sessionStatus(directory: directory);
+      final permissions = await pendingPermissions(directory: directory);
+      final questions = await pendingQuestions(directory: directory);
+      if (statuses[sessionId]?.isBusy == true ||
+          permissions.any((request) => request.sessionId == sessionId) ||
+          questions.any((request) => request.sessionId == sessionId)) {
+        throw StateError(
+          'Phiên đang chạy hoặc chờ phản hồi; chưa thể nén context.',
+        );
+      }
+      await compact();
+    });
+  }
 
   Future<void> abort(String sessionId, {required String directory}) =>
       interruptTurn(

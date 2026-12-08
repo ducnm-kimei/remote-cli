@@ -673,6 +673,15 @@ class MultiAgentClient extends OpencodeClient {
   });
 
   @override
+  Future<void> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) =>
+      forSession(sessionId)
+          .compactSession(sessionId, directory: directory, model: model);
+
+  @override
   Future<void> abort(String sessionId, {required String directory}) {
     final native = forSession(sessionId);
     final openCode = backendForSession(sessionId) == AgentBackendId.opencode;
@@ -789,6 +798,8 @@ BackendCapabilities capabilitiesFor(OpencodeClient? client, String id) {
     final selected = client is MultiAgentClient ? client.opencode : client;
     return BackendCapabilities.opencode(
       imageInput: selected?.supportsImageInput ?? true,
+      compact: selected?.supportsContextCompaction ?? false,
+      compactReason: selected?.contextCompactionUnavailableReason,
     );
   }
   final selected = client is MultiAgentClient

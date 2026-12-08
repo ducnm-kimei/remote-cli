@@ -69,11 +69,13 @@ class ChatContextControl extends StatelessWidget {
     required this.decision,
     required this.budget,
     required this.onTap,
+    this.usageKnown = true,
   });
 
   final HandoffDecision decision;
   final int budget;
   final VoidCallback onTap;
+  final bool usageKnown;
 
   @override
   Widget build(BuildContext context) {
@@ -91,36 +93,41 @@ class ChatContextControl extends StatelessWidget {
       context,
     );
     return Semantics(
-      label:
-          'Context ${tokenLabel(decision.contextTokens)}${knownWindow
-              ? ' trên ${tokenLabel(limit)}, ${(fraction * 100).round()} phần trăm'
-              : budget > 0
-              ? ', ngân sách ${tokenLabel(budget)}'
-              : ', chưa rõ cửa sổ model'}',
+      label: !usageKnown
+          ? 'Chưa có số liệu context từ CLI'
+          : 'Context ${tokenLabel(decision.contextTokens)}${knownWindow
+                ? ' trên ${tokenLabel(limit)}, ${(fraction * 100).round()} phần trăm'
+                : budget > 0
+                ? ', ngân sách ${tokenLabel(budget)}'
+                : ', chưa rõ cửa sổ model'}',
       child: ChatControl(
         key: const ValueKey('context-meter'),
-        label: tokenLabel(decision.contextTokens),
-        tooltip: knownWindow
+        label: usageKnown ? tokenLabel(decision.contextTokens) : 'Context',
+        tooltip: !usageKnown
+            ? 'Chưa có số liệu context từ CLI'
+            : knownWindow
             ? 'Context của lane'
             : 'Context ${tokenLabel(decision.contextTokens)}${budget > 0 ? ' / ngân sách ${tokenLabel(budget)}' : ' · chưa rõ cửa sổ model'}',
         onPressed: onTap,
-        child: SizedBox(
-          width: 22,
-          height: 4,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(2),
-            child: ExcludeSemantics(
-              child: LinearProgressIndicator(
-                value: fraction,
-                color: color,
-                backgroundColor: IosColors.resolve(
-                  IosColors.separator,
-                  context,
+        child: !usageKnown
+            ? null
+            : SizedBox(
+                width: 22,
+                height: 4,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: ExcludeSemantics(
+                    child: LinearProgressIndicator(
+                      value: fraction,
+                      color: color,
+                      backgroundColor: IosColors.resolve(
+                        IosColors.separator,
+                        context,
+                      ),
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
-        ),
       ),
     );
   }
