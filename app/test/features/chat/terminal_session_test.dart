@@ -15,6 +15,7 @@ import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/chat_reducer.dart' as chat;
 import 'package:remote_cli/features/chat/chat_state.dart';
 import 'package:remote_cli/features/chat/terminal_session_confirmation.dart';
+import 'package:remote_cli/features/chat/terminal_queue_controller.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/lanes/lane_reducer.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
@@ -37,6 +38,10 @@ class _MetadataBridge extends RcBridgeClient {
   String? rejectionCode;
   int reads = 0;
   int sessionLists = 0;
+  int queueReads = 0;
+  bool queueCapability = false;
+  bool interruptCapability = true;
+  bool? injectable;
   final confirmed = <bool>[];
   final history = <BridgeMessage>[];
   @override
@@ -114,6 +119,23 @@ class _MetadataBridge extends RcBridgeClient {
       'duplicate': false,
     });
   }
+
+  @override
+  Future<TerminalQueueSnapshot> terminalQueue(String sessionId) async {
+    queueReads++;
+    return TerminalQueueSnapshot(injectable: injectable, items: const []);
+  }
+
+  @override
+  Future<void> enqueueTerminalQueue(
+    String sessionId, {
+    required String id,
+    required String text,
+    required TerminalQueueMode mode,
+  }) async {}
+
+  @override
+  Future<void> cancelTerminalQueueItem(String sessionId, String itemId) async {}
 }
 
 BridgeSessionClient _client(_MetadataBridge bridge) => BridgeSessionClient(
@@ -127,7 +149,8 @@ BridgeSessionClient _client(_MetadataBridge bridge) => BridgeSessionClient(
       'sessions': true,
       'prompt': true,
       'history': true,
-      'interrupt': true,
+      'interrupt': bridge.interruptCapability,
+      'terminalQueue': bridge.queueCapability,
     },
   }),
 );
@@ -745,6 +768,235 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(seconds: 20));
         expect(bridge.reads, beforeLeaving);
+      },
+    );
+
+    testWidgets(
+      'only an injectable rcc session switches the composer to the queue',
+      (tester) async {
+        final bridge = _MetadataBridge()
+          ..queueCapability = true
+          ..injectable = null;
+        final client = _client(bridge);
+        final lane = _lane(client, bridge);
+        const key = (serverId: 'server', sessionId: 'claude:native');
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            progressPromptProvider.overrideWith((ref) async => null),
+            laneClientProvider('server').overrideWithValue(client),
+            lanesControllerProvider('server').overrideWith(
+              () => FakeLanesController(
+                'server',
+                LaneState(lanes: {lane.id: lane}),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(bridge.close);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: ChatScreen(serverId: 'server', lane: lane),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await container
+            .read(terminalQueueControllerProvider(key).notifier)
+            .restored;
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản'),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('rcc-queue-hint')), findsOneWidget);
+        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+        expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
+
+        bridge.injectable = true;
+        await container
+            .read(terminalQueueControllerProvider(key).notifier)
+            .refresh();
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('Phiên mở qua rcc'), findsOneWidget);
+        expect(find.byKey(const ValueKey('queue-mode')), findsOneWidget);
+        expect(find.byKey(const ValueKey('queue-send')), findsOneWidget);
+        expect(find.byKey(const ValueKey('chat-send')), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+        container.dispose();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'queue polls every 3 seconds while live and stops after leaving the screen',
+      (tester) async {
+        final bridge = _MetadataBridge()
+          ..queueCapability = true
+          ..injectable = null;
+        final client = _client(bridge);
+        final lane = _lane(client, bridge);
+        const key = (serverId: 'server', sessionId: 'claude:native');
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            progressPromptProvider.overrideWith((ref) async => null),
+            laneClientProvider('server').overrideWithValue(client),
+            lanesControllerProvider('server').overrideWith(
+              () => FakeLanesController(
+                'server',
+                LaneState(lanes: {lane.id: lane}),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(bridge.close);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: ChatScreen(serverId: 'server', lane: lane),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await container
+            .read(terminalQueueControllerProvider(key).notifier)
+            .restored;
+        await tester.pump();
+        final before = bridge.queueReads;
+        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(bridge.queueReads, greaterThan(before));
+        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+
+        bridge.injectable = true;
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('queue-send')), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox());
+        final stopped = bridge.queueReads;
+        await tester.pump(const Duration(seconds: 6));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(bridge.queueReads, stopped);
+        container.dispose();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'busy terminal without interrupt keeps the normal send button',
+      (tester) async {
+        final bridge = _MetadataBridge()
+          ..status = 'busy'
+          ..state = 'running'
+          ..interruptCapability = false;
+        final client = _client(bridge);
+        final lane = _lane(client, bridge);
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            progressPromptProvider.overrideWith((ref) async => null),
+            laneClientProvider('server').overrideWithValue(client),
+            lanesControllerProvider('server').overrideWith(
+              () => FakeLanesController(
+                'server',
+                LaneState(lanes: {lane.id: lane}),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(bridge.close);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: ChatScreen(serverId: 'server', lane: lane),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
+        expect(find.byKey(const ValueKey('chat-stop')), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+        container.dispose();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'closing rcc returns to the normal send button even while injectable stays true',
+      (tester) async {
+        final bridge = _MetadataBridge()
+          ..queueCapability = true
+          ..injectable = true;
+        final client = _client(bridge);
+        final lane = _lane(client, bridge);
+        const key = (serverId: 'server', sessionId: 'claude:native');
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            progressPromptProvider.overrideWith((ref) async => null),
+            laneClientProvider('server').overrideWithValue(client),
+            lanesControllerProvider('server').overrideWith(
+              () => FakeLanesController(
+                'server',
+                LaneState(lanes: {lane.id: lane}),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(bridge.close);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: ChatScreen(serverId: 'server', lane: lane),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await container
+            .read(terminalQueueControllerProvider(key).notifier)
+            .restored;
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('queue-send')), findsOneWidget);
+
+        bridge
+          ..live = false
+          ..kind = null
+          ..status = 'idle'
+          ..state = 'idle';
+        await container.read(chatControllerProvider(key).notifier).refresh();
+        await tester.pumpAndSettle();
+
+        expect(
+          container.read(terminalQueueControllerProvider(key)).injectable,
+          isTrue,
+        );
+        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+        expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox());
+        container.dispose();
+        await tester.pump();
       },
     );
   }

@@ -550,6 +550,31 @@ class RcBridgeClient {
     await request('POST', '${_sessionPath(sessionId)}/interrupt');
   }
 
+  Future<TerminalQueueSnapshot> terminalQueue(String sessionId) async =>
+      TerminalQueueSnapshot.fromJson(
+        bridgeObject(await request('GET', '${_sessionPath(sessionId)}/queue')),
+      );
+
+  Future<void> enqueueTerminalQueue(
+    String sessionId, {
+    required String id,
+    required String text,
+    required TerminalQueueMode mode,
+  }) async {
+    await request(
+      'POST',
+      '${_sessionPath(sessionId)}/queue',
+      body: {'id': id, 'text': text, 'mode': mode.name},
+    );
+  }
+
+  Future<void> cancelTerminalQueueItem(String sessionId, String itemId) async {
+    await request(
+      'DELETE',
+      '${_sessionPath(sessionId)}/queue/${Uri.encodeComponent(itemId)}',
+    );
+  }
+
   Future<List<BridgePermission>> permissions() async => bridgePermissions(
     await request('GET', '/permissions'),
     onInvalid: () =>
