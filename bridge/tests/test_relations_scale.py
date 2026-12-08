@@ -1,0 +1,222 @@
+"""117: a large relationship forest stays indexed and off the bridge lock."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import datetime
+import os
+from pathlib import Path
+import sqlite3
+import statistics
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from test_bridge import ROOT, rc
+import test_auto_archive as archives
+import test_session_links as trees
+
+
+class SessionLinksScaleTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="scale-", dir=ROOT / "bridge")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.at = 1800000000
+        self.links = rc.SessionLinks(self.root, lambda: self.at)
+        self.closed = {}
+        self.accounts = ["acct%d" % index for index in range(4)]
+        rows, nodes = [], {}
+        for account in self.accounts:
+            for index in range(2000):
+                parent = "claude:%s:root-%d" % (account, index // 5)
+                child = "opencode:ses_%s_%d" % (account, index)
+                rows.append((child, parent))
+                nodes[parent] = nodes[child] = None
+                self.closed[child] = True
+        with self.links.connect() as db:
+            db.executemany("INSERT INTO edges VALUES (?,?)", rows)
+            db.executemany("INSERT INTO nodes VALUES (?,?,0)", nodes.items())
+        self.roots = ["claude:%s:root-%d" % (account, index)
+                      for account in self.accounts for index in range(0, 400, 10)]
+        for key in self.roots:
+            self.closed[key] = True
+
+    def check(self, key):
+        return self.links.check(key, lambda child, seen: self.closed.get(child))
+
+    def _tracked(self, statements):
+        connect = self.links.connect
+
+        @contextmanager
+        def tracked():
+            with connect() as db:
+                db.set_trace_callback(statements.append)
+                yield db
+
+        return tracked
+
+    def test_check_reads_only_the_indexed_subtree(self):
+        statements = []
+        with mock.patch.object(self.links, "connect", side_effect=self._tracked(statements)):
+            result = self.check("claude:acct0:root-0")
+        self.assertFalse(result["blocked"])
+        self.assertEqual(result["hasChildren"], True)
+        # 8000 edges exist, but this root only names five of them.
+        self.assertFalse(any(sql.strip() == "SELECT opened,opener FROM edges" for sql in statements))
+        self.assertLess(len([sql for sql in statements if sql.lstrip().startswith("SELECT")]), 60)
+
+    def test_no_change_native_merge_never_takes_the_write_lock(self):
+        relations = [("claude:acct0:root-0", "claude:acct0:root-0:agent-a", "/tmp/a"),
+                     ("claude:acct0:root-1", "claude:acct0:root-1:agent-b", "/tmp/b")]
+        self.assertEqual(self.links.merge_native_children(relations), (2, set()))
+        blocker = sqlite3.connect(str(self.links.database), timeout=0.2, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            with mock.patch.object(rc.time, "time", return_value=self.at):
+                self.assertEqual(self.links.merge_native_children(relations), (0, set()))
+            self.assertLess(time.monotonic() - started, 1.0)
+        finally:
+            blocker.rollback()
+            blocker.close()
+        self.assertEqual(len(self.links.parents(["claude:acct0:root-0:agent-a"])), 1)
+
+    def test_protect_many_and_observe_many_use_one_transaction_each(self):
+        statements = []
+        with mock.patch.object(self.links, "connect", side_effect=self._tracked(statements)):
+            self.links.protect_many([("opencode:ses_%d" % index, True, None) for index in range(500)])
+            self.links.observe_many([("opencode:ses_%d" % index, True, None) for index in range(500)])
+        self.assertEqual(sum(sql == "BEGIN IMMEDIATE" for sql in statements), 2)
+
+    def test_eight_concurrent_checks_have_p95_under_one_second(self):
+        durations, errors = [], []
+
+        def worker(worker_index):
+            for turn in range(6):
+                key = self.roots[(worker_index * 6 + turn) % len(self.roots)]
+                started = time.monotonic()
+                try:
+                    self.check(key)
+                except Exception as error:  # noqa: BLE001 - reported below
+                    errors.append(error)
+                durations.append(time.monotonic() - started)
+
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertFalse(errors)
+        p95 = sorted(durations)[int(len(durations) * .95)]
+        print("session-links/check p95=%.3fs n=%d" % (p95, len(durations)))
+        self.assertLess(p95, 1.0, durations)
+
+
+class RouteScaleTest(unittest.TestCase):
+    setUp = archives.AutoArchiveTest.setUp
+    open = archives.AutoArchiveTest.open
+    transcript = archives.AutoArchiveTest.transcript
+    value = archives.AutoArchiveTest.value
+    flag = archives.AutoArchiveTest.flag
+    scan = archives.AutoArchiveTest.scan
+    request = trees.BridgeTreeTest.request
+
+    def warm(self):
+        transcripts = []
+        for index in range(420):
+            sid, path = self.transcript(age=index % 600, prime=False)
+            transcripts.append((sid, path))
+        rows = []
+        for account in ("acct0", "acct1", "acct2", "acct3"):
+            for index in range(2000):
+                rows.append(("opencode:ses_%s_%d" % (account, index),
+                             "claude:%s:root-%d" % (account, index // 5)))
+        with self.bridge.session_links.connect() as db:
+            db.executemany("INSERT INTO edges VALUES (?,?)", rows)
+        self.bridge.refresh_snapshot(force=True)
+        return transcripts
+
+    def test_concurrent_route_latency_for_relation_heavy_state(self):
+        with mock.patch.object(rc.BridgeHTTPServer, "request_queue_size", 64):
+            self.server = rc.BridgeHTTPServer(0, self.bridge)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        transcripts = self.warm()
+        sid = transcripts[0][0]
+        root = {"backend": "opencode", "id": "ses_acct0_0"}
+        jobs = [
+            ("POST", "/session-links/check", {"session": root}),
+            ("POST", "/session-links/protect", {"protections": [
+                {"session": {"backend": "opencode", "id": "ses_acct1_1"}, "pinned": True}]}),
+            ("GET", "/sessions/" + sid, None),
+        ]
+        # Warm the HTTP server and all caches before measuring.
+        for method, path, body in jobs:
+            self.assertEqual(self.request(method, path, body)[0], 200)
+        durations, failures = [], []
+
+        def worker(worker_index):
+            for turn in range(4):
+                method, path, body = jobs[(worker_index + turn) % len(jobs)]
+                started = time.monotonic()
+                try:
+                    status, result = self.request(method, path, body)
+                except Exception as error:  # noqa: BLE001 - reported below
+                    failures.append((method, path, repr(error)))
+                    continue
+                durations.append(time.monotonic() - started)
+                if status != 200:
+                    failures.append((method, path, status, result))
+
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertFalse(failures, failures[:2])
+        p95 = sorted(durations)[int(len(durations) * .95)]
+        print("routes p95=%.3fs n=%d" % (p95, len(durations)))
+        self.assertLess(p95, 1.0, durations)
+
+
+class StaleNativeAgentTest(unittest.TestCase):
+    setUp = archives.AutoArchiveTest.setUp
+    open = archives.AutoArchiveTest.open
+    transcript = archives.AutoArchiveTest.transcript
+    value = archives.AutoArchiveTest.value
+
+    def agent(self, transcript, name="agent-pending"):
+        directory = transcript.parent / transcript.stem / "subagents"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / (name + ".jsonl")
+        path.write_text('{"type":"user","message":{"content":[{"type":"tool_use","id":"pending"}]}}\n')
+        return path
+
+    def test_interrupted_native_subagent_closes_only_after_parent_is_gone_and_thirty_minutes(self):
+        parent, transcript = self.transcript(age=1000)
+        path = self.agent(transcript)
+        parent_key = self.bridge.relation_key("claude", parent)
+        child_key = parent_key + ":agent-pending"
+        self.bridge.session_links.merge_native_children([(parent_key, child_key, str(path))])
+        self.assertFalse(self.bridge.relation_closed(child_key))
+        # A live parent lease keeps the previous fail-closed behaviour.
+        with self.bridge.session_links.connect() as db:
+            db.execute("INSERT OR REPLACE INTO leases VALUES (?,?,?)", (parent_key, os.getpid(), 100))
+        old = datetime.datetime.now().timestamp() - 1860
+        os.utime(path, (old, old))
+        with mock.patch.object(rc, "process_started", return_value=100):
+            self.assertFalse(self.bridge.relation_closed(child_key))
+        with self.bridge.session_links.connect() as db:
+            db.execute("DELETE FROM leases WHERE id=?", (parent_key,))
+        self.assertTrue(self.bridge.relation_closed(child_key))
+        # A recently written interrupted child is still unknown/open.
+        os.utime(path, None)
+        self.assertFalse(self.bridge.relation_closed(child_key))
+
+
+if __name__ == "__main__":
+    unittest.main()
