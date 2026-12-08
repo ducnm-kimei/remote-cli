@@ -39,8 +39,10 @@ class FakeBridgeForwarder implements PortForwarder {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
-  const healthy =
-      '{"version":"1.3.0","pid":42,"backends":[{"id":"claude","installed":true}]}\n200';
+  final sha = 'a' * 64;
+  final healthy =
+      '{"version":"1.3.0","pid":42,"scriptSha256":"$sha",'
+      '"backends":[{"id":"claude","installed":true}]}\n200';
 
   test(
     'bundle asset is byte-identical to the canonical server script',
@@ -89,7 +91,7 @@ void main() {
           return execOutput('Python 3.8.20');
         }
         if (command == RcBridgeBootstrap.uploadCommand) {
-          return execOutput('unchanged');
+          return execOutput('unchanged $sha');
         }
         if (command == RcBridgeBootstrap.healthCommand) {
           return execOutput(healthy);
@@ -124,10 +126,11 @@ void main() {
           return execOutput('Python 3.12.1');
         }
         if (command == RcBridgeBootstrap.uploadCommand) {
-          return execOutput('changed');
+          return execOutput('changed $sha');
         }
         if (command == RcBridgeBootstrap.healthCommand) {
-          return execOutput(healthy);
+          // The process that was already running loaded the previous script.
+          return execOutput(healthy.replaceFirst(sha, 'b' * 64));
         }
         return execOutput('');
       });
@@ -234,7 +237,7 @@ void main() {
         return execOutput('Python 3.10.0');
       }
       if (command == RcBridgeBootstrap.uploadCommand) {
-        return execOutput('unchanged');
+        return execOutput('unchanged $sha');
       }
       if (command == RcBridgeBootstrap.healthCommand) {
         return execOutput('{}\n401');
@@ -269,7 +272,7 @@ void main() {
         return execOutput('Python 3.12.1');
       }
       if (command == RcBridgeBootstrap.uploadCommand) {
-        return execOutput('unchanged');
+        return execOutput('unchanged $sha');
       }
       if (command == RcBridgeBootstrap.healthCommand) {
         return execOutput(
@@ -294,6 +297,50 @@ void main() {
     );
   });
 
+  for (final (name, running) in [
+    ('a bridge that reports no script hash', ''),
+    ('a bridge still running older code', '"scriptSha256":"${'b' * 64}",'),
+  ]) {
+    test('unchanged file still restarts $name', () async {
+      var restarted = false;
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged $sha');
+        }
+        if (command == RcBridgeBootstrap.startCommand) restarted = true;
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            restarted
+                ? healthy
+                : healthy.replaceFirst('"scriptSha256":"$sha",', running),
+          );
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'stale',
+        loadScript: () async => 'script',
+      );
+      expect((await bootstrap.ensureServer()).scriptSha256, sha);
+      await bootstrap.ensureServer();
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.stopListenerCommand),
+        hasLength(1),
+      );
+      expect(
+        exec.timeouts[exec.commands.indexOf(
+          RcBridgeBootstrap.stopListenerCommand,
+        )],
+        const Duration(seconds: 30),
+      );
+    });
+  }
+
   test('checksum uploader only writes on difference and atomically replaces private file', () async {
     final temp = await Directory('test/core/bridge').createTemp('upload-');
     try {
@@ -314,14 +361,14 @@ void main() {
         return output.trim();
       }
 
-      expect(await upload('first'), 'changed');
+      expect(await upload('first'), matches(r'^changed [0-9a-f]{64}$'));
       final target = File(
         '${temp.path}/.local/share/remote-cli/bridge/rc_bridge.py',
       );
       final modified = (await target.stat()).modified;
-      expect(await upload('first'), 'unchanged');
+      expect(await upload('first'), matches(r'^unchanged [0-9a-f]{64}$'));
       expect((await target.stat()).modified, modified);
-      expect(await upload('second'), 'changed');
+      expect(await upload('second'), matches(r'^changed [0-9a-f]{64}$'));
       expect(await target.readAsString(), 'second');
       expect((await target.stat()).mode & 0x1ff, 0x180);
     } finally {
@@ -384,7 +431,7 @@ void main() {
           return execOutput('Python 3.12.1');
         }
         if (command == RcBridgeBootstrap.uploadCommand) {
-          return execOutput('unchanged');
+          return execOutput('unchanged $sha');
         }
         if (command == RcBridgeBootstrap.platformCommand) {
           return execOutput(platform);
@@ -429,7 +476,7 @@ void main() {
           return execOutput('Python 3.12.1');
         }
         if (command == RcBridgeBootstrap.uploadCommand) {
-          return execOutput('unchanged');
+          return execOutput('unchanged $sha');
         }
         if (command == RcBridgeBootstrap.platformCommand) {
           return execOutput('Darwin');
@@ -480,7 +527,7 @@ void main() {
           return execOutput('Python 3.12.1');
         }
         if (command == RcBridgeBootstrap.uploadCommand) {
-          return execOutput('unchanged');
+          return execOutput('unchanged $sha');
         }
         if (command == RcBridgeBootstrap.healthCommand) {
           return execOutput(
@@ -524,7 +571,7 @@ void main() {
           return execOutput('Python 3.12.1');
         }
         if (command == RcBridgeBootstrap.uploadCommand) {
-          return execOutput('unchanged');
+          return execOutput('unchanged $sha');
         }
         if (command == RcBridgeBootstrap.platformCommand) {
           return execOutput('Darwin');
@@ -707,7 +754,7 @@ print(json.dumps(config))
         return execOutput('Python 3.9.1');
       }
       if (command == RcBridgeBootstrap.uploadCommand) {
-        return execOutput('unchanged');
+        return execOutput('unchanged $sha');
       }
       return execOutput(
         healthy.replaceFirst(

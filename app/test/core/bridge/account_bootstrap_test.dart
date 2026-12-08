@@ -21,6 +21,7 @@ void main() {
     final metadata = {
       'version': '1.3.0',
       'pid': 42,
+      'scriptSha256': 'a' * 64,
       'session': 'fixture',
       'keychain': true,
       'backends': [
@@ -83,7 +84,7 @@ void main() {
         return execOutput('Python 3.12.1');
       }
       if (command == RcBridgeBootstrap.uploadCommand) {
-        return execOutput('unchanged');
+        return execOutput('unchanged ${'a' * 64}');
       }
       expect(command, RcBridgeBootstrap.healthCommand);
       expect(command, contains('/info?auth=false'));

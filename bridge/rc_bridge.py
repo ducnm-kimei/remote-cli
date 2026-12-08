@@ -44,6 +44,11 @@ except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependen
     ZoneInfo = None
 
 VERSION = "1.3.0"
+# Hash of the code this process loaded; the file on disk may be replaced later.
+try:
+    SCRIPT_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+except OSError:
+    SCRIPT_SHA256 = None
 MAX_RECORD = 4 * 1024 * 1024
 MAX_IMAGE_COUNT = 5
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -6442,6 +6447,7 @@ class Bridge:
                 agy.update(authState="unknown", authReason="probe_failed" if agy_auth.get("probeError") else
                            "unverified" if "loggedIn" in agy_auth else "checking" if check_auth else "not_checked")
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
+                      "scriptSha256": SCRIPT_SHA256,
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
