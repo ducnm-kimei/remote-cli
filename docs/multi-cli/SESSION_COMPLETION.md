@@ -1,5 +1,22 @@
 # Hoàn tất và lưu trữ session trên macOS/Linux
 
+## Chính sách hiện tại (105)
+
+Tự lưu trữ khi hoàn tất lượt và khi im lặng hiện **mặc định tắt**. Session trả lời
+xong, kể cả idle một giờ, vẫn ở danh sách chính. Lưu trữ/khôi phục thủ công tiếp tục
+dùng API và cờ hiện có; thay đổi này không sửa cờ lưu trữ đã lưu hoặc xoá hội thoại.
+
+Bridge mặc định `auto_archive_minutes=0`, kể cả khi không truyền
+`--auto-archive-minutes`. App khởi động lại bridge bằng mặc định mới, không kế thừa giá trị
+5 phút từ lệnh bridge cũ. Reaper chỉ dừng tiến trình rảnh theo thời hạn hiện có,
+không gọi `complete_session` hoặc `poll_completed_sessions` để tự lưu trữ.
+
+App dùng `autoSessionArchiveEnabledProvider`, mặc định `false`, để tắt cả bộ dọn
+OpenCode 085 và lịch hoàn tất 069. Test cơ chế cũ override provider thành `true`;
+test quét im lặng bridge truyền `auto_archive_minutes=5` tường minh. Các API hoàn
+tất/lưu trữ và mã bảo vệ cũ được giữ để gọi tường minh. Các mục dưới mô tả cơ chế
+đã xác minh khi bật lại, không phải chính sách mặc định hiện tại.
+
 ## Cơ chế đã xác minh
 
 Kiểm tra ngày 2026-12-06 trên HP Linux, Claude Code 2.1.337,

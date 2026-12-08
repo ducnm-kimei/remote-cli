@@ -15,11 +15,15 @@ import 'package:remote_cli/core/opencode/semver.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/session_completion.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
+import 'package:remote_cli/features/servers/server_repository.dart';
 
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
+import '../../support/server_fixtures.dart';
 
 final _at = DateTime.utc(2026, 12, 6, 12);
 
@@ -209,12 +213,20 @@ class _ProcessWire extends _CompletionWire {
 }
 
 class _Harness {
-  _Harness(OpencodeClient client) {
+  _Harness(OpencodeClient client, {bool autoArchive = true}) {
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         laneClientProvider('server').overrideWithValue(client),
         sseClientFactoryProvider.overrideWithValue((uri) => sse),
+        if (autoArchive)
+          autoSessionArchiveEnabledProvider.overrideWithValue(true),
+        staleLaneClockProvider.overrideWithValue(() => clock),
+        opencodeIdleArchiveTimerProvider.overrideWithValue((_, callback) {
+          final timer = _TestTimer(callback);
+          idleTimers.add(timer);
+          return timer;
+        }),
         sessionCompletionSchedulerProvider.overrideWithValue((callback) {
           final timer = _TestTimer(callback);
           timers.add(timer);
@@ -225,6 +237,8 @@ class _Harness {
   }
   final sse = FakeSseClient(Uri.parse('http://127.0.0.1:1'));
   final timers = <_TestTimer>[];
+  final idleTimers = <_TestTimer>[];
+  DateTime clock = _at.add(const Duration(seconds: 2));
   late final ProviderContainer container;
   LanesController get controller =>
       container.read(lanesControllerProvider('server').notifier);
@@ -360,6 +374,47 @@ void main() {
   });
 
   for (final protocol in OpencodeProtocol.values) {
+    test(
+      'OpenCode $protocol keeps an answered session in the main list after one idle hour by default',
+      () async {
+        final client = _CompletionClient(protocol)
+          ..statuses['ses_done'] = const OpencodeSessionStatus(type: 'busy');
+        final harness = _Harness(client, autoArchive: false);
+        await harness.start();
+        client.statuses.clear();
+        harness.sse.emit(
+          const OpencodeEvent(
+            type: 'session.idle',
+            directory: '/fixture',
+            properties: {'sessionID': 'ses_done'},
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await harness.complete();
+        harness.clock = harness.clock.add(const Duration(hours: 1));
+        await harness.controller.refresh();
+        await harness.complete();
+        expect(
+          harness.container.read(autoSessionArchiveEnabledProvider),
+          false,
+        );
+        expect(harness.timers, isEmpty);
+        expect(harness.idleTimers, isEmpty);
+        expect(client.updates, isEmpty);
+        expect(harness.lane.isRunning, false);
+        expect(harness.lane.archivedAt, isNull);
+        expect(
+          harness.container
+              .read(activeSessionsProvider('server'))
+              .map((lane) => lane.id),
+          ['ses_done'],
+        );
+        await harness.controller.archiveLane(harness.lane);
+        expect(harness.lane.archivedAt, isNotNull);
+        await harness.controller.archiveLane(harness.lane, restore: true);
+        expect(harness.lane.archivedAt, isNull);
+      },
+    );
     test(
       'OpenCode $protocol archives, persists, restores and resumes without workflow',
       () async {
@@ -512,6 +567,55 @@ void main() {
   );
 
   for (final backend in [AgentBackendId.claude, AgentBackendId.antigravity]) {
+    test(
+      '$backend keeps a completed session in the main list after one idle hour by default',
+      () async {
+        final wire = _CompletionWire(backend);
+        addTearDown(wire.close);
+        final client = BridgeSessionClient(
+          wire,
+          backend,
+          BridgeBackendInfo.fromJson({
+            'id': backend.name,
+            'installed': true,
+            'capabilities': {
+              'sessions': true,
+              'archive': true,
+              'complete': true,
+            },
+          }),
+        );
+        final harness = _Harness(
+          MultiAgentClient(
+            opencode: null,
+            backends: {backend: client},
+            bridge: wire,
+          ),
+          autoArchive: false,
+        );
+        await harness.container
+            .read(serverRepositoryProvider.notifier)
+            .save(
+              testServer(id: 'server').withBackends({backend}),
+              secret: testPasswordSecret,
+            );
+        await harness.start();
+        await harness.complete();
+        harness.clock = harness.clock.add(const Duration(hours: 1));
+        await harness.controller.refresh();
+        await harness.complete();
+        expect(wire.patches, isEmpty);
+        expect(harness.timers, isEmpty);
+        expect(harness.lane.sessionState, AgentSessionState.finished);
+        expect(harness.lane.remoteArchived, false);
+        expect(
+          harness.container
+              .read(activeSessionsProvider('server'))
+              .map((lane) => lane.id),
+          [harness.lane.id],
+        );
+      },
+    );
     test(
       '$backend uses guarded automatic archive instead of manual archive',
       () async {
