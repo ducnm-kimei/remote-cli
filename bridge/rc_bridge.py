@@ -7878,6 +7878,27 @@ class Bridge:
             self.bus.emit("session.updated", session["id"], session, session["backend"])
             return session
 
+    def _claude_registry_processes(self, session, processes, excluded):
+        """PIDs that this account's fresh Claude registry maps to exactly this session.
+
+        The registry wins over argv: an interactive claude often has no session ID
+        in its command line, and a PID registered to another session is never used.
+        """
+        account = self.account_for(session)
+        native = session.get("nativeId") or session["id"].split(":")[-1]
+        signals = ClaudeSignals(self.accounts[account]["configDir"])
+        try:
+            signals.snapshot(excluded, processes=processes, session_id=native)
+        except (OSError, ValueError):
+            return {}
+        found = {}
+        for pid, sid in signals.pids.items():
+            row = processes.get(pid)
+            if sid != native or pid in excluded or not row or row.get("shared"):
+                continue
+            found[pid] = row
+        return found
+
     def _force_stop_external(self, session):
         """Stop only external CLI processes bound to this exact session; return a warning flag."""
         processes = process_snapshot()
@@ -7889,7 +7910,10 @@ class Bridge:
             excluded |= {runtime.process.pid for runtime in self.runtimes.values()
                          if getattr(runtime, "process", None) is not None}
             excluded |= {process.pid for process in self.helper_processes}
-        candidates = session_cli_processes(processes, session, excluded)
+        if session.get("backend") == "claude":
+            candidates = self._claude_registry_processes(session, processes, excluded)
+        else:
+            candidates = session_cli_processes(processes, session, excluded)
         stopped = sum(1 for pid, row in candidates.items()
                       if stop_session_cli_process(pid, row.get("started")))
         live = bool(session.get("id") in self.process_live or session.get("liveOnTerminal") or

@@ -45,6 +45,19 @@ class ForceArchiveTest(unittest.TestCase):
                                              "backend": backend}
         return sid, native
 
+    def registry(self, pid, session_id, started, account=None):
+        root = Path(self.bridge.accounts[account or self.bridge.default_account]["configDir"]) / "sessions"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / (str(pid) + ".json")).write_text(rc.encode(
+            {"pid": pid, "sessionId": session_id, "procStart": started, "status": "idle"}))
+
+    def add_account(self, aid):
+        config = self.work / ("cfg-" + aid)
+        (config / "sessions").mkdir(parents=True)
+        self.bridge.accounts[aid] = {"id": aid, "label": aid, "configDir": str(config),
+                                     "createdBy": "test", "hidden": False, "isDefault": False}
+        return config
+
     def spawn(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
 
@@ -73,12 +86,13 @@ class ForceArchiveTest(unittest.TestCase):
                 self.bridge.archive(sid, body)
             self.assertEqual(error.exception.code, "invalid_request")
 
-    def test_force_stops_exact_external_process_and_archives_manually(self):
+    def test_force_stops_registered_process_without_id_in_command_line(self):
         sid, native = self.session(live=True)
         child = self.spawn()
         started = rc.process_started(child.pid)
+        self.registry(child.pid, native, started)
         self.processes = {child.pid: {"ppid": 1, "started": started, "backend": "claude",
-                                      "nativeId": native, "headless": False}}
+                                      "headless": False}}
         result = self.bridge.force_archive(sid)
         child.wait(timeout=5)
         self.assertIsNotNone(child.returncode)
@@ -94,8 +108,9 @@ class ForceArchiveTest(unittest.TestCase):
         sid, native = self.session(live=True)
         child = self.spawn()
         started = rc.process_started(child.pid)
-        self.processes = {child.pid: {"ppid": 1, "started": started - 100, "backend": "claude",
-                                      "nativeId": native, "headless": False}}
+        self.registry(child.pid, native, started - 100)
+        self.processes = {child.pid: {"ppid": 1, "started": started, "backend": "claude",
+                                      "headless": False}}
         result = self.bridge.force_archive(sid)
         self.assertEqual(result["warning"], "process_not_identified")
         self.assertIsNone(child.poll())
@@ -105,8 +120,34 @@ class ForceArchiveTest(unittest.TestCase):
         sid, native = self.session(live=True)
         child = self.spawn()
         started = rc.process_started(child.pid)
+        self.registry(child.pid, native, started)
         self.processes = {child.pid: {"ppid": 1, "started": started, "backend": "claude",
                                       "nativeId": native, "headless": False, "shared": True}}
+        result = self.bridge.force_archive(sid)
+        self.assertEqual(result["warning"], "process_not_identified")
+        self.assertIsNone(child.poll())
+        self.assertTrue(self.flag(sid)["archived"])
+
+    def test_registry_pointing_to_other_session_wins_over_command_line(self):
+        sid, native = self.session(live=True)
+        child = self.spawn()
+        started = rc.process_started(child.pid)
+        self.registry(child.pid, str(uuid.uuid4()), started)
+        self.processes = {child.pid: {"ppid": 1, "started": started, "backend": "claude",
+                                      "nativeId": native, "headless": False}}
+        result = self.bridge.force_archive(sid)
+        self.assertEqual(result["warning"], "process_not_identified")
+        self.assertIsNone(child.poll())
+        self.assertTrue(self.flag(sid)["archived"])
+
+    def test_registry_of_another_account_is_ignored(self):
+        sid, native = self.session(live=True)
+        self.add_account("other")
+        child = self.spawn()
+        started = rc.process_started(child.pid)
+        self.registry(child.pid, native, started, account="other")
+        self.processes = {child.pid: {"ppid": 1, "started": started, "backend": "claude",
+                                      "nativeId": native, "headless": False}}
         result = self.bridge.force_archive(sid)
         self.assertEqual(result["warning"], "process_not_identified")
         self.assertIsNone(child.poll())

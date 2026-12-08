@@ -192,6 +192,7 @@ class SessionCleanupService {
           .setFlags(key, archived: archived);
     }
   }
+
   Future<String?> forceArchive(SessionKey key, Lane lane) async {
     final current =
         ref.read(allBackendLanesProvider(key.serverId)).lanes[lane.key] ?? lane;
@@ -233,5 +234,4 @@ class SessionCleanupService {
         .setFlags(key, archived: false);
     return closed.warning;
   }
-
 }
