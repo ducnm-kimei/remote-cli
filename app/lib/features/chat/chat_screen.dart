@@ -209,9 +209,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ref.read(laneClientProvider(widget.serverId)),
       widget.lane.id,
     );
-    return capabilities.terminalQueue &&
-        state.liveOnTerminal &&
-        state.liveKind != 'headless';
+    final queue = ref.read(terminalQueueControllerProvider(_queueKey));
+    return terminalQueueActive(
+      capability: capabilities.terminalQueue,
+      liveOnTerminal: state.liveOnTerminal,
+      injectable: queue.injectable,
+    );
   }
 
   Future<void> _send() async {
@@ -779,12 +782,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ref.watch(laneClientProvider(widget.serverId)),
       widget.lane.id,
     );
-    final queueMode =
-        capabilities.terminalQueue &&
-        state.liveOnTerminal &&
-        state.liveKind != 'headless';
     final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
     final queueItems = queueState.items;
+    final queueMode = terminalQueueActive(
+      capability: capabilities.terminalQueue,
+      liveOnTerminal: state.liveOnTerminal,
+      injectable: queueState.injectable,
+    );
     final permissions = state.requests.whereType<PermissionRequest>().toList();
     // Excluding permissions before grouping also keeps activity blocks stable
     // when a request is anchored between two tool calls.
@@ -1749,7 +1753,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         ? Icons.bolt_rounded
                                         : Icons.schedule_rounded,
                                   )
-                                else if (!state.busy)
+                                else if (!(state.busy &&
+                                    capabilities.interrupt))
                                   ChatComposerButton(
                                     key: const ValueKey('chat-send'),
                                     onPressed:
@@ -1787,17 +1792,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ),
       ),
     );
+    final queuePolling =
+        capabilities.terminalQueue &&
+        (state.liveOnTerminal ||
+            queueItems.any(
+              (item) =>
+                  item.state.pending ||
+                  item.state == TerminalQueueItemState.unknown,
+            ));
     return SessionPolling(
-      interval: const Duration(seconds: 4),
-      enabled: state.liveOnTerminal || state.liveKind == 'headless',
+      interval: const Duration(seconds: 3),
+      enabled: queuePolling,
       onPoll: () async {
-        await _controller.refresh(silent: true);
-        return mounted && ref.read(chatControllerProvider(_key)).error == null;
+        await ref
+            .read(terminalQueueControllerProvider(_queueKey).notifier)
+            .refresh(silent: true);
+        return mounted &&
+            ref.read(terminalQueueControllerProvider(_queueKey)).error == null;
       },
-      child: SessionViewHeartbeat(
-        serverId: widget.serverId,
-        sessionId: widget.lane.id,
-        child: page,
+      child: SessionPolling(
+        interval: const Duration(seconds: 4),
+        enabled: state.liveOnTerminal || state.liveKind == 'headless',
+        onPoll: () async {
+          await _controller.refresh(silent: true);
+          return mounted &&
+              ref.read(chatControllerProvider(_key)).error == null;
+        },
+        child: SessionViewHeartbeat(
+          serverId: widget.serverId,
+          sessionId: widget.lane.id,
+          child: page,
+        ),
       ),
     );
   }

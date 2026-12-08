@@ -75,6 +75,8 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
   TerminalQueueGateway? _gateway;
   Future<void> _writes = Future.value();
   Future<void> _restoring = Future.value();
+  Future<void>? _inFlight;
+  final _posting = <String>{};
   int _generation = 0;
 
   @override
@@ -115,7 +117,17 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
     }
   }
 
-  Future<void> refresh({bool silent = false}) async {
+  Future<void> refresh({bool silent = false}) {
+    if (_inFlight case final pending?) return pending;
+    late final Future<void> tracked;
+    tracked = _runRefresh(silent: silent).whenComplete(() {
+      if (identical(_inFlight, tracked)) _inFlight = null;
+    });
+    _inFlight = tracked;
+    return tracked;
+  }
+
+  Future<void> _runRefresh({required bool silent}) async {
     final gateway = _gateway;
     if (gateway == null) return;
     final generation = _generation;
@@ -126,27 +138,31 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
       final snapshot = await gateway.fetchTerminalQueue(key.sessionId);
       if (!ref.mounted || generation != _generation) return;
       final serverIds = {for (final item in snapshot.items) item.id};
-      final localAttention = state.items.where(
-        (item) => item.state.needsAttention && !serverIds.contains(item.id),
-      );
       state = state.copyWith(
         items: [
           for (final item in snapshot.items)
             if (item.state != TerminalQueueItemState.delivered) item,
-          ...localAttention,
+          for (final item in state.items)
+            if (!serverIds.contains(item.id) &&
+                (item.state == TerminalQueueItemState.sending ||
+                    _posting.contains(item.id) ||
+                    item.state.needsAttention))
+              item,
         ],
         injectable: snapshot.injectable,
         loaded: true,
         refreshing: false,
-        clearError: true,
+        clearError: !silent,
       );
       await _persist();
     } catch (error) {
       if (!ref.mounted || generation != _generation) return;
-      state = state.copyWith(
-        refreshing: false,
-        error: _message(error, 'Không xem được hàng đợi terminal.'),
-      );
+      state = silent
+          ? state.copyWith(refreshing: false)
+          : state.copyWith(
+              refreshing: false,
+              error: _message(error, 'Không xem được hàng đợi terminal.'),
+            );
     }
   }
 
@@ -166,8 +182,10 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
     final item = TerminalQueueItem(
       id: newMessageId(),
       text: value,
+      state: TerminalQueueItemState.sending,
       createdAt: DateTime.now().toUtc(),
     );
+    _posting.add(item.id);
     state = state.copyWith(
       items: [...state.items, item],
       loaded: true,
@@ -181,22 +199,43 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
         text: value,
         mode: mode,
       );
+      _posting.remove(item.id);
       unawaited(refresh(silent: true));
       return true;
     } catch (error) {
-      if (!ref.mounted) return false;
-      final failure = _failure(error);
+      _posting.remove(item.id);
+      final rejected = _isClearRejection(error);
+      if (!ref.mounted) return !rejected;
+      if (rejected) {
+        state = state.copyWith(
+          items: [
+            for (final current in state.items)
+              if (current.id != item.id) current,
+          ],
+          error: _failure(error).message,
+        );
+        await _persist();
+        unawaited(refresh(silent: true));
+        return false;
+      }
+      final message = error is RcBridgeException
+          ? error.message
+          : 'Chưa xác nhận được tin đã gửi. Kiểm tra terminal; app không tự gửi lại.';
       state = state.copyWith(
         items: [
           for (final current in state.items)
             current.id == item.id
-                ? current.copyWith(state: failure.state, error: failure.message)
+                ? current.copyWith(
+                    state: TerminalQueueItemState.unknown,
+                    error: message,
+                  )
                 : current,
         ],
-        error: failure.message,
+        clearError: true,
       );
       await _persist();
-      return false;
+      unawaited(refresh(silent: true));
+      return true;
     }
   }
 
@@ -223,6 +262,17 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
       return true;
     } catch (error) {
       if (!ref.mounted) return false;
+      if (error is RcBridgeException && error.code == 'queue_item_not_found') {
+        state = state.copyWith(
+          items: [
+            for (final item in state.items)
+              if (item.id != itemId) item,
+          ],
+          clearError: true,
+        );
+        await _persist();
+        return true;
+      }
       final failure = _failure(error);
       state = state.copyWith(
         items: [
@@ -293,6 +343,18 @@ String terminalQueueReason(
   if (sessionState == AgentSessionState.running) return 'Agent đang chạy.';
   return 'Terminal đang bận hoặc đang gõ dở.';
 }
+
+bool terminalQueueActive({
+  required bool capability,
+  required bool liveOnTerminal,
+  required bool? injectable,
+}) => capability && liveOnTerminal && injectable == true;
+
+bool _isClearRejection(Object error) =>
+    error is RcBridgeException &&
+    error.status != null &&
+    error.status! >= 400 &&
+    error.status! < 500;
 
 ({TerminalQueueItemState state, String message}) _failure(Object error) {
   if (error is RcBridgeException) {
