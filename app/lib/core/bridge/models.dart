@@ -60,6 +60,7 @@ class BridgeCapabilities extends UnmodifiableMapView<String, dynamic> {
   bool get permissions => this['permissions'] == true;
   bool get history => this['history'] == true;
   bool get imageInput => this['imageInput'] == true;
+  bool get terminalQueue => this['terminalQueue'] == true;
   String? get permissionMode => this['permissionMode'] as String?;
 }
 
@@ -369,6 +370,92 @@ class BridgePromptReceipt {
   final bool accepted;
   final bool duplicate;
   final bool recovered;
+}
+
+enum TerminalQueueItemState {
+  queued,
+  sending,
+  delivered,
+  unknown,
+  failed;
+
+  static TerminalQueueItemState parse(Object? value) =>
+      values.where((state) => state.name == value).firstOrNull ?? unknown;
+
+  bool get pending => this == queued || this == sending;
+  bool get needsAttention => this == unknown || this == failed;
+}
+
+enum TerminalQueueMode { idle, now }
+
+class TerminalQueueItem {
+  const TerminalQueueItem({
+    required this.id,
+    required this.text,
+    this.state = TerminalQueueItemState.queued,
+    this.error,
+    required this.createdAt,
+  });
+
+  factory TerminalQueueItem.fromJson(Map<String, dynamic> json) =>
+      TerminalQueueItem(
+        id: json['id'] as String,
+        text: json['text'] as String? ?? '',
+        state: TerminalQueueItemState.parse(json['state']),
+        error: json['error'] as String?,
+        createdAt:
+            DateTime.tryParse(json['createdAt'] as String? ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      );
+
+  final String id;
+  final String text;
+  final TerminalQueueItemState state;
+  final String? error;
+  final DateTime createdAt;
+
+  TerminalQueueItem copyWith({
+    TerminalQueueItemState? state,
+    String? error,
+    bool clearError = false,
+  }) => TerminalQueueItem(
+    id: id,
+    text: text,
+    state: state ?? this.state,
+    error: clearError ? null : error ?? this.error,
+    createdAt: createdAt,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'text': text,
+    'state': state.name,
+    'error': ?error,
+    'createdAt': createdAt.toUtc().toIso8601String(),
+  };
+}
+
+class TerminalQueueSnapshot {
+  const TerminalQueueSnapshot({this.injectable, this.items = const []});
+
+  factory TerminalQueueSnapshot.fromJson(Map<String, dynamic> json) {
+    final raw = json['items'];
+    return TerminalQueueSnapshot(
+      injectable: json['injectable'] is bool
+          ? json['injectable'] as bool
+          : null,
+      items: raw is List
+          ? [
+              for (final row in raw)
+                TerminalQueueItem.fromJson(bridgeObject(row)),
+            ]
+          : const [],
+    );
+  }
+
+  /// Null means the bridge cannot tell whether terminal input is safe.
+  final bool? injectable;
+  final List<TerminalQueueItem> items;
 }
 
 class BridgeAttachment {

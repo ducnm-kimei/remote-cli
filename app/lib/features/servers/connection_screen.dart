@@ -10,6 +10,8 @@ import '../../core/connection/connection_status_widgets.dart';
 import '../../core/connection/connection_failure.dart';
 import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_auth_controller.dart';
+import '../../core/bridge/rcc_installer.dart';
+import '../lanes/bridge_connection_provider.dart';
 import 'cli_login_steps.dart';
 import 'cli_selection.dart';
 import 'server_repository.dart';
@@ -78,6 +80,11 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
             connections[widget.serverId] ?? const ServerConnection(),
       ),
     );
+    final rcc = ref
+        .watch(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value
+        ?.rcc;
     final profiles = ref.watch(serverRepositoryProvider).asData?.value;
     final profile = profiles
         ?.where((profile) => profile.id == widget.serverId)
@@ -138,6 +145,8 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                       ),
                     ],
                   ),
+                if (rcc != null && connection.status == ConnectionStatus.ready)
+                  _RccAliasRow(serverId: widget.serverId, rcc: rcc),
                 for (final step in _steps.entries.where(
                   (step) =>
                       step.key.index <
@@ -521,6 +530,100 @@ class _ConnectionStep extends StatelessWidget {
             ? 'Xong'
             : 'Đang chờ',
       ),
+    );
+  }
+}
+
+/// Optional shell aliases are off by default; changing them always asks first.
+class _RccAliasRow extends ConsumerStatefulWidget {
+  const _RccAliasRow({required this.serverId, required this.rcc});
+
+  final String serverId;
+  final RccStatus rcc;
+
+  @override
+  ConsumerState<_RccAliasRow> createState() => _RccAliasRowState();
+}
+
+class _RccAliasRowState extends ConsumerState<_RccAliasRow> {
+  late bool _enabled = widget.rcc.aliases.values.contains('on');
+  bool _busy = false;
+
+  Future<void> _toggle(bool value) async {
+    if (value) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Bật alias rcc?'),
+          content: const Text(
+            'Thêm khối "# >>> remote-cli >>>" vào file cấu hình shell '
+            '(~/.zshrc, ~/.bashrc; macOS dùng ~/.zshrc và ~/.bash_profile) '
+            'để gõ "claude" hoặc "opencode" là mở qua rcc. '
+            'Alias bạn đã tự định nghĩa được giữ nguyên. Bạn có thể tắt lại '
+            'bất cứ lúc nào.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Huỷ'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Bật alias'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    if (!mounted) return;
+    final ssh = ref
+        .read(connectionManagerProvider.notifier)
+        .sshFor(widget.serverId);
+    if (ssh == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Server chưa kết nối nên chưa đổi alias.'),
+        ),
+      );
+      return;
+    }
+    setState(() => _busy = true);
+    final status = await RccInstaller(ssh).setAliases(value);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      if (status.error == null) {
+        _enabled = status.aliases.values.contains('on');
+      }
+    });
+    final problem = status.problem;
+    if (problem != null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(problem)));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final problem = widget.rcc.problem;
+    return ListTile(
+      key: const ValueKey('rcc-alias'),
+      contentPadding: EdgeInsets.zero,
+      title: const Text('Alias rcc trong shell'),
+      subtitle: Text(
+        'Mặc định tắt. Bật để gõ "claude"/"opencode" là mở qua rcc, dùng được hàng đợi tin nhắn khi terminal bận.'
+        '${problem == null ? '' : '\n$problem'}',
+      ),
+      trailing: _busy
+          ? const SizedBox.square(
+              dimension: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Switch(
+              value: _enabled,
+              onChanged: widget.rcc.error == null ? _toggle : null,
+            ),
     );
   }
 }
