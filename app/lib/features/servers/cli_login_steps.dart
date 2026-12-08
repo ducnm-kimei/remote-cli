@@ -293,7 +293,10 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    _error ?? 'Không tải được tài khoản từ bridge. Hãy kiểm tra kết nối rồi thử lại.',
+                    _error ??
+                        (info.error is BridgeAccountLoadException
+                            ? (info.error as BridgeAccountLoadException).message
+                            : 'Không tải được tài khoản từ bridge. Hãy kiểm tra kết nối rồi thử lại.'),
                   ),
                   TextButton(
                     onPressed: () {
@@ -305,6 +308,14 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
                 ],
               ),
             ),
+          ),
+        if (!info.isLoading &&
+            !info.hasError &&
+            visible.any((a) => a.loggedIn == null))
+          TextButton(
+            key: const ValueKey('recheck-claude-accounts'),
+            onPressed: () => unawaited(_reload().catchError((Object _) {})),
+            child: const Text('Kiểm tra lại tài khoản'),
           ),
         for (final account in visible)
           if (binary != null)
@@ -469,7 +480,7 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
         .read(connectionManagerProvider.notifier)
         .sshFor(widget.serverId);
     final account = widget.account;
-    return ClaudeAccountCard(
+    final card = ClaudeAccountCard(
       account: account,
       lastVisible: widget.lastVisible,
       working: widget.working || (_showLogin && _flow?.state.busy == true),
@@ -482,6 +493,13 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
               openBrowser: ref.watch(cliBrowserOpenerProvider),
             )
           : null,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        card,
+        if (account.loggedIn == null) Text(account.authStatusMessage),
+      ],
     );
   }
 }

@@ -3,10 +3,11 @@
 
 import argparse
 import base64
+import copy
 import calendar
 from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError as FutureTimeout
 import hashlib
 import hmac
 import json
@@ -1056,6 +1057,90 @@ def handoff_instruction_paths(repo):
 class ApiError(Exception):
     def __init__(self, status, code, message):
         self.status, self.code, self.message = status, code, message
+
+
+class DiscoveryProbes:
+    """Bounded, coalesced CLI probes. This lock never guards SQLite or sessions."""
+    def __init__(self, closed, workers):
+        self.closed = closed
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bridge-discovery")
+        self.entries = {}
+
+    def finish(self, entry):
+        future = entry.get("future")
+        if future is not None and future.done():
+            if not future.cancelled() and entry["revision"] == entry["runningRevision"]:
+                entry["value"], entry["at"] = future.result(), time.monotonic()
+                entry["undelivered"] = True
+            entry["future"] = None
+
+    def start(self, key, signature, probe, refresh=False, force=False):
+        with self.lock:
+            if self.closed.is_set():
+                return False
+            entry = self.entries.setdefault(key, {"revision": 0, "signature": signature,
+                "value": None, "at": 0, "started": 0, "deliveredAt": 0, "undelivered": False, "future": None})
+            if entry["signature"] != signature:
+                entry.update(signature=signature, value=None, at=0, started=0, deliveredAt=0,
+                             undelivered=False, revision=entry["revision"] + 1)
+            self.finish(entry)
+            age = time.monotonic() - entry["at"]
+            # Deliver a valid auth result which outlived the HTTP request before
+            # refresh may replace it. Passive health reads do not consume it.
+            if (not force and entry["undelivered"] and entry["value"] is not None and age < 30
+                    and type(entry["value"].get("loggedIn")) is bool):
+                return False
+            # A burst of refreshes shares even a fast completed probe. Explicit
+            # account changes invalidate immediately, including this short window.
+            unknown = entry["value"] is not None and (entry["value"].get("probeError") or
+                       "loggedIn" in entry["value"] and entry["value"]["loggedIn"] is None)
+            due = entry["value"] is None or age >= 30 or refresh and (force or unknown or
+                  time.monotonic() - max(entry["at"], entry["deliveredAt"]) >= 0.25)
+            if entry["future"] is not None or not due:
+                return False
+            entry.update(value=None, undelivered=False, runningRevision=entry["revision"], started=time.monotonic())
+            def run():
+                try:
+                    return probe()
+                except Exception:
+                    # Never retain exception text or raw subprocess/auth output.
+                    return {"probeError": True}
+            entry["future"] = self.pool.submit(run)
+            return True
+
+    def read(self, key, signature, deadline=0, consume=True):
+        with self.lock:
+            entry = self.entries.get(key)
+            future = entry.get("future") if entry else None
+        if future is not None and deadline > time.monotonic():
+            try:
+                future.result(timeout=max(0, deadline - time.monotonic()))
+            except (FutureTimeout, CancelledError):
+                pass
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or entry["signature"] != signature:
+                return None
+            self.finish(entry)
+            if consume and entry["value"] is not None and entry["undelivered"]:
+                entry.update(undelivered=False, deliveredAt=time.monotonic())
+            return dict(entry["value"]) if entry["value"] is not None else None
+
+    def invalidate(self):
+        with self.lock:
+            for entry in self.entries.values():
+                entry.update(value=None, at=0, started=0, deliveredAt=0,
+                             undelivered=False, revision=entry["revision"] + 1)
+
+    def close(self):
+        with self.lock:
+            for entry in self.entries.values():
+                if entry.get("future") is not None:
+                    entry["future"].cancel()
+        # CLI commands have their own hard deadlines. Join all workers before
+        # closing the bridge database; a timed-out HTTP request owns no worker.
+        self.pool.shutdown(wait=True)
 
 
 def private_file(path, data):
@@ -2727,6 +2812,10 @@ class AntigravityAdapter:
         self.version, self.logged_in = None, None
         self.profile_at, self.native_at = None, None
         self.auth_at, self.auth_signature = None, None
+        self.auth_lock = threading.Lock()
+        self.profile_lock = threading.Lock()
+        self.profile_state_lock = threading.RLock()
+        self.initialize_revision = 0
         self.native = []
         self.status_at, self.status_rows = None, {}
         self.status_modified = {}
@@ -2742,13 +2831,16 @@ class AntigravityAdapter:
     def record_initialize(self, initialized):
         caps = initialized.get("agentCapabilities", {})
         prompt = caps.get("promptCapabilities", {}) if isinstance(caps, dict) else {}
-        self.prompt_capabilities = {key: prompt[key] for key in ("image", "audio", "embeddedContext")
-                                    if isinstance(prompt, dict) and isinstance(prompt.get(key), bool)}
-        self.capabilities["imageInput"] = self.prompt_capabilities.get("image") is True
-        if self.capabilities["imageInput"]:
-            self.capabilities.pop("imageInputReason", None)
-        else:
-            self.capabilities["imageInputReason"] = "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."
+        with self.profile_state_lock:
+            self.prompt_capabilities = {key: prompt[key] for key in ("image", "audio", "embeddedContext")
+                                        if isinstance(prompt, dict) and isinstance(prompt.get(key), bool)}
+            capabilities = dict(self.capabilities, imageInput=self.prompt_capabilities.get("image") is True)
+            if capabilities["imageInput"]:
+                capabilities.pop("imageInputReason", None)
+            else:
+                capabilities["imageInputReason"] = "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."
+            self.capabilities = capabilities
+            self.initialize_revision += 1
         self.bridge.info_cache = None
 
     @property
@@ -2757,21 +2849,54 @@ class AntigravityAdapter:
 
     def login_status(self):
         signature = self.bridge.credentials.signature("antigravity")
-        if self.auth_at is not None and signature == self.auth_signature and time.monotonic() - self.auth_at < 30:
+        if (self.logged_in is not None and self.auth_at is not None and
+                signature == self.auth_signature and time.monotonic() - self.auth_at < 30):
             return self.logged_in
-        self.auth_at, self.auth_signature = time.monotonic(), signature
-        self.logged_in = None
-        if self.binary:
-            try:
-                value = self.bridge.credentials.status("antigravity", self.binary, self.base_env)
-                self.logged_in = value.get("loggedIn")
-            except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-                pass  # Shared with --auth-action status; never log auth output.
-        return self.logged_in
+        if not self.auth_lock.acquire(blocking=False):
+            return None
+        try:
+            self.logged_in = None
+            if self.binary:
+                try:
+                    value = self.bridge.credentials.status("antigravity", self.binary, self.base_env)
+                    self.logged_in = value.get("loggedIn")
+                except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                    pass  # Shared with --auth-action status; never log auth output.
+            self.auth_at, self.auth_signature = time.monotonic(), signature
+            return self.logged_in
+        finally:
+            self.auth_lock.release()
 
     def profile(self):
         if self.profile_at is not None and time.monotonic() - self.profile_at < 30:
             return
+        if not self.profile_lock.acquire(blocking=False):
+            return
+        try:
+            with self.profile_state_lock:
+                revision = self.initialize_revision
+                candidate = copy.copy(self)
+                candidate.capabilities = dict(self.capabilities)
+                candidate.prompt_capabilities = dict(self.prompt_capabilities)
+                candidate.profile_state_lock = threading.RLock()
+            # ACP initialize records into the candidate too. Readers/live sends
+            # keep the previous verified snapshot throughout version/help/ACP.
+            candidate._profile()
+            with self.profile_state_lock:
+                if revision != self.initialize_revision:
+                    # A newer live initialize must win over this older discovery.
+                    candidate.prompt_capabilities = dict(self.prompt_capabilities)
+                    for key in ("imageInput", "imageInputReason"):
+                        candidate.capabilities.pop(key, None)
+                        if key in self.capabilities:
+                            candidate.capabilities[key] = self.capabilities[key]
+                self.__dict__.update(binary=candidate.binary, version=candidate.version,
+                    acp=candidate.acp, settings=candidate.settings, capabilities=candidate.capabilities,
+                    prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic())
+        finally:
+            self.profile_lock.release()
+
+    def _profile(self):
         self.profile_at = time.monotonic()
         self.capabilities.update(imageInput=False, imageInputReason="Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
         self.prompt_capabilities = {}
@@ -2918,14 +3043,15 @@ class AntigravityAdapter:
         self.profile()
         if check_auth:
             self.login_status()
-        result = {"id": "antigravity", "installed": self.binary is not None,
-                  "capabilities": dict(self.capabilities), "promptCapabilities": dict(self.prompt_capabilities),
-                  "usageLimit": {"supported": False, "reason": "Chưa hỗ trợ: chưa có mẫu quota/limit Antigravity thật."},
-                  "handoffSummary": {"supported": False, "reason": "Chưa xác minh chế độ ACP không công cụ và xoá phiên tạm."}}
-        if self.binary:
-            result["binary"] = self.binary
-        if self.version:
-            result["version"] = self.version
+        with self.profile_state_lock:
+            result = {"id": "antigravity", "installed": self.binary is not None,
+                      "capabilities": dict(self.capabilities), "promptCapabilities": dict(self.prompt_capabilities),
+                      "usageLimit": {"supported": False, "reason": "Chưa hỗ trợ: chưa có mẫu quota/limit Antigravity thật."},
+                      "handoffSummary": {"supported": False, "reason": "Chưa xác minh chế độ ACP không công cụ và xoá phiên tạm."}}
+            if self.binary:
+                result["binary"] = self.binary
+            if self.version:
+                result["version"] = self.version
         if self.logged_in is not None:
             result["loggedIn"] = self.logged_in
         return result
@@ -3184,6 +3310,8 @@ class Bridge:
         self.log = make_logger(self.state)
         self.lock = threading.RLock()
         self.closed = threading.Event()
+        self.account_probes = DiscoveryProbes(self.closed, 4)
+        self.backend_probes = DiscoveryProbes(self.closed, 1)
         # HTTP, CLI readers and the reaper share this connection. The same RLock
         # guards execute, cursor consumption, commit and close, including callers
         # outside HTTP. SQLite's timeout also bounds contention with other processes.
@@ -3820,6 +3948,7 @@ class Bridge:
 
     def accounts_changed(self):
         self.info_cache = None
+        self.account_probes.invalidate()
         self.bus.emit("accounts.updated", "", {}, "claude")
 
     def add_account(self, body):
@@ -3941,13 +4070,11 @@ class Bridge:
             return dict(self.account_metadata(self.accounts[aid]), loggedIn=False)
 
     def list_accounts(self, include_hidden=False, refresh=False, check_auth=True):
-        if refresh:
-            self.refresh_snapshot(refresh=True)
-            with self.lock:
-                self.info_cache = None
-        info = self.info(check_auth=check_auth)
-        return [row for backend in info["backends"] if backend["id"] == "claude"
-                for row in backend["accounts"] if include_hidden or not row["hidden"]]
+        # Account auth/metadata does not require process, native-child or
+        # Antigravity discovery. Session counts remain explicitly unknown until
+        # the independent session snapshot has actually been verified.
+        rows = self.claude_account_info(check_auth, refresh, time.monotonic() + 1)
+        return [row for row in rows if include_hidden or not row["hidden"]]
 
     def update_terminal_ids(self):
         # Compatibility for embedders: process discovery belongs to refresh_snapshot.
@@ -4560,24 +4687,76 @@ class Bridge:
         if self.closed.is_set():
             raise ApiError(503, "bridge_closed", "Bridge đang đóng; hãy kết nối lại.")
 
-    def info(self, check_auth=True):
+    def claude_account_info(self, check_auth, refresh=False, deadline=0):
         with self.lock:
-            for aid in self.accounts:
-                self.account_limit(aid)
+            self.check_open()
+            accounts, binary = list(self.accounts), self.binary
+        signatures = {}
+        for aid in accounts:
+            credentials = self.account_credentials(aid)
+            signature = (binary, credentials.signature("claude"))
+            signatures[aid] = signature
+            if check_auth and binary:
+                self.account_probes.start(aid, signature, lambda aid=aid, credentials=credentials:
+                    credentials.status("claude", binary, self.account_environment(aid)), refresh)
+        statuses = {}
+        for aid, signature in signatures.items():
+            value = self.account_probes.read(aid, signature, deadline if check_auth else 0, consume=check_auth)
+            if signature != (binary, self.account_credentials(aid).signature("claude")):
+                value = None
+            if value is None:
+                value = {"loggedIn": None, "authState": "unknown",
+                         "authReason": "checking" if check_auth and binary else "not_checked"}
+            elif value.pop("probeError", False):
+                value = {"loggedIn": None, "authState": "unknown", "authReason": "probe_failed"}
+            elif type(value.get("loggedIn")) is bool:
+                value = dict(value, authState="logged_in" if value["loggedIn"] else "logged_out")
+            else:
+                value = dict(value, loggedIn=None, authState="unknown", authReason="unverified")
+            statuses[aid] = value
+        with self.lock:
+            self.check_open()
             counts = self.account_session_counts()
+            return [dict(self.account_metadata(account, counts), **statuses.get(aid,
+                         {"loggedIn": None, "authState": "unknown", "authReason": "not_checked"}))
+                    for aid, account in self.accounts.items()]
+
+    def claude_profile(self):
+        binary = self.binary or (find_claude() if not self.claude_disabled else None)
+        result = {"binary": binary} if binary else {}
+        if binary:
+            version = subprocess.run([binary, "--version"], env=self.credentials.environment("claude"),
+                                     capture_output=True, text=True, timeout=8)
+            match = re.search(r"\d+\.\d+\.\d+", version.stdout)
+            if match:
+                result["version"] = match.group()
+        return result
+
+    def info(self, check_auth=True):
+        deadline = time.monotonic() + 1 if check_auth else 0
+        with self.lock:
+            self.check_open()
+            refresh = self.info_cache is None
+        profile_signature = self.credentials.signature("claude")
+        self.account_probes.start("profile", profile_signature, self.claude_profile)
+        agy_signature = self.credentials.signature("antigravity")
+        self.backend_probes.start("profile", None, lambda: self.agy.info(check_auth=False),
+                                  refresh=self.agy.profile_at is None, force=self.agy.profile_at is None)
+        if check_auth:
+            self.backend_probes.start("auth", agy_signature,
+                lambda: {"loggedIn": self.agy.login_status()}, refresh=True, force=self.agy.auth_at is None)
+        accounts = self.claude_account_info(check_auth, refresh, deadline)
+        discovery = self.account_probes.read("profile", profile_signature, deadline)
+        agy_discovery = self.backend_probes.read("profile", None, deadline)
+        profile, agy_profile = discovery or {}, agy_discovery or {}
+        agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
+        with self.lock:
+            self.check_open()
+            self.binary = profile.get("binary", self.binary)
             diagnostics = {"claudeProcStartMismatches": sum(
                 signals.proc_start_mismatches for signals in self.claude_signals.values())}
-            signature = (tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity")),
-                         tuple(self.account_credentials(aid).signature("claude") for aid in self.accounts))
-            if (self.info_cache is not None and time.monotonic() - self.info_at < 30
-                    and signature == self.auth_signature):
-                cached = dict(self.info_cache, diagnostics=diagnostics, scannedAt=self.scanned_at)
-                cached["backends"] = [dict(backend, accounts=[self.account_metadata(row, counts) for row in backend["accounts"]])
-                                      if backend["id"] == "claude" else backend for backend in cached["backends"]]
-                return cached
-            if not self.claude_disabled:
-                self.binary = self.binary or find_claude()
             backend = {"id": "claude", "installed": self.binary is not None,
+                       "discoveryPending": discovery is None,
                        "capabilities": {"sessions": True, "prompt": True, "interrupt": True, "models": True,
                                         "stream": True, "resume": True, "permissions": True,
                                         "history": True, "permissionMode": "interactive",
@@ -4586,32 +4765,26 @@ class Bridge:
                 backend["capabilities"]["imageInputReason"] = "Claude Code chưa được xác nhận đọc ảnh trên server này."
             if self.binary:
                 backend["binary"] = self.binary
-                try:
-                    version = subprocess.run([self.binary, "--version"], env=self.credentials.environment("claude"),
-                                             capture_output=True, text=True, timeout=8)
-                    match = re.search(r"\d+\.\d+\.\d+", version.stdout)
-                    if match:
-                        backend["version"] = match.group()
-                except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-                    pass  # Unknown is distinct from logged out; never log auth output.
-            accounts = [self.account_metadata(account, counts) for account in self.accounts.values()]
-            def probe(account):
-                if self.binary and check_auth:
-                    try:
-                        credentials = self.account_credentials(account["id"])
-                        account.update(credentials.status("claude", self.binary,
-                                                          self.account_environment(account["id"])))
-                    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-                        account["loggedIn"] = None
-                return account
-            if check_auth:
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    accounts = list(pool.map(probe, accounts))
+            if profile.get("version"):
+                backend["version"] = profile["version"]
             backend["accounts"] = accounts
             default = next(account for account in accounts if account["id"] == self.selected_account)
             if isinstance(default.get("loggedIn"), bool):
                 backend["loggedIn"] = default["loggedIn"]
-            result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)],
+            agy = dict(agy_profile) if "id" in agy_profile else {
+                "id": "antigravity", "installed": self.agy.binary is not None,
+                "capabilities": dict(self.agy.capabilities)}
+            agy.pop("loggedIn", None)
+            with self.agy.profile_state_lock:
+                agy["capabilities"] = dict(self.agy.capabilities)
+                agy["promptCapabilities"] = dict(self.agy.prompt_capabilities)
+            agy["discoveryPending"] = agy_discovery is None
+            if type(agy_auth.get("loggedIn")) is bool:
+                agy["loggedIn"] = agy_auth["loggedIn"]
+            else:
+                agy.update(authState="unknown", authReason="probe_failed" if agy_auth.get("probeError") else
+                           "unverified" if "loggedIn" in agy_auth else "checking" if check_auth else "not_checked")
+            result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
@@ -4622,9 +4795,9 @@ class Bridge:
                 # SSH login flows perform their own background check. Health
                 # must not depend on a cold auth probe taking twenty seconds.
                 return result
+            if self.info_cache is None:
+                self.info_at = time.monotonic()
             self.info_cache = result
-            self.info_at = time.monotonic()
-            self.auth_signature = signature
             return self.info_cache
 
     def sessions(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
@@ -6104,6 +6277,8 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
+        self.account_probes.close()
+        self.backend_probes.close()
         self.mcp.shutdown()
         self.mcp.server_close()
         self.mcp_thread.join(timeout=3)
@@ -6375,6 +6550,7 @@ class ClaudeProcess:
                     self.bridge.db.commit()
                 self.pending_user = None
             self.bridge.info_cache = None
+            self.bridge.account_probes.invalidate()
             self.bridge.agy.auth_at = None
         self.finish(interrupted=True)
         self.status = "error"

@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import os
+import threading
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -256,6 +257,14 @@ class AntigravityImageTest(unittest.TestCase):
     refresh = agy_helpers.AntigravityTest.refresh
     wait_rows = agy_helpers.AntigravityTest.wait_rows
 
+    def capability_info(self):
+        def ready():
+            code, info = self.request("GET", "/info?auth=false")
+            self.assertEqual(code, 200)
+            backend = info["backends"][1]
+            return backend if not backend.get("discoveryPending") else None
+        return helpers.wait_for(ready, description="Antigravity capability discovery to complete")
+
     def image(self, sid, data=PNG):
         path = attachment_root(self.work, sid, "antigravity") / "screen.png"
         path.write_bytes(data)
@@ -264,8 +273,93 @@ class AntigravityImageTest(unittest.TestCase):
     def send(self, sid, images, pid="image", text="Mô tả ảnh"):
         return self.request("POST", "/sessions/" + sid + "/prompt", {"id": pid, "text": text, "attachments": images})
 
+    def warm_refresh(self, stage, live_downgrade=False):
+        self.assertTrue(self.capability_info()["capabilities"]["imageInput"])
+        entered, release = threading.Event(), threading.Event()
+        refresh_thread = []
+        run, call = rc.subprocess.run, rc.AgyACP.call
+        adapter_info = self.bridge.agy.info
+
+        def hold():
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Warm discovery was not released")
+
+        def held_run(command, **kwargs):
+            if threading.get_ident() in refresh_thread and command[1:] == ["--" + stage]:
+                hold()
+            return run(command, **kwargs)
+
+        def held_call(client, method, *args, **kwargs):
+            if threading.get_ident() in refresh_thread and method == "initialize" and stage == "acp":
+                if live_downgrade:
+                    result = call(client, method, *args, **kwargs)
+                    hold()
+                    return result
+                hold()
+            return call(client, method, *args, **kwargs)
+
+        def refresh(check_auth=True):
+            refresh_thread.append(threading.get_ident())
+            return adapter_info(check_auth=check_auth)
+
+        with mock.patch.object(self.bridge, "completion_protected", return_value=True):
+            sid = self.create()
+            image = self.image(sid)
+            self.assertEqual(self.send(sid, [image], pid="warm")[0], 202)
+            self.idle(sid)
+            self.bridge.agy.profile_at = None
+            with mock.patch.object(rc.subprocess, "run", side_effect=held_run), \
+                    mock.patch.object(rc.AgyACP, "call", new=held_call), \
+                    mock.patch.object(self.bridge.agy, "info", side_effect=refresh):
+                self.assertEqual(self.request("GET", "/info?auth=false")[0], 200)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    with self.bridge.backend_probes.lock:
+                        discovery = self.bridge.backend_probes.entries["profile"]["future"]
+                    code, info = self.request("GET", "/info?auth=false")
+                    self.assertEqual(code, 200)
+                    self.assertTrue(info["backends"][1]["discoveryPending"])
+                    self.assertTrue(info["backends"][1]["capabilities"]["imageInput"])
+                    self.assertTrue(info["backends"][1]["promptCapabilities"]["image"])
+                    if live_downgrade:
+                        (self.work / "agy-live-no-image").touch()
+                        other = self.create()
+                        code, body = self.send(other, [self.image(other)], pid="live-guard")
+                        self.assertEqual((code, body["error"]["code"]), (400, "image_input_unsupported"))
+                        info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+                        self.assertTrue(info["discoveryPending"])
+                        self.assertFalse(info["capabilities"]["imageInput"])
+                        self.assertFalse(info["promptCapabilities"]["image"])
+                    else:
+                        code, body = self.send(sid, [image], pid="during-refresh")
+                        self.assertEqual(code, 202, body)
+                        self.idle(sid)
+                        self.assertTrue(self.bridge.agy.capabilities["imageInput"])
+                        self.assertEqual(self.bridge.agy.prompt_capabilities["image"], True)
+                        (self.work / "agy-no-image").touch()
+                finally:
+                    release.set()
+                discovery.result(timeout=5)
+            self.assertFalse(self.bridge.agy.capabilities["imageInput"])
+            self.assertTrue(self.bridge.agy.capabilities["permissions"])
+            code, body = self.send(sid, [image], pid="after-refresh")
+            self.assertEqual((code, body["error"]["code"]), (400, "image_input_unsupported"))
+
+    def test_warm_version_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("version")
+
+    def test_warm_help_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("help")
+
+    def test_warm_acp_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("acp")
+
+    def test_live_initialize_downgrade_wins_over_an_older_profile_probe(self):
+        self.warm_refresh("acp", live_downgrade=True)
+
     def test_acp_images_image_only_and_capability_from_initialize(self):
-        info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+        info = self.capability_info()
         self.assertTrue(info["capabilities"]["imageInput"])
         self.assertEqual(info["promptCapabilities"], {"image": True, "audio": False, "embeddedContext": True})
         sid = self.create()
@@ -291,7 +385,7 @@ class AntigravityImageTest(unittest.TestCase):
         for marker in ("agy-no-image", "agy-no-acp"):
             (self.work / marker).touch()
             self.refresh()
-            info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+            info = self.capability_info()
             self.assertFalse(info["capabilities"]["imageInput"])
             self.assertIn("ACP", info["capabilities"]["imageInputReason"])
             sid = self.create()

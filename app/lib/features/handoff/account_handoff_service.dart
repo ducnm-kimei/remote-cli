@@ -48,10 +48,9 @@ extension _AccountTransfer on HandoffService {
         if (account == null ||
             account.loggedIn != true ||
             account.hidden ||
-            account.busy ||
             accountBlocked(account, DateTime.now())) {
           throw StateError(
-            'Tài khoản đích chưa đăng nhập, đang bận hoặc hết limit. Hãy chọn lại.',
+            'Tài khoản đích chưa đăng nhập, đã ẩn hoặc hết limit. Hãy chọn lại.',
           );
         }
       }
