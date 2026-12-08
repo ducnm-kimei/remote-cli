@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""rcc: run an agent CLI in a pty so the app can type into that same session.
+
+Safety rule for everything here: when the state of the terminal is not certain,
+nothing is typed. A wrong Enter can approve a command or send the user's draft.
+"""
+
+import errno
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+import time
+import tty
+import urllib.error
+import urllib.request
+
+PROTOCOL = 1
+MAX_REQUEST = 256 * 1024
+PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
+# Replies the terminal sends by itself: cursor position, focus, device attributes,
+# mode reports, OSC and DCS answers. They are not the user typing.
+TERMINAL_REPLY = re.compile(
+    rb"\x1b\[\??\d+(?:;\d+)*R|\x1b\[[IO]|\x1b\[[?>]\d*(?:;\d+)*c|\x1b\[\?\d+(?:;\d+)*\$y|"
+    rb"\x1b\[\?\d+u|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\")
+# Keys that answer a permission or question card without touching the input box.
+CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t|[1-9])+\Z")
+# Subcommands and flags that never open the interactive screen.
+NON_INTERACTIVE = {
+    "claude": {"-p", "--print", "-v", "--version", "-h", "--help", "agents", "auth", "auto-mode", "doctor",
+               "install", "mcp", "plugin", "plugins", "project", "setup-token", "update", "upgrade"},
+    "agy": {"-p", "--print", "-v", "--version", "-h", "--help", "help", "install", "models", "plugin",
+            "plugins", "update", "changelog"},
+}
+
+
+def sanitize(text):
+    """Only text, newlines and tabs, so a message cannot leave the bracketed paste."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(char for char in text if char in "\n\t" or
+                   char >= " " and not "\x7f" <= char <= "\x9f" and not "\ud800" <= char <= "\udfff")
+
+
+class Draft:
+    """Whether the input box may hold text that the user has not sent."""
+
+    def __init__(self):
+        self.dirty = False
+        self.entered = False  # Enter was pressed; waiting for proof that it submitted.
+        self.in_paste = False
+
+    def typed(self, data, state):
+        data = TERMINAL_REPLY.sub(b"", data)
+        if state == "waiting" and not self.in_paste and CARD_KEYS.match(data):
+            return
+        idle = state == "idle"
+        while data:
+            if self.in_paste:
+                end = data.find(PASTE_END)
+                if end < 0:
+                    return
+                self.in_paste, data = False, data[end + len(PASTE_END):]
+            elif data.startswith(PASTE_START):
+                self.dirty, self.entered, self.in_paste = True, False, True
+                data = data[len(PASTE_START):]
+            elif data[:1] == b"\x03" and idle:
+                # Ctrl-C clears the box only while idle; during a turn it interrupts.
+                self.dirty = self.entered = False
+                data = data[1:]
+            elif data[:1] == b"\r":
+                # Enter may pick a menu entry or answer a card instead of sending.
+                self.entered = self.dirty and idle
+                data = data[1:]
+            else:
+                self.dirty, self.entered = True, False
+                data = data[2 if data.startswith(b"\x1b\r") else 1:]
+
+    def observe(self, state):
+        # A turn that starts after Enter is the proof that the draft was sent.
+        if self.entered and state == "busy":
+            self.dirty = self.entered = False
+
+
+def claude_state(config, pid):
+    """idle, busy, waiting or unknown, from Claude's own session file."""
+    try:
+        with open(os.path.join(config, "sessions", "%d.json" % pid), "rb") as stream:
+            value = json.loads(stream.read(65536))
+        if value.get("pid") != pid:
+            return "unknown", None
+        session = value.get("sessionId")
+        status = value.get("status")
+        if value.get("waitingFor") or status == "waiting":
+            return "waiting", session
+        return (status if status in ("idle", "busy") else "unknown"), session
+    except (OSError, ValueError, AttributeError):
+        return "unknown", None
+
+
+def peer_uid(connection):
+    if sys.platform.startswith("linux"):
+        data = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.unpack("3i", data)[1]
+    # macOS and BSD: LOCAL_PEERCRED returns struct xucred {u_int version; uid_t uid; ...}.
+    data = connection.getsockopt(0, getattr(socket, "LOCAL_PEERCRED", 1), 76)
+    return struct.unpack_from("=II", data)[1]
+
+
+class Wrapper:
+    def __init__(self, backend, pid, master, stdin, stdout, directory, config):
+        self.backend, self.pid, self.master = backend, pid, master
+        self.stdin, self.stdout, self.config = stdin, stdout, config
+        self.draft = Draft()
+        self.path = os.path.join(directory, "%d.sock" % pid)
+        self.meta = os.path.join(directory, "%d.json" % pid)
+        self.server = None
+        self.stdin_open = True
+        self.alive = True
+
+    def listen(self):
+        directory = os.path.dirname(self.path)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        for path in (self.path, self.meta):
+            if os.path.lexists(path):
+                os.unlink(path)  # Left by an earlier process that had the same pid.
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        previous = os.umask(0o177)
+        try:
+            server.bind(self.path)
+        finally:
+            os.umask(previous)
+        server.listen(4)
+        self.server = server
+        try:
+            terminal = os.ttyname(self.stdin)
+        except OSError:
+            terminal = None
+        value = {"protocol": PROTOCOL, "pid": self.pid, "wrapper": os.getpid(), "backend": self.backend,
+                 "cwd": os.getcwd(), "tty": terminal, "configDir": self.config, "startedAt": time.time()}
+        with os.fdopen(os.open(self.meta, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            json.dump(value, stream)
+
+    def cleanup(self):
+        if self.server:
+            self.server.close()
+            for path in (self.path, self.meta):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    def state(self):
+        # agy has no trusted idle/permission signal yet, so it is never typed into.
+        state, session = claude_state(self.config, self.pid) if self.backend == "claude" else ("unknown", None)
+        self.draft.observe(state)
+        return state, session
+
+    def write_all(self, descriptor, data):
+        while data:
+            data = data[os.write(descriptor, data):]
+
+    def write_child(self, data):
+        """Write to the CLI while still draining its output, so neither side blocks."""
+        while data and self.alive:
+            readable, writable, _ = select.select([self.master], [self.master], [], 5)
+            if readable:
+                self.copy_output()
+            if writable and self.alive:
+                data = data[os.write(self.master, data[:1024]):]
+            if not readable and not writable:
+                raise OSError("terminal is not accepting input")
+
+    def copy_output(self):
+        try:
+            data = os.read(self.master, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            data = b""
+        if data:
+            self.write_all(self.stdout, data)
+        else:
+            self.alive = False
+
+    def settle(self, seconds):
+        end = time.monotonic() + seconds
+        while self.alive and time.monotonic() < end:
+            if select.select([self.master], [], [], max(0, end - time.monotonic()))[0]:
+                self.copy_output()
+
+    def user_typing(self):
+        return self.stdin_open and bool(select.select([self.stdin], [], [], 0)[0])
+
+    def refusal(self):
+        state, _ = self.state()
+        if state != "idle":
+            return "terminal_busy"
+        if self.draft.dirty or self.user_typing():
+            return "terminal_draft"
+        return None
+
+    def send(self, text):
+        text = sanitize(text)
+        if not text.strip():
+            return {"ok": False, "error": "empty"}
+        error = self.refusal()
+        if error:
+            return {"ok": False, "error": error, "typed": False}
+        # Real keystrokes stay unread in the tty until this returns.
+        self.write_child(PASTE_START + text.encode() + PASTE_END)
+        self.settle(0.3)
+        error = self.refusal() if self.alive else "closed"
+        if error:
+            # The pasted text is now in the box: treat it as a draft and do not press Enter.
+            self.draft.dirty, self.draft.entered = True, False
+            return {"ok": False, "error": error, "typed": True}
+        self.write_child(b"\r")
+        return {"ok": True, "session": self.state()[1]}
+
+    def interrupt(self):
+        state, _ = self.state()
+        # Escape on a permission card would answer it, so only a running turn is stopped.
+        # With a draft, Escape could mix queued text back into the input box.
+        if state == "busy" and (self.draft.dirty or self.user_typing()):
+            return {"ok": False, "error": "terminal_draft"}
+        if state != "busy":
+            return {"ok": False, "error": "terminal_busy" if state != "idle" else "terminal_idle"}
+        self.write_child(b"\x1b")
+        return {"ok": True}
+
+    def handle(self, request):
+        if request.get("v") != PROTOCOL:
+            return {"ok": False, "error": "unsupported_protocol"}
+        operation = request.get("op")
+        if operation == "status":
+            state, session = self.state()
+            return {"ok": True, "state": state, "draft": self.draft.dirty, "session": session,
+                    "backend": self.backend, "injectable": True if self.backend == "claude" else None}
+        if operation == "send" and isinstance(request.get("text"), str):
+            if self.backend != "claude":
+                return {"ok": False, "error": "unsupported_backend", "typed": False}
+            return self.send(request["text"])
+        if operation == "interrupt" and self.backend == "claude":
+            return self.interrupt()
+        return {"ok": False, "error": "bad_request"}
+
+    def serve(self):
+        connection, _ = self.server.accept()
+        with connection:
+            try:
+                connection.settimeout(2)
+                if peer_uid(connection) != os.getuid():
+                    return
+                data = b""
+                while b"\n" not in data and len(data) <= MAX_REQUEST:
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        return
+                    data += chunk
+                if len(data) > MAX_REQUEST:
+                    reply = {"ok": False, "error": "too_large"}
+                else:
+                    request = json.loads(data.split(b"\n", 1)[0])
+                    reply = self.handle(request if isinstance(request, dict) else {})
+                connection.sendall(json.dumps(reply).encode() + b"\n")
+            except (OSError, ValueError, struct.error):
+                pass  # A broken client must not end the user's terminal session.
+
+    def resize(self, *_):
+        try:
+            size = fcntl.ioctl(self.stdin, termios.TIOCGWINSZ, b"\0" * 8)
+            fcntl.ioctl(self.master, termios.TIOCSWINSZ, size)
+        except OSError:
+            pass
+
+    def run(self):
+        while self.alive:
+            watched = [self.master] + ([self.stdin] if self.stdin_open else [])
+            if self.server:
+                watched.append(self.server)
+            readable = select.select(watched, [], [])[0]
+            if self.master in readable:
+                self.copy_output()
+            if self.stdin in readable and self.alive:
+                try:
+                    data = os.read(self.stdin, 65536)
+                except OSError:
+                    data = b""
+                if data:
+                    self.draft.typed(data, self.state()[0])
+                    self.write_child(data)
+                else:
+                    self.stdin_open = False
+                    os.kill(self.pid, signal.SIGHUP)
+            if self.server and self.server in readable and self.alive:
+                self.serve()
+
+
+def run_wrapped(backend, arguments):
+    home = os.path.expanduser("~")
+    directory = os.environ.get("RCC_DIR") or os.path.join(home, ".remotecli", "pty")
+    config = os.path.abspath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude"))
+    original = termios.tcgetattr(0)
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            os.execvp(backend, [backend] + arguments)
+        except OSError as error:
+            os.write(2, ("rcc: không chạy được %s: %s\n" % (backend, error.strerror)).encode())
+            os._exit(127)
+    wrapper = Wrapper(backend, pid, master, 0, 1, directory, config)
+
+    def stop(signum, _frame):
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+
+    try:
+        wrapper.resize()
+        signal.signal(signal.SIGWINCH, wrapper.resize)
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, stop)
+        try:
+            wrapper.listen()
+        except OSError as error:
+            wrapper.server = None
+            os.write(2, ("rcc: app sẽ không điều khiển được phiên này: %s\r\n" % error).encode())
+        tty.setraw(0)
+        wrapper.run()
+    finally:
+        termios.tcsetattr(0, termios.TCSAFLUSH, original)
+        wrapper.cleanup()
+    _, status = os.waitpid(pid, 0)
+    return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+
+
+def attach_opencode(arguments):
+    """OpenCode shares the server session through its own attach; nothing is typed."""
+    if arguments and not arguments[0].startswith("-") and not os.path.isdir(arguments[0]):
+        os.execvp("opencode", ["opencode"] + arguments)  # A subcommand such as run or auth.
+    if any(value in ("-v", "--version", "-h", "--help") for value in arguments):
+        os.execvp("opencode", ["opencode"] + arguments)
+    url = os.environ.get("RCC_OPENCODE_URL") or "http://127.0.0.1:4096"
+    try:
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url + "/global/health", timeout=3).close()
+    except urllib.error.HTTPError:
+        pass  # The server answered, for example by asking for its password.
+    except (OSError, ValueError):
+        sys.stderr.write("rcc: không thấy server OpenCode tại %s. Mở app để khởi động server, "
+                         "hoặc chạy `opencode` nếu không cần điều khiển từ app.\n" % url)
+        return 1
+    directory = os.getcwd()
+    if arguments and os.path.isdir(arguments[0]):
+        directory, arguments = os.path.abspath(arguments[0]), arguments[1:]
+    os.execvp("opencode", ["opencode", "attach", url, "--dir", directory] + arguments)
+
+
+def main(argv):
+    if not argv or argv[0] not in ("claude", "agy", "opencode"):
+        sys.stderr.write("Cách dùng: rcc claude|agy|opencode [tham số của CLI]\n")
+        return 2
+    backend, arguments = argv[0], argv[1:]
+    try:
+        if backend == "opencode":
+            return attach_opencode(arguments)
+        if (not os.isatty(0) or not os.isatty(1) or
+                any(value in NON_INTERACTIVE[backend] for value in arguments[:1]) or
+                any(value in ("-p", "--print") for value in arguments)):
+            os.execvp(backend, [backend] + arguments)
+        return run_wrapped(backend, arguments)
+    except FileNotFoundError:
+        sys.stderr.write("rcc: không tìm thấy lệnh %s trong PATH.\n" % backend)
+        return 127
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

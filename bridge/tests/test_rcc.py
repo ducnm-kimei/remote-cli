@@ -1,0 +1,300 @@
+"""072: rcc types into a terminal session only when that is certainly safe."""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import socket
+import stat
+import sys
+import tempfile
+import termios
+import time
+import unittest
+
+RCC = Path(__file__).resolve().parents[1] / "rcc"
+loader = importlib.machinery.SourceFileLoader("rcc", str(RCC))
+rcc = importlib.util.module_from_spec(importlib.util.spec_from_loader("rcc", loader))
+sys.dont_write_bytecode, previous = True, sys.dont_write_bytecode
+loader.exec_module(rcc)
+sys.dont_write_bytecode = previous
+
+# Records what reaches its stdin and reports state like Claude's session file.
+# It always ends: on EOF, on "quit", or after a hard timeout.
+FAKE_CLI = r'''#!/usr/bin/env python3
+import json, os, select, sys, time, tty
+config = os.environ["CLAUDE_CONFIG_DIR"]
+control = os.environ["FAKE_STATE"]
+record = open(os.environ["FAKE_RECORD"], "ab", buffering=0)
+os.makedirs(os.path.join(config, "sessions"), exist_ok=True)
+tty.setraw(0)
+end, data = time.time() + 30, b""
+def report():
+    try:
+        state = open(control).read().strip() or "idle"
+    except OSError:
+        state = "idle"
+    path = os.path.join(config, "sessions", "%d.json" % os.getpid())
+    if state == "missing":
+        if os.path.exists(path):
+            os.unlink(path)
+        return
+    with open(path + ".tmp", "w") as stream:
+        json.dump({"pid": os.getpid(), "sessionId": "fake-session", "status": state}, stream)
+    os.replace(path + ".tmp", path)
+report()
+os.write(1, b"ready\r\n")
+while time.time() < end:
+    if select.select([0], [], [], 0.02)[0]:
+        chunk = os.read(0, 4096)
+        if not chunk:
+            break
+        record.write(chunk)
+        data += chunk
+        if os.environ.get("FAKE_BUSY_ON_PASTE") and b"\x1b[201~" in data:
+            open(control + ".next", "w").write("waiting"); os.replace(control + ".next", control)
+        if b"quit" in data:
+            break
+    report()
+sys.exit(7)
+'''
+
+
+class SanitizeAndDraftTest(unittest.TestCase):
+    def test_control_characters_cannot_leave_the_paste(self):
+        self.assertEqual(rcc.sanitize("a\x1b[201~\rb\x03\x00\x7f\x9bc\td\r\ne"), "a[201~\nbc\td\ne")
+
+    def test_terminal_replies_are_not_typing(self):
+        draft = rcc.Draft()
+        draft.typed(b"\x1b[12;40R\x1b[I\x1b[O\x1b[?62;22c\x1b[?2026;2$y\x1b]11;rgb:0/0/0\x07", "idle")
+        self.assertFalse(draft.dirty)
+
+    def test_text_arrows_and_paste_are_drafts(self):
+        for data in (b"h", b"\x1b[A", b"\x1b[200~x\x1b[201~", b"\x1b\r", b"\x7f"):
+            draft = rcc.Draft()
+            draft.typed(data, "idle")
+            self.assertTrue(draft.dirty, data)
+
+    def test_enter_clears_only_after_a_turn_starts(self):
+        draft = rcc.Draft()
+        draft.typed(b"hello\r", "idle")
+        self.assertTrue(draft.dirty)  # Enter may only have picked a menu entry.
+        draft.observe("idle")
+        self.assertTrue(draft.dirty)
+        draft.observe("busy")
+        self.assertFalse(draft.dirty)
+
+    def test_enter_inside_paste_or_during_a_turn_does_not_send(self):
+        draft = rcc.Draft()
+        draft.typed(b"\x1b[200~one\rtwo\x1b[201~", "idle")
+        draft.observe("busy")
+        self.assertTrue(draft.dirty)
+        draft = rcc.Draft()
+        draft.typed(b"later\r", "busy")
+        draft.observe("busy")
+        self.assertTrue(draft.dirty)
+
+    def test_keys_that_answer_a_card_are_not_a_draft(self):
+        draft = rcc.Draft()
+        for data in (b"\x1b", b"\x1b[B", b"\r", b"2"):
+            draft.typed(data, "waiting")
+        self.assertFalse(draft.dirty)
+        draft.typed(b"wait, do this", "waiting")
+        self.assertTrue(draft.dirty)
+
+    def test_ctrl_c_clears_only_while_idle(self):
+        draft = rcc.Draft()
+        draft.typed(b"abc\x03", "busy")
+        self.assertTrue(draft.dirty)
+        draft.typed(b"\x03", "idle")
+        self.assertFalse(draft.dirty)
+
+
+class WrappedTerminalTest(unittest.TestCase):
+    def setUp(self):
+        # Unix socket paths are limited to about 104 bytes, so stay near the root.
+        temp = tempfile.TemporaryDirectory(prefix="rcc-", dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "bin").mkdir()
+        fake = self.root / "bin/claude"
+        fake.write_text(FAKE_CLI.replace("/usr/bin/env python3", sys.executable, 1))
+        fake.chmod(0o755)
+        self.state = self.root / "state"
+        self.record = self.root / "record"
+        self.record.write_bytes(b"")
+        self.directory = self.root / "pty"
+        self.output = b""
+        self.master = None
+        self.pid = None
+        self.addCleanup(self.stop)
+
+    def start(self, **extra):
+        environment = dict(os.environ, PATH="%s:%s" % (self.root / "bin", os.environ["PATH"]),
+                           CLAUDE_CONFIG_DIR=str(self.root / "config"), RCC_DIR=str(self.directory),
+                           FAKE_STATE=str(self.state), FAKE_RECORD=str(self.record), **extra)
+        self.pid, self.master = pty.fork()
+        if self.pid == 0:
+            os.execve(sys.executable, [sys.executable, "-B", str(RCC), "claude"], environment)
+        self.wait(lambda: b"ready" in self.output and list(self.directory.glob("*.sock")))
+        self.sock = next(self.directory.glob("*.sock"))
+
+    def pump(self, seconds=0.05):
+        if self.master is not None and select.select([self.master], [], [], seconds)[0]:
+            try:
+                self.output += os.read(self.master, 65536)
+            except OSError:
+                time.sleep(seconds)
+
+    def wait(self, condition, seconds=10):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if condition():
+                return
+            self.pump()
+        self.fail("Timed out; terminal output: %r" % self.output[-400:])
+
+    def stop(self):
+        if self.pid:
+            try:
+                if os.waitpid(self.pid, os.WNOHANG)[0] == 0:
+                    os.kill(self.pid, signal.SIGTERM)
+                    end = time.monotonic() + 5
+                    while os.waitpid(self.pid, os.WNOHANG)[0] == 0:
+                        if time.monotonic() > end:
+                            os.kill(self.pid, signal.SIGKILL)
+                            os.waitpid(self.pid, 0)
+                            break
+                        self.pump()
+            except ChildProcessError:
+                pass
+        if self.master is not None:
+            os.close(self.master)
+            self.master = None
+
+    def request(self, **value):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with client:
+            client.settimeout(10)
+            client.connect(str(self.sock))
+            client.sendall(json.dumps(dict({"v": 1}, **value)).encode() + b"\n")
+            data = b""
+            end = time.monotonic() + 10
+            while b"\n" not in data and time.monotonic() < end:
+                self.pump(0.01)
+                if select.select([client], [], [], 0.01)[0]:
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+        return json.loads(data)
+
+    def write_state(self, value):
+        # Atomic, so the fake never reads an empty file and reports idle.
+        temporary = self.state.with_suffix(".tmp")
+        temporary.write_text(value)
+        temporary.replace(self.state)
+
+    def set_state(self, value):
+        self.write_state(value)
+        self.wait(lambda: self.request(op="status")["state"] == (value if value != "missing" else "unknown"))
+
+    def received(self):
+        return self.record.read_bytes()
+
+    def test_multi_line_message_is_pasted_then_entered(self):
+        self.start()
+        self.assertEqual(self.request(op="send", text="một\nhai\x1b[201~"), {"ok": True, "session": "fake-session"})
+        self.wait(lambda: self.received().endswith(b"\r"))
+        self.assertEqual(self.received(), "\x1b[200~một\nhai[201~\x1b[201~\r".encode())
+
+    def test_socket_and_meta_are_private_and_removed_on_exit(self):
+        self.start()
+        self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.sock.stat().st_mode), 0o600)
+        meta = json.loads(self.sock.with_suffix(".json").read_text())
+        self.assertEqual((meta["backend"], meta["protocol"], str(meta["pid"])), ("claude", 1, self.sock.stem))
+        os.write(self.master, b"quit")
+        status = []
+        def ended():
+            pid, code = os.waitpid(self.pid, os.WNOHANG)
+            status.append(code)
+            return pid != 0
+        self.wait(ended)
+        self.assertEqual(os.WEXITSTATUS(status[-1]), 7)
+        self.pid = None
+        self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_busy_waiting_and_missing_state_refuse_without_typing(self):
+        self.start()
+        for state in ("busy", "waiting", "missing", "something-new"):
+            self.write_state(state)
+            expected = state if state in ("busy", "waiting") else "unknown"
+            self.wait(lambda: self.request(op="status")["state"] == expected)
+            self.assertEqual(self.request(op="send", text="no"),
+                             {"ok": False, "error": "terminal_busy", "typed": False})
+        self.assertEqual(self.received(), b"")
+
+    def test_user_draft_refuses_without_typing(self):
+        self.start()
+        os.write(self.master, b"half")
+        self.wait(lambda: self.received() == b"half")
+        self.assertEqual(self.request(op="send", text="no")["error"], "terminal_draft")
+        self.assertEqual(self.received(), b"half")
+
+    def test_card_appearing_after_paste_never_gets_enter(self):
+        self.start(FAKE_BUSY_ON_PASTE="1")
+        reply = self.request(op="send", text="hello")
+        self.assertEqual(reply, {"ok": False, "error": "terminal_busy", "typed": True})
+        self.pump(0.2)
+        self.assertNotIn(b"\r", self.received())
+        self.set_state("idle")
+        self.assertEqual(self.request(op="send", text="again")["error"], "terminal_draft")
+
+    def test_escape_only_stops_a_running_turn(self):
+        self.start()
+        self.assertEqual(self.request(op="interrupt")["error"], "terminal_idle")
+        self.set_state("waiting")
+        self.assertFalse(self.request(op="interrupt")["ok"])
+        self.assertEqual(self.received(), b"")
+        self.set_state("busy")
+        self.assertTrue(self.request(op="interrupt")["ok"])
+        self.wait(lambda: self.received() == b"\x1b")
+
+    def test_unknown_protocol_is_rejected(self):
+        self.start()
+        self.assertEqual(self.request(v=99, op="send", text="x")["error"], "unsupported_protocol")
+        self.assertEqual(self.received(), b"")
+
+
+class TermiosTest(unittest.TestCase):
+    def test_terminal_mode_is_restored(self):
+        temp = tempfile.TemporaryDirectory(prefix="rcc-", dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        fake = root / "claude"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-B", str(RCC), "claude"], stdin=slave, stdout=slave,
+                                 stderr=slave, env=dict(os.environ, PATH="%s:%s" % (root, os.environ["PATH"]),
+                                                        RCC_DIR=str(root / "pty")))
+        try:
+            self.assertEqual(child.wait(timeout=10), 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        self.assertEqual(termios.tcgetattr(slave)[:4], before[:4])
+
+
+if __name__ == "__main__":
+    unittest.main()
