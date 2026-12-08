@@ -169,7 +169,8 @@ class MultiAccountTest(unittest.TestCase):
             _, page, cursor = self.request("/sessions?backend=claude&limit=2&before=" + cursor)
             self.assertFalse(ids.intersection(s["id"] for s in page))
             ids.update(s["id"] for s in page)
-        self.assertEqual(len(ids), 28)
+        self.assertIsNone(cursor)
+        self.assertEqual(len(ids), 8)
         from urllib.parse import quote
         self.assertEqual(len(self.request("/sessions?directory=" + quote(str(self.work)))[1]), 28)
         self.assertEqual(self.request("/sessions?limit=0")[0], 400)
@@ -257,9 +258,9 @@ class MultiAccountTest(unittest.TestCase):
                                            "&directory=" + quote(str(self.work)))
             self.assertEqual(read.call_count, 1)
         self.assertEqual(page[0]["nativeId"], sid_new)
-        _, page, _ = self.request("/sessions?backend=claude&limit=1&account=" + aid +
-                                  "&directory=" + quote(str(self.work)) + "&before=" + cursor)
-        self.assertEqual(page[0]["nativeId"], sid_old)
+        _, older, _ = self.request("/sessions?backend=claude&limit=1&account=" + aid +
+                                   "&directory=" + quote(str(self.work)) + "&before=" + cursor)
+        self.assertEqual(older[0]["nativeId"], sid_old)
 
     def test_ssh_auth_helper_status_and_login_keep_the_selected_config(self):
         probe = self.work / "auth-probe"
@@ -313,14 +314,14 @@ class MultiAccountTest(unittest.TestCase):
             with mock.patch.object(Path, "open", record_open):
                 code, page, cursor = self.request("/sessions?backend=claude")
             timings.append(time.perf_counter() - started)
-            self.assertEqual(len(reads), 800 if index == 0 else 0,
+            self.assertEqual(len(reads), 200 if index == 0 else 0,
                              "A warm HTTP page must reuse cached transcript metadata")
             self.assertEqual(code, 200)
-            self.assertEqual(len(page), 800)
-            self.assertIsNotNone(cursor)
+            self.assertEqual(len(page), 200)  # 4 accounts x 50
+            self.assertIsNone(cursor)
         self.assertLess(max(timings), 15)  # Hang guard; opens and metadata rows enforce the budget.
         with self.bridge.lock:
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 200)
         self.stop_bridge()
         self.open_bridge()
         def no_transcript_read(path, *args, **kwargs):
@@ -329,11 +330,11 @@ class MultiAccountTest(unittest.TestCase):
             return original_open(path, *args, **kwargs)
         with mock.patch.object(Path, "open", no_transcript_read):
             started = time.perf_counter()
-            self.assertEqual(len(self.request("/sessions?backend=claude")[1]), 800)
+            self.assertEqual(len(self.request("/sessions?backend=claude")[1]), 200)
             restarted = time.perf_counter() - started
         self.assertLess(restarted, 15)
         with self.bridge.lock:
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 200)
         oldest_account = next(aid for aid, account in self.bridge.accounts.items()
                               if account["configDir"] == str(self.configs[3].resolve()))
         self.assertEqual(len(self.bridge.messages(oldest_account + ":" + str(uuid.UUID(int=10000)), 100, None)), 1)
@@ -377,7 +378,26 @@ class MultiAccountTest(unittest.TestCase):
             first, cursor = self.bridge.session_page("claude", limit=3)
             self.assertEqual(read.call_count, 3)
             self.assertEqual(first, [])
-            self.assertIsNotNone(cursor)
+            self.assertIsNone(cursor)
+
+    def test_list_keeps_fifty_newest_per_account_while_cleanup_pages_everything(self):
+        for config in self.configs[:2]:
+            for i in range(60):
+                self.transcript(config, str(uuid.uuid4()), age=1000 + i)
+        self.open_bridge()
+        rows, cursor = self.bridge.session_page("claude", limit=200, archived=None)
+        self.assertIsNone(cursor)
+        counts = {}
+        for row in rows:
+            counts[row["account"]] = counts.get(row["account"], 0) + 1
+        self.assertEqual(sorted(counts.values()), [50, 50])
+        seen, cursor = set(), None
+        while True:
+            page, cursor = self.bridge._session_page("claude", limit=40, before=cursor, archived=None)
+            seen.update(row["id"] for row in page)
+            if cursor is None:
+                break
+        self.assertEqual(len(seen), 120)
 
     def test_equal_mtime_across_projects_has_no_missing_or_duplicate_page(self):
         for i in range(9):
@@ -386,7 +406,7 @@ class MultiAccountTest(unittest.TestCase):
         self.open_bridge()
         seen, cursor = set(), None
         while True:
-            page, cursor = self.bridge.session_page("claude", limit=2, before=cursor)
+            page, cursor = self.bridge._session_page("claude", limit=2, before=cursor)
             self.assertFalse(seen.intersection(row["id"] for row in page))
             seen.update(row["id"] for row in page)
             if cursor is None:

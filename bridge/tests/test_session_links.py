@@ -315,19 +315,21 @@ class BridgeTreeTest(unittest.TestCase):
         self.assertFalse(self.flag(child).get("archived", False))
         self.bridge.archive(parent, {"archived": False})
         self.assertFalse(self.value(parent)["autoArchiveEligible"])
-        self.clock += 300
-        self.scan()
-        self.assertTrue(self.flag(child)["archived"])
-        self.assertFalse(self.flag(parent)["archived"])
-        self.clock += 300
+        # A restore starts a new five-minute window, also across a restart.
+        self.clock += 240
         self.scan()
         self.assertFalse(self.flag(parent)["archived"])
         self.bridge.close()
         self.open()
-        self.clock += 3600
+        self.clock += 120
+        self.scan()
+        self.assertTrue(self.flag(child)["archived"])
+        # The parent stays for one more window after its child closed.
         self.scan()
         self.assertFalse(self.flag(parent)["archived"])
-        self.assertFalse(self.value(parent)["autoArchiveEligible"])
+        self.clock += 301
+        self.scan()
+        self.assertTrue(self.flag(parent)["archived"])
 
     def test_completion_does_not_skip_unarchived_idle_child_and_unknown_is_held(self):
         parent, _ = self.transcript(age=1000)
@@ -503,15 +505,11 @@ class BridgeTreeTest(unittest.TestCase):
         self.bridge.session_links.add("antigravity:agy:external", self.bridge.relation_key("claude", cross))
         self.scan()
         links = self.bridge.session_links
-        rows, cursor = [], None
         with mock.patch.object(links, "parent", side_effect=AssertionError("Per-session parent lookup")), \
                 mock.patch.object(links, "parents", wraps=links.parents) as parents:
-            while True:
-                page, cursor = self.bridge.session_page(limit=1, before=cursor, archived=None)
-                rows.extend(page)
-                if cursor is None:
-                    break
-            self.assertGreaterEqual(parents.call_count, 3)
+            rows, cursor = self.bridge.session_page(archived=None)
+            self.assertIsNone(cursor)
+            self.assertEqual(parents.call_count, 1)
         result = {row["id"]: row.get("parentSessionId") for row in rows}
         self.assertEqual(result, {parent: None, child: parent, cross: "antigravity:agy:external"})
 

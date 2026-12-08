@@ -40,17 +40,6 @@ const sessionRecency = Duration(days: 7);
 bool isSessionArchived(Lane lane, SessionFlags flags) =>
     lane.remoteArchived ?? (lane.archivedAt != null || flags.archived);
 
-const archivedListRetention = Duration(hours: 1);
-
-/// Whether an archived session still belongs in the on-screen list. Rows are
-/// built eagerly, so a long archive history stalls the UI. Hiding is local: the
-/// session stays on the server. Archives without a timestamp are kept.
-bool isListedArchive(Lane lane, DateTime now) {
-  final archivedAt = lane.archivedAt;
-  return archivedAt == null ||
-      now.difference(archivedAt) <= archivedListRetention;
-}
-
 bool isCompletedSession(
   Lane lane,
   SessionFlags flags,

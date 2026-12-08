@@ -21,6 +21,7 @@ import '../../core/opencode/semver.dart';
 import '../../core/opencode/session_snapshot.dart';
 import '../../core/opencode/sse_client.dart';
 import '../../core/storage/assistant_response_store.dart';
+import '../../core/storage/secure_store.dart';
 import '../settings/app_settings.dart';
 import '../settings/settings_controller.dart';
 import '../handoff/handoff_controller.dart';
@@ -81,9 +82,7 @@ final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
 final sessionCompletionSchedulerProvider =
     Provider<void Function(void Function())>((ref) => scheduleMicrotask);
 
-// The legacy inactivity sweeper stays disabled. Successful generated sessions
-// use the separate completion/provenance gate below.
-final autoSessionArchiveEnabledProvider = Provider<bool>((ref) => false);
+final autoSessionArchiveEnabledProvider = Provider<bool>((ref) => true);
 
 // One retained controller/SSE stream per server, also while visiting another route.
 final lanesControllerProvider =
@@ -118,7 +117,7 @@ final visibleLanesProvider = Provider.family<LaneState, String>((
 
   return state.copyWith(
     lanes: {
-      for (final lane in state.lanes.values)
+      for (final lane in state.listedLanes)
         if (!registry.isEphemeral(lane.id, title: lane.title))
           lane.id: withOutbox(lane),
     },
@@ -333,9 +332,14 @@ class LanesController extends Notifier<LaneState> {
     return LaneState();
   }
 
-  bool _completionEligible(Lane lane) {
+  /// [quiet] is checked before archiving only: the archive PATCH itself bumps
+  /// updatedAt, so a re-check afterwards must not treat that as new activity.
+  bool _completionEligible(Lane lane, {bool quiet = true}) {
     final preferences = ref.read(sessionPreferencesProvider).asData?.value;
     if (_client == null ||
+        quiet &&
+            ref.read(staleLaneClockProvider)().difference(lane.updatedAt) <
+                OpencodeIdleArchiver.quietPeriod ||
         !state.hasSnapshot ||
         state.isLoading ||
         state.reconnecting ||
@@ -536,6 +540,7 @@ class LanesController extends Notifier<LaneState> {
           latest != null &&
           _completionEligible(
             latest.copyWith(restore: true, remoteArchived: false),
+            quiet: false,
           ) &&
           afterStatuses[lane.id]?.isBusy != true &&
           (afterSignal == null ||
@@ -962,7 +967,13 @@ class LanesController extends Notifier<LaneState> {
     final client = _client;
     final generation = _generation;
     if (client == null || directory.isEmpty) return;
-    final roots = await resolveProjectDirectories(client, [directory]);
+    final roots = await resolveProjectDirectories(
+      client,
+      [directory],
+      store: ref.read(secureStoreProvider),
+      serverId: serverId,
+      knownProjects: state.projects,
+    );
     if (!_current(generation) || roots.isEmpty) return;
     if (state.isLoading) _refreshAgain = true;
     state = state.copyWith(
@@ -1394,7 +1405,43 @@ class LanesController extends Notifier<LaneState> {
     if (client is MultiAgentClient && client.opencode != null) {
       await client.applyProcessSnapshot(sessionMap, statuses);
     }
-    final sessions = sessionMap.values.toList();
+    final protectedIds = {
+      for (final entry in statuses.entries)
+        if (entry.value.isBusy) entry.key,
+      for (final request in [...permissions, ...questions]) request.sessionId,
+    };
+    final counts = <(AgentBackendId, String?), int>{};
+    final recent = sessionMap.values.toList()
+      ..sort((a, b) {
+        final order = (b.updatedAt ?? b.createdAt ?? DateTime(1970)).compareTo(
+          a.updatedAt ?? a.createdAt ?? DateTime(1970),
+        );
+        return order != 0 ? order : b.id.compareTo(a.id);
+      });
+    final sessions = [
+      for (final session in recent)
+        // Subagent rows are hidden and must not use up the account's window.
+        if (session.parentId != null ||
+            counts.update(
+                  (
+                    session.backend,
+                    // Rows retained after a failed refresh carry no source.
+                    session is AccountSession
+                        ? session.source.account
+                        : state.lanes[session.id]?.accountId,
+                  ),
+                  (count) => count + 1,
+                  ifAbsent: () => 1,
+                ) <=
+                50 ||
+            protectedIds.contains(session.id) ||
+            (session is AccountSession &&
+                const {
+                  AgentSessionState.running,
+                  AgentSessionState.waiting,
+                }.contains(session.source.state)))
+          session,
+    ];
     final responseStore = ref.read(assistantResponseStoreProvider);
     final responseCache = await responseStore.load(serverId);
     // History is read after the snapshot is shown; see _backfillResponses.
@@ -1414,7 +1461,13 @@ class LanesController extends Notifier<LaneState> {
     projects.addAll(
       await resolveProjectDirectories(
         client,
-        sessions.map((session) => session.directory),
+        [
+          ...projects.map((project) => project.worktree),
+          ...sessions.map((session) => session.directory),
+        ],
+        store: ref.read(secureStoreProvider),
+        serverId: serverId,
+        knownProjects: projects,
       ),
     );
     final activityAt = <String, DateTime>{};
@@ -1563,7 +1616,13 @@ class LanesController extends Notifier<LaneState> {
     final client = _client;
     final generation = _generation;
     if (client == null) throw StateError('Server chưa sẵn sàng.');
-    final roots = await resolveProjectDirectories(client, [directory]);
+    final roots = await resolveProjectDirectories(
+      client,
+      [directory],
+      store: ref.read(secureStoreProvider),
+      serverId: serverId,
+      knownProjects: state.projects,
+    );
     if (!_current(generation)) throw StateError('Kết nối đã thay đổi.');
     if (roots.isNotEmpty) {
       state = state.copyWith(

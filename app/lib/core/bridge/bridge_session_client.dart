@@ -57,46 +57,48 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   String? promptError(String messageId) => _promptErrors[messageId];
   Future<List<BridgeSession>>? _snapshot;
   Future<List<BridgePermission>>? _permissionsSnapshot;
-  Future<List<OpencodeSession>>? _loadingMore;
-  int _refreshGeneration = 0;
-  String? _nextCursor;
-  String? _archivedCursor;
-  Future<List<BridgeSession>>? _retainedSnapshot;
-  bool _hasLoadedMore = false;
-  bool get hasMore => _nextCursor != null || _archivedCursor != null;
+  bool get hasMore => false;
 
   void beginRefresh({bool preservePages = false}) {
-    _refreshGeneration++;
-    _retainedSnapshot = preservePages && _hasLoadedMore ? _snapshot : null;
     _snapshot = null;
     _permissionsSnapshot = null;
-    _loadingMore = null;
-    if (_retainedSnapshot == null) {
-      _nextCursor = null;
-      _archivedCursor = null;
-      _hasLoadedMore = false;
-    }
   }
 
   Future<List<BridgeSession>> _list() {
-    final generation = _refreshGeneration;
-    final retained = _retainedSnapshot;
     return _snapshot ??= () async {
-      final page = await bridge.sessionPage(backend: backend.name);
+      final page = await bridge.sessionPage(backend: backend.name, limit: 50);
       final archived = serverArchive
-          ? await bridge.sessionPage(backend: backend.name, archived: true)
+          ? await bridge.sessionPage(
+              backend: backend.name,
+              limit: 50,
+              archived: true,
+            )
           : null;
-      if (generation == _refreshGeneration && retained == null) {
-        _nextCursor = page.nextCursor;
-        _archivedCursor = archived?.nextCursor;
-      }
-      final rows = [...page.sessions, ...?archived?.sessions];
-      if (retained == null) return rows;
-      final previous = await retained;
-      return {
-        for (final row in previous) row.id: row,
-        for (final row in rows) row.id: row,
-      }.values.toList();
+      final counts = <String?, int>{};
+      final recent =
+          {
+            for (final row in [...page.sessions, ...?archived?.sessions])
+              row.id: row,
+          }.values.toList()..sort((a, b) {
+            final order = b.updatedAt.compareTo(a.updatedAt);
+            return order != 0 ? order : b.id.compareTo(a.id);
+          });
+      final rows = [
+        for (final row in recent)
+          if (counts.update(
+                    row.account,
+                    (count) => count + 1,
+                    ifAbsent: () => 1,
+                  ) <=
+                  50 ||
+              row.status == BridgeSessionStatus.busy ||
+              const {
+                AgentSessionState.running,
+                AgentSessionState.waiting,
+              }.contains(row.state))
+            row,
+      ];
+      return rows;
     }();
   }
 
@@ -138,40 +140,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     return session;
   }
 
-  Future<List<OpencodeSession>> loadMore() {
-    final generation = _refreshGeneration;
-    return _loadingMore ??= _loadMore(generation).whenComplete(() {
-      if (generation == _refreshGeneration) _loadingMore = null;
-    });
-  }
-
-  Future<List<OpencodeSession>> _loadMore(int generation) async {
-    final previous = await _list();
-    final cursor = _nextCursor;
-    final archivedCursor = _archivedCursor;
-    if ((cursor == null && archivedCursor == null) ||
-        generation != _refreshGeneration) {
-      return const [];
-    }
-    final page = await bridge.sessionPage(
-      backend: backend.name,
-      before: cursor ?? archivedCursor,
-      archived: cursor == null,
-    );
-    if (generation != _refreshGeneration) return const [];
-    _hasLoadedMore = true;
-    if (cursor != null) {
-      _nextCursor = page.nextCursor;
-    } else {
-      _archivedCursor = page.nextCursor;
-    }
-    _snapshot = Future.value(
-      {
-        for (final row in [...previous, ...page.sessions]) row.id: row,
-      }.values.toList(),
-    );
-    return page.sessions.map(normalizeSession).toList();
-  }
+  Future<List<OpencodeSession>> loadMore() async => const [];
 
   BridgeEvent? authFailure(String sessionId) =>
       bridge.authFailure(backend.name, local(sessionId));

@@ -121,7 +121,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('archived list only keeps sessions archived within one hour', (
+  testWidgets('archived list keeps older archives and reveals search matches', (
     tester,
   ) async {
     await setup(tester);
@@ -147,12 +147,22 @@ void main() {
       },
     );
     await tester.pumpAndSettle();
-    expect(find.text('Đã lưu trữ trong 1 giờ (2)'), findsOneWidget);
+    expect(find.text('Đã lưu trữ (3)'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('archived-sessions')));
     await tester.pumpAndSettle();
     expect(find.text('ses_recent'), findsOneWidget);
     expect(find.text('ses_edge'), findsOneWidget);
-    expect(find.text('ses_old'), findsNothing);
+    expect(find.text('ses_old'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('archived-sessions')));
+    await tester.enterText(
+      find.byKey(const ValueKey('session-search')),
+      'ses_old',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('session-row-server/ses_old')),
+      findsOneWidget,
+    );
   });
 
   testWidgets(
@@ -220,7 +230,7 @@ void main() {
       await tester.longPress(row('background-done'));
       await tester.pumpAndSettle();
       await tap(tester, find.text('Lưu trữ'));
-      expect(row('background-done'), findsNothing);
+      expect(row('background-done'), findsOneWidget);
       await tap(tester, find.byKey(const ValueKey('archived-sessions')));
       expect(row('background-done'), findsOneWidget);
       expect(client.updates, isEmpty);

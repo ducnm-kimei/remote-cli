@@ -194,8 +194,6 @@ void _expectSessions(_Harness harness) {
   expect(lane.pendingPermission, 1);
   expect(lane.pendingQuestion, 1);
   expect(state.projectLabel(lane), 'remote-cli');
-  expect(state.worktreeLabel(lane), '081');
-  expect(state.worktreeLabel(state.lanes['root']!), isNull);
   expect(state.childSessionIds, {'child'});
   expect(state.lanes['archived']!.archivedAt, isNotNull);
   final visible = harness.container.read(visibleLanesProvider('server'));
@@ -256,8 +254,6 @@ void main() {
     expect(state.lanes['external']!.projectId, 'repo');
     expect(state.lanes['nested']!.projectId, 'nested');
     expect(state.projectLabel(state.lanes['external']!), 'remote-cli');
-    expect(state.worktreeLabel(state.lanes['external']!), 'feature');
-    expect(state.worktreeLabel(state.lanes['claude:branch']!), '081');
   });
 
   test('v1 uses a single global list request for one page', () async {
@@ -306,7 +302,6 @@ void main() {
       await harness.refresh();
       _expectResponseReads(server, {'fresh'});
       expect(harness.state.lanes['fresh']!.projectId, 'repo');
-      expect(harness.state.worktreeLabel(harness.state.lanes['fresh']!), '083');
 
       harness.sse.emit(
         const OpencodeEvent(
@@ -327,7 +322,6 @@ void main() {
       expect(harness.state.lanes['task']!.directory, _sandbox);
       expect(harness.state.lanes['task']!.pendingPermission, 0);
       expect(harness.state.lanes['task']!.title, 'Updated workflow');
-      expect(harness.state.worktreeLabel(harness.state.lanes['task']!), '081');
     },
   );
 

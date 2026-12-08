@@ -362,7 +362,7 @@ void main() {
       );
       expect(
         find.descendant(of: row, matching: find.text('Worktree · 081')),
-        findsOneWidget,
+        findsNothing,
       );
       expect(find.text('001'), findsNothing);
       expect(tester.takeException(), isNull);

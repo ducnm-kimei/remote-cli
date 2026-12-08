@@ -244,11 +244,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final active = unarchived.where((entry) => !folded(entry)).toList();
     final completed = unarchived.where(folded).toList();
     final archived = entries
-        .where(
-          (entry) =>
-              isSessionArchived(entry.lane, entry.flags) &&
-              isListedArchive(entry.lane, now),
-        )
+        .where((entry) => isSessionArchived(entry.lane, entry.flags))
         .toList();
     final visible = active;
     final staleEntries = active
@@ -261,6 +257,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
     final page = GroupedPage(
       title: 'Chat',
+      lazy: archived.length > 20,
       scrollKey: const PageStorageKey('global-lanes-scroll'),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -492,13 +489,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                 onPressed: () => setState(() => _showArchived = !_showArchived),
                 child: Row(
                   children: [
-                    Expanded(
-                      child: Text(
-                        'Đã lưu trữ trong 1 giờ (${archived.length})',
-                      ),
-                    ),
+                    Expanded(child: Text('Đã lưu trữ (${archived.length})')),
                     Icon(
-                      _showArchived ? Icons.expand_less : Icons.expand_more,
+                      _showArchived || query.isNotEmpty
+                          ? Icons.expand_less
+                          : Icons.expand_more,
                       size: 20,
                     ),
                   ],
@@ -506,7 +501,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               ),
             ],
           ),
-        if (_showArchived)
+        if (_showArchived || query.isNotEmpty)
           ..._projectSections(archived, query: query, bucket: 'archived'),
         if (_editing && _selected.isNotEmpty)
           Padding(
@@ -536,22 +531,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               ],
             ),
           ),
-        for (final server in servers)
-          if ((selectedFilter == null || selectedFilter == server.profile.id) &&
-              (_backendFilter == null ||
-                  _backendFilter == AgentBackendId.claude) &&
-              ref.watch(claudeHasMoreProvider(server.profile.id)))
-            CupertinoButton(
-              key: ValueKey('load-more-claude-${server.profile.id}'),
-              onPressed: server.state.isLoading
-                  ? null
-                  : () => ref
-                        .read(
-                          lanesControllerProvider(server.profile.id).notifier,
-                        )
-                        .loadMoreClaude(),
-              child: Text('Tải thêm · Claude · ${server.profile.name}'),
-            ),
         const SizedBox(height: 24),
       ],
     );
@@ -914,7 +893,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
 
   Widget _sessionRow(_SessionEntry entry) {
     final lane = entry.lane;
-    final worktreeLabel = entry.server.state.worktreeLabel(lane);
     final archived = isSessionArchived(lane, entry.flags);
     final key = '${entry.server.profile.id}/${lane.key}';
     final unresponsive = staleLaneLabel(
@@ -1118,15 +1096,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                             ),
                           ),
                         if (lane.origin == SessionOrigin.background ||
-                            lane.sessionState == AgentSessionState.stopped ||
-                            worktreeLabel != null)
+                            lane.sessionState == AgentSessionState.stopped)
                           Padding(
                             padding: const EdgeInsets.only(top: 3),
                             child: Wrap(
                               spacing: 6,
                               children: [
-                                if (worktreeLabel != null)
-                                  Pill(label: 'Worktree · $worktreeLabel'),
                                 if (lane.origin == SessionOrigin.background)
                                   const Pill(label: 'Chạy nền'),
                                 if (lane.sessionState ==

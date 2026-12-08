@@ -284,39 +284,27 @@ class LaneState {
     ];
   }
 
-  String? worktreeLabel(Lane lane) {
-    final root = projectDirectory(lane);
-    if (normalizeProjectDirectory(lane.directory) == root &&
-        lane.directory.replaceAll('\\', '/').replaceFirst(RegExp(r'/+$'), '') ==
-            root) {
-      return null;
-    }
-    final paths =
-        [
-              for (final project in projects)
-                if (normalizeDirectory(project.worktree) == root) ...[
-                  project.worktree,
-                  ...project.sandboxes,
-                ],
-            ]
-            .where(
-              (path) =>
-                  path != root &&
-                  (lane.directory == path ||
-                      lane.directory.startsWith('$path/')),
-            )
-            .toList()
-          ..sort((a, b) => b.length.compareTo(a.length));
-    if (paths.isNotEmpty) {
-      return paths.first
-          .split(RegExp(r'[/\\]'))
-          .where((p) => p.isNotEmpty)
-          .last;
-    }
-    // A newly-created worktree can arrive over SSE before project.updated.
-    return RegExp(r'[/\\](?:\.worktrees|\.claude[/\\]worktrees)[/\\]([^/\\]+)')
-        .firstMatch(lane.directory)
-        ?.group(1);
+  /// Apply before archive/search filters, including for SSE and older servers.
+  List<Lane> get listedLanes {
+    final counts = <(AgentBackendId, String?), int>{};
+    final recent = lanes.values.toList()
+      ..sort((a, b) {
+        final order = b.updatedAt.compareTo(a.updatedAt);
+        return order != 0 ? order : b.key.compareTo(a.key);
+      });
+    return [
+      for (final lane in recent)
+        if (childSessionIds.contains(lane.key) ||
+            (counts.update(
+                  (lane.backend, lane.accountId),
+                  (count) => count + 1,
+                  ifAbsent: () => 1,
+                ) <=
+                50) ||
+            lane.isRunning ||
+            lane.isWaiting)
+          lane,
+    ];
   }
 
   List<Lane> get sortedLanes =>

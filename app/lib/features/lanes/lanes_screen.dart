@@ -503,11 +503,6 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (pinned) const Text('Đã ghim'),
-            if (state.worktreeLabel(lane) case final label?)
-              Text(
-                'Worktree · $label',
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
             if (lane.accountLabel != null) Text(lane.accountLabel!),
             Text(relativeUpdatedAt(lane.updatedAt, DateTime.now().toUtc())),
             const SizedBox(height: 4),

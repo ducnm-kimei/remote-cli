@@ -10,8 +10,10 @@ import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/backend_lanes.dart';
 import 'package:remote_cli/features/lanes/project_group_preferences.dart';
+import 'package:remote_cli/features/lanes/project_directories.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 
@@ -243,7 +245,7 @@ void main() {
   );
 
   test(
-    'pagination merges reported external worktrees without resetting collapse',
+    'older bridge cursors never expose more sessions or reset collapse',
     () async {
       final fixture = await start();
       final container = fixture.container;
@@ -259,8 +261,8 @@ void main() {
           .read(lanesControllerProvider('server').notifier)
           .loadMoreClaude();
       final state = container.read(lanesControllerProvider('server'));
-      expect(state.lanes.length, before + 1);
-      expect(state.lanes['claude:older']!.directory, _external);
+      expect(state.lanes.length, before);
+      expect(state.lanes.containsKey('claude:older'), false);
       expect(state.groups.single.project.worktree, _root);
       expect(state.creationProjects.map((project) => project.worktree), [
         _root,
@@ -277,7 +279,14 @@ void main() {
     final controller = fixture.container.read(
       lanesControllerProvider('server').notifier,
     );
-    await controller.loadMoreClaude();
+    controller.updateBridgeSession(
+      const OpencodeSession(
+        id: 'claude:older',
+        backend: AgentBackendId.claude,
+        directory: _external,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
     final state = fixture.container.read(lanesControllerProvider('server'));
     expect(state.error, isNull);
     expect(
@@ -286,4 +295,43 @@ void main() {
     );
     expect(state.lanes['claude:older']!.directory, _external);
   });
+
+  test(
+    'known OpenCode sandbox mappings survive restart and missing metadata',
+    () async {
+      final store = FakeSecureStore();
+      final native = FakeChatClient();
+      final first = await resolveProjectDirectories(
+        native,
+        [_external],
+        store: store,
+        serverId: 'server',
+        knownProjects: [
+          OpencodeProject(id: 'repo', worktree: _root, sandboxes: [_external]),
+        ],
+      );
+      final restored = await resolveProjectDirectories(
+        native,
+        [_external],
+        store: store,
+        serverId: 'server',
+      );
+      for (final projects in [first, restored]) {
+        final state = LaneState(
+          projects: projects,
+          lanes: {
+            'external': Lane(
+              id: 'external',
+              title: 'External',
+              directory: _external,
+              projectId: 'repo',
+              updatedAt: DateTime.utc(2026),
+            ),
+          },
+        );
+        expect(state.projectDirectory(state.lanes['external']!), _root);
+        expect(state.creationProjects.single.worktree, _root);
+      }
+    },
+  );
 }

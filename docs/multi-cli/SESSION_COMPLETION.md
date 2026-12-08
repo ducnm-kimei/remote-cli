@@ -1,21 +1,28 @@
 # Hoàn tất và lưu trữ session trên macOS/Linux
 
-## Chính sách hiện tại (105)
+## Chính sách hiện tại (114, 2026-12-08)
 
-Tự lưu trữ khi hoàn tất lượt và khi im lặng hiện **mặc định tắt**. Session trả lời
-xong, kể cả idle một giờ, vẫn ở danh sách chính. Lưu trữ/khôi phục thủ công tiếp tục
-dùng API và cờ hiện có; thay đổi này không sửa cờ lưu trữ đã lưu hoặc xoá hội thoại.
+Danh sách chính và Lưu trữ dùng chung **50 phiên mới nhất mỗi account/backend trên
+mỗi server**, chọn bằng `updatedAt` trước khi tách nhóm hoặc tìm kiếm. Phiên đang
+chạy/chờ quyền hoặc câu trả lời luôn được thêm vào dù nằm ngoài 50. Không có nút
+tải thêm trên danh sách. Bridge chỉ đọc transcript/turn của các phiên thuộc cửa
+sổ này; Dọn dẹp dùng đường phân trang đầy đủ riêng và không bị giới hạn 50.
 
-Bridge mặc định `auto_archive_minutes=0`, kể cả khi không truyền
-`--auto-archive-minutes`. App khởi động lại bridge bằng mặc định mới, không kế thừa giá trị
-5 phút từ lệnh bridge cũ. Reaper chỉ dừng tiến trình rảnh theo thời hạn hiện có,
-không gọi `complete_session` hoặc `poll_completed_sessions` để tự lưu trữ.
+Bridge mặc định `auto_archive_minutes=5` / `--auto-archive-minutes 5`; app bật bộ
+dọn im lặng OpenCode v1/v2. Mọi nguồn gốc (app, terminal, worker) và trạng thái
+xong, dừng, nhàn rỗi đều được lưu trữ sau 5 phút im lặng. Running, quyền/câu hỏi,
+cây phiên còn mở và phiên đang xem trong Chat tiếp tục được bảo vệ. Khôi phục thủ
+công bắt đầu cửa sổ 5 phút mới, kể cả sau restart; hoạt động mới khôi phục phiên
+đã tự lưu trữ. Không xoá transcript hoặc dữ liệu. Luồng hoàn tất tường minh bên
+dưới giữ các kiểm tra thành công; quét im lặng không đòi kết quả thành công.
 
-App dùng `autoSessionArchiveEnabledProvider`, mặc định `false`, để tắt cả bộ dọn
-OpenCode 085 và lịch hoàn tất 069. Test cơ chế cũ override provider thành `true`;
-test quét im lặng bridge truyền `auto_archive_minutes=5` tường minh. Các API hoàn
-tất/lưu trữ và mã bảo vệ cũ được giữ để gọi tường minh. Các mục dưới mô tả cơ chế
-đã xác minh khi bật lại, không phải chính sách mặc định hiện tại.
+Lưu trữ hiện mọi phiên trong cửa sổ 50, kể cả đã lưu trữ hơn một giờ và kết quả
+tìm kiếm. Danh sách nhiều dòng dùng dựng nội dung theo vùng cuộn.
+
+Git worktree được gộp vào repo chính qua `git-common-dir`, kể cả worktree ngoài
+repo. Bridge lưu ánh xạ trong SQLite và app nhớ metadata theo server để tiếp tục
+gộp khi worktree đã xoá. Nhóm và nơi tạo phiên chỉ dùng repo, không hiện nhãn
+Worktree; đọc/ghi phiên luôn dùng cwd gốc. OpenCode dùng cùng ánh xạ dự án.
 
 ## Cơ chế đã xác minh
 

@@ -86,3 +86,17 @@ class ProjectRootsTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+    def test_deleted_external_worktree_keeps_mapping_after_restart(self):
+        root = self.repository()
+        directory = self.work / "outside/deleted"
+        self.git("-C", root, "worktree", "add", "--detach", directory, "HEAD")
+        body = {"directories": [str(directory)]}
+        expected = self.bridge.resolve_project_directories(body)
+        self.git("-C", root, "worktree", "remove", directory)
+        self.bridge.close()
+        self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
+                                projects=self.home / ".claude/projects", binary=False, agy_binary=False)
+        self.addCleanup(self.bridge.close)
+        self.assertEqual(self.bridge.resolve_project_directories(body), expected)
+        self.assertEqual(expected[0]["worktree"], str(root))

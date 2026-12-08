@@ -86,7 +86,7 @@ class SessionCompletionTest(unittest.TestCase):
         self.assertTrue(self.value(sid)["archived"])
         self.assertEqual(self.bridge.sessions(archived=False), [])
 
-    def test_status_and_history_reads_do_not_postpone_leaf_completion(self):
+    def test_status_and_history_reads_hold_inactivity_archiving(self):
         server = rc.BridgeHTTPServer(0, self.bridge)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -109,8 +109,11 @@ class SessionCompletionTest(unittest.TestCase):
                     # Observe successful completion at the same clock instant as
                     # the GET. Polling metadata must not add a quiet-time window.
                     self.bridge.poll_completed_sessions()
+                    self.assertFalse(self.flag(sid).get("archived", False))
+                    self.clock += 360
+                    self.scan()
                     self.assertTrue(self.flag(sid)["archived"])
-                    self.assertEqual(self.flag(sid)["archiveReason"], "completed")
+                    self.assertEqual(self.flag(sid)["archiveReason"], "inactive")
         finally:
             server.shutdown()
             server.server_close()
@@ -314,6 +317,9 @@ class SessionCompletionTest(unittest.TestCase):
         channel = self.bridge.bus.subscribe()
         before = path.read_bytes(), path.stat().st_mtime_ns
         self.bridge.poll_completed_sessions()
+        self.assertFalse(self.flag(sid).get("archived", False))
+        self.clock += 360
+        self.scan()
         self.assertTrue(self.flag(sid)["archived"])
         events = []
         while not channel.empty():
@@ -359,7 +365,7 @@ class SessionCompletionTest(unittest.TestCase):
                 self.bridge.complete_session(sid)
             self.assertFalse(self.flag(sid).get("archived", False))
 
-    def test_user_and_unknown_sessions_stay_open_even_with_legacy_idle_policy(self):
+    def test_user_and_unknown_sessions_archive_after_inactivity(self):
         for entrypoint in ("cli", "claude-desktop", None, "unknown"):
             sid, path = self.transcript(age=3600, automated=False, prime=False)
             path.write_text(json.dumps({"type": "user", "cwd": str(self.work), "entrypoint": entrypoint}) +
@@ -369,10 +375,8 @@ class SessionCompletionTest(unittest.TestCase):
                 self.assertFalse(self.value(sid)["autoArchiveEligible"])
                 self.scan()
                 self.bridge.poll_completed_sessions()
-                self.assertFalse(self.value(sid)["archived"])
-                with self.assertRaises(rc.ApiError) as error:
-                    self.bridge.complete_session(sid)
-                self.assertEqual(error.exception.code, "session_not_automated")
+                self.assertTrue(self.value(sid)["archived"])
+                self.assertEqual(self.flag(sid)["archiveReason"], "inactive")
 
     def test_worker_job_requires_success_and_keeps_unfinished_todos(self):
         sid, path = self.transcript(age=0, prime=False)

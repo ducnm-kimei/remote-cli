@@ -21,6 +21,7 @@ class ResponseOrderTest(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
         self.db.execute("CREATE TABLE claude_metadata (path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, directory TEXT, value TEXT)")
+        self.db.execute("CREATE TABLE claude_recovery (path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, value TEXT)")
         self.files = rc.ClaudeFiles(self.projects, self.db)
 
     def transcript(self, number, response=10, reason="end_turn", text="Done"):
@@ -81,22 +82,16 @@ class ResponseOrderTest(unittest.TestCase):
         bridge.agy = mock.Mock(sessions=lambda **kwargs: {})
         return bridge
 
-    def test_all_pages_select_by_response_before_limiting_and_ignore_metadata_churn(self):
+    def test_list_uses_latest_activity_and_has_no_next_page(self):
         paths = [self.transcript(i, response=100 - i) for i in range(1, 8)]
         for index, path in enumerate(paths):
             os.utime(path, (1000 + index, 1000 + index))  # Activity order is reversed.
         bridge = self.bridge_fixture()
-        seen, cursor, pages = [], None, 0
-        while True:
-            rows, cursor = bridge.session_page("claude", limit=2, before=cursor, order="assistant_response")
-            seen.extend(row["id"] for row in rows)
-            pages += 1
-            if not cursor:
-                break
-        self.assertEqual(seen, [path.stem for path in paths])
-        self.assertEqual(pages, 4)
+        rows, cursor = bridge.session_page("claude", limit=2, order="assistant_response")
+        self.assertEqual([row["id"] for row in rows], [path.stem for path in paths[-2:][::-1]])
+        self.assertIsNone(cursor)
         os.utime(paths[-1], (9999, 9999))
-        self.assertEqual(bridge.session_page("claude", limit=2, order="assistant_response")[0][0]["id"], paths[0].stem)
+        self.assertEqual(bridge.session_page("claude", limit=2, order="assistant_response")[0][0]["id"], paths[-1].stem)
         with mock.patch.object(Path, "open", side_effect=AssertionError("warm list scanned transcript")):
             bridge.session_page("claude", limit=2, order="assistant_response")
 
@@ -178,13 +173,14 @@ class ResponseOrderTest(unittest.TestCase):
         bridge.runtimes = {busy: mock.Mock(status="busy")}
         bridge.pending = {"p": {"request": {"sessionId": waiting}}}
         first, cursor = bridge.session_page("claude", limit=2, order="assistant_response")
-        self.assertEqual([row["id"] for row in first], [paths[0].stem, paths[1].stem, waiting, busy])
+        self.assertEqual({row["id"] for row in first}, {waiting, busy})
+        self.assertIsNone(cursor)
         bridge.runtimes, bridge.pending = {}, {}  # State changes must not repeat or drop rows.
         seen = [row["id"] for row in first]
         while cursor:
             rows, cursor = bridge.session_page("claude", limit=2, before=cursor, order="assistant_response")
             seen.extend(row["id"] for row in rows)
-        self.assertCountEqual(seen, [path.stem for path in paths])
+        self.assertCountEqual(seen, [waiting, busy])
 
     def test_owned_claude_and_agy_complete_only_the_final_visible_success(self):
         bridge = self.bridge_fixture()

@@ -281,7 +281,7 @@ class RcBridgeClient {
       '/sessions',
       query: {
         'backend': ?backend,
-        if (limit != null) 'limit': '$limit',
+        'limit': '${limit ?? 50}',
         'before': ?before,
         'directory': ?directory,
         'account': ?account,
