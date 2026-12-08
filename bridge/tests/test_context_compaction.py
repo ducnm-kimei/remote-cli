@@ -127,7 +127,7 @@ class CodexCompactionTest(unittest.TestCase):
         self.failure("compact-error")
 
     def test_unknown_schema_disables_compaction(self):
-        with mock.patch.object(rc, "CODEX_SCHEMA_SHA256", "unrecognized"):
+        with mock.patch.object(rc, "CODEX_PROTOCOLS", {"unrecognized": "app-server-v2-unknown"}):
             value = self.bridge.codex.info(False)
             self.assertFalse(value["capabilities"]["compact"])
 
