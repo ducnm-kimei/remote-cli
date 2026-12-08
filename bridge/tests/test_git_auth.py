@@ -3,6 +3,8 @@ from pathlib import Path
 import subprocess
 import unittest
 
+import isolate_env  # noqa: F401  (must run before the bridge is used)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 MESSAGE = ('Không xác thực được với GitHub (thường do chạy ngoài phiên Aqua của macOS hoặc token hết hạn). '

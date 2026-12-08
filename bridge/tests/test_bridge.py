@@ -17,6 +17,8 @@ import unittest
 import uuid
 from unittest import mock
 
+import isolate_env  # noqa: F401  (must run before the bridge is used)
+
 faulthandler.enable()
 
 ROOT = Path(__file__).resolve().parents[2]

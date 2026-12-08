@@ -15,6 +15,8 @@ import threading
 import time
 import unittest
 
+import isolate_env  # noqa: F401  (must run before the bridge is used)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
