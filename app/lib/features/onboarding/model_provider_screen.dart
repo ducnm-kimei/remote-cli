@@ -1729,13 +1729,17 @@ class _ProviderAssistantScreenState
         defaultModel: discovered.contains(profile.defaultModel)
             ? profile.defaultModel
             : discovered.first,
+        maxTurns: profile.maxTurns,
+        contextLimit: profile.contextLimit,
+        outputLimit: profile.outputLimit,
       );
+      final preview = await ProviderInstaller().preview(ssh, checkedProfile);
       if (!mounted) return;
       final installed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('Áp dụng provider?'),
-          content: SelectableText(ProviderConfigMerger.preview(checkedProfile)),
+          content: SelectableText(preview),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),

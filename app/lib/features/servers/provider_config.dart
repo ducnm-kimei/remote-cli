@@ -25,8 +25,14 @@ class ProviderConfigMerger {
     final providers = existing == null
         ? <String, dynamic>{}
         : Map<String, dynamic>.from(existing as Map);
-    providers[profile.providerKey] = providerEntry(profile);
+    providers[profile.providerKey] = providerEntry(
+      profile,
+      existing: providers[profile.providerKey],
+    );
     result['provider'] = providers;
+    if (!result.containsKey('compaction')) {
+      result['compaction'] = {'auto': true, 'prune': true};
+    }
     if (profile.setAsDefault) {
       result['model'] = '${profile.providerKey}/${profile.defaultModel}';
     }
@@ -54,30 +60,58 @@ class ProviderConfigMerger {
     return result;
   }
 
-  static Map<String, dynamic> providerEntry(ProviderProfile profile) => {
-    'npm': profile.npm,
-    'name': profile.name,
-    'options': {
-      'baseURL': profile.baseURL,
-      'apiKey': '{file:~/.config/opencode/${profile.providerKey}.key}',
-      'headers': profile.headers,
-    },
-    'models': {
-      for (final model in profile.models) model: {'name': model},
-    },
-  };
+  static Map<String, dynamic> providerEntry(
+    ProviderProfile profile, {
+    Object? existing,
+  }) {
+    final entry = existing is Map
+        ? Map<String, dynamic>.from(existing)
+        : <String, dynamic>{};
+    final options = entry['options'] is Map
+        ? Map<String, dynamic>.from(entry['options'] as Map)
+        : <String, dynamic>{};
+    options['baseURL'] = profile.baseURL;
+    options['apiKey'] = '{file:~/.config/opencode/${profile.providerKey}.key}';
+    options['headers'] = profile.headers;
 
-  static String preview(ProviderProfile profile) {
-    final changes = <String, dynamic>{
-      'provider.${profile.providerKey}': providerEntry(profile),
-      if (profile.setAsDefault)
-        'model': '${profile.providerKey}/${profile.defaultModel}',
-    };
-    final preview = const JsonEncoder.withIndent('  ').convert(changes);
+    final previousModels = entry['models'] is Map
+        ? Map<String, dynamic>.from(entry['models'] as Map)
+        : <String, dynamic>{};
+    final models = <String, dynamic>{};
+    for (final model in profile.models) {
+      final previous = previousModels[model];
+      if (previous is Map) {
+        final modelEntry = Map<String, dynamic>.from(previous);
+        modelEntry.putIfAbsent('name', () => model);
+        modelEntry.putIfAbsent('limit', () => _modelLimit(profile));
+        models[model] = modelEntry;
+      } else {
+        models[model] = {'name': model, 'limit': _modelLimit(profile)};
+      }
+    }
+
+    entry['npm'] = profile.npm;
+    entry['name'] = profile.name;
+    entry['options'] = options;
+    entry['models'] = models;
+    return entry;
+  }
+
+  static String preview(
+    ProviderProfile profile, {
+    Map<String, dynamic>? config,
+  }) {
+    final merged = install(config ?? <String, dynamic>{}, profile);
+    final preview = const JsonEncoder.withIndent('  ').convert(merged);
     return ProviderProfile.looksLikeApiKey(profile.providerKey)
         ? preview.replaceAll(profile.providerKey, '<provider-id>')
         : preview;
   }
+
+  static Map<String, int> _modelLimit(ProviderProfile profile) => {
+    'context': profile.contextLimit,
+    'output': profile.outputLimit,
+  };
 
   static Map<String, dynamic> decode(String source) {
     final value = jsonDecode(source);
@@ -109,6 +143,22 @@ class ProviderInstaller {
   ProviderInstaller({DateTime Function()? now}) : _now = now ?? DateTime.now;
 
   final DateTime Function() _now;
+
+  Future<String> preview(SshConnection ssh, ProviderProfile profile) async {
+    final home = await _homeDirectory(ssh);
+    final directory = '$home/.config/opencode';
+    final configPath = '$directory/opencode.json';
+    final sftp = await ssh.openRemoteSftp();
+    try {
+      final source = await _readOptional(sftp, configPath);
+      final current = source == null
+          ? <String, dynamic>{}
+          : ProviderConfigMerger.decode(source);
+      return ProviderConfigMerger.preview(profile, config: current);
+    } finally {
+      await sftp.close();
+    }
+  }
 
   Future<List<String>> fetchModels(
     SshConnection ssh,
