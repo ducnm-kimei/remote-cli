@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +15,8 @@ import 'package:remote_cli/features/handoff/handoff_transcript.dart';
 import 'package:remote_cli/features/handoff/handoff_widgets.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/ui/widgets/grouped_row.dart';
+import 'package:remote_cli/ui/widgets/grouped_section.dart';
 
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
@@ -26,21 +29,31 @@ class AccountHandoffSnapshotFixture extends AccountHandoffController {
     : super(accountChatKey);
   final AccountHandoffSnapshot snapshot;
   final AccountHandoffWire wire;
+  final retriedGroups = <AgentBackendId>[];
   @override
   AccountHandoffSnapshot build() => snapshot;
   @override
   AccountHandoffWire get bridge => wire;
   @override
   Future<void> refresh() async {}
+  @override
+  Future<void> refreshGroup(AgentBackendId backend) async {
+    retriedGroups.add(backend);
+  }
 }
 
 class AccountHandoffChatFixture extends ChatController {
-  AccountHandoffChatFixture({this.waiting = false}) : super(accountChatKey);
-  final bool waiting;
+  AccountHandoffChatFixture({
+    this.waiting = false,
+    this.busy = false,
+    this.connected = true,
+  }) : super(accountChatKey);
+  final bool waiting, busy, connected;
   @override
   ChatState build() => ChatState(
     sessionId: key.sessionId,
-    connected: true,
+    connected: connected,
+    status: busy ? 'busy' : 'idle',
     requests: waiting
         ? [
             PermissionRequest(
@@ -105,6 +118,9 @@ void main() {
     WidgetTester tester,
     AccountHandoffSnapshot data, {
     bool waiting = false,
+    bool busy = false,
+    bool connected = true,
+    double textScale = 1,
   }) async {
     final lane = Lane(
       id: 'claude:source',
@@ -126,16 +142,26 @@ void main() {
         ),
         accountHandoffProvider(accountChatKey)
             .overrideWith(() => AccountHandoffSnapshotFixture(data, wire)),
-        chatControllerProvider(accountChatKey)
-            .overrideWith(() => AccountHandoffChatFixture(waiting: waiting)),
+        chatControllerProvider(accountChatKey).overrideWith(
+          () => AccountHandoffChatFixture(
+            waiting: waiting,
+            busy: busy,
+            connected: connected,
+          ),
+        ),
       ],
     );
     addTearDown(container.dispose);
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: const MaterialApp(
-          home: Scaffold(
+        child: MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(textScale)),
+            child: child!,
+          ),
+          home: const Scaffold(
             body: SingleChildScrollView(
               child: AccountHandoffChoices(chatKey: accountChatKey),
             ),
@@ -151,23 +177,30 @@ void main() {
     'usage limit shows current account/local reset, target backend/model and provider notice',
     (tester) async {
       await show(tester, snapshot());
-      expect(find.text('claude1 đang bị khoá'), findsOneWidget);
+      expect(find.text('claude1'), findsOneWidget);
       expect(
-        find.text('Reset lúc ${handoffTime(reset)} (giờ địa phương)'),
+        find.text('Hết limit · reset ${handoffTime(reset)}'),
         findsOneWidget,
       );
-      expect(find.text('Chưa đăng nhập'), findsNothing);
+      expect(find.text('Chưa đăng nhập'), findsWidgets);
       expect(
         find.byKey(const ValueKey('handoff-target-claude:claude2')),
         findsOneWidget,
       );
-      expect(find.textContaining('claude/sonnet'), findsOneWidget);
+      expect(find.byType(GroupedSection), findsNWidgets(3));
+      expect(find.byKey(const ValueKey('handoff-model')), findsNothing);
+      expect(find.textContaining('Ngữ cảnh code sẽ gửi sang'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('handoff-target-opencode:')));
+      await tester.pumpAndSettle();
+      expect(wire.creates, 0);
+      expect(find.byKey(const ValueKey('handoff-model')), findsOneWidget);
       expect(find.textContaining('paid/recent-model'), findsOneWidget);
       expect(find.textContaining('Ngữ cảnh code sẽ gửi sang'), findsOneWidget);
       expect(find.textContaining('10.000 token'), findsWidgets);
+      await tester.ensureVisible(find.byType(DropdownButton<HandoffDepth>));
       await tester.tap(find.byType(DropdownButton<HandoffDepth>));
       await tester.pumpAndSettle();
-      await tester.tap(find.text(HandoffDepth.lite.description).last);
+      await tester.tap(find.text('Gọn').last);
       await tester.pumpAndSettle();
       expect(find.textContaining('5.000 token'), findsWidgets);
     },
@@ -180,10 +213,9 @@ void main() {
         find.textContaining('Tất cả tài khoản Claude đã hết limit'),
         findsOneWidget,
       );
-      final target = tester.widget<ListTile>(
+      final target = tester.widget<GroupedRow>(
         find.byKey(const ValueKey('handoff-target-claude:claude2')),
       );
-      expect(target.enabled, isFalse);
       expect(target.onTap, isNull);
       expect(
         find.textContaining('limit đến ${handoffTime(reset)}'),
@@ -191,31 +223,201 @@ void main() {
       );
       expect(
         tester
-            .widget<ListTile>(
+            .widget<GroupedRow>(
               find.byKey(const ValueKey('handoff-target-opencode:')),
             )
-            .enabled,
-        isTrue,
+            .onTap,
+        isNotNull,
       );
       expect(find.text('Chờ reset rồi tự tiếp tục'), findsOneWidget);
     },
   );
   testWidgets(
-    'pending permission disables every transfer with explicit reason',
+    'usage limit ignores stale pending permission when selecting a destination',
     (tester) async {
       await show(tester, snapshot(), waiting: true);
       expect(
         find.text('Đang chờ quyền/câu hỏi. Hãy trả lời trước khi chuyển.'),
-        findsOneWidget,
+        findsNothing,
       );
       expect(
         tester
-            .widget<ListTile>(
+            .widget<GroupedRow>(
               find.byKey(const ValueKey('handoff-target-claude:claude2')),
             )
             .onTap,
-        isNull,
+        isNotNull,
       );
+      expect(wire.creates, 0);
+    },
+  );
+  testWidgets('non-limited pending permission keeps the transfer blocked', (
+    tester,
+  ) async {
+    final data = snapshot().copyWith(
+      source: BridgeSession.fromJson(wire.rows['source']!),
+    );
+    await show(tester, data, waiting: true);
+    expect(
+      find.text('Đang chờ quyền/câu hỏi. Hãy trả lời trước khi chuyển.'),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<GroupedRow>(
+            find.byKey(const ValueKey('handoff-target-claude:claude2')),
+          )
+          .onTap,
+      isNull,
+    );
+  });
+  testWidgets(
+    'source limit keeps targets selectable through busy/loading/error and a lost chat stream',
+    (tester) async {
+      await show(
+        tester,
+        snapshot().copyWith(loading: true, error: 'Lỗi nguồn khác'),
+        waiting: true,
+        busy: true,
+        connected: false,
+      );
+      final target = find.byKey(const ValueKey('handoff-target-opencode:'));
+      expect(tester.widget<GroupedRow>(target).onTap, isNotNull);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<CupertinoButton>(
+              find.byKey(const ValueKey('handoff-transfer')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      expect(find.text('Dừng trước khi chuyển'), findsNothing);
+    },
+  );
+  testWidgets(
+    'failed CLI shows its retry while Claude and OpenCode remain selectable',
+    (tester) async {
+      final container = await show(
+        tester,
+        snapshot().copyWith(
+          groupErrors: {
+            AgentBackendId.antigravity: 'Không tải được Antigravity.',
+          },
+        ),
+      );
+      expect(find.text('Không tải được Antigravity.'), findsOneWidget);
+      expect(
+        tester
+            .widget<GroupedRow>(
+              find.byKey(const ValueKey('handoff-target-claude:claude2')),
+            )
+            .onTap,
+        isNotNull,
+      );
+      expect(
+        tester
+            .widget<GroupedRow>(
+              find.byKey(const ValueKey('handoff-target-opencode:')),
+            )
+            .onTap,
+        isNotNull,
+      );
+      final retry = find.byKey(const ValueKey('handoff-retry-antigravity'));
+      await tester.ensureVisible(retry);
+      await tester.tap(retry);
+      final fixture = container.read(
+        accountHandoffProvider(accountChatKey).notifier,
+      ) as AccountHandoffSnapshotFixture;
+      expect(fixture.retriedGroups, [AgentBackendId.antigravity]);
+    },
+  );
+  test('hidden and logged-out accounts stay visible with reasons; busy account is usable', () {
+    final accounts = [
+      BridgeAccount.fromJson({...wire.accountsFixture[0], 'hidden': true}),
+      BridgeAccount.fromJson({...wire.accountsFixture[1], 'loggedIn': false}),
+      BridgeAccount.fromJson({
+        ...wire.accountsFixture[1],
+        'id': 'busy',
+        'busy': true,
+      }),
+    ];
+    final targets = handoffTargets(
+      accounts: accounts,
+      otherBackends: const [],
+      visited: {},
+      sourceIdentity: 'claude:source',
+      now: DateTime.now(),
+    );
+    expect(targets, hasLength(3));
+    expect(targets[0].disabledReason, contains('ẩn'));
+    expect(targets[1].disabledReason, contains('đăng nhập'));
+    expect(targets[2].enabled, isTrue);
+  });
+  testWidgets('chat limit is a compact banner that opens choices in a sheet', (
+    tester,
+  ) async {
+    final container = await show(tester, snapshot());
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          home: Scaffold(body: HandoffChatPanel(chatKey: accountChatKey)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(AccountHandoffChoices), findsNothing);
+    expect(
+      find.textContaining('Hết limit · reset ${handoffTime(reset)}'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Chuyển'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AccountHandoffChoices), findsOneWidget);
+  });
+  testWidgets(
+    'iPhone small screen and large text can select a target and configure without overflow',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final container = await show(tester, snapshot(), textScale: 2);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: TextScaler.linear(2)),
+              child: child!,
+            ),
+            home: const Scaffold(
+              body: HandoffChatPanel(chatKey: accountChatKey),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('handoff-limit-banner')))
+            .height,
+        lessThan(100),
+      );
+      await tester.tap(find.text('Chuyển'));
+      await tester.pumpAndSettle();
+      final target = find.byKey(const ValueKey('handoff-target-opencode:'));
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('handoff-transfer')),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
       expect(wire.creates, 0);
     },
   );
@@ -304,8 +506,8 @@ void main() {
       sourceIdentity: 'claude:claude1',
       now: reset.add(const Duration(minutes: 1)),
     );
-    expect(targets.single.enabled, isFalse);
-    expect(targets.single.disabledReason, contains('Đã đi qua'));
+    expect(targets.first.enabled, isFalse);
+    expect(targets.first.disabledReason, contains('Đã đi qua'));
     expect(
       handoffTargets(
         accounts: accounts,
@@ -313,7 +515,7 @@ void main() {
         visited: {},
         sourceIdentity: 'claude:claude1',
         now: reset.add(const Duration(minutes: 1)),
-      ).single.enabled,
+      ).first.enabled,
       isTrue,
     );
   });
