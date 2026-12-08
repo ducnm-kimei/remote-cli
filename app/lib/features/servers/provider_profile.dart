@@ -39,6 +39,10 @@ class ProviderProfile {
   final int? maxTurns;
 
   static const providerKeyPattern = r'^[a-z0-9-]+$';
+  static bool looksLikeApiKey(String value) =>
+      value.trim().toLowerCase().startsWith('sk-');
+  String get displayProviderKey => looksLikeApiKey(providerKey)
+      ? '(khoá provider đã che)' : providerKey;
   static final _headerNamePattern = RegExp(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$");
 
   String? validate() {

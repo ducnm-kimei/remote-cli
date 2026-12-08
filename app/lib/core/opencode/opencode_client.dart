@@ -426,9 +426,15 @@ class OpencodeClient {
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
   }) async {
-    final json = jsonObject(
-      await _request('GET', '/session/status', query: _directory(directory)),
+    final response = await _request(
+      'GET', '/session/status', query: _directory(directory),
     );
+    if (response is! Map || response.values.any(
+      (value) => value is! Map || jsonString(value['type']) == null,
+    )) {
+      throw const FormatException('Phản hồi trạng thái session không hợp lệ.');
+    }
+    final json = jsonObject(response);
     return {
       for (final entry in json.entries)
         entry.key: OpencodeSessionStatus.fromJson(jsonObject(entry.value)),

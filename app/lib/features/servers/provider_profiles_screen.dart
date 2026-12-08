@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/ssh/host_key_policy.dart';
 import 'provider_config.dart';
+import 'provider_apply_notice.dart';
 import 'provider_profile.dart';
 import 'provider_profile_form.dart';
 import 'provider_repository.dart';
@@ -124,6 +125,10 @@ class _ProviderProfilesScreenState
                     ),
                   ),
                 if (_busy) const LinearProgressIndicator(),
+                if (_selectedServerId != null)
+                  ProviderApplyNotice(
+                    serverId: _selectedServerId!, enabled: !_busy,
+                  ),
                 if (serverList.isEmpty)
                   const Expanded(
                     child: Center(
@@ -167,7 +172,7 @@ class _ProviderProfilesScreenState
                                 return ListTile(
                                   title: Text(profile.name),
                                   subtitle: Text(
-                                    '${profile.providerKey} · ${profile.models.join(', ')}',
+                                    '${profile.displayProviderKey} · ${profile.models.join(', ')}',
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                   ),
@@ -341,7 +346,7 @@ class _ProviderProfilesScreenState
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
                   title: Text(item.name),
-                  subtitle: Text(item.providerKey),
+                                  subtitle: Text(item.displayProviderKey),
                 ),
               ),
           ],
@@ -404,13 +409,20 @@ class _ProviderProfilesScreenState
       if (secret == null || secret.isEmpty) {
         throw StateError('Hồ sơ provider chưa có API key.');
       }
-      await ProviderInstaller().install(
+      final result = await ProviderInstaller().install(
         ssh: ssh,
         client: client,
         profile: profile,
         secret: secret,
       );
-      _message('Đã cài provider ${profile.providerKey}.');
+      ref.read(pendingProviderApplicationsProvider.notifier)
+          .record(serverId, result.application);
+      _message(result.application.applied
+          ? 'Đã cài provider ${profile.displayProviderKey}.'
+          : result.application.message);
+    } on ProviderApplyException catch (error) {
+      ref.read(pendingProviderApplicationsProvider.notifier).failed(serverId, error);
+      _message(error.message);
     } catch (error) {
       _message(_providerError(error));
     } finally {
@@ -481,12 +493,18 @@ class _ProviderProfilesScreenState
       );
       if (confirmed != true) return;
       setState(() => _busy = true);
-      await ProviderInstaller().remove(
+      final result = await ProviderInstaller().remove(
         ssh: ssh,
         client: client,
         providerKey: providerKey,
       );
-      _message('Đã gỡ provider $providerKey.');
+      ref.read(pendingProviderApplicationsProvider.notifier)
+          .record(serverId, result.application);
+      _message(result.application.applied
+          ? 'Đã gỡ provider.' : result.application.message);
+    } on ProviderApplyException catch (error) {
+      ref.read(pendingProviderApplicationsProvider.notifier).failed(serverId, error);
+      _message(error.message);
     } catch (error) {
       _message(_providerError(error));
     } finally {
