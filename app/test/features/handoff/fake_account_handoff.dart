@@ -319,7 +319,7 @@ class AccountHandoffNativeClient extends OpencodeClient {
     DateTime? archivedAt,
     bool restore = false,
   }) async {
-    wire.calls.add('archive-native');
+    if (archivedAt != null || restore) wire.calls.add('archive-native');
     return OpencodeSession(
       id: id,
       directory: directory,

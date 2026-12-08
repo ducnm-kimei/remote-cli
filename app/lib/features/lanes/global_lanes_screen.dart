@@ -244,7 +244,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     final active = unarchived.where((entry) => !folded(entry)).toList();
     final completed = unarchived.where(folded).toList();
     final archived = entries
-        .where((entry) => isSessionArchived(entry.lane, entry.flags))
+        .where(
+          (entry) =>
+              isSessionArchived(entry.lane, entry.flags) &&
+              isListedArchive(entry.lane, now),
+        )
         .toList();
     final visible = active;
     final staleEntries = active
@@ -488,7 +492,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                 onPressed: () => setState(() => _showArchived = !_showArchived),
                 child: Row(
                   children: [
-                    Expanded(child: Text('Đã lưu trữ (${archived.length})')),
+                    Expanded(
+                      child: Text(
+                        'Đã lưu trữ trong 1 giờ (${archived.length})',
+                      ),
+                    ),
                     Icon(
                       _showArchived ? Icons.expand_less : Icons.expand_more,
                       size: 20,

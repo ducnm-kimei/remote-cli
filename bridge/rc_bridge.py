@@ -7286,7 +7286,9 @@ class Bridge:
             native = str(uuid.uuid4())
             session = {"id": ("agy:bridge:" if target["backend"] == "antigravity" else "") + native,
                        "backend": target["backend"], "directory": directory,
-                       "title": "Claude Code" if target["backend"] == "claude" else "Antigravity",
+                       # The successor keeps the source session's name.
+                       "title": str(body.get("title") or "").strip()[:200] or
+                                ("Claude Code" if target["backend"] == "claude" else "Antigravity"),
                        "createdAt": now(), "createdAtTrusted": True, "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle",
                        "handoffFrom": source["id"], "handoffPacketId": pid, "permissions": packet["permissions"],
                        "handoffAnchors": {key: packet[key] for key in ("goal", "currentRequest", "userTurns", "constraints")}}

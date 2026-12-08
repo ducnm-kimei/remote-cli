@@ -181,9 +181,12 @@ MessageInfo? lastUsage(List<ChatMessage> messages) => messages.reversed
     .firstOrNull
     ?.info;
 
-String nextLaneTitle(String title) {
-  final match = RegExp(r'^(.*) \(tiếp (\d+)\)$').firstMatch(title);
-  return match == null
-      ? '$title (tiếp 1)'
-      : '${match.group(1)} (tiếp ${int.parse(match.group(2)!) + 1})';
+/// A successor keeps the session's own name. Also drops the suffixes that
+/// earlier builds appended on every handoff.
+String keptLaneTitle(String title) {
+  final kept = title.replaceFirst(
+    RegExp(r'(?:\s*(?:\(tiếp \d+\)|\[bg:[^\]]*\]))+$'),
+    '',
+  );
+  return kept.isEmpty ? title : kept;
 }

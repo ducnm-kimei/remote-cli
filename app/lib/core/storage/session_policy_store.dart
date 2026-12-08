@@ -47,7 +47,11 @@ class SessionPolicyRecord {
   const SessionPolicyRecord({
     this.policy = const SessionPermissionPolicy(),
     this.attempts = const {},
+    this.inherited = false,
   });
+
+  /// The user never chose a mode here, so the predecessor/parent one applies.
+  final bool inherited;
   final SessionPermissionPolicy policy;
   final Map<String, AutoPermissionAttempt> attempts;
 }
@@ -65,9 +69,10 @@ class SessionPolicyStore {
 
   Future<SessionPolicyRecord> read(SessionPolicyKey scope) async {
     final raw = await storage.read(key(scope));
-    if (raw == null) return const SessionPolicyRecord();
+    if (raw == null) return const SessionPolicyRecord(inherited: true);
     final data = jsonDecode(raw) as Map<String, dynamic>;
     return SessionPolicyRecord(
+      inherited: data['inherited'] == true,
       policy: SessionPermissionPolicy(
         autoAccess: data['autoAccess'] == true,
         autoMerge: data['autoMerge'] == true,
@@ -94,6 +99,7 @@ class SessionPolicyStore {
         jsonEncode({
           'autoAccess': record.policy.autoAccess,
           'autoMerge': record.policy.autoMerge,
+          if (record.inherited) 'inherited': true,
           'attempts': {
             for (final entry in record.attempts.entries)
               entry.key: entry.value.toJson(),
