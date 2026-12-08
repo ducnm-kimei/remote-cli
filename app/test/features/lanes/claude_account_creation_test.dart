@@ -19,9 +19,10 @@ import 'package:remote_cli/features/lanes/session_cli_picker.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/handoff/account_handoff_controller.dart';
+import 'package:remote_cli/features/handoff/account_handoff_models.dart';
+import 'package:remote_cli/ui/widgets/grouped_row.dart';
 import 'package:remote_cli/router.dart';
-import 'package:flutter/material.dart'
-    show FilledButton, Icons, ListTile, MaterialApp;
+import 'package:flutter/material.dart' show FilledButton, Icons, MaterialApp;
 import 'package:remote_cli/features/servers/server_repository.dart';
 
 import '../../support/fake_chat.dart';
@@ -83,6 +84,7 @@ void main() {
     bool failed = false,
     bool empty = false,
     bool single = false,
+    bool busy = false,
   }) async {
     wires = {
       for (final id in ['one', 'two']) id: _AccountPickerWire(),
@@ -100,6 +102,7 @@ void main() {
           'configDir': '/fixture/$id',
           'loggedIn': true,
           'plan': 'Max',
+          'busy': busy,
         });
       }
       final native = FakeChatClient()
@@ -223,6 +226,19 @@ void main() {
       );
       expect(find.byKey(const ValueKey('chat-claude-account')), findsOneWidget);
       expect(find.textContaining('Claude · one-a'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'an account with running sessions can still create a new session',
+    (tester) async {
+      await show(tester, single: true, busy: true);
+      await tester.pumpAndSettle();
+      await reveal(tester, row('one-a'));
+      expect(create(tester).onPressed, isNotNull);
+      await tester.tap(find.byKey(const ValueKey('create-session')));
+      await tester.pumpAndSettle();
+      expect(wires['one']!.bodies['/sessions']!.single['account'], 'one-a');
     },
   );
 
@@ -413,13 +429,27 @@ void main() {
           )
           .refresh();
       await tester.pumpAndSettle();
-      expect(find.text('one-b đang bị khoá'), findsOneWidget);
+      expect(
+        find.textContaining('Hết limit · reset ${handoffTime(reset)}'),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('handoff-target-claude:one-a')),
+        findsNothing,
+      );
+      await tester.tap(find.text('Chuyển'));
+      await tester.pumpAndSettle();
       final target = find.byKey(const ValueKey('handoff-target-claude:one-a'));
       expect(target, findsOneWidget);
-      expect(tester.widget<ListTile>(target).enabled, isTrue);
+      expect(tester.widget<GroupedRow>(target).onTap, isNotNull);
       expect(wire.creates, 1);
       await tester.ensureVisible(target);
       await tester.tap(target);
+      await tester.pumpAndSettle();
+      expect(wire.creates, 1);
+      final send = find.byKey(const ValueKey('handoff-transfer'));
+      await tester.ensureVisible(send);
+      await tester.tap(send);
       await tester.pumpAndSettle();
       expect(wire.creates, 2);
       expect(wire.promptPosts, 1);
@@ -458,13 +488,13 @@ void main() {
       await tester.tap(find.text('Chuyển tài khoản/CLI…'));
       await tester.pumpAndSettle();
       final target = find.byKey(const ValueKey('handoff-target-claude:one-a'));
-      expect(tester.widget<ListTile>(target).onTap, isNull);
+      expect(tester.widget<GroupedRow>(target).onTap, isNull);
       final stop = find.text('Dừng trước khi chuyển');
       await tester.ensureVisible(stop);
       await tester.tap(stop);
       await tester.pumpAndSettle();
       expect(wire.calls, contains('POST /sessions/destination-1/interrupt'));
-      expect(tester.widget<ListTile>(target).enabled, isTrue);
+      expect(tester.widget<GroupedRow>(target).onTap, isNotNull);
       expect(wire.creates, 1);
       expect(wire.promptPosts, 0);
     },
@@ -503,11 +533,11 @@ void main() {
   );
 
   for (final dialog in [false, true]) {
-    for (final invalid in ['logout', 'hidden', 'limit', 'removed']) {
+    for (final invalid in ['unknown', 'logout', 'hidden', 'limit', 'removed']) {
       testWidgets(
         'selected B remains invalid while A is ready: dialog=$dialog invalid=$invalid',
         (tester) async {
-          await show(tester);
+          await show(tester, busy: true);
           await tester.pumpAndSettle();
           if (dialog) {
             Navigator.of(
@@ -529,6 +559,9 @@ void main() {
           await tester.pump();
           final wire = wires['one']!;
           switch (invalid) {
+            case 'unknown':
+              wire.accountsFixture[1]['loggedIn'] = null;
+              wire.accountsFixture[1]['authReason'] = 'checking';
             case 'logout':
               wire.accountsFixture[1]['loggedIn'] = false;
             case 'hidden':
@@ -560,16 +593,47 @@ void main() {
             ),
             findsNothing,
           );
-          await reveal(tester, row('one-a'));
-          await tester.tap(row('one-a'));
-          await tester.pump();
+          if (invalid == 'unknown') {
+            expect(
+              find.textContaining('Chưa xác minh đăng nhập'),
+              findsOneWidget,
+            );
+            expect(
+              tester.widget<CupertinoButton>(row('one-b')).onPressed,
+              isNull,
+            );
+            wire.accountsFixture[1]['loggedIn'] = true;
+            wire.accountsFixture[1].remove('authReason');
+            final retry = find.byKey(const ValueKey('retry-claude-accounts'));
+            await reveal(tester, retry);
+            await tester.tap(retry);
+            await tester.pumpAndSettle();
+            expect(
+              find.descendant(
+                of: row('one-b'),
+                matching: find.byIcon(CupertinoIcons.check_mark),
+              ),
+              findsOneWidget,
+            );
+          } else {
+            await reveal(tester, row('one-a'));
+            await tester.tap(row('one-a'));
+            await tester.pump();
+          }
           await tester.tap(
             dialog
                 ? find.text('Tạo lane')
                 : find.byKey(const ValueKey('create-session')),
           );
           await tester.pumpAndSettle();
-          expect(wire.bodies['/sessions']!.single['account'], 'one-a');
+          final expectedAccount = invalid == 'unknown' ? 'one-b' : 'one-a';
+          expect(wire.bodies['/sessions']!.single['account'], expectedAccount);
+          expect(wire.creates, 1);
+          expect(wires['two']!.creates, 0);
+          expect(
+            container.read(recentClaudeAccountProvider).requireValue['one'],
+            expectedAccount,
+          );
           await tester.pumpWidget(const SizedBox());
           await tester.pump();
         },

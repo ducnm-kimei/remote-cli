@@ -85,9 +85,13 @@ extension AccountHandoffActions on HandoffController {
       if (client == null || lane == null) {
         throw StateError('Chưa kết nối session nguồn.');
       }
-      if (lane.isWaiting ||
-          lane.waitingFor != null ||
-          lanes.childSessionIds.contains(id)) {
+      final waiting = lane.isWaiting || lane.waitingFor != null;
+      final sourceLimited = waiting && _bridge != null
+          ? isHandoffUsageLimit(
+              (await _bridge!.session(bridgeLocalId(id))).error,
+            )
+          : limited;
+      if (waiting && !sourceLimited || lanes.childSessionIds.contains(id)) {
         throw StateError(
           'Đang chờ quyền/câu hỏi hoặc là phiên agent con; chưa thể chuyển.',
         );
@@ -123,7 +127,7 @@ extension AccountHandoffActions on HandoffController {
               ),
               target: target,
               depth: depth,
-              reason: limited ? 'limit' : 'manual',
+              reason: sourceLimited ? 'limit' : 'manual',
               predecessor: data.incoming(serverId, id),
               autoAccess: policy.autoAccess,
               autoMerge: policy.autoMerge,

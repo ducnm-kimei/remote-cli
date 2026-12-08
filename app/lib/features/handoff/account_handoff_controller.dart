@@ -156,6 +156,9 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
   final ChatKey key;
   StreamSubscription<BridgeEvent>? _events;
   Future<void>? _refreshing;
+  final _groupRefreshes = <AgentBackendId, Future<void>>{};
+  final _backends = <AgentBackendId, HandoffTarget>{};
+  Set<String> _visited = {};
   Timer? _clock;
   bool _resumeFailed = false;
   RcBridgeClient? get bridge {
@@ -198,10 +201,7 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
       if (own && event.type == 'session.resume_failed') {
         _resumeFailed = true;
         unawaited(ref.read(handoffResumeProvider(key).notifier).finished());
-        state = AccountHandoffSnapshot(
-          source: state.source,
-          accounts: state.accounts,
-          targets: state.targets,
+        state = state.copyWith(
           error: 'Không tự tiếp tục được sau reset (tối đa 3 lần hẹn lại). Hãy chọn đích.',
           resumeFailed: true,
         );
@@ -254,81 +254,187 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
   }
 
   Future<void> _load() async {
+    final client = ref.read(laneClientProvider(key.serverId));
+    final lane = ref
+        .read(lanesControllerProvider(key.serverId))
+        .lanes[key.sessionId];
+    if (client == null || lane == null) {
+      state = state.copyWith(loading: false, error: 'Chưa kết nối session.');
+      return;
+    }
+    state = state.copyWith(clearError: true);
+    // Each destination publishes independently. A slow auth probe or an offline
+    // CLI must not hide destinations that have already loaded successfully.
+    await Future.wait([
+      _loadSource(),
+      _loadChain(),
+      for (final backend in [
+        AgentBackendId.claude,
+        AgentBackendId.antigravity,
+        AgentBackendId.opencode,
+      ])
+        refreshGroup(backend),
+    ]);
+    if (!ref.mounted) return;
+    state = state.copyWith(loading: false);
+    _refreshAtReset();
+  }
+
+  void _publishTargets() {
+    if (!ref.mounted) return;
+    final backend = backendForSession(key.sessionId);
+    final lane = ref
+        .read(lanesControllerProvider(key.serverId))
+        .lanes[key.sessionId];
+    state = state.copyWith(
+      targets: handoffTargets(
+        accounts: state.accounts,
+        otherBackends: _backends.values.toList(),
+        visited: _visited,
+        sourceIdentity:
+            '${backend.name}:${state.source?.account ?? lane?.accountId ?? ''}',
+        now: DateTime.now(),
+      ),
+    );
+  }
+
+  Future<void> _loadChain() async {
+    try {
+      final data = await ref.read(handoffRepositoryProvider.future);
+      if (!ref.mounted) return;
+      _visited =
+          data.incoming(key.serverId, key.sessionId)?.visited.toSet() ?? {};
+      _publishTargets();
+    } catch (_) {
+      if (ref.mounted) {
+        state = state.copyWith(
+          error: 'Không tải được chuỗi bàn giao. Hãy thử lại.',
+        );
+      }
+    }
+  }
+
+  Future<void> _loadSource() async {
+    try {
+      final daemon = bridge;
+      final backend = backendForSession(key.sessionId);
+      final source = backend == AgentBackendId.opencode
+          ? null
+          : await daemon?.session(bridgeLocalId(key.sessionId));
+      if (!ref.mounted) return;
+      state = state.copyWith(source: source);
+      _publishTargets();
+      if (daemon != null && source != null) {
+        final scheduler = ref.read(handoffResumeProvider(key).notifier);
+        final status = await scheduler.reconcile(daemon);
+        if (!ref.mounted) return;
+        if (status == 'failed') _resumeFailed = true;
+        if (const {'pending', 'sending', 'sent'}.contains(status)) {
+          _resumeFailed = false;
+        }
+      }
+      state = state.copyWith(
+        resumeFailed: _resumeFailed,
+        error: _resumeFailed
+            ? 'Không tự tiếp tục được sau reset (tối đa 3 lần hẹn lại). Hãy chọn đích.'
+            : null,
+      );
+    } catch (_) {
+      if (ref.mounted) {
+        state = state.copyWith(
+          error: 'Không tải được trạng thái phiên nguồn. Hãy thử lại.',
+        );
+      }
+    }
+  }
+
+  Future<void> refreshGroup(AgentBackendId backend) {
+    if (_groupRefreshes[backend] case final operation?) return operation;
+    final operation = _loadGroup(backend);
+    _groupRefreshes[backend] = operation;
+    return operation.whenComplete(() => _groupRefreshes.remove(backend));
+  }
+
+  Future<void> _loadGroup(AgentBackendId backend) async {
+    state = state.copyWith(
+      loading: true,
+      loadingGroups: {...state.loadingGroups, backend},
+      groupErrors: {...state.groupErrors}..remove(backend),
+    );
     try {
       final client = ref.read(laneClientProvider(key.serverId));
       final daemon = bridge;
-      final backend = backendForSession(key.sessionId);
       final lane = ref
           .read(lanesControllerProvider(key.serverId))
           .lanes[key.sessionId];
       if (client == null || lane == null) {
         throw StateError('Chưa kết nối session.');
       }
-      final source = backend == AgentBackendId.opencode
-          ? null
-          : await daemon?.session(bridgeLocalId(key.sessionId));
-      if (!ref.mounted) return;
-      state = AccountHandoffSnapshot(
-        source: source,
-        accounts: state.accounts,
-        loading: true,
-        resumeFailed: _resumeFailed,
-      );
-      if (daemon != null && source != null) {
-        final scheduler = ref.read(handoffResumeProvider(key).notifier);
-        final status = await scheduler.reconcile(daemon);
-        if (status == 'failed') _resumeFailed = true;
-        if (const {'pending', 'sending', 'sent'}.contains(status)) {
-          _resumeFailed = false;
+      if (backend == AgentBackendId.claude) {
+        final accounts =
+            await daemon?.accounts(includeHidden: true, refresh: true) ??
+            <BridgeAccount>[];
+        if (!ref.mounted) return;
+        state = state.copyWith(accounts: accounts);
+        if (daemon != null &&
+            accounts.any((a) => !a.hidden && a.authChecking)) {
+          _publishTargets(); // Show verified accounts while others are probed.
+          final checked = await daemon.accountsWhenChecked(
+            includeHidden: true,
+            waitFor: (a) => !a.hidden,
+          );
+          if (!ref.mounted) return;
+          state = state.copyWith(accounts: checked);
         }
-      }
-      final info = await daemon?.info(checkAuth: true);
-      final accounts = daemon == null
-          ? <BridgeAccount>[]
-          : await daemon.accounts(refresh: true);
-      final candidates = <HandoffTarget>[];
-      for (final destinationBackend in [
-        AgentBackendId.antigravity,
-        AgentBackendId.opencode,
-      ]) {
+      } else {
         final selected = client is MultiAgentClient
-            ? destinationBackend == AgentBackendId.opencode
+            ? backend == AgentBackendId.opencode
                   ? client.opencode
-                  : client.backends[destinationBackend]
-            : destinationBackend == AgentBackendId.opencode &&
+                  : client.backends[backend]
+            : backend == AgentBackendId.opencode &&
                   client is! BridgeSessionClient
             ? client
+            : client is BridgeSessionClient && client.backend == backend
+            ? client
             : null;
-        if (selected == null) continue;
-        final metadata = info?.backends
-            .where((b) => b.id == destinationBackend.name)
-            .firstOrNull;
-        if (destinationBackend == AgentBackendId.antigravity &&
-            (metadata?.installed != true || metadata?.loggedIn != true)) {
-          continue;
+        if (selected == null) {
+          _backends.remove(backend);
+          return;
         }
-        try {
-          final options = await selected.chatOptions(directory: lane.directory);
-          if (destinationBackend == AgentBackendId.opencode) {
-            final catalog = await selected.providerCatalog();
-            if (catalog.connectedProviders.isEmpty) continue;
-          }
-          ChatModel? recent;
-          final latest = ref
-              .read(lanesControllerProvider(key.serverId))
-              .sortedLanes
-              .where((l) => l.backend == destinationBackend)
+        if (backend == AgentBackendId.antigravity) {
+          final info = await daemon?.info(checkAuth: true);
+          if (!ref.mounted) return;
+          final metadata = info?.backends
+              .where((b) => b.id == backend.name)
               .firstOrNull;
+          if (metadata?.installed != true || metadata?.loggedIn != true) {
+            _backends.remove(backend);
+            return;
+          }
+        }
+        final options = await selected.chatOptions(directory: lane.directory);
+        if (!ref.mounted) return;
+        if (backend == AgentBackendId.opencode) {
+          final catalog = await selected.providerCatalog();
+          if (!ref.mounted) return;
+          if (catalog.connectedProviders.isEmpty) {
+            _backends.remove(backend);
+            return;
+          }
+        }
+        ChatModel? recent;
+        final latest = ref
+            .read(lanesControllerProvider(key.serverId))
+            .sortedLanes
+            .where((l) => l.backend == backend)
+            .firstOrNull;
+        try {
           if (latest != null) {
-            if (destinationBackend == AgentBackendId.antigravity &&
-                daemon != null) {
+            if (backend == AgentBackendId.antigravity && daemon != null) {
               final model = (await daemon.session(bridgeLocalId(latest.id)))
                   .model;
               if (model != null) {
-                recent = ChatModel(
-                  providerId: destinationBackend.name,
-                  modelId: model,
-                );
+                recent = ChatModel(providerId: backend.name, modelId: model);
               }
             } else {
               final messages = await selected.messages(
@@ -341,46 +447,43 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
                   .firstOrNull;
             }
           }
-          candidates.add(
-            HandoffTarget(
-              backend: destinationBackend,
-              label: destinationBackend.label,
-              model:
-                  recent ?? options.defaultModel ?? options.models.firstOrNull,
-              models: options.models,
-            ),
-          );
         } catch (_) {
-          // Keep available accounts and the source limit visible on CLI failure.
+          if (ref.mounted) {
+            state = state.copyWith(
+              groupErrors: {
+                ...state.groupErrors,
+                backend:
+                    'Không tải được model gần nhất của ${backend.label}. Hãy thử lại.',
+              },
+            );
+          }
         }
+        if (!ref.mounted) return;
+        _backends[backend] = HandoffTarget(
+          backend: backend,
+          label: backend.label,
+          model: recent ?? options.defaultModel ?? options.models.firstOrNull,
+          models: options.models,
+        );
       }
-      final data = await ref.read(handoffRepositoryProvider.future);
-      if (!ref.mounted) return;
-      state = AccountHandoffSnapshot(
-        source: source,
-        accounts: accounts,
-        resumeFailed: _resumeFailed,
-        error: _resumeFailed
-            ? 'Không tự tiếp tục được sau reset (tối đa 3 lần hẹn lại). Hãy chọn đích.'
-            : null,
-        targets: handoffTargets(
-          accounts: accounts,
-          otherBackends: candidates,
-          visited:
-              data.incoming(key.serverId, key.sessionId)?.visited.toSet() ?? {},
-          sourceIdentity: '${backend.name}:${source?.account ?? ''}',
-          now: DateTime.now(),
-        ),
-      );
-      _refreshAtReset();
     } catch (_) {
       if (ref.mounted) {
-        state = AccountHandoffSnapshot(
-          source: state.source,
-          accounts: state.accounts,
-          error: 'Không tải được đích bàn giao. Kiểm tra kết nối và thử lại.',
-          resumeFailed: _resumeFailed,
+        state = state.copyWith(
+          groupErrors: {
+            ...state.groupErrors,
+            backend:
+                'Không tải được ${backend == AgentBackendId.claude ? 'tài khoản Claude' : backend.label}. Hãy thử lại.',
+          },
         );
+      }
+    } finally {
+      if (ref.mounted) {
+        final loading = {...state.loadingGroups}..remove(backend);
+        state = state.copyWith(
+          loadingGroups: loading,
+          loading: loading.isNotEmpty,
+        );
+        _publishTargets();
       }
     }
   }

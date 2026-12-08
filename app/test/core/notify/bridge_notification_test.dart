@@ -150,6 +150,8 @@ void main() {
     await _until(
       () => container.read(lanesControllerProvider('server')).hasSnapshot,
     );
+    // Native lanes have their own bounded response-history lookup at bootstrap.
+    final nativeHistoryReads = List.of(opencode.historyDirectories);
     for (final (index, reply) in ['once', 'always', 'reject'].indexed) {
       await fake.emit('permission.requested', {
         'id': 'permission-$index',
@@ -214,7 +216,7 @@ void main() {
       () => gateway.shown.any((intent) => intent.kind == NotificationKind.idle),
     );
     expect(gateway.shown.last.body, 'Kết quả từ Claude');
-    expect(opencode.historyDirectories, isEmpty);
+    expect(opencode.historyDirectories, nativeHistoryReads);
     await fake.emit('session.status', {'status': 'idle'});
     await fake.emit('session.error', {
       'code': 'runner_error',

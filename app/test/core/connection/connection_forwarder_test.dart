@@ -10,6 +10,39 @@ import 'package:remote_cli/core/ssh/ssh_connector.dart';
 import '../../support/fake_ssh.dart';
 import '../../support/tunnel_fixture.dart';
 
+class _AcceptServer extends Fake implements ServerSocket {
+  _AcceptServer(this.server) {
+    subscription = server.listen(events.add);
+  }
+  final ServerSocket server;
+  final events = StreamController<Socket>();
+  late final StreamSubscription<Socket> subscription;
+
+  @override
+  int get port => server.port;
+
+  @override
+  StreamSubscription<Socket> listen(
+    void Function(Socket)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => events.stream.listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+
+  @override
+  Future<ServerSocket> close() async {
+    await server.close();
+    await subscription.cancel();
+    await events.close();
+    return this;
+  }
+}
+
 void main() {
   late TunnelFixture fixture;
   late ConnectionForwarder tunnel;
@@ -32,6 +65,34 @@ void main() {
     await tunnel.close();
     await fixture.close();
   });
+
+  test(
+    'a reset before accept preserves existing channels and later requests',
+    () async {
+      final listener = _AcceptServer(
+        await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
+      );
+      final forwarder = ConnectionForwarder(
+        FakeSshConnection()..forward = fixture.forward,
+        bind: (_, _) async => listener,
+      );
+      final port = await forwarder.start(4096);
+      addTearDown(forwarder.close);
+      final held = await Socket.connect(InternetAddress.loopbackIPv4, port);
+      addTearDown(held.destroy);
+      await fixture.waitFor(() => forwarder.openChannels == 1);
+      listener.events.addError(
+        const SocketException('Connection reset by peer'),
+      );
+      fixture.healthResponds = true;
+      final next = OpencodeClient(baseUrl: Uri.parse('http://127.0.0.1:$port'));
+      addTearDown(next.close);
+      expect((await next.health()).healthy, isTrue);
+      expect(forwarder.openChannels, greaterThanOrEqualTo(1));
+      held.destroy();
+      await fixture.waitFor(() => forwarder.openChannels == 0);
+    },
+  );
 
   test(
     'ten health timeouts with a hanging SSE never accumulate channels',

@@ -11,10 +11,12 @@ class ConnectionForwarder implements PortForwarder {
   ConnectionForwarder(
     this._ssh, {
     this.channelTimeout = const Duration(seconds: 5),
+    this.bind = ServerSocket.bind,
   });
 
   final SshConnection _ssh;
   final Duration channelTimeout;
+  final Future<ServerSocket> Function(InternetAddress address, int port) bind;
   final _connections = <_TunnelSocket>{};
   ServerSocket? _server;
   StreamSubscription<Socket>? _listener;
@@ -32,21 +34,30 @@ class ConnectionForwarder implements PortForwarder {
     if (_closed || _server != null) {
       throw StateError('Tunnel đã đóng hoặc đang chạy.');
     }
-    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final server = await bind(InternetAddress.loopbackIPv4, 0);
     if (_closed) {
       await server.close();
       throw const ConnectionCancelled();
     }
     _server = server;
-    _listener = server.listen((socket) {
-      if (_closed) {
-        socket.destroy();
-        return;
-      }
-      final connection = _TunnelSocket(socket);
-      _connections.add(connection);
-      unawaited(_pipe(connection, remotePort));
-    });
+    _listener = server.listen(
+      (socket) {
+        if (_closed) {
+          socket.destroy();
+          return;
+        }
+        final connection = _TunnelSocket(socket);
+        _connections.add(connection);
+        unawaited(_pipe(connection, remotePort));
+      },
+      onError: (Object _) {
+        // A client can reset a queued socket before accept (for example while
+        // replacing SSE). Keep the listener and existing SSH channels alive.
+        if (!_closed) {
+          developer.log('event=accept_failed step=tunnel', name: 'rc.connect');
+        }
+      },
+    );
     return server.port;
   }
 

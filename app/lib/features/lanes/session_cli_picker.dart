@@ -149,7 +149,7 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
         if (ref.read(bridgeTransportProvider(widget.serverId)).hasError) {
           ref.invalidate(bridgeTransportProvider(widget.serverId));
         }
-        ref.invalidate(bridgeBackendsProvider(widget.serverId));
+        ref.read(retryBridgeDiscoveryProvider(widget.serverId))();
       }
     } catch (_) {
       if (mounted) {
@@ -224,17 +224,26 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
                   final adding = _preparing == id;
                   final installing =
                       backend?.availability == AgentAvailability.installing;
+                  final discovery = bridge.asData?.value;
+                  final discoveryPending =
+                      discovery?.pendingBackends.contains(id) == true;
+                  final discoveryTimedOut =
+                      discoveryPending && discovery?.discoveryTimedOut == true;
                   final connecting =
                       enabled.contains(id) &&
                       id != AgentBackendId.opencode &&
                       login?.phase == CliLoginPhase.loggedIn &&
-                      bridge.isLoading;
+                      (bridge.isLoading ||
+                          discoveryPending && !discoveryTimedOut);
                   final busy =
                       adding || installing || login?.busy == true || connecting;
                   final error =
                       _errors[id] ??
                       backend?.error ??
                       login?.error ??
+                      (discoveryTimedOut
+                          ? 'Chưa xác minh được khả năng CLI. Hãy thử lại.'
+                          : null) ??
                       (enabled.contains(id) &&
                               id != AgentBackendId.opencode &&
                               bridge.hasError

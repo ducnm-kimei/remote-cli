@@ -17,6 +17,7 @@ import '../../core/ssh/ssh_connector.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/widgets.dart';
 import '../servers/provider_config.dart';
+import '../servers/provider_apply_notice.dart';
 import '../servers/provider_profile.dart';
 import '../servers/provider_profile_form.dart';
 import '../servers/provider_repository.dart';
@@ -178,6 +179,11 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
                     onSetup: _setup,
                     footer: Column(
                       children: [
+                        ProviderApplyNotice(
+                          serverId: widget.serverId,
+                          enabled: !_busy,
+                          onApplied: _refresh,
+                        ),
                         if ((_client?.supportsDefaultModelUpdate ?? true) &&
                             _defaultModel != null &&
                             !_catalog!.connectedIds.contains(
@@ -375,7 +381,25 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
     var verified = false;
     try {
       await client.saveProviderApiKey(provider.id, key);
-      await client.disposeProviders();
+      final application = await const ProviderApplier().apply(
+        client: client,
+        ssh: _ssh,
+        changes: [
+          ProviderChange(
+            providerKey: provider.id,
+            shouldExist: true,
+            auth: true,
+          ),
+        ],
+      );
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
+          .record(widget.serverId, application);
+      if (!application.applied) {
+        _message(application.message);
+        await _refresh();
+        return;
+      }
       final selectedModel = provider.models.values.toList()
         ..sort((a, b) => a.cost.compareTo(b.cost));
       if (selectedModel.isEmpty) {
@@ -402,6 +426,11 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
       if (verified && mounted) {
         await _suggestDefault('${provider.id}/${selectedModel.first.id}');
       }
+    } on ProviderApplyException catch (error) {
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
+          .failed(widget.serverId, error);
+      _message(error.message);
     } catch (_) {
       _message(
         'Không kiểm tra được API key. Kiểm tra quyền, key và model provider.',
@@ -461,24 +490,49 @@ class _ModelProviderScreenState extends ConsumerState<ModelProviderScreen> {
     );
     if (confirmed != true) return;
     final client = _client;
+    if (client == null) return;
     setState(() => _busy = true);
     try {
+      ProviderApplyResult application;
       if (isCustom) {
         final ssh = _ssh;
-        if (client == null || ssh == null) {
+        if (ssh == null) {
           throw StateError('Server chưa sẵn sàng.');
         }
-        await ProviderInstaller().remove(
+        final result = await ProviderInstaller().remove(
           ssh: ssh,
           client: client,
           providerKey: provider.id,
         );
+        application = result.application;
       } else {
-        await client?.deleteProviderAuth(provider.id);
-        await client?.disposeProviders();
+        await client.deleteProviderAuth(provider.id);
+        application = await const ProviderApplier().apply(
+          client: client,
+          ssh: _ssh,
+          changes: [
+            ProviderChange(
+              providerKey: provider.id,
+              shouldExist: false,
+              auth: true,
+            ),
+          ],
+        );
       }
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
+          .record(widget.serverId, application);
       await _refresh();
-      _message('Đã đăng xuất ${provider.name}.');
+      _message(
+        application.applied
+            ? 'Đã đăng xuất ${provider.name}.'
+            : application.message,
+      );
+    } on ProviderApplyException catch (error) {
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
+          .failed(widget.serverId, error);
+      _message(error.message);
     } catch (_) {
       _message('Không thể đăng xuất provider.');
     } finally {
@@ -1066,12 +1120,9 @@ class _OAuthSetupScreenState extends ConsumerState<OAuthSetupScreen> {
         cancelWhen: _callbackCancellation!.future,
       );
       if (!mounted || _cancelled) return;
-      await client.disposeProviders();
-      await widget.onDone();
-      if (mounted) {
-        _message('Đã đăng nhập ${widget.providerName}.');
-        Navigator.pop(context, true);
-      }
+      await _finishLogin(client);
+    } on ProviderApplyException catch (error) {
+      _savedLoginError(error);
     } catch (_) {
       if (mounted && !_cancelled) {
         setState(
@@ -1097,12 +1148,9 @@ class _OAuthSetupScreenState extends ConsumerState<OAuthSetupScreen> {
         method: index,
         code: _code.text.trim(),
       );
-      await client.disposeProviders();
-      await widget.onDone();
-      if (mounted) {
-        _message('Đã đăng nhập ${widget.providerName}.');
-        Navigator.pop(context, true);
-      }
+      await _finishLogin(client);
+    } on ProviderApplyException catch (error) {
+      _savedLoginError(error);
     } catch (_) {
       if (mounted) {
         setState(() => _error = 'Mã xác thực không hợp lệ hoặc đã hết hạn.');
@@ -1110,6 +1158,41 @@ class _OAuthSetupScreenState extends ConsumerState<OAuthSetupScreen> {
     } finally {
       if (mounted) setState(() => _authorizing = false);
     }
+  }
+
+  Future<void> _finishLogin(OpencodeClient client) async {
+    final result = await const ProviderApplier().apply(
+      client: client,
+      ssh: ref.read(connectionManagerProvider.notifier).sshFor(widget.serverId),
+      changes: [
+        ProviderChange(
+          providerKey: widget.providerId,
+          shouldExist: true,
+          auth: true,
+        ),
+      ],
+    );
+    if (!mounted || _cancelled) return;
+    ref
+        .read(pendingProviderApplicationsProvider.notifier)
+        .record(widget.serverId, result);
+    await widget.onDone();
+    if (mounted) {
+      _message(
+        result.applied
+            ? 'Đã đăng nhập ${widget.providerName}.'
+            : result.message,
+      );
+      Navigator.pop(context, result.applied);
+    }
+  }
+
+  void _savedLoginError(ProviderApplyException error) {
+    if (!mounted) return;
+    ref
+        .read(pendingProviderApplicationsProvider.notifier)
+        .failed(widget.serverId, error);
+    setState(() => _error = error.message);
   }
 
   void _cancelCallback() {
@@ -1329,6 +1412,7 @@ class _ProviderAssistantScreenState
               const Text(
                 'Dán config Codex, Claude Code, lệnh curl, tài liệu hoặc base URL. Bí mật được che trên thiết bị trước khi gửi.',
               ),
+              ProviderApplyNotice(serverId: widget.serverId, enabled: !_busy),
               const SizedBox(height: 12),
               if (_catalog case final catalog?)
                 DropdownButtonFormField<String>(
@@ -1665,12 +1749,23 @@ class _ProviderAssistantScreenState
         ),
       );
       if (installed != true) return;
-      await ProviderInstaller().install(
+      final installation = await ProviderInstaller().install(
         ssh: ssh,
         client: client,
         profile: checkedProfile,
         secret: secret,
       );
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
+          .record(widget.serverId, installation.application);
+      if (!installation.application.applied) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(installation.application.message)),
+          );
+        }
+        return;
+      }
       final result = await const TemporaryPromptRunner().run(
         client: client,
         registry: ref.read(ephemeralSessionRegistryProvider(widget.serverId)),
@@ -1692,6 +1787,11 @@ class _ProviderAssistantScreenState
           '${checkedProfile.providerKey}/${checkedProfile.defaultModel ?? discovered.first}',
         );
       }
+    } on ProviderApplyException catch (error) {
+      ref
+          .read(pendingProviderApplicationsProvider.notifier)
+          .failed(widget.serverId, error);
+      if (mounted) setState(() => _error = error.message);
     } catch (error) {
       final safeError = _redactError(error.toString());
       if (mounted) {

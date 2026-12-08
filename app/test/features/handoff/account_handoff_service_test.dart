@@ -110,6 +110,40 @@ void main() {
       },
     );
   }
+  for (final finishes in [true, false]) {
+    test(
+      'pending auth probe ${finishes ? 'is awaited' : 'is not reported as logged out'}',
+      () async {
+        service = HandoffService(runner: runner, authPollDelay: Duration.zero);
+        final account = wire.accountsFixture.last
+          ..['loggedIn'] = null
+          ..['authReason'] = 'checking';
+        if (finishes) {
+          Timer.run(() => account['loggedIn'] = true);
+          expect(
+            (await transfer(
+              AgentBackendId.claude,
+              AgentBackendId.claude,
+            )).accepted,
+            isTrue,
+          );
+        } else {
+          await expectLater(
+            transfer(AgentBackendId.claude, AgentBackendId.claude),
+            throwsA(
+              isA<StateError>().having(
+                (e) => e.message,
+                'message',
+                contains('Đang kiểm tra'),
+              ),
+            ),
+          );
+          expect(wire.creates, 0);
+        }
+      },
+    );
+  }
+
   test('target OpenCode summary uses destination model and mechanical fallback on error', () async {
     runner.fail = true;
     final link = await transfer(AgentBackendId.claude, AgentBackendId.opencode);
@@ -117,6 +151,126 @@ void main() {
     expect(link.initialPrompt, isNot(contains('{{SUMMARY}}')));
     expect(link.initialPrompt, contains('mechanical fallback'));
   });
+  for (final held in [
+    {'liveOnTerminal': true, 'liveKind': 'terminal'},
+    {'liveKind': 'headless'},
+    {'liveKind': 'workflow'},
+    {'status': 'active', 'state': 'running'},
+    {'status': 'busy', 'state': 'running'},
+    {'state': 'waiting', 'waitingFor': 'permission'},
+    {'state': 'waiting', 'waitingFor': 'question'},
+    {'stalePermission': true},
+  ]) {
+    for (final destination in [
+      AgentBackendId.claude,
+      AgentBackendId.opencode,
+    ]) {
+      test(
+        'usage_limit + $held transfers to $destination and defers archive',
+        () async {
+          wire.rows['source']!.addAll({
+            ...held,
+            'error': {'code': 'usage_limit'},
+          });
+          if (held['stalePermission'] == true) {
+            wire.permissionsFixture.add({
+              'id': 'stale',
+              'backend': 'claude',
+              'sessionId': 'source',
+              'tool': 'bash',
+            });
+          }
+          final link = await transfer(AgentBackendId.claude, destination);
+          expect(link.accepted, isTrue);
+          expect(link.sourceArchive, SourceArchiveStatus.waiting);
+          expect(wire.archivePosts, 0);
+          expect(
+            wire.calls,
+            isNot(contains('POST /sessions/source/interrupt')),
+          );
+          expect(wire.creates + native.creates, 1);
+          expect(wire.promptPosts + native.prompts, 1);
+          final recovered = await HandoffService().resume(
+            client: accountHandoffClient(wire, native),
+            bridge: wire,
+            link: saved!,
+            saveLink: save,
+          );
+          expect(recovered.accepted, isTrue);
+          expect(wire.creates + native.creates, 1);
+          expect(wire.promptPosts + native.prompts, 1);
+          expect(wire.archivePosts, 0);
+        },
+      );
+    }
+  }
+  test(
+    'limited handoff does not query stale requests before creating its target',
+    () async {
+      wire.rows['source']!['error'] = {'code': 'usage_limit'};
+      wire.rows['source']!['liveKind'] = 'terminal';
+      wire.failedPaths.add('/permissions');
+      final link = await transfer(AgentBackendId.claude, AgentBackendId.claude);
+      expect(link.accepted, isTrue);
+      expect(link.sourceArchive, SourceArchiveStatus.waiting);
+      expect(wire.archivePosts, 0);
+      expect(
+        wire.calls.take(wire.calls.indexOf('POST /sessions')),
+        isNot(contains('GET /permissions')),
+      );
+    },
+  );
+  test(
+    'limited draft survives a lost create response while terminal stays open',
+    () async {
+      wire.rows['source']!.addAll({
+        'error': {'code': 'usage_limit'},
+        'liveKind': 'terminal',
+        'liveOnTerminal': true,
+      });
+      wire.loseCreateResponse = true;
+      await expectLater(
+        transfer(AgentBackendId.claude, AgentBackendId.claude),
+        throwsA(isA<TimeoutException>()),
+      );
+      wire.loseCreateResponse = false;
+      final recovered = await HandoffService().resume(
+        client: accountHandoffClient(wire, native),
+        bridge: wire,
+        link: saved!,
+        saveLink: save,
+      );
+      expect(recovered.accepted, isTrue);
+      expect(wire.creates, 1);
+      expect(wire.promptPosts, 1);
+      expect(wire.archivePosts, 0);
+    },
+  );
+  test(
+    'busy destination account can receive a separate handoff session',
+    () async {
+      wire.accountsFixture[1]['busy'] = true;
+      final link = await transfer(AgentBackendId.claude, AgentBackendId.claude);
+      expect(link.accepted, isTrue);
+      expect(wire.creates, 1);
+    },
+  );
+  for (final held in [
+    {'liveOnTerminal': true},
+    {'liveKind': 'headless'},
+    {'status': 'active'},
+    {'status': 'busy', 'state': 'running'},
+  ]) {
+    test('non-limited source with $held still blocks transfer', () async {
+      wire.rows['source']!.addAll(held);
+      await expectLater(
+        transfer(AgentBackendId.claude, AgentBackendId.claude),
+        throwsStateError,
+      );
+      expect(wire.creates, 0);
+      expect(wire.promptPosts, 0);
+    });
+  }
   test('timeout after receipt reconciles without duplicate POST or lost source archive', () async {
     wire
       ..failPrompt = true

@@ -20,11 +20,12 @@ class HandoffTarget {
     this.model,
     this.models = const [],
     this.disabledReason,
+    this.recoveryAction,
   });
 
   final AgentBackendId backend;
   final String label;
-  final String? account, plan, disabledReason;
+  final String? account, plan, disabledReason, recoveryAction;
   final ChatModel? model;
   final List<ChatModel> models;
   String get identity => '${backend.name}:${account ?? ''}';
@@ -38,6 +39,7 @@ class HandoffTarget {
     model: value,
     models: models,
     disabledReason: disabledReason,
+    recoveryAction: recoveryAction,
   );
   Map<String, dynamic> toJson() => {
     'backend': backend.name,
@@ -92,9 +94,7 @@ List<HandoffTarget> handoffTargets({
   required DateTime now,
 }) => [
   for (final account in accounts)
-    if (!account.hidden &&
-        account.loggedIn == true &&
-        'claude:${account.id}' != sourceIdentity)
+    if ('claude:${account.id}' != sourceIdentity)
       HandoffTarget(
         backend: AgentBackendId.claude,
         account: account.id,
@@ -103,14 +103,30 @@ List<HandoffTarget> handoffTargets({
         model: account.defaultModel == null
             ? null
             : ChatModel(providerId: 'claude', modelId: account.defaultModel!),
-        disabledReason: accountBlocked(account, now)
+        models: const [
+          ChatModel(providerId: 'claude', modelId: 'sonnet'),
+          ChatModel(providerId: 'claude', modelId: 'opus'),
+          ChatModel(providerId: 'claude', modelId: 'haiku'),
+        ],
+        recoveryAction: account.hidden
+            ? 'Khôi phục'
+            : account.loggedIn != true && !account.authChecking
+            ? 'Đăng nhập'
+            : null,
+        disabledReason: account.hidden
+            ? 'Tài khoản đã ẩn'
+            : account.loggedIn != true
+            ? account.loggedIn == false
+                  ? 'Chưa đăng nhập'
+                  : account.authChecking
+                  ? 'Đang kiểm tra đăng nhập'
+                  : 'Chưa xác nhận đăng nhập'
+            : accountBlocked(account, now)
             ? account.limit?.resetsAt == null
                   ? 'Đã hết limit; chưa rõ giờ reset'
                   : 'limit đến ${handoffTime(account.limit!.resetsAt!)}'
             : visited.contains('claude:${account.id}')
             ? 'Đã đi qua trong chuỗi bàn giao'
-            : account.busy
-            ? 'Tài khoản đang đăng xuất hoặc bận'
             : null,
       ),
   for (final target in otherBackends)
@@ -120,6 +136,7 @@ List<HandoffTarget> handoffTargets({
         label: target.label,
         model: target.model,
         models: target.models,
+        recoveryAction: target.recoveryAction,
         disabledReason: visited.contains(target.identity)
             ? 'Đã đi qua trong chuỗi bàn giao'
             : target.disabledReason,
@@ -132,6 +149,8 @@ class AccountHandoffSnapshot {
     this.accounts = const [],
     this.targets = const [],
     this.error,
+    this.groupErrors = const {},
+    this.loadingGroups = const {},
     this.loading = false,
     this.resumeFailed = false,
   });
@@ -139,8 +158,30 @@ class AccountHandoffSnapshot {
   final List<BridgeAccount> accounts;
   final List<HandoffTarget> targets;
   final String? error;
+  final Map<AgentBackendId, String> groupErrors;
+  final Set<AgentBackendId> loadingGroups;
   final bool loading;
   final bool resumeFailed;
+  AccountHandoffSnapshot copyWith({
+    BridgeSession? source,
+    List<BridgeAccount>? accounts,
+    List<HandoffTarget>? targets,
+    String? error,
+    bool clearError = false,
+    Map<AgentBackendId, String>? groupErrors,
+    Set<AgentBackendId>? loadingGroups,
+    bool? loading,
+    bool? resumeFailed,
+  }) => AccountHandoffSnapshot(
+    source: source ?? this.source,
+    accounts: accounts ?? this.accounts,
+    targets: targets ?? this.targets,
+    error: clearError ? null : error ?? this.error,
+    groupErrors: groupErrors ?? this.groupErrors,
+    loadingGroups: loadingGroups ?? this.loadingGroups,
+    loading: loading ?? this.loading,
+    resumeFailed: resumeFailed ?? this.resumeFailed,
+  );
   bool get limited => source != null && isHandoffUsageLimit(source!.error);
   DateTime? get resetsAt =>
       handoffLimitReset(source?.error ?? {}) ??

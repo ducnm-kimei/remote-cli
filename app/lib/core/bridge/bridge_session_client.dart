@@ -193,6 +193,15 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       projectId: 'bridge:${session.directory}',
       title: session.title,
       updatedAt: session.updatedAt,
+      createdAt: session.createdAtTrusted
+          ? responseTime(session.createdAt.toIso8601String())
+          : null,
+      lastAssistantResponse: AssistantResponse.fromJson({
+        'lastAssistantResponseAt': session.lastAssistantResponseAt
+            ?.toIso8601String(),
+        'lastAssistantResponseId': session.lastAssistantResponseId,
+        'assistantResponseIds': session.assistantResponseIds,
+      }),
       archivedAt: session.archived == true
           ? session.archivedAt ?? session.createdAt
           : null,
@@ -301,19 +310,20 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     },
   };
 
-  Map<String, dynamic> _info(
-    BridgeMessage message,
-    String sessionId, {
-    bool completed = false,
-  }) => {
+  Map<String, dynamic> _info(BridgeMessage message, String sessionId) => {
     'id': message.id,
     'sessionID': sessionId,
     'role': message.role,
+    'type': 'bridge',
     'time': {
       'created': message.createdAt.millisecondsSinceEpoch,
-      if (completed && message.role == 'assistant')
-        'completed': message.createdAt.millisecondsSinceEpoch,
+      if (message.completedAt != null)
+        'completed': message.completedAt!.millisecondsSinceEpoch,
     },
+    'turnComplete': message.turnComplete,
+    'interrupted': message.interrupted,
+    'finish': ?message.finish,
+    if (message.interrupted) 'error': {'message': 'Lượt chạy đã dừng.'},
   };
 
   ChatMessage normalizeMessage(
@@ -321,13 +331,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     String sessionId, {
     bool history = false,
   }) {
-    final info = _info(
-      message,
-      sessionId,
-      completed:
-          history &&
-          _sessions[local(sessionId)]?.status != BridgeSessionStatus.busy,
-    );
+    final info = _info(message, sessionId);
     _infos['$sessionId/${message.id}'] = info;
     final parts = [
       for (final part in message.parts) _part(part, sessionId, message.id),
@@ -795,10 +799,18 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
             {'id': data['messageId'], 'sessionID': id, 'role': 'assistant'};
         final info = <String, dynamic>{
           ...previous,
+          'type': 'bridge',
           'time': {
             ...jsonObject(previous['time']),
-            'completed': event.at.millisecondsSinceEpoch,
+            if (responseTime(data['completedAt']) case final DateTime at)
+              'completed': at.millisecondsSinceEpoch,
           },
+          'turnComplete':
+              data['turnComplete'] == true && data['interrupted'] != true,
+          'interrupted': data['interrupted'] == true,
+          'finish': ?data['finish'],
+          if (data['interrupted'] == true)
+            'error': {'message': 'Lượt chạy đã dừng.'},
         };
         _infos[key] = info;
         yield normalized('message.updated', {'info': info});
@@ -831,6 +843,8 @@ class AccountSession extends OpencodeSession {
     required super.title,
     super.parentId,
     super.updatedAt,
+    super.createdAt,
+    super.lastAssistantResponse,
     super.archivedAt,
   });
   final BridgeSession source;

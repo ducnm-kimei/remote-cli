@@ -3,10 +3,11 @@
 
 import argparse
 import base64
+import copy
 import calendar
 from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError as FutureTimeout
 import hashlib
 import hmac
 import json
@@ -1058,6 +1059,105 @@ class ApiError(Exception):
         self.status, self.code, self.message = status, code, message
 
 
+class DiscoveryProbes:
+    """Bounded, coalesced CLI probes. This lock never guards SQLite or sessions."""
+    def __init__(self, closed, workers):
+        self.closed = closed
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bridge-discovery")
+        self.entries = {}
+
+    def finish(self, entry):
+        future = entry.get("future")
+        if future is not None and future.done():
+            if not future.cancelled() and entry["revision"] == entry["runningRevision"]:
+                entry["value"], entry["at"] = future.result()
+                entry["undelivered"] = True
+            entry["future"] = None
+
+    def start(self, key, signature, probe, refresh=False, force=False):
+        with self.lock:
+            if self.closed.is_set():
+                return False
+            entry = self.entries.setdefault(key, {"revision": 0, "signature": signature,
+                "value": None, "at": 0, "started": 0, "deliveredAt": 0, "undelivered": False, "future": None})
+            if entry["signature"] != signature:
+                entry.update(signature=signature, value=None, at=0, started=0, deliveredAt=0,
+                             undelivered=False, revision=entry["revision"] + 1)
+            self.finish(entry)
+            age = time.monotonic() - entry["at"]
+            # Deliver a valid auth result which outlived the HTTP request before
+            # refresh may replace it. Passive health reads do not consume it.
+            if (not force and entry["undelivered"] and entry["value"] is not None and age < 30
+                    and type(entry["value"].get("loggedIn")) is bool):
+                return False
+            # A burst of refreshes shares even a fast completed probe. Explicit
+            # account changes invalidate immediately, including this short window.
+            unknown = entry["value"] is not None and (entry["value"].get("probeError") or
+                       "loggedIn" in entry["value"] and entry["value"]["loggedIn"] is None)
+            due = entry["value"] is None or age >= 30 or refresh and (force or unknown or
+                  time.monotonic() - max(entry["at"], entry["deliveredAt"]) >= 0.25)
+            if entry["future"] is not None or not due:
+                return False
+            # A refresh must not revoke a still-fresh verified result while a
+            # replacement probe is pending. Invalidation/signature changes and
+            # read's original TTL still make stale auth unavailable immediately.
+            if age >= 30 or unknown:
+                entry["value"] = None
+            entry.update(undelivered=False, runningRevision=entry["revision"], started=time.monotonic())
+            def run():
+                try:
+                    value = probe()
+                except Exception:
+                    # Never retain exception text or raw subprocess/auth output.
+                    value = {"probeError": True}
+                # Capture freshness in the worker. A future may sit completed
+                # until the next HTTP request; delivery must not renew its TTL.
+                return value, time.monotonic()
+            entry["future"] = self.pool.submit(run)
+            return True
+
+    def read(self, key, signature, deadline=0, consume=True):
+        with self.lock:
+            entry = self.entries.get(key)
+            future = entry.get("future") if entry else None
+        if future is not None and deadline > time.monotonic():
+            try:
+                future.result(timeout=max(0, deadline - time.monotonic()))
+            except (FutureTimeout, CancelledError):
+                pass
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or entry["signature"] != signature:
+                return None
+            self.finish(entry)
+            if entry["value"] is not None and time.monotonic() - entry["at"] >= 30:
+                return None
+            if consume and entry["value"] is not None and entry["undelivered"]:
+                entry.update(undelivered=False, deliveredAt=time.monotonic())
+            return dict(entry["value"]) if entry["value"] is not None else None
+
+    def invalidate(self):
+        with self.lock:
+            for entry in self.entries.values():
+                entry.update(value=None, at=0, started=0, deliveredAt=0,
+                             undelivered=False, revision=entry["revision"] + 1)
+
+    def pending(self, key, signature):
+        with self.lock:
+            entry = self.entries.get(key)
+            return bool(entry is not None and entry["signature"] == signature and entry["future"] is not None)
+
+    def close(self):
+        with self.lock:
+            for entry in self.entries.values():
+                if entry.get("future") is not None:
+                    entry["future"].cancel()
+        # CLI commands have their own hard deadlines. Join all workers before
+        # closing the bridge database; a timed-out HTTP request owns no worker.
+        self.pool.shutdown(wait=True)
+
+
 def private_file(path, data):
     path = Path(path)
     fd, temporary = tempfile.mkstemp(dir=str(path.parent))
@@ -1481,7 +1581,101 @@ def normal_message(row, outputs=None):
         parts.append(part)
     if not parts:
         return None
-    return {"id": mid, "role": role, "createdAt": row.get("timestamp") or now(), "parts": parts}
+    result = {"id": mid, "role": role, "createdAt": row.get("timestamp") or timestamp(0), "parts": parts}
+    message = row.get("message", {})
+    reason = message.get("stop_reason") if isinstance(message, dict) else None
+    if role == "assistant":
+        result.update(finish=reason, interrupted=bool(row.get("interrupted") or row.get("error") or
+                      row.get("is_error") or row.get("isApiErrorMessage")))
+        if reason in ("end_turn", "stop_sequence") and not result["interrupted"] and timestamp_seconds(row.get("timestamp")):
+            result.update(completedAt=row["timestamp"], turnComplete=True)
+    return result
+
+
+def merge_response(target, incoming):
+    """Keep response identity and its original clock, independently of activity."""
+    mid, at = incoming.get("lastAssistantResponseId"), incoming.get("lastAssistantResponseAt")
+    previous = target.get("assistantResponseIds", [])
+    if (isinstance(mid, str) and mid and mid != target.get("lastAssistantResponseId") and mid not in previous and
+            timestamp_seconds(at) > timestamp_seconds(target.get("lastAssistantResponseAt"))):
+        ids = [target["lastAssistantResponseId"]] if target.get("lastAssistantResponseId") else []
+        ids.extend(previous)
+        ids.extend(incoming.get("assistantResponseIds", []))
+        target["assistantResponseIds"] = list(dict.fromkeys(ids))[:64]
+        target.update(lastAssistantResponseId=mid, lastAssistantResponseAt=timestamp(timestamp_seconds(at)))
+    return target
+
+
+def response_sort_key(session):
+    at = session.get("lastAssistantResponseAt")
+    if not timestamp_seconds(at):
+        at = session.get("createdAt") if session.get("createdAtTrusted") else None
+    return -timestamp_seconds(at), session["id"]
+
+
+def final_visible_text(message):
+    parts = message.get("parts", [])
+    last_tool = max((i for i, part in enumerate(parts) if part.get("type") == "tool"), default=-1)
+    return any(part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip()
+               for part in parts[last_tool + 1:])
+
+
+class ClaudeResponseMetadata:
+    """Verified answers in a bounded transcript window; never guess missing time."""
+    def __init__(self):
+        self.latest, self.candidate = {}, None
+        self.pending = set()
+        self.responses = {}
+
+    def commit(self):
+        if self.candidate and self.candidate.get("terminal") and not self.pending:
+            merge_response(self.latest, self.candidate)
+            self.responses[self.candidate["lastAssistantResponseId"]] = self.candidate["lastAssistantResponseAt"]
+
+    def consume(self, row):
+        if row.get("isSidechain") or row.get("parent_tool_use_id") or row.get("isMeta"):
+            return
+        kind, parts = row.get("type"), content_of(row)
+        message = row.get("message")
+        message = message if isinstance(message, dict) else {}
+        reason = message.get("stop_reason") or row.get("stop_reason") or row.get("stopReason")
+        failed = (row.get("isApiErrorMessage") or row.get("error") or row.get("is_error") or row.get("interrupted") or
+                  kind in ("error", "interrupt", "interrupted") or
+                  str(row.get("subtype", "")).startswith(("error", "interrupt")) or
+                  reason in ("interrupt", "interrupted", "cancelled", "error"))
+        if failed or kind == "user" and any(isinstance(p.get("text"), str) and
+                p["text"].startswith("[Request interrupted") for p in parts):
+            self.candidate = None
+            return
+        if kind == "user":
+            results = [p for p in parts if p.get("type") == "tool_result"]
+            if results:
+                for part in results:
+                    self.pending.discard(part.get("tool_use_id"))
+            else:
+                self.commit()
+                self.candidate, self.pending = None, set()
+        elif kind == "assistant":
+            mid = message_id(row)
+            if self.candidate and self.candidate["lastAssistantResponseId"] != mid:
+                self.candidate = None
+            calls = [p for p in parts if p.get("type") == "tool_use"]
+            self.pending.update(p.get("id", "unknown") for p in calls)
+            text = any(p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"].strip() for p in parts)
+            at = row.get("timestamp")
+            if text and mid and timestamp_seconds(at) > 0:
+                self.candidate = dict(self.candidate or {}, lastAssistantResponseId=mid,
+                                      lastAssistantResponseAt=at, terminal=reason in ("end_turn", "stop_sequence"))
+            elif self.candidate and reason in ("end_turn", "stop_sequence"):
+                self.candidate["terminal"] = True
+            if calls or reason not in (None, "end_turn", "stop_sequence"):
+                self.candidate = None
+        elif kind == "result" and self.candidate:
+            self.candidate["terminal"] = reason in (None, "end_turn", "stop_sequence") and not self.pending
+
+    def finish(self):
+        self.commit()
+        return self.latest
 
 
 def claude_config_path(value, home):
@@ -2172,7 +2366,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 7
+    METADATA_VERSION = 9
 
     def __init__(self, projects, db=None):
         self.projects = Path(projects)
@@ -2223,23 +2417,30 @@ class ClaudeFiles:
         return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                       reverse=True)
 
-    def metadata(self, path, info, check_recovery=False):
+    def metadata(self, path, info, check_recovery=False, bounded=False):
         key = str(path)
         signature = (info.st_mtime_ns, info.st_size)
         cached = self.cache.get(key)
-        if cached and cached[0] == signature:
+        previous = dict(cached[1]) if cached else {}
+        # A bounded read that has not found a title is incomplete for full reads.
+        if cached and cached[0] == signature and (bounded or not cached[1].get("titlePending")):
             return dict(cached[1])
         if self.db:
+            old = self.db.execute("SELECT value FROM claude_metadata WHERE path=?", (key,)).fetchone()
+            if old:
+                previous = json.loads(old[0])
             row = self.db.execute("SELECT value FROM claude_metadata WHERE path=? AND mtime=? AND size=?",
                                   (key, *signature)).fetchone()
             if row:
                 value = json.loads(row[0])
                 if (value.get("metadataVersion") == self.METADATA_VERSION and
+                        (bounded or not value.get("titlePending")) and
                         "origin" in value and "state" in value):
                     self.cache[key] = (signature, value)
                     return dict(value)
         directory, title, created, model = "", "", None, None
         entrypoint, turn, last_user_at, last_limit = None, ClaudeTurnMetadata(), 0, None
+        response = ClaudeResponseMetadata()
         with path.open("rb") as stream:
             head = stream.read(16384)
             tail = b""
@@ -2252,6 +2453,9 @@ class ClaudeFiles:
                 self.orphaned_tools(path, stream=stream)
         for index, window in enumerate((head, tail)):
             if index and info.st_size > 32768:
+                # Preserve verified older answers, but not unfinished candidates
+                # across a gap in the bounded history window.
+                response.candidate, response.pending = None, set()
                 turn = ClaudeTurnMetadata()  # A gap is not evidence about the last turn.
                 last_limit = None
             for raw in window.splitlines():
@@ -2268,6 +2472,7 @@ class ClaudeFiles:
                         title = next((p.get("text", "").strip()[:120] for p in content_of(row)
                                       if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
+                    response.consume(row)
                     # Reuse the already loaded head/tail. Historical text-only
                     # resets are relative to the event, not each bridge restart.
                     limit = usage_limit(row, at=timestamp_seconds(row.get("timestamp")) or info.st_mtime)
@@ -2284,9 +2489,14 @@ class ClaudeFiles:
                 except (ValueError, UnicodeError, AttributeError, TypeError):
                     pass
         if not (tail or head).endswith(b"\n"):
+            response.candidate = None
             turn.state = "idle"  # An incomplete final record may still be streaming.
             turn.ended = False
+        scanned = ""
         if not title and info.st_size > len(head):
+            # Transcripts are append-only, so a title found once stays valid.
+            title = scanned = previous.get("scannedTitle", "")
+        if not bounded and not title and info.st_size > len(head):
             # A long slash-command preamble can push the first real request out
             # of the head window. Stream only until that request, once per cache
             # version; ordinary lists retain their 32 KiB head/tail budget.
@@ -2301,13 +2511,23 @@ class ClaudeFiles:
                 title = next((part.get("text", "").strip()[:120] for part in content_of(row)
                               if part.get("type") == "text" and real_user_title(part.get("text"))), "")
                 if title:
+                    scanned = title
                     break
         session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code · " + (Path(directory).name or "/"),
                    "directory": directory, "createdAt": created or timestamp(info.st_mtime),
                    "updatedAt": timestamp(info.st_mtime), "status": "idle",
                      "origin": session_origin(entrypoint), "state": turn.state, "turnEnded": turn.ended,
                      "lastUserAt": last_user_at,
-                    "metadataVersion": self.METADATA_VERSION}
+                     "metadataVersion": self.METADATA_VERSION}
+        session["createdAtTrusted"] = bool(timestamp_seconds(created))
+        if scanned:
+            session["scannedTitle"] = scanned
+        elif bounded and not title and info.st_size > len(head):
+            session["titlePending"] = True
+        if previous.get("createdAtTrusted") and timestamp_seconds(previous.get("createdAt")):
+            session.update(createdAt=previous["createdAt"], createdAtTrusted=True)
+        merge_response(session, previous)
+        merge_response(session, response.finish())
         if model:
             session["model"] = model
         if last_limit:
@@ -2318,18 +2538,24 @@ class ClaudeFiles:
                             (key, *signature, directory, encode(session)))
         return session
 
-    def sessions(self, limit=200, before=None, directory=None):
+    def sessions(self, limit=200, before=None, directory=None, response_order=False):
         found = {}
         candidates = [entry for entry in self.entries(directory) if not before or
                       (timestamp(entry[2].st_mtime), Path(entry[1]).stem) < tuple(before)]
         self.more = len(candidates) > limit
-        selected = candidates[:limit]
+        selected = candidates if response_order else candidates[:limit]
+        if response_order:
+            self.more = False
         self.boundary = ([timestamp(selected[-1][2].st_mtime), Path(selected[-1][1]).stem]
                          if selected else None)
         for _, name, info in selected:
             path = Path(name)
             try:
-                session = self.metadata(path, info, check_recovery=True)
+                if response_order:
+                    # The discovery index can be older than an external turn.
+                    # Stat is cheap; unchanged signatures never reopen content.
+                    info = path.stat()
+                session = self.metadata(path, info, check_recovery=not response_order, bounded=response_order)
                 self.paths[path.stem] = path
                 if not session["directory"] or (directory and directory != session["directory"]):
                     continue
@@ -2371,8 +2597,10 @@ class ClaudeFiles:
 
     def messages(self, path, limit, before=None):
         outputs, result, seen = {}, [], set()
+        evidence = []
         waiting = before is not None
         for row in json_rows(path, reverse=True, max_record=MAX_IMAGE_RECORD):
+            evidence.append(row)
             for part in content_of(row):
                 if part.get("type") == "tool_result":
                     outputs[part.get("tool_use_id")] = part
@@ -2395,7 +2623,16 @@ class ClaudeFiles:
                 break
             result.append(message)
             seen.add(mid)
+        metadata = ClaudeResponseMetadata()
+        for row in reversed(evidence):
+            metadata.consume(row)
+        metadata.finish()
         for message in result:
+            if message["role"] == "assistant":
+                message.pop("completedAt", None)
+                message["turnComplete"] = False
+                if message["id"] in metadata.responses and final_visible_text(message):
+                    message.update(completedAt=metadata.responses[message["id"]], turnComplete=True)
             for index, part in enumerate(message["parts"]):
                 if part["type"] != "tool":
                     part["id"] = message["id"] + ":" + str(index)
@@ -2727,6 +2964,10 @@ class AntigravityAdapter:
         self.version, self.logged_in = None, None
         self.profile_at, self.native_at = None, None
         self.auth_at, self.auth_signature = None, None
+        self.auth_lock = threading.Lock()
+        self.profile_lock = threading.Lock()
+        self.profile_state_lock = threading.RLock()
+        self.initialize_revision = 0
         self.native = []
         self.status_at, self.status_rows = None, {}
         self.status_modified = {}
@@ -2742,13 +2983,16 @@ class AntigravityAdapter:
     def record_initialize(self, initialized):
         caps = initialized.get("agentCapabilities", {})
         prompt = caps.get("promptCapabilities", {}) if isinstance(caps, dict) else {}
-        self.prompt_capabilities = {key: prompt[key] for key in ("image", "audio", "embeddedContext")
-                                    if isinstance(prompt, dict) and isinstance(prompt.get(key), bool)}
-        self.capabilities["imageInput"] = self.prompt_capabilities.get("image") is True
-        if self.capabilities["imageInput"]:
-            self.capabilities.pop("imageInputReason", None)
-        else:
-            self.capabilities["imageInputReason"] = "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."
+        with self.profile_state_lock:
+            self.prompt_capabilities = {key: prompt[key] for key in ("image", "audio", "embeddedContext")
+                                        if isinstance(prompt, dict) and isinstance(prompt.get(key), bool)}
+            capabilities = dict(self.capabilities, imageInput=self.prompt_capabilities.get("image") is True)
+            if capabilities["imageInput"]:
+                capabilities.pop("imageInputReason", None)
+            else:
+                capabilities["imageInputReason"] = "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."
+            self.capabilities = capabilities
+            self.initialize_revision += 1
         self.bridge.info_cache = None
 
     @property
@@ -2757,21 +3001,54 @@ class AntigravityAdapter:
 
     def login_status(self):
         signature = self.bridge.credentials.signature("antigravity")
-        if self.auth_at is not None and signature == self.auth_signature and time.monotonic() - self.auth_at < 30:
+        if (self.logged_in is not None and self.auth_at is not None and
+                signature == self.auth_signature and time.monotonic() - self.auth_at < 30):
             return self.logged_in
-        self.auth_at, self.auth_signature = time.monotonic(), signature
-        self.logged_in = None
-        if self.binary:
-            try:
-                value = self.bridge.credentials.status("antigravity", self.binary, self.base_env)
-                self.logged_in = value.get("loggedIn")
-            except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-                pass  # Shared with --auth-action status; never log auth output.
-        return self.logged_in
+        if not self.auth_lock.acquire(blocking=False):
+            return None
+        try:
+            self.logged_in = None
+            if self.binary:
+                try:
+                    value = self.bridge.credentials.status("antigravity", self.binary, self.base_env)
+                    self.logged_in = value.get("loggedIn")
+                except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                    pass  # Shared with --auth-action status; never log auth output.
+            self.auth_at, self.auth_signature = time.monotonic(), signature
+            return self.logged_in
+        finally:
+            self.auth_lock.release()
 
     def profile(self):
         if self.profile_at is not None and time.monotonic() - self.profile_at < 30:
             return
+        if not self.profile_lock.acquire(blocking=False):
+            return
+        try:
+            with self.profile_state_lock:
+                revision = self.initialize_revision
+                candidate = copy.copy(self)
+                candidate.capabilities = dict(self.capabilities)
+                candidate.prompt_capabilities = dict(self.prompt_capabilities)
+                candidate.profile_state_lock = threading.RLock()
+            # ACP initialize records into the candidate too. Readers/live sends
+            # keep the previous verified snapshot throughout version/help/ACP.
+            candidate._profile()
+            with self.profile_state_lock:
+                if revision != self.initialize_revision:
+                    # A newer live initialize must win over this older discovery.
+                    candidate.prompt_capabilities = dict(self.prompt_capabilities)
+                    for key in ("imageInput", "imageInputReason"):
+                        candidate.capabilities.pop(key, None)
+                        if key in self.capabilities:
+                            candidate.capabilities[key] = self.capabilities[key]
+                self.__dict__.update(binary=candidate.binary, version=candidate.version,
+                    acp=candidate.acp, settings=candidate.settings, capabilities=candidate.capabilities,
+                    prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic())
+        finally:
+            self.profile_lock.release()
+
+    def _profile(self):
         self.profile_at = time.monotonic()
         self.capabilities.update(imageInput=False, imageInputReason="Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
         self.prompt_capabilities = {}
@@ -2918,14 +3195,15 @@ class AntigravityAdapter:
         self.profile()
         if check_auth:
             self.login_status()
-        result = {"id": "antigravity", "installed": self.binary is not None,
-                  "capabilities": dict(self.capabilities), "promptCapabilities": dict(self.prompt_capabilities),
-                  "usageLimit": {"supported": False, "reason": "Chưa hỗ trợ: chưa có mẫu quota/limit Antigravity thật."},
-                  "handoffSummary": {"supported": False, "reason": "Chưa xác minh chế độ ACP không công cụ và xoá phiên tạm."}}
-        if self.binary:
-            result["binary"] = self.binary
-        if self.version:
-            result["version"] = self.version
+        with self.profile_state_lock:
+            result = {"id": "antigravity", "installed": self.binary is not None,
+                      "capabilities": dict(self.capabilities), "promptCapabilities": dict(self.prompt_capabilities),
+                      "usageLimit": {"supported": False, "reason": "Chưa hỗ trợ: chưa có mẫu quota/limit Antigravity thật."},
+                      "handoffSummary": {"supported": False, "reason": "Chưa xác minh chế độ ACP không công cụ và xoá phiên tạm."}}
+            if self.binary:
+                result["binary"] = self.binary
+            if self.version:
+                result["version"] = self.version
         if self.logged_in is not None:
             result["loggedIn"] = self.logged_in
         return result
@@ -2946,7 +3224,8 @@ class AntigravityAdapter:
                 # Unknown metadata is not new activity, including after restart.
                 modified = timestamp(0)
             result[sid] = {"id": sid, "backend": "antigravity", "directory": directory,
-                           "title": row.get("title") or "Antigravity", "createdAt": modified,
+                           "title": row.get("title") or "Antigravity", "createdAt": row.get("createdAt") if timestamp_seconds(row.get("createdAt")) else timestamp(0),
+                           "createdAtTrusted": bool(timestamp_seconds(row.get("createdAt"))),
                            "updatedAt": modified,
                            "status": row.get("status") if row.get("status") in ("busy", "active", "error") else "idle",
                            "origin": row.get("origin") if row.get("origin") in ("terminal", "desktop", "background")
@@ -3184,6 +3463,8 @@ class Bridge:
         self.log = make_logger(self.state)
         self.lock = threading.RLock()
         self.closed = threading.Event()
+        self.account_probes = DiscoveryProbes(self.closed, 4)
+        self.backend_probes = DiscoveryProbes(self.closed, 1)
         # HTTP, CLI readers and the reaper share this connection. The same RLock
         # guards execute, cursor consumption, commit and close, including callers
         # outside HTTP. SQLite's timeout also bounds contention with other processes.
@@ -3820,6 +4101,7 @@ class Bridge:
 
     def accounts_changed(self):
         self.info_cache = None
+        self.account_probes.invalidate()
         self.bus.emit("accounts.updated", "", {}, "claude")
 
     def add_account(self, body):
@@ -3941,13 +4223,11 @@ class Bridge:
             return dict(self.account_metadata(self.accounts[aid]), loggedIn=False)
 
     def list_accounts(self, include_hidden=False, refresh=False, check_auth=True):
-        if refresh:
-            self.refresh_snapshot(refresh=True)
-            with self.lock:
-                self.info_cache = None
-        info = self.info(check_auth=check_auth)
-        return [row for backend in info["backends"] if backend["id"] == "claude"
-                for row in backend["accounts"] if include_hidden or not row["hidden"]]
+        # Account auth/metadata does not require process, native-child or
+        # Antigravity discovery. Session counts remain explicitly unknown until
+        # the independent session snapshot has actually been verified.
+        rows = self.claude_account_info(check_auth, refresh, time.monotonic() + 1)
+        return [row for row in rows if include_hidden or not row["hidden"]]
 
     def update_terminal_ids(self):
         # Compatibility for embedders: process discovery belongs to refresh_snapshot.
@@ -4560,24 +4840,78 @@ class Bridge:
         if self.closed.is_set():
             raise ApiError(503, "bridge_closed", "Bridge đang đóng; hãy kết nối lại.")
 
-    def info(self, check_auth=True):
+    def claude_account_info(self, check_auth, refresh=False, deadline=0):
         with self.lock:
-            for aid in self.accounts:
-                self.account_limit(aid)
+            self.check_open()
+            accounts, binary = list(self.accounts), self.binary
+        signatures = {}
+        for aid in accounts:
+            credentials = self.account_credentials(aid)
+            signature = (binary, credentials.signature("claude"))
+            signatures[aid] = signature
+            if check_auth and binary:
+                self.account_probes.start(aid, signature, lambda aid=aid, credentials=credentials:
+                    credentials.status("claude", binary, self.account_environment(aid)), refresh)
+        statuses = {}
+        for aid, signature in signatures.items():
+            value = self.account_probes.read(aid, signature, deadline if check_auth else 0, consume=check_auth)
+            if signature != (binary, self.account_credentials(aid).signature("claude")):
+                value = None
+            if value is None:
+                value = {"loggedIn": None, "authState": "unknown",
+                         "authReason": "checking" if check_auth and binary else "not_checked"}
+            elif value.pop("probeError", False):
+                value = {"loggedIn": None, "authState": "unknown", "authReason": "probe_failed"}
+            elif type(value.get("loggedIn")) is bool:
+                value = dict(value, authState="logged_in" if value["loggedIn"] else "logged_out")
+            else:
+                value = dict(value, loggedIn=None, authState="unknown", authReason="unverified")
+            statuses[aid] = value
+        with self.lock:
+            self.check_open()
             counts = self.account_session_counts()
+            return [dict(self.account_metadata(account, counts), **statuses.get(aid,
+                         {"loggedIn": None, "authState": "unknown", "authReason": "not_checked"}))
+                    for aid, account in self.accounts.items()]
+
+    def claude_profile(self):
+        binary = self.binary or (find_claude() if not self.claude_disabled else None)
+        result = {"binary": binary} if binary else {}
+        if binary:
+            version = subprocess.run([binary, "--version"], env=self.credentials.environment("claude"),
+                                     capture_output=True, text=True, timeout=8)
+            match = re.search(r"\d+\.\d+\.\d+", version.stdout)
+            if match:
+                result["version"] = match.group()
+        return result
+
+    def info(self, check_auth=True):
+        deadline = time.monotonic() + 1 if check_auth else 0
+        with self.lock:
+            self.check_open()
+            refresh = self.info_cache is None
+        profile_signature = self.credentials.signature("claude")
+        self.account_probes.start("profile", profile_signature, self.claude_profile)
+        agy_signature = self.credentials.signature("antigravity")
+        self.backend_probes.start("profile", None, lambda: self.agy.info(check_auth=False),
+                                  refresh=self.agy.profile_at is None, force=self.agy.profile_at is None)
+        if check_auth:
+            self.backend_probes.start("auth", agy_signature,
+                lambda: {"loggedIn": self.agy.login_status()}, refresh=True, force=self.agy.auth_at is None)
+        accounts = self.claude_account_info(check_auth, refresh, deadline)
+        discovery = self.account_probes.read("profile", profile_signature, deadline)
+        agy_discovery = self.backend_probes.read("profile", None, deadline)
+        profile, agy_profile = discovery or {}, agy_discovery or {}
+        discovery_pending = discovery is None or self.account_probes.pending("profile", profile_signature)
+        agy_pending = agy_discovery is None or self.backend_probes.pending("profile", None)
+        agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
+        with self.lock:
+            self.check_open()
+            self.binary = profile.get("binary", self.binary)
             diagnostics = {"claudeProcStartMismatches": sum(
                 signals.proc_start_mismatches for signals in self.claude_signals.values())}
-            signature = (tuple(self.credentials.signature(backend) for backend in ("claude", "antigravity")),
-                         tuple(self.account_credentials(aid).signature("claude") for aid in self.accounts))
-            if (self.info_cache is not None and time.monotonic() - self.info_at < 30
-                    and signature == self.auth_signature):
-                cached = dict(self.info_cache, diagnostics=diagnostics, scannedAt=self.scanned_at)
-                cached["backends"] = [dict(backend, accounts=[self.account_metadata(row, counts) for row in backend["accounts"]])
-                                      if backend["id"] == "claude" else backend for backend in cached["backends"]]
-                return cached
-            if not self.claude_disabled:
-                self.binary = self.binary or find_claude()
             backend = {"id": "claude", "installed": self.binary is not None,
+                       "discoveryPending": discovery_pending,
                        "capabilities": {"sessions": True, "prompt": True, "interrupt": True, "models": True,
                                         "stream": True, "resume": True, "permissions": True,
                                         "history": True, "permissionMode": "interactive",
@@ -4586,32 +4920,26 @@ class Bridge:
                 backend["capabilities"]["imageInputReason"] = "Claude Code chưa được xác nhận đọc ảnh trên server này."
             if self.binary:
                 backend["binary"] = self.binary
-                try:
-                    version = subprocess.run([self.binary, "--version"], env=self.credentials.environment("claude"),
-                                             capture_output=True, text=True, timeout=8)
-                    match = re.search(r"\d+\.\d+\.\d+", version.stdout)
-                    if match:
-                        backend["version"] = match.group()
-                except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-                    pass  # Unknown is distinct from logged out; never log auth output.
-            accounts = [self.account_metadata(account, counts) for account in self.accounts.values()]
-            def probe(account):
-                if self.binary and check_auth:
-                    try:
-                        credentials = self.account_credentials(account["id"])
-                        account.update(credentials.status("claude", self.binary,
-                                                          self.account_environment(account["id"])))
-                    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-                        account["loggedIn"] = None
-                return account
-            if check_auth:
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    accounts = list(pool.map(probe, accounts))
+            if profile.get("version"):
+                backend["version"] = profile["version"]
             backend["accounts"] = accounts
             default = next(account for account in accounts if account["id"] == self.selected_account)
             if isinstance(default.get("loggedIn"), bool):
                 backend["loggedIn"] = default["loggedIn"]
-            result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, self.agy.info(check_auth=check_auth)],
+            agy = dict(agy_profile) if "id" in agy_profile else {
+                "id": "antigravity", "installed": self.agy.binary is not None,
+                "capabilities": dict(self.agy.capabilities)}
+            agy.pop("loggedIn", None)
+            with self.agy.profile_state_lock:
+                agy["capabilities"] = dict(self.agy.capabilities)
+                agy["promptCapabilities"] = dict(self.agy.prompt_capabilities)
+            agy["discoveryPending"] = agy_pending
+            if type(agy_auth.get("loggedIn")) is bool:
+                agy["loggedIn"] = agy_auth["loggedIn"]
+            else:
+                agy.update(authState="unknown", authReason="probe_failed" if agy_auth.get("probeError") else
+                           "unverified" if "loggedIn" in agy_auth else "checking" if check_auth else "not_checked")
+            result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
@@ -4622,9 +4950,9 @@ class Bridge:
                 # SSH login flows perform their own background check. Health
                 # must not depend on a cold auth probe taking twenty seconds.
                 return result
+            if self.info_cache is None:
+                self.info_at = time.monotonic()
             self.info_cache = result
-            self.info_at = time.monotonic()
-            self.auth_signature = signature
             return self.info_cache
 
     def sessions(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
@@ -4957,11 +5285,26 @@ class Bridge:
                  "sandboxes": sorted(path for path in paths if path != root)}
                 for root, paths in sorted(roots.items())]
 
-    def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False):
+    def resolve_title(self, session):
+        if not session.pop("titlePending", False):
+            return
+        native = session.get("nativeId", session["id"].split(":")[-1])
+        files = self.file_accounts.get(session.get("account", self.default_account))
+        path = files and files.paths.get(native)
+        if path:
+            try:
+                session["title"] = files.metadata(path, path.stat())["title"]
+            except OSError:
+                pass
+
+    def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False, order=None):
         if backend not in (None, "claude", "antigravity", "opencode"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
         if not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–1000.")
+        if order not in (None, "assistant_response"):
+            raise ApiError(400, "invalid_order", "Thứ tự danh sách không được hỗ trợ.")
+        response_order = order == "assistant_response"
         cursors = {}
         if before:
             try:
@@ -4994,7 +5337,8 @@ class Bridge:
                         continue
                     cursor = cursors.get(aid)
                     native_cursor = [cursor[0], cursor[1].split(":")[-1]] if cursor else None
-                    for value, _ in files.sessions(limit, native_cursor, directory).values():
+                    for value, _ in files.sessions(limit, None if response_order else native_cursor, directory,
+                                                   response_order=response_order).values():
                         if value["id"] in self.terminal_ids:
                             value["status"] = "active"
                         value = self.scoped_session(value, aid)
@@ -5040,11 +5384,13 @@ class Bridge:
                         continue
                 # Claude's mtime wins once a native transcript exists.
                 if sid in sessions:
+                    merge_response(stored, sessions[sid])
                     if stored["updatedAt"] < sessions[sid]["updatedAt"] or "state" not in stored:
                         stored["state"] = sessions[sid].get("state", "idle")
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
                     if stored["title"] in ("Claude Code", "Antigravity") or not real_user_title(stored["title"]):
                         stored["title"] = sessions[sid]["title"]
+                        stored["titlePending"] = sessions[sid].get("titlePending", False)
                     stored["status"] = sessions[sid]["status"]
                 if stored["backend"] == "claude" and sid not in self.runtimes:
                     # A recent bridge transcript is not evidence of a live CLI.
@@ -5058,10 +5404,50 @@ class Bridge:
                                                 for sid, value in sessions.items())
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids, parents=parents)
-                self.refresh_recovery(value)
+                if not response_order:
+                    self.refresh_recovery(value)
             result = []
             for sid, value in sessions.items():
                 self.apply_flags(value)
+            if response_order:
+                boundary = cursors.get("response-v1")
+                boundary_key = (-timestamp_seconds(boundary[0]), boundary[1]) if boundary else None
+                rows = sorted((value for value in sessions.values()
+                               if (not directory or value["directory"] == directory) and
+                               (archived is None or value["archived"] == archived) and
+                               (boundary_key is None or response_sort_key(value) > boundary_key)), key=response_sort_key)
+                # The first page also carries every live session, however old its
+                # last answer; the cursor remembers them so later pages skip them.
+                sent = {key[5:] for key in cursors if key.startswith("live:")}
+                rows = [value for value in rows if value["id"] not in sent]
+                page = rows[:limit]
+                if not before:
+                    extra = [value for value in rows[limit:]
+                             if value.get("status") in ("busy", "active") or
+                             value.get("state") in ("running", "waiting") or
+                             value.get("liveOnTerminal") or value.get("liveKind") or
+                             value.get("waitingFor") or value["id"] in waiting_ids]
+                    sent = {value["id"] for value in extra}
+                else:
+                    extra = []
+                last = page[-1] if page else None
+                more = any(value["id"] not in sent for value in rows[limit:])
+                page = page + extra
+                # Titles beyond the head window are read only for returned rows.
+                for value in page:
+                    self.resolve_title(value)
+                self.db.commit()
+                # Recovery retains its existing exact semantics, only for rows
+                # actually returned. Metadata discovery never scans transcripts in full.
+                for value in page:
+                    self.refresh_recovery(value)
+                cursor = None
+                if more and last:
+                    key = response_sort_key(last)
+                    position = {"live:" + sid: [sid, ""] for sid in sent}
+                    position["response-v1"] = [timestamp(-key[0]), key[1]]
+                    cursor = base64.urlsafe_b64encode(encode(position).encode()).decode()
+                return page, cursor
             for aid in list(self.accounts) + ["antigravity"]:
                 rows = sorted((row for row in sessions.values()
                                if row.get("account", "antigravity") == aid
@@ -5113,6 +5499,7 @@ class Bridge:
                     value.pop("error", None)  # A flushed bridge success beats an older native limit.
                 session = dict(value, **session) if session else value
                 session["lastUserAt"] = last_user_at
+                merge_response(session, value)
                 session["updatedAt"] = latest_timestamp(session["updatedAt"], value["updatedAt"])
                 if not real_user_title(session["title"]):
                     session["title"] = value["title"]
@@ -5573,6 +5960,7 @@ class Bridge:
         session = {"id": ("agy:bridge:" if backend == "antigravity" else "") + str(uuid.uuid4()),
                    "backend": backend, "directory": directory,
                    "title": body.get("title", "Claude Code" if backend == "claude" else "Antigravity"), "createdAt": now(),
+                   "createdAtTrusted": True,
                    "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle"}
         if "model" in body:
             session["model"] = body["model"]
@@ -5630,7 +6018,7 @@ class Bridge:
             session = {"id": ("agy:bridge:" if target["backend"] == "antigravity" else "") + native,
                        "backend": target["backend"], "directory": directory,
                        "title": "Claude Code" if target["backend"] == "claude" else "Antigravity",
-                       "createdAt": now(), "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle",
+                       "createdAt": now(), "createdAtTrusted": True, "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle",
                        "handoffFrom": source["id"], "handoffPacketId": pid, "permissions": packet["permissions"],
                        "handoffAnchors": {key: packet[key] for key in ("goal", "currentRequest", "userTurns", "constraints")}}
             if target["backend"] == "claude":
@@ -5649,6 +6037,14 @@ class Bridge:
             self.check_open()
             self.db.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?)", (sid, message["id"], encode(message)))
             self.record_activity(sid)
+            if (message.get("role") == "assistant" and message.get("turnComplete") is True and
+                    not message.get("interrupted") and timestamp_seconds(message.get("completedAt")) > 0 and
+                    final_visible_text(message)):
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                if row:
+                    value = json.loads(row[0])
+                    merge_response(value, {"lastAssistantResponseId": message["id"], "lastAssistantResponseAt": message["completedAt"]})
+                    self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
 
     def messages(self, sid, limit, before):
@@ -6104,6 +6500,8 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
+        self.account_probes.close()
+        self.backend_probes.close()
         self.mcp.shutdown()
         self.mcp.server_close()
         self.mcp_thread.join(timeout=3)
@@ -6214,11 +6612,21 @@ class ClaudeProcess:
             self.emit("message.created", dict(self.current, parts=[]))
         return self.current
 
-    def complete_message(self, message, interrupted=False):
+    def complete_message(self, message, interrupted=False, turn_complete=False):
+        message.setdefault("completedAt", now())
+        message.update(interrupted=interrupted, turnComplete=turn_complete and not interrupted)
+        if turn_complete:
+            message["finish"] = "end_turn"
         self.bridge.store_message(self.sid, message)
         if message["id"] not in self.completed:
             self.completed.add(message["id"])
-            self.emit("message.completed", {"messageId": message["id"], "interrupted": interrupted})
+            # Absolute content precedes final evidence, including reconnects
+            # which observed only a suffix delta.
+            for part in message["parts"]:
+                self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
+            self.emit("message.completed", {"messageId": message["id"], "interrupted": interrupted,
+                      "completedAt": message["completedAt"], "turnComplete": message["turnComplete"],
+                      "finish": message.get("finish")})
 
     def consume(self, row):
         kind = row.get("type")
@@ -6349,7 +6757,8 @@ class ClaudeProcess:
                     part["resultKnown"] = False
                     self.emit("part.updated", {"messageId": message["id"], "part": dict(part)})
                     self.bridge.store_message(self.sid, message)
-            self.complete_message(self.current, interrupted)
+            self.complete_message(self.current, interrupted, turn_complete=not interrupted and not unfinished and
+                                  final_visible_text(self.current))
         self.status, self.last_used = "idle", time.monotonic()
         state = "stopped" if interrupted or unfinished else "finished" if self.current and any(
             part.get("type") == "text" and part.get("text") for part in self.current["parts"]) else "idle"
@@ -6375,6 +6784,7 @@ class ClaudeProcess:
                     self.bridge.db.commit()
                 self.pending_user = None
             self.bridge.info_cache = None
+            self.bridge.account_probes.invalidate()
             self.bridge.agy.auth_at = None
         self.finish(interrupted=True)
         self.status = "error"
@@ -6946,7 +7356,7 @@ class Handler(BaseHTTPRequestHandler):
                     result, cursor = bridge.session_page(query.get("backend", [None])[0], limit,
                         query.get("before", [None])[0], query.get("directory", [None])[0],
                         query.get("account", [None])[0], archived=query.get("archived") == ["1"],
-                        refresh=query.get("refresh") == ["1"])
+                        refresh=query.get("refresh") == ["1"], order=query.get("order", [None])[0])
                     headers = {"X-RC-Scanned-At": bridge.scanned_at}
                     if cursor:
                         headers["X-RC-Next-Cursor"] = cursor

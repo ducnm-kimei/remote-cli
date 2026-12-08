@@ -24,6 +24,7 @@ import 'notification_action_dispatcher.dart';
 import 'notification_banner.dart';
 import 'notification_intent.dart';
 import 'notification_policy.dart';
+import 'notification_permission.dart';
 import 'notification_deduplicator.dart';
 import 'pending_action_queue.dart';
 import 'progress_notifications.dart';
@@ -59,10 +60,12 @@ class NotificationCoordinator {
   bool _started = false;
   bool _disposed = false;
   bool _foreground = true;
+  bool _keeperPermissionPending = false;
   bool get foreground => _foreground;
   set foreground(bool value) {
     _foreground = value;
     ref.read(automationForegroundProvider.notifier).set(value);
+    ref.read(notificationPermissionProvider.notifier).setForeground(value);
   }
 
   NotificationGateway get _gateway => ref.read(notificationGatewayProvider);
@@ -199,29 +202,39 @@ class NotificationCoordinator {
   }
 
   Future<void> _onServerReady({bool requestKeeperPermission = false}) async {
+    await _requestNotificationPermission();
     try {
-      if (_subscriptions.isNotEmpty &&
-          !_settings.notificationPermissionRequested &&
-          foreground) {
-        // Persist first so simultaneous ready servers cannot prompt twice.
-        _settings = _settings.copyWith(notificationPermissionRequested: true);
-        await ref
-            .read(settingsControllerProvider.notifier)
-            .markNotificationPermissionRequested();
-        if (_disposed) return;
-        if (!await _gateway.requestPermission()) {
-          _notice(
-            'Thông báo chưa được cấp quyền. Bạn có thể bật trong Cài đặt của điện thoại.',
-          );
-        }
-      }
       await _dispatcher?.drain();
       if (!_disposed) {
-        await _updateKeeper(requestPermission: requestKeeperPermission);
+        await _updateKeeper(
+          requestPermission: requestKeeperPermission,
+          notificationChecked: true,
+        );
       }
     } catch (_) {
       if (!_disposed) {
         _notice('Không xử lý được hành động đang chờ. Hãy kết nối lại server.');
+      }
+    }
+  }
+
+  Future<void> _requestNotificationPermission() async {
+    if (_disposed) return;
+    try {
+      final actual = await ref
+          .read(notificationPermissionProvider.notifier)
+          .requestAutomatically(
+            canRequest: () =>
+                !_disposed && foreground && _readyServers.isNotEmpty,
+          );
+      if (actual == NotificationPermissionState.denied) {
+        _notice(
+          'Thông báo chưa được cấp quyền. Bạn có thể bật trong Cài đặt của điện thoại.',
+        );
+      }
+    } catch (_) {
+      if (!_disposed) {
+        _notice('Không xin được quyền thông báo. Hãy thử lại trong Cài đặt.');
       }
     }
   }
@@ -529,20 +542,46 @@ class NotificationCoordinator {
     }
     if (_started && !_disposed && value) {
       unawaited(_onServerReady());
-      unawaited(_updateKeeper());
       unawaited(_restoreActions());
     }
   }
 
-  Future<void> _updateKeeper({bool requestPermission = false}) async {
+  Future<void> _updateKeeper({
+    bool requestPermission = false,
+    bool notificationChecked = false,
+  }) async {
     if (_disposed) return;
-    await ref
-        .read(backgroundKeeperProvider)
-        .update(
-          enabled: _settings.keepBackgroundConnection,
-          readyServers: _subscriptions.length,
-          requestPermission: requestPermission && foreground,
-        );
+    if (requestPermission) _keeperPermissionPending = true;
+    // Settings can enable the keeper while a server is becoming ready. Always
+    // finish notification authorization before starting a location prompt.
+    if (_keeperPermissionPending && !notificationChecked) {
+      await _requestNotificationPermission();
+    }
+    if (_disposed) return;
+    await ref.read(notificationPermissionProvider.notifier).serialize(() async {
+      if (_disposed) return;
+      final notificationPermission = ref
+          .read(notificationPermissionProvider)
+          .asData
+          ?.value;
+      final notificationSettled =
+          notificationPermission == NotificationPermissionState.granted ||
+          notificationPermission == NotificationPermissionState.denied;
+      final request =
+          _keeperPermissionPending &&
+          foreground &&
+          _readyServers.isNotEmpty &&
+          notificationSettled &&
+          _settings.keepBackgroundConnection;
+      if (request) _keeperPermissionPending = false;
+      await ref
+          .read(backgroundKeeperProvider)
+          .update(
+            enabled: _settings.keepBackgroundConnection,
+            readyServers: _subscriptions.length,
+            requestPermission: request,
+          );
+    });
   }
 
   void _notice(String title, {NotificationPayload? target}) {

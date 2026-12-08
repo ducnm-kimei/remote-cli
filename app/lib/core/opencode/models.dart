@@ -18,6 +18,61 @@ DateTime? jsonTime(Object? value) {
   return DateTime.fromMillisecondsSinceEpoch(value.toInt(), isUtc: true);
 }
 
+DateTime? responseTime(Object? value) {
+  final at = value is String ? DateTime.tryParse(value) : jsonTime(value);
+  return at != null && at.millisecondsSinceEpoch > 0 ? at.toUtc() : null;
+}
+
+/// An original, verified final response. Receipt/activity clocks never enter it.
+class AssistantResponse {
+  const AssistantResponse({
+    required this.id,
+    required this.at,
+    this.previousIds = const [],
+  });
+  final String id;
+  final DateTime at;
+  final List<String> previousIds;
+
+  static AssistantResponse? fromJson(Map<String, dynamic> json) {
+    final id = jsonString(json['lastAssistantResponseId']);
+    final at = responseTime(json['lastAssistantResponseAt']);
+    return id == null || at == null
+        ? null
+        : AssistantResponse(
+            id: id,
+            at: at,
+            previousIds: json['assistantResponseIds'] is List
+                ? List.unmodifiable(
+                    (json['assistantResponseIds'] as List)
+                        .whereType<String>()
+                        .take(64),
+                  )
+                : const [],
+          );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'lastAssistantResponseId': id,
+    'lastAssistantResponseAt': at.toIso8601String(),
+    if (previousIds.isNotEmpty) 'assistantResponseIds': previousIds,
+  };
+
+  AssistantResponse advance(AssistantResponse? incoming) =>
+      incoming != null &&
+          incoming.id != id &&
+          !previousIds.contains(incoming.id) &&
+          incoming.at.isAfter(at)
+      ? AssistantResponse(
+          id: incoming.id,
+          at: incoming.at,
+          previousIds: List.unmodifiable(
+            {id, ...previousIds, ...incoming.previousIds}.take(64),
+          ),
+        )
+      : this;
+}
+
 class OpencodeProject {
   OpencodeProject({
     required this.id,
@@ -69,6 +124,8 @@ class OpencodeSession {
     this.parentId,
     this.title = 'Lane chưa có tiêu đề',
     this.updatedAt,
+    this.createdAt,
+    this.lastAssistantResponse,
     this.archivedAt,
     this.backend = AgentBackendId.opencode,
     this.projectRoot,
@@ -80,6 +137,8 @@ class OpencodeSession {
   final String? parentId;
   final String title;
   final DateTime? updatedAt;
+  final DateTime? createdAt;
+  final AssistantResponse? lastAssistantResponse;
   final DateTime? archivedAt;
   final AgentBackendId backend;
   final String? projectRoot;
@@ -99,6 +158,8 @@ class OpencodeSession {
       backend: AgentBackendId.parse(json['backend']) ?? AgentBackendId.opencode,
       title: jsonString(json['title']) ?? 'Lane chưa có tiêu đề',
       updatedAt: jsonTime(time['updated']) ?? jsonTime(time['created']),
+      createdAt: responseTime(time['created']),
+      lastAssistantResponse: AssistantResponse.fromJson(json),
       archivedAt: time['archived'] is num && (time['archived'] as num) > 0
           ? jsonTime(time['archived'])
           : null,
@@ -113,8 +174,10 @@ class OpencodeSession {
     'title': title,
     if (backend != AgentBackendId.opencode) 'backend': backend.name,
     if (parentId != null) 'parentID': parentId,
-    if (updatedAt != null || archivedAt != null)
+    ...?lastAssistantResponse?.toJson(),
+    if (updatedAt != null || createdAt != null || archivedAt != null)
       'time': {
+        if (createdAt != null) 'created': createdAt!.millisecondsSinceEpoch,
         if (updatedAt != null) 'updated': updatedAt!.millisecondsSinceEpoch,
         if (archivedAt != null) 'archived': archivedAt!.millisecondsSinceEpoch,
       },

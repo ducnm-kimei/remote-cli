@@ -7,9 +7,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/opencode/onboarding_models.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/onboarding/model_provider_screen.dart';
 import 'package:remote_cli/features/onboarding/temporary_prompt.dart';
+import 'package:remote_cli/features/servers/provider_apply_notice.dart';
 
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_onboarding.dart';
@@ -46,6 +48,148 @@ Future<void> pumpOnboarding(
 }
 
 void main() {
+  for (final state in ['busy', 'unknown', 'permission', 'question']) {
+    testWidgets('API key saves without disposal or test prompts while $state', (
+      tester,
+    ) async {
+      final client = FakeOnboardingClient();
+      switch (state) {
+        case 'busy':
+          client.otherStatuses['attached'] = const OpencodeSessionStatus(
+            type: 'busy',
+          );
+        case 'unknown':
+          client.failActivityCheck = true;
+        case 'permission':
+          client.permissions.add(
+            const PendingRequest(id: 'permission', sessionId: 'attached'),
+          );
+        case 'question':
+          client.questions.add(
+            const PendingRequest(id: 'question', sessionId: 'attached'),
+          );
+      }
+      await pumpOnboarding(
+        tester,
+        client,
+        const ModelProviderScreen(serverId: 's'),
+      );
+      await tester.ensureVisible(find.text('Nhập API key'));
+      await tester.tap(find.text('Nhập API key'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('provider-catalog-search')),
+        'OpenAI',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OpenAI').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('provider-api-key-input')),
+        'fixture-api-key',
+      );
+      await tester.pump();
+      await tester.tap(find.text('Lưu & kiểm tra'));
+      await tester.pumpAndSettle();
+      expect(client.savedKeys, {'openai': 'fixture-api-key'});
+      expect(client.disposeCalls, 0);
+      expect(client.prompts, isEmpty);
+      final pending = ProviderScope.containerOf(
+        tester.element(find.byType(ModelProviderScreen)),
+      ).read(pendingProviderApplicationsProvider)['s'];
+      expect(pending, isNotNull);
+      expect(pending!.message, contains('Đã lưu. Sẽ có hiệu lực'));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets(
+    'disconnect saves auth removal without disposing a busy session',
+    (tester) async {
+      final client = FakeOnboardingClient()
+        ..connected.add('openai')
+        ..otherStatuses['attached'] = const OpencodeSessionStatus(type: 'busy');
+      await pumpOnboarding(
+        tester,
+        client,
+        const ModelProviderScreen(serverId: 's'),
+      );
+      await tester.scrollUntilVisible(
+        find.text('OpenAI'),
+        250,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView).first,
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OpenAI'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Đăng xuất'));
+      await tester.pumpAndSettle();
+      expect(client.deletedAuth, ['openai']);
+      expect(client.disposeCalls, 0);
+      final pending = ProviderScope.containerOf(
+        tester.element(find.byType(ModelProviderScreen)),
+      ).read(pendingProviderApplicationsProvider)['s'];
+      expect(pending!.changes.single.shouldExist, isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final automatic in [false, true]) {
+    testWidgets(
+      'OAuth ${automatic ? 'auto' : 'code'} completion defers provider reload while another session runs',
+      (tester) async {
+        final client = FakeOnboardingClient()
+          ..otherStatuses['attached'] = const OpencodeSessionStatus(
+            type: 'busy',
+          )
+          ..authorization = OAuthAuthorization(
+            url: '',
+            method: automatic ? 'auto' : 'code',
+            instructions: 'Fixture instructions',
+          );
+        var done = false;
+        await pumpOnboarding(
+          tester,
+          client,
+          OAuthSetupScreen(
+            serverId: 's',
+            providerId: 'openai',
+            providerName: 'ChatGPT',
+            methods: (await client.providerAuthMethods())['openai']!,
+            onDone: () async => done = true,
+          ),
+        );
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(OAuthSetupScreen)),
+        );
+        await tester.tap(find.text('ChatGPT (headless)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Tiếp tục'));
+        await tester.pumpAndSettle();
+        if (!automatic) {
+          await tester.enterText(
+            find.byKey(const ValueKey('oauth-code-input')),
+            'fixture-code',
+          );
+          await tester.tap(find.text('Xác nhận mã'));
+          await tester.pumpAndSettle();
+        }
+        expect(done, isTrue);
+        expect(client.disposeCalls, 0);
+        expect(
+          container.read(pendingProviderApplicationsProvider)['s']!.message,
+          contains('1 session'),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets(
     'free banner offers setup and unavailable default can be replaced',
     (tester) async {

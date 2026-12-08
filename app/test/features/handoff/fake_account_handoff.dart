@@ -43,6 +43,8 @@ class AccountHandoffWire extends RcBridgeClient {
   RcBridgeException? archiveError;
   bool acceptLostPrompt = false, loseCreateResponse = false;
   bool nativeLoggedIn = true, antigravityLoggedIn = true;
+  final failedPaths = <String>{};
+  final gates = <String, Completer<void>>{};
   int creates = 0, promptPosts = 0, archivePosts = 0, resumePosts = 0;
   Completer<void>? packetGate;
   Future<void> Function(String)? onPrompt;
@@ -102,6 +104,10 @@ class AccountHandoffWire extends RcBridgeClient {
   }) async {
     calls.add('$method $path');
     if (body != null) bodies.putIfAbsent(path, () => []).add(body);
+    await gates[path]?.future;
+    if (failedPaths.contains(path)) {
+      throw const RcBridgeException('offline', 'Fixture offline', status: 503);
+    }
     if (path == '/info') {
       return {
         'version': '1',
@@ -125,7 +131,14 @@ class AccountHandoffWire extends RcBridgeClient {
         ],
       };
     }
-    if (path == '/accounts') return accountsFixture;
+    if (path == '/accounts') {
+      return accountsFixture
+          .where(
+            (account) =>
+                query['includeHidden'] == '1' || account['hidden'] != true,
+          )
+          .toList();
+    }
     if (path == '/permissions') return permissionsFixture;
     if (path == '/session-links') return {'degraded': false, 'edges': edges};
     if (path == '/sessions' && method == 'GET') {
@@ -381,11 +394,17 @@ class AccountHandoffNativeClient extends OpencodeClient {
   }
 
   @override
-  Future<ChatOptions> chatOptions({required String directory}) async =>
-      const ChatOptions(
-        models: [accountHandoffModel],
-        defaultModel: accountHandoffModel,
-      );
+  Future<ChatOptions> chatOptions({required String directory}) async {
+    wire.calls.add('native-options');
+    if (wire.failedPaths.contains('native-options')) {
+      throw StateError('Fixture offline');
+    }
+    return const ChatOptions(
+      models: [accountHandoffModel],
+      defaultModel: accountHandoffModel,
+    );
+  }
+
   @override
   Future<ProviderCatalog> providerCatalog() async => ProviderCatalog.fromJson({
     'connected': wire.nativeLoggedIn ? ['paid'] : [],

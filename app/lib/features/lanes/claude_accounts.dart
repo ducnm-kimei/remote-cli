@@ -160,7 +160,32 @@ final claudeAccountApiProvider = FutureProvider.family<RcBridgeClient?, String>(
 
 final claudeAccountInfoProvider =
     FutureProvider.family<List<BridgeAccount>, String>((ref, serverId) async {
-      final client = await ref.watch(claudeAccountApiProvider(serverId).future);
+      final api = claudeAccountApiProvider(serverId);
+      // The picker and Connect both retry by invalidating this provider. Repair
+      // a failed dependency too, while keeping a successful shared tunnel alive.
+      if (ref.read(api).hasError) {
+        final transport = bridgeTransportProvider(serverId);
+        if (ref.read(transport).hasError) {
+          ref.invalidate(transport);
+        }
+        ref.invalidate(api);
+      }
+      RcBridgeClient? client;
+      try {
+        client = await ref.watch(api.future);
+      } catch (error) {
+        throw BridgeAccountLoadException(
+          'bridge',
+          code: error is RcBridgeException ? error.code : null,
+        );
+      }
       if (client == null) return const [];
-      return client.accounts(includeHidden: true, refresh: true);
+      try {
+        return await client.accounts(includeHidden: true, refresh: true);
+      } catch (error) {
+        throw BridgeAccountLoadException(
+          'accounts',
+          code: error is RcBridgeException ? error.code : null,
+        );
+      }
     }, retry: (count, error) => null);

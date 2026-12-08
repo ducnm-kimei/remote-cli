@@ -67,8 +67,10 @@ class BridgeBackendInfo {
   BridgeBackendInfo.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
       installed = json['installed'] as bool,
+      discoveryPending = json['discoveryPending'] == true,
       version = json['version'] as String?,
       loggedIn = json['loggedIn'] as bool?,
+      authReason = json['authReason'] as String?,
       binary = json['binary'] as String?,
       accounts = json['accounts'] == null
           ? const []
@@ -79,8 +81,10 @@ class BridgeBackendInfo {
 
   final String id;
   final bool installed;
+  final bool discoveryPending;
   final String? version;
   final bool? loggedIn;
+  final String? authReason;
   final String? binary;
   final List<BridgeAccount> accounts;
   // Absence preserves the app's legacy Claude defaults; an empty map disables all.
@@ -93,6 +97,7 @@ class BridgeAccount {
       label = json['label'] as String,
       configDir = json['configDir'] as String,
       loggedIn = json['loggedIn'] as bool?,
+      authReason = json['authReason'] as String?,
       email = json['email'] as String?,
       plan = json['plan'] as String?,
       createdBy = json['createdBy'] as String? ?? 'auto',
@@ -112,6 +117,14 @@ class BridgeAccount {
   final String label;
   final String configDir;
   final bool? loggedIn;
+  final String? authReason;
+  bool get authChecking => loggedIn == null && authReason == 'checking';
+  String get authStatusMessage => switch (authReason) {
+    'checking' =>
+      'Chưa xác minh đăng nhập: CLI đang phản hồi chậm. Hãy kiểm tra lại.',
+    'probe_failed' => 'Không xác minh được đăng nhập từ CLI. Hãy kiểm tra lại.',
+    _ => 'Chưa xác minh trạng thái đăng nhập. Hãy kiểm tra lại.',
+  };
   final String? email;
   final String? plan;
   final String createdBy;
@@ -143,6 +156,24 @@ class BridgeAccountLimit {
   final DateTime? resetsAt;
 }
 
+class BridgeAccountLoadException implements Exception {
+  const BridgeAccountLoadException(this.stage, {this.code});
+  final String stage;
+  final String? code;
+
+  String get message => switch (stage) {
+    'bridge' =>
+      'Chưa chuẩn bị được kết nối bridge để tải tài khoản Claude. Hãy thử lại.',
+    _ =>
+      code == 'unauthorized'
+          ? 'Bridge từ chối xác thực khi tải tài khoản Claude. Hãy thử lại kết nối bridge.'
+          : 'Không tải được tài khoản Claude từ bridge. Hãy thử lại.',
+  };
+
+  @override
+  String toString() => message;
+}
+
 class BridgeInfo {
   BridgeInfo.fromJson(Map<String, dynamic> json)
     : version = json['version'] as String,
@@ -166,6 +197,18 @@ class BridgeSession {
       directory = json['directory'] as String,
       createdAt = DateTime.parse(json['createdAt'] as String),
       updatedAt = DateTime.parse(json['updatedAt'] as String),
+      createdAtTrusted = json['createdAtTrusted'] == true,
+      lastAssistantResponseAt = DateTime.tryParse(
+        json['lastAssistantResponseAt'] as String? ?? '',
+      ),
+      lastAssistantResponseId = json['lastAssistantResponseId'] as String?,
+      assistantResponseIds = json['assistantResponseIds'] is List
+          ? List.unmodifiable(
+              (json['assistantResponseIds'] as List).whereType<String>().take(
+                64,
+              ),
+            )
+          : const [],
       status = BridgeSessionStatus.values.byName(json['status'] as String),
       origin = SessionOrigin.parse(json['origin']),
       state = AgentSessionState.parse(json['state']),
@@ -195,6 +238,10 @@ class BridgeSession {
   final String directory;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final bool createdAtTrusted;
+  final DateTime? lastAssistantResponseAt;
+  final String? lastAssistantResponseId;
+  final List<String> assistantResponseIds;
   final BridgeSessionStatus status;
   final SessionOrigin? origin;
   final AgentSessionState? state;
@@ -254,12 +301,20 @@ class BridgeMessage {
       role = json['role'] as String,
       pending = json['pending'] == true,
       createdAt = DateTime.parse(json['createdAt'] as String),
+      completedAt = DateTime.tryParse(json['completedAt'] as String? ?? ''),
+      turnComplete = json['turnComplete'] == true,
+      interrupted = json['interrupted'] == true,
+      finish = json['finish'] as String?,
       parts = bridgeList(json['parts'], BridgePart.fromJson);
 
   final String id;
   final String role;
   final bool pending;
   final DateTime createdAt;
+  final DateTime? completedAt;
+  final bool turnComplete;
+  final bool interrupted;
+  final String? finish;
   final List<BridgePart> parts;
 }
 

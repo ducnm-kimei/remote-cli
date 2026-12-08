@@ -9,6 +9,7 @@ import 'package:remote_cli/core/notify/local_notifier.dart';
 import 'package:remote_cli/core/notify/notification_banner.dart';
 import 'package:remote_cli/core/notify/notification_coordinator.dart';
 import 'package:remote_cli/core/notify/notification_intent.dart';
+import 'package:remote_cli/core/notify/notification_permission.dart';
 import 'package:remote_cli/core/notify/pending_action_queue.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/opencode/onboarding_models.dart';
@@ -25,18 +26,17 @@ import 'package:remote_cli/router.dart';
 
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_lanes.dart';
+import '../../support/fake_notification_gateway.dart';
 import '../../support/fake_secure_store.dart';
 
-class TestGateway implements NotificationGateway, ProgressNotificationGateway {
-  @override
-  bool get supported => true;
+class TestGateway extends FakeNotificationGateway
+    implements ProgressNotificationGateway {
   NotificationPayload? launch;
   final shown = <NotificationIntent>[];
   final active = <int, NotificationIntent>{};
   final removedProgress = <int>[];
   final cancelled = <PendingNotificationAction>[];
   final failed = <PendingNotificationAction>[];
-  int permissionRequests = 0;
   late void Function(NotificationPayload) open;
   late void Function(PendingNotificationAction) action;
 
@@ -48,12 +48,6 @@ class TestGateway implements NotificationGateway, ProgressNotificationGateway {
     open = onOpen;
     action = onAction;
     return launch;
-  }
-
-  @override
-  Future<bool> requestPermission() async {
-    permissionRequests++;
-    return true;
   }
 
   @override
@@ -79,16 +73,21 @@ class TestGateway implements NotificationGateway, ProgressNotificationGateway {
 
 class TestKeeper extends BackgroundKeeper {
   final updates = <({bool enabled, int servers, bool request})>[];
+  Completer<void>? pendingPermission;
   @override
   Future<void> update({
     required bool enabled,
     required int readyServers,
     bool requestPermission = false,
-  }) async => updates.add((
-    enabled: enabled,
-    servers: readyServers,
-    request: requestPermission,
-  ));
+  }) async {
+    updates.add((
+      enabled: enabled,
+      servers: readyServers,
+      request: requestPermission,
+    ));
+    if (requestPermission) await pendingPermission?.future;
+  }
+
   @override
   Future<void> dispose() async {}
 }
@@ -332,6 +331,270 @@ void main() {
 
   void ready(String id) =>
       manager.emit(id, const ServerConnection(status: ConnectionStatus.ready));
+
+  test(
+    'legacy permission flag cannot suppress an OS permission request',
+    () async {
+      await container.read(settingsControllerProvider.future);
+      await container
+          .read(settingsControllerProvider.notifier)
+          .markNotificationPermissionRequested();
+      await coordinator.start();
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  for (final status in [
+    NotificationPermissionState.granted,
+    NotificationPermissionState.denied,
+  ]) {
+    test('OS permission $status never triggers an automatic prompt', () async {
+      gateway.permissionState = status;
+      await coordinator.start();
+      ready('a');
+      ready('b');
+      await flush();
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionChecks, greaterThan(0));
+      expect(gateway.permissionRequests, 0);
+      expect(gateway.settingsOpened, 0);
+    });
+  }
+
+  test('a real denial is not requested again on resume or reconnect', () async {
+    gateway.onRequest = () async {
+      gateway.permissionState = NotificationPermissionState.denied;
+      return false;
+    };
+    await coordinator.start();
+    ready('a');
+    await flush();
+    coordinator.setForeground(false);
+    coordinator.setForeground(true);
+    await manager.disconnect('a');
+    ready('a');
+    ready('b');
+    await flush();
+    expect(gateway.permissionRequests, 1);
+    expect(
+      container.read(notificationPermissionProvider).requireValue,
+      NotificationPermissionState.denied,
+    );
+  });
+
+  test(
+    'request errors retry on the next foreground without using the legacy flag',
+    () async {
+      gateway.onRequest = () async => throw StateError('OS request failed');
+      await coordinator.start();
+      ready('a');
+      ready('b');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+      gateway.onRequest = null;
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 2);
+      expect(
+        container.read(notificationPermissionProvider).requireValue,
+        NotificationPermissionState.granted,
+      );
+    },
+  );
+
+  test(
+    'OS status read errors remain retryable on the next foreground',
+    () async {
+      gateway.onCheck = () async => throw StateError('OS status unavailable');
+      await coordinator.start();
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      gateway.onCheck = null;
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'an unchanged OS permission after a cancelled request retries on resume',
+    () async {
+      gateway.onRequest = () async => false;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+      gateway.onRequest = null;
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 2);
+    },
+  );
+
+  test('ready servers in the background wait until foreground and prompt only once', () async {
+    coordinator.setForeground(false);
+    await coordinator.start();
+    ready('a');
+    ready('b');
+    await flush();
+    expect(gateway.permissionRequests, 0);
+    coordinator.setForeground(true);
+    await flush();
+    expect(gateway.permissionRequests, 1);
+    coordinator.setForeground(false);
+    coordinator.setForeground(true);
+    await flush();
+    expect(gateway.permissionRequests, 1);
+  });
+
+  test(
+    'backgrounding during the OS status read defers the request until resume',
+    () async {
+      final checked = Completer<NotificationPermissionState>();
+      gateway.onCheck = () => checked.future;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      coordinator.setForeground(false);
+      checked.complete(NotificationPermissionState.unknown);
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      gateway.onCheck = null;
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'reconnecting servers cannot prompt until one is actually ready',
+    () async {
+      await coordinator.start();
+      manager.emit(
+        'a',
+        const ServerConnection(status: ConnectionStatus.reconnecting),
+      );
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'a disconnect during the OS status read cancels the pending prompt',
+    () async {
+      final checked = Completer<NotificationPermissionState>();
+      gateway.onCheck = () => checked.future;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      await manager.disconnect('a');
+      checked.complete(NotificationPermissionState.unknown);
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      gateway.onCheck = null;
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'simultaneous servers and resume coalesce while the OS request is pending',
+    () async {
+      final answer = Completer<bool>();
+      gateway.onRequest = () => answer.future;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      ready('b');
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 1);
+      gateway.permissionState = NotificationPermissionState.granted;
+      answer.complete(true);
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test('enabling location during a notification prompt waits and retries after background', () async {
+    final answer = Completer<bool>();
+    gateway.onRequest = () => answer.future;
+    await coordinator.start();
+    ready('a');
+    await flush();
+    await container
+        .read(settingsControllerProvider.notifier)
+        .setKeepBackground(true);
+    await flush();
+    expect(keeper.updates.where((update) => update.request), isEmpty);
+    coordinator.setForeground(false);
+    gateway.permissionState = NotificationPermissionState.granted;
+    answer.complete(true);
+    await flush();
+    expect(keeper.updates.where((update) => update.request), isEmpty);
+    coordinator.setForeground(true);
+    await flush();
+    expect(keeper.updates.where((update) => update.request), hasLength(1));
+    expect(gateway.permissionRequests, 1);
+  });
+
+  test('a notification request error defers location authorization until retry succeeds', () async {
+    await container.read(settingsControllerProvider.future);
+    await container
+        .read(settingsControllerProvider.notifier)
+        .setKeepBackground(true);
+    gateway.onRequest = () async => throw StateError('OS request failed');
+    await coordinator.start();
+    ready('a');
+    await flush();
+    expect(gateway.permissionRequests, 1);
+    expect(keeper.updates.where((update) => update.request), isEmpty);
+    gateway.onRequest = null;
+    coordinator.setForeground(false);
+    coordinator.setForeground(true);
+    await flush();
+    expect(gateway.permissionRequests, 2);
+    expect(keeper.updates.where((update) => update.request), hasLength(1));
+  });
+
+  test(
+    'a settings permission request waits for an outstanding location request',
+    () async {
+      gateway.permissionState = NotificationPermissionState.granted;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      final location = Completer<void>();
+      keeper.pendingPermission = location;
+      await container
+          .read(settingsControllerProvider.notifier)
+          .setKeepBackground(true);
+      await flush();
+      expect(keeper.updates.last.request, isTrue);
+      gateway.permissionState = NotificationPermissionState.unknown;
+      final enabling = container
+          .read(notificationPermissionProvider.notifier)
+          .enable();
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      location.complete();
+      await enabling;
+      expect(gateway.permissionRequests, 1);
+    },
+  );
 
   test('successful automatic permission reply suppresses waiting notification and clears badge', () async {
     await coordinator.start();

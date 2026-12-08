@@ -38,6 +38,13 @@ class UnsupportedOnV2 implements Exception {
   String toString() => message;
 }
 
+// Display reads tolerate bad rows. The destructive provider check opts into
+// fail-closed parsing for the same requests (and client fakes keep one API).
+const _strictParsing = #opencodeStrictParsing;
+bool get _strict => Zone.current[_strictParsing] == true;
+Future<T> strictParsing<T>(Future<T> Function() read) =>
+    runZoned(read, zoneValues: {_strictParsing: true});
+
 class OpencodeHealth {
   const OpencodeHealth({required this.healthy, required this.version});
 
@@ -250,23 +257,30 @@ class OpencodeClient {
     await _request('PATCH', '/config', body: {'model': model});
   }
 
-  Future<List<OpencodeProject>> projects() async =>
-      _objects(await _request('GET', '/project'))
-          .map(OpencodeProject.fromJson)
-          .where((project) => project.worktree.isNotEmpty)
-          .toList();
+  Future<List<OpencodeProject>> projects() async {
+    final rows = _activityObjects(await _request('GET', '/project'));
+    final projects = rows.map(OpencodeProject.fromJson).toList();
+    if (_strict &&
+        (projects.any((project) => project.worktree.isEmpty) ||
+            rows.any((row) {
+              final sandboxes = row['sandboxes'];
+              return sandboxes != null &&
+                  (sandboxes is! List ||
+                      sandboxes.any((path) => path is! String || path.isEmpty));
+            }))) {
+      throw const FormatException('Phản hồi project không hợp lệ.');
+    }
+    return projects.where((project) => project.worktree.isNotEmpty).toList();
+  }
 
   Future<List<OpencodeSession>> sessions(String directory) async =>
-      _objects(
-            await _request(
-              'GET',
-              '/session',
-              query: {'directory': directory, 'scope': 'project'},
-            ),
-          )
-          .map(OpencodeSession.fromJson)
-          .where((session) => session.id.isNotEmpty)
-          .toList();
+      _activityObjects(
+        await _request(
+          'GET',
+          '/session',
+          query: {'directory': directory, 'scope': 'project'},
+        ),
+      ).map(_activitySession).nonNulls.toList();
 
   // null means this v1 server needs directory-scoped discovery. Cache only an
   // unsupported route; transport/server failures must still fail the refresh.
@@ -315,11 +329,9 @@ class OpencodeClient {
         _globalSessionSupport[this] = false;
         return null;
       }
-      for (final row in _objects(response)) {
-        final session = OpencodeSession.fromJson(row);
-        if (session.id.isNotEmpty) {
-          sessions.putIfAbsent(session.id, () => session);
-        }
+      for (final row in _activityObjects(response)) {
+        final session = _activitySession(row);
+        if (session != null) sessions.putIfAbsent(session.id, () => session);
       }
       if (nextCursor == null) break;
       if (!cursors.add(nextCursor!)) {
@@ -426,9 +438,20 @@ class OpencodeClient {
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
   }) async {
-    final json = jsonObject(
-      await _request('GET', '/session/status', query: _directory(directory)),
+    final response = await _request(
+      'GET',
+      '/session/status',
+      query: _directory(directory),
     );
+    if (_strict &&
+        (response is! Map ||
+            response.keys.any((key) => key is! String || key.isEmpty) ||
+            response.values.any(
+              (value) => value is! Map || jsonString(value['type']) == null,
+            ))) {
+      throw const FormatException('Phản hồi trạng thái session không hợp lệ.');
+    }
+    final json = jsonObject(response);
     return {
       for (final entry in json.entries)
         entry.key: OpencodeSessionStatus.fromJson(jsonObject(entry.value)),
@@ -762,13 +785,35 @@ class OpencodeClient {
     return models != null && modelIds.every(models.contains);
   }
 
-  Future<List<PendingRequest>> _pending(String path, String? directory) async =>
-      _objects(await _request('GET', path, query: _directory(directory)))
-          .map(PendingRequest.fromJson)
-          .where(
-            (request) => request.id.isNotEmpty && request.sessionId.isNotEmpty,
-          )
-          .toList();
+  Future<List<PendingRequest>> _pending(String path, String? directory) async {
+    final requests = _activityObjects(
+      await _request('GET', path, query: _directory(directory)),
+    ).map(PendingRequest.fromJson).toList();
+    bool invalid(PendingRequest request) =>
+        request.id.isEmpty || request.sessionId.isEmpty;
+    if (_strict && requests.any(invalid)) {
+      throw const FormatException('Phản hồi quyền/câu hỏi không hợp lệ.');
+    }
+    return requests.where((request) => !invalid(request)).toList();
+  }
+
+  // Dropping malformed rows could make a destructive provider reload look safe,
+  // so strict discovery and pending requests fail closed.
+  List<Map<String, dynamic>> _activityObjects(Object? value) {
+    if (_strict && (value is! List || value.any((row) => row is! Map))) {
+      throw const FormatException(
+        'Phản hồi danh sách session/project không hợp lệ.',
+      );
+    }
+    return _objects(value);
+  }
+
+  OpencodeSession? _activitySession(Map<String, dynamic> row) {
+    final session = OpencodeSession.fromJson(row);
+    if (session.id.isNotEmpty) return session;
+    if (_strict) throw const FormatException('Phản hồi session không hợp lệ.');
+    return null;
+  }
 
   Map<String, String> _directory(String? directory) => {
     'directory': ?directory,

@@ -2,10 +2,12 @@ import 'dart:convert';
 
 import 'package:uuid/uuid.dart';
 
-import '../../core/opencode/bootstrap.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/ssh/ssh_connector.dart';
+import 'provider_apply.dart';
 import 'provider_profile.dart';
+
+export 'provider_apply.dart';
 
 class ProviderConfigMerger {
   static Map<String, dynamic> install(
@@ -71,7 +73,10 @@ class ProviderConfigMerger {
       if (profile.setAsDefault)
         'model': '${profile.providerKey}/${profile.defaultModel}',
     };
-    return const JsonEncoder.withIndent('  ').convert(changes);
+    final preview = const JsonEncoder.withIndent('  ').convert(changes);
+    return ProviderProfile.looksLikeApiKey(profile.providerKey)
+        ? preview.replaceAll(profile.providerKey, '<provider-id>')
+        : preview;
   }
 
   static Map<String, dynamic> decode(String source) {
@@ -89,9 +94,15 @@ class ProviderConfigMerger {
 }
 
 class ProviderInstallResult {
-  const ProviderInstallResult({required this.backupPath});
+  const ProviderInstallResult({
+    required this.backupPath,
+    required this.application,
+    this.keyBackupPath,
+  });
 
   final String? backupPath;
+  final String? keyBackupPath;
+  final ProviderApplyResult application;
 }
 
 class ProviderInstaller {
@@ -189,6 +200,7 @@ class ProviderInstaller {
     final keyPath = '$directory/${profile.providerKey}.key';
     final sftp = await ssh.openRemoteSftp();
     String? backupPath;
+    String? keyBackupPath;
     try {
       await sftp.createDirectory(directory, recursive: true);
       final source = await _readOptional(sftp, configPath);
@@ -200,6 +212,14 @@ class ProviderInstaller {
         backupPath = await _backup(sftp, directory, source);
       }
       final oldKey = await _readOptional(sftp, keyPath);
+      if (oldKey != null) {
+        keyBackupPath = await _backup(
+          sftp,
+          directory,
+          oldKey,
+          filename: '${profile.providerKey}.key',
+        );
+      }
       await sftp.writeText(keyPath, secret, mode: 0x180);
       try {
         await _writeAtomically(
@@ -218,15 +238,23 @@ class ProviderInstaller {
     } finally {
       await sftp.close();
     }
-    await _reloadAndVerify(
+    final application = await const ProviderApplier().apply(
       ssh: ssh,
       client: client,
-      providerKey: profile.providerKey,
-      modelIds: profile.models.toSet(),
-      shouldExist: true,
+      changes: [
+        ProviderChange(
+          providerKey: profile.providerKey,
+          modelIds: profile.models.toSet(),
+          shouldExist: true,
+        ),
+      ],
       onOutput: onOutput,
     );
-    return ProviderInstallResult(backupPath: backupPath);
+    return ProviderInstallResult(
+      backupPath: backupPath,
+      keyBackupPath: keyBackupPath,
+      application: application,
+    );
   }
 
   Future<ProviderInstallResult> remove({
@@ -244,6 +272,7 @@ class ProviderInstaller {
     final keyPath = '$directory/$providerKey.key';
     final sftp = await ssh.openRemoteSftp();
     String? backupPath;
+    String? keyBackupPath;
     try {
       final source = await _readOptional(sftp, configPath);
       if (source == null) {
@@ -254,6 +283,15 @@ class ProviderInstaller {
       final current = ProviderConfigMerger.decode(source);
       final merged = ProviderConfigMerger.remove(current, providerKey);
       backupPath = await _backup(sftp, directory, source);
+      final oldKey = await _readOptional(sftp, keyPath);
+      if (oldKey != null) {
+        keyBackupPath = await _backup(
+          sftp,
+          directory,
+          oldKey,
+          filename: '$providerKey.key',
+        );
+      }
       await _writeAtomically(
         sftp,
         configPath,
@@ -263,46 +301,17 @@ class ProviderInstaller {
     } finally {
       await sftp.close();
     }
-    await _reloadAndVerify(
+    final application = await const ProviderApplier().apply(
       ssh: ssh,
       client: client,
-      providerKey: providerKey,
-      modelIds: const {},
-      shouldExist: false,
+      changes: [ProviderChange(providerKey: providerKey, shouldExist: false)],
       onOutput: onOutput,
     );
-    return ProviderInstallResult(backupPath: backupPath);
-  }
-
-  Future<void> _reloadAndVerify({
-    required SshConnection ssh,
-    required OpencodeClient client,
-    required String providerKey,
-    required Set<String> modelIds,
-    required bool shouldExist,
-    void Function(String chunk)? onOutput,
-  }) async {
-    try {
-      await client.disposeProviders();
-    } catch (_) {
-      // Some supported opencode builds expose neither dispose endpoint.
-      // The verification below will trigger a service restart if needed.
-    }
-    if (await client.hasProvider(providerKey, modelIds: modelIds) ==
-        shouldExist) {
-      return;
-    }
-    final bootstrap = OpencodeBootstrap(ssh);
-    await bootstrap.restartServer(onOutput: onOutput);
-    await bootstrap.ensureServer();
-    if (await client.hasProvider(providerKey, modelIds: modelIds) !=
-        shouldExist) {
-      throw StateError(
-        shouldExist
-            ? 'Provider chưa xuất hiện sau khi khởi động lại opencode.'
-            : 'Provider vẫn còn sau khi gỡ và khởi động lại opencode.',
-      );
-    }
+    return ProviderInstallResult(
+      backupPath: backupPath,
+      keyBackupPath: keyBackupPath,
+      application: application,
+    );
   }
 
   Future<String> _homeDirectory(SshConnection ssh) async {
@@ -322,15 +331,16 @@ class ProviderInstaller {
   Future<String> _backup(
     RemoteSftp sftp,
     String directory,
-    String contents,
-  ) async {
+    String contents, {
+    String filename = 'opencode.json',
+  }) async {
     var stamp = _timestamp(_now());
-    var path = '$directory/opencode.json.bak-$stamp';
+    var path = '$directory/$filename.bak-$stamp';
     var collision = 0;
     while (await sftp.exists(path)) {
       collision++;
       stamp = _timestamp(_now().add(Duration(seconds: collision)));
-      path = '$directory/opencode.json.bak-$stamp';
+      path = '$directory/$filename.bak-$stamp';
     }
     await sftp.writeText(path, contents, mode: 0x180);
     return path;

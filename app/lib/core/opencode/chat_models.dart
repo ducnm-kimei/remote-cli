@@ -160,6 +160,9 @@ class MessageInfo {
     this.agent,
     this.error,
     this.outcome,
+    this.finish,
+    this.sourceType,
+    this.turnComplete = false,
     this.cost = 0,
     Map<String, dynamic> tokens = const {},
   }) : tokens = Map.unmodifiable(tokens);
@@ -173,6 +176,9 @@ class MessageInfo {
   final String? agent;
   final String? error;
   final String? outcome;
+  final String? finish;
+  final String? sourceType;
+  final bool turnComplete;
   final double cost;
   final Map<String, dynamic> tokens;
 
@@ -209,6 +215,9 @@ class MessageInfo {
       agent: jsonString(json['agent']) ?? jsonString(json['mode']),
       error: opencodeError(json['error']),
       outcome: jsonString(json['outcome']),
+      finish: jsonString(json['finish']),
+      sourceType: jsonString(json['type']),
+      turnComplete: json['turnComplete'] == true && json['interrupted'] != true,
       cost: json['cost'] is num ? (json['cost'] as num).toDouble() : 0,
       tokens: jsonObject(json['tokens']),
     );

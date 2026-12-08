@@ -112,6 +112,11 @@ class _PreviewNotifications implements NotificationGateway {
     required void Function(PendingNotificationAction) onAction,
   }) async => null;
   @override
+  Future<NotificationPermissionState> checkPermissionState() async =>
+      NotificationPermissionState.unsupported;
+  @override
+  Future<void> openNotificationSettings() async {}
+  @override
   Future<bool> requestPermission() async => false;
   @override
   Future<void> show(NotificationIntent intent) async {}

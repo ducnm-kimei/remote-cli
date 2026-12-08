@@ -102,7 +102,7 @@ void main() {
           })
           ..clients['one'] = FakeChatClient()
           ..clients['two'] = FakeChatClient();
-    // Keep the golden's relative labels in the current minute, with stable order.
+    // Keep relative labels in the current minute. Only completed replies sort.
     final fixtureNow = DateTime.now().toUtc();
     Lane lane(AgentBackendId backend, String title, int minute) => Lane(
       id: 'shared-id',
@@ -111,6 +111,10 @@ void main() {
       directory: '/workspace/demo',
       projectId: '',
       updatedAt: fixtureNow.subtract(Duration(seconds: 30 - minute)),
+      lastAssistantResponse: AssistantResponse(
+        id: '${backend.name}-answer',
+        at: fixtureNow.subtract(Duration(seconds: 30 - minute)),
+      ),
     );
     final oc = lane(
       AgentBackendId.opencode,
@@ -246,7 +250,7 @@ void main() {
   );
 
   testWidgets(
-    'merged sessions sort by recency across servers, keep distinct IDs, show three logos and filter',
+    'merged sessions sort by completed response across servers, keep distinct IDs, show three logos and filter',
     (tester) async {
       final container = await setup(tester);
       await tester.pumpWidget(

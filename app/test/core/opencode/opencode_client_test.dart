@@ -66,7 +66,7 @@ void main() {
       switch (path) {
         case '/project':
           request.response.write(
-            '[{"id":"p","worktree":"/workspace/project","future":true},null,{}]',
+            '[{"id":"p","worktree":"/workspace/project","future":true}]',
           );
         case '/session':
           if (request.method == 'POST') {
@@ -83,7 +83,7 @@ void main() {
           } else {
             expect(request.uri.queryParameters['scope'], 'project');
             request.response.write(
-              '[{"id":"ses_1","directory":"/workspace/project"},{}]',
+              '[{"id":"ses_1","directory":"/workspace/project"}]',
             );
           }
         case '/session/status':
@@ -92,7 +92,7 @@ void main() {
           );
         case '/permission':
           request.response.write(
-            '[{"id":"per_1","sessionID":"ses_1","new":42},{}]',
+            '[{"id":"per_1","sessionID":"ses_1","new":42}]',
           );
         case '/question':
           request.response.write(
