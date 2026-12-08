@@ -9,6 +9,7 @@ import '../ssh/ssh_connector.dart';
 import '../storage/secure_store.dart';
 import '../opencode/semver.dart';
 import 'rc_bridge_client.dart';
+import 'rcc_installer.dart';
 
 const rcBridgeRemotePort = 4097;
 const rcBridgeAsset = '../bridge/rc_bridge.py';
@@ -23,6 +24,7 @@ class RcBridgeConnection {
     this.info, {
     this.session,
     this.keychain,
+    this.rcc,
   });
 
   final RcBridgeClient client;
@@ -30,6 +32,7 @@ class RcBridgeConnection {
   final BridgeInfo info;
   final String? session;
   final bool? keychain;
+  final RccStatus? rcc;
 
   Future<void> close() async {
     await client.close();
@@ -43,6 +46,7 @@ class RcBridgeBootstrap {
     required this.secureStore,
     required this.serverId,
     Future<String> Function()? loadScript,
+    this.loadRccScript,
     this.startTimeout = const Duration(seconds: 20),
     this.pollInterval = const Duration(milliseconds: 300),
     this.cancellation,
@@ -52,6 +56,7 @@ class RcBridgeBootstrap {
   final SecureStore secureStore;
   final String serverId;
   final Future<String> Function() loadScript;
+  final Future<String> Function()? loadRccScript;
   final Duration startTimeout;
   final Duration pollInterval;
   final ConnectionCancellation? cancellation;
@@ -59,7 +64,14 @@ class RcBridgeBootstrap {
   String? _session;
   bool? _keychain;
 
-  static String get pythonCommand => _login('python3 --version');
+  // On a Mac without Command Line Tools, running the /usr/bin/python3 stub
+  // opens an installer dialog on the desktop, so check before running it.
+  static String get pythonCommand => _login(r'''
+if [ "$(uname -s)" = Darwin ] && [ "$(command -v python3)" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then
+  exit 127
+fi
+python3 --version
+''');
   static String get uploadCommand =>
       _login('python3 -c ${_quote(uploadScript)}');
   static String get checkListenerCommand => _login(
@@ -369,6 +381,10 @@ print('unchanged' if same else 'changed')
 
   Future<RcBridgeConnection> connect({PortForwarder? forwarder}) async {
     await ensureServer();
+    // Never fails the connection: a missing rcc only disables terminal input.
+    final rcc = await _bind(
+      RccInstaller(executor, loadScript: loadRccScript).install(),
+    );
     final tunnel = forwarder ?? LocalForwarder(executor as SshConnection);
     RcBridgeClient? client;
     try {
@@ -384,6 +400,7 @@ print('unchanged' if same else 'changed')
         info,
         session: _session,
         keychain: _keychain,
+        rcc: rcc,
       );
     } catch (_) {
       await client?.close();

@@ -990,4 +990,11 @@ Trạng thái tin: `queued`, `sending`, `delivered`, `unknown` (không xác nh�
 
 OpenCode không đi qua `rcc` hay hàng đợi này: app gửi và dừng bằng API của server chung.
 
-Cài `rcc` lên server: task 087. Giao diện hàng đợi trong app: task 088.
+Giao diện hàng đợi trong app: task 088.
+
+### Cài, cập nhật, gỡ `rcc` (task 087)
+
+- Khi kết nối bridge, app tải `rcc` lên `~/.local/share/remote-cli/rcc/rcc.py` (chỉ khi nội dung khác, thay nguyên tử) và tạo lệnh `~/.local/bin/rcc`. File `rcc` không do remote-cli tạo được giữ nguyên. Lỗi ở bước này không làm hỏng kết nối.
+- `rcc --setup status|install|alias-on|alias-off` in JSON. Alias chỉ đổi khi người dùng đồng ý (`RccInstaller.setAliases`).
+- Alias nằm trong khối `# >>> remote-cli >>>`, mỗi dòng có đuôi `# rcc`. Ubuntu: `.bashrc`, `.zshrc`; macOS: `.zshrc`, `.bash_profile`. Tên người dùng đã tự định nghĩa trong các file đó được bỏ qua (alias nằm ở file `source` khác thì không phát hiện được).
+- `server/uninstall.sh` gỡ lệnh, file, alias và socket.

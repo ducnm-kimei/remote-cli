@@ -176,7 +176,11 @@ rc_contents=()
 for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
   [[ -f "$rc" ]] || continue
   clean_content=$(strip_alias "$rc")
-  block="# >>> remote-cli >>>"$'\n'"alias oc='opencode attach $base_url'"$'\n'"# <<< remote-cli <<<"
+  block="# >>> remote-cli >>>"$'\n'"alias oc='opencode attach $base_url'"
+  # Keep the rcc aliases that share this block.
+  rcc_lines=$(grep '  # rcc$' "$rc" || true)
+  if [[ -n "$rcc_lines" ]]; then block+=$'\n'"$rcc_lines"; fi
+  block+=$'\n'"# <<< remote-cli <<<"
   if [[ -n "$clean_content" ]]; then block="$clean_content"$'\n\n'"$block"; fi
   rc_paths+=("$rc")
   rc_contents+=("$block")
