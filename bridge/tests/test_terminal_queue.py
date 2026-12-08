@@ -176,6 +176,65 @@ class QueueTest(unittest.TestCase):
         self.settle()
         self.assertEqual((self.queue.list(self.sid)["items"], terminal.sent), ([], []))
 
+    def test_send_now_keeps_interrupting_until_the_turn_answers_then_only_once(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.add(mode="now")
+        self.assertEqual(terminal.interrupts, 0)
+        self.settle()
+        self.settle()
+        self.assertEqual(terminal.interrupts, 0)  # No answer yet.
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}) + "\n")
+        self.settle()
+        self.assertEqual(terminal.interrupts, 1)
+        self.settle()
+        self.settle()
+        self.assertEqual(terminal.interrupts, 1)  # The same message never Escapes twice.
+        terminal.state = "idle"
+        self.settle()
+        self.assertEqual(terminal.sent, ["hello"])
+        self.assertEqual(self.item()["state"], "delivered")
+
+    def test_is_meta_and_auto_rows_after_the_answer_do_not_block_the_interrupt(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.add(mode="now")
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}) + "\n")
+            stream.write(json.dumps({"type": "user", "isMeta": True,
+                                     "message": {"content": "<system-reminder>note</system-reminder>"}}) + "\n")
+            stream.write(json.dumps({"type": "user", "message": {"content": "<local-command-stdout>x"}}) + "\n")
+        self.assertTrue(self.queue.responded(self.bridge.session(self.sid, check_recovery=False)))
+        self.settle()
+        self.assertEqual(terminal.interrupts, 1)
+
+    def test_queue_reports_the_reason_and_mode_while_it_cannot_interrupt(self):
+        terminal = self.terminal()
+        terminal.state, terminal.draft = "busy", True
+        self.add(mode="now")
+        item = self.item()
+        self.assertEqual((item["mode"], item["reason"]), ("now", "terminal_draft"))
+        terminal.draft = False
+        self.assertEqual(self.item()["reason"], "waiting_response")
+        terminal.state = "waiting"
+        self.assertEqual(self.item()["reason"], "permission_prompt")
+        terminal.state = "idle"
+        self.assertIsNone(self.item()["reason"])
+
+    def test_now_is_delivered_before_an_older_idle_message(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.add("old", mode="idle", pid="m1")
+        self.add("urgent", mode="now", pid="m2")
+        self.queue.wake.clear()
+        time.sleep(0.2)  # Let the background worker finish draining while busy.
+        terminal.state = "idle"
+        self.settle()
+        self.assertEqual(terminal.sent, ["urgent"])
+        self.settle()
+        self.assertEqual(terminal.sent, ["urgent", "old"])
+
     def test_restart_keeps_queued_rows_and_never_resends_a_sending_row(self):
         terminal = self.terminal()
         terminal.state = "busy"
@@ -190,6 +249,20 @@ class QueueTest(unittest.TestCase):
         terminal.state = "idle"
         self.settle()
         self.assertEqual(terminal.sent, ["second"])
+
+    def test_restart_does_not_escape_a_message_that_was_already_interrupted(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.add(mode="now")
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}) + "\n")
+        self.settle()
+        self.assertEqual(terminal.interrupts, 1)
+        self.stop_bridge()
+        self.open_bridge()
+        self.settle()
+        self.settle()
+        self.assertEqual(terminal.interrupts, 1)
 
     def test_two_terminals_or_another_account_never_receive_it(self):
         terminal = self.terminal()

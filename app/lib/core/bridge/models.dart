@@ -396,6 +396,8 @@ class TerminalQueueItem {
     required this.text,
     this.state = TerminalQueueItemState.queued,
     this.error,
+    this.mode = TerminalQueueMode.idle,
+    this.reason,
     required this.createdAt,
   });
 
@@ -405,6 +407,12 @@ class TerminalQueueItem {
         text: json['text'] as String? ?? '',
         state: TerminalQueueItemState.parse(json['state']),
         error: json['error'] as String?,
+        mode:
+            TerminalQueueMode.values
+                .where((mode) => mode.name == json['mode'])
+                .firstOrNull ??
+            TerminalQueueMode.idle,
+        reason: json['reason'] is String ? json['reason'] as String : null,
         createdAt:
             DateTime.tryParse(json['createdAt'] as String? ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
@@ -414,17 +422,26 @@ class TerminalQueueItem {
   final String text;
   final TerminalQueueItemState state;
   final String? error;
+  final TerminalQueueMode mode;
+
+  /// Why the bridge still has not typed this message, when it knows.
+  final String? reason;
   final DateTime createdAt;
 
   TerminalQueueItem copyWith({
     TerminalQueueItemState? state,
     String? error,
     bool clearError = false,
+    TerminalQueueMode? mode,
+    String? reason,
+    bool clearReason = false,
   }) => TerminalQueueItem(
     id: id,
     text: text,
     state: state ?? this.state,
     error: clearError ? null : error ?? this.error,
+    mode: mode ?? this.mode,
+    reason: clearReason ? null : reason ?? this.reason,
     createdAt: createdAt,
   );
 
@@ -433,6 +450,8 @@ class TerminalQueueItem {
     'text': text,
     'state': state.name,
     'error': ?error,
+    'mode': mode.name,
+    'reason': ?reason,
     'createdAt': createdAt.toUtc().toIso8601String(),
   };
 }
