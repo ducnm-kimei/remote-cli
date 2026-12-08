@@ -220,9 +220,24 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     } catch (_) {
       // Unknown context limits still use the absolute budget and error limits.
     }
-    final busy =
-        (await client.sessionStatus(directory: lane.directory))[id]?.isBusy ==
-        true;
+    final bool busy;
+    if (client is BridgeSessionClient) {
+      // Inspect only this session. sessionStatus enumerates every backend
+      // session and can also reuse an older list than the live chat snapshot.
+      final snapshot = await client.refreshSession(id);
+      busy =
+          snapshot.status == BridgeSessionStatus.busy ||
+          snapshot.status == BridgeSessionStatus.active ||
+          snapshot.state == AgentSessionState.running ||
+          snapshot.state == AgentSessionState.waiting ||
+          snapshot.waitingFor != null ||
+          snapshot.liveOnTerminal == true ||
+          snapshot.liveKind != null;
+    } else {
+      busy =
+          (await client.sessionStatus(directory: lane.directory))[id]?.isBusy ==
+          true;
+    }
     final decision = const HandoffPolicy().evaluate(
       contextTokens: usage?.contextTokens ?? 0,
       turns: modelTurns(history),

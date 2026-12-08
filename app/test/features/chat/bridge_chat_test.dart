@@ -128,6 +128,9 @@ void main() {
     await container
         .read(handoffRepositoryProvider.notifier)
         .settings(const HandoffSettings(budget: 2000));
+    final sessionLists = fake.requests
+        .where((path) => path == 'GET /sessions')
+        .length;
     final decision = await container
         .read(handoffControllerProvider('server').notifier)
         .inspect(id);
@@ -135,6 +138,21 @@ void main() {
     expect(decision.contextLimit, 0);
     expect(decision.trigger, HandoffTrigger.budget);
     expect(decision.warning, isTrue);
+    expect(decision.busy, isFalse);
+    for (final status in ['busy', 'active']) {
+      fake.status = status;
+      final live = await container
+          .read(handoffControllerProvider('server').notifier)
+          .inspect(id);
+      expect(live.contextTokens, 2238);
+      expect(live.trigger, HandoffTrigger.budget);
+      expect(live.busy, isTrue, reason: status);
+      expect(live.canTransfer, isFalse, reason: status);
+    }
+    expect(
+      fake.requests.where((path) => path == 'GET /sessions').length,
+      sessionLists,
+    );
     expect(fake.requests.any((path) => path.contains('/provider')), isFalse);
   });
 
