@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Synthetic 0.161.0 app-server. State and audit stay inside its fixture cwd."""
+"""Synthetic Codex app-server. State and audit stay inside its fixture cwd."""
 import json
+import os
 from pathlib import Path
 import sys
 import time
 import uuid
 
-SCHEMA = b'{"fixture":"codex-v2-0.161.0"}\n'
+VERSION = os.environ.get("CODEX_FIXTURE_VERSION", "0.161.0")
+SCHEMA = ('{"fixture":"codex-v2-%s"}\n' % VERSION).encode()
 
 if sys.argv[1:] == ["--version"]:
-    print("codex-cli 0.161.0")
+    print("codex-cli " + VERSION)
     sys.exit(0)
 if sys.argv[1:] == ["login", "status"]:
     print("Logged in using ChatGPT", file=sys.stderr)

@@ -5,6 +5,7 @@ import '../agents/backend_capabilities.dart';
 import '../opencode/message_id.dart';
 import '../opencode/opencode_client.dart';
 import '../opencode/opencode_event.dart';
+import '../terminal/terminal_queue_gateway.dart';
 import 'rc_bridge_client.dart';
 
 const maxClaudeImageBytes = 5000000;
@@ -20,7 +21,8 @@ class BridgePromptException extends OpencodeHttpException {
 
 // Adapter to the app's normalized session/message contract. Wire IDs stay local
 // to the daemon; all app identities include the backend, including permission IDs.
-class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
+class BridgeSessionClient extends OpencodeClient
+    implements AgentSessionClient, TerminalQueueGateway {
   BridgeSessionClient(this.bridge, this.backend, BridgeBackendInfo info)
     : _initialAccounts = info.accounts,
       _serverArchive = info.capabilities?['archive'] == true,
@@ -733,6 +735,27 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         _snapshot = null;
         _permissionsSnapshot = null;
       });
+
+  @override
+  Future<TerminalQueueSnapshot> fetchTerminalQueue(String sessionId) =>
+      bridge.terminalQueue(local(sessionId));
+
+  @override
+  Future<void> enqueueTerminalQueue(
+    String sessionId, {
+    required String id,
+    required String text,
+    required TerminalQueueMode mode,
+  }) => bridge.enqueueTerminalQueue(
+    local(sessionId),
+    id: id,
+    text: text,
+    mode: mode,
+  );
+
+  @override
+  Future<void> cancelTerminalQueueItem(String sessionId, String itemId) =>
+      bridge.cancelTerminalQueueItem(local(sessionId), itemId);
 
   Map<String, dynamic> permissionData(BridgePermission request) => {
     'id': scoped(request.id),
