@@ -405,7 +405,7 @@ class AntigravityImageTest(unittest.TestCase):
 
     def test_live_initialize_must_also_advertise_images(self):
         (self.work / "agy-live-no-image").touch()
-        self.assertTrue(self.request("GET", "/info")[1]["backends"][1]["capabilities"]["imageInput"])
+        self.assertTrue(self.capability_info()["capabilities"]["imageInput"])
         sid = self.create()
         status, error = self.send(sid, [self.image(sid)])
         self.assertEqual((status, error["error"]["code"]), (400, "image_input_unsupported"))

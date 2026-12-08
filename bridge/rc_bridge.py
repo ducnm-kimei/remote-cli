@@ -251,7 +251,11 @@ class SessionLinks:
         self.lock = threading.RLock()
         self.degraded = False
         self.native_degraded = False
+        self.native_scan_completed = False
         self.native_unknown_projects = set()
+        self.native_project_at = {}
+        self.native_projects = {}
+        self.native_unknown_sessions = set()
         self.native_scan_lock = threading.Lock()
         self.database = self.directory / "relations.sqlite3"
         with self.connect() as db:
@@ -276,20 +280,27 @@ class SessionLinks:
         finally:
             db.close()
 
+    @staticmethod
+    def validate_edge(opener, opened, parent_of):
+        prior = parent_of(opened)
+        if prior and prior != opener:
+            raise ValueError("A resumed session cannot change its opener")
+        ancestor, seen = opener, {opened}
+        while ancestor:
+            if ancestor in seen:
+                raise ValueError("Cyclic session relationship")
+            seen.add(ancestor)
+            ancestor = parent_of(ancestor)
+        return prior
+
     def add(self, opener, opened, pid=None, started=None):
         opener, opened = session_ref(opener), session_ref(opened)
         with self.lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            prior = db.execute("SELECT opener FROM edges WHERE opened=?", (opened,)).fetchone()
-            if prior and prior[0] != opener:
-                raise ValueError("A resumed session cannot change its opener")
-            ancestor, seen = opener, {opened}
-            while ancestor:
-                if ancestor in seen:
-                    raise ValueError("Cyclic session relationship")
-                seen.add(ancestor)
-                row = db.execute("SELECT opener FROM edges WHERE opened=?", (ancestor,)).fetchone()
-                ancestor = row[0] if row else None
+            def parent_of(key):
+                row = db.execute("SELECT opener FROM edges WHERE opened=?", (key,)).fetchone()
+                return row[0] if row else None
+            prior = self.validate_edge(opener, opened, parent_of)
             if not prior:
                 db.execute("INSERT INTO edges VALUES (?,?)", (opened, opener))
                 db.execute("INSERT OR REPLACE INTO releases VALUES (?,NULL)", (opener,))
@@ -297,6 +308,35 @@ class SessionLinks:
                 db.execute("INSERT OR IGNORE INTO nodes(id) VALUES (?)", (key,))
             if type(pid) is int and pid > 0 and isinstance(started, (float, int)) and not isinstance(started, bool):
                 db.execute("INSERT OR REPLACE INTO leases VALUES (?,?,?)", (opened, pid, started))
+
+    def merge_native_children(self, relations):
+        """Read the forest once and commit only new edges or changed native paths."""
+        if not relations:
+            return 0, set()
+        with self.lock, self.connect() as db:
+            # Also serialize with hook/wrapper processes before validating the forest.
+            db.execute("BEGIN IMMEDIATE")
+            edges = dict(db.execute("SELECT opened,opener FROM edges"))
+            paths = dict(db.execute("SELECT id,path FROM native_children"))
+            added, changed, rejected = [], {}, set()
+            for opener, opened, path in relations:
+                try:
+                    opener, opened = session_ref(opener), session_ref(opened)
+                    if not self.validate_edge(opener, opened, edges.get):
+                        edges[opened] = opener
+                        added.append((opened, opener))
+                    if paths.get(opened) != path:
+                        paths[opened] = changed[opened] = path
+                except ValueError:
+                    rejected.add(opener)
+            db.executemany("INSERT INTO edges VALUES (?,?)", added)
+            db.executemany("INSERT OR REPLACE INTO releases VALUES (?,NULL)",
+                           ((key,) for key in {parent for _, parent in added}))
+            db.executemany("INSERT OR IGNORE INTO nodes(id) VALUES (?)",
+                           ((key,) for key in {key for pair in added for key in pair}))
+            db.executemany("INSERT INTO native_children VALUES (?,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path",
+                           changed.items())
+            return len(added), rejected
 
     def import_files(self):
         # Atomic 0600 files survive nohup, wrapper exit and a bridge restart.
@@ -378,6 +418,9 @@ class SessionLinks:
         except_opened = session_ref(except_opened) if except_opened else None
         with self.lock, self.connect() as db:
             degraded = self.degraded or self.native_degraded
+            unknown_projects = set(self.native_unknown_projects)
+            projects = dict(self.native_projects)
+            unknown_sessions = set(self.native_unknown_sessions)
             edges = dict(db.execute("SELECT opened,opener FROM edges"))
             nodes = {row[0]: row[1:] for row in db.execute("SELECT id,closed_at,seen FROM nodes")}
             leases = list(db.execute("SELECT id,pid,started FROM leases"))
@@ -385,6 +428,11 @@ class SessionLinks:
         children = {}
         for child, parent in edges.items():
             children.setdefault(parent, []).append(child)
+        def unknown(owner):
+            project = projects.get(owner)
+            return owner in unknown_sessions or bool(unknown_projects and owner.startswith("claude:") and
+                (project is None or any(failed == project or failed in project.parents for failed in unknown_projects)))
+        degraded = degraded or unknown(key)
         if except_opened is not None and edges.get(except_opened) != key:
             return {"blocked": True, "readyAt": None, "hasChildren": key in children}
         if any(owner == key for (owner,) in launches):
@@ -408,6 +456,8 @@ class SessionLinks:
                 blocked = True
                 continue
             visited.add(child)
+            if unknown(child):
+                blocked = True
             if any(owner == child for (owner,) in launches):
                 blocked = True
             todo.extend(children.get(child, ()))
@@ -1548,16 +1598,32 @@ def auth_cli(args):
         return 1
 
 
+class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    def _open(self):
+        # RotatingFileHandler otherwise recreates bridge.log using the process umask.
+        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.fchmod(fd, 0o600)
+        os.close(fd)
+        return super()._open()
+
+
+def log_internal_error(logger, event, error):
+    function, line = "unknown", 0
+    trace = error.__traceback__
+    while trace is not None:
+        if trace.tb_frame.f_code.co_filename == __file__:
+            function, line = trace.tb_frame.f_code.co_name, trace.tb_lineno
+        trace = trace.tb_next
+    logger.info("%s type=%s at=rc_bridge.py:%s:%d", event, type(error).__name__, function, line)
+
+
 def make_logger(state):
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = state / "bridge.log"
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    os.fchmod(fd, 0o600)
-    os.close(fd)
     logger = logging.getLogger("rc_bridge." + uuid.uuid4().hex)
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    handler = logging.handlers.RotatingFileHandler(str(path), maxBytes=1024 * 1024, backupCount=2)
+    handler = PrivateRotatingFileHandler(str(path), maxBytes=1024 * 1024, backupCount=2)
     handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     logger.addHandler(handler)
     return logger
@@ -2519,7 +2585,7 @@ class ClaudeFiles:
         self.more, self.boundary = False, None
         self.index = None
 
-    def entries(self, directory=None):
+    def entries(self, directory=None, on_error=None):
         if self.index is not None:
             slug = re.sub(r"[^a-zA-Z0-9]", "-", directory) if directory else None
             return [entry for entry in self.index if not directory or Path(entry[1]).parent.name == slug or
@@ -2549,14 +2615,18 @@ class ClaudeFiles:
                                     path = Path(entry.path)
                                     self.paths[path.stem] = path
                                     found.append((info.st_mtime_ns, entry.path, info))
-                    except PermissionError:
-                        raise ApiError(503, "claude_sessions_unreadable", "Không đọc được thư mục session Claude.")
-                    except OSError:
+                    except OSError as error:
+                        if on_error is not None:
+                            on_error(Path(project.path), error)
+                        elif isinstance(error, PermissionError):
+                            raise ApiError(503, "claude_sessions_unreadable", "Không đọc được thư mục session Claude.")
                         continue
         except FileNotFoundError:
             return []
-        except OSError:
-            raise ApiError(503, "claude_sessions_unreadable", "Không đọc được thư mục session Claude.")
+        except OSError as error:
+            if on_error is None:
+                raise ApiError(503, "claude_sessions_unreadable", "Không đọc được thư mục session Claude.")
+            on_error(self.projects, error)
         return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                       reverse=True)
 
@@ -5629,6 +5699,7 @@ class Bridge:
             if self.closed.is_set():
                 return
             self.scan_running = True
+        started, new_relations = time.monotonic(), 0
         try:
             observed_at = time.monotonic()
             processes = process_snapshot()
@@ -5641,15 +5712,35 @@ class Bridge:
                 helper_pids = {process.pid for process in self.helper_processes}
             excluded = excluded_processes(processes, set(roots) | helper_pids)
             snapshots, registry, indexes = {}, dict(roots), {}
+            unreadable = set()
+
+            def index_error(project, error):
+                unreadable.add(project)
+                with self.session_links.lock:
+                    self.session_links.native_unknown_projects.add(project)
+                    self.session_links.native_project_at[project] = time.monotonic()
+                log_internal_error(self.log, "sessions.native_scan_error", error)
+
             with self.signals_lock:
                 for aid, signals in self.claude_signals.items():
                     snapshots[aid] = signals.snapshot(excluded, processes=processes)
                     registry.update({pid: native if self.legacy_projects else aid + ":" + native
                                      for pid, native in signals.pids.items()})
-                    indexes[aid] = [entry for entry in ClaudeFiles(self.file_accounts[aid].projects).entries()
+                    files = self.file_accounts[aid]
+                    indexes[aid] = [entry for entry in ClaudeFiles(files.projects).entries(on_error=index_error)
                                     if Path(entry[1]).stem not in self.helper_ids]
+                    # Retain prior metadata for unreadable projects, so a bad
+                    # project neither disappears nor aborts other accounts.
+                    indexed_paths = {entry[1] for entry in indexes[aid]}
+                    indexes[aid].extend(entry for entry in files.index or [] if
+                        any(failed == Path(entry[1]).parent or failed in Path(entry[1]).parents for failed in unreadable)
+                        and entry[1] not in indexed_paths)
+                    if files.projects not in unreadable:
+                        with self.session_links.lock:
+                            self.session_links.native_unknown_projects.discard(files.projects)
             self.agy.conversation_statuses()
             self.agy.native = self.agy.list_native()
+            new_relations = self.discover_native_children(indexes)
             live = self._process_signals(processes, excluded, indexes, registry, links)
             with self.lock:
                 self.check_open()
@@ -5665,6 +5756,9 @@ class Bridge:
             # Reuse the same metadata/process snapshot; never open transcripts here.
             self.auto_archive(indexes, apply=refresh)
         finally:
+            duration_ms = (time.monotonic() - started) * 1000
+            if duration_ms >= 1000 or new_relations:
+                self.log.info("sessions.refresh_snapshot duration_ms=%.1f new_relations=%d", duration_ms, new_relations)
             with self.scan_condition:
                 self.scan_running = False
                 self.scan_condition.notify_all()
@@ -5763,17 +5857,34 @@ class Bridge:
                 self.session_links.held(self.relation_key(session["backend"], session["id"])))
 
     def inactivity_protected(self, session):
+        return self.inactivity_hold_reason(session) is not None
+
+    def inactivity_hold_reason(self, session):
         sid = session["id"]
         runtime = self.runtimes.get(sid)
-        return bool(session.get("state") in ("running", "waiting") or
+        if (session.get("state") in ("running", "waiting") or
                     session.get("status") in ("busy", "active") or
                     self.process_live.get(sid, {}).get("liveKind") == "headless" or
                     runtime and (runtime.status == "busy" or runtime.stopping or
                         runtime.process is not None and runtime.process.poll() is None or
                         getattr(runtime, "turn_done", None) is not None and not runtime.turn_done.is_set()) or
-                    any(value["request"]["sessionId"] == sid for value in self.pending.values()) or
-                    self.relation_protected(session) or
-                    self.session_links.held(self.relation_key(session["backend"], sid)))
+                    any(value["request"]["sessionId"] == sid for value in self.pending.values())):
+            return "running"
+        if self.session_links.held(self.relation_key(session["backend"], sid)):
+            return "held"
+        if self.relation_protected(session):
+            return "relation"
+        return None
+
+    def inactivity_age_reason(self, session, flag, cutoff):
+        activity = self.activity_time(session, flag)
+        if not self.auto_archive_minutes or not activity or activity > cutoff:
+            return "recent"
+        if (flag.get("restoreHold") or 0) > cutoff:
+            return "restore_hold"
+        if (flag.get("viewedAt") or 0) >= cutoff:
+            return "viewed"
+        return None
 
     def own_archive_protected(self, session):
         sid = session["id"]
@@ -5931,6 +6042,8 @@ class Bridge:
                 self.session_links.observe(key, value["closed"], value.get("closedAt"))
             key = self.relation_key(**body["session"])
             takeover = self.relation_key(**body["takeover"]) if "takeover" in body else None
+            if key.startswith("claude:"):
+                self.discover_session_children(key.split(":", 1)[1])
             return self.session_links.check(key, lambda child, seen: supplied.get(child)
                 if child in supplied else self.relation_closed(child, seen), takeover)
         except (ValueError, KeyError, TypeError):
@@ -5948,6 +6061,8 @@ class Bridge:
             raise ApiError(400, "invalid_relationship", "Bảo vệ phiên không hợp lệ.")
 
     def relation_protected(self, session, except_opened=None):
+        if session["backend"] == "claude":
+            self.discover_session_children(session["id"])
         result = self.session_links.check(self.relation_key(session["backend"], session["id"]),
                                           self.relation_closed, except_opened)
         return result["blocked"] or result["readyAt"] is not None and self.clock() < result["readyAt"]
@@ -5957,62 +6072,142 @@ class Bridge:
         with self.session_links.connect() as db:
             return {"edges": [{"opener": ref_json(parent), "opened": ref_json(child)}
                               for child, parent in db.execute("SELECT opened,opener FROM edges")],
-                    "degraded": self.session_links.degraded or self.session_links.native_degraded}
+                    "degraded": self.session_links.degraded or self.session_links.native_degraded or
+                                bool(self.session_links.native_unknown_projects or self.session_links.native_unknown_sessions)}
 
     def discover_native_children(self, indexes):
         with self.session_links.native_scan_lock:
             with self.session_links.lock:
-                self.session_links.native_degraded = True
-            self._discover_native_children(indexes)
+                self.session_links.native_degraded = not self.session_links.native_scan_completed
+            try:
+                return self._discover_native_children(indexes)
+            except Exception as error:
+                # A failed refresh cannot erase the last completed observation.
+                log_internal_error(self.log, "sessions.native_scan_error", error)
+                return 0
+
+    @staticmethod
+    def _read_native_children(project, native, parent):
+        directory = project / native
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            # A missing session or project directory just means no native data.
+            try:
+                project_info = project.lstat()
+            except FileNotFoundError:
+                return []
+            if not stat.S_ISDIR(project_info.st_mode):
+                raise ValueError("Invalid project directory")
+            return []
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Invalid session directory")
+        found = []
+        with os.scandir(directory) as entries:
+            subagents = [entry.path for entry in entries if entry.name == "subagents"
+                         and entry.is_dir(follow_symlinks=False)]
+        for directory in subagents:
+            with os.scandir(directory) as children:
+                for entry in children:
+                    if (re.fullmatch(r"agent-[\w-]+\.jsonl", entry.name) and
+                            entry.is_file(follow_symlinks=False)):
+                        found.append((parent, parent + ":" + Path(entry.name).stem, entry.path))
+        return found
+
+    def discover_session_children(self, sid, transcript=None):
+        """A safety preflight reads only this Claude session's native directory.
+
+        It never waits for the full scan's filesystem work, and a successful local
+        read cannot clear an error covering other sessions in the same project.
+        """
+        sid = self.session_id(sid)
+        with self.lock:
+            self.check_open()
+            row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            value = json.loads(row[0]) if row else {}
+            account = value.get("account", sid.split(":")[0] if ":" in sid else self.default_account)
+            files = self.file_accounts.get(account)
+            if files is None or value.get("backend", "claude") != "claude":
+                return 0
+            native = value.get("nativeId", sid.split(":")[-1])
+            transcript = transcript or files.paths.get(native)
+            if transcript is None:
+                transcript = next((Path(name) for _, name, _ in files.index or []
+                                   if Path(name).stem == native), None)
+            if transcript is None and value.get("directory"):
+                transcript = files.projects / re.sub(r"[^a-zA-Z0-9]", "-", value["directory"]) / (native + ".jsonl")
+        parent = self.relation_key("claude", sid)
+        if transcript is None:
+            with self.session_links.lock:
+                self.session_links.native_unknown_sessions.add(parent)
+            return 0
+        project, observed_at = Path(transcript).parent, time.monotonic()
+        try:
+            relations = self._read_native_children(project, native, parent)
+            added, rejected = self.session_links.merge_native_children(relations)
+            if rejected:
+                raise ValueError("Conflicting native relationship")
+        except Exception as error:
+            with self.session_links.lock:
+                self.session_links.native_projects[parent] = project
+                self.session_links.native_unknown_projects.add(project)
+                self.session_links.native_project_at[project] = observed_at
+            log_internal_error(self.log, "sessions.native_scan_error", error)
+            return 0
+        with self.session_links.lock:
+            self.session_links.native_projects.update({key: project for _, key, _ in relations})
+            self.session_links.native_projects[parent] = project
+            self.session_links.native_unknown_sessions.discard(parent)
+            self.session_links.native_scan_completed = True
+            self.session_links.native_degraded = False
+        return added
 
     def _discover_native_children(self, indexes):
         # Claude's own UUID/subagents/agent-ID paths are native ownership
         # metadata. No title, shared cwd or creation-time inference is used.
-        unknown = set(self.session_links.native_unknown_projects)
+        observed_at = time.monotonic()
+        projects, owners, relations, unknown = {}, {}, [], set()
         for account, entries in indexes.items():
-            projects = {}
             for _, filename, _ in entries:
                 transcript = Path(filename)
-                projects.setdefault(transcript.parent, set()).add(transcript.stem)
-            # DirEntry names/types avoid two path probes for every transcript.
-            # Discover every actual indexed session directory; no sampled or
-            # truncated scan can incorrectly release an opener's tree guard.
-            for project, ids in projects.items():
-                project_unknown = False
+                parent = self.relation_key("claude", transcript.stem if self.legacy_projects else
+                                           account + ":" + transcript.stem)
+                projects.setdefault(transcript.parent, {})[transcript.stem] = parent
+                owners[parent] = transcript.parent
+        for project, parents in projects.items():
+            try:
+                with os.scandir(project) as children:
+                    directories = [entry.name for entry in children if entry.name in parents
+                                   and entry.is_dir(follow_symlinks=False)]
+            except OSError as error:
+                unknown.add(project)
+                log_internal_error(self.log, "sessions.native_scan_error", error)
+                continue
+            for native in directories:
                 try:
-                    with os.scandir(project) as children:
-                        directories = [entry.path for entry in children
-                                       if entry.name in ids and entry.is_dir(follow_symlinks=False)]
-                except OSError:
+                    found = self._read_native_children(project, native, parents[native])
+                    relations.extend(found)
+                    owners.update({child: project for _, child, _ in found})
+                except (OSError, ValueError) as error:
+                    if project not in unknown:
+                        log_internal_error(self.log, "sessions.native_scan_error", error)
                     unknown.add(project)
-                    continue
-                for child_directory in directories:
-                    try:
-                        with os.scandir(child_directory) as entries:
-                            subagents = [entry.path for entry in entries if entry.name == "subagents"
-                                         and entry.is_dir(follow_symlinks=False)]
-                        native = Path(child_directory).name
-                        parent = self.relation_key("claude", native if self.legacy_projects else account + ":" + native)
-                        for directory in subagents:
-                            with os.scandir(directory) as children:
-                                for entry in children:
-                                    if (not re.fullmatch(r"agent-[\w-]+\.jsonl", entry.name) or
-                                            not entry.is_file(follow_symlinks=False)):
-                                        continue
-                                    self.session_links.add(parent, child := parent + ":" + Path(entry.name).stem)
-                                    with self.session_links.connect() as db:
-                                        db.execute("INSERT OR REPLACE INTO native_children VALUES (?,?)", (child, entry.path))
-                    except (OSError, ValueError):
-                        # Missing evidence must retain the tree gate without
-                        # hiding the rest of a healthy session list.
-                        project_unknown = True
-                if project_unknown:
-                    unknown.add(project)
-                else:
-                    unknown.discard(project)
+        added, rejected = self.session_links.merge_native_children(relations)
+        if rejected:
+            unknown.update(owners[parent] for parent in rejected)
+            self.log.info("sessions.native_scan_error type=ValueError")
         with self.session_links.lock:
-            self.session_links.native_unknown_projects = unknown
-            self.session_links.native_degraded = bool(unknown)
+            self.session_links.native_projects.update(owners)
+            self.session_links.native_unknown_sessions.difference_update(owners)
+            for project in projects:
+                if self.session_links.native_project_at.get(project, -1) <= observed_at:
+                    self.session_links.native_project_at[project] = observed_at
+                    self.session_links.native_unknown_projects.discard(project)
+                    if project in unknown:
+                        self.session_links.native_unknown_projects.add(project)
+            self.session_links.native_scan_completed = True
+            self.session_links.native_degraded = False
+        return added
 
     def auto_archive(self, indexes, apply=True):
         """Metadata only; a bounded batch, with short per-session transactions.
@@ -6075,6 +6270,7 @@ class Bridge:
                          "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity,archive_reason FROM session_flags")}
         if not apply:
             return 0
+        held = dict.fromkeys(("recent", "viewed", "restore_hold", "running", "relation", "held", "process_probe", "error"), 0)
         cutoff = time.time() - self.auto_archive_minutes * 60
         candidates = []
         for sid, source in sources.items():
@@ -6085,10 +6281,11 @@ class Bridge:
             if (self.should_restore_archive(flag, latest) or
                     flag.get("archived") and flag.get("archiveReason") == "completed" and
                     latest > (flag.get("archiveActivity") or latest) or
-                    not flag.get("archived") and self.auto_archive_minutes and latest and
-                    max(latest, flag.get("restoreHold") or 0) <= cutoff and (flag.get("viewedAt") or 0) < cutoff):
+                    not flag.get("archived") and self.inactivity_age_reason(source, flag, cutoff) is None):
                 candidates.append((sid, source))
-        changed = 0
+            elif not flag.get("archived"):
+                held[self.inactivity_age_reason(source, flag, cutoff)] += 1
+        changed, archived = 0, 0
         for sid, source in candidates:
             if changed >= 200 or self.closed.is_set():
                 break
@@ -6098,6 +6295,7 @@ class Bridge:
                 if sid in paths:
                     info = os.stat(paths[sid], follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):
+                        held["error"] += 1
                         continue
                     source["updatedAt"] = latest_timestamp(source["updatedAt"], timestamp(info.st_mtime))
                     if source.get("completionSignature") != (info.st_mtime_ns, info.st_size):
@@ -6110,19 +6308,24 @@ class Bridge:
                                           any(value["request"]["sessionId"] == sid for value in self.pending.values()))
                     restore = self.should_restore_archive(flag, activity, source)
                     # Restore holds and successful-turn evidence also apply to the legacy timer.
-                    eligible = (not flag.get("archived") and self.auto_archive_minutes and activity
-                                and max(activity, flag.get("restoreHold") or 0) <= cutoff
-                                and (flag.get("viewedAt") or 0) < cutoff
-                                and not self.inactivity_protected(source) and getattr(self.processes, "available", True))
                     if flag.get("archiveReason") == "completed" and flag.get("archived") and not restore:
                         continue
-                    if not restore and not eligible:
-                        continue
+                    if not restore:
+                        if flag.get("archived"):
+                            continue
+                        reason = self.inactivity_age_reason(source, flag, cutoff)
+                        if reason is None:
+                            reason = ("process_probe" if not getattr(self.processes, "available", True) else
+                                      self.inactivity_hold_reason(source))
+                        if reason:
+                            held[reason] += 1
+                            continue
                     if self.auto_archive_dry_run:
                         changed += 1
                         continue
                     self.set_archive(sid, not restore, activity, reason=None if restore else "inactive")
                     changed += 1
+                    archived += int(not restore)
                     # Only publish already known full metadata, never read a transcript.
                     value = stored.get(sid) or agy.get(sid)
                     if value is None and sid in paths:
@@ -6133,15 +6336,16 @@ class Bridge:
                         value = self.apply_flags(dict(value, **source), restore=False)
                         self.bus.emit("session.updated", sid, value, source["backend"])
             except Exception:
+                held["error"] += 1
                 continue  # One damaged/disappearing session must not stop the batch.
-        self.log.info("sessions.auto_archive count=%d dry_run=%s", changed, self.auto_archive_dry_run)
+        self.log.info("sessions.auto_archive count=%d dry_run=%s archived=%d %s", changed, self.auto_archive_dry_run,
+                      archived, " ".join("%s=%d" % item for item in held.items()))
         return changed
 
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None):
         with self.lock:
             self.check_open()
         matches, pids = {}, dict(registry)
-        self.discover_native_children(indexes)
         exact = set(registry) | {pid for pid, row in processes.items() if row.get("nativeId")}
         unidentified = {pid: process_cwd(pid) for pid, row in processes.items() if pid not in excluded
                         and row.get("backend") == "claude" and row.get("headless") and not row.get("nativeId")}
@@ -6263,6 +6467,7 @@ class Bridge:
             signals = ClaudeSignals(self.accounts[aid]["configDir"])
             available, live, jobs = signals.snapshot(excluded, processes, session_id=native)
             registry.update({pid: key if self.legacy_projects else aid + ":" + key for pid, key in signals.pids.items()})
+            self.discover_session_children(sid)
         live_processes = self._process_signals(processes, excluded, indexes, registry, links, target=sid)
         with self.lock:
             if self.closed.is_set():
@@ -9081,6 +9286,48 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # HTTP paths, credentials and request bodies never enter logs.
 
+    def metric_route(self):
+        # Only literal endpoint names can enter logs. Decode for matching, then
+        # discard queries and every variable segment, including unknown routes.
+        try:
+            parts = [unquote(part) for part in urlsplit(self.path).path.strip("/").split("/")]
+        except (ValueError, AttributeError):
+            return "/:id"
+        routes = ("/events", "/info", "/accounts", "/permissions", "/models", "/sessions",
+                  "/session-links", "/session-links/check", "/session-links/protect", "/projects/resolve",
+                  "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
+                  "/accounts/:id/restore", "/accounts/:id/logout", "/permissions/:id/reply",
+                  "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
+                  "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
+                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/recover",
+                  "/sessions/:id/view")
+        for route in routes:
+            template = route.strip("/").split("/")
+            if len(parts) == len(template) and all(expected == ":id" or expected == actual
+                                                  for expected, actual in zip(template, parts)):
+                return route
+        return "/:id"
+
+    def handle_one_request(self):
+        self.request_started = time.monotonic()
+        self.response_status, self.response_error = None, "-"
+        try:
+            super().handle_one_request()
+        finally:
+            duration_ms = (time.monotonic() - self.request_started) * 1000
+            route = self.metric_route()
+            if (self.response_status is not None and route != "/events" and
+                    (self.response_status >= 400 or duration_ms >= 1000)):
+                method = getattr(self, "command", None)
+                if method not in ("GET", "POST", "PATCH", "DELETE", "PUT", "HEAD", "OPTIONS", "CONNECT", "TRACE"):
+                    method = "OTHER"
+                self.server.bridge.log.info("http.request method=%s route=%s status=%d code=%s duration_ms=%.1f",
+                                            method, route, self.response_status, self.response_error, duration_ms)
+
+    def send_response(self, code, message=None):
+        self.response_status = code
+        super().send_response(code, message)
+
     def do_GET(self):
         self.dispatch()
 
@@ -9097,6 +9344,9 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(code, {"error": {"code": "http_error", "message": "Yêu cầu HTTP không hợp lệ."}})
 
     def respond(self, status, body, headers=None):
+        error = body.get("error") if isinstance(body, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        self.response_error = code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code) else "-"
         raw = encode(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -9263,8 +9513,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(error.status, {"error": {"code": error.code, "message": error.message}})
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception:
-            bridge.log.info("http.internal_error")
+        except Exception as error:
+            log_internal_error(bridge.log, "http.internal_error", error)
             self.respond(500, {"error": {"code": "internal_error", "message": "Bridge gặp lỗi nội bộ."}})
 
     def events(self):
