@@ -110,6 +110,40 @@ void main() {
       },
     );
   }
+  for (final finishes in [true, false]) {
+    test(
+      'pending auth probe ${finishes ? 'is awaited' : 'is not reported as logged out'}',
+      () async {
+        service = HandoffService(runner: runner, authPollDelay: Duration.zero);
+        final account = wire.accountsFixture.last
+          ..['loggedIn'] = null
+          ..['authReason'] = 'checking';
+        if (finishes) {
+          Timer.run(() => account['loggedIn'] = true);
+          expect(
+            (await transfer(
+              AgentBackendId.claude,
+              AgentBackendId.claude,
+            )).accepted,
+            isTrue,
+          );
+        } else {
+          await expectLater(
+            transfer(AgentBackendId.claude, AgentBackendId.claude),
+            throwsA(
+              isA<StateError>().having(
+                (e) => e.message,
+                'message',
+                contains('Đang kiểm tra'),
+              ),
+            ),
+          );
+          expect(wire.creates, 0);
+        }
+      },
+    );
+  }
+
   test('target OpenCode summary uses destination model and mechanical fallback on error', () async {
     runner.fail = true;
     final link = await transfer(AgentBackendId.claude, AgentBackendId.opencode);

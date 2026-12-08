@@ -118,6 +118,7 @@ class BridgeAccount {
   final String configDir;
   final bool? loggedIn;
   final String? authReason;
+  bool get authChecking => loggedIn == null && authReason == 'checking';
   String get authStatusMessage => switch (authReason) {
     'checking' =>
       'Chưa xác minh đăng nhập: CLI đang phản hồi chậm. Hãy kiểm tra lại.',

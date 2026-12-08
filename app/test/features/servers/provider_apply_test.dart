@@ -260,6 +260,32 @@ void main() {
     },
   );
 
+  for (final failDispose in [false, true]) {
+    test('removed auth still connected via env/config is not a failure '
+        '(${failDispose ? 'restart once' : 'reload only'})', () async {
+      final client = FakeProviderClient()
+        ..failDispose = failDispose
+        ..connected.add('fixture-provider');
+      final commands = <String>[];
+      final result = await const ProviderApplier().apply(
+        client: client,
+        ssh: restartFixture(commands),
+        changes: const [
+          ProviderChange(
+            providerKey: 'fixture-provider',
+            shouldExist: false,
+            auth: true,
+          ),
+        ],
+      );
+      expect(result.applied, isTrue);
+      expect(
+        commands.where((c) => c == OpencodeBootstrap.restartCommand),
+        hasLength(failDispose ? 1 : 0),
+      );
+    });
+  }
+
   test('unsupported disposal keeps the guarded restart fallback', () async {
     final client = FakeProviderClient()..failDispose = true;
     final commands = <String>[];

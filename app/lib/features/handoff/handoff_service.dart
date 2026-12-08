@@ -242,8 +242,10 @@ class HandoffService {
   HandoffService({
     this.runner = const TemporaryPromptRunner(),
     this.canArchiveNativeSource,
+    this.authPollDelay = const Duration(seconds: 1),
   });
   final TemporaryPromptRunner runner;
+  final Duration authPollDelay;
   // Integration point for task 086's native session tree guard.
   final Future<bool> Function(OpencodeClient client, LaneLink link)?
   canArchiveNativeSource;

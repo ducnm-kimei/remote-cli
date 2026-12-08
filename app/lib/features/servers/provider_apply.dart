@@ -93,9 +93,13 @@ class ProviderApplier {
       // Older builds lack a dispose endpoint. Verify, then use the same guarded
       // restart fallback; never include response bodies or credentials in errors.
     }
+    var reloaded = disposed;
     Future<bool> verified() async {
       try {
         for (final change in changes) {
+          // Removing auth cannot disconnect a provider that env/config still
+          // supplies; once the server has reloaded there is nothing to retry.
+          if (reloaded && change.auth && !change.shouldExist) continue;
           if (!await change.verified(client)) return false;
         }
         return true;
@@ -140,6 +144,7 @@ class ProviderApplier {
         'Đã dừng/khởi động lại nhưng opencode chưa sẵn sàng.',
       );
     }
+    reloaded = true;
     if (!await verified()) {
       throw ProviderApplyException(
         ProviderApplyStep.verify,

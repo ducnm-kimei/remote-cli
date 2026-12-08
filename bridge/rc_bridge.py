@@ -2366,7 +2366,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 8
+    METADATA_VERSION = 9
 
     def __init__(self, projects, db=None):
         self.projects = Path(projects)
@@ -2422,7 +2422,8 @@ class ClaudeFiles:
         signature = (info.st_mtime_ns, info.st_size)
         cached = self.cache.get(key)
         previous = dict(cached[1]) if cached else {}
-        if cached and cached[0] == signature:
+        # A bounded read that has not found a title is incomplete for full reads.
+        if cached and cached[0] == signature and (bounded or not cached[1].get("titlePending")):
             return dict(cached[1])
         if self.db:
             old = self.db.execute("SELECT value FROM claude_metadata WHERE path=?", (key,)).fetchone()
@@ -2433,6 +2434,7 @@ class ClaudeFiles:
             if row:
                 value = json.loads(row[0])
                 if (value.get("metadataVersion") == self.METADATA_VERSION and
+                        (bounded or not value.get("titlePending")) and
                         "origin" in value and "state" in value):
                     self.cache[key] = (signature, value)
                     return dict(value)
@@ -2490,6 +2492,10 @@ class ClaudeFiles:
             response.candidate = None
             turn.state = "idle"  # An incomplete final record may still be streaming.
             turn.ended = False
+        scanned = ""
+        if not title and info.st_size > len(head):
+            # Transcripts are append-only, so a title found once stays valid.
+            title = scanned = previous.get("scannedTitle", "")
         if not bounded and not title and info.st_size > len(head):
             # A long slash-command preamble can push the first real request out
             # of the head window. Stream only until that request, once per cache
@@ -2505,6 +2511,7 @@ class ClaudeFiles:
                 title = next((part.get("text", "").strip()[:120] for part in content_of(row)
                               if part.get("type") == "text" and real_user_title(part.get("text"))), "")
                 if title:
+                    scanned = title
                     break
         session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code · " + (Path(directory).name or "/"),
                    "directory": directory, "createdAt": created or timestamp(info.st_mtime),
@@ -2513,6 +2520,10 @@ class ClaudeFiles:
                      "lastUserAt": last_user_at,
                      "metadataVersion": self.METADATA_VERSION}
         session["createdAtTrusted"] = bool(timestamp_seconds(created))
+        if scanned:
+            session["scannedTitle"] = scanned
+        elif bounded and not title and info.st_size > len(head):
+            session["titlePending"] = True
         if previous.get("createdAtTrusted") and timestamp_seconds(previous.get("createdAt")):
             session.update(createdAt=previous["createdAt"], createdAtTrusted=True)
         merge_response(session, previous)
@@ -5274,6 +5285,18 @@ class Bridge:
                  "sandboxes": sorted(path for path in paths if path != root)}
                 for root, paths in sorted(roots.items())]
 
+    def resolve_title(self, session):
+        if not session.pop("titlePending", False):
+            return
+        native = session.get("nativeId", session["id"].split(":")[-1])
+        files = self.file_accounts.get(session.get("account", self.default_account))
+        path = files and files.paths.get(native)
+        if path:
+            try:
+                session["title"] = files.metadata(path, path.stat())["title"]
+            except OSError:
+                pass
+
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False, order=None):
         if backend not in (None, "claude", "antigravity", "opencode"):
             raise ApiError(400, "unsupported_backend", "Backend không được hỗ trợ.")
@@ -5367,6 +5390,7 @@ class Bridge:
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
                     if stored["title"] in ("Claude Code", "Antigravity") or not real_user_title(stored["title"]):
                         stored["title"] = sessions[sid]["title"]
+                        stored["titlePending"] = sessions[sid].get("titlePending", False)
                     stored["status"] = sessions[sid]["status"]
                 if stored["backend"] == "claude" and sid not in self.runtimes:
                     # A recent bridge transcript is not evidence of a live CLI.
@@ -5392,15 +5416,37 @@ class Bridge:
                                if (not directory or value["directory"] == directory) and
                                (archived is None or value["archived"] == archived) and
                                (boundary_key is None or response_sort_key(value) > boundary_key)), key=response_sort_key)
+                # The first page also carries every live session, however old its
+                # last answer; the cursor remembers them so later pages skip them.
+                sent = {key[5:] for key in cursors if key.startswith("live:")}
+                rows = [value for value in rows if value["id"] not in sent]
                 page = rows[:limit]
+                if not before:
+                    extra = [value for value in rows[limit:]
+                             if value.get("status") in ("busy", "active") or
+                             value.get("state") in ("running", "waiting") or
+                             value.get("liveOnTerminal") or value.get("liveKind") or
+                             value.get("waitingFor") or value["id"] in waiting_ids]
+                    sent = {value["id"] for value in extra}
+                else:
+                    extra = []
+                last = page[-1] if page else None
+                more = any(value["id"] not in sent for value in rows[limit:])
+                page = page + extra
+                # Titles beyond the head window are read only for returned rows.
+                for value in page:
+                    self.resolve_title(value)
+                self.db.commit()
                 # Recovery retains its existing exact semantics, only for rows
                 # actually returned. Metadata discovery never scans transcripts in full.
                 for value in page:
                     self.refresh_recovery(value)
                 cursor = None
-                if len(rows) > limit and page:
-                    key = response_sort_key(page[-1])
-                    cursor = base64.urlsafe_b64encode(encode({"response-v1": [timestamp(-key[0]), key[1]]}).encode()).decode()
+                if more and last:
+                    key = response_sort_key(last)
+                    position = {"live:" + sid: [sid, ""] for sid in sent}
+                    position["response-v1"] = [timestamp(-key[0]), key[1]]
+                    cursor = base64.urlsafe_b64encode(encode(position).encode()).decode()
                 return page, cursor
             for aid in list(self.accounts) + ["antigravity"]:
                 rows = sorted((row for row in sessions.values()

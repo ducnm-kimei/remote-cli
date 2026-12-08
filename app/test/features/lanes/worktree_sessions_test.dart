@@ -132,8 +132,7 @@ class _Server {
           {'id': path == '/permission' ? 'per' : 'que', 'sessionID': 'task'},
         ];
       }
-    } else if (path != '/session/task/message' &&
-        path != '/session/task/todo') {
+    } else if (!path.endsWith('/message') && path != '/session/task/todo') {
       request.response.statusCode = 404;
     }
     request.response.headers.contentType = ContentType.json;
@@ -168,7 +167,13 @@ class _Harness {
   Future<void> start() async {
     state;
     await Future<void>.delayed(Duration.zero);
+    await refresh();
+  }
+
+  // History windows are read after the snapshot is published.
+  Future<void> refresh() async {
     await controller.refresh();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
   }
 }
 
@@ -298,7 +303,7 @@ void main() {
 
       server.rows.add(_session('fresh', '$_root/.worktrees/083'));
       server.requests.clear();
-      await harness.controller.refresh();
+      await harness.refresh();
       _expectResponseReads(server, {'fresh'});
       expect(harness.state.lanes['fresh']!.projectId, 'repo');
       expect(harness.state.worktreeLabel(harness.state.lanes['fresh']!), '083');
@@ -345,7 +350,7 @@ void main() {
     _expectResponseReads(server, {'root', 'archived', 'handoff', 'onboarding'});
     expect(server.requests, hasLength(34));
     server.requests.clear();
-    await harness.controller.refresh();
+    await harness.refresh();
     _expectSessions(harness);
     expect(server.count('/experimental/session'), 0);
     _expectResponseReads(server, {});

@@ -42,9 +42,7 @@ extension _AccountTransfer on HandoffService {
       final sourceClient = sessionClient(client, lane.id) ?? client;
       final source = await _ensureSourceIdle(client, lane, bridge: bridge);
       if (target.backend == AgentBackendId.claude && bridge != null) {
-        final account = (await bridge.accounts(refresh: true))
-            .where((a) => a.id == target.account)
-            .firstOrNull;
+        final account = await _checkedAccount(bridge, target.account);
         if (account == null ||
             account.loggedIn != true ||
             account.hidden ||
@@ -224,6 +222,25 @@ extension _AccountTransfer on HandoffService {
     return operation.whenComplete(() => _running.remove(key));
   }
 
+  // An unfinished auth probe is not a logout: wait for it, then say so.
+  Future<BridgeAccount?> _checkedAccount(
+    RcBridgeClient bridge,
+    String? id,
+  ) async {
+    final account = (await bridge.accountsWhenChecked(
+      waitFor: (a) => a.id == id && !a.hidden,
+      delay: authPollDelay,
+    )).where((a) => a.id == id).firstOrNull;
+    if (account != null && !account.hidden && account.loggedIn == null) {
+      throw StateError(
+        account.authChecking
+            ? 'Đang kiểm tra đăng nhập tài khoản đích. Hãy thử lại sau ít giây.'
+            : account.authStatusMessage,
+      );
+    }
+    return account;
+  }
+
   Future<BridgeSession?> _ensureSourceIdle(
     OpencodeClient client,
     OpencodeSession source, {
@@ -345,9 +362,7 @@ extension _AccountTransfer on HandoffService {
     }
     if (created == null) {
       if (link.targetBackend == AgentBackendId.claude && bridge != null) {
-        final account = (await bridge.accounts(refresh: true))
-            .where((a) => a.id == link.targetAccount)
-            .firstOrNull;
+        final account = await _checkedAccount(bridge, link.targetAccount);
         if (account == null ||
             account.loggedIn != true ||
             account.hidden ||

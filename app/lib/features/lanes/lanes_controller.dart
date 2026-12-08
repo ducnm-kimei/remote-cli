@@ -158,6 +158,9 @@ class LanesController extends Notifier<LaneState> {
   Timer? _treePresence;
   final _responseReads = <String, Future<void>>{};
   final _responseReadVersions = <String, String>{};
+  List<OpencodeSession> _historyCandidates = const [];
+  final _failedHistory = <String>{};
+  OpencodeClient? _backfilling;
 
   void _cacheResponse(Lane lane) {
     unawaited(
@@ -1117,6 +1120,7 @@ class LanesController extends Notifier<LaneState> {
               for (final lane in state.lanes.values) {
                 _cacheResponse(lane);
               }
+              unawaited(_backfillResponses(client, generation));
               for (final backend in synchronizedBackends) {
                 final source = backend == AgentBackendId.opencode
                     ? 'opencode'
@@ -1168,6 +1172,66 @@ class LanesController extends Notifier<LaneState> {
             });
     _refreshing = operation;
     return operation;
+  }
+
+  String _historyVersion(OpencodeSession session) =>
+      session.updatedAt?.microsecondsSinceEpoch.toString() ?? 'unknown';
+
+  // At most eight 20-message windows per snapshot. A revision is marked as
+  // inspected only after a successful read; failures queue behind fresh ones.
+  Future<void> _backfillResponses(OpencodeClient client, int generation) async {
+    if (identical(_backfilling, client)) return;
+    _backfilling = client;
+    final pending = [..._historyCandidates]
+      ..sort(
+        (a, b) =>
+            (_failedHistory.contains(a.id) ? 1 : 0) -
+            (_failedHistory.contains(b.id) ? 1 : 0),
+      );
+    try {
+      for (final session in pending.take(8)) {
+        if (!_current(generation)) return;
+        try {
+          final page = await client.messagePage(
+            session.id,
+            directory: session.directory,
+            limit: 20,
+          );
+          if (!_current(generation)) return;
+          final response = latestResponseFromHistory(
+            page.messages,
+            requireOutcome: client.protocol == OpencodeProtocol.v2,
+          );
+          _failedHistory.remove(session.id);
+          final lane = state.lanes[session.id];
+          if (lane != null && response != null) {
+            state = state.copyWith(
+              lanes: {
+                ...state.lanes,
+                lane.id: lane.copyWith(
+                  lastAssistantResponse:
+                      lane.lastAssistantResponse?.advance(response) ?? response,
+                ),
+              },
+            );
+          }
+          await ref
+              .read(assistantResponseStoreProvider)
+              .record(
+                serverId,
+                session.id,
+                createdAt: session.createdAt,
+                response: response,
+                inspectedVersion: _historyVersion(session),
+              );
+        } catch (_) {
+          // Keep the stable fallback and retry on a later snapshot.
+          _failedHistory.add(session.id);
+        }
+      }
+    } finally {
+      if (identical(_backfilling, client)) _backfilling = null;
+    }
   }
 
   Future<LaneState> _loadSnapshot(
@@ -1316,49 +1380,17 @@ class LanesController extends Notifier<LaneState> {
     final sessions = sessionMap.values.toList();
     final responseStore = ref.read(assistantResponseStoreProvider);
     final responseCache = await responseStore.load(serverId);
-    final responses = <String, AssistantResponse>{};
-    // At most eight 20-message windows per snapshot; each source revision is
-    // inspected once, durably, including unavailable/unknown historical data.
-    final candidates = sessions
-        .where(
-          (session) =>
-              session.backend == AgentBackendId.opencode &&
-              session.parentId == null &&
-              session.lastAssistantResponse == null &&
-              statuses[session.id]?.isBusy != true &&
-              responseCache[session.id]?.inspectedVersion !=
-                  (session.updatedAt?.microsecondsSinceEpoch.toString() ??
-                      'unknown'),
-        )
-        .take(8);
-    for (final session in candidates) {
-      if (!ref.mounted) break;
-      try {
-        final page = await client.messagePage(
-          session.id,
-          directory: session.directory,
-          limit: 20,
-        );
-        final response = latestResponseFromHistory(
-          page.messages,
-          requireOutcome: client.protocol == OpencodeProtocol.v2,
-        );
-        if (response != null) responses[session.id] = response;
-      } catch (_) {
-        // Keep the stable fallback; a failed historical request is not activity.
-      }
-      await responseStore
-          .record(
-            serverId,
-            session.id,
-            createdAt: session.createdAt,
-            response: responses[session.id],
-            inspectedVersion:
-                session.updatedAt?.microsecondsSinceEpoch.toString() ??
-                'unknown',
-          )
-          .catchError((Object _) {});
-    }
+    // History is read after the snapshot is shown; see _backfillResponses.
+    _historyCandidates = [
+      for (final session in sessions)
+        if (session.backend == AgentBackendId.opencode &&
+            session.parentId == null &&
+            session.lastAssistantResponse == null &&
+            statuses[session.id]?.isBusy != true &&
+            responseCache[session.id]?.inspectedVersion !=
+                _historyVersion(session))
+          session,
+    ];
     projects.addAll(
       state.projects.where((project) => project.id.startsWith('project-root:')),
     );
@@ -1439,11 +1471,7 @@ class LanesController extends Notifier<LaneState> {
         for (final lane in snapshot.lanes.values)
           lane.id: lane.copyWith(
             createdAt: responseCache[lane.key]?.createdAt,
-            lastAssistantResponse:
-                responseCache[lane.key]?.response?.advance(
-                  responses[lane.id],
-                ) ??
-                responses[lane.id],
+            lastAssistantResponse: responseCache[lane.key]?.response,
           ),
       },
     );

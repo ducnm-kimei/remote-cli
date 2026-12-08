@@ -26,7 +26,7 @@ Future<ProviderActivity> loadProviderActivity(OpencodeClient client) async {
   final directories = <String?>{null};
   List<OpencodeProject> projects = [];
   try {
-    projects = await client.projects();
+    projects = await strictParsing(client.projects);
     for (final project in projects) {
       if (project.worktree.isEmpty) complete = false;
       for (final path in [
@@ -56,7 +56,7 @@ Future<ProviderActivity> loadProviderActivity(OpencodeClient client) async {
   }
 
   try {
-    final global = await client.globalSessions();
+    final global = await strictParsing(client.globalSessions);
     if (global != null) {
       includeSessions(global);
     } else {
@@ -65,7 +65,9 @@ Future<ProviderActivity> loadProviderActivity(OpencodeClient client) async {
       // opened by `opencode run --attach` and never observed by this app.
       for (final directory in directories.whereType<String>().toList()) {
         try {
-          includeSessions(await client.sessions(directory));
+          includeSessions(
+            await strictParsing(() => client.sessions(directory)),
+          );
         } catch (_) {
           complete = false;
         }
@@ -89,20 +91,24 @@ Future<ProviderActivity> loadProviderActivity(OpencodeClient client) async {
       final directory = pending.current;
       await Future.wait([
         checked(() async {
-          final statuses = await client.sessionStatus(directory: directory);
+          final statuses = await strictParsing(
+            () => client.sessionStatus(directory: directory),
+          );
           for (final entry in statuses.entries) {
             // Unknown states are unsafe too; only an explicit idle is idle.
             if (entry.value.type != 'idle') active.add(entry.key);
           }
         }),
         checked(() async {
-          final requests = await client.pendingPermissions(
-            directory: directory,
+          final requests = await strictParsing(
+            () => client.pendingPermissions(directory: directory),
           );
           active.addAll(requests.map((request) => request.sessionId));
         }),
         checked(() async {
-          final requests = await client.pendingQuestions(directory: directory);
+          final requests = await strictParsing(
+            () => client.pendingQuestions(directory: directory),
+          );
           active.addAll(requests.map((request) => request.sessionId));
         }),
       ]);

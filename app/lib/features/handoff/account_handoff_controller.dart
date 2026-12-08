@@ -376,6 +376,16 @@ class AccountHandoffController extends Notifier<AccountHandoffSnapshot> {
             <BridgeAccount>[];
         if (!ref.mounted) return;
         state = state.copyWith(accounts: accounts);
+        if (daemon != null &&
+            accounts.any((a) => !a.hidden && a.authChecking)) {
+          _publishTargets(); // Show verified accounts while others are probed.
+          final checked = await daemon.accountsWhenChecked(
+            includeHidden: true,
+            waitFor: (a) => !a.hidden,
+          );
+          if (!ref.mounted) return;
+          state = state.copyWith(accounts: checked);
+        }
       } else {
         final selected = client is MultiAgentClient
             ? backend == AgentBackendId.opencode

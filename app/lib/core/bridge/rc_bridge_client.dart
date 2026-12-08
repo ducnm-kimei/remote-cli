@@ -209,6 +209,24 @@ class RcBridgeClient {
     return rows;
   }
 
+  /// The bridge answers within about a second while a CLI auth probe may still
+  /// be running. Polls (bounded) while [waitFor] matches an unchecked account.
+  Future<List<BridgeAccount>> accountsWhenChecked({
+    required bool Function(BridgeAccount) waitFor,
+    bool includeHidden = false,
+    int attempts = 10,
+    Duration delay = const Duration(seconds: 1),
+  }) async {
+    for (var attempt = 1; ; attempt++) {
+      final rows = await accounts(includeHidden: includeHidden, refresh: true);
+      if (attempt >= attempts ||
+          !rows.any((row) => row.authChecking && waitFor(row))) {
+        return rows;
+      }
+      await Future<void>.delayed(delay);
+    }
+  }
+
   Future<BridgeAccount> addAccount(String label) async =>
       BridgeAccount.fromJson(
         bridgeObject(

@@ -110,7 +110,7 @@ List<HandoffTarget> handoffTargets({
         ],
         recoveryAction: account.hidden
             ? 'Khôi phục'
-            : account.loggedIn != true
+            : account.loggedIn != true && !account.authChecking
             ? 'Đăng nhập'
             : null,
         disabledReason: account.hidden
@@ -118,6 +118,8 @@ List<HandoffTarget> handoffTargets({
             : account.loggedIn != true
             ? account.loggedIn == false
                   ? 'Chưa đăng nhập'
+                  : account.authChecking
+                  ? 'Đang kiểm tra đăng nhập'
                   : 'Chưa xác nhận đăng nhập'
             : accountBlocked(account, now)
             ? account.limit?.resetsAt == null

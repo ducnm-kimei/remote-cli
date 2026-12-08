@@ -105,6 +105,39 @@ void main() {
     });
   }
 
+  test('display lists skip a bad row while the provider check fails', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) {
+      final response = switch (request.uri.path) {
+        '/project' => [
+          null,
+          {'id': 'p', 'worktree': '/fixture/project'},
+        ],
+        '/session/status' => {
+          'a': {'type': 'busy'},
+          'bad': {},
+        },
+        _ => [
+          {},
+          {'id': 'a', 'sessionID': 'a', 'directory': '/fixture/project'},
+        ],
+      };
+      request.response.write(jsonEncode(response));
+      unawaited(request.response.close());
+    });
+    final client = OpencodeClient(
+      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+    );
+    addTearDown(client.close);
+    expect(await client.projects(), hasLength(1));
+    expect(await client.sessions('/fixture/project'), hasLength(1));
+    expect(await client.globalSessions(), hasLength(1));
+    expect((await client.sessionStatus())['a']?.type, 'busy');
+    expect(await client.pendingPermissions(), hasLength(1));
+    expect((await loadProviderActivity(client)).complete, isFalse);
+  });
+
   for (final fixture in <(String, Object)>[
     ('/project', [null]),
     ('/project', [{}]),

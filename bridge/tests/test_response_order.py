@@ -151,6 +151,41 @@ class ResponseOrderTest(unittest.TestCase):
         self.assertEqual(value["lastAssistantResponseId"], "latest")
         self.assertEqual(value["lastAssistantResponseAt"], rc.timestamp(50))
 
+    def test_bounded_listing_does_not_cache_a_missing_title_as_complete(self):
+        path = self.project / "00000000-0000-4000-8000-000000000001.jsonl"
+        rows = [{"type": "progress", "cwd": str(self.root)}, {"type": "progress", "padding": "x" * 40000},
+                {"type": "user", "message": {"content": "Real request"}},
+                {"type": "progress", "padding": "x" * 40000}]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.files.metadata(path, path.stat(), bounded=True)
+        self.assertEqual(self.files.metadata(path, path.stat())["title"], "Real request")
+        self.db.execute("DELETE FROM claude_metadata")
+        self.files.cache.clear()
+        bridge = self.bridge_fixture()
+        page = bridge.session_page("claude", order="assistant_response")[0]
+        self.assertEqual(page[0]["title"], "Real request")
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "progress"}) + "\n")
+        with mock.patch.object(rc, "json_rows", side_effect=AssertionError("title rescanned")):
+            self.assertEqual(bridge.session_page("claude", order="assistant_response")[0][0]["title"], "Real request")
+
+    def test_first_page_keeps_old_live_sessions_without_duplicates_or_gaps(self):
+        paths = [self.transcript(i, response=100 - i) for i in range(1, 8)]
+        for path in paths:
+            os.utime(path, (1000, 1000))  # A recent mtime alone would count as active.
+        busy, waiting = paths[-1].stem, paths[-2].stem
+        bridge = self.bridge_fixture()
+        bridge.runtimes = {busy: mock.Mock(status="busy")}
+        bridge.pending = {"p": {"request": {"sessionId": waiting}}}
+        first, cursor = bridge.session_page("claude", limit=2, order="assistant_response")
+        self.assertEqual([row["id"] for row in first], [paths[0].stem, paths[1].stem, waiting, busy])
+        bridge.runtimes, bridge.pending = {}, {}  # State changes must not repeat or drop rows.
+        seen = [row["id"] for row in first]
+        while cursor:
+            rows, cursor = bridge.session_page("claude", limit=2, before=cursor, order="assistant_response")
+            seen.extend(row["id"] for row in rows)
+        self.assertCountEqual(seen, [path.stem for path in paths])
+
     def test_owned_claude_and_agy_complete_only_the_final_visible_success(self):
         bridge = self.bridge_fixture()
         bridge.record_activity = lambda sid: None

@@ -25,6 +25,7 @@ class _NoTimer implements Timer {
 class _History extends FakeLaneClient {
   final calls = <String>[];
   bool offlineHistory = false;
+  Completer<void>? gate;
   @override
   Future<MessagePage> messagePage(
     String sessionId, {
@@ -34,6 +35,7 @@ class _History extends FakeLaneClient {
   }) async {
     calls.add(sessionId);
     expect(limit, 20);
+    await gate?.future;
     if (offlineHistory) throw StateError('fixture offline');
     final index = int.parse(sessionId.split('-').last);
     return MessagePage(
@@ -105,10 +107,33 @@ void main() {
       );
     }
 
+    Future<void> settle() async {
+      for (var i = 0; i < 200; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    // A slow or failing history read neither hides the list nor is recorded.
+    client
+      ..gate = Completer<void>()
+      ..offlineHistory = true;
+    final failing = start();
+    await loaded(failing);
+    client.gate!.complete();
+    await settle();
+    expect(client.calls, hasLength(8));
+    failing.dispose();
+    client
+      ..gate = null
+      ..offlineHistory = false
+      ..calls.clear();
+
     final first = start();
     await loaded(first);
+    await settle();
     expect(client.calls, hasLength(8));
     await first.read(lanesControllerProvider('server').notifier).refresh();
+    await settle();
     expect(client.calls, hasLength(12));
     final order = first
         .read(lanesControllerProvider('server'))

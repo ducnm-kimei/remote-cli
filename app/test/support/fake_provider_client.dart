@@ -1,3 +1,4 @@
+import 'package:remote_cli/core/opencode/onboarding_models.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 
 class FakeProviderClient extends OpencodeClient {
@@ -13,6 +14,7 @@ class FakeProviderClient extends OpencodeClient {
   final questions = <String?, List<PendingRequest>>{};
   final checkedDirectories = <String?>[];
   final providers = <String, Set<String>>{};
+  final connected = <String>{};
   final failedDirectories = <String?>{};
   final failedPermissions = <String?>{};
   final failedQuestions = <String?>{};
@@ -65,6 +67,10 @@ class FakeProviderClient extends OpencodeClient {
     }
     return questions[directory] ?? [];
   }
+
+  @override
+  Future<ProviderCatalog> providerCatalog() async =>
+      ProviderCatalog.fromJson({'connected': connected.toList(), 'all': []});
 
   @override
   Future<void> disposeProviders() async {
