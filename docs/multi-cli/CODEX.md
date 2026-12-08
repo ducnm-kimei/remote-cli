@@ -179,8 +179,9 @@ thật trong khảo sát này. Kiểm tra đầy đủ do script điều phối 
 - Terminal giữ native ID (kể cả TUI idle) luôn chỉ xem, không có nút tiếp quản.
   Kiểm tra process ngay trước resume và start. Tiến trình `codex app-server`
   (daemon hoặc listener) không giữ thread nào. Writer không rõ ID chỉ giữ các
-  thread cùng thư mục làm việc; chỉ khi không đọc được cwd mới coi là giữ tất
-  cả. Cùng quy tắc áp dụng cho hiển thị terminal, quyền ghi và tự lưu trữ;
+  thread cùng thư mục làm việc (so sánh `os.path.realpath` để bỏ qua symlink);
+  chỉ khi không đọc được cwd mới coi là giữ tất cả. Cùng quy tắc áp dụng cho
+  hiển thị terminal, quyền ghi và tự lưu trữ;
   probe process lỗi cũng chặn. Lease flock trong state giữ
   một writer bridge cho mỗi thread qua nhiều bridge process. Chỉ đóng terminal
   rồi mới tiếp tục trên app; bridge không kill tiến trình terminal.

@@ -47,13 +47,13 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertEqual(code, 201, value)
         return value["id"]
 
-    def native_thread(self, source="exec", turns=None):
+    def native_thread(self, source="exec", turns=None, cwd=None):
         self.assertIsNone(self.bridge.codex.rpc, "Seed native threads before starting the fixture server")
         native = str(uuid.uuid4())
         at = int(time.time()) - 600
         path = self.state / "codex-fixture.json"
         threads = json.loads(path.read_text()) if path.exists() else {}
-        threads[native] = {"id": native, "cwd": str(self.work), "createdAt": at, "updatedAt": at,
+        threads[native] = {"id": native, "cwd": cwd or str(self.work), "createdAt": at, "updatedAt": at,
             "status": {"type": "idle"}, "preview": "Generated fixture", "name": None, "source": source,
             "model": "fixture-model", "archived": False, "turns": turns if turns is not None else [
                 {"id": "native-turn", "status": "completed", "startedAt": at - 1, "completedAt": at,
@@ -633,6 +633,15 @@ class CodexSessionsTest(unittest.TestCase):
             self.assertGreaterEqual(self.bridge.codex.archive_inactive(), 1)
         with self.bridge.lock:
             self.assertTrue(self.bridge.flag(archived)["archived"])
+
+    def test_unidentified_writer_matches_symlinked_thread_directory(self):
+        link = self.work / "linked"
+        link.symlink_to(self.work, target_is_directory=True)
+        sid = self.native_thread(cwd=str(link))
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "cwd": str(self.work)}
+        value = self.request("GET", "/sessions/" + sid)[1]
+        self.assertTrue(value["liveOnTerminal"])
+        self.assertEqual(self.prompt(sid)[0], 409)
 
     def test_unidentified_writer_blocks_only_the_same_working_directory(self):
         sid = self.create()

@@ -4132,7 +4132,9 @@ class CodexAdapter:
             # An unidentified writer only blocks threads in its own working directory.
             # Cache the probe on the snapshot: one lsof per process, not per thread.
             cwd = row["cwd"] if "cwd" in row else row.setdefault("cwd", process_cwd(pid))
-            if cwd is None or directory is None or cwd == directory:
+            # lsof resolves symlinks while the thread cwd may not; compare real paths.
+            if (cwd is None or directory is None or
+                    os.path.realpath(cwd) == os.path.realpath(directory)):
                 return True, getattr(processes, "available", True)
         return False, getattr(processes, "available", True)
 
