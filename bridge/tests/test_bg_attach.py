@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -317,6 +318,75 @@ class AttachTest(Harness):
         attachments.sync()
         self.assertEqual(bridge.session_links.parent("claude:acct:" + UUID), "claude:acct:" + parent)
         attachments.close()
+
+
+class WatcherAttachTest(Harness):
+    def bridge_object(self):
+        bridge = rc.Bridge("fixture", state=self.root / "state", home=self.home,
+                           alias_output="", binary=str(self.fake_claude), agy_binary=False)
+        self.addCleanup(bridge.close)
+        self.wait_for(lambda: bridge.live_watcher.state)
+        return bridge
+
+    def test_new_bg_registry_is_attached_by_the_watcher(self):
+        self.bridge_object()
+        with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+            self.registry(UUID)
+            self.wait_for(lambda: self.lines(self.attach_record), seconds=3)
+        self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
+
+    def test_existing_attach_is_not_rebuilt_by_a_registry_change(self):
+        self.bridge_object()
+        with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+            self.registry(UUID)
+            self.wait_for(lambda: self.lines(self.attach_record), seconds=3)
+            self.registry(UUID, status="busy")
+            time.sleep(2.0)
+        self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
+
+    def test_dead_registry_pid_is_never_attached(self):
+        self.bridge_object()
+        self.registry(UUID, pid=999999, started=1)
+        time.sleep(2.0)
+        self.assertEqual(self.lines(self.attach_record), [])
+
+    def test_many_sessions_share_one_agents_call(self):
+        first = str(uuid.uuid4())
+        second = str(uuid.uuid4())
+        agents = [
+            {"kind": "bg", "id": "aaa11111", "sessionId": first,
+             "pid": self.worker_pid, "cwd": str(self.root)},
+            {"kind": "bg", "id": "bbb22222", "sessionId": second,
+             "pid": os.getpid(), "cwd": str(self.root)},
+        ]
+        self.bridge_object()
+        with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps(agents),
+                                          "FAKE_RCC_SLEEP": "30"}):
+            self.registry(first)
+            self.registry(second, pid=os.getpid(), started=rc.process_started(os.getpid()))
+            self.wait_for(lambda: len(self.lines(self.attach_record)) == 2, seconds=4)
+            calls = [line for line in self.lines(self.claude_record) if line.startswith("agents --json")]
+        self.assertEqual(len(calls), 1)
+
+    def test_hanging_agents_json_does_not_hold_the_bridge_lock(self):
+        entered = threading.Event()
+
+        def slow_agents(*args, **kwargs):
+            entered.set()
+            time.sleep(1.5)
+            return {}
+
+        bridge = self.bridge_object()
+        with mock.patch.object(rc, "claude_background_agents", side_effect=slow_agents), \
+                mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+            self.registry(UUID)
+            self.assertTrue(entered.wait(3))
+            started = time.monotonic()
+            with bridge.lock:
+                pass
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.wait_for(lambda: self.lines(self.attach_record), seconds=5)
+        self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
 
 
 class WrapperTest(Harness):

@@ -5506,6 +5506,11 @@ class BackgroundAttachments:
         self.missing = {}  # key -> CLI path when the CLI was not found; stop retrying.
         self.ambiguous = set()  # Short id shared by two sessions; never guess.
         self.agents_cache = {}  # account -> (monotonic, {native: row})
+        self.agents_lock = threading.Lock()
+        self.agents_seconds = 5.0
+        self.pending = {}  # (account, native) -> {"at", "deadline"} from the watcher.
+        self.pending_seconds = 3.0
+        self.pending_interval = 0.5
         self.retry_seconds = 5.0
         self.retry_base = 1.0
         self.max_retries = 3
@@ -5521,14 +5526,17 @@ class BackgroundAttachments:
             return dict(os.environ, CLAUDE_CONFIG_DIR=self.bridge.accounts[aid]["configDir"])
 
     def _agents(self, aid):
-        now = time.monotonic()
-        cached = self.agents_cache.get(aid)
-        if cached and now - cached[0] < 5:
-            return cached[1]
-        binary = getattr(self.bridge, "binary", None)
-        found = claude_background_agents(binary, self._environment(aid)) if binary else {}
-        self.agents_cache[aid] = (now, found)
-        return found
+        # One CLI call per account per window, even when many sessions change
+        # together. Never called under Bridge.lock; the CLI has its own timeout.
+        with self.agents_lock:
+            now = time.monotonic()
+            cached = self.agents_cache.get(aid)
+            if cached and now - cached[0] < self.agents_seconds:
+                return cached[1]
+            binary = getattr(self.bridge, "binary", None)
+            found = claude_background_agents(binary, self._environment(aid)) if binary else {}
+            self.agents_cache[aid] = (time.monotonic(), found)
+            return found
 
     def _alive(self, pid, processes):
         if type(pid) is not int or pid <= 0:
@@ -5616,14 +5624,112 @@ class BackgroundAttachments:
         return False
 
     def _start_monitor(self):
+        started = False
         with self.lock:
             if self.stopping:
                 return
-            if self.monitor is not None and self.monitor.is_alive():
-                return
-            self.monitor = threading.Thread(target=self._monitor, name="bg-attach", daemon=True)
-        self.monitor.start()
+            if self.monitor is None or not self.monitor.is_alive():
+                self.monitor = threading.Thread(target=self._monitor, name="bg-attach", daemon=True)
+                started = True
+        if started:
+            self.monitor.start()
         self.wake.set()
+
+    def notice(self, aid, native):
+        """Queue one background session the watcher just observed.
+
+        Cheap and lock-free of Bridge.lock: the monitor re-checks pid/procStart,
+        attaches at most once, and retries briefly while the daemon is starting.
+        """
+        if not isinstance(aid, str) or not isinstance(native, str) or not native:
+            return
+        closed = getattr(self.bridge, "closed", None)
+        is_set = getattr(closed, "is_set", None)
+        if getattr(self.bridge, "claude_disabled", False) is True or callable(is_set) and is_set() is True:
+            return
+        key = (aid, native)
+        now = time.monotonic()
+        with self.lock:
+            if self.stopping:
+                return
+            if key not in self.pending:
+                self.pending[key] = {"at": now, "deadline": now + self.pending_seconds}
+        self._start_monitor()
+
+    def _flush_pending(self):
+        now = time.monotonic()
+        with self.lock:
+            if self.stopping:
+                return
+            due = [(key, entry) for key, entry in self.pending.items()
+                   if now >= entry["at"]]
+        if not due:
+            return
+        launcher = rcc_launcher(os.environ.get("PATH", ""))
+        if not launcher:
+            with self.lock:
+                for key, entry in due:
+                    if self.pending.get(key) is entry:
+                        self.pending.pop(key, None)
+            return
+        groups = {}
+        for (aid, native), entry in due:
+            groups.setdefault(aid, []).append((native, entry))
+        for aid, items in groups.items():
+            account = self.bridge.accounts.get(aid)
+            if not account or account.get("hidden"):
+                with self.lock:
+                    for native, entry in items:
+                        if self.pending.get((aid, native)) is entry:
+                            self.pending.pop((aid, native), None)
+                continue
+            signals = self.bridge.claude_signals.get(aid)
+            background = {}
+            if signals is not None:
+                try:
+                    background = signals.background()
+                except (OSError, ValueError):
+                    background = {}
+            ready, keep = [], []
+            for native, entry in items:
+                row = background.get(native)
+                if not row:
+                    continue
+                pid = row.get("pid")
+                started = process_started(pid) if type(pid) is int and pid > 0 else None
+                if started is not None and matches_process_start(pid, row.get("procStart"), started):
+                    ready.append(native)
+                elif started is not None and now < entry["deadline"]:
+                    keep.append(native)
+            with self.lock:
+                keep_set = set(keep)
+                for native, entry in items:
+                    if self.pending.get((aid, native)) is not entry:
+                        continue
+                    if native not in keep_set:
+                        self.pending.pop((aid, native), None)
+                    else:
+                        entry["at"] = now + self.pending_interval
+            with self.lock:
+                ready = [native for native in ready
+                         if not (self.children.get((aid, native)) is not None
+                                 and self.children[(aid, native)]["process"].poll() is None)]
+            if not ready:
+                continue
+            try:
+                current = process_snapshot()
+            except Exception:
+                current = None
+            if not isinstance(current, dict):
+                current = getattr(self.bridge, "processes", None)
+                if not isinstance(current, dict):
+                    current = None
+            for native in ready:
+                try:
+                    self._ensure(aid, native, account["configDir"], launcher, current,
+                                 trigger="watcher")
+                except (KeyError, OSError, ValueError):
+                    continue
 
     def _monitor(self):
         while True:
@@ -5658,6 +5764,7 @@ class BackgroundAttachments:
                    if now >= failure["at"]]
         for key, failure in due:
             self._retry(key, failure)
+        self._flush_pending()
 
     @staticmethod
     def _reason(code):
@@ -5715,7 +5822,7 @@ class BackgroundAttachments:
             return
         self._ensure(aid, native, failure["config"], failure["launcher"], processes)
 
-    def _ensure(self, aid, native, config, launcher, processes):
+    def _ensure(self, aid, native, config, launcher, processes, trigger=None):
         key = (aid, native)
         now = time.monotonic()
         dead = None
@@ -5754,7 +5861,9 @@ class BackgroundAttachments:
                 self.failures.pop(key, None)
             return
         params = {"aid": aid, "native": native, "short": short,
-                  "config": config, "launcher": launcher}
+                  "config": config, "launcher": launcher, "trigger": trigger}
+        if trigger == "watcher":
+            self.bridge.log.info("sessions.bg_attach trigger=watcher")
         process = spawn_background_attach(launcher, short, self._environment(aid),
                                           self.bridge.terminal_queue.directory,
                                           binary=getattr(self.bridge, "binary", None))
@@ -5832,6 +5941,7 @@ class BackgroundAttachments:
             children = list(self.children.values())
             self.children.clear()
             self.failures.clear()
+            self.pending.clear()
             monitor = self.monitor
         self.wake.set()
         if monitor is not None:
@@ -6119,6 +6229,15 @@ class LiveSessionWatcher:
         if (not isinstance(native, str) or not re.fullmatch(UUID_PATTERN, native)
                 or type(pid) is not int or pid <= 0 or str(pid) != path.stem):
             return
+        if is_background_agent(row):
+            # Hand a fresh (or newly live) bg session to the attach worker now;
+            # it re-checks pid/procStart itself and never scans everything.
+            attachments = getattr(self.bridge, "bg_attachments", None)
+            if attachments is not None:
+                try:
+                    attachments.notice(aid, native)
+                except Exception:
+                    pass
         started = process_started(pid)
         if started is None:
             return
@@ -6235,6 +6354,14 @@ class LiveSessionWatcher:
                 verified = None
             if verified:
                 backend, sid, value, fingerprint = verified
+                if backend == "claude":
+                    attachments = getattr(self.bridge, "bg_attachments", None)
+                    if attachments is not None:
+                        try:
+                            attachments.notice(hint.get("account") or self.bridge.default_account,
+                                               hint.get("sessionId"))
+                        except Exception:
+                            pass
                 self._emit(backend, sid, value, fingerprint)
                 self.hints.pop(key, None)
             elif now >= deadline:
@@ -6503,6 +6630,8 @@ class Bridge:
         os.chmod(self.socket_path, 0o600)
         self.mcp_thread = threading.Thread(target=self.mcp.serve_forever, daemon=True)
         self.mcp_thread.start()
+        self.terminal_queue = TerminalQueue(self, self.home / ".remotecli" / "pty")
+        self.bg_attachments = BackgroundAttachments(self)
         self.live_watcher = LiveSessionWatcher(self)
         self.live_watcher.start()
         self.notify_socket_path = str(self.state / "notify.sock")
@@ -6521,8 +6650,6 @@ class Bridge:
         self.scanner.start()
         self.resume_timer = threading.Thread(target=self._resume_tick, daemon=True)
         self.resume_timer.start()
-        self.terminal_queue = TerminalQueue(self, self.home / ".remotecli" / "pty")
-        self.bg_attachments = BackgroundAttachments(self)
         self.log.info("bridge.started version=%s", VERSION)
 
     def account_credentials(self, account):
