@@ -79,6 +79,19 @@ String continuationPrompt(String oldId, String summary, {String? pending}) =>
     'Không làm lại từ đầu.\n\n### Bản bàn giao\n$summary'
     '${pending == null || pending.trim().isEmpty ? '\n\nTiếp tục việc còn lại trong bản bàn giao.' : '\n\n### Yêu cầu đang dở\n$pending'}';
 
+bool _isContinuationNote(String line) =>
+    line.startsWith('Bạn đang TIẾP TỤC công việc dở từ phiên trước (') ||
+    line.startsWith('Bạn đang tiếp tục công việc từ lane trước (');
+
+/// Hides the continuation preface from the chat while the full prompt keeps
+/// being sent to the model.
+String handoffDisplayText(String text) {
+  final newline = text.indexOf('\n');
+  final first = newline < 0 ? text : text.substring(0, newline);
+  if (!_isContinuationNote(first)) return text;
+  return newline < 0 ? '' : text.substring(newline + 1).trimLeft();
+}
+
 bool isHandoffMessage(ChatMessage message) =>
     message.info.role == 'user' &&
     ((message.text.startsWith('Bạn đang tiếp tục công việc từ lane trước (') &&

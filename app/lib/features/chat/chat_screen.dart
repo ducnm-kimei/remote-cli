@@ -206,6 +206,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  Future<void> _compactNow() async {
+    try {
+      await _controller.compact();
+    } catch (error) {
+      if (!mounted) return;
+      final detail = error is StateError ? error.message : '$error';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Không nén được context: $detail '
+            'Hãy dùng “Đóng phiên” nếu CLI từ chối vì context đã quá đầy.',
+          ),
+        ),
+      );
+    }
+  }
+
   bool get _queueMode {
     final state = ref.read(chatControllerProvider(_key));
     final capabilities = capabilitiesFor(
@@ -909,6 +926,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         state.liveKind != null ||
         transferring ||
         outgoing != null;
+    // Compaction only needs an idle session with no pending prompt. A session
+    // held by a terminal or waiting for recovery can still try; the CLI/bridge
+    // rejects it with a concrete reason when it cannot compact.
+    final compactBlocked =
+        state.busy ||
+        state.compacting ||
+        !state.canReply ||
+        state.requests.isNotEmpty ||
+        transferring ||
+        outgoing != null;
     void handoffNow() {
       if (widget.lane.backend != AgentBackendId.opencode) {
         unawaited(showAccountHandoff(context, _key));
@@ -928,7 +955,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       );
     }
 
-    void compactNow() => unawaited(_perform(() => _controller.compact()));
+    void compactNow() => unawaited(_compactNow());
     final serverName =
         ref
             .watch(serverRepositoryProvider)
@@ -1174,7 +1201,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 if (capabilities.compact)
                                   CupertinoDialogAction(
                                     key: const ValueKey('compact-context'),
-                                    onPressed: contextActionBlocked
+                                    onPressed: compactBlocked
                                         ? null
                                         : () {
                                             Navigator.pop(dialogContext);
@@ -1220,6 +1247,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         decision: decision,
                         capabilities: capabilities,
                         blocked: contextActionBlocked,
+                        compactBlocked: compactBlocked,
                         compacting: state.compacting,
                         onCompact: compactNow,
                         onHandoff: handoffNow,

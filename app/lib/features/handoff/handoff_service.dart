@@ -286,6 +286,9 @@ class HandoffService {
     bool autoAccess = false,
     bool autoMerge = false,
     Future<void> Function(LaneLink)? prepareTarget,
+    Future<bool> Function()? confirmForceClose,
+    Future<String?> Function()? forceArchiveSource,
+    Future<bool> Function(String warning)? confirmContinueAfterWarning,
   }) {
     if (target != null) {
       return _transferAccount(
@@ -304,6 +307,9 @@ class HandoffService {
         saveLink: saveLink,
         prepareTarget: prepareTarget,
         onSourceArchived: onSourceArchived,
+        confirmForceClose: confirmForceClose,
+        forceArchiveSource: forceArchiveSource,
+        confirmContinueAfterWarning: confirmContinueAfterWarning,
       );
     }
     if (model == null) throw StateError('Lane chưa có model để tóm tắt.');
@@ -431,6 +437,7 @@ class HandoffService {
     RcBridgeClient? bridge,
     Future<void> Function(LaneLink)? prepareTarget,
     EphemeralSessionRegistry? registry,
+    bool sourceClosed = false,
   }) {
     final key = '${link.serverId}/${link.oldId}';
     if (_resuming[key] case final operation?) return operation;
@@ -447,6 +454,7 @@ class HandoffService {
       bridge: bridge,
       prepareTarget: prepareTarget,
       registry: registry,
+      sourceClosed: sourceClosed,
     );
     _resuming[key] = operation;
     return operation.whenComplete(() => _resuming.remove(key));
@@ -460,9 +468,10 @@ class HandoffService {
     RcBridgeClient? bridge,
     Future<void> Function(LaneLink)? prepareTarget,
     EphemeralSessionRegistry? registry,
+    bool sourceClosed = false,
   }) async {
     if (link.accountHandoff && link.newId.isEmpty) {
-      if (await _sourceWaiting(client, link, bridge: bridge)) {
+      if (!sourceClosed && await _sourceWaiting(client, link, bridge: bridge)) {
         throw StateError(
           'Phiên nguồn đang chạy hoặc chờ quyền/câu hỏi. Hãy xử lý trước khi thử lại.',
         );
@@ -474,6 +483,7 @@ class HandoffService {
           link,
           saveLink,
           registry,
+          sourceClosed: sourceClosed,
         );
       } on RcBridgeException catch (error) {
         if (error.code != 'packet_expired' ||
@@ -521,6 +531,7 @@ class HandoffService {
           link,
           saveLink,
           registry,
+          sourceClosed: sourceClosed,
         );
       }
     }
@@ -529,6 +540,7 @@ class HandoffService {
       await prepareTarget?.call(link);
       if (!await _handoffReceived(client, link)) {
         if (link.accountHandoff &&
+            !sourceClosed &&
             await _sourceWaiting(client, link, bridge: bridge)) {
           throw StateError(
             'Phiên nguồn đang chạy hoặc chờ quyền/câu hỏi; chưa gửi bàn giao.',
