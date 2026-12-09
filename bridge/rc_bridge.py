@@ -2789,9 +2789,8 @@ class ClaudeSignals:
     def background(self):
         """Background sessions (`kind: "bg"`) in this account's registry.
 
-        Liveness is not re-proven here: a stale id just makes one attach attempt
-        fail harmlessly, while ignoring a real bg session would leave it
-        uncontrollable. Values stay metadata-only.
+        Returns pid/procStart metadata so the caller can require a live process
+        before attaching; a stale id must never wake a stopped session.
         """
         found = {}
         try:
@@ -2802,10 +2801,13 @@ class ClaudeSignals:
                         continue
                     row = self.read(fd, name, "sessions/" + name, self.SESSION_FIELDS)
                     sid = row.get("sessionId")
-                    if (row.get("kind") != "bg" or not isinstance(sid, str)
+                    if (row.get("kind") != "bg" or type(row.get("pid")) is not int
+                            or row["pid"] <= 0 or str(row["pid"]) != name[:-5]
+                            or not isinstance(sid, str)
                             or not re.fullmatch(r"[0-9a-fA-F-]{36}", sid)):
                         continue
                     found[sid] = {"nativeId": sid, "directory": row.get("cwd"),
+                                  "pid": row.get("pid"), "procStart": row.get("procStart"),
                                   "parentSessionId": row.get("parentSessionId") or row.get("parent") or row.get("opener")}
             finally:
                 os.close(fd)
@@ -5325,13 +5327,13 @@ def decode_agents(value):
         if not isinstance(row, dict):
             continue
         kind = row.get("kind") or row.get("type")
-        if isinstance(kind, str) and kind.lower() not in ("bg", "background"):
+        if not isinstance(kind, str) or kind.lower() not in ("bg", "background"):
             continue
-        sid = row.get("sessionId") or row.get("session_id") or row.get("id")
+        sid = row.get("sessionId") or row.get("session_id")
         if not isinstance(sid, str) or not re.fullmatch(UUID_PATTERN, sid):
             continue
         directory = row.get("cwd") if isinstance(row.get("cwd"), str) else row.get("directory")
-        found[sid] = {"nativeId": sid, "directory": directory,
+        found[sid] = {"nativeId": sid, "directory": directory, "pid": row.get("pid"),
                       "parentSessionId": row.get("parentSessionId") or row.get("parent")}
     return found
 
@@ -5371,9 +5373,15 @@ def spawn_background_attach(launcher, native, environment, directory=None):
 
 
 def guess_background(config, directory):
-    found = ClaudeSignals(config).background()
-    matches = [sid for sid, row in found.items()
-               if not row.get("directory") or row.get("directory") == directory]
+    matches = []
+    for sid, row in ClaudeSignals(config).background().items():
+        if row.get("directory") and row.get("directory") != directory:
+            continue
+        pid = row.get("pid")
+        if type(pid) is not int or pid <= 0:
+            continue
+        if matches_process_start(pid, row.get("procStart"), process_started(pid)):
+            matches.append(sid)
     return matches[0] if len(matches) == 1 else None
 
 
@@ -5444,21 +5452,46 @@ class BackgroundAttachments:
         self.agents_cache[aid] = (now, found)
         return found
 
-    def discover(self, aid, snapshots=None):
+    def _alive(self, pid, processes):
+        if type(pid) is not int or pid <= 0:
+            return False
+        if processes is not None and pid in processes:
+            return True
+        return process_started(pid) is not None
+
+    def _registry_live(self, row, processes):
+        pid = row.get("pid")
+        if not self._alive(pid, processes):
+            return False
+        actual = (processes or {}).get(pid, {}).get("started")
+        if actual is None:
+            actual = process_started(pid)
+        return matches_process_start(pid, row.get("procStart"), actual)
+
+    def discover(self, aid, snapshots=None, processes=None, skipped=None):
         found = {}
         signals = self.bridge.claude_signals.get(aid)
         if signals is not None:
             try:
-                found.update(signals.background())
+                background = signals.background()
             except (OSError, ValueError):
-                pass
+                background = {}
+            for native, row in background.items():
+                if self._registry_live(row, processes):
+                    found[native] = row
+                elif skipped is not None:
+                    skipped.add(native)
         if snapshots:
             available, live, _ = snapshots.get(aid, (False, {}, {}))
             for native, row in (live or {}).items():
+                # snapshot() only lists a bg row after proving its pid/start time.
                 if isinstance(row, dict) and row.get("liveKind") == "bg":
                     found.setdefault(native, {"nativeId": native})
         for native, row in self._agents(aid).items():
-            found.setdefault(native, row)
+            if self._alive(row.get("pid"), processes):
+                found.setdefault(native, row)
+            elif skipped is not None:
+                skipped.add(native)
         return found
 
     def is_background(self, aid, native, session=None):
@@ -5526,10 +5559,11 @@ class BackgroundAttachments:
         launcher = rcc_launcher(os.environ.get("PATH", ""))
         if not launcher:
             return
+        skipped = set()
         for aid, account in list(self.bridge.accounts.items()):
             if account.get("hidden"):
                 continue
-            found = self.discover(aid, snapshots)
+            found = self.discover(aid, snapshots, processes, skipped)
             with self.lock:
                 for key in list(self.failed):
                     if key[0] == aid and key[1] not in found:
@@ -5548,6 +5582,8 @@ class BackgroundAttachments:
                     self._ensure(aid, native, account["configDir"], launcher, processes)
                 except (KeyError, OSError, ValueError):
                     continue
+        if skipped:
+            self.bridge.log.info("sessions.bg_attach status=skipped count=%d", len(skipped))
 
     def stop(self, session):
         """Close one background session through `claude stop`, never SIGTERM its daemon."""

@@ -55,6 +55,14 @@ class Harness(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.addCleanup(self.reap)
         self.spawned = []
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.spawned.append(worker)
+        deadline = time.monotonic() + 5
+        self.worker_started = None
+        while self.worker_started is None and time.monotonic() < deadline:
+            self.worker_started = rc.process_started(worker.pid)
+            time.sleep(0.01)
+        self.worker_pid = worker.pid
 
     def reap(self):
         for process in self.spawned:
@@ -79,9 +87,11 @@ class Harness(unittest.TestCase):
         bridge.log = mock.Mock()
         return bridge
 
-    def registry(self, native, pid=424242, kind="bg", **extra):
+    def registry(self, native, pid=None, kind="bg", started=None, **extra):
+        pid = self.worker_pid if pid is None else pid
         (self.config / "sessions" / (str(pid) + ".json")).write_text(json.dumps(dict(
-            {"pid": pid, "sessionId": native, "status": "idle", "kind": kind,
+            {"pid": pid, "procStart": self.worker_started if started is None else started,
+             "sessionId": native, "status": "idle", "kind": kind,
              "cwd": str(self.root)}, **extra)))
 
     def lines(self, path):
@@ -141,10 +151,46 @@ class AttachTest(Harness):
     def test_agents_json_also_creates_an_attach(self):
         bridge = self.bridge()
         attachments = rc.BackgroundAttachments(bridge)
-        with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps([{"sessionId": UUID, "kind": "bg"}])}):
+        agents = [{"kind": "background", "id": "abc12345", "sessionId": UUID,
+                   "pid": self.worker_pid, "cwd": str(self.root),
+                   "startedAt": self.worker_started, "name": "fixture", "state": "working"}]
+        with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps(agents)}):
             attachments.sync()
             self.wait_for(lambda: self.lines(self.attach_record))
         self.assertEqual(self.lines(self.attach_record), ["claude attach " + UUID])
+        attachments.close()
+
+    def test_only_live_background_agents_are_attached(self):
+        attached = UUID
+        blocked = "33333333-3333-3333-3333-333333333333"
+        interactive = "44444444-4444-4444-4444-444444444444"
+        agents = [
+            {"kind": "background", "id": "live0001", "sessionId": attached, "pid": self.worker_pid,
+             "cwd": str(self.root), "state": "working", "status": "idle"},
+            {"kind": "background", "id": "blocked1", "sessionId": blocked,
+             "cwd": str(self.root), "state": "blocked", "startedAt": self.worker_started - 86400 * 40},
+            {"kind": "interactive", "id": "interact", "sessionId": interactive, "pid": self.worker_pid,
+             "cwd": str(self.root), "state": "working"},
+        ]
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps(agents)}):
+            attachments.sync()
+            self.wait_for(lambda: self.lines(self.attach_record))
+        self.assertEqual(self.lines(self.attach_record), ["claude attach " + attached])
+        self.assertTrue(any(call.args == ("sessions.bg_attach status=skipped count=%d", 1)
+                            for call in bridge.log.info.call_args_list))
+        attachments.close()
+
+    def test_registry_without_a_live_process_is_not_attached(self):
+        self.registry(UUID, pid=999999, started=1)
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        attachments.sync()
+        time.sleep(0.1)
+        self.assertEqual(self.lines(self.attach_record), [])
+        self.assertTrue(any(call.args == ("sessions.bg_attach status=skipped count=%d", 1)
+                            for call in bridge.log.info.call_args_list))
         attachments.close()
 
     def test_registry_parent_becomes_the_child_relation(self):
