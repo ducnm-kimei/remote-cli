@@ -81,6 +81,22 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('full handoff text'), findsOneWidget);
   });
+  testWidgets('continuation preface is hidden inside the handoff card', (
+    tester,
+  ) async {
+    const prompt =
+        'Bạn đang TIẾP TỤC công việc dở từ phiên trước (old)\n'
+        '## Bản tóm tắt\nbody';
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: HandoffContextCard(text: prompt)),
+      ),
+    );
+    await tester.tap(find.text('📋 Bản bàn giao'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('TIẾP TỤC'), findsNothing);
+    expect(find.textContaining('## Bản tóm tắt'), findsOneWidget);
+  });
   testWidgets('transfer shows progress', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(home: Scaffold(body: HandoffProgress())),

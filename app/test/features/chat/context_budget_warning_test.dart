@@ -79,4 +79,38 @@ void main() {
       );
     }
   }
+  testWidgets('compaction stays enabled while handoff is still blocked', (
+    tester,
+  ) async {
+    var compactions = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ContextBudgetWarning(
+            decision: const HandoffDecision(
+              contextTokens: 160000,
+              trigger: HandoffTrigger.budget,
+              reason: 'Vượt ngân sách.',
+            ),
+            capabilities: const BackendCapabilities.opencode(),
+            blocked: true,
+            compactBlocked: false,
+            compacting: false,
+            onCompact: () => compactions++,
+            onHandoff: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('compact-context-warning')));
+    expect(compactions, 1);
+    expect(
+      tester
+          .widget<TextButton>(
+            find.byKey(const ValueKey('handoff-context-warning')),
+          )
+          .onPressed,
+      isNull,
+    );
+  });
 }

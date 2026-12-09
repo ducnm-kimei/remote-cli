@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'handoff_policy.dart';
+import 'handoff_transcript.dart';
 
 class ContextMeter extends StatelessWidget {
   const ContextMeter({
@@ -45,7 +46,10 @@ class HandoffContextCard extends StatelessWidget {
             : '📋 Ngữ cảnh từ lane trước',
       ),
       children: [
-        Padding(padding: const EdgeInsets.all(16), child: SelectableText(text)),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: SelectableText(handoffDisplayText(text)),
+        ),
       ],
     ),
   );

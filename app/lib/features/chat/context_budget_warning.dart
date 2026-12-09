@@ -9,6 +9,7 @@ class ContextBudgetWarning extends StatelessWidget {
     required this.decision,
     required this.capabilities,
     required this.blocked,
+    this.compactBlocked,
     required this.compacting,
     required this.onCompact,
     required this.onHandoff,
@@ -16,7 +17,9 @@ class ContextBudgetWarning extends StatelessWidget {
 
   final HandoffDecision decision;
   final BackendCapabilities capabilities;
-  final bool blocked, compacting;
+  final bool blocked;
+  final bool? compactBlocked;
+  final bool compacting;
   final VoidCallback onCompact, onHandoff;
 
   @override
@@ -46,7 +49,7 @@ class ContextBudgetWarning extends StatelessWidget {
                 if (capabilities.compact)
                   TextButton(
                     key: const ValueKey('compact-context-warning'),
-                    onPressed: blocked ? null : onCompact,
+                    onPressed: (compactBlocked ?? blocked) ? null : onCompact,
                     child: Text(compacting ? 'Đang nén…' : 'Nén'),
                   ),
                 if (capabilities.handoff)
