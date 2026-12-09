@@ -72,6 +72,52 @@ Future<void> showAccountHandoff(BuildContext context, ChatKey key) =>
       ),
     );
 
+Future<bool> _confirmHandoffForceClose(BuildContext context) async =>
+    await showCupertinoModalPopup<bool>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Đóng phiên rồi chuyển?'),
+        message: const Text(
+          'Tiến trình terminal của phiên sẽ bị dừng. Lịch sử trò chuyện vẫn được giữ, sau đó app tạo phiên mới ở tài khoản đích.',
+        ),
+        actions: [
+          CupertinoActionSheetAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Đóng phiên rồi chuyển'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    ) ==
+    true;
+
+Future<bool> _confirmHandoffContinueAfterWarning(BuildContext context) async =>
+    await showCupertinoModalPopup<bool>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Chưa xác định được tiến trình'),
+        message: const Text(
+          'Bridge không xác định được tiến trình terminal, nên nó có thể vẫn đang chạy. Vẫn tiếp tục chuyển phiên?',
+        ),
+        actions: [
+          CupertinoActionSheetAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Vẫn chuyển'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    ) ==
+    true;
+
 class HandoffAccountIdentity extends ConsumerWidget {
   const HandoffAccountIdentity({super.key, required this.chatKey});
   final ChatKey chatKey;
@@ -495,17 +541,21 @@ class _AccountHandoffChoicesState extends ConsumerState<AccountHandoffChoices> {
             lane?.isWaiting == true ||
             snapshot.source?.waitingFor != null ||
             snapshot.source?.state == AgentSessionState.waiting);
-    final busy =
+    final running =
         !snapshot.limited &&
         (chat.busy ||
             lane?.isRunning == true ||
-            snapshot.source?.liveOnTerminal == true ||
-            snapshot.source?.liveKind != null ||
             snapshot.source?.state == AgentSessionState.running ||
             const {
               BridgeSessionStatus.busy,
               BridgeSessionStatus.active,
             }.contains(snapshot.source?.status));
+    final forceableHeld =
+        !waiting &&
+        !running &&
+        (snapshot.source?.liveOnTerminal == true ||
+            snapshot.source?.liveKind != null);
+    final busy = running;
     final working = _working || transfer?.transferring == true;
     final disabled =
         working ||
@@ -558,6 +608,7 @@ class _AccountHandoffChoicesState extends ConsumerState<AccountHandoffChoices> {
             _error != null ||
             waiting ||
             busy ||
+            forceableHeld ||
             pending ||
             resume != null)
           GroupedSection(
@@ -607,6 +658,10 @@ class _AccountHandoffChoicesState extends ConsumerState<AccountHandoffChoices> {
                         child: const Text('Dừng trước khi chuyển'),
                       ),
                     ],
+                    if (forceableHeld)
+                      const Text(
+                        'Phiên đang mở ở terminal nhưng không chạy lượt nào. Khi chuyển, tiến trình terminal của phiên sẽ bị dừng; lịch sử vẫn được giữ.',
+                      ),
                     if (pending) ...[
                       const Text(
                         'Bàn giao đã được lưu. Tiếp tục để đối chiếu phiên đích.',
@@ -799,12 +854,20 @@ class _AccountHandoffChoicesState extends ConsumerState<AccountHandoffChoices> {
                             ),
                             depth: depth,
                             limited: snapshot.limited || snapshot.resumeFailed,
+                            confirmForceClose: forceableHeld
+                                ? () => _confirmHandoffForceClose(context)
+                                : null,
+                            confirmContinueAfterWarning: forceableHeld
+                                ? (_) => _confirmHandoffContinueAfterWarning(
+                                    context,
+                                  )
+                                : null,
                           );
                       if (link?.accepted == true) {
                         await _openDestination(link!.newId);
                       }
                     }),
-              child: const Text('Chuyển'),
+              child: Text(forceableHeld ? 'Đóng phiên rồi chuyển' : 'Chuyển'),
             ),
           ),
         ],
