@@ -94,13 +94,35 @@ fi
 
   static String get startCommand => _login('''
 set -eu
-exec 3<&0
 if [ "\$(uname -s)" = Darwin ]; then
-  python3 -c ${_quote(launchAgentScript)} <&3 3<&-
+  python3 -c ${_quote(launchAgentScript)}
 else
-  nohup python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --port 4097 <&3 3<&- >/dev/null 2>&1 &
+  python3 -c ${_quote(linuxLauncherScript)}
 fi
 ''');
+
+  // The login shell may be bash, zsh or dash and, over SSH without a tty, may
+  // not preserve stdin through shell redirections. Let Python own the stdin
+  // pipe and hand the password to the detached bridge itself.
+  static const linuxLauncherScript = r'''
+import os, pathlib, subprocess, sys
+password = sys.stdin.buffer.readline(4098)
+if not password.endswith(b'\n') or not 1 < len(password) <= 4097:
+    sys.exit(1)
+home = pathlib.Path.home()
+script = str(home / '.local/share/remote-cli/bridge/rc_bridge.py')
+log = home / '.local/state/remote-cli/bridge.log'
+try:
+    log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    output = open(str(log), 'ab')
+except OSError:
+    output = subprocess.DEVNULL
+child = subprocess.Popen(['nohup', sys.executable, script, '--port', '4097'],
+                         stdin=subprocess.PIPE, stdout=output, stderr=output,
+                         start_new_session=True)
+child.stdin.write(password)
+child.stdin.close()
+''';
 
   // launchd cannot inherit SSH stdin. Hand the bridge password over a private,
   // one-shot socket; neither the plist nor the filesystem stores its bytes.
@@ -366,7 +388,8 @@ print('unchanged' if same else 'changed', digest)
     if (started.exitCode != 0) {
       throw const RcBridgeException(
         'start_failed',
-        'Không khởi động được rc-bridge trên server.',
+        'Không khởi động được rc-bridge trên server. Xem log tại '
+            '~/.local/state/remote-cli/bridge.log trên server để biết nguyên nhân.',
       );
     }
     final deadline = DateTime.now().add(startTimeout);
@@ -379,7 +402,9 @@ print('unchanged' if same else 'changed', digest)
     } while (true);
     throw const RcBridgeException(
       'health_timeout',
-      'rc-bridge không phản hồi /info trên cổng 4097.',
+      'rc-bridge không phản hồi /info trên cổng 4097. Bridge có thể đã thoát '
+          'ngay sau khi khởi động; xem log tại '
+          '~/.local/state/remote-cli/bridge.log trên server để biết nguyên nhân.',
     );
   }
 

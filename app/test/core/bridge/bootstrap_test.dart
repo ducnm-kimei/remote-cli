@@ -419,6 +419,113 @@ void main() {
     }
   });
 
+  test('Linux start command uses a shell-agnostic Python launcher', () {
+    final command = RcBridgeBootstrap.startCommand;
+    expect(command, isNot(contains('<&3')));
+    expect(command, contains('python3 -c'));
+    expect(command, contains('subprocess.Popen'));
+    expect(command, contains('start_new_session=True'));
+    expect(command, isNot(contains('nohup python3')));
+  });
+
+  test(
+    'Linux startup preserves stdin under each available login shell',
+    () async {
+      final temp = await Directory('test/core/bridge').createTemp('shells-');
+      try {
+        final uname = File('${temp.path}/uname');
+        await uname.writeAsString('#!/bin/sh\nprintf \'Linux\\n\'\n');
+        final binary = File('${temp.path}/python3');
+        await binary.writeAsString(
+          '#!/bin/sh\nIFS= read -r rc_value || exit 1\n'
+          'printf "%s" "\$rc_value" > "\$RC_CAPTURE_PATH"\n',
+        );
+        for (final executable in [uname, binary]) {
+          expect(
+            (await Process.run('chmod', ['700', executable.path])).exitCode,
+            0,
+          );
+        }
+        final extracted = await Process.run('/bin/sh', [
+          '-c',
+          'set -- ${RcBridgeBootstrap.startCommand}; printf \'%s\' "\$3"',
+        ]);
+        for (final shell in ['/bin/sh', '/bin/bash', '/bin/zsh', '/bin/dash']) {
+          if (!await File(shell).exists()) continue;
+          final capture = File(
+            '${temp.path}/received-${shell.replaceAll('/', '_')}',
+          );
+          final input = DateTime.now().microsecondsSinceEpoch.toString();
+          final process = await Process.start(
+            shell,
+            ['-c', extracted.stdout as String],
+            environment: {
+              'PATH': '${temp.absolute.path}:${Platform.environment['PATH']}',
+              'RC_CAPTURE_PATH': capture.absolute.path,
+            },
+          );
+          process.stdin.add(utf8.encode('$input\n'));
+          await process.stdin.close();
+          expect(await process.exitCode, 0, reason: shell);
+          for (
+            var attempt = 0;
+            attempt < 100 && !await capture.exists();
+            attempt++
+          ) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(await capture.readAsString(), input, reason: shell);
+        }
+      } finally {
+        await temp.delete(recursive: true);
+      }
+    },
+  );
+
+  test(
+    'Linux launcher detaches and pipes the password to the bridge',
+    () async {
+      final temp = await Directory('test/core/bridge').createTemp('linux-');
+      try {
+        final script = File(
+          '${temp.path}/.local/share/remote-cli/bridge/rc_bridge.py',
+        );
+        await script.parent.create(recursive: true);
+        await script.writeAsString(r'''
+import pathlib, sys
+pathlib.Path(__file__).with_name('received').write_bytes(sys.stdin.buffer.readline())
+''');
+        final password = 'pw-${DateTime.now().microsecondsSinceEpoch}';
+        final process = await Process.start(
+          'python3',
+          ['-c', RcBridgeBootstrap.linuxLauncherScript],
+          environment: {
+            'HOME': temp.absolute.path,
+            'PATH': Platform.environment['PATH']!,
+          },
+        );
+        process.stdin.writeln(password);
+        await process.stdin.close();
+        expect(
+          await process.exitCode,
+          0,
+          reason: await utf8.decoder.bind(process.stderr).join(),
+        );
+        final received = File('${script.parent.path}/received');
+        for (
+          var attempt = 0;
+          attempt < 200 && !await received.exists();
+          attempt++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(await received.readAsString(), '$password\n');
+      } finally {
+        await temp.delete(recursive: true);
+      }
+    },
+  );
+
   for (final (platform, session) in [
     ('Darwin', 'Background'),
     ('Darwin', 'Unknown'),
