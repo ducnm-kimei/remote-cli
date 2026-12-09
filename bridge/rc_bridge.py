@@ -7405,8 +7405,67 @@ class Bridge:
         # finished leaf open or restart its quiet window on every status poll.
         return (session.get("state") != "finished" or session.get("status") != "idle" or
                 session.get("error") or self.unfinished_todos(session) or
-                sid in self.process_live or
+                self.registry_live_process(session) or
                 any(value["request"]["sessionId"] == sid for value in self.pending.values()))
+
+    def registry_live_process(self, session):
+        """In-memory evidence that this exact session still has a live process.
+
+        Only already-snapshotted registry/process state is used, so callers may
+        run under Bridge.lock without filesystem or socket probes.
+        """
+        sid = session["id"]
+        if sid in self.process_live:
+            return True
+        if session.get("backend") != "claude":
+            return False
+        try:
+            account = self.account_for(session)
+        except ApiError:
+            return False
+        native = session.get("nativeId") or sid.split(":")[-1]
+        _, live, _ = self.signal_snapshots.get(account, (False, {}, {}))
+        return bool(isinstance(live, dict) and live.get(native))
+
+    def live_process_evidence(self, session, rcc_sessions=None):
+        """Live process proof for auto-archive decisions, including rcc terminals."""
+        if self.registry_live_process(session):
+            return True
+        if session.get("backend") != "claude":
+            return False
+        if rcc_sessions is None:
+            rcc_sessions = self.live_rcc_sessions()
+        try:
+            account = self.account_for(session)
+        except ApiError:
+            return False
+        native = session.get("nativeId") or session["id"].split(":")[-1]
+        config = os.path.realpath(self.accounts[account]["configDir"])
+        return (config, native) in rcc_sessions
+
+    def live_rcc_sessions(self):
+        """(configDir, native session) pairs for rcc wrappers whose process is alive."""
+        found = set()
+        try:
+            terminals = self.terminal_queue.terminals()
+        except Exception:
+            return found
+        for terminal in terminals:
+            config = os.path.realpath(str(terminal.get("configDir")))
+            try:
+                status = self.terminal_queue.call(terminal["socket"], op="status")
+            except (OSError, ValueError):
+                continue
+            native = status.get("session")
+            if status.get("ok") and isinstance(native, str):
+                found.add((config, native))
+        return found
+
+    def live_restore_eligible(self, flag):
+        # Never undo manual, force-close or workflow-verified archives.
+        return bool(flag.get("archived") and flag.get("archivedBy") == "auto" and
+                    flag.get("archiveReason") == "inactive" and
+                    not flag.get("forceClosedAt"))
 
     def relation_hold(self, session):
         return (self.session_links.held(self.relation_key(session["backend"], session["id"])) or
@@ -7809,15 +7868,18 @@ class Bridge:
                     sources[sid].update(status=source["status"], state=source["state"])
         with self.lock:
             self.check_open()
-            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt", "archiveActivity", "archiveReason"), row[1:]))
+            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt",
+                                       "archiveActivity", "archiveReason", "forceClosedAt"), row[1:]))
                      for row in self.db.execute(
-                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity,archive_reason FROM session_flags")}
+                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity,"
+                         "archive_reason,force_closed_at FROM session_flags")}
         if not apply:
             return 0
         held = dict.fromkeys(("recent", "viewed", "restore_hold", "running", "relation", "held",
                               "process_probe", "error", "child_running", "child_unknown",
-                              "child_unarchived", "quiet_window", "project_unreadable"), 0)
+                              "child_unarchived", "quiet_window", "project_unreadable", "live_process"), 0)
         cutoff = time.time() - self.auto_archive_minutes * 60
+        rcc_sessions = self.live_rcc_sessions()
         candidates = []
         for sid, source in sources.items():
             if source.get("backend") == "claude" and self.accounts.get(source.get("account"), {}).get("hidden"):
@@ -7827,6 +7889,8 @@ class Bridge:
             if (self.should_restore_archive(flag, latest) or
                     flag.get("archived") and flag.get("archiveReason") == "completed" and
                     latest > (flag.get("archiveActivity") or latest) or
+                    flag.get("archived") and self.live_restore_eligible(flag) and
+                    self.live_process_evidence(source, rcc_sessions) or
                     not flag.get("archived") and self.inactivity_age_reason(source, flag, cutoff) is None):
                 candidates.append((sid, source))
             elif not flag.get("archived"):
@@ -7848,6 +7912,7 @@ class Bridge:
                     source["updatedAt"] = latest_timestamp(source["updatedAt"], timestamp(info.st_mtime))
                     if source.get("completionSignature") != (info.st_mtime_ns, info.st_size):
                         source.update(state="idle", turnEnded=False)
+                live = self.live_process_evidence(source, rcc_sessions)
                 with self.lock:
                     self.check_open()
                     flag = self.flag(sid)
@@ -7856,6 +7921,8 @@ class Bridge:
                                           any(value["request"]["sessionId"] == sid for value in self.pending.values()),
                                           parents=parents)
                     restore = self.should_restore_archive(flag, activity, source)
+                    if not restore and live and self.live_restore_eligible(flag):
+                        restore = True
                     # Restore holds and successful-turn evidence also apply to the legacy timer.
                     if flag.get("archiveReason") == "completed" and flag.get("archived") and not restore:
                         continue
@@ -7868,6 +7935,8 @@ class Bridge:
                             reason = "process_probe"
                         if reason is None:
                             reason = self.inactivity_local_reason(source)
+                        if reason is None and live:
+                            reason = "live_process"
                 if reason is None and not restore:
                     # Relation reads/scanning never hold Bridge.lock.
                     detail = self.relation_hold_detail(source)
@@ -7885,6 +7954,8 @@ class Bridge:
                                           any(value["request"]["sessionId"] == sid for value in self.pending.values()),
                                           parents=parents)
                     restore = self.should_restore_archive(flag, activity, source)
+                    if not restore and live and self.live_restore_eligible(flag):
+                        restore = True
                     # Restore holds and successful-turn evidence also apply to the legacy timer.
                     if flag.get("archiveReason") == "completed" and flag.get("archived") and not restore:
                         continue
@@ -7897,6 +7968,8 @@ class Bridge:
                             reason = "process_probe"
                         if reason is None:
                             reason = self.inactivity_local_reason(source)
+                        if reason is None and live:
+                            reason = "live_process"
                     elif not flag.get("archived"):
                         continue
                     if reason:
@@ -7905,7 +7978,8 @@ class Bridge:
                     if self.auto_archive_dry_run:
                         changed += 1
                         continue
-                    self.set_archive(sid, not restore, activity, reason=None if restore else "inactive")
+                    self.set_archive(sid, not restore, activity, manual=bool(restore and live),
+                                     reason=None if restore else "inactive")
                     changed += 1
                     archived += int(not restore)
                     # Only publish already known full metadata, never read a transcript.
