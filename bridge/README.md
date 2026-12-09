@@ -55,6 +55,30 @@ private SQLite database for session metadata, message overlays and durable promp
 IDs, and temporary private MCP sockets/configuration. Logs contain lifecycle/error
 codes only. Prompt text, CLI stdout/stderr and auth output never enter logs.
 
+## Background attach policy (task 134)
+
+A background session (`claude --bg`) gets a detached `rcc claude attach` only
+when the workflow needs typed input. The bridge reads an optional, mode-0600
+`~/.config/remote-cli/attach.json`:
+
+```json
+{
+  "policy": "leaders",
+  "leaderDirectoryPattern": "(?i)-s\\d+$",
+  "taskDirectoryPattern": "(?i)-s\\d+-[^/]+$"
+}
+```
+
+`policy` is `leaders` (default), `all`, or `none`. Patterns are matched against
+the basename of the session directory. With `leaders`, directories such as
+`wcrm-cook2-S25` are attached while task directories such as
+`wcrm-cook2-S25-07` are not; unmatched directories are treated as leaders. An
+invalid file or regex falls back to the defaults and logs one line. The app can
+still ask to attach one specific session with `POST /sessions/{id}/attach`
+(capability `bgAttach`) and stop it with `DELETE /sessions/{id}/attach` or
+`POST /sessions/{id}/detach`; detach only stops the bridge-owned attach, never
+the session or its daemon.
+
 ## Connection-screen login (task 029)
 
 The SSH-only `--auth-action status|login|save --auth-backend claude|antigravity

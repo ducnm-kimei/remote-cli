@@ -19,6 +19,7 @@ class BackendCapabilities {
     this.compact = false,
     this.compactReason,
     this.terminalQueue = false,
+    this.bgAttach = false,
   });
 
   const BackendCapabilities.opencode({
@@ -38,6 +39,7 @@ class BackendCapabilities {
        archive = true,
        forceArchive = true,
        terminalQueue = false,
+       bgAttach = false,
        imageInputReason = null;
 
   factory BackendCapabilities.bridge(
@@ -94,6 +96,7 @@ class BackendCapabilities {
           ? null
           : values?['compactReason'] as String? ?? 'Bridge chưa xác minh CLI hỗ trợ nén context. Hãy cập nhật bridge/CLI.',
       terminalQueue: values?['terminalQueue'] == true,
+      bgAttach: values?['bgAttach'] == true,
     );
   }
 
@@ -106,6 +109,7 @@ class BackendCapabilities {
   final bool compact;
   final String? compactReason;
   final bool terminalQueue;
+  final bool bgAttach;
 }
 
 AgentBackendId backendForSession(String id) {

@@ -69,6 +69,25 @@ void main() {
     },
   );
 
+  test('attach and detach call the session endpoints', () async {
+    server.listen((request) async {
+      calls.add('${request.method} ${request.uri.path}');
+      respond(request, {
+        'attached': request.method == 'POST',
+        'detached': request.method == 'DELETE',
+        'status': 'ok',
+      });
+    });
+    final attached = await client.attachSession('s1');
+    final detached = await client.detachSession('s1');
+    expect(attached['attached'], isTrue);
+    expect(detached['detached'], isTrue);
+    expect(calls, [
+      'POST /sessions/s1/attach',
+      'DELETE /sessions/s1/attach',
+    ]);
+  });
+
   test('account APIs authenticate, preserve metadata and encode management requests', () async {
     final account = {
       'id': 'account',

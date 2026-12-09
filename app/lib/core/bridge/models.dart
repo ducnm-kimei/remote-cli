@@ -61,6 +61,7 @@ class BridgeCapabilities extends UnmodifiableMapView<String, dynamic> {
   bool get history => this['history'] == true;
   bool get imageInput => this['imageInput'] == true;
   bool get terminalQueue => this['terminalQueue'] == true;
+  bool get bgAttach => this['bgAttach'] == true;
   String? get permissionMode => this['permissionMode'] as String?;
 }
 
