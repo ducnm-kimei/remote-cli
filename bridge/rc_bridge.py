@@ -776,6 +776,10 @@ def track_cli(name, args):
     resume_flags = ("--resume", "-r", "--continue", "-c") if name != "opencode" else ("--session", "-s", "--continue", "-c")
     resumed = any(word.split("=", 1)[0] in resume_flags for word in args if word.startswith("-"))
     headless = "run" in args[:1] if name == "opencode" else any(word in ("-p", "--print") for word in args)
+    if name == "claude" and "--bg" in args:
+        # `claude --bg` returns at once; attach the daemon-owned child separately.
+        # This is a new daemon-owned session, not the process rcc already wraps.
+        return track_background(args, binary, parent, state)
     if os.environ.get(RCC_INNER):
         # rcc already runs this exact process in its own pty; do not wrap it twice.
         environment = dict(os.environ)
@@ -2284,6 +2288,10 @@ def process_identity(command):
     if (binary in ("node", "bun", "bash", "sh") or is_python_interpreter(binary)) and len(words) > 1:
         words = words[1:]
         binary = Path(words[0]).name
+    if (binary in ("rcc", "rcc.py") and len(words) >= 4 and words[1] == "claude"
+            and words[2] == "attach" and re.fullmatch(UUID_PATTERN, words[3])):
+        # Detached attach wrapper: identifies one background session without env.
+        return {"attachBackend": "claude", "attachId": words[3]}
     backend = {"claude": "claude", "agy": "antigravity", "opencode": "opencode", "codex": "codex"}.get(binary)
     if backend is None:
         return {}
@@ -2626,7 +2634,8 @@ def projected_json(stream, fields):
 
 class ClaudeSignals:
     """Read-only, per-known-config metadata index, independent of transcript count."""
-    SESSION_FIELDS = {"pid", "procStart", "sessionId", "status", "kind", "cwd", "entrypoint"}
+    SESSION_FIELDS = {"pid", "procStart", "sessionId", "status", "kind", "cwd", "entrypoint",
+                      "parentSessionId", "parent", "opener"}
     # The two link identifiers are the only metadata needed besides job state.
     JOB_FIELDS = {"sessionId", "linkScanPath", "state", "detail", "needs", "tempo", "inFlight"}
 
@@ -2776,6 +2785,35 @@ class ClaudeSignals:
             pass
         self.records = {key: value for key, value in self.records.items() if key in touched}
         return available, live, {sid: row for sid, (_, row) in jobs.items()}
+
+    def background(self):
+        """Background sessions (`kind: "bg"`) in this account's registry.
+
+        Returns pid/procStart metadata so the caller can require a live process
+        before attaching; a stale id must never wake a stopped session.
+        """
+        found = {}
+        try:
+            fd = self.directory("sessions")
+            try:
+                for name in self.names(fd, "sessions"):
+                    if not re.fullmatch(r"[1-9]\d*\.json", name):
+                        continue
+                    row = self.read(fd, name, "sessions/" + name, self.SESSION_FIELDS)
+                    sid = row.get("sessionId")
+                    if (row.get("kind") != "bg" or type(row.get("pid")) is not int
+                            or row["pid"] <= 0 or str(row["pid"]) != name[:-5]
+                            or not isinstance(sid, str)
+                            or not re.fullmatch(r"[0-9a-fA-F-]{36}", sid)):
+                        continue
+                    found[sid] = {"nativeId": sid, "directory": row.get("cwd"),
+                                  "pid": row.get("pid"), "procStart": row.get("procStart"),
+                                  "parentSessionId": row.get("parentSessionId") or row.get("parent") or row.get("opener")}
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            pass
+        return found
 
 
 def safe_waiting_for(value):
@@ -5277,6 +5315,310 @@ class TerminalQueue:
         self.thread.join(timeout=2)
 
 
+def decode_agents(value):
+    """Session ids from `claude agents --json`; metadata only, never log output."""
+    rows = value.get("agents") if isinstance(value, dict) else value
+    if isinstance(rows, dict):
+        rows = list(rows.values())
+    if not isinstance(rows, list):
+        return {}
+    found = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("kind") or row.get("type")
+        if not isinstance(kind, str) or kind.lower() not in ("bg", "background"):
+            continue
+        sid = row.get("sessionId") or row.get("session_id")
+        if not isinstance(sid, str) or not re.fullmatch(UUID_PATTERN, sid):
+            continue
+        directory = row.get("cwd") if isinstance(row.get("cwd"), str) else row.get("directory")
+        found[sid] = {"nativeId": sid, "directory": directory, "pid": row.get("pid"),
+                      "parentSessionId": row.get("parentSessionId") or row.get("parent")}
+    return found
+
+
+def claude_background_agents(binary, environment, timeout=3):
+    try:
+        result = subprocess.run([binary, "agents", "--json"], env=environment,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=timeout)
+        if result.returncode != 0:
+            return {}
+        value = json.loads(result.stdout[:1024 * 1024])
+    except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+        return {}
+    return decode_agents(value)
+
+
+def attach_environment(environment, directory=None):
+    env = dict(environment)
+    for key in ("RC_OPENER", "RC_LINK_STATE", "RC_OWNER_RECORD", "RC_OWNER_BACKEND",
+                "RC_CLAUDE_ACCOUNT", "RC_RCC_INNER", "RC_RCC_LINK", "CLAUDE_CODE_SESSION_ID"):
+        env.pop(key, None)
+    if directory is not None:
+        env["RCC_DIR"] = str(directory)
+    return env
+
+
+def spawn_background_attach(launcher, native, environment, directory=None):
+    """Start `rcc claude attach <id>` in its own session; never touch the daemon."""
+    try:
+        return subprocess.Popen([launcher, "claude", "attach", native],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, env=attach_environment(environment, directory),
+                                start_new_session=True, close_fds=True)
+    except OSError:
+        return None
+
+
+def guess_background(config, directory):
+    matches = []
+    for sid, row in ClaudeSignals(config).background().items():
+        if row.get("directory") and row.get("directory") != directory:
+            continue
+        pid = row.get("pid")
+        if type(pid) is not int or pid <= 0:
+            continue
+        if matches_process_start(pid, row.get("procStart"), process_started(pid)):
+            matches.append(sid)
+    return matches[0] if len(matches) == 1 else None
+
+
+def track_background(args, binary, parent, state):
+    """Run `claude --bg`, then attach it so the app can type into the child."""
+    config = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
+    account = os.environ.get("RC_CLAUDE_ACCOUNT") or hashlib.sha256(config.encode()).hexdigest()[:16]
+    process = subprocess.Popen([binary] + args, env=dict(os.environ), stdout=subprocess.PIPE)
+    native = None
+
+    def forward(line):
+        nonlocal native
+        sys.stdout.buffer.write(line)
+        sys.stdout.flush()
+        if native is None:
+            match = re.search(UUID_PATTERN, line.decode("utf-8", "replace"))
+            if match:
+                native = match.group(0)
+
+    try:
+        for line in iter(process.stdout.readline, b""):
+            forward(line)
+    finally:
+        process.stdout.close()
+    code = process.wait()
+    if native is None:
+        native = guess_background(config, os.getcwd())
+    if native:
+        if parent and parent.startswith("claude:") and parent.count(":") == 1:
+            parent = "claude:" + account + ":" + parent.split(":", 1)[1]
+        if parent:
+            try:
+                SessionLinks(state).add(parent, "claude:" + account + ":" + native)
+            except (ValueError, TypeError):
+                pass
+        launcher = rcc_launcher(os.environ.get("PATH", ""))
+        if launcher:
+            spawn_background_attach(launcher, native, os.environ,
+                                    os.environ.get("RCC_DIR") or
+                                    str(Path(os.path.expanduser("~")) / ".remotecli" / "pty"))
+    return code
+
+
+class BackgroundAttachments:
+    """One detached `rcc claude attach <id>` per live background session."""
+
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.lock = threading.Lock()
+        self.children = {}  # (account, native) -> {process, started}
+        self.failed = {}  # (account, native) -> monotonic time of a hard failure
+        self.agents_cache = {}  # account -> (monotonic, {native: row})
+        self.retry_seconds = 5.0
+
+    def _environment(self, aid):
+        try:
+            return self.bridge.account_environment(aid)
+        except (KeyError, OSError, ValueError):
+            return dict(os.environ, CLAUDE_CONFIG_DIR=self.bridge.accounts[aid]["configDir"])
+
+    def _agents(self, aid):
+        now = time.monotonic()
+        cached = self.agents_cache.get(aid)
+        if cached and now - cached[0] < 5:
+            return cached[1]
+        binary = getattr(self.bridge, "binary", None)
+        found = claude_background_agents(binary, self._environment(aid)) if binary else {}
+        self.agents_cache[aid] = (now, found)
+        return found
+
+    def _alive(self, pid, processes):
+        if type(pid) is not int or pid <= 0:
+            return False
+        if processes is not None and pid in processes:
+            return True
+        return process_started(pid) is not None
+
+    def _registry_live(self, row, processes):
+        pid = row.get("pid")
+        if not self._alive(pid, processes):
+            return False
+        actual = (processes or {}).get(pid, {}).get("started")
+        if actual is None:
+            actual = process_started(pid)
+        return matches_process_start(pid, row.get("procStart"), actual)
+
+    def discover(self, aid, snapshots=None, processes=None, skipped=None):
+        found = {}
+        signals = self.bridge.claude_signals.get(aid)
+        if signals is not None:
+            try:
+                background = signals.background()
+            except (OSError, ValueError):
+                background = {}
+            for native, row in background.items():
+                if self._registry_live(row, processes):
+                    found[native] = row
+                elif skipped is not None:
+                    skipped.add(native)
+        if snapshots:
+            available, live, _ = snapshots.get(aid, (False, {}, {}))
+            for native, row in (live or {}).items():
+                # snapshot() only lists a bg row after proving its pid/start time.
+                if isinstance(row, dict) and row.get("liveKind") == "bg":
+                    found.setdefault(native, {"nativeId": native})
+        for native, row in self._agents(aid).items():
+            if self._alive(row.get("pid"), processes):
+                found.setdefault(native, row)
+            elif skipped is not None:
+                skipped.add(native)
+        return found
+
+    def is_background(self, aid, native, session=None):
+        if session is not None and session.get("backend") not in (None, "claude"):
+            return False
+        if session is not None and session.get("liveKind") == "bg":
+            return True
+        available, live, _ = self.bridge.signal_snapshots.get(aid, (False, {}, {}))
+        if (live or {}).get(native, {}).get("liveKind") == "bg":
+            return True
+        signals = self.bridge.claude_signals.get(aid)
+        try:
+            if signals is not None and native in signals.background():
+                return True
+        except (OSError, ValueError):
+            pass
+        return native in self._agents(aid)
+
+    def _existing(self, native, processes):
+        for row in (processes or {}).values():
+            if (isinstance(row, dict) and row.get("attachBackend") == "claude"
+                    and row.get("attachId") == native):
+                return True
+        return False
+
+    def _ensure(self, aid, native, config, launcher, processes):
+        key = (aid, native)
+        now = time.monotonic()
+        with self.lock:
+            record = self.children.get(key)
+            if record is not None:
+                process = record["process"]
+                if process.poll() is None:
+                    return
+                self.children.pop(key, None)
+                code = process.returncode
+                if code == 65 or (now - record["started"] < 1.0 and code is not None
+                                  and code > 0):
+                    # Old CLI without `attach`, or no usable pty: one line, no retry.
+                    # A signal or clean exit is a real attach that died: retry it.
+                    self.failed[key] = now
+                    self.bridge.log.info("sessions.bg_attach status=unsupported")
+                    return
+            failed_at = self.failed.get(key)
+            if failed_at is not None and now - failed_at < self.retry_seconds:
+                return
+        if self._existing(native, processes):
+            return
+        process = spawn_background_attach(launcher, native, self._environment(aid),
+                                          self.bridge.terminal_queue.directory)
+        if process is None:
+            with self.lock:
+                self.failed[key] = now
+            self.bridge.log.info("sessions.bg_attach status=unavailable")
+            return
+        with self.lock:
+            self.children[key] = {"process": process, "started": now}
+        self.bridge.log.info("sessions.bg_attach account=%s status=started", aid)
+
+    def sync(self, snapshots=None, processes=None):
+        closed = getattr(self.bridge, "closed", None)
+        is_set = getattr(closed, "is_set", None)
+        if self.bridge.claude_disabled or callable(is_set) and is_set() is True:
+            return
+        launcher = rcc_launcher(os.environ.get("PATH", ""))
+        if not launcher:
+            return
+        skipped = set()
+        for aid, account in list(self.bridge.accounts.items()):
+            if account.get("hidden"):
+                continue
+            found = self.discover(aid, snapshots, processes, skipped)
+            with self.lock:
+                for key in list(self.failed):
+                    if key[0] == aid and key[1] not in found:
+                        self.failed.pop(key, None)
+            for native, row in found.items():
+                parent = row.get("parentSessionId") if isinstance(row, dict) else None
+                if isinstance(parent, str) and re.fullmatch(r"[\w:-]{1,200}", parent):
+                    if ":" not in parent:
+                        parent = "claude:" + aid + ":" + parent
+                    try:
+                        if parent != "claude:" + aid + ":" + native:
+                            self.bridge.session_links.add(parent, "claude:" + aid + ":" + native)
+                    except (ValueError, TypeError, KeyError):
+                        pass
+                try:
+                    self._ensure(aid, native, account["configDir"], launcher, processes)
+                except (KeyError, OSError, ValueError):
+                    continue
+        if skipped:
+            self.bridge.log.info("sessions.bg_attach status=skipped count=%d", len(skipped))
+
+    def stop(self, session):
+        """Close one background session through `claude stop`, never SIGTERM its daemon."""
+        aid = self.bridge.account_for(session)
+        native = session.get("nativeId") or session["id"].split(":")[-1]
+        binary = getattr(self.bridge, "binary", None)
+        if not binary:
+            return False
+        try:
+            result = subprocess.run([binary, "stop", native], env=self._environment(aid),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=5)
+            ok = result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        self.bridge.log.info("sessions.bg_stop status=%s", "ok" if ok else "failed")
+        return ok
+
+    def close(self):
+        with self.lock:
+            children = list(self.children.values())
+            self.children.clear()
+        for record in children:
+            process = record["process"]
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+
+
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -5445,6 +5787,7 @@ class Bridge:
         self.resume_timer = threading.Thread(target=self._resume_tick, daemon=True)
         self.resume_timer.start()
         self.terminal_queue = TerminalQueue(self, self.home / ".remotecli" / "pty")
+        self.bg_attachments = BackgroundAttachments(self)
         self.log.info("bridge.started version=%s", VERSION)
 
     def account_credentials(self, account):
@@ -6154,6 +6497,14 @@ class Bridge:
                     files.index = entries
                     files.paths = {Path(name).stem: Path(name) for _, name, _ in entries}
                 self.scanned_at, self.scan_at = now(), time.monotonic()
+            # Bg sessions are attached lazily and at most once per scan.
+            if refresh or force:
+                attachments = getattr(self, "bg_attachments", None)
+                if attachments is not None:
+                    try:
+                        attachments.sync(snapshots, processes)
+                    except Exception as error:
+                        log_internal_error(self.log, "sessions.bg_attach_sync_error", error)
             # Reuse the same metadata/process snapshot; never open transcripts here.
             self.auto_archive(indexes, apply=refresh)
         finally:
@@ -8002,10 +8353,14 @@ class Bridge:
             with self.lock:
                 session = self.session(sid, check_recovery=False)
                 sid = session["id"]
+                account = self.account_for(session)
+                native = session.get("nativeId") or sid.split(":")[-1]
                 runtime = self.runtimes.get(sid)
                 if runtime is not None:
                     runtime.stopping = True
                 self.reject_permissions(sid, "Phiên đã được đóng.", cancelled=True)
+            # May run `claude agents --json`; never under Bridge.lock.
+            background = self.bg_attachments.is_background(account, native, session)
             try:
                 for row in self.terminal_queue.rows(sid):
                     if row["state"] == "queued":
@@ -8024,12 +8379,15 @@ class Bridge:
                     if self.runtimes.get(sid) is runtime:
                         self.runtimes.pop(sid, None)
                     self.save_turn_state(sid, "stopped")
-                native = session.get("nativeId", sid.split(":")[-1])
                 with self.lock:
-                    snapshot = self.signal_snapshots.get(self.account_for(session))
+                    snapshot = self.signal_snapshots.get(account)
                     if snapshot and isinstance(snapshot[1], dict):
                         snapshot[1].pop(native, None)
-            warning = self._force_stop_external(session)
+            if background:
+                # Never SIGTERM the daemon/bg-spare; ask Claude to stop only this id.
+                warning = not self.bg_attachments.stop(session)
+            else:
+                warning = self._force_stop_external(session)
             current = self._force_mark_archive(sid)
         result = dict(current)
         if warning:
@@ -9193,6 +9551,7 @@ class Bridge:
         self.reaper.join(timeout=3)
         self.scanner.join(timeout=3)
         self.resume_timer.join(timeout=3)
+        getattr(self, "bg_attachments", None) and self.bg_attachments.close()
         self.terminal_queue.close()
         # Helpers have been killed; wait for their finally blocks before SQLite closes.
         with self.handoff_lock:
