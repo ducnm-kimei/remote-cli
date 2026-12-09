@@ -359,6 +359,37 @@ def write_private(path, text):
             os.unlink(temporary)
 
 
+def notify_bridge(backend, session, pid=None, directory=None):
+    """Tell a running bridge that this wrapper just opened a session. Best effort only."""
+    if not isinstance(session, str) or not session:
+        return
+    state = os.environ.get("RC_LINK_STATE") or os.path.join(
+        os.path.expanduser("~"), ".local", "state", "remote-cli")
+    path = os.path.join(state, "notify.sock")
+    if not os.path.exists(path):
+        return
+    pid = pid if isinstance(pid, int) and pid > 0 else os.getpid()
+    request = {"op": "opened", "backend": backend, "sessionId": session, "pid": pid,
+               "started": process_started(pid), "directory": directory or os.getcwd()}
+    account = os.environ.get("RC_CLAUDE_ACCOUNT")
+    if account:
+        request["account"] = account
+    connection = None
+    try:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.settimeout(0.2)
+        connection.connect(path)
+        connection.sendall(json.dumps(request).encode() + b"\n")
+    except (OSError, ValueError):
+        pass
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+
 def peer_uid(connection):
     if sys.platform.startswith("linux"):
         data = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
@@ -380,6 +411,8 @@ class Wrapper:
         self.stdin_open = True
         self.alive = True
         self.linked = False
+        self.notified = False
+        self.notify_deadline = time.monotonic() + 5
 
     def link_session(self, session):
         """Link the pty child to its own session id, not the opener's."""
@@ -433,6 +466,9 @@ class Wrapper:
                  "cwd": os.getcwd(), "tty": terminal, "configDir": self.config, "startedAt": time.time()}
         with os.fdopen(os.open(self.meta, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
             json.dump(value, stream)
+        if self.session:
+            self.notified = True
+            notify_bridge(self.backend, self.session, pid=self.pid)
 
     def cleanup(self):
         if self.server:
@@ -579,6 +615,11 @@ class Wrapper:
 
     def run(self):
         while self.alive:
+            if not self.notified and time.monotonic() < self.notify_deadline:
+                session = self.state()[1]
+                if session:
+                    self.notified = True
+                    notify_bridge(self.backend, session, pid=self.pid)
             if (self.backend == "claude" and not self.linked and
                     os.environ.get("RC_RCC_LINK") == "1"):
                 session = self.state()[1]
@@ -736,6 +777,14 @@ def attach_opencode(binary, arguments):
     directory = os.getcwd()
     if arguments and os.path.isdir(arguments[0]):
         directory, arguments = os.path.abspath(arguments[0]), arguments[1:]
+    session = None
+    for index, word in enumerate(arguments):
+        if word in ("--session", "-s") and index + 1 < len(arguments):
+            session = arguments[index + 1]
+        elif word.startswith("--session="):
+            session = word.split("=", 1)[1]
+    if session and re.fullmatch(r"ses_[A-Za-z0-9]+", session):
+        notify_bridge("opencode", session, directory=directory)
     os.execv(binary, ["opencode", "attach", url, "--dir", directory] + arguments)
 
 
@@ -953,7 +1002,12 @@ def main(argv):
                 any(value in NON_INTERACTIVE[backend] for value in arguments[:1]) or
                 any(value in ("-p", "--print") for value in arguments)):
             os.execv(binary, [backend] + arguments)
-        return run_wrapped(backend, arguments, binary=binary)
+        session = None
+        if backend == "agy":
+            for index, word in enumerate(arguments):
+                if word == "--conversation" and index + 1 < len(arguments):
+                    session = arguments[index + 1]
+        return run_wrapped(backend, arguments, session=session, binary=binary)
     except FileNotFoundError:
         sys.stderr.write("rcc: không tìm thấy %s.\n" % backend)
         return EXIT_CLI_NOT_FOUND
