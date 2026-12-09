@@ -163,31 +163,34 @@ void main() {
       expect(client.aborts, 0);
     },
   );
-  test('successful compaction keeps the session and ignores the stale limit error', () async {
-    client.history = [
-      textMessage('u', 'unfinished task', role: 'user'),
-      usageMessage(tokens: 0, error: 'context window exhausted'),
-    ];
-    client.statuses = {
-      chatLane.id: const OpencodeSessionStatus(type: 'busy'),
-    };
-    controller().onEvent(
-      chatEvent('session.error', {'error': 'context window exhausted'}),
-    );
-    await flush();
-    expect(runner.calls, 0);
-    final decision = await controller().compacted(chatLane.id);
-    expect(decision.reactive, isFalse);
-    client.statuses = {};
-    controller().onEvent(chatEvent('session.idle'));
-    await flush();
-    expect(runner.calls, 0);
-    expect(
-      (await container.read(handoffRepositoryProvider.future))
-          .outgoing('server', chatLane.id),
-      isNull,
-    );
-  });
+  test(
+    'successful compaction keeps the session and ignores the stale limit error',
+    () async {
+      client.history = [
+        textMessage('u', 'unfinished task', role: 'user'),
+        usageMessage(tokens: 0, error: 'context window exhausted'),
+      ];
+      client.statuses = {
+        chatLane.id: const OpencodeSessionStatus(type: 'busy'),
+      };
+      controller().onEvent(
+        chatEvent('session.error', {'error': 'context window exhausted'}),
+      );
+      await flush();
+      expect(runner.calls, 0);
+      final decision = await controller().compacted(chatLane.id);
+      expect(decision.reactive, isFalse);
+      client.statuses = {};
+      controller().onEvent(chatEvent('session.idle'));
+      await flush();
+      expect(runner.calls, 0);
+      expect(
+        (await container.read(handoffRepositoryProvider.future))
+            .outgoing('server', chatLane.id),
+        isNull,
+      );
+    },
+  );
   test('declared provider profile maxTurns applies; persisted learned limit also applies', () async {
     await container.read(providerRepositoryProvider.future);
     await container
