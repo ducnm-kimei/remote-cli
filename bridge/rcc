@@ -7,6 +7,7 @@ nothing is typed. A wrong Enter can approve a command or send the user's draft.
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import pty
@@ -15,6 +16,7 @@ import select
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -254,6 +256,31 @@ def claude_state(config, pid):
         return "unknown", None
 
 
+def process_started(pid):
+    """The child's lstart, so a reused pid is never mistaken for this session."""
+    try:
+        result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
+                                env=dict(os.environ, LC_ALL="C"), capture_output=True,
+                                text=True, timeout=1)
+        return time.mktime(time.strptime(result.stdout.strip(), "%a %b %d %H:%M:%S %Y")) \
+            if result.returncode == 0 else None
+    except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired):
+        return None
+
+
+def write_private(path, text):
+    """Atomic 0600 file, so a reader never sees a half-written link record."""
+    descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(text)
+            os.fchmod(stream.fileno(), 0o600)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def peer_uid(connection):
     if sys.platform.startswith("linux"):
         data = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
@@ -273,6 +300,36 @@ class Wrapper:
         self.server = None
         self.stdin_open = True
         self.alive = True
+        self.linked = False
+
+    def link_session(self, session):
+        """Link the pty child to its own session id, not the opener's."""
+        if self.linked:
+            return
+        opener = os.environ.get("RC_OPENER")
+        state = os.environ.get("RC_LINK_STATE")
+        if not opener or not state:
+            self.linked = True
+            return
+        parent_backend, _, parent_id = opener.partition(":")
+        if parent_backend not in ("claude", "opencode", "antigravity", "codex") or not parent_id:
+            self.linked = True
+            return
+        account = os.environ.get("RC_CLAUDE_ACCOUNT")
+        if not account:
+            account = hashlib.sha256(os.path.realpath(self.config).encode()).hexdigest()[:16]
+        directory = os.path.join(state, "links")
+        value = {"opener": {"backend": parent_backend, "id": parent_id},
+                 "opened": {"backend": "claude", "id": account + ":" + session},
+                 "pid": self.pid, "started": process_started(self.pid),
+                 "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            os.chmod(directory, 0o700)
+            write_private(os.path.join(directory, os.urandom(16).hex() + ".json"), json.dumps(value))
+        except OSError:
+            return  # A later tick may succeed; never fail the terminal over this.
+        self.linked = True
 
     def listen(self):
         directory = os.path.dirname(self.path)
@@ -433,10 +490,15 @@ class Wrapper:
 
     def run(self):
         while self.alive:
+            if (self.backend == "claude" and not self.linked and
+                    os.environ.get("RC_RCC_LINK") == "1"):
+                session = self.state()[1]
+                if session:
+                    self.link_session(session)
             watched = [self.master] + ([self.stdin] if self.stdin_open else [])
             if self.server:
                 watched.append(self.server)
-            readable = select.select(watched, [], [])[0]
+            readable = select.select(watched, [], [], 0.2)[0]
             if self.master in readable:
                 self.copy_output()
             if self.stdin in readable and self.alive:

@@ -216,13 +216,13 @@ class WrappedTerminalTest(unittest.TestCase):
         self.pid = None
         self.addCleanup(self.stop)
 
-    def start(self, **extra):
+    def start(self, arguments=(), **extra):
         environment = dict(os.environ, PATH="%s:%s" % (self.root / "bin", os.environ["PATH"]),
                            CLAUDE_CONFIG_DIR=str(self.root / "config"), RCC_DIR=str(self.directory),
                            FAKE_STATE=str(self.state), FAKE_RECORD=str(self.record), **extra)
         self.pid, self.master = pty.fork()
         if self.pid == 0:
-            os.execve(sys.executable, [sys.executable, "-B", str(RCC), "claude"], environment)
+            os.execve(sys.executable, [sys.executable, "-B", str(RCC), "claude"] + list(arguments), environment)
         self.wait(lambda: b"ready" in self.output and list(self.directory.glob("*.sock")))
         self.sock = next(self.directory.glob("*.sock"))
 
@@ -288,6 +288,35 @@ class WrappedTerminalTest(unittest.TestCase):
 
     def received(self):
         return self.record.read_bytes()
+
+    def link_record(self, links, seconds=10):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            paths = list(links.glob("*.json"))
+            if paths:
+                return json.loads(paths[0].read_text())
+            self.pump()
+        self.fail("Timed out waiting for a link record")
+
+    def test_child_link_uses_the_child_session_id_not_the_opener(self):
+        state = self.root / "linkstate"
+        links = state / "links"
+        self.start(RC_RCC_LINK="1", RC_OPENER="claude:acct:parent-id",
+                   RC_LINK_STATE=str(state), RC_CLAUDE_ACCOUNT="acct")
+        value = self.link_record(links)
+        self.assertEqual(value["opened"], {"backend": "claude", "id": "acct:fake-session"})
+        self.assertEqual(value["opener"], {"backend": "claude", "id": "acct:parent-id"})
+        self.assertEqual(type(value["pid"]), int)
+
+    def test_forked_resume_links_the_new_child_session_not_the_resumed_id(self):
+        state = self.root / "linkstate"
+        links = state / "links"
+        self.start(["--resume", "11111111-1111-1111-1111-111111111111", "--fork-session"],
+                   RC_RCC_LINK="1", RC_OPENER="claude:acct:parent-id",
+                   RC_LINK_STATE=str(state), RC_CLAUDE_ACCOUNT="acct")
+        value = self.link_record(links)
+        self.assertEqual(value["opened"], {"backend": "claude", "id": "acct:fake-session"})
+        self.assertNotIn("11111111", value["opened"]["id"])
 
     def test_multi_line_message_is_pasted_then_entered(self):
         self.start()

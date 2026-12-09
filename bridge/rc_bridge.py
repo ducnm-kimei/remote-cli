@@ -741,6 +741,27 @@ def tracking_environment(environment, backend, sid, state, account=None):
     return env
 
 
+RCC_INNER = "RC_RCC_INNER"
+RCC_LINK = "RC_RCC_LINK"
+
+
+def rcc_launcher(path):
+    """The user's rcc launcher, or None when remote-cli's rcc is not installed."""
+    candidate = Path.home() / ".local" / "bin" / "rcc"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    found = shutil.which("rcc", path=path)
+    if not found:
+        return None
+    # Another tool may ship an unrelated "rcc" (for example Qt's resource
+    # compiler); only a remote-cli launcher or our own rcc script is usable.
+    try:
+        head = Path(found).read_bytes()[:4096]
+    except OSError:
+        return None
+    return found if b"remote-cli" in head or b"rcc: run an agent CLI" in head else None
+
+
 def track_cli(name, args):
     """Transparent headless launch capture; no shell/config edits or title matching."""
     backend = {"claude": "claude", "opencode": "opencode", "agy": "antigravity"}[name]
@@ -755,6 +776,30 @@ def track_cli(name, args):
     resume_flags = ("--resume", "-r", "--continue", "-c") if name != "opencode" else ("--session", "-s", "--continue", "-c")
     resumed = any(word.split("=", 1)[0] in resume_flags for word in args if word.startswith("-"))
     headless = "run" in args[:1] if name == "opencode" else any(word in ("-p", "--print") for word in args)
+    if os.environ.get(RCC_INNER):
+        # rcc already runs this exact process in its own pty; do not wrap it twice.
+        environment = dict(os.environ)
+        environment.pop(RCC_INNER, None)
+        environment.pop(RCC_LINK, None)
+        os.execve(binary, [binary] + args, environment)
+    if not headless and os.isatty(0) and os.isatty(1):
+        launcher = rcc_launcher(path)
+        if launcher:
+            # Same invocation as the user's shell alias: rcc <backend> <args>.
+            environment = dict(os.environ, RC_LINK_STATE=str(state))
+            environment.pop("CLAUDE_CODE_SESSION_ID", None)
+            environment[RCC_INNER] = "1"
+            if parent:
+                environment["RC_OPENER"] = parent
+            else:
+                environment.pop("RC_OPENER", None)
+            # A fresh open and a forked resume need their own child link; a plain
+            # resume keeps the opener it already has, so rcc must not relink it.
+            if name == "claude" and (not resumed or "--fork-session" in args):
+                environment[RCC_LINK] = "1"
+            else:
+                environment.pop(RCC_LINK, None)
+            os.execve(launcher, [launcher, name] + args, environment)
     if resumed:
         native = None
         for index, word in enumerate(args):
