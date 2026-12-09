@@ -156,9 +156,61 @@ class AttachTest(Harness):
         self.assertEqual(len(self.lines(self.attach_record)), count)
         self.assertEqual(count, 4)
         logs = bridge.log.info.call_args_list
-        self.assertTrue(any(call.args == ("sessions.bg_attach status=failed code=%d", 1)
+        self.assertTrue(any(call.args == ("sessions.bg_attach status=failed code=%d reason=%s",
+                                          1, "other")
                             for call in logs))
         self.assertFalse(any("status=started" in str(call) for call in logs))
+        attachments.close()
+
+    def test_bridge_puts_the_found_cli_directory_on_path(self):
+        self.fake_rcc.write_text(
+            "#!/bin/sh\n"
+            "# remote-cli rcc test fake\n"
+            'command -v claude > "$ATTACH_RECORD" || exit 65\n'
+            'if [ -n "${FAKE_RCC_SLEEP:-}" ]; then sleep "$FAKE_RCC_SLEEP"; fi\n')
+        self.fake_rcc.chmod(0o755)
+        self.registry(UUID)
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+            attachments.sync()
+            self.wait_for(lambda: self.lines(self.attach_record))
+            self.assertEqual(attachments.children[("acct", UUID)]["process"].poll(), None)
+        self.assertEqual(self.lines(self.attach_record), [str(self.fake_claude)])
+        attachments.close()
+
+    def test_cli_not_found_is_logged_and_stops_retrying(self):
+        self.registry(UUID)
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        attachments.retry_base = 0.05
+        with mock.patch.dict(os.environ, {"FAKE_RCC_EXIT": "65"}):
+            attachments.sync()
+            self.wait_for(lambda: ("acct", UUID) in attachments.missing)
+            time.sleep(0.3)
+        self.assertEqual(len(self.lines(self.attach_record)), 1)
+        self.assertTrue(any(call.args == ("sessions.bg_attach status=failed code=%d reason=%s",
+                                          65, "cli_not_found")
+                            for call in bridge.log.info.call_args_list))
+        self.assertEqual(attachments.missing[("acct", UUID)], str(self.fake_claude))
+        attachments.close()
+
+    def test_cli_not_found_retries_after_the_path_changes(self):
+        self.registry(UUID)
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        with mock.patch.dict(os.environ, {"FAKE_RCC_EXIT": "65"}):
+            attachments.sync()
+            self.wait_for(lambda: ("acct", UUID) in attachments.missing)
+        moved = self.root / "moved" / "claude"
+        moved.parent.mkdir()
+        moved.write_text("#!/bin/sh\nexit 0\n")
+        moved.chmod(0o755)
+        bridge.binary = str(moved)
+        with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+            attachments.sync()
+            self.wait_for(lambda: len(self.lines(self.attach_record)) == 2)
+            self.assertNotIn(("acct", UUID), attachments.missing)
         attachments.close()
 
     def test_agents_json_also_creates_an_attach(self):
@@ -307,6 +359,38 @@ class StopTest(Harness):
         external.assert_not_called()
         self.assertIn("stop " + native, self.lines(self.claude_record))
         self.assertTrue(bridge.flag(sid)["archived"])
+
+
+class CliPathTest(unittest.TestCase):
+    def test_cli_directory_and_local_bin_lead_without_duplicates(self):
+        with tempfile.TemporaryDirectory(prefix="cli-path-") as temp:
+            root = Path(temp)
+            home = root / "home"
+            local_bin = home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            binary = root / "elsewhere" / "claude"
+            binary.parent.mkdir()
+            binary.write_text("#!/bin/sh\n")
+            environment = {"PATH": os.pathsep.join(
+                ["/usr/bin", str(binary.parent), "/bin", "/bin"])}
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                result = rc.cli_environment(environment, str(binary))
+        parts = result["PATH"].split(os.pathsep)
+        self.assertEqual(parts[:2], [str(binary.parent), str(local_bin)])
+        self.assertIn("/usr/bin", parts)
+        self.assertEqual(parts.count("/bin"), 1)
+        self.assertEqual(len(parts), len(set(parts)))
+        self.assertEqual(result["RCC_CLI_DIR"], str(binary.parent))
+
+    def test_missing_local_bin_is_not_added(self):
+        with tempfile.TemporaryDirectory(prefix="cli-path-") as temp:
+            root = Path(temp)
+            binary = root / "bin" / "claude"
+            binary.parent.mkdir()
+            binary.write_text("#!/bin/sh\n")
+            with mock.patch.dict(os.environ, {"HOME": str(root / "home")}):
+                result = rc.cli_environment({"PATH": "/usr/bin"}, str(binary))
+        self.assertEqual(result["PATH"].split(os.pathsep)[0], str(binary.parent))
 
 
 if __name__ == "__main__":
