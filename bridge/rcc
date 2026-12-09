@@ -240,6 +240,13 @@ class Draft:
             self.dirty = self.entered = False
 
 
+def claude_status(value):
+    status = value.get("status") if isinstance(value, dict) else None
+    if isinstance(value, dict) and (value.get("waitingFor") or status == "waiting"):
+        return "waiting"
+    return status if status in ("idle", "busy") else "unknown"
+
+
 def claude_state(config, pid):
     """idle, busy, waiting or unknown, from Claude's own session file."""
     try:
@@ -247,13 +254,33 @@ def claude_state(config, pid):
             value = json.loads(stream.read(65536))
         if value.get("pid") != pid:
             return "unknown", None
-        session = value.get("sessionId")
-        status = value.get("status")
-        if value.get("waitingFor") or status == "waiting":
-            return "waiting", session
-        return (status if status in ("idle", "busy") else "unknown"), session
+        return claude_status(value), value.get("sessionId")
     except (OSError, ValueError, AttributeError):
         return "unknown", None
+
+
+def claude_state_for_session(config, session):
+    """State of an attached background session, keyed by id rather than wrapper pid."""
+    try:
+        directory = os.path.join(config, "sessions")
+        best, best_mtime = {}, None
+        for name in os.listdir(directory):
+            if not re.fullmatch(r"\d+\.json", name):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                with open(path, "rb") as stream:
+                    value = json.loads(stream.read(65536))
+                if not isinstance(value, dict) or value.get("sessionId") != session:
+                    continue
+                modified = os.stat(path).st_mtime
+                if best_mtime is None or modified >= best_mtime:
+                    best, best_mtime = value, modified
+            except (OSError, ValueError, AttributeError):
+                continue
+        return claude_status(best)
+    except (OSError, ValueError, AttributeError):
+        return "unknown"
 
 
 def process_started(pid):
@@ -291,9 +318,10 @@ def peer_uid(connection):
 
 
 class Wrapper:
-    def __init__(self, backend, pid, master, stdin, stdout, directory, config):
+    def __init__(self, backend, pid, master, stdin, stdout, directory, config, session=None):
         self.backend, self.pid, self.master = backend, pid, master
         self.stdin, self.stdout, self.config = stdin, stdout, config
+        self.session = session
         self.draft = Draft()
         self.path = os.path.join(directory, "%d.sock" % pid)
         self.meta = os.path.join(directory, "%d.json" % pid)
@@ -347,7 +375,7 @@ class Wrapper:
         server.listen(4)
         self.server = server
         try:
-            terminal = os.ttyname(self.stdin)
+            terminal = os.ttyname(self.stdin) if self.stdin is not None else None
         except OSError:
             terminal = None
         value = {"protocol": PROTOCOL, "pid": self.pid, "wrapper": os.getpid(), "backend": self.backend,
@@ -366,7 +394,15 @@ class Wrapper:
 
     def state(self):
         # agy has no trusted idle/permission signal yet, so it is never typed into.
-        state, session = claude_state(self.config, self.pid) if self.backend == "claude" else ("unknown", None)
+        if self.backend == "claude":
+            state, session = claude_state(self.config, self.pid)
+            if self.session:
+                # `claude attach` may not own the registry file of the background pid.
+                if session != self.session:
+                    state = claude_state_for_session(self.config, self.session)
+                session = self.session
+        else:
+            state, session = "unknown", None
         self.draft.observe(state)
         return state, session
 
@@ -482,6 +518,8 @@ class Wrapper:
                 pass  # A broken client must not end the user's terminal session.
 
     def resize(self, *_):
+        if self.stdin is None:
+            return  # Detached attach keeps the default pty size; no caller terminal.
         try:
             size = fcntl.ioctl(self.stdin, termios.TIOCGWINSZ, b"\0" * 8)
             fcntl.ioctl(self.master, termios.TIOCSWINSZ, size)
@@ -516,10 +554,15 @@ class Wrapper:
                 self.serve()
 
 
-def run_wrapped(backend, arguments):
+def rcc_paths():
     home = os.path.expanduser("~")
     directory = os.environ.get("RCC_DIR") or os.path.join(home, ".remotecli", "pty")
     config = os.path.abspath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude"))
+    return directory, config
+
+
+def run_wrapped(backend, arguments, session=None):
+    directory, config = rcc_paths()
     original = termios.tcgetattr(0)
     pid, master = pty.fork()
     if pid == 0:
@@ -528,7 +571,7 @@ def run_wrapped(backend, arguments):
         except OSError as error:
             os.write(2, ("rcc: không chạy được %s: %s\n" % (backend, error.strerror)).encode())
             os._exit(127)
-    wrapper = Wrapper(backend, pid, master, 0, 1, directory, config)
+    wrapper = Wrapper(backend, pid, master, 0, 1, directory, config, session=session)
 
     def stop(signum, _frame):
         try:
@@ -553,6 +596,54 @@ def run_wrapped(backend, arguments):
         wrapper.cleanup()
     _, status = os.waitpid(pid, 0)
     return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+
+
+def run_detached(backend, arguments, session=None):
+    """Run `claude attach` in its own pty, with no caller terminal.
+
+    The bridge starts this with stdio detached. A wrapper socket still lets the
+    app type into the attached background session. Exit 65 means the CLI/pty
+    could not attach at all, so the bridge should stop retrying it.
+    """
+    directory, config = rcc_paths()
+    started = time.monotonic()
+    try:
+        pid, master = pty.fork()
+    except OSError:
+        sys.stderr.write("rcc: không tạo được pty cho attach\n")
+        return 65
+    if pid == 0:
+        try:
+            os.execvp(backend, [backend] + arguments)
+        except OSError as error:
+            os.write(2, ("rcc: không chạy được %s: %s\n" % (backend, error.strerror)).encode())
+            os._exit(127)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    wrapper = Wrapper(backend, pid, master, None, devnull, directory, config, session=session)
+    wrapper.stdin_open = False
+
+    def stop(signum, _frame):
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, stop)
+    try:
+        try:
+            wrapper.listen()
+        except OSError:
+            wrapper.server = None
+        wrapper.run()
+    finally:
+        wrapper.cleanup()
+        os.close(devnull)
+    _, status = os.waitpid(pid, 0)
+    # A quick failure means this CLI cannot attach (old build or no usable pty).
+    if time.monotonic() - started < 2 and not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+        return 65
+    return 0
 
 
 def attach_opencode(arguments):
@@ -762,9 +853,25 @@ def main(argv):
         sys.stderr.write("Cách dùng: rcc claude|agy|opencode [tham số của CLI]\n")
         return 2
     backend, arguments = argv[0], argv[1:]
+    attach = backend == "claude" and arguments[:1] == ["attach"]
+    attach_id = None
+    if attach:
+        for word in arguments[1:]:
+            if word in ("-h", "--help", "-v", "--version"):
+                attach = False
+                break
+            if not word.startswith("-"):
+                attach_id = word
+                break
     try:
         if backend == "opencode":
             return attach_opencode(arguments)
+        if attach:
+            if attach_id is None:
+                os.execvp(backend, [backend] + arguments)
+            if not os.isatty(0) or not os.isatty(1):
+                return run_detached(backend, arguments, session=attach_id)
+            return run_wrapped(backend, arguments, session=attach_id)
         if (not os.isatty(0) or not os.isatty(1) or
                 any(value in NON_INTERACTIVE[backend] for value in arguments[:1]) or
                 any(value in ("-p", "--print") for value in arguments)):
