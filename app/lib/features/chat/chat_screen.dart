@@ -12,6 +12,7 @@ import 'package:image_picker/image_picker.dart' show XFile;
 import '../../core/connection/connection_manager.dart';
 import '../../core/agents/cli_logo.dart';
 import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
@@ -44,6 +45,7 @@ import '../handoff/handoff_widgets.dart';
 import '../handoff/account_handoff_widgets.dart';
 import '../handoff/account_handoff_controller.dart';
 import '../progress/progress_widgets.dart';
+import 'chat_commands.dart';
 import 'chat_controller.dart';
 import 'chat_image_picker.dart';
 import 'agent_timeline.dart';
@@ -223,6 +225,103 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  void _showComposerMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _clearComposer() {
+    _text.clear();
+    ref.read(chatPreferencesProvider(_key).notifier).draft('');
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _runChatCommand(ParsedChatCommand command) async {
+    final capabilities = capabilitiesFor(
+      ref.read(laneClientProvider(widget.serverId)),
+      widget.lane.id,
+    );
+    switch (command.command) {
+      case ChatCommand.compact:
+        if (!capabilities.compact) {
+          _showComposerMessage(
+            capabilities.compactReason ?? 'CLI chưa hỗ trợ nén context.',
+          );
+          return;
+        }
+        try {
+          await _controller.compact();
+        } catch (error) {
+          final detail = error is StateError ? error.message : '$error';
+          _showComposerMessage(
+            'Không nén được context: $detail '
+            'Hãy dùng “Đóng phiên” nếu CLI từ chối vì context đã quá đầy.',
+          );
+          return;
+        }
+        if (!mounted) return;
+        _clearComposer();
+        _showComposerMessage('Đã nén context phiên hiện tại.');
+        return;
+      case ChatCommand.clear:
+        await _startFreshSession(capabilities);
+        return;
+    }
+  }
+
+  Future<void> _startFreshSession(BackendCapabilities capabilities) async {
+    if (!capabilities.sessions) {
+      _showComposerMessage(
+        'CLI này chưa hỗ trợ tạo phiên mới nên không dùng được /clear.',
+      );
+      return;
+    }
+    final state = ref.read(chatControllerProvider(_key));
+    if (state.busy ||
+        state.requests.isNotEmpty ||
+        state.compacting ||
+        !state.canReply) {
+      _showComposerMessage(
+        'Phiên đang bận; hãy chờ trước khi tạo phiên mới bằng /clear.',
+      );
+      return;
+    }
+    final preferences = ref.read(chatPreferencesProvider(_key));
+    final model =
+        preferences.model ?? state.lastModel ?? state.options.defaultModel;
+    final agent =
+        preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
+    await ref.read(sessionAutomationProvider(_key).notifier).restored;
+    if (!mounted) return;
+    final policy = ref.read(sessionAutomationProvider(_key)).policy;
+    final lane = widget.lane;
+    try {
+      final session = await ref
+          .read(lanesControllerProvider(widget.serverId).notifier)
+          .createLane(
+            lane.directory,
+            backend: lane.backend,
+            account: lane.accountId,
+          );
+      if (!mounted) return;
+      final key = (serverId: widget.serverId, sessionId: session.id);
+      final next = ref.read(chatPreferencesProvider(key).notifier);
+      if (model != null) next.model(model);
+      if (agent != null) next.agent(agent);
+      final automation = ref.read(sessionAutomationProvider(key).notifier);
+      await automation.restored;
+      await automation.setAutoAccess(policy.autoAccess);
+      await automation.setAutoMerge(policy.autoMerge);
+      if (!mounted) return;
+      _clearComposer();
+      openSession(context, ref, key, focusInput: true);
+    } catch (error) {
+      final detail = error is StateError ? error.message : '$error';
+      _showComposerMessage('Không tạo được phiên mới: $detail');
+    }
+  }
+
   bool get _queueMode {
     final state = ref.read(chatControllerProvider(_key));
     final capabilities = capabilitiesFor(
@@ -241,6 +340,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final text = _text.text;
     final attachments = ref.read(chatPreferencesProvider(_key)).attachments;
     final state = ref.read(chatControllerProvider(_key));
+    final command = parseChatCommand(
+      text,
+      hasAttachments: attachments.isNotEmpty,
+    );
+    if (command != null) {
+      await _runChatCommand(command);
+      return;
+    }
     if (_queueMode) {
       if (attachments.isNotEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1674,6 +1781,49 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       ),
                                     );
                                   },
+                                ),
+                              ),
+                            if (preferences.attachments.isEmpty &&
+                                _text.text.trimLeft().startsWith('/') &&
+                                !_text.text.contains('\n'))
+                              Padding(
+                                key: const ValueKey('chat-command-hints'),
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: SizedBox(
+                                  width: double.infinity,
+                                  child: Wrap(
+                                    spacing: 8,
+                                    runSpacing: 4,
+                                    children: [
+                                      for (final hint in chatCommandHints)
+                                        ActionChip(
+                                          key: ValueKey(
+                                            'chat-command-${hint.command}',
+                                          ),
+                                          label: Text(
+                                            '${hint.command} · ${hint.description}',
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                          onPressed: () {
+                                            _text.text = hint.command;
+                                            _text.selection =
+                                                TextSelection.collapsed(
+                                                  offset: hint.command.length,
+                                                );
+                                            ref
+                                                .read(
+                                                  chatPreferencesProvider(_key)
+                                                      .notifier,
+                                                )
+                                                .draft(hint.command);
+                                            _inputFocus.requestFocus();
+                                            setState(() {});
+                                          },
+                                        ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             Row(
