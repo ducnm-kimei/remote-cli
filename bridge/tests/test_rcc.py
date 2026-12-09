@@ -429,6 +429,46 @@ class DirectPassThroughTest(unittest.TestCase):
         done = self.run_rcc("claude", ["-p"])
         self.assertEqual(done.returncode, 3)
 
+    def test_cli_outside_path_is_found_from_the_bridge_hint(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        cli = outside / "claude"
+        cli.write_text("#!/bin/sh\nprintf 'fallback\\n'\n")
+        cli.chmod(0o755)
+        (self.bin / "claude").unlink()
+        environment = dict(os.environ, PATH="/nonexistent", RCC_DIR=str(self.queue),
+                           RCC_CLI_DIR=str(outside))
+        done = subprocess.run([sys.executable, "-B", str(RCC), "claude", "-p"],
+                              input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=environment, timeout=10)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"fallback", done.stdout)
+
+    def test_cli_is_found_in_local_bin_when_path_is_empty(self):
+        home = self.root / "home"
+        local = home / ".local" / "bin"
+        local.mkdir(parents=True)
+        cli = local / "claude"
+        cli.write_text("#!/bin/sh\nprintf 'local\\n'\n")
+        cli.chmod(0o755)
+        environment = dict(os.environ, PATH="/nonexistent", HOME=str(home),
+                           RCC_DIR=str(self.queue), RCC_CLI_DIR="")
+        done = subprocess.run([sys.executable, "-B", str(RCC), "claude", "-p"],
+                              input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=environment, timeout=10)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"local", done.stdout)
+
+    def test_missing_cli_exits_65_with_one_short_line(self):
+        (self.bin / "claude").unlink()
+        environment = dict(os.environ, PATH="/nonexistent", HOME=str(self.root / "nohome"),
+                           RCC_DIR=str(self.queue), RCC_CLI_DIR="")
+        done = subprocess.run([sys.executable, "-B", str(RCC), "claude", "-p"],
+                              input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=environment, timeout=10)
+        self.assertEqual(done.returncode, 65)
+        self.assertEqual(done.stderr.decode().strip(), "rcc: không tìm thấy claude.")
+
     def test_a_missing_queue_falls_back_to_the_cli(self):
         cli = self.bin / "claude"
         cli.write_text("#!/bin/sh\nprintf 'direct\\n'\nexit 4\n")
