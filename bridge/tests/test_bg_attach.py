@@ -320,6 +320,124 @@ class AttachTest(Harness):
         attachments.close()
 
 
+class PolicyTest(Harness):
+    def sync_with(self, directory, policy=None):
+        self.registry(UUID, cwd=str(self.root / directory))
+        bridge = self.bridge()
+        if policy is not None:
+            bridge.attach_policy = policy
+        attachments = rc.BackgroundAttachments(bridge)
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                attachments.sync()
+                # sync() spawns synchronously; children is the authoritative
+                # state, so a slow fake launcher cannot change the outcome.
+                if attachments.children.get(("acct", UUID)) is not None:
+                    self.wait_for(lambda: self.lines(self.attach_record))
+            return self.lines(self.attach_record)
+        finally:
+            attachments.close()
+
+    def test_leader_directory_attaches(self):
+        self.assertEqual(self.sync_with("wcrm-cook2-S25"), ["claude attach " + SHORT])
+
+    def test_task_directory_is_not_auto_attached(self):
+        self.assertEqual(self.sync_with("wcrm-cook2-S25-07"), [])
+
+    def test_unmatched_directory_attaches(self):
+        self.assertEqual(self.sync_with("plain-project"), ["claude attach " + SHORT])
+
+    def test_all_policy_attaches_task_directories(self):
+        self.assertEqual(self.sync_with("wcrm-cook2-S25-07", rc.AttachPolicy(policy="all")),
+                         ["claude attach " + SHORT])
+
+    def test_none_policy_attaches_nothing(self):
+        self.assertEqual(self.sync_with("wcrm-cook2-S25", rc.AttachPolicy(policy="none")), [])
+
+    def test_invalid_regex_config_falls_back_to_defaults(self):
+        config = self.home / ".config" / "remote-cli"
+        config.mkdir(parents=True)
+        path = config / "attach.json"
+        path.write_text(json.dumps({"policy": "none", "leaderDirectoryPattern": "("}))
+        path.chmod(0o600)
+        log = mock.Mock()
+        policy = rc.load_attach_policy(self.home, log)
+        self.assertEqual(policy.policy, "leaders")
+        self.assertTrue(policy.auto_attach("/work/wcrm-cook2-S25"))
+        self.assertFalse(policy.auto_attach("/work/wcrm-cook2-S25-07"))
+        log.info.assert_called_once()
+
+    def test_config_file_is_read(self):
+        config = self.home / ".config" / "remote-cli"
+        config.mkdir(parents=True)
+        path = config / "attach.json"
+        path.write_text(json.dumps({"policy": "all"}))
+        path.chmod(0o600)
+        policy = rc.load_attach_policy(self.home)
+        self.assertTrue(policy.auto_attach("/work/wcrm-cook2-S25-07"))
+
+
+class ManualAttachTest(Harness):
+    def session(self):
+        return {"id": "claude:acct:" + UUID, "nativeId": UUID, "backend": "claude",
+                "account": "acct", "directory": str(self.root / "wcrm-cook2-S25-07")}
+
+    def manual(self, policy=rc.AttachPolicy(policy="none")):
+        self.registry(UUID)
+        bridge = self.bridge()
+        bridge.attach_policy = policy
+        attachments = rc.BackgroundAttachments(bridge)
+        return attachments
+
+    def test_attach_spawns_once_even_for_a_task(self):
+        attachments = self.manual()
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                first = attachments.attach(self.session())
+                self.wait_for(lambda: self.lines(self.attach_record))
+                second = attachments.attach(self.session())
+            self.assertEqual(first["status"], "started")
+            self.assertEqual(second["status"], "already")
+            self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
+        finally:
+            attachments.close()
+
+    def test_attach_rejects_a_dead_session(self):
+        self.registry(UUID, pid=999999, started=1)
+        bridge = self.bridge()
+        bridge.attach_policy = rc.AttachPolicy(policy="none")
+        attachments = rc.BackgroundAttachments(bridge)
+        try:
+            with self.assertRaises(rc.ApiError):
+                attachments.attach(self.session())
+            self.assertEqual(self.lines(self.attach_record), [])
+        finally:
+            attachments.close()
+
+    def test_detach_stops_bridge_attach_and_does_not_rebuild(self):
+        attachments = self.manual()
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                attachments.attach(self.session())
+                self.wait_for(lambda: self.lines(self.attach_record))
+                result = attachments.detach(self.session())
+                self.assertTrue(result["detached"])
+                attachments.sync()
+                # sync() would attach synchronously; no child means no rebuild.
+                self.assertNotIn(("acct", UUID), attachments.children)
+            self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
+        finally:
+            attachments.close()
+
+    def test_detach_without_a_bridge_attach_is_reported(self):
+        attachments = self.manual()
+        try:
+            result = attachments.detach(self.session())
+            self.assertFalse(result["detached"])
+        finally:
+            attachments.close()
+
+
 class WatcherAttachTest(Harness):
     def bridge_object(self):
         bridge = rc.Bridge("fixture", state=self.root / "state", home=self.home,

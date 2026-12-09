@@ -17,7 +17,7 @@ import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
 import '../../core/bridge/bridge_session_client.dart'
-    show maxClaudeImageBytes, terminalBusyMessage;
+    show BridgeSessionClient, maxClaudeImageBytes, terminalBusyMessage;
 import '../../core/bridge/models.dart'
     show TerminalQueueItem, TerminalQueueItemState, TerminalQueueMode;
 import '../../core/outbox/outbox_controller.dart';
@@ -45,6 +45,7 @@ import '../handoff/handoff_widgets.dart';
 import '../handoff/account_handoff_widgets.dart';
 import '../handoff/account_handoff_controller.dart';
 import '../progress/progress_widgets.dart';
+import 'bg_attach_control.dart';
 import 'chat_commands.dart';
 import 'chat_controller.dart';
 import 'chat_image_picker.dart';
@@ -943,9 +944,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final login = state.authRequired
         ? ref.watch(cliAuthProvider(widget.serverId))[widget.lane.backend]
         : null;
-    final capabilities = capabilitiesFor(
-      ref.watch(laneClientProvider(widget.serverId)),
-      widget.lane.id,
+    final laneClient = ref.watch(laneClientProvider(widget.serverId));
+    final capabilities = capabilitiesFor(laneClient, widget.lane.id);
+    final selectedClient = sessionClient(laneClient, widget.lane.id);
+    final bgClient = selectedClient is BridgeSessionClient
+        ? selectedClient
+        : null;
+    final canBgAttach = shouldOfferBgAttach(
+      supported: capabilities.bgAttach && bgClient != null,
+      liveKind: state.liveKind,
     );
     final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
     final queueItems = queueState.items;
@@ -1236,6 +1243,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   key: ValueKey('workflow-live-banner'),
                   padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   child: Text('Phiên đang do workflow điều khiển — chỉ xem'),
+                ),
+              if (canBgAttach)
+                Padding(
+                  key: const ValueKey('bg-attach-control'),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: BgAttachControl(
+                    attach: () => bgClient!.attachControl(widget.lane.id),
+                  ),
                 ),
               if (state.waitingFor != null && !accountLimited)
                 Padding(

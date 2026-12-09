@@ -60,6 +60,81 @@ IMAGE_CHUNK = 48 * 1024  # Divisible by three, so streamed base64 needs no carry
 # Real Claude image smoke confirmed by the coordinator (task 044, review 1).
 CLAUDE_IMAGE_INPUT = True
 
+# Background attach is only needed for leader sessions. Task sessions open their
+# own short-lived work and never take typed input from the app.
+DEFAULT_LEADER_PATTERN = r"(?i)-s\d+$"
+DEFAULT_TASK_PATTERN = r"(?i)-s\d+-[^/]+$"
+ATTACH_POLICIES = ("leaders", "all", "none")
+
+
+class AttachPolicy:
+    """Which live background sessions get an automatic `rcc claude attach`."""
+
+    def __init__(self, policy="leaders", leader_pattern=DEFAULT_LEADER_PATTERN,
+                 task_pattern=DEFAULT_TASK_PATTERN):
+        if policy not in ATTACH_POLICIES:
+            raise ValueError("invalid attach policy")
+        self.policy = policy
+        self.leader_pattern = leader_pattern
+        self.task_pattern = task_pattern
+        self.leader = re.compile(leader_pattern)
+        self.task = re.compile(task_pattern)
+
+    @staticmethod
+    def _name(directory):
+        if not isinstance(directory, str) or not directory:
+            return ""
+        return os.path.basename(os.path.normpath(directory))
+
+    def is_task(self, directory):
+        name = self._name(directory)
+        return bool(name and self.task.search(name))
+
+    def is_leader(self, directory):
+        name = self._name(directory)
+        return bool(name and self.leader.search(name))
+
+    def auto_attach(self, directory):
+        if self.policy == "all":
+            return True
+        if self.policy == "none":
+            return False
+        # Unknown directories are not part of this workflow, so treat them as
+        # leaders and keep the old attach behavior.
+        return not self.is_task(directory)
+
+
+DEFAULT_ATTACH_POLICY = AttachPolicy()
+
+
+def load_attach_policy(home, log=None):
+    """Read the optional `~/.config/remote-cli/attach.json`, else defaults."""
+    path = Path(home) / ".config" / "remote-cli" / "attach.json"
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
+            raise ValueError("invalid attach file")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise PermissionError("attach file is not private")
+        with open(path, "r", encoding="utf-8") as stream:
+            raw = json.load(stream)
+        if not isinstance(raw, dict):
+            raise ValueError("invalid attach config")
+        policy = raw.get("policy", "leaders")
+        leader = raw.get("leaderDirectoryPattern", DEFAULT_LEADER_PATTERN)
+        task = raw.get("taskDirectoryPattern", DEFAULT_TASK_PATTERN)
+        if (not isinstance(policy, str) or not isinstance(leader, str)
+                or not isinstance(task, str)):
+            raise ValueError("invalid attach config")
+        return AttachPolicy(policy, leader, task)
+    except FileNotFoundError:
+        return DEFAULT_ATTACH_POLICY
+    except (OSError, ValueError, re.error):
+        if log is not None:
+            # One line only: never include file contents or paths with secrets.
+            log.info("attach_config status=invalid fallback=defaults")
+        return DEFAULT_ATTACH_POLICY
+
 
 def invalid_attachment(message="Ảnh đính kèm không hợp lệ. Hãy chọn lại ảnh rồi gửi."):
     return ApiError(400, "invalid_attachment", message)
@@ -5511,6 +5586,7 @@ class BackgroundAttachments:
         self.exhausted = set()  # Retries spent; wait until the session changes.
         self.missing = {}  # key -> CLI path when the CLI was not found; stop retrying.
         self.ambiguous = set()  # Short id shared by two sessions; never guess.
+        self.detached = set()  # User stopped attach; never rebuild until it changes.
         self.agents_cache = {}  # account -> (monotonic, {native: row})
         self.agents_lock = threading.Lock()
         self.agents_seconds = 5.0
@@ -5524,6 +5600,15 @@ class BackgroundAttachments:
         self.monitor = None
         self.stopping = False
         self.wake = threading.Event()
+
+    def _auto_attach(self, directory):
+        policy = getattr(self.bridge, "attach_policy", None)
+        if not isinstance(policy, AttachPolicy):
+            policy = DEFAULT_ATTACH_POLICY
+        try:
+            return policy.auto_attach(directory)
+        except (re.error, TypeError, ValueError):
+            return True
 
     def _environment(self, aid):
         try:
@@ -5641,7 +5726,7 @@ class BackgroundAttachments:
             self.monitor.start()
         self.wake.set()
 
-    def notice(self, aid, native):
+    def notice(self, aid, native, directory=None):
         """Queue one background session the watcher just observed.
 
         Cheap and lock-free of Bridge.lock: the monitor re-checks pid/procStart,
@@ -5653,13 +5738,16 @@ class BackgroundAttachments:
         is_set = getattr(closed, "is_set", None)
         if getattr(self.bridge, "claude_disabled", False) is True or callable(is_set) and is_set() is True:
             return
+        if not self._auto_attach(directory):
+            return
         key = (aid, native)
         now = time.monotonic()
         with self.lock:
-            if self.stopping:
+            if self.stopping or key in self.detached:
                 return
             if key not in self.pending:
-                self.pending[key] = {"at": now, "deadline": now + self.pending_seconds}
+                self.pending[key] = {"at": now, "deadline": now + self.pending_seconds,
+                                     "directory": directory}
         self._start_monitor()
 
     def _flush_pending(self):
@@ -5701,10 +5789,13 @@ class BackgroundAttachments:
                 row = background.get(native)
                 if not row:
                     continue
+                directory = (row.get("cwd") or row.get("directory")
+                             or entry.get("directory"))
                 pid = row.get("pid")
                 started = process_started(pid) if type(pid) is int and pid > 0 else None
-                if started is not None and matches_process_start(pid, row.get("procStart"), started):
-                    ready.append(native)
+                if (started is not None and matches_process_start(pid, row.get("procStart"), started)
+                        and self._auto_attach(directory)):
+                    ready.append((native, directory))
                 elif started is not None and now < entry["deadline"]:
                     keep.append(native)
             with self.lock:
@@ -5717,7 +5808,7 @@ class BackgroundAttachments:
                     else:
                         entry["at"] = now + self.pending_interval
             with self.lock:
-                ready = [native for native in ready
+                ready = [(native, directory) for native, directory in ready
                          if not (self.children.get((aid, native)) is not None
                                  and self.children[(aid, native)]["process"].poll() is None)]
             if not ready:
@@ -5730,10 +5821,10 @@ class BackgroundAttachments:
                 current = getattr(self.bridge, "processes", None)
                 if not isinstance(current, dict):
                     current = None
-            for native in ready:
+            for native, directory in ready:
                 try:
                     self._ensure(aid, native, account["configDir"], launcher, current,
-                                 trigger="watcher")
+                                 trigger="watcher", directory=directory)
                 except (KeyError, OSError, ValueError):
                     continue
 
@@ -5805,6 +5896,7 @@ class BackgroundAttachments:
     def _handle_exit(self, key, record, code, now):
         params = {name: record[name] for name in
                   ("aid", "native", "short", "config", "launcher")}
+        params["directory"] = record.get("directory")
         if now - record["started"] >= self.started_after:
             # It had attached for real; try once more unless the session is gone.
             with self.lock:
@@ -5826,14 +5918,21 @@ class BackgroundAttachments:
                 if self.failures.get(key) is failure:
                     self.failures.pop(key, None)
             return
-        self._ensure(aid, native, failure["config"], failure["launcher"], processes)
+        self._ensure(aid, native, failure["config"], failure["launcher"], processes,
+                     directory=failure.get("directory"))
 
-    def _ensure(self, aid, native, config, launcher, processes, trigger=None):
+    def _ensure(self, aid, native, config, launcher, processes, trigger=None,
+                directory=None, force=False):
         key = (aid, native)
+        if not force and not self._auto_attach(directory):
+            with self.lock:
+                self.failures.pop(key, None)
+                self.pending.pop(key, None)
+            return
         now = time.monotonic()
         dead = None
         with self.lock:
-            if self.stopping:
+            if self.stopping or (not force and key in self.detached):
                 return
             record = self.children.get(key)
             if record is not None:
@@ -5867,7 +5966,8 @@ class BackgroundAttachments:
                 self.failures.pop(key, None)
             return
         params = {"aid": aid, "native": native, "short": short,
-                  "config": config, "launcher": launcher, "trigger": trigger}
+                  "config": config, "launcher": launcher, "trigger": trigger,
+                  "directory": directory}
         if trigger == "watcher":
             self.bridge.log.info("sessions.bg_attach trigger=watcher")
         process = spawn_background_attach(launcher, short, self._environment(aid),
@@ -5907,6 +6007,9 @@ class BackgroundAttachments:
                 for key in list(self.missing):
                     if key[0] == aid and key[1] not in found:
                         self.missing.pop(key, None)
+                for key in list(self.detached):
+                    if key[0] == aid and key[1] not in found:
+                        self.detached.discard(key)
             for native, row in found.items():
                 parent = row.get("parentSessionId") if isinstance(row, dict) else None
                 if isinstance(parent, str) and re.fullmatch(r"[\w:-]{1,200}", parent):
@@ -5917,8 +6020,11 @@ class BackgroundAttachments:
                             self.bridge.session_links.add(parent, "claude:" + aid + ":" + native)
                     except (ValueError, TypeError, KeyError):
                         pass
+                directory = ((row.get("cwd") or row.get("directory"))
+                             if isinstance(row, dict) else None)
                 try:
-                    self._ensure(aid, native, account["configDir"], launcher, processes)
+                    self._ensure(aid, native, account["configDir"], launcher, processes,
+                                 directory=directory)
                 except (KeyError, OSError, ValueError):
                     continue
         if skipped:
@@ -5940,6 +6046,78 @@ class BackgroundAttachments:
             ok = False
         self.bridge.log.info("sessions.bg_stop status=%s", "ok" if ok else "failed")
         return ok
+
+    def attach(self, session):
+        """Attach one live background session on an explicit user request."""
+        aid = self.bridge.account_for(session)
+        native = session.get("nativeId") or session["id"].split(":")[-1]
+        if session.get("backend") not in (None, "claude"):
+            raise ApiError(400, "attach_unsupported", "Chỉ hỗ trợ phiên nền Claude.")
+        if not isinstance(native, str) or not native:
+            raise ApiError(400, "invalid_session", "Phiên không hợp lệ.")
+        processes = getattr(self.bridge, "processes", None)
+        if not isinstance(processes, dict):
+            processes = None
+        if not self.is_background(aid, native, session) or not self._session_live(
+                aid, native, processes):
+            raise ApiError(409, "session_not_live", "Phiên nền không còn chạy.")
+        key = (aid, native)
+        with self.lock:
+            record = self.children.get(key)
+            if record is not None and record["process"].poll() is None:
+                return {"attached": True, "status": "already"}
+            self.detached.discard(key)
+            self.exhausted.discard(key)
+            self.ambiguous.discard(key)
+            self.failures.pop(key, None)
+            self.missing.pop(key, None)
+            self.pending.pop(key, None)
+        short = self._short(aid, native)
+        if short is None:
+            raise ApiError(409, "attach_ambiguous", "Không xác định được id ngắn của phiên nền.")
+        if self._existing(native, short, processes):
+            return {"attached": True, "status": "already"}
+        launcher = rcc_launcher(os.environ.get("PATH", ""))
+        if not launcher:
+            raise ApiError(503, "attach_unavailable", "Không tìm thấy rcc để dựng attach.")
+        account = self.bridge.accounts.get(aid)
+        if not account or account.get("hidden"):
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
+        self._ensure(aid, native, account["configDir"], launcher, processes,
+                     trigger="manual", directory=session.get("directory"), force=True)
+        with self.lock:
+            record = self.children.get(key)
+        if record is None or record["process"].poll() is not None:
+            raise ApiError(503, "attach_failed", "Không dựng được attach cho phiên nền.")
+        self.bridge.log.info("sessions.bg_attach trigger=manual status=started")
+        return {"attached": True, "status": "started"}
+
+    def detach(self, session):
+        """Stop only the attach this bridge started for one background session."""
+        aid = self.bridge.account_for(session)
+        native = session.get("nativeId") or session["id"].split(":")[-1]
+        key = (aid, native)
+        with self.lock:
+            record = self.children.pop(key, None)
+            self.pending.pop(key, None)
+            self.failures.pop(key, None)
+            if record is not None:
+                # Keep it quiet until the session changes or the user asks again.
+                self.detached.add(key)
+        if record is None:
+            return {"detached": False, "status": "not_found"}
+        process = record["process"]
+        try:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                process.kill()
+            except OSError:
+                pass
+        self.bridge.log.info("sessions.bg_attach trigger=manual status=detached")
+        return {"detached": True, "status": "stopped"}
 
     def close(self):
         with self.lock:
@@ -6253,7 +6431,7 @@ class LiveSessionWatcher:
             attachments = getattr(self.bridge, "bg_attachments", None)
             if attachments is not None:
                 try:
-                    attachments.notice(aid, native)
+                    attachments.notice(aid, native, row.get("cwd") or row.get("directory"))
                 except Exception:
                     pass
         started = process_started(pid)
@@ -6377,7 +6555,8 @@ class LiveSessionWatcher:
                     if attachments is not None:
                         try:
                             attachments.notice(hint.get("account") or self.bridge.default_account,
-                                               hint.get("sessionId"))
+                                               hint.get("sessionId"),
+                                               value.get("directory") or hint.get("directory"))
                         except Exception:
                             pass
                 self._emit(backend, sid, value, fingerprint)
@@ -6568,6 +6747,7 @@ class Bridge:
                 "SELECT id,force_closed_at FROM session_flags WHERE archived=1 AND force_closed_at IS NOT NULL")}
         self.legacy_projects = projects is not None
         self.home = Path(home or Path.home())
+        self.attach_policy = load_attach_policy(self.home, self.log)
         self.account_registry = AccountRegistry(self.state, self.home)
         self.login_session = login_session_info(self.home)
         if projects is not None:
@@ -8638,6 +8818,7 @@ class Bridge:
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(archive=True, complete=True, forceArchive=True)
             backend["capabilities"]["terminalQueue"] = True
+            backend["capabilities"]["bgAttach"] = True
             if include_codex:
                 result["backends"].append(dict(codex if codex and "id" in codex else {
                     "id": "codex", "installed": bool(self.codex_binary),
@@ -9371,6 +9552,14 @@ class Bridge:
         if check_recovery:
             self.refresh_recovery(session)
         return self.apply_flags(session)
+
+    def attach_session(self, sid):
+        """Attach one live background session because the user asked from the app."""
+        return self.bg_attachments.attach(self.session(sid, check_recovery=False))
+
+    def detach_session(self, sid):
+        """Stop only the bridge-owned attach for one session; never the daemon."""
+        return self.bg_attachments.detach(self.session(sid, check_recovery=False))
 
     def archive(self, sid, body):
         if sid.startswith("cdx:") and "title" in body:
@@ -11521,7 +11710,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
                   "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
                   "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/recover",
-                  "/sessions/:id/view")
+                  "/sessions/:id/view", "/sessions/:id/attach", "/sessions/:id/detach")
         for route in routes:
             template = route.strip("/").split("/")
             if len(parts) == len(template) and all(expected == ":id" or expected == actual
@@ -11681,6 +11870,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.hide_account(path[1], query.get("mode", ["hide"])[0]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
                     self.respond(200, bridge.cancel_resume(path[1]))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "attach":
+                    self.respond(200, bridge.detach_session(path[1]))
                 elif len(path) == 2 and path[0] == "sessions" and path[1].startswith("cdx:"):
                     body = self.body()
                     with bridge.lock, bridge.codex.checked():
@@ -11717,6 +11908,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.schedule_resume(path[1], self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "handoff-packet":
                     self.respond(200, bridge.handoff_packet(path[1], self.body(), refresh=query.get("refresh") == ["1"]))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "attach":
+                    self.respond(200, bridge.attach_session(path[1]))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "detach":
+                    self.respond(200, bridge.detach_session(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "interrupt":
                     self.respond(200, bridge.interrupt(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "recover":

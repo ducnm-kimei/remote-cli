@@ -115,6 +115,16 @@ class BridgeSessionClient extends OpencodeClient
 
   Future<void> recoverSession(String id) => bridge.recoverSession(local(id));
 
+  Future<Map<String, dynamic>> attachControl(String id) {
+    if (!capabilities.bgAttach) {
+      throw StateError('Server chưa hỗ trợ gắn điều khiển phiên nền.');
+    }
+    return bridge.attachSession(local(id));
+  }
+
+  Future<Map<String, dynamic>> detachControl(String id) =>
+      bridge.detachSession(local(id));
+
   Future<OpencodeSession> archiveAfterHandoff(
     String id, {
     Map<String, dynamic>? takeover,
