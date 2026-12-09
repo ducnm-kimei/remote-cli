@@ -2289,8 +2289,9 @@ def process_identity(command):
         words = words[1:]
         binary = Path(words[0]).name
     if (binary in ("rcc", "rcc.py") and len(words) >= 4 and words[1] == "claude"
-            and words[2] == "attach" and re.fullmatch(UUID_PATTERN, words[3])):
+            and words[2] == "attach" and re.fullmatch(r"[0-9A-Za-z][\w-]{0,63}", words[3])):
         # Detached attach wrapper: identifies one background session without env.
+        # The CLI only accepts the short id or a name here, never the full UUID.
         return {"attachBackend": "claude", "attachId": words[3]}
     backend = {"claude": "claude", "agy": "antigravity", "opencode": "opencode", "codex": "codex"}.get(binary)
     if backend is None:
@@ -5315,8 +5316,16 @@ class TerminalQueue:
         self.thread.join(timeout=2)
 
 
+BACKGROUND_KINDS = ("bg", "background")
+
+
+def is_background_agent(row):
+    kind = row.get("kind") if isinstance(row, dict) else None
+    return isinstance(kind, str) and kind.lower() in BACKGROUND_KINDS
+
+
 def decode_agents(value):
-    """Session ids from `claude agents --json`; metadata only, never log output."""
+    """Metadata from `claude agents --json`; never log the CLI output."""
     rows = value.get("agents") if isinstance(value, dict) else value
     if isinstance(rows, dict):
         rows = list(rows.values())
@@ -5326,15 +5335,17 @@ def decode_agents(value):
     for row in rows:
         if not isinstance(row, dict):
             continue
-        kind = row.get("kind") or row.get("type")
-        if not isinstance(kind, str) or kind.lower() not in ("bg", "background"):
-            continue
         sid = row.get("sessionId") or row.get("session_id")
         if not isinstance(sid, str) or not re.fullmatch(UUID_PATTERN, sid):
             continue
+        kind = row.get("kind") or row.get("type")
+        short = row.get("id")
+        if not isinstance(short, str) or not re.fullmatch(r"[0-9A-Za-z][\w-]{0,63}", short):
+            short = None
         directory = row.get("cwd") if isinstance(row.get("cwd"), str) else row.get("directory")
         found[sid] = {"nativeId": sid, "directory": directory, "pid": row.get("pid"),
-                      "parentSessionId": row.get("parentSessionId") or row.get("parent")}
+                      "parentSessionId": row.get("parentSessionId") or row.get("parent"),
+                      "kind": kind if isinstance(kind, str) else None, "shortId": short}
     return found
 
 
@@ -5351,6 +5362,27 @@ def claude_background_agents(binary, environment, timeout=3):
     return decode_agents(value)
 
 
+def agent_short_id(row, native):
+    """The `id` from `claude agents --json`, or the first 8 chars of the session id."""
+    value = row.get("shortId") if isinstance(row, dict) else None
+    return value if isinstance(value, str) and value else native[:8]
+
+
+def short_attach_id(native, agents):
+    """Attach id for one background session, or None when the short id is ambiguous.
+
+    `claude attach` rejects full UUIDs and only accepts the short `id` or a name.
+    A prefix shared by two sessions is never guessed.
+    """
+    if not isinstance(native, str):
+        return None
+    short = agent_short_id(agents.get(native), native)
+    for other, row in agents.items():
+        if other != native and agent_short_id(row, other) == short:
+            return None
+    return short
+
+
 def attach_environment(environment, directory=None):
     env = dict(environment)
     for key in ("RC_OPENER", "RC_LINK_STATE", "RC_OWNER_RECORD", "RC_OWNER_BACKEND",
@@ -5361,10 +5393,10 @@ def attach_environment(environment, directory=None):
     return env
 
 
-def spawn_background_attach(launcher, native, environment, directory=None):
-    """Start `rcc claude attach <id>` in its own session; never touch the daemon."""
+def spawn_background_attach(launcher, attach_id, environment, directory=None):
+    """Start `rcc claude attach <short id>` in its own session; never touch the daemon."""
     try:
-        return subprocess.Popen([launcher, "claude", "attach", native],
+        return subprocess.Popen([launcher, "claude", "attach", attach_id],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, env=attach_environment(environment, directory),
                                 start_new_session=True, close_fds=True)
@@ -5388,8 +5420,9 @@ def guess_background(config, directory):
 def track_background(args, binary, parent, state):
     """Run `claude --bg`, then attach it so the app can type into the child."""
     config = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
+    environment = dict(os.environ, CLAUDE_CONFIG_DIR=config)
     account = os.environ.get("RC_CLAUDE_ACCOUNT") or hashlib.sha256(config.encode()).hexdigest()[:16]
-    process = subprocess.Popen([binary] + args, env=dict(os.environ), stdout=subprocess.PIPE)
+    process = subprocess.Popen([binary] + args, env=environment, stdout=subprocess.PIPE)
     native = None
 
     def forward(line):
@@ -5419,9 +5452,13 @@ def track_background(args, binary, parent, state):
                 pass
         launcher = rcc_launcher(os.environ.get("PATH", ""))
         if launcher:
-            spawn_background_attach(launcher, native, os.environ,
-                                    os.environ.get("RCC_DIR") or
-                                    str(Path(os.path.expanduser("~")) / ".remotecli" / "pty"))
+            short = short_attach_id(native, claude_background_agents(binary, environment))
+            if short is None:
+                sys.stderr.write("rcc: không xác định được id ngắn cho phiên nền\n")
+            else:
+                spawn_background_attach(launcher, short, environment,
+                                        environment.get("RCC_DIR") or
+                                        str(Path(os.path.expanduser("~")) / ".remotecli" / "pty"))
     return code
 
 
@@ -5431,10 +5468,18 @@ class BackgroundAttachments:
     def __init__(self, bridge):
         self.bridge = bridge
         self.lock = threading.Lock()
-        self.children = {}  # (account, native) -> {process, started}
-        self.failed = {}  # (account, native) -> monotonic time of a hard failure
+        self.children = {}  # (account, native) -> live attach record
+        self.failures = {}  # (account, native) -> {count, at, spawn arguments}
+        self.exhausted = set()  # Retries spent; wait until the session changes.
+        self.ambiguous = set()  # Short id shared by two sessions; never guess.
         self.agents_cache = {}  # account -> (monotonic, {native: row})
         self.retry_seconds = 5.0
+        self.retry_base = 1.0
+        self.max_retries = 3
+        self.started_after = 3.0
+        self.monitor = None
+        self.stopping = False
+        self.wake = threading.Event()
 
     def _environment(self, aid):
         try:
@@ -5488,6 +5533,8 @@ class BackgroundAttachments:
                 if isinstance(row, dict) and row.get("liveKind") == "bg":
                     found.setdefault(native, {"nativeId": native})
         for native, row in self._agents(aid).items():
+            if not is_background_agent(row):
+                continue
             if self._alive(row.get("pid"), processes):
                 found.setdefault(native, row)
             elif skipped is not None:
@@ -5508,48 +5555,164 @@ class BackgroundAttachments:
                 return True
         except (OSError, ValueError):
             pass
-        return native in self._agents(aid)
+        row = self._agents(aid).get(native)
+        return bool(row) and is_background_agent(row)
 
-    def _existing(self, native, processes):
-        for row in (processes or {}).values():
+    def _short(self, aid, native):
+        return short_attach_id(native, self._agents(aid))
+
+    def _session_live(self, aid, native, processes):
+        signals = self.bridge.claude_signals.get(aid)
+        if signals is not None:
+            try:
+                background = signals.background()
+            except (OSError, ValueError):
+                background = {}
+            if native in background:
+                return self._registry_live(background[native], processes)
+        row = self._agents(aid).get(native)
+        return bool(is_background_agent(row) and self._alive(row.get("pid"), processes))
+
+    def _existing(self, native, short, processes, exclude_pid=None):
+        for pid, row in (processes or {}).items():
+            if exclude_pid is not None and pid == exclude_pid:
+                continue
             if (isinstance(row, dict) and row.get("attachBackend") == "claude"
-                    and row.get("attachId") == native):
+                    and row.get("attachId") in (native, short)):
                 return True
         return False
+
+    def _start_monitor(self):
+        with self.lock:
+            if self.stopping:
+                return
+            if self.monitor is not None and self.monitor.is_alive():
+                return
+            self.monitor = threading.Thread(target=self._monitor, name="bg-attach", daemon=True)
+        self.monitor.start()
+        self.wake.set()
+
+    def _monitor(self):
+        while True:
+            with self.lock:
+                if self.stopping:
+                    break
+            self._tick()
+            self.wake.wait(0.5)
+            self.wake.clear()
+
+    def _tick(self):
+        now = time.monotonic()
+        with self.lock:
+            children = list(self.children.items())
+        for key, record in children:
+            code = record["process"].poll()
+            if code is None:
+                with self.lock:
+                    if (not record.get("startedLogged")
+                            and now - record["started"] >= self.started_after):
+                        record["startedLogged"] = True
+                        self.bridge.log.info("sessions.bg_attach account=%s status=started",
+                                             record["aid"])
+                continue
+            with self.lock:
+                if self.children.get(key) is not record:
+                    continue
+                self.children.pop(key, None)
+            self._handle_exit(key, record, code, now)
+        with self.lock:
+            due = [(key, failure) for key, failure in self.failures.items()
+                   if now >= failure["at"]]
+        for key, failure in due:
+            self._retry(key, failure)
+
+    def _record_failure(self, key, params, now, code=None):
+        with self.lock:
+            count = (self.failures.get(key) or {}).get("count", 0) + 1
+            if code is not None and code != 0:
+                # Never include the CLI output; the exit code alone is enough.
+                self.bridge.log.info("sessions.bg_attach status=failed code=%d", int(code))
+            if count > self.max_retries:
+                self.failures.pop(key, None)
+                self.exhausted.add(key)
+            else:
+                delay = self.retry_base * (2 ** (count - 1))
+                self.failures[key] = dict(params, count=count, at=now + delay)
+        self._start_monitor()
+
+    def _handle_exit(self, key, record, code, now):
+        params = {name: record[name] for name in
+                  ("aid", "native", "short", "config", "launcher")}
+        if now - record["started"] >= self.started_after:
+            # It had attached for real; try once more unless the session is gone.
+            with self.lock:
+                self.failures[key] = dict(params, count=0, at=now)
+            self._start_monitor()
+            return
+        self._record_failure(key, params, now, code)
+
+    def _retry(self, key, failure):
+        aid, native = key
+        with self.lock:
+            if self.stopping:
+                return
+        processes = getattr(self.bridge, "processes", None)
+        if not isinstance(processes, dict):
+            processes = None
+        if not self._session_live(aid, native, processes):
+            with self.lock:
+                if self.failures.get(key) is failure:
+                    self.failures.pop(key, None)
+            return
+        self._ensure(aid, native, failure["config"], failure["launcher"], processes)
 
     def _ensure(self, aid, native, config, launcher, processes):
         key = (aid, native)
         now = time.monotonic()
+        dead = None
         with self.lock:
+            if self.stopping:
+                return
             record = self.children.get(key)
             if record is not None:
-                process = record["process"]
-                if process.poll() is None:
+                if record["process"].poll() is None:
                     return
                 self.children.pop(key, None)
-                code = process.returncode
-                if code == 65 or (now - record["started"] < 1.0 and code is not None
-                                  and code > 0):
-                    # Old CLI without `attach`, or no usable pty: one line, no retry.
-                    # A signal or clean exit is a real attach that died: retry it.
-                    self.failed[key] = now
-                    self.bridge.log.info("sessions.bg_attach status=unsupported")
-                    return
-            failed_at = self.failed.get(key)
-            if failed_at is not None and now - failed_at < self.retry_seconds:
+                dead = record
+            elif key in self.exhausted or key in self.ambiguous:
                 return
-        if self._existing(native, processes):
+            else:
+                failure = self.failures.get(key)
+                if failure is not None and now < failure["at"]:
+                    return
+        if dead is not None:
+            self._handle_exit(key, dead, dead["process"].returncode, now)
             return
-        process = spawn_background_attach(launcher, native, self._environment(aid),
+        short = self._short(aid, native)
+        if short is None:
+            with self.lock:
+                first = key not in self.ambiguous
+                self.ambiguous.add(key)
+            if first:
+                self.bridge.log.info("sessions.bg_attach status=ambiguous")
+            return
+        if self._existing(native, short, processes):
+            with self.lock:
+                self.failures.pop(key, None)
+            return
+        params = {"aid": aid, "native": native, "short": short,
+                  "config": config, "launcher": launcher}
+        process = spawn_background_attach(launcher, short, self._environment(aid),
                                           self.bridge.terminal_queue.directory)
         if process is None:
-            with self.lock:
-                self.failed[key] = now
+            self._record_failure(key, params, now)
             self.bridge.log.info("sessions.bg_attach status=unavailable")
             return
         with self.lock:
-            self.children[key] = {"process": process, "started": now}
-        self.bridge.log.info("sessions.bg_attach account=%s status=started", aid)
+            self.children[key] = {"process": process, "started": now, "startedLogged": False,
+                                  **params}
+            self.failures.pop(key, None)
+        self._start_monitor()
 
     def sync(self, snapshots=None, processes=None):
         closed = getattr(self.bridge, "closed", None)
@@ -5565,9 +5728,13 @@ class BackgroundAttachments:
                 continue
             found = self.discover(aid, snapshots, processes, skipped)
             with self.lock:
-                for key in list(self.failed):
+                for key in list(self.failures):
                     if key[0] == aid and key[1] not in found:
-                        self.failed.pop(key, None)
+                        self.failures.pop(key, None)
+                for store in (self.exhausted, self.ambiguous):
+                    for key in list(store):
+                        if key[0] == aid and key[1] not in found:
+                            store.discard(key)
             for native, row in found.items():
                 parent = row.get("parentSessionId") if isinstance(row, dict) else None
                 if isinstance(parent, str) and re.fullmatch(r"[\w:-]{1,200}", parent):
@@ -5604,8 +5771,14 @@ class BackgroundAttachments:
 
     def close(self):
         with self.lock:
+            self.stopping = True
             children = list(self.children.values())
             self.children.clear()
+            self.failures.clear()
+            monitor = self.monitor
+        self.wake.set()
+        if monitor is not None:
+            monitor.join(timeout=2)
         for record in children:
             process = record["process"]
             try:

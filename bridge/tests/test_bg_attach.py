@@ -1,6 +1,8 @@
 """128: daemon-owned `claude --bg` sessions get one controllable rcc attach."""
 
 import json
+import importlib.machinery
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +16,7 @@ from unittest import mock
 from test_bridge import ROOT, rc
 
 UUID = "22222222-2222-2222-2222-222222222222"
+SHORT = UUID[:8]
 
 
 class Harness(unittest.TestCase):
@@ -37,6 +40,9 @@ class Harness(unittest.TestCase):
             'if [ "$1" = "agents" ]; then printf "%s\\n" "${FAKE_AGENTS:-[]}"; exit 0; fi\n'
             'if [ "$1" = "stop" ]; then exit 0; fi\n'
             'if [ "$1" = "--bg" ]; then printf "started %s\\n" "$FAKE_BG_ID"; exit 0; fi\n'
+            'if [ "$1" = "attach" ]; then\n'
+            '  case "$2" in *-*-*-*) exit 1;; *) exit 0;; esac\n'
+            'fi\n'
             "exit 0\n")
         self.fake_claude.chmod(0o755)
         self.fake_rcc = self.rcc_dir / "rcc"
@@ -44,6 +50,7 @@ class Harness(unittest.TestCase):
             "#!/bin/sh\n"
             "# remote-cli rcc test fake\n"
             'printf "%s\\n" "$*" >> "$ATTACH_RECORD"\n'
+            'case "$3" in *-*-*-*) exit 1;; esac\n'
             'if [ -n "${FAKE_RCC_SLEEP:-}" ]; then sleep "$FAKE_RCC_SLEEP"; fi\n'
             'exit "${FAKE_RCC_EXIT:-0}"\n')
         self.fake_rcc.chmod(0o755)
@@ -116,7 +123,7 @@ class AttachTest(Harness):
             attachments.sync()
             attachments.sync()
             self.wait_for(lambda: self.lines(self.attach_record))
-        self.assertEqual(self.lines(self.attach_record), ["claude attach " + UUID])
+        self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
         attachments.close()
 
     def test_dead_attach_is_spawned_again(self):
@@ -132,20 +139,26 @@ class AttachTest(Harness):
             record["started"] -= 10  # It ran long enough to be a real failure, not a bad CLI.
             attachments.sync()
             self.wait_for(lambda: len(self.lines(self.attach_record)) == 2)
-        self.assertEqual(self.lines(self.attach_record), ["claude attach " + UUID] * 2)
+        self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT] * 2)
         attachments.close()
 
-    def test_cli_without_attach_is_skipped_without_retry_loop(self):
+    def test_quick_failure_retries_are_bounded_and_logged(self):
         self.registry(UUID)
         bridge = self.bridge()
         attachments = rc.BackgroundAttachments(bridge)
+        attachments.retry_base = 0.05
         with mock.patch.dict(os.environ, {"FAKE_RCC_EXIT": "1"}):
             attachments.sync()
-            self.wait_for(lambda: attachments.children[("acct", UUID)]["process"].poll() is not None)
+            self.wait_for(lambda: len(self.lines(self.attach_record)) >= 4, seconds=5)
+            count = len(self.lines(self.attach_record))
             attachments.sync()
-            attachments.sync()
-        self.assertEqual(self.lines(self.attach_record), ["claude attach " + UUID])
-        self.assertIn("sessions.bg_attach status=unsupported", str(bridge.log.info.call_args_list))
+            time.sleep(0.3)
+        self.assertEqual(len(self.lines(self.attach_record)), count)
+        self.assertEqual(count, 4)
+        logs = bridge.log.info.call_args_list
+        self.assertTrue(any(call.args == ("sessions.bg_attach status=failed code=%d", 1)
+                            for call in logs))
+        self.assertFalse(any("status=started" in str(call) for call in logs))
         attachments.close()
 
     def test_agents_json_also_creates_an_attach(self):
@@ -157,7 +170,58 @@ class AttachTest(Harness):
         with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps(agents)}):
             attachments.sync()
             self.wait_for(lambda: self.lines(self.attach_record))
-        self.assertEqual(self.lines(self.attach_record), ["claude attach " + UUID])
+        self.assertEqual(self.lines(self.attach_record), ["claude attach abc12345"])
+        attachments.close()
+
+    def test_duplicate_short_ids_are_skipped_not_guessed(self):
+        first = "55555555-1111-1111-1111-111111111111"
+        second = "55555555-2222-2222-2222-222222222222"
+        agents = [
+            {"kind": "background", "sessionId": first, "pid": self.worker_pid, "cwd": str(self.root)},
+            {"kind": "background", "sessionId": second, "pid": self.worker_pid, "cwd": str(self.root)},
+        ]
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps(agents)}):
+            attachments.sync()
+            attachments.sync()
+        time.sleep(0.1)
+        self.assertEqual(self.lines(self.attach_record), [])
+        self.assertTrue(any(call.args == ("sessions.bg_attach status=ambiguous",)
+                            for call in bridge.log.info.call_args_list))
+        attachments.close()
+
+    def test_rcc_resolves_short_id_to_full_uuid(self):
+        loader = importlib.machinery.SourceFileLoader("rcc_under_test", str(ROOT / "bridge" / "rcc"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        agents = [{"kind": "background", "id": "abc12345", "sessionId": UUID,
+                   "pid": self.worker_pid, "cwd": str(self.root)}]
+        with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps(agents)}):
+            self.assertEqual(module.resolve_short_session(str(self.fake_claude), str(self.config),
+                                                          "abc12345"), UUID)
+            self.assertEqual(module.resolve_short_session(str(self.fake_claude), str(self.config),
+                                                          UUID), UUID)
+        agents[0].pop("id")
+        with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps(agents)}):
+            self.assertEqual(module.resolve_short_session(str(self.fake_claude), str(self.config),
+                                                          UUID[:8]), UUID)
+
+    def test_started_logged_only_after_the_process_survives(self):
+        self.registry(UUID)
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        attachments.started_after = 0.2
+        started = lambda: any(call.args == ("sessions.bg_attach account=%s status=started", "acct")
+                              for call in bridge.log.info.call_args_list)
+        with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+            attachments.sync()
+            self.wait_for(lambda: self.lines(self.attach_record))
+            attachments.sync()
+            time.sleep(0.1)
+            self.assertFalse(started())
+            self.wait_for(started, seconds=3)
         attachments.close()
 
     def test_only_live_background_agents_are_attached(self):
@@ -177,7 +241,7 @@ class AttachTest(Harness):
         with mock.patch.dict(os.environ, {"FAKE_AGENTS": json.dumps(agents)}):
             attachments.sync()
             self.wait_for(lambda: self.lines(self.attach_record))
-        self.assertEqual(self.lines(self.attach_record), ["claude attach " + attached])
+        self.assertEqual(self.lines(self.attach_record), ["claude attach live0001"])
         self.assertTrue(any(call.args == ("sessions.bg_attach status=skipped count=%d", 1)
                             for call in bridge.log.info.call_args_list))
         attachments.close()
@@ -211,7 +275,7 @@ class WrapperTest(Harness):
             code = rc.track_background(["--bg", "PRIVATE PROMPT"], str(self.fake_claude), "claude:" + parent,
                                        str(self.home / "state"))
         self.assertEqual(code, 0)
-        self.wait_for(lambda: self.lines(self.attach_record) == ["claude attach " + UUID])
+        self.wait_for(lambda: self.lines(self.attach_record) == ["claude attach " + SHORT])
         self.assertEqual(rc.SessionLinks(self.home / "state").parent("claude:" + account + ":" + UUID),
                          "claude:" + account + ":" + parent)
         self.assertNotIn("PRIVATE PROMPT", "".join(self.lines(self.attach_record)))
