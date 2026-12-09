@@ -75,6 +75,8 @@ extension AccountHandoffActions on HandoffController {
     required HandoffTarget target,
     required HandoffDepth depth,
     required bool limited,
+    Future<bool> Function()? confirmForceClose,
+    Future<bool> Function(String warning)? confirmContinueAfterWarning,
   }) {
     if (_transfers[id] case final operation?) return operation;
     Future<LaneLink?> run() async {
@@ -131,6 +133,14 @@ extension AccountHandoffActions on HandoffController {
               registry: ref.read(ephemeralSessionRegistryProvider(serverId)),
               saveLink: ref.read(handoffRepositoryProvider.notifier).link,
               prepareTarget: _prepareAccountTarget,
+              confirmForceClose: confirmForceClose,
+              confirmContinueAfterWarning: confirmContinueAfterWarning,
+              forceArchiveSource: () =>
+                  ref.read(sessionCleanupProvider).forceArchive(
+                    (serverId: serverId, sessionId: id),
+                    ref.read(lanesControllerProvider(serverId)).lanes[id] ??
+                        lane,
+                  ),
               onSourceArchived: ref
                   .read(lanesControllerProvider(serverId).notifier)
                   .handoffSourceArchived,

@@ -17,6 +17,9 @@ extension _AccountTransfer on HandoffService {
     bool autoMerge = false,
     Future<void> Function(LaneLink)? prepareTarget,
     void Function(OpencodeSession)? onSourceArchived,
+    Future<bool> Function()? confirmForceClose,
+    Future<String?> Function()? forceArchiveSource,
+    Future<bool> Function(String warning)? confirmContinueAfterWarning,
   }) {
     final key = '$serverId/${lane.id}';
     if (_running[key] case final operation?) return operation;
@@ -40,7 +43,12 @@ extension _AccountTransfer on HandoffService {
         );
       }
       final sourceClient = sessionClient(client, lane.id) ?? client;
-      final source = await _ensureSourceIdle(client, lane, bridge: bridge);
+      final source = await _ensureSourceIdle(
+        client,
+        lane,
+        bridge: bridge,
+        deferForceable: true,
+      );
       if (target.backend == AgentBackendId.claude && bridge != null) {
         final account = await _checkedAccount(bridge, target.account);
         if (account == null ||
@@ -142,7 +150,42 @@ extension _AccountTransfer on HandoffService {
           );
         }
       }
-      await _ensureSourceIdle(client, lane, bridge: bridge);
+      final signal = await _ensureSourceIdle(
+        client,
+        lane,
+        bridge: bridge,
+        deferForceable: true,
+      );
+      var sourceClosed = false;
+      if (signal != null && _forceableHeld(signal)) {
+        final canForce = capabilitiesFor(client, lane.id).forceArchive;
+        if (canForce &&
+            forceArchiveSource != null &&
+            confirmForceClose != null) {
+          if (!await confirmForceClose()) {
+            throw StateError('Đã huỷ chuyển để giữ tiến trình terminal.');
+          }
+          final warning = await forceArchiveSource();
+          if (warning == 'process_not_identified') {
+            final proceed =
+                await confirmContinueAfterWarning?.call(warning!) ?? false;
+            if (!proceed) {
+              throw StateError(
+                'Chưa xác định được tiến trình terminal; tiến trình có thể còn chạy. Đã dừng chuyển.',
+              );
+            }
+          }
+          sourceClosed = true;
+        } else if (!isHandoffUsageLimit(signal.error)) {
+          throw StateError(
+            canForce
+                ? 'Phiên đang chạy hoặc được terminal/workflow giữ. Hãy dừng (interrupt) trước khi chuyển.'
+                : 'Phiên đang mở ở terminal không có rcc nên app không dừng được. Hãy đóng phiên thủ công hoặc cập nhật bridge.',
+          );
+        }
+        // A usage-limited turn is already dead: keep the old behaviour and let
+        // the archive step wait for the terminal when force is unavailable.
+      }
       final sourceAccount = source?.account;
       if (target.backend == AgentBackendId.claude && bridge != null) {
         final account = (await bridge.accounts(refresh: true))
@@ -214,6 +257,7 @@ extension _AccountTransfer on HandoffService {
         prepareTarget: prepareTarget,
         registry: registry,
         onSourceArchived: onSourceArchived,
+        sourceClosed: sourceClosed,
       );
     }
 
@@ -246,6 +290,7 @@ extension _AccountTransfer on HandoffService {
     OpencodeSession source, {
     RcBridgeClient? bridge,
     bool allowLimited = true,
+    bool deferForceable = false,
   }) async {
     final selected = sessionClient(client, source.id) ?? client;
     final daemon = selected is BridgeSessionClient
@@ -284,9 +329,21 @@ extension _AccountTransfer on HandoffService {
             BridgeSessionStatus.busy,
             BridgeSessionStatus.active,
           }.contains(signal.status)) {
-        throw StateError(
-          'Phiên đang chạy hoặc được terminal/workflow giữ. Hãy dừng (interrupt) trước khi chuyển.',
-        );
+        // A real turn still owns the source. Only a session left open by a
+        // terminal/workflow with no active turn may be force-closed later.
+        final running =
+            signal.state == AgentSessionState.running ||
+            const {
+              BridgeSessionStatus.busy,
+              BridgeSessionStatus.active,
+            }.contains(signal.status);
+        if (!running && deferForceable) {
+          // Defer the terminal/workflow decision until a handoff packet exists.
+        } else {
+          throw StateError(
+            'Phiên đang chạy hoặc được terminal/workflow giữ. Hãy dừng (interrupt) trước khi chuyển.',
+          );
+        }
       }
     }
     final requests = await Future.wait([
@@ -333,13 +390,27 @@ extension _AccountTransfer on HandoffService {
     return signal;
   }
 
+  bool _forceableHeld(BridgeSession signal) {
+    final limited = isHandoffUsageLimit(signal.error);
+    final running =
+        !limited &&
+        (signal.state == AgentSessionState.running ||
+            const {
+              BridgeSessionStatus.busy,
+              BridgeSessionStatus.active,
+            }.contains(signal.status));
+    return !running &&
+        (signal.liveOnTerminal == true || signal.liveKind != null);
+  }
+
   Future<LaneLink> _createAccountDestination(
     OpencodeClient client,
     RcBridgeClient? bridge,
     LaneLink link,
     Future<void> Function(LaneLink) saveLink,
-    EphemeralSessionRegistry? registry,
-  ) async {
+    EphemeralSessionRegistry? registry, {
+    bool sourceClosed = false,
+  }) async {
     final destination = client is MultiAgentClient
         ? client.forBackend(link.targetBackend)
         : client;
@@ -382,15 +453,17 @@ extension _AccountTransfer on HandoffService {
           : link.newTitle;
       registry?.beginHandoffTarget(expectedTitle);
       try {
-        await _ensureSourceIdle(
-          client,
-          OpencodeSession(
-            id: link.oldId,
-            directory: link.directory,
-            backend: link.sourceBackend,
-          ),
-          bridge: bridge,
-        );
+        if (!sourceClosed) {
+          await _ensureSourceIdle(
+            client,
+            OpencodeSession(
+              id: link.oldId,
+              directory: link.directory,
+              backend: link.sourceBackend,
+            ),
+            bridge: bridge,
+          );
+        }
         if (link.targetBackend == AgentBackendId.opencode) {
           created = await destination.createSession(
             link.directory,
