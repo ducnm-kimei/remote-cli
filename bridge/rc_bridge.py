@@ -742,6 +742,31 @@ def tracking_environment(environment, backend, sid, state, account=None):
     return env
 
 
+def cli_environment(environment, binary=None, prepend=True):
+    """Environment for spawning rcc so it resolves the CLI the bridge already found."""
+    env = dict(environment)
+    prefix = []
+    if binary:
+        directory = os.path.dirname(os.path.abspath(binary))
+        if directory:
+            prefix.append(directory)
+            env["RCC_CLI_DIR"] = directory
+    local_bin = str(Path.home() / ".local" / "bin")
+    if os.path.isdir(local_bin):
+        prefix.append(local_bin)
+    existing = [part for part in env.get("PATH", "").split(os.pathsep) if part]
+    # The link-bin wrappers must stay first for tracking, so only attach callers
+    # move the CLI directory to the front.
+    parts = (prefix + existing) if prepend else (existing + prefix)
+    seen, ordered = set(), []
+    for part in parts:
+        if part and part not in seen:
+            seen.add(part)
+            ordered.append(part)
+    env["PATH"] = os.pathsep.join(ordered)
+    return env
+
+
 RCC_INNER = "RC_RCC_INNER"
 RCC_LINK = "RC_RCC_LINK"
 
@@ -791,7 +816,8 @@ def track_cli(name, args):
         launcher = rcc_launcher(path)
         if launcher:
             # Same invocation as the user's shell alias: rcc <backend> <args>.
-            environment = dict(os.environ, RC_LINK_STATE=str(state))
+            environment = cli_environment(dict(os.environ, RC_LINK_STATE=str(state)), binary,
+                                          prepend=False)
             environment.pop("CLAUDE_CODE_SESSION_ID", None)
             environment[RCC_INNER] = "1"
             if parent:
@@ -5386,22 +5412,24 @@ def short_attach_id(native, agents):
     return short
 
 
-def attach_environment(environment, directory=None):
+def attach_environment(environment, directory=None, binary=None):
     env = dict(environment)
     for key in ("RC_OPENER", "RC_LINK_STATE", "RC_OWNER_RECORD", "RC_OWNER_BACKEND",
-                "RC_CLAUDE_ACCOUNT", "RC_RCC_INNER", "RC_RCC_LINK", "CLAUDE_CODE_SESSION_ID"):
+                "RC_CLAUDE_ACCOUNT", "RC_RCC_INNER", "RC_RCC_LINK", "RCC_CLI_DIR",
+                "CLAUDE_CODE_SESSION_ID"):
         env.pop(key, None)
     if directory is not None:
         env["RCC_DIR"] = str(directory)
-    return env
+    return cli_environment(env, binary)
 
 
-def spawn_background_attach(launcher, attach_id, environment, directory=None):
+def spawn_background_attach(launcher, attach_id, environment, directory=None, binary=None):
     """Start `rcc claude attach <short id>` in its own session; never touch the daemon."""
     try:
         return subprocess.Popen([launcher, "claude", "attach", attach_id],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, env=attach_environment(environment, directory),
+                                stderr=subprocess.DEVNULL,
+                                env=attach_environment(environment, directory, binary),
                                 start_new_session=True, close_fds=True)
     except OSError:
         return None
@@ -5461,7 +5489,8 @@ def track_background(args, binary, parent, state):
             else:
                 spawn_background_attach(launcher, short, environment,
                                         environment.get("RCC_DIR") or
-                                        str(Path(os.path.expanduser("~")) / ".remotecli" / "pty"))
+                                        str(Path(os.path.expanduser("~")) / ".remotecli" / "pty"),
+                                        binary=binary)
     return code
 
 
@@ -5474,6 +5503,7 @@ class BackgroundAttachments:
         self.children = {}  # (account, native) -> live attach record
         self.failures = {}  # (account, native) -> {count, at, spawn arguments}
         self.exhausted = set()  # Retries spent; wait until the session changes.
+        self.missing = {}  # key -> CLI path when the CLI was not found; stop retrying.
         self.ambiguous = set()  # Short id shared by two sessions; never guess.
         self.agents_cache = {}  # account -> (monotonic, {native: row})
         self.retry_seconds = 5.0
@@ -5629,18 +5659,34 @@ class BackgroundAttachments:
         for key, failure in due:
             self._retry(key, failure)
 
+    @staticmethod
+    def _reason(code):
+        if code == 65:
+            return "cli_not_found"
+        if code == 66:
+            return "no_pty"
+        return "other"
+
     def _record_failure(self, key, params, now, code=None):
+        reason = self._reason(code)
         with self.lock:
-            count = (self.failures.get(key) or {}).get("count", 0) + 1
             if code is not None and code != 0:
                 # Never include the CLI output; the exit code alone is enough.
-                self.bridge.log.info("sessions.bg_attach status=failed code=%d", int(code))
-            if count > self.max_retries:
+                self.bridge.log.info("sessions.bg_attach status=failed code=%d reason=%s",
+                                     int(code), reason)
+            if reason == "cli_not_found":
+                # Retrying cannot help until the bridge restarts or the discovered
+                # CLI path changes, so remember the path instead of looping.
+                self.missing[key] = getattr(self.bridge, "binary", None)
                 self.failures.pop(key, None)
-                self.exhausted.add(key)
             else:
-                delay = self.retry_base * (2 ** (count - 1))
-                self.failures[key] = dict(params, count=count, at=now + delay)
+                count = (self.failures.get(key) or {}).get("count", 0) + 1
+                if count > self.max_retries:
+                    self.failures.pop(key, None)
+                    self.exhausted.add(key)
+                else:
+                    delay = self.retry_base * (2 ** (count - 1))
+                    self.failures[key] = dict(params, count=count, at=now + delay)
         self._start_monitor()
 
     def _handle_exit(self, key, record, code, now):
@@ -5684,10 +5730,14 @@ class BackgroundAttachments:
                 dead = record
             elif key in self.exhausted or key in self.ambiguous:
                 return
-            else:
-                failure = self.failures.get(key)
-                if failure is not None and now < failure["at"]:
+            elif key in self.missing:
+                current = getattr(self.bridge, "binary", None)
+                if self.missing[key] == current:
                     return
+                self.missing.pop(key, None)
+            failure = self.failures.get(key)
+            if failure is not None and now < failure["at"]:
+                return
         if dead is not None:
             self._handle_exit(key, dead, dead["process"].returncode, now)
             return
@@ -5706,10 +5756,11 @@ class BackgroundAttachments:
         params = {"aid": aid, "native": native, "short": short,
                   "config": config, "launcher": launcher}
         process = spawn_background_attach(launcher, short, self._environment(aid),
-                                          self.bridge.terminal_queue.directory)
+                                          self.bridge.terminal_queue.directory,
+                                          binary=getattr(self.bridge, "binary", None))
         if process is None:
             self._record_failure(key, params, now)
-            self.bridge.log.info("sessions.bg_attach status=unavailable")
+            self.bridge.log.info("sessions.bg_attach status=unavailable reason=other")
             return
         with self.lock:
             self.children[key] = {"process": process, "started": now, "startedLogged": False,
@@ -5738,6 +5789,9 @@ class BackgroundAttachments:
                     for key in list(store):
                         if key[0] == aid and key[1] not in found:
                             store.discard(key)
+                for key in list(self.missing):
+                    if key[0] == aid and key[1] not in found:
+                        self.missing.pop(key, None)
             for native, row in found.items():
                 parent = row.get("parentSessionId") if isinstance(row, dict) else None
                 if isinstance(parent, str) and re.fullmatch(r"[\w:-]{1,200}", parent):

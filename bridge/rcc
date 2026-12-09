@@ -13,6 +13,7 @@ import os
 import pty
 import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -27,6 +28,8 @@ import urllib.request
 
 PROTOCOL = 1
 MAX_REQUEST = 256 * 1024
+EXIT_CLI_NOT_FOUND = 65
+EXIT_ATTACH_FAILED = 66
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # Keys that answer a permission or question card without touching the input box.
 CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t|[1-9])+\Z")
@@ -650,13 +653,33 @@ def rcc_paths():
     return directory, config
 
 
-def run_wrapped(backend, arguments, session=None):
+def find_backend(backend):
+    """The CLI path from PATH, then the bridge's hint, then standard install dirs."""
+    found = shutil.which(backend)
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    directories = [os.environ.get("RCC_CLI_DIR"),
+                   os.path.join(home, ".local", "bin")]
+    if backend == "claude":
+        directories.append(os.path.join(home, ".claude", "local"))
+    for directory in directories:
+        if not directory:
+            continue
+        candidate = os.path.join(directory, backend)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def run_wrapped(backend, arguments, session=None, binary=None):
+    binary = binary or find_backend(backend) or backend
     directory, config = rcc_paths()
     original = termios.tcgetattr(0)
     pid, master = pty.fork()
     if pid == 0:
         try:
-            os.execvp(backend, [backend] + arguments)
+            os.execv(binary, [backend] + arguments)
         except OSError as error:
             os.write(2, ("rcc: không chạy được %s: %s\n" % (backend, error.strerror)).encode())
             os._exit(127)
@@ -687,23 +710,24 @@ def run_wrapped(backend, arguments, session=None):
     return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
 
 
-def run_detached(backend, arguments, session=None):
+def run_detached(backend, arguments, session=None, binary=None):
     """Run `claude attach` in its own pty, with no caller terminal.
 
     The bridge starts this with stdio detached. A wrapper socket still lets the
-    app type into the attached background session. Exit 65 means the CLI/pty
-    could not attach at all, so the bridge should stop retrying it.
+    app type into the attached background session. Exit 66 means no usable pty
+    or an immediate attach failure; exit 65 means the CLI was not found.
     """
+    binary = binary or find_backend(backend) or backend
     directory, config = rcc_paths()
     started = time.monotonic()
     try:
         pid, master = pty.fork()
     except OSError:
         sys.stderr.write("rcc: không tạo được pty cho attach\n")
-        return 65
+        return EXIT_ATTACH_FAILED
     if pid == 0:
         try:
-            os.execvp(backend, [backend] + arguments)
+            os.execv(binary, [backend] + arguments)
         except OSError as error:
             os.write(2, ("rcc: không chạy được %s: %s\n" % (backend, error.strerror)).encode())
             os._exit(127)
@@ -731,16 +755,16 @@ def run_detached(backend, arguments, session=None):
     _, status = os.waitpid(pid, 0)
     # A quick failure means this CLI cannot attach (old build or no usable pty).
     if time.monotonic() - started < 2 and not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-        return 65
+        return EXIT_ATTACH_FAILED
     return 0
 
 
-def attach_opencode(arguments):
+def attach_opencode(binary, arguments):
     """OpenCode shares the server session through its own attach; nothing is typed."""
     if arguments and not arguments[0].startswith("-") and not os.path.isdir(arguments[0]):
-        os.execvp("opencode", ["opencode"] + arguments)  # A subcommand such as run or auth.
+        os.execv(binary, ["opencode"] + arguments)  # A subcommand such as run or auth.
     if any(value in ("-v", "--version", "-h", "--help") for value in arguments):
-        os.execvp("opencode", ["opencode"] + arguments)
+        os.execv(binary, ["opencode"] + arguments)
     url = os.environ.get("RCC_OPENCODE_URL") or "http://127.0.0.1:4096"
     try:
         urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url + "/global/health", timeout=3).close()
@@ -761,7 +785,7 @@ def attach_opencode(arguments):
             session = word.split("=", 1)[1]
     if session and re.fullmatch(r"ses_[A-Za-z0-9]+", session):
         notify_bridge("opencode", session, directory=directory)
-    os.execvp("opencode", ["opencode", "attach", url, "--dir", directory] + arguments)
+    os.execv(binary, ["opencode", "attach", url, "--dir", directory] + arguments)
 
 
 LAUNCHER_MARK = "# remote-cli rcc launcher"
@@ -960,29 +984,33 @@ def main(argv):
             if not word.startswith("-"):
                 attach_id = word
                 break
+    binary = find_backend(backend)
+    if not binary:
+        sys.stderr.write("rcc: không tìm thấy %s.\n" % backend)
+        return EXIT_CLI_NOT_FOUND
     try:
         if backend == "opencode":
-            return attach_opencode(arguments)
+            return attach_opencode(binary, arguments)
         if attach:
             if attach_id is None:
-                os.execvp(backend, [backend] + arguments)
-            native = resolve_short_session(backend, rcc_paths()[1], attach_id)
+                os.execv(binary, [backend] + arguments)
+            native = resolve_short_session(binary, rcc_paths()[1], attach_id)
             if not os.isatty(0) or not os.isatty(1):
-                return run_detached(backend, arguments, session=native)
-            return run_wrapped(backend, arguments, session=native)
+                return run_detached(backend, arguments, session=native, binary=binary)
+            return run_wrapped(backend, arguments, session=native, binary=binary)
         if (not os.isatty(0) or not os.isatty(1) or
                 any(value in NON_INTERACTIVE[backend] for value in arguments[:1]) or
                 any(value in ("-p", "--print") for value in arguments)):
-            os.execvp(backend, [backend] + arguments)
+            os.execv(binary, [backend] + arguments)
         session = None
         if backend == "agy":
             for index, word in enumerate(arguments):
                 if word == "--conversation" and index + 1 < len(arguments):
                     session = arguments[index + 1]
-        return run_wrapped(backend, arguments, session=session)
+        return run_wrapped(backend, arguments, session=session, binary=binary)
     except FileNotFoundError:
-        sys.stderr.write("rcc: không tìm thấy lệnh %s trong PATH.\n" % backend)
-        return 127
+        sys.stderr.write("rcc: không tìm thấy %s.\n" % backend)
+        return EXIT_CLI_NOT_FOUND
 
 
 if __name__ == "__main__":
