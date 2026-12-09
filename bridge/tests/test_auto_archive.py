@@ -64,6 +64,16 @@ class AutoArchiveTest(unittest.TestCase):
         with self.bridge.lock:
             return self.bridge.session(sid, check_recovery=False)
 
+    def logs(self):
+        return (self.work / "state/bridge.log").read_text()
+
+    def registry(self, pid, session_id, started, status="idle", kind="bg", account=None):
+        root = Path(self.bridge.accounts[account or self.bridge.default_account]["configDir"]) / "sessions"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / (str(pid) + ".json")).write_text(json.dumps({
+            "pid": pid, "sessionId": session_id, "procStart": started,
+            "status": status, "kind": kind, "cwd": str(self.work)}))
+
     def test_boundary_batch_idempotence_bytes_and_private_logs(self):
         old, path = self.transcript(age=300)
         recent, _ = self.transcript(age=299)
@@ -146,13 +156,80 @@ class AutoArchiveTest(unittest.TestCase):
             self.scan()
             for sid in (headless, busy, idle, held, waiting, jobs):
                 self.assertFalse(self.flag(sid).get("archived", False), sid)
-            # An open terminal that is only idle counts as inactive.
-            self.assertTrue(self.flag(registry)["archived"])
+            # A registry entry with a live pid is process evidence even when idle.
+            self.assertFalse(self.flag(registry).get("archived", False))
             with self.assertRaises(rc.ApiError):
                 self.bridge.archive(idle, {"archived": True})
         finally:
             self.bridge.runtimes.clear()
             self.bridge.pending.clear()
+
+    def test_live_registry_process_blocks_archive_even_when_idle(self):
+        sid, _ = self.transcript(age=5000)
+        self.registry(321, sid.split(":")[-1], 100, kind="bg")
+        self.ps = {321: {"ppid": 1, "started": 100}}
+        self.scan()
+        self.assertFalse(self.flag(sid).get("archived", False))
+        line = next(line for line in self.logs().splitlines() if "sessions.auto_archive" in line)
+        self.assertIn("live_process=1", line)
+
+    def test_registry_dead_pid_or_wrong_proc_start_still_archives_by_age(self):
+        for pid, alive, proc_start in ((322, False, 100), (323, True, 999)):
+            sid, _ = self.transcript(age=5000)
+            self.registry(pid, sid.split(":")[-1], proc_start, kind="bg")
+            self.ps = {pid: {"ppid": 1, "started": 100}} if alive else {}
+            self.scan()
+            self.assertTrue(self.flag(sid)["archived"], (pid, alive, proc_start))
+            self.assertEqual(self.flag(sid)["archiveReason"], "inactive")
+
+    def test_live_rcc_terminal_blocks_archive(self):
+        sid, _ = self.transcript(age=5000)
+        config = str(Path(self.bridge.accounts[self.bridge.default_account]["configDir"]).resolve())
+        terminal = {"configDir": config, "socket": Path("/tmp/rcc.sock")}
+        with mock.patch.object(self.bridge.terminal_queue, "terminals", return_value=[terminal]), \
+                mock.patch.object(self.bridge.terminal_queue, "call",
+                                  return_value={"ok": True, "session": sid.split(":")[-1]}):
+            self.scan()
+        self.assertFalse(self.flag(sid).get("archived", False))
+        line = next(line for line in self.logs().splitlines() if "sessions.auto_archive" in line)
+        self.assertIn("live_process=1", line)
+
+    def test_auto_archived_session_restores_once_while_process_is_live(self):
+        sid, _ = self.transcript(age=5000)
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+        self.assertEqual(self.flag(sid)["archivedBy"], "auto")
+        self.registry(324, sid.split(":")[-1], 100, kind="bg")
+        self.ps = {324: {"ppid": 1, "started": 100}}
+        self.scan()
+        flag = self.flag(sid)
+        self.assertFalse(flag["archived"])
+        self.assertIsNotNone(flag.get("restoredAt"))
+        self.assertGreaterEqual(flag.get("restoreHold") or 0, self.clock)
+        restored = flag["restoredAt"]
+        self.scan()
+        self.assertEqual(self.flag(sid)["restoredAt"], restored)
+        self.assertFalse(self.flag(sid)["archived"])
+        # The process is gone: the plain age rule takes over again.
+        self.ps = {}
+        self.clock += 301
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+
+    def test_manual_or_force_archive_is_never_restored_by_a_live_process(self):
+        for force in (False, True):
+            sid, _ = self.transcript(age=5000)
+            if force:
+                self.bridge.force_archive(sid)
+            else:
+                self.bridge.archive(sid, {"archived": True})
+            self.assertTrue(self.flag(sid)["archived"])
+            self.assertEqual(self.flag(sid)["archivedBy"], "manual")
+            self.registry(325 + force, sid.split(":")[-1], 100, kind="bg")
+            self.ps = {325 + force: {"ppid": 1, "started": 100}}
+            self.scan()
+            self.assertTrue(self.flag(sid)["archived"], force)
+            self.assertIsNone(self.flag(sid).get("restoredAt"))
 
     def test_manual_restore_gets_a_new_five_minute_window_across_restart(self):
         sid, path = self.transcript()
