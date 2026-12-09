@@ -132,6 +132,7 @@ class LanesController extends Notifier<LaneState> {
   SseClient? _sse;
   StreamSubscription<OpencodeEvent>? _subscription;
   StreamSubscription<OpencodeEvent>? _bridgeSubscription;
+  StreamSubscription<BridgeEvent>? _opencodeBridgeSubscription;
   BackendRecovery? _sseRecovery;
   void Function()? _unregisterBridgeProbe;
   final _backendErrors = <String, String>{};
@@ -309,6 +310,7 @@ class LanesController extends Notifier<LaneState> {
       _treePresence?.cancel();
       unawaited(_subscription?.cancel());
       unawaited(_bridgeSubscription?.cancel());
+      unawaited(_opencodeBridgeSubscription?.cancel());
       unawaited(_sse?.close());
       unawaited(_events.close());
       unawaited(_transitions.close());
@@ -639,6 +641,8 @@ class LanesController extends Notifier<LaneState> {
     unawaited(_subscription?.cancel());
     unawaited(_bridgeSubscription?.cancel());
     _bridgeSubscription = null;
+    unawaited(_opencodeBridgeSubscription?.cancel());
+    _opencodeBridgeSubscription = null;
     unawaited(_sse?.close());
     _subscription = null;
     _sse = null;
@@ -707,6 +711,30 @@ class LanesController extends Notifier<LaneState> {
         }
         _events.add(event);
         _onEvent(event);
+      }, onError: (Object _) => disconnected());
+      _opencodeBridgeSubscription = client.bridge.events.listen((event) {
+        if (!_current(generation)) return;
+        if (event.backend != 'opencode') return;
+        if (!const {
+          'session.created',
+          'session.updated',
+          'session.deleted',
+        }.contains(event.type)) {
+          return;
+        }
+        final data = event.type == 'session.deleted'
+            ? <String, dynamic>{'id': event.sessionId}
+            : event.data;
+        final converted = OpencodeEvent(
+          type: event.type,
+          properties: {'sessionID': event.sessionId, 'info': data},
+          directory: data['directory'] is String
+              ? data['directory'] as String
+              : null,
+          receivedAt: event.at,
+        );
+        _events.add(converted);
+        _onEvent(converted);
       }, onError: (Object _) => disconnected());
     }
     final snapshot = refresh();

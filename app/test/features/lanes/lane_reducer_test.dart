@@ -36,6 +36,42 @@ void main() {
   LaneState initial() =>
       apply(LaneState(projects: [project]), created('ses_1'));
 
+  test('session.created adds each backend once and ignores duplicates', () {
+    final cases = {
+      'claude:6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f': 'claude',
+      'codex:6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f': 'codex',
+      'antigravity:agy:abc123': 'antigravity',
+      'ses_opencode1': 'opencode',
+    };
+    var state = LaneState(projects: [project]);
+    for (final entry in cases.entries) {
+      final event = OpencodeEvent.fromJson({
+        'directory': '/workspace/backend',
+        'payload': {
+          'type': 'session.created',
+          'properties': {
+            'sessionID': entry.key,
+            'info': {
+              'id': entry.key,
+              'projectID': 'p',
+              'directory': '/workspace/backend',
+              'backend': entry.value,
+              'title': 'Lane ${entry.key}',
+              'time': {
+                'created': time.millisecondsSinceEpoch,
+                'updated': time.millisecondsSinceEpoch,
+              },
+            },
+          },
+        },
+      }, receivedAt: time);
+      state = apply(state, event);
+      state = apply(state, event);
+    }
+    expect(state.lanes.keys.toSet(), cases.keys.toSet());
+    expect(state.lanes.length, cases.length);
+  });
+
   test('real lifecycle: created → busy → permission asked/replied → idle → deleted', () {
     final empty = LaneState(projects: [project]);
     var state = apply(empty, created('ses_1'));

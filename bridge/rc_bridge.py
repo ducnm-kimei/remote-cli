@@ -24,6 +24,7 @@ import shutil
 import signal
 import stat
 import socket
+import struct
 import socketserver
 import sqlite3
 import subprocess
@@ -4168,6 +4169,7 @@ class CodexAdapter:
         self.setup_lock = threading.Lock()
         self.loaded, self.leases, self.response_versions = set(), {}, {}
         self.model_options, self.models_at = [], 0
+        self.codex_home = None
         self.protocol = CODEX_PROTOCOL
         self._unsupported_until = 0.0
 
@@ -4210,6 +4212,7 @@ class CodexAdapter:
                 if any(not isinstance(reply.get(key), str) or not reply[key] for key in
                        ("userAgent", "codexHome", "platformFamily", "platformOs")):
                     raise codex_protocol_error()
+                self.codex_home = reply["codexHome"]
                 rpc.write({"method": "initialized", "params": {}})
                 return rpc
             except (ApiError, OSError, ValueError, subprocess.TimeoutExpired) as error:
@@ -5792,6 +5795,499 @@ class BackgroundAttachments:
                     pass
 
 
+def _epoch_seconds(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    return number / 1000.0 if number > 100000000000 else number
+
+
+class LiveSessionWatcher:
+    """Cheap per-backend directory/stat watcher that emits session events."""
+
+    INTERVAL = 1.5
+    MAX_FILES = 4096
+    MAX_DIRS = 1024
+
+    def __init__(self, bridge, interval=INTERVAL):
+        self.bridge = bridge
+        self.interval = interval
+        self.state = {}
+        self.known = {}
+        self.probed_at = {}
+        self.hints = {}
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, daemon=True, name="live-watch")
+        self._seed()
+
+    def _key(self, backend, sid):
+        return backend + "|" + sid
+
+    def _seed(self):
+        try:
+            with self.bridge.lock:
+                for sid, raw in self.bridge.db.execute("SELECT id,value FROM sessions"):
+                    try:
+                        value = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(value, dict):
+                        self.known[self._key(value.get("backend", "claude"), sid)] = None
+                for (sid,) in self.bridge.db.execute("SELECT id FROM session_provenance"):
+                    if isinstance(sid, str) and sid.startswith("ses_"):
+                        self.known[self._key("opencode", sid)] = None
+        except Exception:
+            pass
+
+    def start(self):
+        self.thread.start()
+
+    def close(self):
+        self.thread.join(timeout=3)
+
+    def add_hint(self, hint):
+        if not isinstance(hint, dict):
+            return
+        sid = hint.get("sessionId")
+        if not isinstance(sid, str) or not sid:
+            return
+        key = self._key(str(hint.get("backend", "")), sid)
+        self.hints[key] = (time.monotonic() + 2.0, dict(hint))
+
+    def _run(self):
+        while not self.bridge.closed.wait(self.interval):
+            try:
+                self._tick()
+            except Exception:
+                pass
+        self.thread_done = True
+
+    @staticmethod
+    def _claude_transcript_match(name):
+        return bool(re.fullmatch(r"[0-9a-fA-F-]{36}\.jsonl", name))
+
+    @staticmethod
+    def _claude_registry_match(name):
+        return bool(re.fullmatch(r"[1-9]\d*\.json", name))
+
+    @staticmethod
+    def _codex_match(name):
+        return bool(re.fullmatch(r"rollout-.*[0-9a-fA-F-]{36}\.jsonl", name))
+
+    @staticmethod
+    def _opencode_match(name):
+        return bool(re.fullmatch(r"ses_[\w-]+\.json", name))
+
+    def _specs(self):
+        specs = []
+        with self.bridge.lock:
+            accounts = dict(self.bridge.accounts)
+        for aid, account in accounts.items():
+            if account.get("hidden"):
+                continue
+            config = Path(account["configDir"])
+            specs.append({"kind": "claude:" + aid, "root": config / "projects", "depth": 1,
+                          "match": self._claude_transcript_match, "backend": "claude", "account": aid})
+            specs.append({"kind": "claude-registry:" + aid, "root": config / "sessions", "depth": 0,
+                          "match": self._claude_registry_match, "backend": "claude", "account": aid})
+        home = self.bridge.home
+        codex_home = getattr(self.bridge.codex, "codex_home", None) or os.environ.get("CODEX_HOME")
+        codex_root = Path(codex_home) if codex_home else home / ".codex"
+        specs.append({"kind": "codex", "root": codex_root / "sessions", "depth": 3,
+                      "match": self._codex_match, "backend": "codex", "account": None})
+        data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
+        specs.append({"kind": "opencode", "root": data / "opencode" / "storage" / "session", "depth": 2,
+                      "match": self._opencode_match, "backend": "opencode", "account": None})
+        agy = os.environ.get("RC_AGY_HOME")
+        roots = [Path(agy)] if agy else [home / name for name in
+                (".antigravity", ".config/antigravity", ".local/share/antigravity", ".local/state/antigravity")]
+        for root in roots:
+            if root.is_dir():
+                specs.append({"kind": "antigravity", "root": root, "depth": 1,
+                              "match": lambda name: True, "backend": "antigravity", "account": None})
+                break
+        return specs
+
+    def _tick(self):
+        specs = self._specs()
+        for spec in specs:
+            entry = self.state.setdefault(spec["kind"], {"dirs": {}, "files": {}, "primed": False})
+            baseline = not entry["primed"]
+            changes = []
+            self._visit(spec, Path(spec["root"]), spec["depth"], baseline, changes)
+            entry["primed"] = True
+            if baseline and spec["backend"] == "antigravity":
+                self._antigravity(baseline=True)
+            for path, info in changes:
+                self._handle(spec, path, info)
+        current = {spec["kind"]: spec for spec in specs}
+        for kind, entry in list(self.state.items()):
+            spec = current.get(kind)
+            if spec is None:
+                continue
+            for name, fingerprint in list(entry["files"].items()):
+                try:
+                    info = os.stat(name)
+                except OSError:
+                    entry["files"].pop(name, None)
+                    continue
+                if (info.st_mtime_ns, info.st_size) != fingerprint:
+                    entry["files"][name] = (info.st_mtime_ns, info.st_size)
+                    self._handle(spec, Path(name), info)
+        self._process_hints()
+
+    def _visit(self, spec, path, depth, baseline, changes):
+        entry = self.state.setdefault(spec["kind"], {"dirs": {}, "files": {}, "primed": False})
+        if len(entry["dirs"]) >= self.MAX_DIRS and str(path) not in entry["dirs"]:
+            return
+        try:
+            info = os.stat(path)
+        except OSError:
+            entry["dirs"].pop(str(path), None)
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        signature = (info.st_ino, info.st_mtime_ns)
+        previous = entry["dirs"].get(str(path))
+        if previous is not None and previous[0] == signature:
+            children = list(previous[1])
+        else:
+            try:
+                with os.scandir(path) as iterator:
+                    rows = list(iterator)
+            except OSError:
+                return
+            children = []
+            for row in rows:
+                try:
+                    child = row.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(child.st_mode):
+                    children.append(row.name)
+                elif stat.S_ISREG(child.st_mode) and spec["match"](row.name):
+                    if len(entry["files"]) >= self.MAX_FILES:
+                        continue
+                    full = Path(path) / row.name
+                    fingerprint = (child.st_mtime_ns, child.st_size)
+                    old = entry["files"].get(str(full))
+                    entry["files"][str(full)] = fingerprint
+                    if baseline:
+                        sid = self._sid_for(spec, full)
+                        if sid:
+                            self.known.setdefault(self._key(spec["backend"], sid), None)
+                    elif old != fingerprint:
+                        changes.append((full, child))
+            entry["dirs"][str(path)] = (signature, tuple(children))
+        if depth > 0:
+            for name in children:
+                self._visit(spec, Path(path) / name, depth - 1, baseline, changes)
+
+    def _sid_for(self, spec, path):
+        kind = spec["kind"]
+        if kind.startswith("claude-registry:"):
+            return None
+        if kind.startswith("claude:"):
+            native = path.stem
+            if not re.fullmatch(UUID_PATTERN, native):
+                return None
+            return native if self.bridge.legacy_projects else spec["account"] + ":" + native
+        if kind == "codex":
+            match = re.search(UUID_PATTERN, path.name)
+            return "cdx:" + match.group(0) if match else None
+        if kind == "opencode":
+            match = re.fullmatch(r"(ses_[\w-]+)\.json", path.name)
+            return match.group(1) if match else None
+        return None
+
+    def _handle(self, spec, path, info):
+        kind = spec["kind"]
+        try:
+            if kind.startswith("claude-registry:"):
+                self._claude_registry(spec, path)
+            elif kind.startswith("claude:"):
+                self._claude_transcript(spec, path, info)
+            elif kind == "codex":
+                self._codex_file(path, info)
+            elif kind == "opencode":
+                self._opencode_file(path, info)
+            elif kind == "antigravity":
+                self._antigravity()
+        except Exception:
+            pass
+
+    def _emit(self, backend, sid, value, fingerprint):
+        key = self._key(backend, sid)
+        created = key not in self.known
+        if not created and self.known.get(key) == fingerprint:
+            return
+        self.known[key] = fingerprint
+        if not isinstance(value, dict):
+            return
+        self.bridge.bus.emit("session.created" if created else "session.updated",
+                             sid, value, backend)
+
+    def _claude_transcript(self, spec, path, info):
+        aid = spec["account"]
+        native = path.stem
+        if not re.fullmatch(UUID_PATTERN, native):
+            return
+        with self.bridge.lock:
+            self.bridge.check_open()
+            account = self.bridge.accounts.get(aid)
+            files = self.bridge.file_accounts.get(aid)
+            if not account or account.get("hidden") or files is None:
+                return
+            try:
+                value = files.metadata(path, info, bounded=True)
+            except (OSError, ValueError):
+                return
+            value["status"] = "active" if time.time() - info.st_mtime < 120 else "idle"
+            value = self.bridge.scoped_session(value, aid)
+            sid = value["id"]
+        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
+
+    def _claude_registry(self, spec, path):
+        aid = spec["account"]
+        try:
+            info = path.stat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_size > 1024 * 1024):
+                return
+            with open(path, "r", encoding="utf-8") as stream:
+                row = projected_json(stream, ClaudeSignals.SESSION_FIELDS)
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return
+        native, pid = row.get("sessionId"), row.get("pid")
+        if (not isinstance(native, str) or not re.fullmatch(UUID_PATTERN, native)
+                or type(pid) is not int or pid <= 0 or str(pid) != path.stem):
+            return
+        started = process_started(pid)
+        if started is None:
+            return
+        recorded = row.get("procStart")
+        if recorded is not None and not matches_process_start(pid, recorded, started):
+            return
+        sid = native if self.bridge.legacy_projects else aid + ":" + native
+        if self._key("claude", sid) in self.known:
+            return
+        cwd = row.get("cwd")
+        if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            return
+        busy = row.get("status") in ("busy", "running", "waiting")
+        with self.bridge.lock:
+            self.bridge.check_open()
+            account = self.bridge.accounts.get(aid)
+            if not account or account.get("hidden"):
+                return
+            value = {"id": sid, "nativeId": native, "backend": "claude", "account": aid,
+                     "accountLabel": account["label"], "directory": cwd, "title": "Claude Code",
+                     "createdAt": timestamp(info.st_mtime), "updatedAt": timestamp(info.st_mtime),
+                     "status": "active" if busy else "idle",
+                     "state": "waiting" if row.get("status") == "waiting" else "running" if busy else "idle",
+                     "origin": session_origin(row.get("entrypoint")), "liveOnTerminal": True}
+        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
+
+    def _codex_file(self, path, info):
+        match = re.search(UUID_PATTERN, path.name)
+        if not match:
+            return
+        native = match.group(0)
+        sid = "cdx:" + native
+        key = self._key("codex", sid)
+        clock = time.monotonic()
+        if key in self.known and clock - self.probed_at.get(key, 0) < 10:
+            return
+        self.probed_at[key] = clock
+        try:
+            with self.bridge.lock:
+                self.bridge.check_open()
+                value = self.bridge.codex.session(sid)
+        except Exception:
+            return
+        if isinstance(value, dict):
+            self._emit("codex", sid, value, (info.st_mtime_ns, info.st_size))
+
+    def _opencode_file(self, path, info):
+        match = re.fullmatch(r"(ses_[\w-]+)\.json", path.name)
+        if not match:
+            return
+        try:
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_size > 2 * 1024 * 1024):
+                return
+            with open(path, "r", encoding="utf-8") as stream:
+                row = json.load(stream)
+        except (OSError, ValueError, UnicodeError):
+            return
+        if not isinstance(row, dict):
+            return
+        sid = row.get("id")
+        if not isinstance(sid, str) or not re.fullmatch(r"ses_[\w-]+", sid):
+            sid = match.group(1)
+        directory = row.get("directory") or row.get("worktree")
+        if not isinstance(directory, str) or not os.path.isabs(directory):
+            directory = None
+        if directory is None:
+            live = self.bridge.process_live.get(sid)
+            if live and isinstance(live.get("directory"), str):
+                directory = live["directory"]
+        if directory is None:
+            return
+        times = row.get("time") if isinstance(row.get("time"), dict) else {}
+        created = _epoch_seconds(times.get("created"))
+        updated = _epoch_seconds(times.get("updated")) or created
+        fallback = int(info.st_mtime)
+        created_ms = int(created * 1000) if created else fallback * 1000
+        updated_ms = int((updated or info.st_mtime) * 1000)
+        title = row.get("title")
+        value = {"id": sid, "backend": "opencode",
+                 "title": title if isinstance(title, str) and title.strip() else "OpenCode",
+                 "directory": directory,
+                 "createdAt": timestamp(created) if created else timestamp(info.st_mtime),
+                 "updatedAt": timestamp(updated) if updated else timestamp(info.st_mtime),
+                 "createdAtTrusted": bool(created), "status": "idle", "state": "idle",
+                 "origin": "terminal", "liveOnTerminal": False,
+                 "autoArchiveEligible": self.bridge.automated_session({"id": sid}),
+                 "time": {"created": created_ms, "updated": updated_ms}}
+        self._emit("opencode", sid, value, (info.st_mtime_ns, info.st_size))
+
+    def _antigravity(self, baseline=False):
+        with self.bridge.lock:
+            self.bridge.check_open()
+        try:
+            rows = self.bridge.agy.sessions(discover=True)
+        except Exception:
+            return
+        for sid, value in rows.items():
+            if not isinstance(value, dict):
+                continue
+            fingerprint = (value.get("updatedAt"), value.get("title"),
+                           value.get("status"), value.get("state"))
+            if baseline:
+                self.known.setdefault(self._key("antigravity", sid), fingerprint)
+            else:
+                self._emit("antigravity", sid, value, fingerprint)
+
+    def _process_hints(self):
+        now = time.monotonic()
+        for key, (deadline, hint) in list(self.hints.items()):
+            try:
+                verified = self._verify_hint(hint)
+            except Exception:
+                verified = None
+            if verified:
+                backend, sid, value, fingerprint = verified
+                self._emit(backend, sid, value, fingerprint)
+                self.hints.pop(key, None)
+            elif now >= deadline:
+                self.hints.pop(key, None)
+
+    def _claude_registry_evidence(self, config, pid, native):
+        try:
+            path = Path(config) / "sessions" / (str(pid) + ".json")
+            info = path.stat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_size > 1024 * 1024):
+                return False
+            with open(path, "r", encoding="utf-8") as stream:
+                row = projected_json(stream, ClaudeSignals.SESSION_FIELDS)
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return False
+        return row.get("sessionId") == native and row.get("pid") == pid
+
+    def _verify_hint(self, hint):
+        backend = hint.get("backend")
+        native = hint.get("sessionId")
+        pid, started = hint.get("pid"), hint.get("started")
+        directory = hint.get("directory")
+        if (backend not in ("claude", "opencode", "antigravity", "codex") or
+                not isinstance(native, str) or not native or type(pid) is not int):
+            return None
+        processes = process_snapshot()
+        row = processes.get(pid)
+        if (not row or not matches_process_start(pid, started, row.get("started"))
+                or row.get("backend") != backend or row.get("server") or row.get("shared")):
+            return None
+        if backend == "claude":
+            aid = hint.get("account") or self.bridge.default_account
+            account = self.bridge.accounts.get(aid)
+            if not account or not self._claude_registry_evidence(account["configDir"], pid, native):
+                return None
+            sid = native if self.bridge.legacy_projects else aid + ":" + native
+            value = {"id": sid, "nativeId": native, "backend": "claude", "account": aid,
+                     "accountLabel": account["label"],
+                     "directory": directory if isinstance(directory, str) and os.path.isabs(directory) else "",
+                     "title": "Claude Code", "createdAt": now(), "updatedAt": now(),
+                     "status": "active", "state": "running", "origin": "terminal",
+                     "liveOnTerminal": True}
+            return ("claude", sid, value, None)
+        if backend == "opencode":
+            if not re.fullmatch(r"ses_[\w-]+", native):
+                return
+            owner = row.get("nativeId")
+            if owner and owner != native:
+                return None
+            value = {"id": native, "backend": "opencode", "title": "OpenCode",
+                     "directory": directory if isinstance(directory, str) and os.path.isabs(directory) else "",
+                     "createdAt": now(), "updatedAt": now(), "status": "active", "state": "running",
+                     "origin": "terminal", "liveOnTerminal": True,
+                     "time": {"created": int(time.time() * 1000), "updated": int(time.time() * 1000)}}
+            return ("opencode", native, value, None)
+        if backend == "antigravity":
+            if not re.fullmatch(UUID_PATTERN, native):
+                return None
+            owner = row.get("nativeId")
+            if owner and owner != native:
+                return None
+            sid = "agy:" + native
+            try:
+                with self.bridge.lock:
+                    self.bridge.check_open()
+                    value = self.bridge.agy.sessions(discover=False).get(sid)
+            except Exception:
+                value = None
+            if not isinstance(value, dict):
+                value = {"id": sid, "backend": "antigravity", "title": "Antigravity",
+                         "directory": directory if isinstance(directory, str) and os.path.isabs(directory) else "",
+                         "createdAt": now(), "updatedAt": now(), "status": "active",
+                         "state": "running", "origin": "terminal", "liveOnTerminal": True}
+            return ("antigravity", sid, value, None)
+        return None
+
+
+class NotifyServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path, bridge):
+        self.bridge = bridge
+        super().__init__(path, NotifyHandler)
+
+
+class NotifyHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            self.connection.settimeout(2)
+            if peer_uid(self.connection) != os.getuid():
+                return
+            request = json.loads(self.rfile.readline(MAX_RECORD + 1))
+            if isinstance(request, dict):
+                self.server.bridge.live_hint(request)
+        except (OSError, ValueError, KeyError, TypeError, struct.error):
+            pass
+
+
+def peer_uid(connection):
+    if sys.platform.startswith("linux"):
+        data = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.unpack("3i", data)[1]
+    data = connection.getsockopt(0, getattr(socket, "LOCAL_PEERCRED", 1), 76)
+    return struct.unpack_from("=II", data)[1]
+
+
 class Bridge:
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -5953,6 +6449,18 @@ class Bridge:
         os.chmod(self.socket_path, 0o600)
         self.mcp_thread = threading.Thread(target=self.mcp.serve_forever, daemon=True)
         self.mcp_thread.start()
+        self.live_watcher = LiveSessionWatcher(self)
+        self.live_watcher.start()
+        self.notify_socket_path = str(self.state / "notify.sock")
+        self.notifier = None
+        try:
+            self.notifier = NotifyServer(self.notify_socket_path, self)
+        except OSError:
+            self.notifier = None
+        else:
+            os.chmod(self.notify_socket_path, 0o600)
+            self.notify_thread = threading.Thread(target=self.notifier.serve_forever, daemon=True)
+            self.notify_thread.start()
         self.reaper = threading.Thread(target=self._reap, daemon=True)
         self.reaper.start()
         self.scanner = threading.Thread(target=self._scan_tick, daemon=True)
@@ -7850,6 +8358,21 @@ class Bridge:
                 "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
                 if session.get("liveKind") == "headless" else "Tiếp quản phiên đang mở ở terminal?"))
 
+    def live_hint(self, request):
+        if request.get("op") != "opened":
+            return {"ok": False}
+        backend = request.get("backend")
+        session_id = request.get("sessionId")
+        pid, started = request.get("pid"), request.get("started")
+        if (backend not in ("claude", "opencode", "antigravity", "codex")
+                or not isinstance(session_id, str) or not session_id
+                or type(pid) is not int or pid <= 0):
+            return {"ok": False}
+        self.live_watcher.add_hint({
+            "backend": backend, "sessionId": session_id, "pid": pid, "started": started,
+            "directory": request.get("directory"), "account": request.get("account")})
+        return {"ok": True}
+
     def update_claude_signals(self, account=None):
         excluded = {runtime.process.pid for runtime in self.runtimes.values() if runtime.process is not None}
         for aid, signals in self.claude_signals.items():
@@ -9721,6 +10244,15 @@ class Bridge:
         self.mcp.shutdown()
         self.mcp.server_close()
         self.mcp_thread.join(timeout=3)
+        if self.notifier is not None:
+            self.notifier.shutdown()
+            self.notifier.server_close()
+            getattr(self, "notify_thread", None) and self.notify_thread.join(timeout=3)
+            try:
+                os.unlink(self.notify_socket_path)
+            except OSError:
+                pass
+        self.live_watcher.close()
         self.reaper.join(timeout=3)
         self.scanner.join(timeout=3)
         self.resume_timer.join(timeout=3)

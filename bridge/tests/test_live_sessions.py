@@ -1,0 +1,130 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import queue
+import tempfile
+import time
+import unittest
+import uuid
+
+import isolate_env  # noqa: F401
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("rc_bridge", str(ROOT / "bridge/rc_bridge.py"))
+rc = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(rc)
+
+
+def wait_for(predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError("timed out")
+
+
+def events(channel, timeout=4):
+    found = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            found.append(channel.get(timeout=0.1))
+        except queue.Empty:
+            continue
+    return found
+
+
+class LiveSessionsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="live-")
+        self.work = Path(self.temp.name)
+        self.home = self.work / "home"
+        self.projects = self.work / "projects"
+        self.projects.mkdir(parents=True)
+        (self.home / ".local/share/opencode/storage/session/p").mkdir(parents=True)
+        self.bridge = rc.Bridge("pw", state=self.work / "state", projects=self.projects,
+                                binary=False, agy_binary=False, home=self.home,
+                                heartbeat_seconds=0.05)
+        self.channel = self.bridge.bus.subscribe()
+        wait_for(lambda: self.bridge.live_watcher.state)
+
+    def tearDown(self):
+        self.bridge.bus.unsubscribe(self.channel)
+        self.bridge.close()
+        self.temp.cleanup()
+
+    def claude_event(self, name, uuid_value, directory):
+        path = self.projects / name / (uuid_value + ".jsonl")
+        path.parent.mkdir(exist_ok=True)
+        row = {"type": "user", "uuid": str(uuid.uuid4()), "cwd": directory,
+               "timestamp": "2026-12-05T10:01:42.717386Z",
+               "message": {"role": "user", "content": "hello"}}
+        path.write_text(json.dumps(row) + "\n")
+        return path
+
+    def test_claude_new_file_created_then_updated_without_repeats(self):
+        sid = str(uuid.uuid4())
+        path = self.claude_event("p-project", sid, str(self.work))
+        created = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                    if e["type"] == "session.created" and e["sessionId"] == sid])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["backend"], "claude")
+        idle = events(self.channel, 2.0)
+        self.assertFalse([e for e in idle if e["type"] == "session.created" and e["sessionId"] == sid])
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "hi"}]}}) + "\n")
+        updated = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                    if e["type"] == "session.updated" and e["sessionId"] == sid])
+        self.assertEqual(len(updated), 1)
+
+    def test_claude_registry_emits_created_for_live_pid(self):
+        sessions = self.work / "sessions"
+        sessions.mkdir()
+        sid = str(uuid.uuid4())
+        (sessions / (str(os.getpid()) + ".json")).write_text(json.dumps({
+            "pid": os.getpid(), "sessionId": sid, "status": "idle",
+            "cwd": str(self.work), "procStart": rc.process_started(os.getpid())}))
+        created = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                    if e["type"] == "session.created" and e["sessionId"] == sid])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["backend"], "claude")
+
+    def test_opencode_new_file_emits_created_once(self):
+        root = self.home / ".local/share/opencode/storage/session/p"
+        sid = "ses_" + uuid.uuid4().hex[:12]
+        path = root / (sid + ".json")
+        path.write_text(json.dumps({"id": sid, "directory": str(self.work), "title": "O",
+                                    "time": {"created": int(time.time() * 1000),
+                                             "updated": int(time.time() * 1000)}}))
+        created = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                    if e["type"] == "session.created" and e["sessionId"] == sid])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["backend"], "opencode")
+        self.assertFalse([e for e in events(self.channel, 2.0)
+                          if e["type"] == "session.created" and e["sessionId"] == sid])
+
+    def test_unverified_wrapper_hint_is_not_emitted(self):
+        self.bridge.live_hint({"op": "opened", "backend": "opencode", "sessionId": "ses_fake",
+                               "pid": os.getpid(), "started": rc.process_started(os.getpid()),
+                               "directory": str(self.work)})
+        self.assertFalse([e for e in events(self.channel, 2.5) if e["sessionId"] == "ses_fake"])
+
+    def test_server_process_hint_is_rejected(self):
+        started = rc.process_started(os.getpid())
+        original = rc.process_snapshot
+        rc.process_snapshot = lambda: rc.ProcessSnapshot({
+            os.getpid(): {"ppid": 1, "started": started, "backend": "codex", "server": True}})
+        try:
+            self.bridge.live_hint({"op": "opened", "backend": "codex", "sessionId": str(uuid.uuid4()),
+                                   "pid": os.getpid(), "started": started, "directory": str(self.work)})
+            self.assertEqual(events(self.channel, 2.5), [])
+        finally:
+            rc.process_snapshot = original
+
+
+if __name__ == "__main__":
+    unittest.main()
