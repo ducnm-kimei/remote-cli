@@ -880,4 +880,190 @@ void main() {
     expect(link.anchors['goal'], 'keep the original goal');
     expect(link.visited, ['claude:claude1', 'opencode:']);
   });
+
+  Future<LaneLink> transferWithForce({
+    required Future<bool> Function() confirmForceClose,
+    required Future<String?> Function() forceArchiveSource,
+    Future<bool> Function(String warning)? confirmContinueAfterWarning,
+  }) => service.transfer(
+    client: accountHandoffClient(wire, native),
+    bridge: wire,
+    serverId: 'server',
+    lane: const OpencodeSession(
+      id: 'claude:source',
+      backend: AgentBackendId.claude,
+      directory: '/project',
+    ),
+    target: const HandoffTarget(
+      backend: AgentBackendId.claude,
+      account: 'claude2',
+      label: 'claude2',
+    ),
+    reason: 'manual',
+    saveLink: save,
+    confirmForceClose: confirmForceClose,
+    forceArchiveSource: forceArchiveSource,
+    confirmContinueAfterWarning: confirmContinueAfterWarning,
+  );
+
+  test('terminal-held idle source is force-closed before the destination is created', () async {
+    wire.rows['source']!.addAll({
+      'liveKind': 'terminal',
+      'liveOnTerminal': true,
+    });
+    var confirmations = 0;
+    var forced = 0;
+    final link = await transferWithForce(
+      confirmForceClose: () async {
+        confirmations++;
+        return true;
+      },
+      forceArchiveSource: () async {
+        forced++;
+        wire.calls.add('force-archive');
+        wire.rows['source']!
+          ..remove('liveKind')
+          ..remove('liveOnTerminal')
+          ..['archived'] = true
+          ..['archivedAt'] = DateTime.now().toUtc().toIso8601String();
+        return null;
+      },
+    );
+    expect(confirmations, 1);
+    expect(forced, 1);
+    expect(
+      wire.calls.indexOf('force-archive'),
+      lessThan(wire.calls.indexOf('POST /sessions')),
+    );
+    expect(link.accepted, isTrue);
+    expect(link.sourceArchive, SourceArchiveStatus.completed);
+    expect(wire.creates, 1);
+    expect(wire.promptPosts, 1);
+  });
+
+  test(
+    'a packet build failure stops before force-closing the source',
+    () async {
+      wire.rows['source']!['liveKind'] = 'terminal';
+      wire.failedPaths.add('/sessions/source/handoff-packet');
+      var confirmations = 0;
+      var forced = 0;
+      await expectLater(
+        transferWithForce(
+          confirmForceClose: () async {
+            confirmations++;
+            return true;
+          },
+          forceArchiveSource: () async {
+            forced++;
+            return null;
+          },
+        ),
+        throwsA(isA<RcBridgeException>()),
+      );
+      expect(confirmations, 0);
+      expect(forced, 0);
+      expect(wire.creates, 0);
+    },
+  );
+
+  for (final held in [
+    {'state': 'running'},
+    {'status': 'active'},
+    {'state': 'waiting', 'waitingFor': 'permission'},
+    {'state': 'waiting', 'waitingFor': 'question'},
+  ]) {
+    test(
+      'running or waiting source $held is refused without force-closing',
+      () async {
+        wire.rows['source']!.addAll(held);
+        var confirmations = 0;
+        var forced = 0;
+        await expectLater(
+          transferWithForce(
+            confirmForceClose: () async {
+              confirmations++;
+              return true;
+            },
+            forceArchiveSource: () async {
+              forced++;
+              return null;
+            },
+          ),
+          throwsStateError,
+        );
+        expect(confirmations, 0);
+        expect(forced, 0);
+        expect(wire.creates, 0);
+      },
+    );
+  }
+
+  test(
+    'missing forceArchive capability explains the terminal-without-rcc cause',
+    () async {
+      wire.forceArchiveCapability = false;
+      wire.rows['source']!['liveKind'] = 'terminal';
+      var forced = 0;
+      await expectLater(
+        transferWithForce(
+          confirmForceClose: () async => true,
+          forceArchiveSource: () async {
+            forced++;
+            return null;
+          },
+        ),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('rcc'), contains('bridge')),
+          ),
+        ),
+      );
+      expect(forced, 0);
+      expect(wire.creates, 0);
+    },
+  );
+
+  test(
+    'process_not_identified asks again and defaults to not continuing',
+    () async {
+      wire.rows['source']!['liveKind'] = 'terminal';
+      await expectLater(
+        transferWithForce(
+          confirmForceClose: () async => true,
+          forceArchiveSource: () async => 'process_not_identified',
+        ),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('tiến trình có thể còn chạy'),
+          ),
+        ),
+      );
+      expect(wire.creates, 0);
+    },
+  );
+
+  test(
+    'process_not_identified continues only when the user confirms',
+    () async {
+      wire.rows['source']!['liveKind'] = 'terminal';
+      String? warning;
+      final link = await transferWithForce(
+        confirmForceClose: () async => true,
+        forceArchiveSource: () async => 'process_not_identified',
+        confirmContinueAfterWarning: (value) async {
+          warning = value;
+          return true;
+        },
+      );
+      expect(warning, 'process_not_identified');
+      expect(link.accepted, isTrue);
+      expect(wire.creates, 1);
+      expect(wire.promptPosts, 1);
+    },
+  );
 }

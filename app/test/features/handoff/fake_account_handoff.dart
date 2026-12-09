@@ -40,6 +40,7 @@ class AccountHandoffWire extends RcBridgeClient {
       },
   ];
   bool failArchive = false, failCreate = false, failPrompt = false;
+  bool forceArchiveCapability = true;
   RcBridgeException? archiveError;
   bool acceptLostPrompt = false, loseCreateResponse = false;
   bool nativeLoggedIn = true, antigravityLoggedIn = true;
@@ -126,6 +127,7 @@ class AccountHandoffWire extends RcBridgeClient {
                 'models': backend == 'claude',
                 'permissions': true,
                 'archive': true,
+                'forceArchive': forceArchiveCapability,
               },
             },
         ],
@@ -441,6 +443,7 @@ MultiAgentClient accountHandoffClient(
             'interrupt': true,
             'permissions': true,
             'archive': true,
+            'forceArchive': wire.forceArchiveCapability,
             'models': backend == AgentBackendId.claude,
           },
         }),

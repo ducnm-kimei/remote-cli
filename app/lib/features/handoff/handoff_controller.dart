@@ -18,6 +18,7 @@ import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/onboarding_models.dart';
 import '../lanes/lanes_controller.dart';
+import '../lanes/session_cleanup.dart';
 import '../lanes/session_tree_guard.dart';
 import '../servers/provider_repository.dart';
 import 'handoff_policy.dart';
