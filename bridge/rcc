@@ -283,6 +283,54 @@ def claude_state_for_session(config, session):
         return "unknown"
 
 
+def resolve_short_session(backend, config, short):
+    """Map the CLI's short attach id back to the full session UUID for linking."""
+    if not isinstance(short, str) or re.fullmatch(
+            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", short):
+        return short
+    found = set()
+    try:
+        result = subprocess.run([backend, "agents", "--json"], env=dict(os.environ),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=3)
+        if result.returncode == 0:
+            value = json.loads(result.stdout[:1024 * 1024])
+            rows = value.get("agents") if isinstance(value, dict) else value
+            if isinstance(rows, dict):
+                rows = list(rows.values())
+            for row in rows if isinstance(rows, list) else []:
+                if not isinstance(row, dict):
+                    continue
+                sid = row.get("sessionId") or row.get("session_id")
+                if not isinstance(sid, str) or not re.fullmatch(
+                        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid):
+                    continue
+                key = row.get("id")
+                if key == short or sid.startswith(short):
+                    found.add(sid)
+    except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+        pass
+    if len(found) == 1:
+        return found.pop()
+    found = set()
+    try:
+        directory = os.path.join(config, "sessions")
+        for name in os.listdir(directory):
+            if not re.fullmatch(r"\d+\.json", name):
+                continue
+            try:
+                with open(os.path.join(directory, name), "rb") as stream:
+                    value = json.loads(stream.read(65536))
+            except (OSError, ValueError):
+                continue
+            sid = value.get("sessionId") if isinstance(value, dict) else None
+            if isinstance(sid, str) and sid.startswith(short):
+                found.add(sid)
+    except OSError:
+        pass
+    return found.pop() if len(found) == 1 else short
+
+
 def process_started(pid):
     """The child's lstart, so a reused pid is never mistaken for this session."""
     try:
@@ -869,9 +917,10 @@ def main(argv):
         if attach:
             if attach_id is None:
                 os.execvp(backend, [backend] + arguments)
+            native = resolve_short_session(backend, rcc_paths()[1], attach_id)
             if not os.isatty(0) or not os.isatty(1):
-                return run_detached(backend, arguments, session=attach_id)
-            return run_wrapped(backend, arguments, session=attach_id)
+                return run_detached(backend, arguments, session=native)
+            return run_wrapped(backend, arguments, session=native)
         if (not os.isatty(0) or not os.isatty(1) or
                 any(value in NON_INTERACTIVE[backend] for value in arguments[:1]) or
                 any(value in ("-p", "--print") for value in arguments)):
