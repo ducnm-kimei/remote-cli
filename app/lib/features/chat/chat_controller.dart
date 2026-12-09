@@ -1319,10 +1319,7 @@ class ChatController extends Notifier<ChatState> {
     final data = ref.read(handoffRepositoryProvider).asData?.value;
     if (state.busy ||
         state.requests.isNotEmpty ||
-        state.compacting ||
-        state.liveOnTerminal ||
-        state.liveKind != null ||
-        state.resumeBlocked ||
+        !state.canReply ||
         _sends.isNotEmpty ||
         handoff?.transferring == true ||
         data?.outgoing(key.serverId, key.sessionId, includePending: true) !=
@@ -1356,7 +1353,7 @@ class ChatController extends Notifier<ChatState> {
     if (_current(generation)) {
       await ref
           .read(handoffControllerProvider(key.serverId).notifier)
-          .inspect(key.sessionId, selectedModel: model);
+          .compacted(key.sessionId, selectedModel: model);
     }
   }
 

@@ -120,6 +120,23 @@ void main() {
     expect(client.compactions, 0);
   });
 
+  test('compaction stays in the current session when idle despite recovery or terminal state', () async {
+    await start();
+    lanes.emitEvent(
+      chatEvent('session.updated', {
+        'info': {'needsRecovery': true, 'liveOnTerminal': true},
+      }),
+    );
+    await flush();
+    expect(state().resumeBlocked, isTrue);
+    expect(state().liveOnTerminal, isTrue);
+    await controller().compact();
+    expect(client.compactions, 1);
+    expect(client.prompts, isEmpty);
+    expect(lanes.creations, isEmpty);
+    expect(state().compacting, isFalse);
+  });
+
   test('loads directory-scoped history, pending requests and config; reconnect refreshes', () async {
     client.history = [textMessage('msg_a', 'old')];
     client.permissionList = [

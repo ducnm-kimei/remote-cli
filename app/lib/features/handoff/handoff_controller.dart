@@ -57,6 +57,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
   final String serverId;
   Ref get handoffRef => ref;
   final _errors = <String, String>{};
+  final _ignoreHistoryErrors = <String>{};
   final _checking = <String, Future<HandoffDecision>>{};
   final _transfers = <String, Future<LaneLink?>>{};
   Timer? _recoveryTimer;
@@ -120,7 +121,10 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
         : event.type == 'message.updated'
         ? MessageInfo.fromJson(jsonObject(event.properties['info'])).error
         : null;
-    if (HandoffPolicy.isLimitError(error)) _errors[id] = error!;
+    if (HandoffPolicy.isLimitError(error)) {
+      _errors[id] = error!;
+      _ignoreHistoryErrors.remove(id);
+    }
     if (error != null ||
         event.type == 'session.idle' ||
         (event.type == 'session.status' &&
@@ -139,6 +143,14 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
             }),
       );
     }
+  }
+
+  /// A successful manual compaction resolves the previous limit error, so a
+  /// stale reactive decision must not hand the session off behind the user.
+  Future<HandoffDecision> compacted(String id, {ChatModel? selectedModel}) {
+    _errors.remove(id);
+    _ignoreHistoryErrors.add(id);
+    return inspect(id, selectedModel: selectedModel);
   }
 
   Future<HandoffDecision> inspect(String id, {ChatModel? selectedModel}) {
@@ -185,11 +197,13 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
             .model;
     final error =
         _errors[id] ??
-        history.reversed
-            .where((m) => m.info.role == 'assistant')
-            .firstOrNull
-            ?.info
-            .error;
+        (_ignoreHistoryErrors.contains(id)
+            ? null
+            : history.reversed
+                  .where((m) => m.info.role == 'assistant')
+                  .firstOrNull
+                  ?.info
+                  .error);
     final learned = HandoffPolicy.learnMaxTurns(error);
     if (learned != null &&
         model != null &&
