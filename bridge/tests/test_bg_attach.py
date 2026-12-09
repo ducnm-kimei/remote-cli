@@ -327,12 +327,16 @@ class PolicyTest(Harness):
         if policy is not None:
             bridge.attach_policy = policy
         attachments = rc.BackgroundAttachments(bridge)
-        with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
-            attachments.sync()
-            time.sleep(0.2)
-        lines = self.lines(self.attach_record)
-        attachments.close()
-        return lines
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                attachments.sync()
+                # sync() spawns synchronously; children is the authoritative
+                # state, so a slow fake launcher cannot change the outcome.
+                if attachments.children.get(("acct", UUID)) is not None:
+                    self.wait_for(lambda: self.lines(self.attach_record))
+            return self.lines(self.attach_record)
+        finally:
+            attachments.close()
 
     def test_leader_directory_attaches(self):
         self.assertEqual(self.sync_with("wcrm-cook2-S25"), ["claude attach " + SHORT])
@@ -387,43 +391,51 @@ class ManualAttachTest(Harness):
 
     def test_attach_spawns_once_even_for_a_task(self):
         attachments = self.manual()
-        with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
-            first = attachments.attach(self.session())
-            self.wait_for(lambda: self.lines(self.attach_record))
-            second = attachments.attach(self.session())
-        self.assertEqual(first["status"], "started")
-        self.assertEqual(second["status"], "already")
-        self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
-        attachments.close()
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                first = attachments.attach(self.session())
+                self.wait_for(lambda: self.lines(self.attach_record))
+                second = attachments.attach(self.session())
+            self.assertEqual(first["status"], "started")
+            self.assertEqual(second["status"], "already")
+            self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
+        finally:
+            attachments.close()
 
     def test_attach_rejects_a_dead_session(self):
         self.registry(UUID, pid=999999, started=1)
         bridge = self.bridge()
         bridge.attach_policy = rc.AttachPolicy(policy="none")
         attachments = rc.BackgroundAttachments(bridge)
-        with self.assertRaises(rc.ApiError):
-            attachments.attach(self.session())
-        self.assertEqual(self.lines(self.attach_record), [])
-        attachments.close()
+        try:
+            with self.assertRaises(rc.ApiError):
+                attachments.attach(self.session())
+            self.assertEqual(self.lines(self.attach_record), [])
+        finally:
+            attachments.close()
 
     def test_detach_stops_bridge_attach_and_does_not_rebuild(self):
         attachments = self.manual()
-        with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
-            attachments.attach(self.session())
-            self.wait_for(lambda: self.lines(self.attach_record))
-            result = attachments.detach(self.session())
-            self.assertTrue(result["detached"])
-            time.sleep(0.1)
-            attachments.sync()
-            time.sleep(0.2)
-        self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
-        attachments.close()
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                attachments.attach(self.session())
+                self.wait_for(lambda: self.lines(self.attach_record))
+                result = attachments.detach(self.session())
+                self.assertTrue(result["detached"])
+                attachments.sync()
+                # sync() would attach synchronously; no child means no rebuild.
+                self.assertNotIn(("acct", UUID), attachments.children)
+            self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
+        finally:
+            attachments.close()
 
     def test_detach_without_a_bridge_attach_is_reported(self):
         attachments = self.manual()
-        result = attachments.detach(self.session())
-        self.assertFalse(result["detached"])
-        attachments.close()
+        try:
+            result = attachments.detach(self.session())
+            self.assertFalse(result["detached"])
+        finally:
+            attachments.close()
 
 
 class WatcherAttachTest(Harness):
