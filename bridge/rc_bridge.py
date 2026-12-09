@@ -2376,6 +2376,12 @@ def session_origin(entrypoint):
 
 UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 
+SUPERSEDE_IDLE_SECONDS = 30
+SUPERSEDE_START_WINDOW = 120
+SUPERSEDE_VIEW_SECONDS = 60
+SUPERSEDE_BATCH = 25
+SUPERSEDE_TICK_SECONDS = 10
+
 
 def process_identity(command):
     """Project argv immediately to identifiers. Never retain prompt/other arguments."""
@@ -6161,6 +6167,7 @@ class LiveSessionWatcher:
         self.known = {}
         self.probed_at = {}
         self.hints = {}
+        self.supersede_at = time.monotonic()
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self._run, daemon=True, name="live-watch")
         self._seed()
@@ -6280,6 +6287,17 @@ class LiveSessionWatcher:
                     entry["files"][name] = (info.st_mtime_ns, info.st_size)
                     self._handle(spec, Path(name), info)
         self._process_hints()
+        self._supersede()
+
+    def _supersede(self):
+        moment = time.monotonic()
+        if moment - self.supersede_at < SUPERSEDE_TICK_SECONDS:
+            return
+        self.supersede_at = moment
+        try:
+            self.bridge.supersede_sessions()
+        except Exception:
+            pass
 
     def _visit(self, spec, path, depth, baseline, changes):
         entry = self.state.setdefault(spec["kind"], {"dirs": {}, "files": {}, "primed": False})
@@ -8184,7 +8202,8 @@ class Bridge:
             return 0
         held = dict.fromkeys(("recent", "viewed", "restore_hold", "running", "relation", "held",
                               "process_probe", "error", "child_running", "child_unknown",
-                              "child_unarchived", "quiet_window", "project_unreadable", "live_process"), 0)
+                              "child_unarchived", "quiet_window", "project_unreadable", "live_process",
+                              "superseded"), 0)
         cutoff = time.time() - self.auto_archive_minutes * 60
         rcc_sessions = self.live_rcc_sessions()
         candidates = []
@@ -8303,6 +8322,183 @@ class Bridge:
                 continue  # One damaged/disappearing session must not stop the batch.
         self.log.info("sessions.auto_archive count=%d dry_run=%s archived=%d %s", changed, self.auto_archive_dry_run,
                       archived, " ".join("%s=%d" % item for item in held.items()))
+        return changed
+
+    @staticmethod
+    def _supersede_replaced(sid, activity, started, group):
+        if not activity:
+            return False
+        for other_started, other in group or ():
+            if other != sid and other_started and other_started > started and (
+                    other_started > activity or activity - other_started <= SUPERSEDE_START_WINDOW):
+                return True
+        return False
+
+    def _supersede_current(self, session):
+        current = dict(session)
+        files = self.file_accounts.get(current.get("account", self.default_account))
+        if files is None:
+            return current
+        native = current.get("nativeId") or current["id"].split(":")[-1]
+        path = files.paths.get(native)
+        directory = current.get("directory")
+        if path is None and isinstance(directory, str) and directory:
+            path = files.projects / re.sub(r"[^a-zA-Z0-9]", "-", directory) / (native + ".jsonl")
+        if path is None:
+            return current
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return current
+        if not stat.S_ISREG(info.st_mode):
+            return current
+        current["updatedAt"] = latest_timestamp(current.get("updatedAt"), timestamp(info.st_mtime))
+        cached = files.cache.get(str(path))
+        if cached and cached[0] == (info.st_mtime_ns, info.st_size):
+            fresh = cached[1]
+            for key in ("state", "status", "turnEnded", "unfinishedTodos", "waitingFor", "lastUserAt",
+                        "createdAt", "createdAtTrusted", "directory", "nativeId"):
+                if key in fresh:
+                    current[key] = fresh[key]
+            current["updatedAt"] = latest_timestamp(current.get("updatedAt"), fresh.get("updatedAt"))
+        return current
+
+    def _supersede_local_busy(self, sid, session):
+        runtime = self.runtimes.get(sid)
+        if runtime and (runtime.status == "busy" or runtime.stopping or
+                        getattr(runtime, "process", None) is not None and runtime.process.poll() is None or
+                        getattr(runtime, "turn_done", None) is not None and not runtime.turn_done.is_set()):
+            return True
+        return (session.get("state") in ("running", "waiting") or
+                session.get("status") in ("busy", "active") or
+                session.get("turnEnded") is False or
+                bool(session.get("unfinishedTodos")) or bool(session.get("waitingFor")) or
+                sid in self.process_live or
+                any(value.get("request", {}).get("sessionId") == sid for value in self.pending.values()))
+
+    def _rcc_live(self, session, rcc_sessions):
+        if not rcc_sessions:
+            return False
+        try:
+            account = self.account_for(session)
+            config = os.path.realpath(self.accounts[account]["configDir"])
+        except (ApiError, OSError, KeyError):
+            return False
+        native = session.get("nativeId") or session["id"].split(":")[-1]
+        return (config, native) in rcc_sessions
+
+    def _supersede_has_children(self, session):
+        try:
+            key = self.relation_key("claude", session["id"])
+            if self.session_links.held(key):
+                return True
+            return bool(self.relation_check_result(session).get("blocked"))
+        except Exception:
+            return True
+
+    def supersede_sessions(self):
+        """Archive Claude sessions whose process ended and a newer sibling replaced them."""
+        if not self.auto_archive_minutes:
+            return 0
+        if not self.signals_at or time.monotonic() - self.signals_at > 15:
+            return 0
+        if not getattr(self.processes, "available", True):
+            return 0
+        with self.lock:
+            self.check_open()
+            stored = {}
+            for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
+                try:
+                    value = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(value, dict) and value.get("backend", "claude") == "claude":
+                    stored[sid] = value
+            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt",
+                                       "archiveActivity", "archiveReason", "forceClosedAt"), row[1:]))
+                     for row in self.db.execute(
+                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,"
+                         "archive_activity,archive_reason,force_closed_at FROM session_flags")}
+            queued = {row[0] for row in self.db.execute(
+                "SELECT DISTINCT session FROM terminal_queue WHERE state IN ('queued','sending')")}
+            live = {sid: self.registry_live_process(value) for sid, value in stored.items()}
+            accounts = dict(self.accounts)
+        if not stored:
+            return 0
+        rcc = self.live_rcc_sessions()
+        wall = time.time()
+        groups = {}
+        for sid, value in stored.items():
+            directory = value.get("directory")
+            if not isinstance(directory, str) or not os.path.isabs(directory):
+                continue
+            key = (value.get("account", self.default_account), os.path.normpath(directory))
+            groups.setdefault(key, []).append((timestamp_seconds(value.get("createdAt")), sid))
+        hold = self.auto_archive_minutes * 60
+        changed = archived = examined = 0
+        for sid, value in stored.items():
+            if self.closed.is_set() or examined >= SUPERSEDE_BATCH:
+                break
+            flag = flags.get(sid, {})
+            if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
+                continue
+            account = value.get("account", self.default_account)
+            if accounts.get(account, {}).get("hidden"):
+                continue
+            activity = self.activity_time(value, flag)
+            if not activity or wall - activity <= SUPERSEDE_IDLE_SECONDS:
+                continue
+            if (flag.get("viewedAt") or 0) > wall - SUPERSEDE_VIEW_SECONDS:
+                continue
+            if (flag.get("restoreHold") or 0) > wall - hold:
+                continue
+            if sid in queued or live.get(sid):
+                continue
+            directory = value.get("directory")
+            group = groups.get((account, os.path.normpath(directory))) if isinstance(directory, str) else None
+            started = timestamp_seconds(value.get("createdAt"))
+            if not self._supersede_replaced(sid, activity, started, group):
+                continue
+            examined += 1
+            current = self._supersede_current(value)
+            activity = self.activity_time(current, flag)
+            if not activity or wall - activity <= SUPERSEDE_IDLE_SECONDS:
+                continue
+            started = timestamp_seconds(current.get("createdAt"))
+            if not self._supersede_replaced(sid, activity, started, group):
+                continue
+            with self.lock:
+                self.check_open()
+                if self._supersede_local_busy(sid, current):
+                    continue
+            if self._rcc_live(current, rcc) or self._supersede_has_children(current):
+                continue
+            with self.lock:
+                self.check_open()
+                flag = self.flag(sid)
+                if (flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt") or
+                        self._supersede_local_busy(sid, current)):
+                    continue
+                moment = time.time()
+                activity = self.activity_time(current, flag)
+                if (not activity or moment - activity <= SUPERSEDE_IDLE_SECONDS or
+                        (flag.get("viewedAt") or 0) > moment - SUPERSEDE_VIEW_SECONDS or
+                        (flag.get("restoreHold") or 0) > moment - hold):
+                    continue
+                if self.db.execute("SELECT 1 FROM terminal_queue WHERE session=? AND state IN ('queued','sending')"
+                                   " LIMIT 1", (sid,)).fetchone():
+                    continue
+                if self.auto_archive_dry_run:
+                    changed += 1
+                    continue
+                self.set_archive(sid, True, activity, manual=False, reason="superseded")
+                changed += 1
+                archived += 1
+                value = self.apply_flags(dict(current), restore=False)
+                self.bus.emit("session.updated", sid, value, "claude")
+        if archived:
+            self.log.info("sessions.auto_archive count=%d dry_run=%s archived=%d superseded=%d",
+                          changed, self.auto_archive_dry_run, archived, archived)
         return changed
 
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None):
