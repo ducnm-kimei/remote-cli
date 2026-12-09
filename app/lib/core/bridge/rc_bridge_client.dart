@@ -375,13 +375,11 @@ class RcBridgeClient {
     await request('POST', '${_sessionPath(id)}/recover');
   }
 
-  Future<Map<String, dynamic>> attachSession(String id) async => bridgeObject(
-    await request('POST', '${_sessionPath(id)}/attach'),
-  );
+  Future<Map<String, dynamic>> attachSession(String id) async =>
+      bridgeObject(await request('POST', '${_sessionPath(id)}/attach'));
 
-  Future<Map<String, dynamic>> detachSession(String id) async => bridgeObject(
-    await request('DELETE', '${_sessionPath(id)}/attach'),
-  );
+  Future<Map<String, dynamic>> detachSession(String id) async =>
+      bridgeObject(await request('DELETE', '${_sessionPath(id)}/attach'));
 
   Future<void> viewSession(String id) async {
     // Older bridges do not advertise the heartbeat endpoint.

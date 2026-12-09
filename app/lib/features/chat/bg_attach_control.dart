@@ -1,8 +1,10 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
-bool shouldOfferBgAttach({required bool supported, required String? liveKind}) =>
-    supported && liveKind == 'bg';
+bool shouldOfferBgAttach({
+  required bool supported,
+  required String? liveKind,
+}) => supported && liveKind == 'bg';
 
 class BgAttachControl extends StatefulWidget {
   const BgAttachControl({super.key, required this.attach});
