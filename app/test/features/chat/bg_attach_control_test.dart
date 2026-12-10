@@ -3,11 +3,25 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/features/chat/bg_attach_control.dart';
 
 void main() {
-  test('button is offered only for bg sessions on a capable server', () {
-    expect(shouldOfferBgAttach(supported: true, liveKind: 'bg'), isTrue);
-    expect(shouldOfferBgAttach(supported: false, liveKind: 'bg'), isFalse);
-    expect(shouldOfferBgAttach(supported: true, liveKind: 'headless'), isFalse);
-    expect(shouldOfferBgAttach(supported: true, liveKind: null), isFalse);
+  test('button is offered only for bg sessions without a terminal', () {
+    bool offer({
+      bool supported = true,
+      String? liveKind = 'bg',
+      bool terminalSynced = true,
+      bool? injectable,
+    }) => shouldOfferBgAttach(
+      supported: supported,
+      liveKind: liveKind,
+      terminalSynced: terminalSynced,
+      injectable: injectable,
+    );
+
+    expect(offer(), isTrue);
+    expect(offer(injectable: true), isFalse);
+    expect(offer(terminalSynced: false), isFalse);
+    expect(offer(supported: false), isFalse);
+    expect(offer(liveKind: 'headless'), isFalse);
+    expect(offer(liveKind: null), isFalse);
   });
 
   testWidgets('confirming attaches once and updates the label', (tester) async {
