@@ -788,6 +788,19 @@ class BridgeSessionClient extends OpencodeClient
     'metadata': request.input,
   };
 
+  Future<BridgeAutomationState> automationState(String sessionId) =>
+      bridge.sessionAutomation(local(sessionId));
+
+  Future<BridgeAutomationState> setAutomation(
+    String sessionId, {
+    required bool? autoAccess,
+    required bool? autoMerge,
+  }) => bridge.setSessionAutomation(
+    local(sessionId),
+    autoAccess: autoAccess,
+    autoMerge: autoMerge,
+  );
+
   @override
   Future<List<PermissionRequest>> permissionRequests({
     required String directory,

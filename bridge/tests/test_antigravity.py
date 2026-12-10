@@ -102,7 +102,7 @@ class AntigravityTest(unittest.TestCase):
                                                "stream": True, "resume": True, "permissions": True,
                                                "history": True, "permissionMode": "interactive", "imageInput": True,
                                                "archive": True, "complete": True, "forceArchive": True,
-                                               "sessionTree": True,
+                                               "sessionTree": True, "permissionAutomation": True,
                                                "compact": False,
                                                "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json."})
         for auth, expected in (("false", False), ("unknown", None)):

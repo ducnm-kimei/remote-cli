@@ -79,6 +79,10 @@ class SessionAutomationState {
     this.foreground = true,
     this.connected = true,
     this.synchronizing = false,
+    this.bridgeManaged = false,
+    this.bridgeAutomation,
+    this.followsAccess = false,
+    this.followsMerge = false,
     this.error,
   });
   final bool loaded;
@@ -89,6 +93,9 @@ class SessionAutomationState {
   final Set<String> resolved;
   final Map<String, String> reasons;
   final bool foreground, connected, synchronizing;
+  final bool bridgeManaged;
+  final BridgeAutomationState? bridgeAutomation;
+  final bool followsAccess, followsMerge;
   final String? error;
 
   bool get enabled => policy.autoAccess || policy.autoMerge;
@@ -99,6 +106,7 @@ class SessionAutomationState {
     if (synchronizing) return 'Tạm dừng: đang đồng bộ lại sau mất kết nối';
     final count = visibleRequests.length;
     if (count > 0) return 'Bật nhưng chưa duyệt $count yêu cầu (xem lý do)';
+    if (bridgeManaged) return 'Bridge đang tự duyệt';
     return 'Đang tự duyệt';
   }
 
@@ -148,6 +156,10 @@ class SessionAutomationState {
     bool? foreground,
     bool? connected,
     bool? synchronizing,
+    bool? bridgeManaged,
+    BridgeAutomationState? bridgeAutomation,
+    bool? followsAccess,
+    bool? followsMerge,
     String? error,
     bool clearError = false,
   }) => SessionAutomationState(
@@ -161,6 +173,10 @@ class SessionAutomationState {
     foreground: foreground ?? this.foreground,
     connected: connected ?? this.connected,
     synchronizing: synchronizing ?? this.synchronizing,
+    bridgeManaged: bridgeManaged ?? this.bridgeManaged,
+    bridgeAutomation: bridgeAutomation ?? this.bridgeAutomation,
+    followsAccess: followsAccess ?? this.followsAccess,
+    followsMerge: followsMerge ?? this.followsMerge,
     error: clearError ? null : error ?? this.error,
   );
 }
@@ -237,7 +253,13 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   bool _disconnected = false;
   bool _awaitingSnapshot = false;
   bool _storageLoaded = false;
-  bool _inherited = false;
+  bool _inheritedAccess = false;
+  bool _inheritedMerge = false;
+  bool _unconfirmedAccess = false;
+  bool _unconfirmedMerge = false;
+  bool _bridgeSyncFailed = false;
+  bool _syncingBridge = false;
+  BridgeAutomationState? _bridgeAutomation;
   ProviderSubscription<SessionPermissionPolicy>? _ancestor;
   bool _badgeRefreshQueued = false;
   Object? _interrupt;
@@ -254,6 +276,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       next,
     ) {
       setConnected(next != null);
+      if (next != null) unawaited(_syncBridgeAutomation());
       scheduleMicrotask(() {
         if (ref.mounted) _process();
       });
@@ -272,6 +295,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       _ancestor?.close();
     });
     _restoring = _restore();
+    unawaited(_restoring.then((_) => _syncBridgeAutomation()));
     return const SessionAutomationState();
   }
 
@@ -279,20 +303,38 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   SessionPermissionPolicy get currentPolicy =>
       ref.mounted ? state.policy : const SessionPermissionPolicy();
 
+  // A switch only says "theo phiên cha" after an actual parent was found.
+  bool get _followsAccess => _inheritedAccess && _ancestor != null;
+  bool get _followsMerge => _inheritedMerge && _ancestor != null;
+
   Future<void> _restore() async {
     try {
       final saved = await ref
           .read(sessionPolicyStoreProvider)
           .read(sessionPolicyKey(key));
       if (!ref.mounted) return;
-      _inherited = saved.inherited;
-      final inherited = _inherited ? await _inheritPolicy() : null;
+      _inheritedAccess = saved.inheritedAccess;
+      _inheritedMerge = saved.inheritedMerge;
+      _unconfirmedAccess = saved.unconfirmedAccess;
+      _unconfirmedMerge = saved.unconfirmedMerge;
+      final inherited = _inheritedAccess || _inheritedMerge
+          ? await _inheritPolicy()
+          : null;
       if (!ref.mounted) return;
       _storageLoaded = true;
       state = state.copyWith(
         loaded: true,
-        policy: inherited ?? saved.policy,
+        policy: SessionPermissionPolicy(
+          autoAccess: _inheritedAccess
+              ? inherited?.autoAccess ?? false
+              : saved.policy.autoAccess,
+          autoMerge: _inheritedMerge
+              ? inherited?.autoMerge ?? false
+              : saved.policy.autoMerge,
+        ),
         attempts: saved.attempts,
+        followsAccess: _followsAccess,
+        followsMerge: _followsMerge,
       );
       _process();
       if (state.pending.keys.any(
@@ -346,8 +388,17 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       _ancestor = ref.container.listen(
         provider.select((value) => value.policy),
         (_, next) {
-          if (!ref.mounted || !_inherited) return;
-          state = state.copyWith(policy: next);
+          if (!ref.mounted || (!_inheritedAccess && !_inheritedMerge)) return;
+          state = state.copyWith(
+            policy: SessionPermissionPolicy(
+              autoAccess: _inheritedAccess
+                  ? next.autoAccess
+                  : state.policy.autoAccess,
+              autoMerge: _inheritedMerge
+                  ? next.autoMerge
+                  : state.policy.autoMerge,
+            ),
+          );
           _process();
         },
       );
@@ -367,27 +418,50 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     if (!_storageLoaded) return;
     if (!ref.mounted || state.saving) return;
     final before = state.policy;
-    final wasInherited = _inherited;
-    _inherited = false;
+    final wasInheritedAccess = _inheritedAccess;
+    final wasInheritedMerge = _inheritedMerge;
+    final wasUnconfirmedAccess = _unconfirmedAccess;
+    final wasUnconfirmedMerge = _unconfirmedMerge;
+    final bridgeBackend =
+        backendForSession(key.sessionId) != AgentBackendId.opencode;
+    if (autoAccess != null) {
+      _inheritedAccess = false;
+      if (bridgeBackend) _unconfirmedAccess = true;
+    }
+    if (autoMerge != null) {
+      _inheritedMerge = false;
+      if (bridgeBackend) _unconfirmedMerge = true;
+    }
     state = state.copyWith(
       saving: true,
       policy: SessionPermissionPolicy(
         autoAccess: autoAccess ?? before.autoAccess,
         autoMerge: autoMerge ?? before.autoMerge,
       ),
+      followsAccess: _followsAccess,
+      followsMerge: _followsMerge,
       clearError: true,
     );
     try {
       await _persist();
       if (!ref.mounted) return;
       state = state.copyWith(saving: false);
+      await _pushBridgeChange(
+        accessChanged: autoAccess != null,
+        mergeChanged: autoMerge != null,
+      );
       _process();
     } catch (_) {
-      _inherited = wasInherited;
+      _inheritedAccess = wasInheritedAccess;
+      _inheritedMerge = wasInheritedMerge;
+      _unconfirmedAccess = wasUnconfirmedAccess;
+      _unconfirmedMerge = wasUnconfirmedMerge;
       if (ref.mounted) {
         state = state.copyWith(
           saving: false,
           policy: before,
+          followsAccess: _followsAccess,
+          followsMerge: _followsMerge,
           error: 'Không lưu được chế độ tự duyệt. Hãy thử lại.',
         );
         _process();
@@ -400,13 +474,183 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     final record = SessionPolicyRecord(
       policy: state.policy,
       attempts: state.attempts,
-      inherited: _inherited,
+      inheritedAccess: _inheritedAccess,
+      inheritedMerge: _inheritedMerge,
+      unconfirmedAccess: _unconfirmedAccess,
+      unconfirmedMerge: _unconfirmedMerge,
     );
     final write = _writes.then(
       (_) => store.write(sessionPolicyKey(key), record),
     );
     _writes = write.catchError((Object _) {});
     return write;
+  }
+
+  bool get _bridgeSupported =>
+      _client is BridgeSessionClient &&
+      capabilitiesFor(
+        ref.read(laneClientProvider(key.serverId)),
+        key.sessionId,
+      ).permissionAutomation;
+
+  void _applyBridge(BridgeAutomationState value) {
+    _bridgeAutomation = value;
+    state = state.copyWith(
+      bridgeManaged: true,
+      bridgeAutomation: value,
+      policy: SessionPermissionPolicy(
+        autoAccess: _unconfirmedAccess
+            ? state.policy.autoAccess
+            : value.autoAccess,
+        autoMerge: _unconfirmedMerge ? state.policy.autoMerge : value.autoMerge,
+      ),
+      followsAccess: _unconfirmedAccess ? false : value.followsAccess,
+      followsMerge: _unconfirmedMerge ? false : value.followsMerge,
+    );
+  }
+
+  void _bridgeFailed(String message) {
+    _bridgeSyncFailed = true;
+    _bridgeAutomation = null;
+    state = state.copyWith(
+      bridgeManaged: false,
+      followsAccess: _followsAccess,
+      followsMerge: _followsMerge,
+      error: message,
+    );
+  }
+
+  void _maybeSyncBridge() {
+    if (_syncingBridge ||
+        !_storageLoaded ||
+        !ref.mounted ||
+        !_bridgeSupported ||
+        _bridgeSyncFailed ||
+        (!_unconfirmedAccess && !_unconfirmedMerge)) {
+      return;
+    }
+    unawaited(_syncBridgeAutomation());
+  }
+
+  Future<void> _syncBridgeAutomation() async {
+    if (_syncingBridge) return;
+    _syncingBridge = true;
+    try {
+      await _syncBridgeAutomationUnlocked();
+    } finally {
+      _syncingBridge = false;
+    }
+  }
+
+  Future<void> _syncBridgeAutomationUnlocked() async {
+    await restored;
+    if (!ref.mounted || !_storageLoaded) return;
+    if (!_bridgeSupported) {
+      if (state.bridgeManaged) state = state.copyWith(bridgeManaged: false);
+      return;
+    }
+    final client = _client;
+    if (client is! BridgeSessionClient) return;
+    try {
+      var record = await client.automationState(key.sessionId);
+      if (!ref.mounted) return;
+      // Push device choices that the bridge has not seen. An unconfirmed
+      // choice always wins; inherited switches stay unset so a later parent
+      // change can still reach this session.
+      final sendAccess = _unconfirmedAccess
+          ? state.policy.autoAccess
+          : !_inheritedAccess && !record.autoAccessExplicit
+          ? state.policy.autoAccess
+          : null;
+      final sendMerge = _unconfirmedMerge
+          ? state.policy.autoMerge
+          : !_inheritedMerge && !record.autoMergeExplicit
+          ? state.policy.autoMerge
+          : null;
+      var confirmed = false;
+      if (sendAccess != null || sendMerge != null) {
+        record = await client.setAutomation(
+          key.sessionId,
+          autoAccess: sendAccess,
+          autoMerge: sendMerge,
+        );
+        if (!ref.mounted) return;
+        if (sendAccess != null && _unconfirmedAccess) {
+          _unconfirmedAccess = false;
+          confirmed = true;
+        }
+        if (sendMerge != null && _unconfirmedMerge) {
+          _unconfirmedMerge = false;
+          confirmed = true;
+        }
+        if (confirmed) {
+          try {
+            await _persist();
+          } catch (_) {
+            // The in-memory value was acknowledged; a stale flag only causes
+            // one harmless resend after restart.
+          }
+        }
+      }
+      _bridgeSyncFailed = false;
+      _applyBridge(record);
+      _process();
+    } catch (_) {
+      if (!ref.mounted) return;
+      _bridgeFailed(
+        'Không đồng bộ được cờ tự duyệt với bridge: bridge chưa nhận cờ mới và có thể vẫn đang theo cờ cũ; cờ chỉ tự duyệt khi app đang mở.',
+      );
+      _process();
+    }
+  }
+
+  Future<void> _pushBridgeChange({
+    required bool accessChanged,
+    required bool mergeChanged,
+  }) async {
+    final client = _client;
+    if (client is! BridgeSessionClient || !_bridgeSupported) return;
+    final accessValue = accessChanged || _unconfirmedAccess
+        ? state.policy.autoAccess
+        : (_inheritedAccess && _bridgeAutomation?.autoAccessExplicit != true)
+        ? null
+        : state.policy.autoAccess;
+    final mergeValue = mergeChanged || _unconfirmedMerge
+        ? state.policy.autoMerge
+        : (_inheritedMerge && _bridgeAutomation?.autoMergeExplicit != true)
+        ? null
+        : state.policy.autoMerge;
+    try {
+      final record = await client.setAutomation(
+        key.sessionId,
+        autoAccess: accessValue,
+        autoMerge: mergeValue,
+      );
+      if (!ref.mounted) return;
+      var confirmed = false;
+      if (accessValue != null && _unconfirmedAccess) {
+        _unconfirmedAccess = false;
+        confirmed = true;
+      }
+      if (mergeValue != null && _unconfirmedMerge) {
+        _unconfirmedMerge = false;
+        confirmed = true;
+      }
+      if (confirmed) {
+        try {
+          await _persist();
+        } catch (_) {
+          // A stale flag only causes one harmless resend after restart.
+        }
+      }
+      _bridgeSyncFailed = false;
+      _applyBridge(record);
+    } catch (_) {
+      if (!ref.mounted) return;
+      _bridgeFailed(
+        'Không gửi được cờ xuống bridge: bridge chưa nhận cờ mới và có thể vẫn đang theo cờ cũ; cờ chỉ tự duyệt khi app đang mở.',
+      );
+    }
   }
 
   void observe(
@@ -621,8 +865,9 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     if (state.attempts[request.id]?.status == AutoPermissionStatus.failed) {
       return 'lần tự duyệt trước chưa thành công; cần duyệt bằng tay để tránh gửi trùng';
     }
-    final manualReason = permissionManualReason(request);
-    if (manualReason != null) return manualReason.label;
+    if (permissionNeedsManualOnly(request)) {
+      return permissionManualReason(request)!.label;
+    }
     if (!shouldAutoApprove(state.policy, request)) {
       return permissionKind(request) == AutomatedPermissionKind.merge &&
               !state.policy.autoMerge
@@ -658,10 +903,15 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
           pending.request.id: ?_blockReason(pending),
       },
     );
+    _maybeSyncBridge();
     if (!_canProcess) return;
+    // A capable bridge owns automatic approval. The in-app fallback is only
+    // for backends that do not use the bridge, older bridges, or a failed sync.
+    final bridgeOwnsAutomation = _bridgeSupported && !_bridgeSyncFailed;
     for (final pending in state.pending.values.toList()) {
       final request = pending.request;
-      if (state.reasons.containsKey(request.id) ||
+      if (bridgeOwnsAutomation ||
+          state.reasons.containsKey(request.id) ||
           _manual.contains(request.id) ||
           state.attempts.containsKey(request.id) ||
           state.resolved.contains(request.id) ||

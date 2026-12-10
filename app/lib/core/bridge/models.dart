@@ -62,6 +62,7 @@ class BridgeCapabilities extends UnmodifiableMapView<String, dynamic> {
   bool get imageInput => this['imageInput'] == true;
   bool get terminalQueue => this['terminalQueue'] == true;
   bool get bgAttach => this['bgAttach'] == true;
+  bool get permissionAutomation => this['permissionAutomation'] == true;
   String? get permissionMode => this['permissionMode'] as String?;
 }
 
@@ -380,6 +381,30 @@ class BridgeMessage {
   final String? finish;
   final Map<String, dynamic> tokens;
   final List<BridgePart> parts;
+}
+
+class BridgeAutomationState {
+  BridgeAutomationState.fromJson(Map<String, dynamic> json)
+    : autoAccess = json['autoAccess'] == true,
+      autoMerge = json['autoMerge'] == true,
+      autoAccessSource = json['autoAccessSource'] as String? ?? 'default',
+      autoMergeSource = json['autoMergeSource'] as String? ?? 'default',
+      parentSessionId = json['parentSessionId'] as String?,
+      autoAccessInheritedFrom = json['autoAccessInheritedFrom'] as String?,
+      autoMergeInheritedFrom = json['autoMergeInheritedFrom'] as String?;
+
+  final bool autoAccess;
+  final bool autoMerge;
+  final String autoAccessSource;
+  final String autoMergeSource;
+  final String? parentSessionId;
+  final String? autoAccessInheritedFrom;
+  final String? autoMergeInheritedFrom;
+
+  bool get autoAccessExplicit => autoAccessSource == 'session';
+  bool get autoMergeExplicit => autoMergeSource == 'session';
+  bool get followsAccess => autoAccessSource == 'parent';
+  bool get followsMerge => autoMergeSource == 'parent';
 }
 
 class BridgePermission {

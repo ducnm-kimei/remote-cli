@@ -333,6 +333,722 @@ def ref_json(key):
     return {"backend": backend, "id": sid}
 
 
+# Shared merge analysis with app/lib/features/chat/permission_automation_policy.dart.
+# It is a bounded reader, never a shell interpreter: it only needs to tell an
+# executable merge from text that merely mentions "merge".
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_SHELL_WRAPPERS = {"env", "sudo", "command", "exec", "builtin", "!", "time", "nohup",
+                    "timeout", "nice", "stdbuf", "setsid", "xargs"}
+_SHELL_LOGIN = {"login", "signin", "passwd", "getpass"}
+_SHELL_LOGIN_TOOLS = {"gh", "glab", "claude", "opencode", "antigravity", "gcloud", "az", "aws"}
+_SHELL_DECLARATIONS = {"local", "export", "readonly", "declare", "typeset", "[", "[[", "test"}
+
+
+class ShellAnalysis:
+    __slots__ = ("merge_label", "reason", "only_merge")
+
+    def __init__(self, merge_label=None, reason=None, only_merge=False):
+        self.merge_label, self.reason, self.only_merge = merge_label, reason, only_merge
+
+
+_SHELL_UNSAFE = ShellAnalysis(reason="unsafe")
+
+
+class _ShellWord:
+    __slots__ = ("text", "dynamic")
+
+    def __init__(self, text, dynamic):
+        self.text, self.dynamic = text, dynamic
+
+
+def _combine_analysis(results):
+    label = next((item.merge_label for item in results if item.merge_label), None)
+    reason = next((item.reason for item in results if item.reason), None)
+    only_merge = bool(results) and all(item.only_merge for item in results)
+    return ShellAnalysis(label, reason, only_merge)
+
+
+def _ship_script(word):
+    return word == "scripts/ship.sh" or word.endswith("/scripts/ship.sh")
+
+
+def _command_start(words):
+    index = 0
+    while index < len(words):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[index]):
+            index += 1
+            continue
+        wrapper = words[index].split("/")[-1]
+        if wrapper not in _SHELL_WRAPPERS:
+            break
+        index += 1
+        while index < len(words) and words[index].startswith("-"):
+            option = words[index]
+            index += 1
+            if wrapper == "env" and (option.startswith("-S") or option.startswith("--split-string")):
+                return -1
+            if wrapper == "command" and option in ("-v", "-V"):
+                return len(words)
+            if option == "--":
+                break
+            if ((wrapper == "sudo" and option in ("-u", "-g", "-h", "-p", "-C", "-T", "-D", "-R", "-a",
+                                                  "--user", "--group", "--unset", "--chdir")) or
+                    (wrapper == "env" and option in ("-u", "--unset", "-C", "--chdir")) or
+                    (wrapper == "timeout" and option in ("-s", "-k", "--signal", "--kill-after")) or
+                    (wrapper == "nice" and option in ("-n", "--adjustment")) or
+                    (wrapper == "stdbuf" and option in ("-i", "-o", "-e")) or
+                    (wrapper == "xargs" and option in (
+                        "-a", "-d", "-E", "-e", "-I", "-L", "-n", "-P", "-s",
+                        "--arg-file", "--delimiter", "--max-lines", "--max-args",
+                        "--max-procs", "--max-chars", "--eof", "--replace"))):
+                index += 1
+        if wrapper == "timeout" and index < len(words):
+            index += 1  # timeout duration, then the wrapped command
+    return index
+
+
+def _subcommand(args, value_options):
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in value_options:
+            index += 2
+        elif not arg.startswith("-"):
+            return index
+        else:
+            index += 1
+    return None
+
+
+def _merge_words_label(words, depth=0):
+    index = _command_start(words)
+    if index < 0 or index >= len(words):
+        return None
+    executable = words[index].split("/")[-1]
+    args = words[index + 1:]
+    if executable in _SHELLS and args and _ship_script(args[0]):
+        return "scripts/ship.sh"
+    if _ship_script(words[index]):
+        return "scripts/ship.sh"
+    if executable == "git":
+        sub = _subcommand(args, {"-C", "-c", "--git-dir", "--work-tree"})
+        if (sub is not None and args[sub] == "merge" and
+                not any(item in ("--help", "-h") for item in args[:sub]) and
+                not any(item in ("--abort", "--quit", "--help", "-h") for item in args[sub + 1:])):
+            return "git merge"
+    if executable == "gh":
+        sub = _subcommand(args, {"-R", "--repo", "--hostname"})
+        if (sub is not None and args[sub] == "pr" and len(args) > sub + 1 and
+                args[sub + 1] == "merge" and
+                not any(item in ("--help", "-h") for item in args[:sub]) and
+                not any(item in ("--help", "-h") for item in args[sub + 2:])):
+            return "gh pr merge"
+    return None
+
+
+def _interactive_read(args):
+    value_options = {"-a", "-d", "-i", "-n", "-N", "-t", "-u"}
+    options = True
+    index = 0
+    while index < len(args):
+        arg = args[index].text
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("-"):
+            flags = arg[1:]
+            for offset, flag in enumerate(flags):
+                if flag in ("s", "p"):
+                    return True
+                if "-" + flag in value_options:
+                    if offset == len(flags) - 1:
+                        index += 1
+                    break
+        elif re.search(r"pass|password|token|secret|key", arg, re.I):
+            return True
+        index += 1
+    return False
+
+
+class _HereDocument:
+    __slots__ = ("command", "delimiter", "expand", "strip_tabs")
+
+    def __init__(self, command, delimiter, expand, strip_tabs):
+        self.command, self.delimiter = command, delimiter
+        self.expand, self.strip_tabs = expand, strip_tabs
+
+
+class _ShellCommand:
+    __slots__ = ("words", "children", "substitutions", "documents", "piped_from",
+                 "redirected_input", "terminal_input", "read_loop")
+
+    def __init__(self):
+        self.words, self.children, self.substitutions = [], [], []
+        self.documents = []
+        self.piped_from = None
+        self.redirected_input = False
+        self.terminal_input = False
+        self.read_loop = False
+
+    def analyze(self, depth, in_read_loop=False, streamed_input=False):
+        loop = in_read_loop or self.read_loop
+        streamed = (not self.terminal_input and
+                    (streamed_input or self.redirected_input or self.piped_from is not None))
+        results = list(self.substitutions)
+        results.extend(child.analyze(depth, in_read_loop=loop, streamed_input=streamed)
+                       for child in self.children)
+        text = [word.text for word in self.words]
+        start = _command_start(text)
+        if start < 0:
+            return _SHELL_UNSAFE
+        if start >= len(self.words):
+            for document in self.documents:
+                if document[1]:
+                    results.append(_ShellParser(document[0], depth + 1).expansions())
+            return _combine_analysis(results)
+        if self.words[start].dynamic:
+            return _SHELL_UNSAFE
+        executable = text[start].split("/")[-1].lower()
+        args = self.words[start + 1:]
+        if (executable in _SHELL_LOGIN or
+                (executable in _SHELL_LOGIN_TOOLS and
+                 any(word.text in ("login", "signin", "sign-in") for word in args)) or
+                (executable == "read" and _interactive_read(args) and not (loop and streamed))):
+            return ShellAnalysis(reason="credentials")
+        if executable in _SHELL_DECLARATIONS:
+            return _combine_analysis(results + [ShellAnalysis(only_merge=True)])
+        shell = executable in _SHELLS
+        evaluates = executable == "eval"
+        sources = executable in ("source", ".")
+        only_merge = False
+        option = -1
+        if shell:
+            for index, word in enumerate(args):
+                if re.match(r"^-[a-z]*c[a-z]*$", word.text):
+                    option = index
+                    break
+        if option >= 0:
+            if option + 1 >= len(args) or args[option + 1].dynamic:
+                return _SHELL_UNSAFE
+            nested = _analyze_shell(args[option + 1].text, depth + 1)
+            results.append(nested)
+            only_merge = nested.only_merge
+        elif evaluates and args:
+            if any(word.dynamic for word in args):
+                return _SHELL_UNSAFE
+            nested = _analyze_shell(" ".join(word.text for word in args), depth + 1)
+            results.append(nested)
+            only_merge = nested.only_merge
+        elif shell or evaluates or sources:
+            input_documents = list(self.documents)
+            if self.piped_from is not None:
+                input_documents.extend(self.piped_from.documents)
+            if input_documents:
+                nested = _combine_analysis([
+                    _SHELL_UNSAFE if (document[1] and re.search(r"\$|`", document[0]))
+                    else _analyze_shell(document[0], depth + 1)
+                    for document in input_documents])
+                results.append(nested)
+                only_merge = nested.only_merge
+            elif (sources or self.redirected_input or self.piped_from is not None or
+                  any(word.dynamic for word in args)):
+                return _SHELL_UNSAFE
+            else:
+                label = _merge_words_label(text, depth)
+                results.append(ShellAnalysis(merge_label=label))
+                only_merge = label is not None
+        else:
+            if executable in ("git", "gh"):
+                sub = _subcommand([word.text for word in args],
+                                  {"-C", "-c", "--git-dir", "--work-tree"} if executable == "git"
+                                  else {"-R", "--repo", "--hostname"})
+                if (sub is not None and
+                        (args[sub].dynamic or
+                         (executable == "gh" and args[sub].text == "pr" and len(args) > sub + 1 and
+                          args[sub + 1].dynamic))):
+                    return _SHELL_UNSAFE
+            label = _merge_words_label(text, depth)
+            results.append(ShellAnalysis(merge_label=label))
+            only_merge = label is not None or executable == "cd"
+        if not shell and not evaluates and not sources:
+            for document in self.documents:
+                if document[1]:
+                    results.append(_ShellParser(document[0], depth + 1).expansions())
+        combined = _combine_analysis(results)
+        return ShellAnalysis(combined.merge_label, combined.reason,
+                             only_merge and all(item.only_merge for item in self.substitutions))
+
+
+class _ShellParser:
+    def __init__(self, source, depth, index=0):
+        self.source, self.depth, self.index = source, depth, index
+        self._end = None
+        self._documents = []
+
+    @property
+    def ended(self):
+        return self.index >= len(self.source)
+
+    @property
+    def char(self):
+        return self.source[self.index]
+
+    def invalid(self):
+        raise ValueError("Unsupported shell syntax")
+
+    def parse(self, end=None):
+        if self.depth > 4:
+            self.invalid()
+        self._end = end
+        commands = self._list(end=end, allow_empty=True)
+        if end is not None:
+            if self.ended or self.char != end:
+                self.invalid()
+            self.index += 1
+        return _combine_analysis([command.analyze(self.depth) for command in commands])
+
+    def expansions(self):
+        if self.depth > 4:
+            return _SHELL_UNSAFE
+        results = []
+        while not self.ended:
+            if self.char == "\\":
+                self.index += 2
+            elif self.source.startswith("$(", self.index) or self.char == "`":
+                results.append(self._substitution())
+            else:
+                self.index += 1
+        return _combine_analysis(results)
+
+    def _space(self):
+        while not self.ended:
+            if self.char in " \t\r":
+                self.index += 1
+            elif self.source.startswith("\\\n", self.index):
+                self.index += 2
+            elif self.char == "#":
+                while not self.ended and self.char != "\n":
+                    self.index += 1
+            else:
+                break
+
+    def _lines(self):
+        self._space()
+        while not self.ended and self.char == "\n":
+            self.index += 1
+            self._read_documents()
+            self._space()
+
+    def _at(self, word):
+        if not self.source.startswith(word, self.index):
+            return False
+        if word in (")", ";;", ";&", ";;&"):
+            return True
+        nxt = self.index + len(word)
+        return (nxt == len(self.source) or self.source[nxt] == self._end or
+                self.source[nxt] in " \t\r\n;|&()<>")
+
+    def _expect(self, word):
+        self._space()
+        if not self._at(word):
+            self.invalid()
+        self.index += len(word)
+
+    def _list(self, stops=frozenset(), end=None, nesting=0, allow_empty=False):
+        commands = []
+        needs_command = False
+        after_command = False
+        piped_from = None
+        while True:
+            self._space()
+            if not self.ended and self.char == "\n":
+                self.index += 1
+                self._read_documents()
+                if not needs_command:
+                    after_command = False
+                continue
+            stop = next((item for item in stops if self._at(item)), None)
+            if self.ended or self.char == end or stop is not None:
+                if (needs_command or self._documents or
+                        (not commands and not allow_empty) or
+                        (after_command and stop is not None and
+                         stop not in (";;", ";&", ";;&"))):
+                    self.invalid()
+                return commands
+            if after_command:
+                if self.char not in ";|&":
+                    self.invalid()
+                separator = self.char
+                self.index += 1
+                doubled = not self.ended and self.char == separator
+                if separator == ";" and doubled:
+                    self.invalid()
+                if doubled:
+                    self.index += 1
+                needs_command = separator == "|" or (separator == "&" and doubled)
+                if separator == "|" and not doubled:
+                    piped_from = commands[-1]
+                after_command = False
+                continue
+            command = self._command(nesting)
+            command.piped_from = piped_from
+            piped_from = None
+            commands.append(command)
+            needs_command = False
+            after_command = True
+
+    def _command(self, nesting):
+        if nesting > 64:
+            self.invalid()
+        self._space()
+        if self.ended or self.char in ";|&)" or self.char == self._end:
+            self.invalid()
+        command = _ShellCommand()
+        if self._at("!"):
+            self.index += 1
+            command.children.append(self._command(nesting + 1))
+        elif self._at("if"):
+            self.index += 2
+            while True:
+                command.children.extend(self._list(stops={"then"}, nesting=nesting + 1))
+                self._expect("then")
+                command.children.extend(self._list(stops={"elif", "else", "fi"}, nesting=nesting + 1))
+                if not self._at("elif"):
+                    break
+                self.index += 4
+            if self._at("else"):
+                self.index += 4
+                command.children.extend(self._list(stops={"fi"}, nesting=nesting + 1))
+            self._expect("fi")
+        elif self._at("while") or self._at("until"):
+            command.read_loop = True
+            self.index += 5
+            command.children.extend(self._list(stops={"do"}, nesting=nesting + 1))
+            self._expect("do")
+            command.children.extend(self._list(stops={"done"}, nesting=nesting + 1))
+            self._expect("done")
+        elif self._at("for"):
+            self.index += 3
+            self._space()
+            variable = self._word(command)
+            if variable.dynamic or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", variable.text):
+                self.invalid()
+            self._space()
+            if self._at("in"):
+                self.index += 2
+                while True:
+                    self._space()
+                    if self.ended or self.char in ";\n":
+                        break
+                    if self.char in "|&()<>":
+                        self.invalid()
+                    self._word(command)
+            if self.ended or self.char not in ";\n":
+                self.invalid()
+            self.index += 1
+            self._read_documents()
+            self._lines()
+            self._expect("do")
+            command.children.extend(self._list(stops={"done"}, nesting=nesting + 1))
+            self._expect("done")
+        elif self._at("case"):
+            self.index += 4
+            self._space()
+            self._word(command)
+            self._lines()
+            self._expect("in")
+            self._lines()
+            while not self._at("esac"):
+                if self.ended:
+                    self.invalid()
+                if self.char == "(":
+                    self.index += 1
+                while True:
+                    self._space()
+                    self._word(command)
+                    self._space()
+                    if self.ended:
+                        self.invalid()
+                    if self.char != "|":
+                        break
+                    self.index += 1
+                self._expect(")")
+                command.children.extend(self._list(stops={";;", ";&", ";;&", "esac"},
+                                                   nesting=nesting + 1, allow_empty=True))
+                if self._at("esac"):
+                    break
+                separator = next((item for item in (";;&", ";;", ";&") if self._at(item)), None)
+                if separator is None:
+                    self.invalid()
+                self.index += len(separator)
+                self._lines()
+            self._expect("esac")
+        elif self._at("{") or self.char == "(":
+            brace = self.char == "{"
+            self.index += 1
+            command.children.extend(self._list(stops={"}"} if brace else frozenset(),
+                                               end=None if brace else ")", nesting=nesting + 1))
+            self._expect("}" if brace else ")")
+        elif (self._at("function") or
+              re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)", self.source[self.index:]) is not None):
+            keyword = self._at("function")
+            if keyword:
+                self.index += 8
+            self._space()
+            name = self._word(command)
+            if name.dynamic or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name.text):
+                self.invalid()
+            self._space()
+            if not self.ended and self.char == "(":
+                self.index += 1
+                self._expect(")")
+            elif not keyword:
+                self.invalid()
+            self._lines()
+            if self.ended or (not self._at("{") and self.char != "("):
+                self.invalid()
+            command.children.append(self._command(nesting + 1))
+        elif self._at("[["):
+            self.index += 2
+            command.words.append(_ShellWord("[[", False))
+            while True:
+                self._lines()
+                if self.ended:
+                    self.invalid()
+                if self._at("]]"):
+                    self.index += 2
+                    break
+                if self.char in "()<>|&!":
+                    self.index += 1
+                else:
+                    self._word(command)
+        else:
+            if any(self._at(word) for word in
+                   ("then", "elif", "else", "fi", "do", "done", "in", "esac", "}")):
+                self.invalid()
+            while True:
+                self._space()
+                if self.ended or self.char == self._end or self.char in "\n;|&()":
+                    break
+                if self.char in "<>":
+                    self._redirect(command)
+                else:
+                    command.words.append(self._word(command))
+            if not command.words and not command.redirected_input and not command.substitutions:
+                self.invalid()
+            if command.words and command.words[0].text == "[" and command.words[-1].text != "]":
+                self.invalid()
+            return command
+        self._space()
+        while not self.ended and self.char in "<>":
+            self._redirect(command)
+            self._space()
+        return command
+
+    def _word(self, command):
+        text = []
+        quote = None
+        dynamic = False
+        started = False
+        while not self.ended:
+            if quote is None and (self.char == self._end or self.char in " \t\r\n;|&()<>"):
+                break
+            started = True
+            if self.char == "\\" and quote != "'":
+                self.index += 1
+                if self.ended:
+                    self.invalid()
+                if self._end == "`" and self.char == "`":
+                    self.invalid()
+                if self.char != "\n":
+                    if quote == '"' and self.char not in '$`"\\':
+                        text.append("\\")
+                    text.append(self.char)
+                self.index += 1
+            elif self.char == quote:
+                quote = None
+                self.index += 1
+            elif quote is None and self.char in "\"'":
+                quote = self.char
+                self.index += 1
+            elif quote != "'" and (self.source.startswith("$(", self.index) or self.char == "`"):
+                command.substitutions.append(self._substitution())
+                text.append("$()")
+                dynamic = True
+            else:
+                if self.char == "$" and quote != "'":
+                    dynamic = True
+                text.append(self.char)
+                self.index += 1
+        if quote is not None or not started:
+            self.invalid()
+        return _ShellWord("".join(text), dynamic)
+
+    def _substitution(self):
+        if self.source.startswith("$((", self.index):
+            self.invalid()
+        backtick = self.char == "`"
+        nested = _ShellParser(self.source, self.depth + 1,
+                              self.index + (1 if backtick else 2))
+        result = nested.parse(end="`" if backtick else ")")
+        self.index = nested.index
+        return result
+
+    def _redirect(self, command):
+        if (self.index > 0 and self.source[self.index - 1].isdigit() and
+                command.words and command.words[-1].text.isdigit()):
+            command.words.pop()
+        is_input = self.char == "<"
+        heredoc = (self.source.startswith("<<", self.index) and
+                   not self.source.startswith("<<<", self.index))
+        strip_tabs = False
+        if heredoc:
+            command.redirected_input = True
+            self.index += 2
+            if not self.ended and self.char == "-":
+                strip_tabs = True
+                self.index += 1
+        else:
+            operator = self.char
+            self.index += 1
+            if not self.ended and self.char in (operator, "&", "|"):
+                self.index += 1
+            if not self.ended and self.char == operator:
+                self.index += 1
+            if is_input:
+                command.redirected_input = True
+        while not self.ended and self.char in " \t":
+            self.index += 1
+        start = self.index
+        target = self._word(command)
+        if is_input:
+            command.terminal_input = (target.text == "/dev/tty" or
+                                      target.text.startswith("/dev/pts/"))
+        if heredoc:
+            if target.dynamic or not target.text:
+                self.invalid()
+            raw = self.source[start:self.index]
+            self._documents.append(_HereDocument(
+                command, target.text, re.search(r"['\"\\\\]", raw) is None, strip_tabs))
+
+    def _read_documents(self):
+        for document in self._documents:
+            body = []
+            closed = False
+            while not self.ended:
+                newline = self.source.find("\n", self.index)
+                line = self.source[self.index:self.source.__len__() if newline < 0 else newline]
+                self.index = len(self.source) if newline < 0 else newline + 1
+                value = re.sub(r"^\t+", "", line) if document.strip_tabs else line
+                if value == document.delimiter:
+                    closed = True
+                    break
+                body.append(value)
+            if not closed:
+                self.invalid()
+            document.command.documents.append(("\n".join(body) + "\n" if body else "", document.expand))
+        self._documents.clear()
+
+
+def _raw_merge_label(source):
+    # Only used when the bounded parser cannot reach a conclusion. An unparsed
+    # executable merge must still ask; it is never treated as merge-only.
+    if re.search(r"(?<![\w.-])git\b[^\n;|&]*\b(?<!-)merge(?![\w-])", source, re.I):
+        return "git merge"
+    if re.search(r"(?<![\w.-])gh\b[^\n;|&]*\bpr\b[^\n;|&]*\b(?<!-)merge(?![\w-])",
+                 source, re.I):
+        return "gh pr merge"
+    if re.search(r"(?:^|[\s;&|(])(?:[^\s;&|()]*/)?scripts/ship\.sh(?=$|[\s;&|)])",
+                 source):
+        return "scripts/ship.sh"
+    return None
+
+
+def _analyze_shell(source, depth=0):
+    if depth > 4:
+        return ShellAnalysis(merge_label=_raw_merge_label(source), reason="unsafe")
+    try:
+        result = _ShellParser(source, depth).parse()
+        if result.reason is not None and result.merge_label is None:
+            label = _raw_merge_label(source)
+            if label is not None:
+                return ShellAnalysis(merge_label=label, reason=result.reason)
+        return result
+    except (ValueError, IndexError):
+        return ShellAnalysis(merge_label=_raw_merge_label(source), reason="shellSyntax")
+
+
+def merge_command_label(command):
+    return _analyze_shell(command).merge_label
+
+
+def only_merge_command(command):
+    return _analyze_shell(command).only_merge
+
+
+_TOOL_MERGE_LABELS = {
+    "git_merge": "git merge",
+    "git.merge": "git merge",
+    "merge_pull_request": "gh pr merge",
+    "github.merge_pull_request": "gh pr merge",
+    "mcp__github__merge_pull_request": "gh pr merge",
+    "gh_pr_merge": "gh pr merge",
+}
+
+
+def _request_commands(tool, tool_input):
+    sources = [tool_input]
+    nested = tool_input.get("input") if isinstance(tool_input, dict) else None
+    if isinstance(nested, dict):
+        sources.append(nested)
+    commands = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("command", "cmd", "command_line", "CommandLine", "commandLine"):
+            value = source.get(key)
+            if isinstance(value, str):
+                commands.append(value)
+    return list(dict.fromkeys(commands))
+
+
+def permission_merge_label(tool, tool_input):
+    tool = tool.lower() if isinstance(tool, str) else ""
+    if tool in _TOOL_MERGE_LABELS:
+        return _TOOL_MERGE_LABELS[tool]
+    for command in _request_commands(tool, tool_input):
+        label = merge_command_label(command)
+        if label:
+            return label
+    return None
+
+
+def permission_only_merge(tool, tool_input):
+    tool = tool.lower() if isinstance(tool, str) else ""
+    commands = _request_commands(tool, tool_input)
+    if not commands and tool not in _TOOL_MERGE_LABELS:
+        return False
+    return all(only_merge_command(command) for command in commands)
+
+
+def permission_is_question(tool, tool_input):
+    fields = [tool if isinstance(tool, str) else ""]
+    for source in (tool_input, tool_input.get("input") if isinstance(tool_input, dict) else None):
+        if isinstance(source, dict):
+            for key in ("type", "kind"):
+                value = source.get(key)
+                if isinstance(value, str):
+                    fields.append(value)
+    return re.search(r"question|askuser|ask_user", " ".join(fields).lower()) is not None
+
+
+def permission_is_denied(tool_input):
+    for source in (tool_input, tool_input.get("input") if isinstance(tool_input, dict) else None):
+        if isinstance(source, dict) and any(
+                source.get(key) == "deny" for key in ("effect", "decision")):
+            return True
+    return False
+
+
 class SessionLinks:
     """One durable forest for every CLI, shared by bridge, hooks and job wrappers.
 
@@ -5331,6 +6047,16 @@ class CodexAdapter:
                 approvalScopeReason="Codex duyệt từng yêu cầu; dùng Tự duyệt để áp dụng chính sách của phiên.")
             request = {"id": str(uuid.uuid4()), "backend": "codex", "sessionId": runtime.sid,
                 "tool": tool, "input": tool_input, "toolUseId": params["itemId"], "createdAt": now()}
+            if self.bridge.automation_allows(runtime.sid, "codex", tool, tool_input):
+                if method == supported[2]:
+                    profile = params.get("permissions")
+                    result = {"permissions": {key: value for key, value in profile.items()
+                                              if value is not None}, "scope": "turn"}
+                else:
+                    result = {"decision": "accept"}
+                self.bridge.log.info("permissions.automation approved=1")
+                self.rpc.write({"id": frame["id"], "result": result})
+                return
             self.bridge.pending[request["id"]] = {"request": request, "ready": threading.Event(),
                 "codexId": frame["id"], "codexMethod": method, "codexParams": params,
                 "deadline": time.monotonic() + self.bridge.permission_seconds}
@@ -5338,10 +6064,10 @@ class CodexAdapter:
             self.bridge.bus.emit("permission.requested", runtime.sid, request, "codex")
             runtime.emit("session.status", {"status": "busy", "state": "waiting"})
 
-    def reply(self, pending, decision, cancelled=False):
+    def reply(self, pending, decision, cancelled=False, require_write=True):
         if decision == "always":
             raise ApiError(400, "unsupported_decision", "Codex chỉ hỗ trợ duyệt từng yêu cầu trong ứng dụng.")
-        if decision == "once" and not cancelled:
+        if decision == "once" and not cancelled and require_write:
             self.require_write(self.session(pending["request"]["sessionId"]))
         if pending["codexMethod"] == "item/permissions/requestApproval":
             profile = pending["codexParams"]["permissions"]
@@ -7512,6 +8238,8 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS claude_recovery (path TEXT PRIMARY KEY, mtime INTEGER,
                     size INTEGER, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS session_automation (
+                    id TEXT PRIMARY KEY, auto_access INTEGER, auto_merge INTEGER);
                 CREATE TABLE IF NOT EXISTS session_provenance (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS account_limits (account TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS resume_jobs (session TEXT PRIMARY KEY, at REAL NOT NULL,
@@ -10504,16 +11232,21 @@ class Bridge:
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(
-                    archive=True, complete=True, forceArchive=True, sessionTree=True)
+                    archive=True, complete=True, forceArchive=True, sessionTree=True,
+                    permissionAutomation=True)
             backend["capabilities"]["terminalQueue"] = True
             backend["capabilities"]["bgAttach"] = True
             backend["capabilities"]["sessionTree"] = True
             if include_codex:
-                result["backends"].append(dict(codex if codex and "id" in codex else {
+                codex_row = dict(codex if codex and "id" in codex else {
                     "id": "codex", "installed": bool(self.codex_binary),
                     "capabilities": dict(CODEX_CAPABILITIES), "setupOnly": True,
                     "controlReason": "Không xác minh được Codex; điều khiển đang tắt." if codex else
-                                     "Đang xác minh phiên bản Codex; điều khiển đang tắt."},
+                                     "Đang xác minh phiên bản Codex; điều khiển đang tắt."})
+                codex_row["capabilities"] = dict(
+                    codex_row.get("capabilities") or {}, permissionAutomation=True)
+                result["backends"].append(dict(
+                    codex_row,
                     discoveryPending=codex is None or self.codex_probes.pending(check_auth, self.codex_binary)))
             backend["capabilities"]["diskCleanup"] = True
             if not check_auth:
@@ -12693,6 +13426,120 @@ class Bridge:
                 raise ApiError(503, "interrupt_failed", "Chưa xác nhận được tiến trình CLI đã dừng.")
         return {"ok": True}
 
+    def automation_backend(self, sid):
+        head = sid.split(":", 1)[0]
+        if head in ("codex", "cdx"):
+            return "codex"
+        if head in ("antigravity", "agy"):
+            return "antigravity"
+        return "claude"
+
+    def automation_key(self, backend, sid):
+        raw = sid.split(":", 1)[1] if sid.startswith(backend + ":") else sid
+        if backend == "claude":
+            return self.relation_key("claude", raw)
+        if backend == "codex":
+            return "codex:" + (raw[4:] if raw.startswith("cdx:") else raw)
+        if backend == "antigravity":
+            return "antigravity:" + raw
+        return self.relation_key(backend, raw)
+
+    def _automation_values(self, key):
+        access = merge = None
+        access_source = merge_source = None
+        current, seen = key, set()
+        while current and current not in seen:
+            seen.add(current)
+            with self.lock:
+                row = self.db.execute(
+                    "SELECT auto_access,auto_merge FROM session_automation WHERE id=?",
+                    (current,)).fetchone()
+            if row:
+                if access is None and row[0] is not None:
+                    access, access_source = bool(row[0]), current
+                if merge is None and row[1] is not None:
+                    merge, merge_source = bool(row[1]), current
+            current = self.session_links.tree_parent(current)
+        return access or False, merge or False, access_source, merge_source
+
+    def automation_state(self, sid):
+        backend = self.automation_backend(sid)
+        key = self.automation_key(backend, sid)
+        access, merge, access_source, merge_source = self._automation_values(key)
+        parent = self.session_links.tree_parent(key)
+
+        def source(value):
+            return "session" if value == key else "parent" if value else "default"
+
+        return {"sessionId": key, "parentSessionId": parent,
+                "autoAccess": access, "autoMerge": merge,
+                "autoAccessSource": source(access_source),
+                "autoMergeSource": source(merge_source),
+                "autoAccessInheritedFrom": access_source if access_source and access_source != key else None,
+                "autoMergeInheritedFrom": merge_source if merge_source and merge_source != key else None}
+
+    def automation_allows(self, sid, backend, tool, tool_input):
+        values = tool_input if isinstance(tool_input, dict) else {}
+        if permission_is_question(tool, values) or permission_is_denied(values):
+            return False
+        key = self.automation_key(backend, sid)
+        access, merge, _access_source, _merge_source = self._automation_values(key)
+        if permission_merge_label(tool, values) is not None:
+            return merge and (access or permission_only_merge(tool, values))
+        return access
+
+    def set_automation(self, sid, body):
+        if not isinstance(body, dict):
+            raise ApiError(400, "invalid_request", "Cờ tự duyệt không hợp lệ.")
+        updates = {}
+        for key, column in (("autoAccess", "auto_access"), ("autoMerge", "auto_merge")):
+            if key not in body:
+                continue
+            value = body[key]
+            if value is not None and type(value) is not bool:
+                raise ApiError(400, "invalid_request", "Cờ tự duyệt phải là bật, tắt hoặc chưa đặt.")
+            updates[column] = None if value is None else int(value)
+        if not updates:
+            raise ApiError(400, "invalid_request", "Cần ít nhất một cờ tự duyệt.")
+        backend = self.automation_backend(sid)
+        key = self.automation_key(backend, sid)
+        with self.lock:
+            self.check_open()
+            row = self.db.execute("SELECT auto_access,auto_merge FROM session_automation WHERE id=?",
+                                  (key,)).fetchone()
+            values = {"auto_access": row[0] if row else None, "auto_merge": row[1] if row else None}
+            values.update(updates)
+            if values["auto_access"] is None and values["auto_merge"] is None:
+                self.db.execute("DELETE FROM session_automation WHERE id=?", (key,))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO session_automation VALUES (?,?,?)",
+                                (key, values["auto_access"], values["auto_merge"]))
+            self.db.commit()
+        self.sweep_automation()
+        self.log.info("permissions.automation flags=%d", len(updates))
+        return self.automation_state(sid)
+
+    def sweep_automation(self):
+        with self.lock:
+            pending_requests = list(self.pending.values())
+        approved = 0
+        for pending in pending_requests:
+            request = pending["request"]
+            if not self.automation_allows(request["sessionId"], request["backend"],
+                                          request["tool"], request.get("input") or {}):
+                continue
+            with self.lock:
+                if self.pending.get(request["id"]) is not pending:
+                    continue
+                try:
+                    self._resolve(pending, "once", require_write=False)
+                except (ApiError, OSError, ValueError):
+                    continue
+                approved += 1
+        if approved:
+            self.log.info("permissions.automation approved=%d", approved)
+        return approved
+
     def permissions(self):
         with self.lock:
             return [value["request"] for value in self.pending.values()]
@@ -12708,10 +13555,10 @@ class Bridge:
             self._resolve(pending, decision, body.get("message"))
         return {"ok": True}
 
-    def _resolve(self, pending, decision, message=None, cancelled=False):
+    def _resolve(self, pending, decision, message=None, cancelled=False, require_write=True):
         request = pending["request"]
         if "codexId" in pending:
-            self.codex.reply(pending, decision, cancelled)
+            self.codex.reply(pending, decision, cancelled, require_write=require_write)
         elif "options" in pending:
             option_id = pending["options"].get(decision)
             if decision != "reject" and option_id is None:
@@ -12757,6 +13604,10 @@ class Bridge:
                        "input": tool_input if isinstance(tool_input, dict) else {"value": tool_input}, "createdAt": now()}
             if isinstance(call.get("toolCallId"), str):
                 request["toolUseId"] = call["toolCallId"]
+            if (self.automation_allows(runtime.sid, "antigravity", request["tool"], request["input"]) and
+                    "once" in mapping):
+                self.log.info("permissions.automation approved=1")
+                return {"outcome": {"outcome": "selected", "optionId": mapping["once"]}}
             pending = {"request": request, "ready": threading.Event(), "options": mapping}
             self.pending[request["id"]] = pending
             self.bus.emit("permission.requested", runtime.sid, request, "antigravity")
@@ -12785,6 +13636,9 @@ class Bridge:
                 return {"behavior": "deny", "message": "Session không còn hoạt động."}
             if rule in self.always:
                 return {"behavior": "allow", "updatedInput": tool_input}
+            if self.automation_allows(sid, "claude", tool, tool_input):
+                self.log.info("permissions.automation approved=1")
+                return {"behavior": "allow", "updatedInput": tool_input}
             request = {"id": str(uuid.uuid4()), "backend": "claude", "sessionId": sid,
                        "tool": tool, "input": tool_input, "createdAt": now()}
             if isinstance(arguments.get("tool_use_id"), str):
@@ -12803,6 +13657,10 @@ class Bridge:
         while not self.closed.wait(min(2, max(0.05, self.idle_seconds / 2))):
             try:
                 self.poll_completed_sessions()
+            except (ApiError, OSError, ValueError):
+                pass
+            try:
+                self.sweep_automation()
             except (ApiError, OSError, ValueError):
                 pass
             expired, idle_candidates = [], []
@@ -13708,6 +14566,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
                   "/accounts/:id/restore", "/accounts/:id/logout", "/permissions/:id/reply",
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
+                  "/sessions/:id/automation",
                   "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
                   "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/recover",
                   "/sessions/:id/view", "/sessions/:id/attach", "/sessions/:id/detach")
@@ -13745,6 +14604,9 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch()
 
     def do_PATCH(self):
+        self.dispatch()
+
+    def do_PUT(self):
         self.dispatch()
 
     def do_DELETE(self):
@@ -13843,6 +14705,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–500.")
                     bridge.view_session(path[1], strict=False)
                     result = bridge.messages(path[1], limit, query.get("before", [None])[0])
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "automation":
+                    result = bridge.automation_state(path[1])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
                     result = bridge.resume_status(path[1])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":
@@ -13899,6 +14763,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(201, bridge.create(self.body()))
                 elif path == ["sessions", "disk", "delete"]:
                     self.respond(200, bridge.delete_disk(self.body()))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "automation":
+                    self.respond(200, bridge.set_automation(path[1], self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "prompt":
                     self.respond(202, bridge.prompt(path[1], self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "compact":

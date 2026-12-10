@@ -23,8 +23,9 @@ class SessionAutomationControls extends ConsumerWidget {
       String name,
       String id,
       bool value,
-      Future<void> Function(bool) change,
-    ) => Semantics(
+      Future<void> Function(bool) change, {
+      required bool follows,
+    }) => Semantics(
       label: name,
       toggled: value,
       enabled: supported && state.loaded && !state.saving,
@@ -35,7 +36,7 @@ class SessionAutomationControls extends ConsumerWidget {
             ? () => change(!value)
             : null,
         child: Text(
-          '$name: ${value ? 'Bật' : 'Tắt'}',
+          '$name: ${value ? 'Bật' : 'Tắt'}${follows ? ' · theo phiên cha' : ''}',
           style: TextStyle(
             fontSize: 15,
             color: supported && value
@@ -59,12 +60,14 @@ class SessionAutomationControls extends ConsumerWidget {
                 'auto-access',
                 state.policy.autoAccess,
                 controller.setAutoAccess,
+                follows: state.followsAccess,
               ),
               toggle(
                 'Auto merge',
                 'auto-merge',
                 state.policy.autoMerge,
                 controller.setAutoMerge,
+                follows: state.followsMerge,
               ),
             ],
           ),
@@ -73,12 +76,22 @@ class SessionAutomationControls extends ConsumerWidget {
                 ? 'CLI này chưa hỗ trợ yêu cầu quyền'
                 : state.enabled
                 ? state.activity
+                : state.bridgeManaged
+                ? 'Bridge đang tắt tự duyệt'
                 : 'Chỉ tự duyệt khi app đang mở',
             style: TextStyle(
               fontSize: 12,
               color: IosColors.resolve(IosColors.secondaryLabel, context),
             ),
           ),
+          if (supported && !state.bridgeManaged && state.enabled)
+            Text(
+              'Chỉ tự duyệt khi app đang mở (bridge cũ hoặc backend không qua bridge)',
+              style: TextStyle(
+                fontSize: 12,
+                color: IosColors.resolve(IosColors.secondaryLabel, context),
+              ),
+            ),
           if (state.error case final error?)
             Text(error, style: const TextStyle(fontSize: 12)),
         ],

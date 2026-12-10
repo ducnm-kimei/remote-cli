@@ -79,6 +79,49 @@ still ask to attach one specific session with `POST /sessions/{id}/attach`
 `POST /sessions/{id}/detach`; detach only stops the bridge-owned attach, never
 the session or its daemon.
 
+## Per-session permission automation (task 152)
+
+The bridge owns automatic approvals so a closed app, background gap or failing
+notification cannot leave a request waiting. Every backend advertises capability
+`permissionAutomation`. Two switches are stored per session in the private
+SQLite database with three states each: on, off and unset.
+
+```http
+GET  /sessions/{id}/automation
+POST /sessions/{id}/automation
+{"autoAccess": true, "autoMerge": null}
+```
+
+`POST` accepts either or both flags; `null` clears that switch back to unset. The
+response is the effective state, with `autoAccessSource`/`autoMergeSource` set
+to `session`, `parent` or `default` and `parentSessionId` from the durable
+`session_links` forest. A switch follows the nearest ancestor that set it until
+the user sets that switch here; unsetting a child switch resumes following the
+parent. Relations recorded after a pending request was created are rechecked.
+
+The decision table is:
+
+| Auto access | Auto merge | Ordinary request | Merge request |
+|---|---|---|---|
+| off | off | ask | ask |
+| on | off | allow | ask |
+| off | on | ask | allow only when the request is merge-only |
+| on | on | allow | allow |
+
+Auto access allows every non-merge request, including dynamic/eval commands,
+credential-looking commands and shell the bridge cannot classify. Questions
+(AskUserQuestion) and explicit CLI deny rules still ask. Merge detection matches
+`app/lib/features/chat/permission_automation_policy.dart` (`git merge`,
+`gh pr merge`, `scripts/ship.sh`, merge tool names, nested `$(...)` and shell
+heredocs); plain text containing "merge" is not a merge. Both implementations
+run `bridge/tests/fixtures/permission_automation_cases.json`.
+
+An allowed request returns immediately as a one-time permission, never enters
+`/permissions` and never emits `permission.requested`. Turning a switch on
+re-evaluates pending requests for that session and its inheriting descendants;
+the app removes the card and notification on the resulting
+`permission.resolved`. Logs contain counts only, never commands or arguments.
+
 ## Session tree (task 140)
 
 Claude transcripts can contain a `derived-from` record. The bridge reads it from

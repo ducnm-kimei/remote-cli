@@ -337,24 +337,9 @@ void main() {
       reason: 'cần bạn trả lời câu hỏi',
     ),
     (
-      tool: 'Bash',
-      metadata: <String, dynamic>{'command': 'gh auth login'},
-      reason: 'yêu cầu nhập mật khẩu/đăng nhập',
-    ),
-    (
-      tool: 'Bash',
-      metadata: <String, dynamic>{'command': r'eval "$VAR"'},
-      reason: 'không phân tích được lệnh một cách an toàn',
-    ),
-    (
       tool: 'Edit',
       metadata: <String, dynamic>{'decision': 'deny'},
       reason: 'yêu cầu có quyết định từ chối (deny)',
-    ),
-    (
-      tool: 'Bash',
-      metadata: <String, dynamic>{'command': 'while true; do ls'},
-      reason: 'lệnh có cú pháp shell phức tạp chưa phân tích được an toàn',
     ),
   ]) {
     testWidgets('chat card explains ${sample.reason}', (tester) async {

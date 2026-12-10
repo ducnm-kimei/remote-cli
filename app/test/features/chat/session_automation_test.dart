@@ -393,16 +393,6 @@ void main() {
         reason: 'lệnh merge — Auto merge đang tắt',
       ),
       (tool: 'AskUserQuestion', command: '', reason: 'cần bạn trả lời câu hỏi'),
-      (
-        tool: 'Bash',
-        command: 'read -s pw',
-        reason: 'yêu cầu nhập mật khẩu/đăng nhập',
-      ),
-      (
-        tool: 'Bash',
-        command: r'eval "$VAR"',
-        reason: 'không phân tích được lệnh một cách an toàn',
-      ),
     ];
     for (final entry in cases.indexed) {
       final request = PermissionRequest(
@@ -422,7 +412,7 @@ void main() {
         ),
       );
     }
-    expect(state().activity, 'Bật nhưng chưa duyệt 4 yêu cầu (xem lý do)');
+    expect(state().activity, 'Bật nhưng chưa duyệt 2 yêu cầu (xem lý do)');
     expect(h.replies(oc), isEmpty);
   });
 

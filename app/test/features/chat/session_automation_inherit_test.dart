@@ -58,7 +58,8 @@ void main() {
     await child.setAutoMerge(true);
     await root.setAutoAccess(true);
     await Future<void>.delayed(Duration.zero);
-    expect(child.currentPolicy.autoAccess, isFalse);
+    // Each switch follows independently: only Auto merge was pinned here.
+    expect(child.currentPolicy.autoAccess, isTrue);
     expect(child.currentPolicy.autoMerge, isTrue);
   });
 

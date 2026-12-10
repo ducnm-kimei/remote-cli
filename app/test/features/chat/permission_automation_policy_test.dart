@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/features/chat/permission_automation_policy.dart';
@@ -92,47 +95,56 @@ void main() {
     },
   );
 
-  test('questions, login, secret input and explicit deny remain manual', () {
-    for (final name in [
-      'question',
-      'AskUserQuestion',
-      'login',
-      'input_secret',
-      'credentials',
-    ]) {
-      expect(
-        shouldAutoApprove(
-          const SessionPermissionPolicy(autoAccess: true, autoMerge: true),
-          PermissionRequest(id: 'p', sessionId: 's', permission: name),
-        ),
-        isFalse,
-      );
-    }
-    for (final command in ['gh auth login', 'read -s password']) {
+  test(
+    'questions and explicit deny remain manual; Auto access takes the rest',
+    () {
+      for (final name in ['question', 'AskUserQuestion']) {
+        expect(
+          shouldAutoApprove(
+            const SessionPermissionPolicy(autoAccess: true, autoMerge: true),
+            PermissionRequest(id: 'p', sessionId: 's', permission: name),
+          ),
+          isFalse,
+        );
+      }
+      for (final name in ['login', 'input_secret', 'credentials']) {
+        expect(
+          shouldAutoApprove(
+            const SessionPermissionPolicy(autoAccess: true, autoMerge: true),
+            PermissionRequest(id: 'p', sessionId: 's', permission: name),
+          ),
+          isTrue,
+        );
+      }
+      for (final command in ['gh auth login', 'read -s password']) {
+        final request = PermissionRequest(
+          id: 'p',
+          sessionId: 's',
+          permission: 'bash',
+          metadata: {'command': command},
+        );
+        expect(permissionKind(request), AutomatedPermissionKind.manual);
+        expect(
+          shouldAutoApprove(
+            const SessionPermissionPolicy(autoAccess: true),
+            request,
+          ),
+          isTrue,
+        );
+      }
       expect(
         permissionKind(
           PermissionRequest(
             id: 'p',
             sessionId: 's',
-            permission: 'bash',
-            metadata: {'command': command},
+            permission: 'read',
+            metadata: {'effect': 'deny'},
           ),
         ),
         AutomatedPermissionKind.manual,
       );
-    }
-    expect(
-      permissionKind(
-        PermissionRequest(
-          id: 'p',
-          sessionId: 's',
-          permission: 'read',
-          metadata: {'effect': 'deny'},
-        ),
-      ),
-      AutomatedPermissionKind.manual,
-    );
-  });
+    },
+  );
 
   test('timeline labels never include tool input', () {
     expect(
@@ -277,7 +289,6 @@ void main() {
     'time -p git merge x': AutomatedPermissionKind.merge,
     '! git merge x': AutomatedPermissionKind.merge,
     'git -C 2 > /dev/null merge x': AutomatedPermissionKind.merge,
-    'env -S "git merge x"': AutomatedPermissionKind.manual,
     r'eval "$VAR"': AutomatedPermissionKind.manual,
     r'bash -c "$VAR"': AutomatedPermissionKind.manual,
     'read -s pw': AutomatedPermissionKind.manual,
@@ -306,20 +317,75 @@ void main() {
           const SessionPermissionPolicy(autoAccess: true),
           request,
         ),
-        sample.value == AutomatedPermissionKind.access,
+        sample.value != AutomatedPermissionKind.merge,
       );
       expect(
         shouldAutoApprove(
           const SessionPermissionPolicy(autoAccess: true, autoMerge: true),
           request,
         ),
-        sample.value != AutomatedPermissionKind.manual,
+        isTrue,
       );
       if (sample.value == AutomatedPermissionKind.manual) {
         expect(permissionManualReason(request), isNotNull);
       }
     });
   }
+
+  test('unparsed env split-string still asks as a merge', () {
+    final request = PermissionRequest(
+      id: 'p',
+      sessionId: 's',
+      permission: 'Bash',
+      metadata: {'command': 'env -S "git merge x"'},
+    );
+    expect(permissionKind(request), AutomatedPermissionKind.manual);
+    expect(
+      shouldAutoApprove(
+        const SessionPermissionPolicy(autoAccess: true),
+        request,
+      ),
+      isFalse,
+    );
+    expect(
+      shouldAutoApprove(
+        const SessionPermissionPolicy(autoAccess: true, autoMerge: true),
+        request,
+      ),
+      isTrue,
+    );
+  });
+
+  test('the bridge and app share one merge case suite', () {
+    final candidates = [
+      '../bridge/tests/fixtures/permission_automation_cases.json',
+      'bridge/tests/fixtures/permission_automation_cases.json',
+      '../../bridge/tests/fixtures/permission_automation_cases.json',
+    ];
+    final path = candidates.firstWhere(
+      (candidate) => File(candidate).existsSync(),
+      orElse: () => '',
+    );
+    expect(path, isNotEmpty, reason: 'shared merge fixture not found');
+    final cases =
+        jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
+    for (final row
+        in (cases['commands'] as List).cast<Map<String, dynamic>>()) {
+      final command = row['command'] as String;
+      expect(mergeCommandLabel(command), row['label'], reason: command);
+      expect(onlyMergeCommand(command), row['onlyMerge'], reason: command);
+    }
+    for (final row in (cases['tools'] as List).cast<Map<String, dynamic>>()) {
+      final tool = row['tool'] as String;
+      expect(
+        permissionMergeLabel(
+          PermissionRequest(id: 'p', sessionId: 's', permission: tool),
+        ),
+        row['label'],
+        reason: tool,
+      );
+    }
+  });
 
   test('unclosed control structures explain the shell syntax limitation', () {
     final request = PermissionRequest(

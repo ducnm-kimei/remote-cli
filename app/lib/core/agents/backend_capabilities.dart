@@ -21,6 +21,7 @@ class BackendCapabilities {
     this.terminalQueue = false,
     this.bgAttach = false,
     this.sessionTree = false,
+    this.permissionAutomation = false,
   });
 
   const BackendCapabilities.opencode({
@@ -42,6 +43,7 @@ class BackendCapabilities {
        terminalQueue = false,
        bgAttach = false,
        sessionTree = false,
+       permissionAutomation = false,
        imageInputReason = null;
 
   factory BackendCapabilities.bridge(
@@ -72,6 +74,7 @@ class BackendCapabilities {
             ? null
             : 'Chưa xác minh được nén context qua giao thức Codex trên server.',
         sessionTree: values?['sessionTree'] == true,
+        permissionAutomation: values?['permissionAutomation'] == true,
       );
     }
     final claude = backend == AgentBackendId.claude;
@@ -101,6 +104,7 @@ class BackendCapabilities {
       terminalQueue: values?['terminalQueue'] == true,
       bgAttach: values?['bgAttach'] == true,
       sessionTree: values?['sessionTree'] == true,
+      permissionAutomation: values?['permissionAutomation'] == true,
     );
   }
 
@@ -115,6 +119,7 @@ class BackendCapabilities {
   final bool terminalQueue;
   final bool bgAttach;
   final bool sessionTree;
+  final bool permissionAutomation;
 }
 
 AgentBackendId backendForSession(String id) {
