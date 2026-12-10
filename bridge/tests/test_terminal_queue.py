@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -325,6 +326,34 @@ class QueueTest(unittest.TestCase):
         self.assertFalse(sender.is_alive())
         item = self.item()
         self.assertEqual((item["state"], item["error"]), ("delivered", None))
+
+    def test_compact_again_after_unconfirmed_requeues_once(self):
+        terminal = self.terminal()
+        with self.queue.delivery:
+            self.queue.bridge.db.execute(
+                "INSERT INTO terminal_queue (id,session,text,state,error,created,mode)"
+                " VALUES ('compact:old',?,'/compact','unknown','compact_unconfirmed',?,'idle')",
+                (self.sid, rc.now()))
+            self.queue.bridge.db.commit()
+            self.assertEqual(self.compact(), {"accepted": True, "queued": True})
+            self.assertEqual([row["state"] for row in self.queue.rows(self.sid)], ["queued"])
+            self.assertEqual(self.compact(), {"accepted": True, "queued": True})
+            self.assertEqual([row["state"] for row in self.queue.rows(self.sid)], ["queued"])
+        self.settle()
+        self.assertEqual(terminal.sent, ["/compact"])
+        self.assertEqual(self.item()["state"], "delivered")
+
+    def test_compact_rows_commit_for_a_second_connection(self):
+        self.terminal()
+        with self.queue.delivery:
+            self.compact()
+            other = sqlite3.connect(str(self.bridge.state / "bridge.sqlite3"))
+            try:
+                rows = other.execute("SELECT text,state,mode FROM terminal_queue WHERE session=?",
+                                     (self.sid,)).fetchall()
+            finally:
+                other.close()
+        self.assertEqual(rows, [("/compact", "queued", "idle")])
 
     def test_compact_without_rcc_explains_how_to_attach_control(self):
         session = {"id": self.sid, "backend": "claude", "status": "idle", "state": "idle",

@@ -143,6 +143,44 @@ class SessionTitleTest(unittest.TestCase):
         page, _ = bridge.session_page("claude", order="assistant_response")
         self.assertEqual(page[0]["title"], "User Chosen")
 
+    def test_legacy_first_message_title_yields_to_native_names(self):
+        cwd = str(self.root / "plain")
+        path = self.transcript([self.user("First message", cwd),
+                                {"type": "agent-name", "agentName": "Native Name"},
+                                self.assistant()])
+        self.stored(path, "First message", auto=False)
+        bridge = self.bridge_fixture()
+        page, _ = bridge.session_page("claude", order="assistant_response")
+        self.assertEqual(page[0]["title"], "Native Name")
+
+    def test_legacy_first_message_title_yields_to_lane_name(self):
+        cwd = str(self.root / "wcrm-cook2-S25")
+        path = self.transcript([self.user("check s25", cwd), self.assistant()])
+        self.stored(path, "check s25", auto=False)
+        bridge = self.bridge_fixture()
+        page, _ = bridge.session_page("claude", order="assistant_response")
+        self.assertEqual(page[0]["title"], "wcrm-cook2-S25")
+
+    def test_legacy_fallback_title_yields_to_native_names(self):
+        cwd = str(self.root / "plain")
+        path = self.transcript([self.user("First message", cwd),
+                                {"type": "agent-name", "agentName": "Native Name"},
+                                self.assistant()])
+        self.stored(path, "Claude Code · plain", auto=False)
+        bridge = self.bridge_fixture()
+        page, _ = bridge.session_page("claude", order="assistant_response")
+        self.assertEqual(page[0]["title"], "Native Name")
+
+    def test_legacy_title_outside_the_head_window_yields_to_native_names(self):
+        cwd = str(self.root / "wcrm-cook2-S25")
+        preamble = {"type": "user", "uuid": "p", "cwd": cwd, "timestamp": rc.timestamp(1),
+                    "message": {"content": "<command-name>/leader</command-name>" + "x" * 40000}}
+        path = self.transcript([preamble, self.user("First message", cwd), self.assistant()])
+        self.stored(path, "First message", auto=False)
+        bridge = self.bridge_fixture()
+        page, _ = bridge.session_page("claude", order="assistant_response")
+        self.assertEqual(page[0]["title"], "wcrm-cook2-S25")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3004,7 +3004,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 11
+    METADATA_VERSION = 12
 
     def __init__(self, projects, db=None, attach_policy=None):
         self.projects = Path(projects)
@@ -3069,13 +3069,14 @@ class ClaudeFiles:
         return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                       reverse=True)
 
-    def metadata(self, path, info, check_recovery=False, bounded=False):
+    def metadata(self, path, info, check_recovery=False, bounded=False, force_first_user=False):
         key = str(path)
         signature = (info.st_mtime_ns, info.st_size)
         cached = self.cache.get(key)
         previous = dict(cached[1]) if cached else {}
         # A bounded read that has not found a title is incomplete for full reads.
-        if cached and cached[0] == signature and (bounded or not cached[1].get("titlePending")):
+        if (cached and cached[0] == signature and (bounded or not cached[1].get("titlePending"))
+                and (not force_first_user or cached[1].get("firstUserScanned"))):
             return dict(cached[1])
         if self.db:
             old = self.db.execute("SELECT value FROM claude_metadata WHERE path=?", (key,)).fetchone()
@@ -3087,7 +3088,8 @@ class ClaudeFiles:
                 value = json.loads(row[0])
                 if (value.get("metadataVersion") == self.METADATA_VERSION and
                         (bounded or not value.get("titlePending")) and
-                        "origin" in value and "state" in value):
+                        "origin" in value and "state" in value and
+                        (not force_first_user or value.get("firstUserScanned"))):
                     self.cache[key] = (signature, value)
                     return dict(value)
         directory, created, model = "", None, None
@@ -3173,11 +3175,15 @@ class ClaudeFiles:
             response.candidate = None
             turn.state = "idle"  # An incomplete final record may still be streaming.
             turn.ended = False
-        if (not bounded and not (custom_title or self.lane_title(directory) or agent_name or ai_title or first_user)
-                and info.st_size > len(head)):
-            # A long slash-command preamble can push the first real request out
-            # of the head window. Stream only until that request, once per cache
-            # version; ordinary lists retain their 32 KiB head/tail budget.
+        # A bounded head/tail read can miss the first real request behind a long
+        # slash-command preamble. Only pay for the full scan when needed: no name
+        # was found, or a stored legacy title asks us to verify the first user.
+        scanned_first = bool(first_user) or info.st_size <= len(head)
+        if (not bounded and not first_user and info.st_size > len(head)
+                and (force_first_user or not (custom_title or self.lane_title(directory) or agent_name or ai_title))):
+            # Stream only until that request, once per cache version; ordinary
+            # lists retain their 32 KiB head/tail budget.
+            scanned_first = True
             for row in json_rows(path):
                 if not row.get("isSidechain") and not row.get("parent_tool_use_id"):
                     directory = directory or row.get("cwd", "")
@@ -3223,6 +3229,8 @@ class ClaudeFiles:
             session["titleAi"] = ai_title
         if first_user:
             session["scannedTitle"] = first_user
+        if scanned_first and not bounded:
+            session["firstUserScanned"] = True
         if bounded and not title and info.st_size > len(head):
             session["titlePending"] = True
         if previous.get("createdAtTrusted") and timestamp_seconds(previous.get("createdAt")):
@@ -5288,16 +5296,26 @@ class TerminalQueue:
         """Queue `/compact` once for a session that is running under rcc.
 
         Compaction must never interrupt a running turn, so it always uses idle
-        mode. A row that is queued, being typed, or typed but unconfirmed is
-        proof enough: never type `/compact` a second time.
+        mode. A row that is queued or being typed is proof enough: never schedule
+        a duplicate while the first one is still in flight. An unconfirmed row
+        only blocks until the user asks again, which replaces it.
         """
         sid = session["id"]
         with self.bridge.lock:
             self.bridge.check_open()
-            existing = self.bridge.db.execute(
-                "SELECT 1 FROM terminal_queue WHERE session=? AND text='/compact'"
-                " AND state IN ('queued','sending','unknown') LIMIT 1", (sid,)).fetchone()
-            if not existing:
+            existing = {row[0] for row in self.bridge.db.execute(
+                "SELECT state FROM terminal_queue WHERE session=? AND text='/compact'"
+                " AND state IN ('queued','sending','unknown')", (sid,))}
+            if existing & {"queued", "sending"}:
+                return {"accepted": True, "queued": True}
+            # A previous /compact was typed but never confirmed. Pressing the
+            # button again is a new request: replace that stale row, but never
+            # retry it on our own.
+            with self.bridge.db:
+                if "unknown" in existing:
+                    self.bridge.db.execute(
+                        "DELETE FROM terminal_queue WHERE session=? AND text='/compact' AND state='unknown'",
+                        (sid,))
                 self.bridge.db.execute(
                     "INSERT INTO terminal_queue (id,session,text,state,created,mode)"
                     " VALUES (?,?,?,'queued',?, 'idle')", ("compact:" + str(uuid.uuid4()), sid, "/compact", now()))
@@ -9310,6 +9328,34 @@ class Bridge:
                  "sandboxes": sorted(path for path in paths if path != root)}
                 for root, paths in sorted(roots.items())]
 
+    def stored_title_auto(self, stored, native):
+        """Whether a stored title was generated rather than chosen by the user."""
+        if stored.get("titleAuto"):
+            return True
+        title = stored.get("title") or ""
+        if not isinstance(title, str):
+            return False
+        directory = native.get("directory") or ""
+        fallback = "Claude Code · " + (Path(directory).name or "/")
+        if title.strip() == fallback.strip():
+            return True
+        first = native.get("scannedTitle")
+        if not first and native.get("titleNative"):
+            # Older rows stored the first prompt without a titleAuto marker.
+            # Read just far enough to confirm, then cache the scan by signature.
+            aid = native.get("account", self.default_account)
+            files = self.file_accounts.get(aid)
+            native_id = native.get("nativeId", native.get("id", "").split(":")[-1])
+            path = files.paths.get(native_id) if files else None
+            if path:
+                try:
+                    full = files.metadata(path, path.stat(), force_first_user=True)
+                    first = full.get("scannedTitle", "")
+                    native["scannedTitle"] = first
+                except (OSError, ValueError):
+                    first = ""
+        return bool(first) and title.strip()[:120] == first.strip()[:120]
+
     def resolve_title(self, session):
         if not session.pop("titlePending", False):
             return
@@ -9489,7 +9535,7 @@ class Bridge:
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
                     native_title = sessions[sid]
                     if (stored["title"] in ("Claude Code", "Antigravity") or not real_user_title(stored["title"])
-                            or (native_title.get("titleNative") and stored.get("titleAuto"))):
+                            or (native_title.get("titleNative") and self.stored_title_auto(stored, native_title))):
                         stored["title"] = native_title["title"]
                         stored["titlePending"] = native_title.get("titlePending", False)
                         stored["titleNative"] = native_title.get("titleNative", False)
@@ -9617,7 +9663,7 @@ class Bridge:
                 session["lastUserAt"] = last_user_at
                 merge_response(session, value)
                 session["updatedAt"] = latest_timestamp(session["updatedAt"], value["updatedAt"])
-                if not real_user_title(session["title"]) or (value.get("titleNative") and session.get("titleAuto")):
+                if not real_user_title(session["title"]) or (value.get("titleNative") and self.stored_title_auto(session, value)):
                     session["title"] = value["title"]
                     session["titleNative"] = value.get("titleNative", False)
                     session.pop("titleAuto", None)
