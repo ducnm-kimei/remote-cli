@@ -3004,15 +3004,25 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 10
+    METADATA_VERSION = 11
 
-    def __init__(self, projects, db=None):
+    def __init__(self, projects, db=None, attach_policy=None):
         self.projects = Path(projects)
         self.cache = {}
         self.paths = {}
         self.db = db
+        self.attach_policy = attach_policy or DEFAULT_ATTACH_POLICY
         self.more, self.boundary = False, None
         self.index = None
+
+    def lane_title(self, directory):
+        # A workflow lane (leader/task worktree) is named after its directory so
+        # the first prompt inside it never renames the session.
+        if not directory:
+            return ""
+        if self.attach_policy.is_leader(directory) or self.attach_policy.is_task(directory):
+            return AttachPolicy._name(directory)
+        return ""
 
     def entries(self, directory=None, on_error=None):
         if self.index is not None:
@@ -3080,8 +3090,15 @@ class ClaudeFiles:
                         "origin" in value and "state" in value):
                     self.cache[key] = (signature, value)
                     return dict(value)
-        directory, title, created, model = "", "", None, None
+        directory, created, model = "", None, None
         entrypoint, turn, last_user_at, last_limit = None, ClaudeTurnMetadata(), 0, None
+        # Names cached from an earlier read win over the bounded head window:
+        # a title line must survive once it drifts outside the 32 KiB budget.
+        previous_custom = previous.get("titleCustom", "")
+        previous_agent = previous.get("titleAgent", "")
+        previous_ai = previous.get("titleAi", "")
+        custom_title, agent_name, ai_title = previous_custom, previous_agent, previous_ai
+        first_user = previous.get("scannedTitle", "")
         interactive = previous.get("interactiveSession", False)
         pending_todos = previous.get("unfinishedTodos", False)
         response = ClaudeResponseMetadata()
@@ -3119,11 +3136,22 @@ class ClaudeFiles:
                                 todo.get("status") not in ("completed", "cancelled") for todo in todos)
                             if unfinished or index == 1 or info.st_size <= 32768:
                                 pending_todos = unfinished
-                    if row.get("type") == "custom-title":
-                        title = row.get("customTitle") or title
-                    elif index == 0 and row.get("type") == "user" and not title and not row.get("isMeta"):
-                        title = next((p.get("text", "").strip()[:120] for p in content_of(row)
-                                      if p.get("type") == "text" and real_user_title(p.get("text"))), "")
+                    kind = row.get("type")
+                    if kind == "custom-title":
+                        name = row.get("customTitle")
+                        if name and (index == 1 or not previous_custom):
+                            custom_title = name
+                    elif kind == "agent-name":
+                        name = row.get("agentName")
+                        if name and (index == 1 or not previous_agent):
+                            agent_name = name
+                    elif kind == "ai-title":
+                        name = row.get("aiTitle")
+                        if name and (index == 1 or not previous_ai):
+                            ai_title = name
+                    elif index == 0 and kind == "user" and not first_user and not row.get("isMeta"):
+                        first_user = next((p.get("text", "").strip()[:120] for p in content_of(row)
+                                           if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
                     response.consume(row)
                     # Reuse the already loaded head/tail. Historical text-only
@@ -3145,11 +3173,8 @@ class ClaudeFiles:
             response.candidate = None
             turn.state = "idle"  # An incomplete final record may still be streaming.
             turn.ended = False
-        scanned = ""
-        if not title and info.st_size > len(head):
-            # Transcripts are append-only, so a title found once stays valid.
-            title = scanned = previous.get("scannedTitle", "")
-        if not bounded and not title and info.st_size > len(head):
+        if (not bounded and not (custom_title or self.lane_title(directory) or agent_name or ai_title or first_user)
+                and info.st_size > len(head)):
             # A long slash-command preamble can push the first real request out
             # of the head window. Stream only until that request, once per cache
             # version; ordinary lists retain their 32 KiB head/tail budget.
@@ -3161,11 +3186,25 @@ class ClaudeFiles:
                 if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain") or
                         row.get("parent_tool_use_id")):
                     continue
-                title = next((part.get("text", "").strip()[:120] for part in content_of(row)
-                              if part.get("type") == "text" and real_user_title(part.get("text"))), "")
-                if title:
-                    scanned = title
+                first_user = next((part.get("text", "").strip()[:120] for part in content_of(row)
+                                   if part.get("type") == "text" and real_user_title(part.get("text"))), "")
+                if first_user:
                     break
+        lane = self.lane_title(directory)
+        # Priority: user-set custom title, workflow lane directory, agent name,
+        # AI title, then the first real user message.
+        if custom_title:
+            title, title_native = custom_title, True
+        elif lane:
+            title, title_native = lane, True
+        elif agent_name:
+            title, title_native = agent_name, True
+        elif ai_title:
+            title, title_native = ai_title, True
+        elif first_user:
+            title, title_native = first_user, False
+        else:
+            title, title_native = "", False
         session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code · " + (Path(directory).name or "/"),
                    "directory": directory, "createdAt": created or timestamp(info.st_mtime),
                    "updatedAt": timestamp(info.st_mtime), "status": "idle",
@@ -3175,9 +3214,16 @@ class ClaudeFiles:
                      "autoArchiveEligible": entrypoint == "sdk-cli" and not interactive,
                      "metadataVersion": self.METADATA_VERSION}
         session["createdAtTrusted"] = bool(timestamp_seconds(created))
-        if scanned:
-            session["scannedTitle"] = scanned
-        elif bounded and not title and info.st_size > len(head):
+        session["titleNative"] = title_native
+        if custom_title:
+            session["titleCustom"] = custom_title
+        if agent_name:
+            session["titleAgent"] = agent_name
+        if ai_title:
+            session["titleAi"] = ai_title
+        if first_user:
+            session["scannedTitle"] = first_user
+        if bounded and not title and info.st_size > len(head):
             session["titlePending"] = True
         if previous.get("createdAtTrusted") and timestamp_seconds(previous.get("createdAt")):
             session.update(createdAt=previous["createdAt"], createdAtTrusted=True)
@@ -6759,7 +6805,8 @@ class Bridge:
             self.accounts = discover_claude_accounts(self.home, alias_output=alias_output,
                 registry=self.account_registry.value, include_hidden=True)
         self.file_accounts = {aid: ClaudeFiles(projects if projects is not None else
-                                              Path(account["configDir"]) / "projects", self.db)
+                                              Path(account["configDir"]) / "projects", self.db,
+                                              self.attach_policy)
                               for aid, account in self.accounts.items()}
         self.claude_signals = {aid: ClaudeSignals(account["configDir"]) for aid, account in self.accounts.items()}
         self.signals_lock = threading.Lock()
@@ -7386,7 +7433,7 @@ class Bridge:
                 self.account_registry.save(value)
             aid = row["id"]
             self.accounts[aid] = dict(row, hidden=False, isDefault=False)
-            self.file_accounts[aid] = ClaudeFiles(config / "projects", self.db)
+            self.file_accounts[aid] = ClaudeFiles(config / "projects", self.db, self.attach_policy)
             self.claude_signals[aid] = ClaudeSignals(config)
             self.accounts_changed()
             return dict(self.account_metadata(self.accounts[aid]), loggedIn=False)
@@ -9393,9 +9440,13 @@ class Bridge:
                     if stored["updatedAt"] < sessions[sid]["updatedAt"] or "state" not in stored:
                         stored["state"] = sessions[sid].get("state", "idle")
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
-                    if stored["title"] in ("Claude Code", "Antigravity") or not real_user_title(stored["title"]):
-                        stored["title"] = sessions[sid]["title"]
-                        stored["titlePending"] = sessions[sid].get("titlePending", False)
+                    native_title = sessions[sid]
+                    if (stored["title"] in ("Claude Code", "Antigravity") or not real_user_title(stored["title"])
+                            or (native_title.get("titleNative") and stored.get("titleAuto"))):
+                        stored["title"] = native_title["title"]
+                        stored["titlePending"] = native_title.get("titlePending", False)
+                        stored["titleNative"] = native_title.get("titleNative", False)
+                        stored.pop("titleAuto", None)
                     stored["status"] = sessions[sid]["status"]
                 if stored["backend"] == "claude" and sid not in self.runtimes:
                     # A recent bridge transcript is not evidence of a live CLI.
@@ -9519,8 +9570,10 @@ class Bridge:
                 session["lastUserAt"] = last_user_at
                 merge_response(session, value)
                 session["updatedAt"] = latest_timestamp(session["updatedAt"], value["updatedAt"])
-                if not real_user_title(session["title"]):
+                if not real_user_title(session["title"]) or (value.get("titleNative") and session.get("titleAuto")):
                     session["title"] = value["title"]
+                    session["titleNative"] = value.get("titleNative", False)
+                    session.pop("titleAuto", None)
                 session["status"] = native[0]["status"]
                 if value["nativeId"] in self.terminal_ids:
                     session["status"] = "active"
@@ -10578,6 +10631,9 @@ class Bridge:
         session.update(updatedAt=now(), status="idle", origin="app", state="idle", lastUserAt=time.time(), turnEnded=False)
         if session["title"] in ("Claude Code", "Antigravity"):
             session["title"] = text[:120] or "Ảnh đính kèm"
+            if backend == "claude":
+                # First-message naming is only a fallback; native names above it win.
+                session["titleAuto"] = True
         if requested_model:
             session["model"] = requested_model
         self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
