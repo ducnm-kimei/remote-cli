@@ -41,6 +41,7 @@ class Lane {
     this.liveOnTerminal,
     this.liveKind,
     this.parentSessionId,
+    this.treeParentId,
     this.waitingFor,
     this.projectRoot,
     this.model,
@@ -60,6 +61,7 @@ class Lane {
   final bool? liveOnTerminal;
   final String? liveKind;
   final String? parentSessionId;
+  final String? treeParentId;
   final String? waitingFor;
   String get key =>
       backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
@@ -136,6 +138,8 @@ class Lane {
     bool? liveOnTerminal,
     String? liveKind,
     String? parentSessionId,
+    String? treeParentId,
+    bool clearTreeParentId = false,
     String? waitingFor,
     bool clearWaitingFor = false,
     String? model,
@@ -155,6 +159,7 @@ class Lane {
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
     liveKind: liveKind ?? this.liveKind,
     parentSessionId: parentSessionId ?? this.parentSessionId,
+    treeParentId: clearTreeParentId ? null : treeParentId ?? this.treeParentId,
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     model: clearModel ? null : model ?? this.model,
     title: title ?? this.title,

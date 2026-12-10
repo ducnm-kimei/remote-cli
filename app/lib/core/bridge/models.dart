@@ -226,6 +226,7 @@ class BridgeSession {
           : null,
       liveKind = json['liveKind'] as String?,
       parentSessionId = json['parentSessionId'] as String?,
+      treeParentId = json['treeParentId'] as String?,
       waitingFor = json['waitingFor'] as String?,
       account = json['account'] as String?,
       accountLabel = json['accountLabel'] as String?,
@@ -259,6 +260,7 @@ class BridgeSession {
   final bool? liveOnTerminal;
   final String? liveKind;
   final String? parentSessionId;
+  final String? treeParentId;
   final String? waitingFor;
   final String? model;
   final String? account;

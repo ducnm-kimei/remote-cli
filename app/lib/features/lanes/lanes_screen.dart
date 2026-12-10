@@ -101,6 +101,19 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
     final wide = MediaQuery.sizeOf(context).width >= 900;
     final chatOnly = !wide && widget.selectedSessionId != null;
     if (chatOnly && selected != null) {
+      if (selected.liveKind == 'headless') {
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(selected.title),
+            leading: IconButton(
+              tooltip: 'Quay lại',
+              icon: const Icon(Icons.arrow_back),
+              onPressed: () => context.go(_serverPath),
+            ),
+          ),
+          body: const Center(child: Text('Phiên này không lưu nội dung')),
+        );
+      }
       return ChatScreen(
         key: ValueKey('${widget.serverId}/${selected.id}'),
         serverId: widget.serverId,
@@ -112,8 +125,8 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
     return Scaffold(
       appBar: AppBar(
         title: Text(
-          chatOnly
-              ? selected?.title ?? 'Lane'
+          chatOnly && selected != null
+              ? selected.title
               : profile?.name ?? 'Danh sách lane',
         ),
         leading: IconButton(
@@ -263,6 +276,11 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
 
   Widget _chat(Lane? lane) => lane == null
       ? ChatPlaceholder(selected: widget.selectedSessionId != null)
+      : lane.liveKind == 'headless'
+      ? const ChatPlaceholder(
+          title: 'Phiên này không lưu nội dung',
+          transcriptMissing: true,
+        )
       : ChatScreen(
           key: ValueKey('${widget.serverId}/${lane.id}'),
           serverId: widget.serverId,
@@ -638,10 +656,16 @@ class LaneBadges extends ConsumerWidget {
 }
 
 class ChatPlaceholder extends StatelessWidget {
-  const ChatPlaceholder({super.key, this.title, this.selected = false});
+  const ChatPlaceholder({
+    super.key,
+    this.title,
+    this.selected = false,
+    this.transcriptMissing = false,
+  });
 
   final String? title;
   final bool selected;
+  final bool transcriptMissing;
 
   @override
   Widget build(BuildContext context) => Center(
@@ -657,7 +681,7 @@ class ChatPlaceholder extends StatelessWidget {
               textAlign: TextAlign.center,
             ),
           const SizedBox(height: 12),
-          if (!selected)
+          if (!selected && !transcriptMissing)
             const Text(
               'Chọn một lane để xem cuộc trò chuyện.',
               textAlign: TextAlign.center,

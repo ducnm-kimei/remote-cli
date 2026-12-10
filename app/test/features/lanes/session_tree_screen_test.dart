@@ -1,0 +1,323 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
+import 'package:remote_cli/core/bridge/bridge_session_client.dart';
+import 'package:remote_cli/core/bridge/models.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/lanes/global_lanes_screen.dart';
+import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
+import 'package:remote_cli/features/servers/server_repository.dart';
+
+import '../../support/fake_chat.dart';
+import '../../support/fake_connection_manager.dart';
+import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
+import '../../support/server_fixtures.dart';
+import '../../support/sheet_test_support.dart';
+import 'refresh_bridge_fixture.dart';
+
+void main() {
+  setUpAll(loadSheetTestFonts);
+
+  final now = DateTime.utc(2026, 12, 10, 12);
+  Lane lane(
+    String id, {
+    String? title,
+    String? parentSessionId,
+    String? treeParentId,
+    int pendingQuestion = 0,
+    AgentSessionState? state,
+    SessionOrigin? origin,
+    int days = 0,
+  }) => Lane(
+    id: 'claude:$id',
+    backend: AgentBackendId.claude,
+    accountId: 'main',
+    title: title ?? id,
+    directory: '/fixture',
+    projectId: 'p',
+    updatedAt: now.subtract(Duration(days: days)),
+    createdAt: now.subtract(Duration(days: days + 1)),
+    parentSessionId: parentSessionId,
+    treeParentId: treeParentId,
+    pendingQuestion: pendingQuestion,
+    sessionState: state,
+    origin: origin,
+  );
+
+  Future<void> loadLogos(WidgetTester tester) async {
+    final context = tester.element(
+      find.byKey(const ValueKey('sheet-test-capture')),
+    );
+    await tester.runAsync(() async {
+      for (final id in AgentBackendId.values) {
+        if (id.asset case final asset?) {
+          await precacheImage(AssetImage(asset), context);
+        }
+      }
+    });
+    await tester.pumpAndSettle();
+  }
+
+  OpencodeClient treeCapableClient() {
+    final bridge = RefreshBridgeClient();
+    addTearDown(bridge.close);
+    final backend = BridgeSessionClient(
+      bridge,
+      AgentBackendId.claude,
+      BridgeBackendInfo.fromJson({
+        'id': 'claude',
+        'installed': true,
+        'capabilities': {
+          'sessions': true,
+          'history': true,
+          'prompt': true,
+          'sessionTree': true,
+        },
+      }),
+    );
+    return MultiAgentClient(
+      opencode: null,
+      backends: {AgentBackendId.claude: backend},
+      bridge: bridge,
+    );
+  }
+
+  Future<ProviderContainer> setup(
+    WidgetTester tester, {
+    required List<Lane> lanes,
+    bool sessionTree = false,
+    Size size = const Size(430, 1400),
+  }) async {
+    usePhoneViewport(tester);
+    tester.view.physicalSize = size;
+    final client = FakeChatClient();
+    final manager = FakeConnectionManager({
+      'server': const ServerConnection(status: ConnectionStatus.ready),
+    })..clients['server'] = client;
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        connectionManagerProvider.overrideWith(() => manager),
+        laneClientProvider('server')
+            .overrideWithValue(sessionTree ? treeCapableClient() : client),
+        staleLaneClockProvider.overrideWithValue(() => now),
+        lanesControllerProvider('server').overrideWith(
+          () => FakeLanesController(
+            'server',
+            LaneState(
+              projects: [OpencodeProject(id: 'p', worktree: '/fixture')],
+              lanes: {for (final lane in lanes) lane.key: lane},
+            ),
+          ),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(
+          testServer(
+            id: 'server',
+            name: 'Mac',
+          ).withBackends(AgentBackendId.values.toSet()),
+          secret: testPasswordSecret,
+        );
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const SheetTestApp(
+          home: GlobalLanesScreen(initialServerId: 'server'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return container;
+  }
+
+  Finder row(String id) =>
+      find.byKey(ValueKey('session-row-server/claude:$id'));
+
+  testWidgets('renders leader, task and phase with indentation', (
+    tester,
+  ) async {
+    await setup(
+      tester,
+      lanes: [
+        lane('leader', title: 'Leader S10'),
+        lane('task', title: 'Task S10-01', parentSessionId: 'claude:leader'),
+        lane('phase', title: 'Phase build', parentSessionId: 'claude:task'),
+      ],
+    );
+
+    expect(row('leader'), findsOneWidget);
+    expect(row('task'), findsOneWidget);
+    expect(row('phase'), findsOneWidget);
+    expect(find.text('└'), findsNWidgets(2));
+    expect(find.textContaining('con của'), findsNothing);
+
+    final leaderY = tester.getTopLeft(row('leader')).dy;
+    final taskY = tester.getTopLeft(row('task')).dy;
+    final phaseY = tester.getTopLeft(row('phase')).dy;
+    expect(leaderY, lessThan(taskY));
+    expect(taskY, lessThan(phaseY));
+    expect(
+      tester.getTopLeft(find.text('Task S10-01')).dx,
+      greaterThan(tester.getTopLeft(find.text('Leader S10')).dx),
+    );
+  });
+
+  testWidgets('collapsing a parent hides children and surfaces attention', (
+    tester,
+  ) async {
+    await setup(
+      tester,
+      lanes: [
+        lane('leader', title: 'Leader S10'),
+        lane('task', title: 'Task', parentSessionId: 'claude:leader'),
+        lane(
+          'phase',
+          title: 'Phase',
+          parentSessionId: 'claude:task',
+          pendingQuestion: 1,
+        ),
+      ],
+    );
+
+    expect(row('task'), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey('session-toggle-server/claude:leader')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(row('task'), findsNothing);
+    expect(row('phase'), findsNothing);
+    expect(find.text('1 phiên con · cần chú ý'), findsOneWidget);
+
+    await tester.tap(
+      find.byKey(const ValueKey('session-toggle-server/claude:leader')),
+    );
+    await tester.pumpAndSettle();
+    expect(row('task'), findsOneWidget);
+    expect(row('phase'), findsOneWidget);
+  });
+
+  testWidgets('missing parent keeps the child visible with a label', (
+    tester,
+  ) async {
+    await setup(
+      tester,
+      lanes: [
+        lane('orphan', title: 'Orphan phase', parentSessionId: 'claude:gone'),
+      ],
+    );
+
+    expect(row('orphan'), findsOneWidget);
+    expect(find.textContaining('con của'), findsOneWidget);
+  });
+
+  testWidgets('tree capability prefers treeParentId over parentSessionId', (
+    tester,
+  ) async {
+    await setup(
+      tester,
+      sessionTree: true,
+      lanes: [
+        lane('leader', title: 'Leader'),
+        lane('old-parent', title: 'Old parent'),
+        lane(
+          'task',
+          title: 'Task',
+          parentSessionId: 'claude:old-parent',
+          treeParentId: 'claude:leader',
+        ),
+      ],
+    );
+
+    expect(
+      tester.getTopLeft(find.text('Task')).dx,
+      greaterThan(tester.getTopLeft(find.text('Leader')).dx),
+    );
+    expect(
+      find.byKey(const ValueKey('session-toggle-server/claude:leader')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('session-toggle-server/claude:old-parent')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('legacy server still nests through parentSessionId', (
+    tester,
+  ) async {
+    await setup(
+      tester,
+      lanes: [
+        lane('leader', title: 'Leader'),
+        lane('task', title: 'Task', parentSessionId: 'claude:leader'),
+      ],
+    );
+
+    expect(row('task'), findsOneWidget);
+    expect(find.text('└'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('session-toggle-server/claude:leader')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('completed children collapse into a row under the parent', (
+    tester,
+  ) async {
+    await setup(
+      tester,
+      lanes: [
+        lane('leader', title: 'Leader'),
+        lane(
+          'old-child',
+          title: 'Done phase',
+          parentSessionId: 'claude:leader',
+          origin: SessionOrigin.background,
+          state: AgentSessionState.finished,
+          days: 3,
+        ),
+      ],
+    );
+
+    expect(
+      find.byKey(const ValueKey('completed-children-server/claude:leader')),
+      findsOneWidget,
+    );
+    expect(row('old-child'), findsNothing);
+    expect(find.text('đã xong (1)'), findsOneWidget);
+
+    await tester.tap(
+      find.byKey(const ValueKey('completed-children-server/claude:leader')),
+    );
+    await tester.pumpAndSettle();
+    expect(row('old-child'), findsOneWidget);
+  });
+
+  testWidgets('golden: three-level session tree', (tester) async {
+    await setup(
+      tester,
+      lanes: [
+        lane('leader', title: 'Leader S10'),
+        lane('task', title: 'Task S10-01', parentSessionId: 'claude:leader'),
+        lane('phase', title: 'Phase build', parentSessionId: 'claude:task'),
+      ],
+    );
+    await loadLogos(tester);
+    await expectLater(
+      find.byKey(const ValueKey('sheet-test-capture')),
+      matchesGoldenFile('goldens/session_tree.png'),
+    );
+  });
+}

@@ -155,6 +155,9 @@ LaneState laneSnapshot({
       parentSessionId: session is AccountSession
           ? jsonString(session.toJson()['parentSessionId'])
           : null,
+      treeParentId: session is AccountSession
+          ? jsonString(session.toJson()['treeParentId'])
+          : null,
       waitingFor: session is AccountSession ? session.source.waitingFor : null,
       title: session.title,
       model: session.model,
@@ -324,6 +327,9 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       parentSessionId: info.containsKey('parentSessionId')
           ? jsonString(info['parentSessionId'])
           : old?.parentSessionId,
+      treeParentId: info.containsKey('treeParentId')
+          ? jsonString(info['treeParentId'])
+          : old?.treeParentId,
       waitingFor: info.containsKey('waitingFor')
           ? jsonString(info['waitingFor'])
           : old?.waitingFor,

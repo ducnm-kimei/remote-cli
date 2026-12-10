@@ -456,4 +456,41 @@ void main() {
     expect(() => state.projects.clear(), throwsUnsupportedError);
     expect(() => state.groups.single.lanes.clear(), throwsUnsupportedError);
   });
+
+  test('treeParentId updates, and an explicit null clears the old parent', () {
+    var state = apply(LaneState(projects: [project]), created('ses_1'));
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': {
+          'id': 'ses_1',
+          'projectID': 'p',
+          'directory': '/workspace/backend',
+          'treeParentId': 'claude:leader',
+          'time': {
+            'created': time.millisecondsSinceEpoch,
+            'updated': time.millisecondsSinceEpoch,
+          },
+        },
+      }),
+    );
+    expect(state.lanes['ses_1']!.treeParentId, 'claude:leader');
+
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': {
+          'id': 'ses_1',
+          'projectID': 'p',
+          'directory': '/workspace/backend',
+          'treeParentId': null,
+          'time': {
+            'created': time.millisecondsSinceEpoch,
+            'updated': time.millisecondsSinceEpoch,
+          },
+        },
+      }),
+    );
+    expect(state.lanes['ses_1']!.treeParentId, isNull);
+  });
 }

@@ -1024,6 +1024,7 @@ class AccountSession extends OpencodeSession {
                   source.parentSessionId!.startsWith('opencode:')
               ? source.parentSessionId
               : backendSessionId(backend, source.parentSessionId!)),
+    'treeParentId': source.treeParentId,
     'waitingFor': source.waitingFor,
     if (source.error.isNotEmpty) 'error': source.error,
     'needsRecovery': source.needsRecovery,

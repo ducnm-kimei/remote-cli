@@ -819,7 +819,15 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Đang chạy (workflow)'), findsNWidgets(2));
-      expect(find.textContaining('con của Workflow parent'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('session-row-mac/claude:parent')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('session-row-mac/claude:child')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('con của'), findsNothing);
       expect(find.textContaining('Workflow'), findsWidgets);
     },
   );
