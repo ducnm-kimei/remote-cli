@@ -47,7 +47,7 @@ void main() {
     await tester.tap(find.text('Gắn'));
     await tester.pumpAndSettle();
     expect(calls, 1);
-    expect(find.text('Đã gắn điều khiển'), findsOneWidget);
+    expect(find.text('Đã gắn'), findsOneWidget);
     expect(find.text('Gắn điều khiển'), findsNothing);
   });
 
