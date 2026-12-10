@@ -2,6 +2,7 @@ import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/project_label.dart';
 import '../../core/agents/session_classification.dart';
 export '../../core/agents/session_classification.dart';
+import '../../core/bridge/models.dart' show BackgroundWork;
 import '../../core/opencode/models.dart';
 import '../../core/opencode/todo.dart';
 import 'assistant_response.dart';
@@ -41,8 +42,11 @@ class Lane {
     this.liveOnTerminal,
     this.liveKind,
     this.parentSessionId,
+    this.treeParentId,
     this.waitingFor,
     this.projectRoot,
+    this.model,
+    this.backgroundWork = BackgroundWork.none,
   });
 
   final String id;
@@ -59,6 +63,7 @@ class Lane {
   final bool? liveOnTerminal;
   final String? liveKind;
   final String? parentSessionId;
+  final String? treeParentId;
   final String? waitingFor;
   String get key =>
       backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
@@ -68,6 +73,8 @@ class Lane {
   final String directory;
   final String projectId;
   final String? projectRoot;
+  final String? model;
+  final BackgroundWork backgroundWork;
   final LaneStatus status;
   final int pendingPermission;
   final int pendingQuestion;
@@ -134,8 +141,13 @@ class Lane {
     bool? liveOnTerminal,
     String? liveKind,
     String? parentSessionId,
+    String? treeParentId,
+    bool clearTreeParentId = false,
     String? waitingFor,
     bool clearWaitingFor = false,
+    String? model,
+    bool clearModel = false,
+    BackgroundWork? backgroundWork,
   }) => Lane(
     id: id,
     backend: backend ?? this.backend,
@@ -151,7 +163,10 @@ class Lane {
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
     liveKind: liveKind ?? this.liveKind,
     parentSessionId: parentSessionId ?? this.parentSessionId,
+    treeParentId: clearTreeParentId ? null : treeParentId ?? this.treeParentId,
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
+    model: clearModel ? null : model ?? this.model,
+    backgroundWork: backgroundWork ?? this.backgroundWork,
     title: title ?? this.title,
     directory: directory ?? this.directory,
     projectId: projectId ?? this.projectId,

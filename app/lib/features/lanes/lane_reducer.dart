@@ -1,6 +1,7 @@
 import '../../core/opencode/models.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/models.dart' show BackgroundWork;
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/chat_models.dart';
 import '../progress/progress_state.dart';
@@ -8,6 +9,14 @@ import 'lane_state.dart';
 import 'assistant_response.dart';
 
 DateTime _latest(DateTime a, DateTime? b) => b != null && b.isAfter(a) ? b : a;
+
+bool _temporarySessionTitle(String? title) {
+  final value = title?.trim() ?? '';
+  return value.isEmpty ||
+      value == 'Claude Code' ||
+      value == 'Antigravity' ||
+      value.startsWith('Claude Code · ');
+}
 
 bool _activityEvent(String type) =>
     type.startsWith('message.') ||
@@ -147,8 +156,13 @@ LaneState laneSnapshot({
       parentSessionId: session is AccountSession
           ? jsonString(session.toJson()['parentSessionId'])
           : null,
+      treeParentId: session is AccountSession
+          ? jsonString(session.toJson()['treeParentId'])
+          : null,
       waitingFor: session is AccountSession ? session.source.waitingFor : null,
+      backgroundWork: session.backgroundWork,
       title: session.title,
+      model: session.model,
       directory: session.directory.isEmpty
           ? project.worktree
           : session.directory,
@@ -315,10 +329,26 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       parentSessionId: info.containsKey('parentSessionId')
           ? jsonString(info['parentSessionId'])
           : old?.parentSessionId,
+      treeParentId: info.containsKey('treeParentId')
+          ? jsonString(info['treeParentId'])
+          : old?.treeParentId,
       waitingFor: info.containsKey('waitingFor')
           ? jsonString(info['waitingFor'])
           : old?.waitingFor,
-      title: jsonString(info['title']) ?? old?.title ?? session.title,
+      backgroundWork: info.containsKey('backgroundWork')
+          ? BackgroundWork.fromJson(info['backgroundWork'])
+          : old?.backgroundWork ?? BackgroundWork.none,
+      model: info.containsKey('model') ? jsonString(info['model']) : old?.model,
+      title: () {
+        final incoming = jsonString(info['title']);
+        final previous = old?.title ?? session.title;
+        if (incoming == null ||
+            (_temporarySessionTitle(incoming) &&
+                !_temporarySessionTitle(previous))) {
+          return previous;
+        }
+        return incoming;
+      }(),
       directory: session.directory.isEmpty
           ? project.worktree
           : session.directory,

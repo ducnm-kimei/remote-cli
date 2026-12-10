@@ -20,6 +20,7 @@ class BackendCapabilities {
     this.compactReason,
     this.terminalQueue = false,
     this.bgAttach = false,
+    this.sessionTree = false,
   });
 
   const BackendCapabilities.opencode({
@@ -40,6 +41,7 @@ class BackendCapabilities {
        forceArchive = true,
        terminalQueue = false,
        bgAttach = false,
+       sessionTree = false,
        imageInputReason = null;
 
   factory BackendCapabilities.bridge(
@@ -69,6 +71,7 @@ class BackendCapabilities {
         compactReason: values?['compact'] == true
             ? null
             : 'Chưa xác minh được nén context qua giao thức Codex trên server.',
+        sessionTree: values?['sessionTree'] == true,
       );
     }
     final claude = backend == AgentBackendId.claude;
@@ -97,6 +100,7 @@ class BackendCapabilities {
           : values?['compactReason'] as String? ?? 'Bridge chưa xác minh CLI hỗ trợ nén context. Hãy cập nhật bridge/CLI.',
       terminalQueue: values?['terminalQueue'] == true,
       bgAttach: values?['bgAttach'] == true,
+      sessionTree: values?['sessionTree'] == true,
     );
   }
 
@@ -110,6 +114,7 @@ class BackendCapabilities {
   final String? compactReason;
   final bool terminalQueue;
   final bool bgAttach;
+  final bool sessionTree;
 }
 
 AgentBackendId backendForSession(String id) {

@@ -197,9 +197,40 @@ class BridgeInfo {
   final List<BridgeBackendInfo> backends;
 }
 
+class BackgroundWork {
+  const BackgroundWork({this.count = 0, this.since});
+  factory BackgroundWork.fromJson(dynamic value) {
+    if (value is! Map) return const BackgroundWork();
+    final count = value['count'];
+    final since = value['since'];
+    return BackgroundWork(
+      count: count is int && count > 0 ? count : 0,
+      since: since is num && since > 0
+          ? DateTime.fromMillisecondsSinceEpoch(
+              (since * 1000).round(),
+              isUtc: true,
+            )
+          : null,
+    );
+  }
+
+  static const none = BackgroundWork();
+
+  final int count;
+  final DateTime? since;
+
+  bool get active => count > 0;
+
+  Map<String, dynamic> toJson() => {
+    'count': count,
+    if (since != null) 'since': since!.millisecondsSinceEpoch / 1000,
+  };
+}
+
 class BridgeSession {
   BridgeSession.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
+      backgroundWork = BackgroundWork.fromJson(json['backgroundWork']),
       backend = json['backend'] as String,
       title = json['title'] as String,
       directory = json['directory'] as String,
@@ -226,6 +257,7 @@ class BridgeSession {
           : null,
       liveKind = json['liveKind'] as String?,
       parentSessionId = json['parentSessionId'] as String?,
+      treeParentId = json['treeParentId'] as String?,
       waitingFor = json['waitingFor'] as String?,
       account = json['account'] as String?,
       accountLabel = json['accountLabel'] as String?,
@@ -246,6 +278,7 @@ class BridgeSession {
   final String backend;
   final String title;
   final String directory;
+  final BackgroundWork backgroundWork;
   final DateTime createdAt;
   final DateTime updatedAt;
   final bool createdAtTrusted;
@@ -259,6 +292,7 @@ class BridgeSession {
   final bool? liveOnTerminal;
   final String? liveKind;
   final String? parentSessionId;
+  final String? treeParentId;
   final String? waitingFor;
   final String? model;
   final String? account;

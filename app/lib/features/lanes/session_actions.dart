@@ -69,6 +69,36 @@ Future<bool> confirmSessionDeletion(BuildContext context, int count) async =>
     ) ==
     true;
 
+Future<bool> confirmArchiveTree(
+  BuildContext context, {
+  required int total,
+  required int running,
+  required int waiting,
+}) async =>
+    await showCupertinoModalPopup<bool>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Lưu trữ cả cây phiên?'),
+        message: Text(
+          'Sẽ đóng $total phiên con ($running đang chạy, $waiting chờ bạn). '
+          'Cha vẫn giữ lịch sử. Phiên con đang chạy có thể không đóng được '
+          'nếu server chưa hỗ trợ.',
+        ),
+        actions: [
+          CupertinoActionSheetAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: Text('Lưu trữ $total phiên con'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    ) ==
+    true;
+
 Future<bool> confirmForceArchive(BuildContext context) async =>
     await showCupertinoModalPopup<bool>(
       context: context,

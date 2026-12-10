@@ -112,8 +112,8 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
     return Scaffold(
       appBar: AppBar(
         title: Text(
-          chatOnly
-              ? selected?.title ?? 'Lane'
+          chatOnly && selected != null
+              ? selected.title
               : profile?.name ?? 'Danh sách lane',
         ),
         leading: IconButton(
@@ -618,6 +618,13 @@ class LaneBadges extends ConsumerWidget {
         Text('⚠️ Chờ duyệt (${lane.pendingPermission})'),
       if (lane.pendingQuestion > 0)
         Text('❓ Chờ trả lời (${lane.pendingQuestion})'),
+      if (lane.backgroundWork.active)
+        Text(
+          lane.backgroundWork.count > 1
+              ? '⏳ Đang xử lý nền (${lane.backgroundWork.count})'
+              : '⏳ Đang xử lý nền',
+          style: TextStyle(fontSize: 12, color: Colors.blueGrey.shade600),
+        ),
       if (staleLaneLabel(lane, ref.read(staleLaneClockProvider)())
           case final label?)
         Text(
@@ -638,10 +645,16 @@ class LaneBadges extends ConsumerWidget {
 }
 
 class ChatPlaceholder extends StatelessWidget {
-  const ChatPlaceholder({super.key, this.title, this.selected = false});
+  const ChatPlaceholder({
+    super.key,
+    this.title,
+    this.selected = false,
+    this.transcriptMissing = false,
+  });
 
   final String? title;
   final bool selected;
+  final bool transcriptMissing;
 
   @override
   Widget build(BuildContext context) => Center(
@@ -657,7 +670,7 @@ class ChatPlaceholder extends StatelessWidget {
               textAlign: TextAlign.center,
             ),
           const SizedBox(height: 12),
-          if (!selected)
+          if (!selected && !transcriptMissing)
             const Text(
               'Chọn một lane để xem cuộc trò chuyện.',
               textAlign: TextAlign.center,
