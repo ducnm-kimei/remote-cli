@@ -157,6 +157,18 @@ class ChatController extends Notifier<ChatState> {
       laneClientProvider(key.serverId),
       (_, client) => _setClient(client),
     );
+    ref.listen(
+      lanesControllerProvider(key.serverId)
+          .select((state) => state.lanes[key.sessionId]?.model),
+      (_, model) {
+        final next = key.sessionId.startsWith('claude:') ? model : null;
+        if (!ref.mounted || next == state.sessionModel) return;
+        state = state.copyWith(
+          sessionModel: next,
+          clearSessionModel: next == null,
+        );
+      },
+    );
     final subscription = lanes.events.listen(_onEvent);
     _startPolling();
     ref.onCancel(_stopTimers);
@@ -193,6 +205,7 @@ class ChatController extends Notifier<ChatState> {
       liveKind: lane?.liveKind,
       sessionState: lane?.sessionState,
       waitingFor: lane?.waitingFor,
+      sessionModel: lane?.backend == AgentBackendId.claude ? lane?.model : null,
       authRequired:
           backend != null &&
           backend != AgentBackendId.opencode &&
@@ -417,6 +430,18 @@ class ChatController extends Notifier<ChatState> {
               .agent(info['agent'] as String);
         }
       }
+      if (event.type == 'session.updated' &&
+          _client is BridgeSessionClient &&
+          key.sessionId.startsWith('claude:')) {
+        final info = jsonObject(event.properties['info']);
+        if (info.containsKey('model')) {
+          final model = jsonString(info['model']);
+          state = state.copyWith(
+            sessionModel: model,
+            clearSessionModel: model == null,
+          );
+        }
+      }
       if (event.type == 'message.refresh') {
         if (_refreshing != null) {
           _refreshAgain = true;
@@ -579,6 +604,12 @@ class ChatController extends Notifier<ChatState> {
                   clearLiveKind: session.liveKind == null,
                   waitingFor: session.waitingFor,
                   clearWaitingFor: session.waitingFor == null,
+                  sessionModel: key.sessionId.startsWith('claude:')
+                      ? session.model
+                      : null,
+                  clearSessionModel:
+                      !key.sessionId.startsWith('claude:') ||
+                      session.model == null,
                 );
                 ref
                     .read(lanesControllerProvider(key.serverId).notifier)

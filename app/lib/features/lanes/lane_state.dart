@@ -43,6 +43,7 @@ class Lane {
     this.parentSessionId,
     this.waitingFor,
     this.projectRoot,
+    this.model,
   });
 
   final String id;
@@ -68,6 +69,7 @@ class Lane {
   final String directory;
   final String projectId;
   final String? projectRoot;
+  final String? model;
   final LaneStatus status;
   final int pendingPermission;
   final int pendingQuestion;
@@ -136,6 +138,8 @@ class Lane {
     String? parentSessionId,
     String? waitingFor,
     bool clearWaitingFor = false,
+    String? model,
+    bool clearModel = false,
   }) => Lane(
     id: id,
     backend: backend ?? this.backend,
@@ -152,6 +156,7 @@ class Lane {
     liveKind: liveKind ?? this.liveKind,
     parentSessionId: parentSessionId ?? this.parentSessionId,
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
+    model: clearModel ? null : model ?? this.model,
     title: title ?? this.title,
     directory: directory ?? this.directory,
     projectId: projectId ?? this.projectId,

@@ -87,6 +87,7 @@ class FakeBridge {
   bool needsRecovery = false;
   bool autoRecover = false;
   bool reportsRecovery = true;
+  String? sessionModel = 'haiku';
   int permissionStatus = 200;
   int replyStatus = 200;
   Completer<void>? eventsGate;
@@ -100,7 +101,7 @@ class FakeBridge {
     'createdAt': '2026-12-05T10:00:00Z',
     'updatedAt': '2026-12-05T10:01:50Z',
     'status': status,
-    'model': 'haiku',
+    if (sessionModel != null) 'model': sessionModel,
     if (reportsRecovery) 'needsRecovery': needsRecovery,
   };
   Map<String, dynamic> get info => {

@@ -149,6 +149,7 @@ LaneState laneSnapshot({
           : null,
       waitingFor: session is AccountSession ? session.source.waitingFor : null,
       title: session.title,
+      model: session.model,
       directory: session.directory.isEmpty
           ? project.worktree
           : session.directory,
@@ -318,6 +319,7 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       waitingFor: info.containsKey('waitingFor')
           ? jsonString(info['waitingFor'])
           : old?.waitingFor,
+      model: info.containsKey('model') ? jsonString(info['model']) : old?.model,
       title: jsonString(info['title']) ?? old?.title ?? session.title,
       directory: session.directory.isEmpty
           ? project.worktree

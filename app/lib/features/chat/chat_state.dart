@@ -34,6 +34,7 @@ class ChatState {
     this.sessionError,
     this.authRequired = false,
     this.options = const ChatOptions(),
+    this.sessionModel,
     this.revision = 0,
     Map<String, PartAddress> requestAnchors = const {},
     Map<ProgressEntry, PartAddress> progressAnchors = const {},
@@ -99,7 +100,18 @@ class ChatState {
   final String? sessionError;
   final bool authRequired;
   final ChatOptions options;
+  final String? sessionModel;
   final int revision;
+
+  ChatModel? get sessionChatModel {
+    final id = sessionModel;
+    if (id == null || id.isEmpty) return null;
+    return options.models
+            .where((model) => model.id == id || model.modelId == id)
+            .firstOrNull ??
+        ChatModel(providerId: '', modelId: id);
+  }
+
   bool get busy => status == 'busy' || status == 'retry';
 
   bool get thinking {
@@ -183,6 +195,8 @@ class ChatState {
     String? sessionError,
     bool? authRequired,
     ChatOptions? options,
+    String? sessionModel,
+    bool clearSessionModel = false,
     int? revision,
     bool clearError = false,
     bool clearSessionError = false,
@@ -220,6 +234,7 @@ class ChatState {
     sessionError: clearSessionError ? null : sessionError ?? this.sessionError,
     authRequired: authRequired ?? this.authRequired,
     options: options ?? this.options,
+    sessionModel: clearSessionModel ? null : sessionModel ?? this.sessionModel,
     revision: revision ?? this.revision,
     requestAnchors: requestAnchors ?? this.requestAnchors,
     progressAnchors: progressAnchors ?? this.progressAnchors,

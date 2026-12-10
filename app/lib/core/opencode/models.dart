@@ -129,6 +129,7 @@ class OpencodeSession {
     this.archivedAt,
     this.backend = AgentBackendId.opencode,
     this.projectRoot,
+    this.model,
   });
 
   final String id;
@@ -142,6 +143,7 @@ class OpencodeSession {
   final DateTime? archivedAt;
   final AgentBackendId backend;
   final String? projectRoot;
+  final String? model;
 
   factory OpencodeSession.fromJson(Map<String, dynamic> json) {
     final time = jsonObject(json['time']);
@@ -171,6 +173,7 @@ class OpencodeSession {
     'projectID': projectId,
     'directory': directory,
     if (projectRoot != null) 'projectRoot': projectRoot,
+    if (model != null) 'model': model,
     'title': title,
     if (backend != AgentBackendId.opencode) 'backend': backend.name,
     if (parentId != null) 'parentID': parentId,

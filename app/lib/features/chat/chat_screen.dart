@@ -1031,7 +1031,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ),
     );
     final model =
-        preferences.model ?? state.lastModel ?? state.options.defaultModel;
+        preferences.model ??
+        state.lastModel ??
+        state.sessionChatModel ??
+        state.options.defaultModel;
     final catalogModel = state.options.models
         .where((option) => option.id == model?.id)
         .firstOrNull;

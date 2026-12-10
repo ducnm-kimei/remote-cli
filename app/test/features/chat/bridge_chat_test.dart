@@ -114,6 +114,53 @@ void main() {
     await fake.close();
   });
 
+  test(
+    'shows the bridge session model without sending it until chosen',
+    () async {
+      expect(chat.read().sessionModel, 'haiku');
+      expect(chat.read().sessionChatModel?.modelId, 'haiku');
+      final controller = container.read(chatControllerProvider(key).notifier);
+      expect(await controller.send('pong'), isTrue);
+      await until(
+        () => container.read(outboxControllerProvider('server')).items.isEmpty,
+      );
+      expect(fake.prompts, hasLength(1));
+      expect(fake.prompts.single.containsKey('model'), isFalse);
+    },
+  );
+
+  test('uses the chosen model over the bridge session model', () async {
+    final controller = container.read(chatControllerProvider(key).notifier);
+    await controller.selectModel(
+      const ChatModel(providerId: 'claude', modelId: 'sonnet'),
+    );
+    expect(
+      container.read(chatPreferencesProvider(key)).model?.modelId,
+      'sonnet',
+    );
+    expect(chat.read().sessionModel, 'haiku');
+    expect(await controller.send('pong'), isTrue);
+    await until(
+      () => container.read(outboxControllerProvider('server')).items.isEmpty,
+    );
+    expect(fake.prompts.single['model'], 'sonnet');
+  });
+
+  test(
+    'accepts a session model id outside the picker list and updates',
+    () async {
+      fake.sessionModel = 'claude-sonnet-5-5';
+      await fake.emit('session.updated', fake.session);
+      await until(() => chat.read().sessionModel == 'claude-sonnet-5-5');
+      expect(chat.read().sessionChatModel?.modelId, 'claude-sonnet-5-5');
+
+      fake.sessionModel = null;
+      await fake.emit('session.updated', fake.session);
+      await until(() => chat.read().sessionModel == null);
+      expect(chat.read().sessionChatModel, isNull);
+    },
+  );
+
   test('Claude history uses measured input and cache for budget warnings with no guessed model window', () async {
     expect(chat.read().lastAssistant?.tokens, isEmpty); // Legacy bridge.
     fake.history.last['tokens'] = {

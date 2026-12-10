@@ -207,6 +207,7 @@ class BridgeSessionClient extends OpencodeClient
       directory: session.directory,
       projectId: 'bridge:${session.directory}',
       title: session.title,
+      model: session.model,
       updatedAt: session.updatedAt,
       createdAt: session.createdAtTrusted
           ? responseTime(session.createdAt.toIso8601String())
@@ -980,6 +981,7 @@ class AccountSession extends OpencodeSession {
     required super.directory,
     required super.projectId,
     required super.title,
+    super.model,
     super.parentId,
     super.updatedAt,
     super.createdAt,
@@ -991,6 +993,7 @@ class AccountSession extends OpencodeSession {
   @override
   Map<String, dynamic> toJson() => {
     ...super.toJson(),
+    'model': source.model,
     'account': source.account,
     'accountLabel': source.accountLabel,
     'terminalActive': source.status == BridgeSessionStatus.active,
