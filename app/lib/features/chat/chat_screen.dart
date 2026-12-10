@@ -1203,7 +1203,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           top: false,
           child: Column(
             children: [
-              if (state.liveOnTerminal && !accountLimited)
+              if (state.liveOnTerminal &&
+                  !accountLimited &&
+                  !(widget.lane.backend == AgentBackendId.claude &&
+                      !state.externalReadOnly &&
+                      !queueMode &&
+                      state.terminalBusy))
                 Padding(
                   key: const ValueKey('terminal-live-banner'),
                   padding: const EdgeInsets.symmetric(
@@ -1217,27 +1222,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ? 'Phiên đang mở ở terminal.'
                         : queueMode
                         ? 'Phiên mở qua rcc — tin nhắn vào hàng đợi terminal, gửi khi rảnh hoặc chọn gửi ngay.'
-                        : state.terminalBusy
-                        ? terminalBusyMessage
                         : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
-                  ),
-                ),
-              if (state.liveOnTerminal &&
-                  !accountLimited &&
-                  !queueMode &&
-                  widget.lane.backend == AgentBackendId.claude)
-                Padding(
-                  key: const ValueKey('rcc-queue-hint'),
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                  child: Text(
-                    'Mở phiên bằng "rcc claude" để gửi tin khi terminal bận.',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: IosColors.resolve(
-                        IosColors.secondaryLabel,
-                        context,
-                      ),
-                    ),
                   ),
                 ),
               if (state.liveKind == 'headless' && !accountLimited)
@@ -1245,14 +1230,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   key: ValueKey('workflow-live-banner'),
                   padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   child: Text('Phiên đang do workflow điều khiển — chỉ xem'),
-                ),
-              if (canBgAttach)
-                Padding(
-                  key: const ValueKey('bg-attach-control'),
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: BgAttachControl(
-                    attach: () => bgClient!.attachControl(widget.lane.id),
-                  ),
                 ),
               if (state.waitingFor != null && !accountLimited)
                 Padding(
@@ -1274,84 +1251,101 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   ),
                 ),
                 child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    if (capabilities.models)
-                      Flexible(
-                        flex: 4,
-                        child: ChatControl(
-                          label: model?.name ?? model?.modelId ?? 'Model',
-                          tooltip: 'Chọn model',
-                          dropdown: true,
-                          onPressed: () => _chooseModel(state, model),
-                        ),
-                      ),
-                    if (capabilities.agents)
-                      Flexible(
-                        flex: 3,
-                        child: ChatControl(
-                          label: 'Agent: ${agent ?? 'mặc định'}',
-                          tooltip: 'Chọn agent',
-                          dropdown: true,
-                          onPressed: () => _chooseAgent(state, agent),
-                        ),
-                      ),
-                    if (capabilities.compact ||
-                        capabilities.handoff &&
-                            (widget.lane.backend == AgentBackendId.opencode ||
-                                lastUsage(state.messages) != null))
-                      Flexible(
-                        flex: 2,
-                        child: ChatContextControl(
-                          decision: decision,
-                          usageKnown:
-                              widget.lane.backend == AgentBackendId.opencode ||
-                              lastUsage(state.messages) != null,
-                          budget: handoffData?.settings.budget ?? 150000,
-                          onTap: () => showCupertinoDialog<void>(
-                            context: context,
-                            builder: (dialogContext) => CupertinoAlertDialog(
-                              title: const Text('Context của lane'),
-                              content: Text(
-                                '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
-                                '${widget.lane.backend == AgentBackendId.opencode ? 'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo.' : 'Chọn tài khoản/CLI đích để bàn giao khi phiên rảnh.'} Không ngắt agent đang chạy.'
-                                '${capabilities.compact ? '\nNén context trong phiên hiện tại khi bạn bấm Nén.' : '\n${capabilities.compactReason ?? 'CLI chưa hỗ trợ nén context.'}'}',
+                    Expanded(
+                      child: Row(
+                        mainAxisAlignment: canBgAttach
+                            ? MainAxisAlignment.start
+                            : MainAxisAlignment.center,
+                        children: [
+                          if (capabilities.models)
+                            Flexible(
+                              flex: 4,
+                              child: ChatControl(
+                                label: model?.name ?? model?.modelId ?? 'Model',
+                                tooltip: 'Chọn model',
+                                dropdown: true,
+                                onPressed: () => _chooseModel(state, model),
                               ),
-                              actions: [
-                                CupertinoDialogAction(
-                                  onPressed: () => Navigator.pop(dialogContext),
-                                  child: const Text('Đóng'),
-                                ),
-                                if (capabilities.compact)
-                                  CupertinoDialogAction(
-                                    key: const ValueKey('compact-context'),
-                                    onPressed: compactBlocked
-                                        ? null
-                                        : () {
-                                            Navigator.pop(dialogContext);
-                                            compactNow();
-                                          },
-                                    child: const Text('Nén'),
-                                  ),
-                                if (capabilities.handoff)
-                                  CupertinoDialogAction(
-                                    onPressed: contextActionBlocked
-                                        ? null
-                                        : () {
-                                            Navigator.pop(dialogContext);
-                                            handoffNow();
-                                          },
-                                    child: Text(
-                                      widget.lane.backend ==
-                                              AgentBackendId.opencode
-                                          ? 'Tóm tắt & chuyển lane ngay'
-                                          : 'Chuyển tài khoản/CLI…',
-                                    ),
-                                  ),
-                              ],
                             ),
-                          ),
-                        ),
+                          if (capabilities.agents)
+                            Flexible(
+                              flex: 3,
+                              child: ChatControl(
+                                label: 'Agent: ${agent ?? 'mặc định'}',
+                                tooltip: 'Chọn agent',
+                                dropdown: true,
+                                onPressed: () => _chooseAgent(state, agent),
+                              ),
+                            ),
+                          if (capabilities.compact ||
+                              capabilities.handoff &&
+                                  (widget.lane.backend ==
+                                          AgentBackendId.opencode ||
+                                      lastUsage(state.messages) != null))
+                            Flexible(
+                              flex: 2,
+                              child: ChatContextControl(
+                                decision: decision,
+                                usageKnown:
+                                    widget.lane.backend ==
+                                        AgentBackendId.opencode ||
+                                    lastUsage(state.messages) != null,
+                                budget: handoffData?.settings.budget ?? 150000,
+                                onTap: () => showCupertinoDialog<void>(
+                                  context: context,
+                                  builder: (dialogContext) => CupertinoAlertDialog(
+                                    title: const Text('Context của lane'),
+                                    content: Text(
+                                      '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
+                                      '${widget.lane.backend == AgentBackendId.opencode ? 'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo.' : 'Chọn tài khoản/CLI đích để bàn giao khi phiên rảnh.'} Không ngắt agent đang chạy.'
+                                      '${capabilities.compact ? '\nNén context trong phiên hiện tại khi bạn bấm Nén.' : '\n${capabilities.compactReason ?? 'CLI chưa hỗ trợ nén context.'}'}',
+                                    ),
+                                    actions: [
+                                      CupertinoDialogAction(
+                                        onPressed: () =>
+                                            Navigator.pop(dialogContext),
+                                        child: const Text('Đóng'),
+                                      ),
+                                      if (capabilities.compact)
+                                        CupertinoDialogAction(
+                                          key: const ValueKey(
+                                            'compact-context',
+                                          ),
+                                          onPressed: compactBlocked
+                                              ? null
+                                              : () {
+                                                  Navigator.pop(dialogContext);
+                                                  compactNow();
+                                                },
+                                          child: const Text('Nén'),
+                                        ),
+                                      if (capabilities.handoff)
+                                        CupertinoDialogAction(
+                                          onPressed: contextActionBlocked
+                                              ? null
+                                              : () {
+                                                  Navigator.pop(dialogContext);
+                                                  handoffNow();
+                                                },
+                                          child: Text(
+                                            widget.lane.backend ==
+                                                    AgentBackendId.opencode
+                                                ? 'Tóm tắt & chuyển lane ngay'
+                                                : 'Chuyển tài khoản/CLI…',
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (canBgAttach)
+                      BgAttachControl(
+                        attach: () => bgClient!.attachControl(widget.lane.id),
                       ),
                   ],
                 ),

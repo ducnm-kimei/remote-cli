@@ -40,6 +40,7 @@ class _MetadataBridge extends RcBridgeClient {
   int sessionLists = 0;
   int queueReads = 0;
   bool queueCapability = false;
+  bool bgAttachCapability = false;
   bool interruptCapability = true;
   bool? injectable;
   final confirmed = <bool>[];
@@ -151,6 +152,8 @@ BridgeSessionClient _client(_MetadataBridge bridge) => BridgeSessionClient(
       'history': true,
       'interrupt': bridge.interruptCapability,
       'terminalQueue': bridge.queueCapability,
+      'bgAttach': bridge.bgAttachCapability,
+      if (bridge.bgAttachCapability) 'models': true,
     },
   }),
 );
@@ -535,7 +538,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        if (!serverRace) expect(find.text(terminalBusyMessage), findsOneWidget);
+        if (!serverRace) expect(find.text(terminalBusyMessage), findsNothing);
         await tester.enterText(
           find.byKey(const ValueKey('chat-input')),
           'Giữ nguyên bản nháp',
@@ -771,6 +774,49 @@ void main() {
       },
     );
 
+    testWidgets('bg attach button sits at the right edge of the model row', (
+      tester,
+    ) async {
+      final bridge = _MetadataBridge()
+        ..kind = 'bg'
+        ..bgAttachCapability = true;
+      final client = _client(bridge);
+      final lane = _lane(client, bridge);
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(FakeSecureStore()),
+          progressPromptProvider.overrideWith((ref) async => null),
+          laneClientProvider('server').overrideWithValue(client),
+          lanesControllerProvider('server').overrideWith(
+            () => FakeLanesController(
+              'server',
+              LaneState(lanes: {lane.id: lane}),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(bridge.close);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: IosTheme.material(Brightness.light),
+            home: ChatScreen(serverId: 'server', lane: lane),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final button = find.byKey(const ValueKey('bg-attach-button'));
+      final screen = tester.getSize(find.byType(ChatScreen));
+      expect(find.byTooltip('Chọn model'), findsOneWidget);
+      expect(tester.getTopRight(button).dx, screen.width - 8);
+      await tester.pumpWidget(const SizedBox());
+      container.dispose();
+      await tester.pump();
+    });
+
     testWidgets(
       'only an injectable rcc session switches the composer to the queue',
       (tester) async {
@@ -814,7 +860,7 @@ void main() {
           find.textContaining('Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản'),
           findsOneWidget,
         );
-        expect(find.byKey(const ValueKey('rcc-queue-hint')), findsOneWidget);
+        expect(find.byKey(const ValueKey('rcc-queue-hint')), findsNothing);
         expect(find.byKey(const ValueKey('queue-send')), findsNothing);
         expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
 

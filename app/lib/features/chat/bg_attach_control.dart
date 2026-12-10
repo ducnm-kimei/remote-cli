@@ -72,20 +72,25 @@ class _BgAttachControlState extends State<BgAttachControl> {
 
   @override
   Widget build(BuildContext context) {
-    if (_attached) {
-      return const Padding(
-        key: ValueKey('bg-attached-label'),
-        padding: EdgeInsets.symmetric(vertical: 8),
-        child: Text('Đã gắn điều khiển'),
-      );
-    }
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: CupertinoButton(
-        key: const ValueKey('bg-attach-button'),
-        padding: EdgeInsets.zero,
-        onPressed: _busy ? null : _run,
-        child: Text(_busy ? 'Đang gắn…' : 'Gắn điều khiển'),
+    final label = _attached
+        ? 'Đã gắn'
+        : _busy
+        ? 'Đang gắn…'
+        : 'Gắn điều khiển';
+    return CupertinoButton(
+      key: _attached
+          ? const ValueKey('bg-attached-label')
+          : const ValueKey('bg-attach-button'),
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      minimumSize: const Size(44, 44),
+      onPressed: _busy || _attached ? null : _run,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: CupertinoColors.activeBlue.withValues(alpha: .12),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Text(label, style: const TextStyle(fontSize: 13)),
       ),
     );
   }
