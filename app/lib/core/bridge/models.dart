@@ -227,6 +227,9 @@ class BackgroundWork {
   };
 }
 
+const sessionChildrenOpenMessage =
+    'Còn phiên con chưa đóng được nên thao tác chưa hoàn tất.';
+
 class BridgeSession {
   BridgeSession.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
@@ -272,7 +275,14 @@ class BridgeSession {
           ? bridgeObject(json['permissions'])
           : const {},
       handoffPacketId = json['handoffPacketId'] as String?,
-      warning = json['warning'] as String?;
+      warning = json['warning'] as String?,
+      errors = json['errors'] is List
+          ? List.unmodifiable(
+              (json['errors'] as List).whereType<Map>().map(
+                (value) => bridgeObject(value),
+              ),
+            )
+          : const <Map<String, dynamic>>[];
 
   final String id;
   final String backend;
@@ -305,6 +315,9 @@ class BridgeSession {
   final Map<String, dynamic> error, permissions;
   final String? handoffPacketId;
   final String? warning;
+  final List<Map<String, dynamic>> errors;
+
+  bool get hasErrors => errors.isNotEmpty;
 
   bool get terminalBusy =>
       backend == 'codex' && (liveOnTerminal == true || liveKind != null) ||

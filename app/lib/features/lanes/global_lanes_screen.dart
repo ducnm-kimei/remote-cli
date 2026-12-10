@@ -1870,7 +1870,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         }
         return;
       }
-      _message('Không lưu trữ được session. Hãy thử lại.');
+      _message(
+        error is StateError
+            ? error.message
+            : 'Không lưu trữ được session. Hãy thử lại.',
+      );
     }
   }
 
@@ -1896,8 +1900,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       _message(
         warning == null ? 'Đã đóng phiên. Lịch sử vẫn được giữ.' : 'Đã lưu trữ phiên nhưng chưa xác định được tiến trình để dừng. Hãy kiểm tra terminal.',
       );
-    } catch (_) {
-      if (mounted) _message('Không đóng được phiên. Hãy thử lại.');
+    } catch (error) {
+      if (mounted) {
+        _message(
+          error is StateError
+              ? error.message
+              : 'Không đóng được phiên. Hãy thử lại.',
+        );
+      }
     }
   }
 
@@ -1959,7 +1969,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     if (mounted) {
       if (skipped > 0) {
         _message(
-          'Đã bỏ qua $skipped phiên được bảo vệ hoặc server chưa hỗ trợ lưu trữ.',
+          'Đã bỏ qua $skipped phiên: còn phiên con chưa đóng được, phiên được bảo vệ hoặc server chưa hỗ trợ lưu trữ.',
         );
       }
       setState(() {

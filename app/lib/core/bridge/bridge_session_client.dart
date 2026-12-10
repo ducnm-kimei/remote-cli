@@ -257,9 +257,9 @@ class BridgeSessionClient extends OpencodeClient
     if (!serverArchive) {
       throw StateError('Bridge chưa hỗ trợ thao tác này.');
     }
-    final session = normalizeSession(
-      await bridge.archiveSession(local(id), !restore),
-    );
+    final archived = await bridge.archiveSession(local(id), !restore);
+    if (archived.hasErrors) throw StateError(sessionChildrenOpenMessage);
+    final session = normalizeSession(archived);
     _snapshot = null;
     return session;
   }
