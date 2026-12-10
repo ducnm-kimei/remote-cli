@@ -85,6 +85,7 @@ class CodexSessionsTest(unittest.TestCase):
         for key in ("agents", "handoff", "diskCleanup"):
             self.assertFalse(caps[key])
         self.assertEqual(caps["permissionMode"], "interactive")
+        self.assertTrue(caps["permissionAutomation"])
         shared.wait_for(lambda: len(self.audit()) >= 2, description="initialized notification persisted by fake")
         frames = self.audit()
         self.assertEqual([row["method"] for row in frames[:2]], ["initialize", "initialized"])

@@ -5608,7 +5608,8 @@ class CodexAdapter:
             profile.update(setupOnly=False, compatibility=self.protocol, controlReason=None,
                 capabilities=dict(CODEX_CAPABILITIES, **{key: True for key in
                     ("sessions", "history", "prompt", "interrupt", "stream", "resume", "permissions",
-                     "models", "rename", "delete", "archive", "complete", "compact", "forceArchive")},
+                     "models", "rename", "delete", "archive", "complete", "compact", "forceArchive",
+                     "permissionAutomation")},
                     protocol=self.protocol, permissionMode="interactive", imageInput=image_input,
                     **({} if image_input else {"imageInputReason": "Model Codex hiện có chỉ nhận văn bản."})))
         except ApiError:
@@ -11243,8 +11244,6 @@ class Bridge:
                     "capabilities": dict(CODEX_CAPABILITIES), "setupOnly": True,
                     "controlReason": "Không xác minh được Codex; điều khiển đang tắt." if codex else
                                      "Đang xác minh phiên bản Codex; điều khiển đang tắt."})
-                codex_row["capabilities"] = dict(
-                    codex_row.get("capabilities") or {}, permissionAutomation=True)
                 result["backends"].append(dict(
                     codex_row,
                     discoveryPending=codex is None or self.codex_probes.pending(check_auth, self.codex_binary)))
