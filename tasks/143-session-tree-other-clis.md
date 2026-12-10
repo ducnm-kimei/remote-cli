@@ -23,6 +23,9 @@ Tiến trình con trực tiếp, 12/12 cặp đúng:
 - Full OpenCode (`opencode run --pure`, không nạp plugin): leader → task chỉ còn `OPENCODE_PID` (cây đứt), task → phase chỉ còn cây tiến trình (biến bị xóa). Phải ghi `pid → sessionID` khi tiến trình còn sống.
 - Chưa đo: Linux (`/proc/<pid>/environ`, `fd`), `bwrap --unshare-pid`, phiên chạy trong server dùng chung (OpenCode server, Codex app-server).
 
+## Đã được phép (người dùng, 2026-12-10)
+Bridge được đọc môi trường của tiến trình CLI con để lấy id phiên, trong giới hạn của yêu cầu 1.
+
 ## Phạm vi (file/thư mục được phép sửa)
 `bridge/rc_bridge.py`, `bridge/tests/*`, `bridge/README.md`.
 
