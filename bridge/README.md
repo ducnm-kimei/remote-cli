@@ -105,6 +105,30 @@ User-closed native ids are marked by an empty mode-0600 file under
 `<state>/closed/` (directory 0700); restoring the session removes the marker so
 external wrappers can open it again.
 
+## Cross-CLI parents (task 143)
+
+`derived-from` only describes Claude transcripts. For a direct child CLI process
+the bridge also reads a small allowlist from its environment: Claude's
+`CLAUDE_CODE_SESSION_ID`, Codex's `CODEX_THREAD_ID`, Antigravity's
+`ANTIGRAVITY_CONVERSATION_ID`, and OpenCode's `OPENCODE_PID`/plugin `RC_OPENER`.
+Every other variable is ignored, never retained and never logged. Linux reads
+`/proc/<pid>/environ`; elsewhere `ps -E` is attempted and any failure simply
+means "unknown". The child id comes from the CLI's own artifact: a Claude
+`<pid>.json` registry entry, the Codex `rollout-*.jsonl` the process holds open,
+the Antigravity conversation file, or the id the bridge already resolved for the
+process.
+
+The variable is chosen by the nearest CLI ancestor in the process tree, so a
+stale variable inherited from a farther CLI never wins. A broken tree with more
+than one candidate variable, or only one of parent/child known, produces no edge.
+A Claude `--bg` session process is never inspected. The bridge installs a managed
+`<config>/opencode/plugin/remote-cli-links.js` (`shell.env` sets
+`RC_OPENER=opencode:<sessionID>`), never overwrites a user file, and removes only
+its own file.
+OpenCode `OPENCODE_PID` is resolved through the live `pid → session` map recorded
+during the scan, so full `opencode run` chains still link while the opener lives.
+Environment and file-probe errors never drop sessions from the list.
+
 ## Connection-screen login (task 029)
 
 The SSH-only `--auth-action status|login|save --auth-backend claude|antigravity

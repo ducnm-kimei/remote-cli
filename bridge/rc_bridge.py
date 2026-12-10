@@ -2521,7 +2521,7 @@ def discover_claude_accounts(home=None, environment=None, alias_output=None, reg
 
 
 def terminal_claude_ids(excluded=()):
-    """Cheap Linux hint: current user's argv only, never /proc/*/environ."""
+    """Cheap Linux hint: current user's argv only; environment reads live elsewhere."""
     found = set()
     try:
         with os.scandir("/proc") as processes:
@@ -2674,6 +2674,212 @@ def process_cwd(pid):
         return paths[0] if result.returncode == 0 and len(paths) == 1 else None
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
         return None
+
+
+# Only these variables may leave a child CLI process. Everything else in its
+# environment is ignored, never retained and never logged.
+CLI_OPENER_VARIABLES = {
+    "claude": "CLAUDE_CODE_SESSION_ID",
+    "codex": "CODEX_THREAD_ID",
+    "opencode": "OPENCODE_PID",
+    "antigravity": "ANTIGRAVITY_CONVERSATION_ID",
+}
+CLI_ENVIRONMENT_KEYS = frozenset(CLI_OPENER_VARIABLES.values()) | {"RC_OPENER"}
+OPENCODE_PLUGIN_MARKER = "// remote-cli: session parent link (managed file)\n"
+OPENCODE_PLUGIN_SOURCE = OPENCODE_PLUGIN_MARKER + (
+    'export const RemoteCliLinks = async () => ({"shell.env": async (input, output) => {\n'
+    '  output.env.RC_OPENER = "opencode:" + input.sessionID;\n'
+    '  output.env.RC_OWNER_BACKEND = "opencode";\n'
+    "}});\n")
+
+
+def _selected_environment(text):
+    """Project ps output to the reviewed allowlist; never keep other values."""
+    found = {}
+    for key in CLI_ENVIRONMENT_KEYS:
+        match = re.search(r"(?:^|\s)" + re.escape(key) + r"=(\S*)", text)
+        if match and match.group(1):
+            found[key] = match.group(1)
+    return found
+
+
+def read_process_environment(pid):
+    """Read only the allowlisted variables of one process, best effort."""
+    try:
+        if sys.platform.startswith("linux"):
+            raw = (Path("/proc") / str(pid) / "environ").read_bytes()
+            values = {}
+            for item in raw.split(b"\0"):
+                name, separator, value = item.partition(b"=")
+                if not separator:
+                    continue
+                try:
+                    name, value = name.decode("utf-8"), value.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                if name in CLI_ENVIRONMENT_KEYS and value:
+                    values[name] = value
+            return values
+        result = subprocess.run(["ps", "-E", "-ww", "-p", str(pid), "-o", "command="],
+                                env=dict(os.environ, LC_ALL="C"), capture_output=True,
+                                text=True, timeout=1)
+        return _selected_environment(result.stdout) if result.returncode == 0 else {}
+    except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+        return {}
+
+
+def process_environments(processes, skip=()):
+    """Allowlisted environment of every CLI process, selected once per scan."""
+    found = {}
+    for pid, row in processes.items():
+        if pid in skip or row.get("backend") not in CLI_OPENER_VARIABLES:
+            continue
+        embedded = row.get("environment")
+        values = {}
+        if isinstance(embedded, dict):
+            values = {key: embedded[key] for key in CLI_ENVIRONMENT_KEYS
+                      if isinstance(embedded.get(key), str) and embedded[key]}
+        if not values:
+            values = {key: row[key] for key in CLI_ENVIRONMENT_KEYS
+                      if isinstance(row.get(key), str) and row[key]}
+        if not values:
+            try:
+                values = read_process_environment(pid)
+            except Exception:
+                values = {}
+        if values:
+            found[pid] = values
+    return found
+
+
+def process_open_files(pid):
+    """Open file paths of one process; failures are simply unknown."""
+    found = []
+    try:
+        if sys.platform.startswith("linux"):
+            for name in os.listdir("/proc/" + str(pid) + "/fd"):
+                try:
+                    target = os.readlink("/proc/" + str(pid) + "/fd/" + name)
+                except OSError:
+                    continue
+                if target.startswith("/"):
+                    found.append(target)
+            return found
+        result = subprocess.run(["lsof", "-p", str(pid), "-Fn"], capture_output=True,
+                                text=True, timeout=1)
+        if result.returncode == 0:
+            found = [line[1:] for line in result.stdout.splitlines()
+                     if line.startswith("n/")]
+    except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+        return []
+    return found
+
+
+def native_from_open_files(backend, paths):
+    """The child session a CLI process is writing, when exactly one is open."""
+    candidates = set()
+    for path in paths:
+        name = os.path.basename(path)
+        if backend == "codex":
+            match = re.fullmatch(r"rollout-.*(" + UUID_PATTERN + r")\.jsonl", name)
+        elif backend == "antigravity":
+            lowered = path.lower()
+            match = None
+            if "antigravity" in lowered or "conversation" in lowered:
+                candidate = re.search("(" + UUID_PATTERN + ")", name)
+                match = candidate
+        else:
+            match = None
+        if match:
+            candidates.add(match.group(1))
+    return candidates.pop() if len(candidates) == 1 else None
+
+
+def nearest_cli_backend(processes, pid):
+    """Nearest CLI ancestor and whether the ancestor chain leaves the snapshot."""
+    seen, current = set(), processes.get(pid, {}).get("ppid")
+    while current:
+        if current in seen:
+            return None, True
+        seen.add(current)
+        row = processes.get(current)
+        if row is None:
+            return None, True
+        backend = row.get("backend")
+        if backend in CLI_OPENER_VARIABLES:
+            return backend, False
+        current = row.get("ppid")
+    return None, False
+
+
+def _variable_backend(name):
+    for backend, variable in CLI_OPENER_VARIABLES.items():
+        if variable == name:
+            return backend
+    return "opencode" if name == "RC_OPENER" else None
+
+
+def _opencode_opener(environment):
+    opener = environment.get("RC_OPENER")
+    if isinstance(opener, str) and opener.startswith("opencode:") and len(opener) > 9:
+        return "opencode", opener.split(":", 1)[1]
+    pid = environment.get("OPENCODE_PID")
+    if isinstance(pid, str) and pid.isdigit():
+        return "opencode_pid", pid
+    return None
+
+
+def environment_opener(processes, pid, environment):
+    """Parent (backend, raw id) from a direct child's allowlisted environment.
+
+    A variable inherited from a farther CLI never beats the nearest CLI in the
+    process tree. A broken tree with more than one candidate variable is unknown,
+    so nothing is guessed from directories or timestamps.
+    """
+    if not environment:
+        return None
+    nearest, _ = nearest_cli_backend(processes, pid)
+    if nearest is None:
+        variables = [name for name in CLI_ENVIRONMENT_KEYS if environment.get(name)]
+        if len(variables) != 1:
+            return None
+        nearest = _variable_backend(variables[0])
+        if nearest is None:
+            return None
+    if nearest == "opencode":
+        return _opencode_opener(environment)
+    value = environment.get(CLI_OPENER_VARIABLES[nearest])
+    return (nearest, value) if isinstance(value, str) and value else None
+
+
+def install_opencode_plugin(home):
+    """Install a managed OpenCode plugin without touching user plugin files."""
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path(home) / ".config")) / "opencode"
+    directory = base / "plugin"
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / "remote-cli-links.js"
+        if path.exists():
+            try:
+                if not path.read_text(errors="replace").startswith(OPENCODE_PLUGIN_MARKER):
+                    return None  # A user file with the same name is left untouched.
+            except OSError:
+                return None
+        private_file(path, OPENCODE_PLUGIN_SOURCE)
+        return path
+    except OSError:
+        return None
+
+
+def remove_opencode_plugin(path):
+    """Remove only the managed file, never a user plugin that replaced it."""
+    if not path:
+        return
+    try:
+        if Path(path).read_text(errors="replace").startswith(OPENCODE_PLUGIN_MARKER):
+            Path(path).unlink()
+    except OSError:
+        pass
 
 
 def excluded_processes(processes, roots):
@@ -7184,6 +7390,7 @@ class Bridge:
         self.session_count_key = None
         self.session_counts = {}
         self.processes, self.process_live = {}, {}
+        self.process_sessions = {}
         self.last_live, self.missing_since = {}, {}
         self.single_at = {}
         self.scan_interval = 300
@@ -7890,6 +8097,7 @@ class Bridge:
                 helper_pids = {process.pid for process in self.helper_processes}
             excluded = excluded_processes(processes, set(roots) | helper_pids)
             snapshots, registry, indexes = {}, dict(roots), {}
+            background_pids = set()
             unreadable = set()
 
             def index_error(project, error):
@@ -7904,6 +8112,9 @@ class Bridge:
                     snapshots[aid] = signals.snapshot(excluded, processes=processes)
                     registry.update({pid: native if self.legacy_projects else aid + ":" + native
                                      for pid, native in signals.pids.items()})
+                    live = snapshots[aid][1]
+                    background_pids.update(pid for pid, native in signals.pids.items()
+                                           if live.get(native, {}).get("liveKind") in BACKGROUND_KINDS)
                     files = self.file_accounts[aid]
                     indexes[aid] = [entry for entry in ClaudeFiles(files.projects).entries(on_error=index_error)
                                     if Path(entry[1]).stem not in self.helper_ids]
@@ -7919,7 +8130,9 @@ class Bridge:
             self.agy.conversation_statuses()
             self.agy.native = self.agy.list_native()
             new_relations = self.discover_native_children(indexes)
-            live = self._process_signals(processes, excluded, indexes, registry, links)
+            environments = process_environments(processes, background_pids | set(excluded))
+            live = self._process_signals(processes, excluded, indexes, registry, links,
+                                         environments=environments, background=background_pids)
             with self.lock:
                 self.check_open()
                 if observed_at >= self.signals_at:
@@ -8252,6 +8465,9 @@ class Bridge:
         key = session_ref({"backend": backend, "id": id})
         if backend == "claude":
             key = session_ref({"backend": backend, "id": self.session_id(id)})
+        elif backend == "codex" and isinstance(id, str) and id.startswith("cdx:"):
+            # Codex session ids are "cdx:<uuid>"; the ledger key is backend:uuid.
+            key = session_ref({"backend": backend, "id": id[4:]})
         return key
 
     def _claude_key_for_native(self, native, preferred=None):
@@ -8993,7 +9209,8 @@ class Bridge:
                           changed, self.auto_archive_dry_run, archived, archived)
         return changed
 
-    def _process_signals(self, processes, excluded, indexes, registry, links, target=None):
+    def _process_signals(self, processes, excluded, indexes, registry, links, target=None,
+                         environments=None, background=()):
         with self.lock:
             self.check_open()
         matches, pids = {}, dict(registry)
@@ -9015,10 +9232,18 @@ class Bridge:
             if pid in excluded or not row.get("backend"):
                 continue
             native, backend = row.get("nativeId"), row["backend"]
+            headless = bool(row.get("headless"))
+            if not native and backend in ("codex", "antigravity") and _alive(pid):
+                # The child CLI writes exactly one rollout/conversation file while
+                # it runs; an ambiguous set is unknown rather than guessed.
+                try:
+                    native = native_from_open_files(backend, process_open_files(pid))
+                except Exception:
+                    native = None
             sid = None
             if backend == "claude":
                 candidates = by_native.get(native, []) if native else []
-                if not native and row["headless"]:
+                if not native and headless:
                     cwd = unidentified.get(pid)
                     if cwd and list(unidentified.values()).count(cwd) == 1:
                         slug = re.sub(r"[^a-zA-Z0-9]", "-", cwd)
@@ -9037,6 +9262,8 @@ class Bridge:
                 sid = links.get(native, "agy:" + native)
             elif backend == "opencode" and native:
                 sid = native
+            elif backend == "codex" and native:
+                sid = "cdx:" + native
             if sid and backend == "claude" and len(known.get(native, [])) == 1:
                 owner = known[native][0]
                 if self.legacy_projects or owner.split(":")[0] == sid.split(":")[0]:
@@ -9044,21 +9271,26 @@ class Bridge:
             if not sid:
                 continue
             if pid in exact and getattr(processes, "available", True):
-                if not row["headless"] or row.get("resumed"):
+                if not headless or row.get("resumed"):
                     # A resumed process alone cannot prove this was a generated job.
-                    if not row["headless"] or not self.automated_session({"id": sid}):
+                    if not headless or not self.automated_session({"id": sid}):
                         self.remember_session_provenance(sid, False)
                 else:
                     self.remember_session_provenance(sid, True)
             pids[pid] = sid
             if target and sid != target:
                 continue
-            if row["headless"]:
+            if headless:
                 matches[sid] = {"status": "active", "state": "running", "liveOnTerminal": False,
                                 "liveKind": "headless", "backend": backend}
             elif backend != "claude" or sid not in registry.values():
                 matches.setdefault(sid, {"status": "active", "state": "running", "liveOnTerminal": True,
                                          "liveKind": "interactive", "backend": backend})
+        with self.lock:
+            self.process_sessions = {
+                pid: (processes.get(pid, {}).get("started"),
+                      self.relation_key(processes[pid]["backend"], sid))
+                for pid, sid in pids.items() if processes.get(pid, {}).get("backend")}
         for pid, sid in pids.items():
             if sid not in matches:
                 continue
@@ -9068,6 +9300,7 @@ class Bridge:
                 parent = pids.get(ancestor)
                 if parent and parent != sid:
                     parent_backend = ("antigravity" if parent.startswith("agy:") else
+                                      "codex" if parent.startswith("cdx:") else
                                       "opencode" if parent.startswith("ses_") else "claude")
                     matches[sid]["parentSessionId"] = (parent if parent_backend == matches[sid]["backend"]
                                                          else parent_backend + ":" + parent)
@@ -9079,7 +9312,73 @@ class Bridge:
                             pass  # Resume/conflicting evidence cannot rewrite the opener.
                     break
                 ancestor = processes.get(ancestor, {}).get("ppid")
+        try:
+            self._sync_environment_links(processes, pids, matches, environments, background)
+        except Exception as error:
+            # A failed environment read or probe must never drop the session list.
+            log_internal_error(self.log, "sessions.environment_link_error", error)
         return matches
+
+    def _environment_key(self, backend, value):
+        """Canonical relation key for a raw parent id read from the allowlist."""
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            if backend == "claude":
+                return self._claude_key_for_native(value)
+            if backend == "codex":
+                return self.relation_key("codex", value[4:] if value.startswith("cdx:") else value)
+            if backend == "opencode":
+                return self.relation_key("opencode", value.split(":", 1)[1]
+                                         if value.startswith("opencode:") else value)
+            if backend == "antigravity":
+                value = value.split(":", 1)[1] if value.startswith("antigravity:") else value
+                return self.relation_key("antigravity", value if value.startswith("agy:") else "agy:" + value)
+        except (ValueError, TypeError):
+            return None
+        return None
+
+    @staticmethod
+    def _key_session_id(key):
+        backend, value = key.split(":", 1)
+        if backend == "codex":
+            return "cdx:" + value
+        if backend == "antigravity" and not value.startswith("agy:"):
+            return "agy:" + value
+        return value
+
+    def _sync_environment_links(self, processes, pids, matches, environments, background):
+        """Add process-environment edges only when both sessions are known."""
+        if not environments:
+            return
+        for pid, sid in pids.items():
+            if pid in background or sid not in matches:
+                continue
+            opener = environment_opener(processes, pid, environments.get(pid))
+            if not opener:
+                continue
+            backend, value = opener
+            if backend == "opencode_pid":
+                recorded = self.process_sessions.get(int(value)) if value.isdigit() else None
+                if not recorded or recorded[0] != processes.get(int(value), {}).get("started"):
+                    continue
+                parent_key = recorded[1]
+            else:
+                parent_key = self._environment_key(backend, value)
+            if not parent_key:
+                continue
+            child_key = self.relation_key(matches[sid]["backend"], sid)
+            if parent_key == child_key:
+                continue
+            try:
+                self.session_links.add(parent_key, child_key)
+            except ValueError:
+                continue  # An immutable existing opener is never rewritten.
+            if not matches[sid].get("parentSessionId"):
+                parent_backend, parent_id = parent_key.split(":", 1)
+                display = self._key_session_id(parent_key)
+                matches[sid]["parentSessionId"] = (display if parent_backend == matches[sid]["backend"]
+                                                    else parent_backend + ":" + display)
 
     def inspect_session(self, sid, force=False):
         """Refresh just the visible/sending session, independently of list scans."""
@@ -9113,13 +9412,18 @@ class Bridge:
                     pass
         excluded = excluded_processes(processes, roots)
         registry = dict(roots)
+        background_pids = set()
         if aid in self.claude_signals:
             # Use a separate reader: concurrent list refreshes cannot mutate its caches.
             signals = ClaudeSignals(self.accounts[aid]["configDir"])
             available, live, jobs = signals.snapshot(excluded, processes, session_id=native)
             registry.update({pid: key if self.legacy_projects else aid + ":" + key for pid, key in signals.pids.items()})
+            background_pids = {pid for pid, key in signals.pids.items()
+                               if live.get(key, {}).get("liveKind") in BACKGROUND_KINDS}
             self.discover_session_children(sid)
-        live_processes = self._process_signals(processes, excluded, indexes, registry, links, target=sid)
+        environments = process_environments(processes, background_pids | set(excluded))
+        live_processes = self._process_signals(processes, excluded, indexes, registry, links, target=sid,
+                                               environments=environments, background=background_pids)
         with self.lock:
             if self.closed.is_set():
                 return
@@ -9350,12 +9654,19 @@ class Bridge:
         parent = self.session_links.parent(key) if parents is None else parents.get(key)
         if parent:
             parent_backend, parent_id = parent.split(":", 1)
-            session["parentSessionId"] = parent_id if parent_backend == session["backend"] else parent
+            if parent_backend == session["backend"]:
+                parent_id = ("cdx:" + parent_id if parent_backend == "codex" else parent_id)
+                session["parentSessionId"] = parent_id
+            else:
+                session["parentSessionId"] = parent
         tree_parent = self.session_links.tree_parent(key) if tree_parents is None else tree_parents.get(key)
         session["treeParentId"] = None
         if tree_parent:
             tree_backend, tree_id = tree_parent.split(":", 1)
-            session["treeParentId"] = tree_id if tree_backend == session["backend"] else tree_parent
+            if tree_backend == session["backend"]:
+                session["treeParentId"] = "cdx:" + tree_id if tree_backend == "codex" else tree_id
+            else:
+                session["treeParentId"] = tree_parent
         else:
             session["treeParentId"] = session.get("parentSessionId")
         session["liveOnTerminal"] = False
@@ -12882,6 +13193,7 @@ def main():
     os.umask(0o077)
     bridge = Bridge(password, auto_archive_minutes=args.auto_archive_minutes,
                     auto_archive_dry_run=args.auto_archive_dry_run)
+    bridge.opencode_plugin_path = install_opencode_plugin(bridge.home)
     server = None
     try:
         server = BridgeHTTPServer(args.port, bridge)
@@ -12897,6 +13209,7 @@ def main():
     finally:
         if server:
             server.server_close()
+        remove_opencode_plugin(getattr(bridge, "opencode_plugin_path", None))
         bridge.close()
 
 
