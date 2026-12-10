@@ -123,7 +123,7 @@ void main() {
       expect(states, isNot(contains(true)));
       expect(tester.widget<ListView>(list).controller, same(scroll));
       expect(scroll.offset, closeTo(offset, 2));
-      expect(connector.calls, 1);
+      expect(connector.calls, 2);
 
       // Foreground uses checkAllHealth, including waking an SSE backoff.
       streams.last.onTransportFailure!();
@@ -135,6 +135,7 @@ void main() {
       streams.last.emit(const OpencodeEvent(type: 'server.connected'));
       await tester.pumpAndSettle();
       streams.last.onTransportFailure!();
+      manager.networkChanged([ConnectivityResult.wifi]);
       manager.networkChanged([ConnectivityResult.mobile]);
       await tester.pump();
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -142,8 +143,8 @@ void main() {
       expect(streams, hasLength(4));
       streams.last.emit(const OpencodeEvent(type: 'server.connected'));
       await tester.pumpAndSettle();
-      expect(connector.calls, 1);
-      expect(ssh.closed, isFalse);
+      expect(connector.calls, 4);
+      expect(ssh.closed, isTrue);
       expect(
         logs.any((line) => line.contains('step=ssh result=ok elapsedMs=')),
         isTrue,

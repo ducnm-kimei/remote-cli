@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/ssh/ssh_keepalive.dart';
 
 void main() {
-  testWidgets('15 second pings disconnect after two consecutive timeouts', (
+  testWidgets('30 seconds without bytes signals a race and keeps probing', (
     tester,
   ) async {
     var pings = 0;
@@ -16,16 +16,14 @@ void main() {
       },
       onLost: () => losses++,
     )..start();
-    await tester.pump(const Duration(seconds: 15));
-    expect(pings, 1);
-    await tester.pump(const Duration(seconds: 10));
-    expect(losses, 0);
     await tester.pump(const Duration(seconds: 5));
-    expect(pings, 2);
-    await tester.pump(const Duration(seconds: 10));
+    expect(pings, 1);
+    await tester.pump(const Duration(seconds: 24));
+    expect(losses, 0);
+    await tester.pump(const Duration(seconds: 1));
     expect(losses, 1);
     await tester.pump(const Duration(minutes: 1));
-    expect(pings, 2);
+    expect(pings, 1);
     monitor.stop();
   });
 

@@ -105,6 +105,8 @@ class ChatController extends Notifier<ChatState> {
   Completer<void>? _olderPending;
   bool _refreshAgain = false;
   bool _historyInitialized = false;
+  bool _repairGap = false;
+  Set<String>? _gapBoundaryIds;
   bool _containsImagePrompt = false;
   int _historyLimit = 20;
   final _seenCursors = <String>{};
@@ -373,6 +375,7 @@ class ChatController extends Notifier<ChatState> {
         return;
       }
       if (event.type == 'backend.disconnected') {
+        _rememberGapBoundary();
         _sseEpoch++;
         _sseHealthy = false;
         state = state.copyWith(synchronizing: true);
@@ -387,7 +390,10 @@ class ChatController extends Notifier<ChatState> {
         if (hadGap) state = state.copyWith(synchronizing: true);
         _streamError = null;
         _showReadFailures();
-        if (hadGap) _historyInitialized = false;
+        if (hadGap) {
+          _historyInitialized = false;
+          _repairGap = true;
+        }
         if (_refreshing != null) {
           _refreshAgain = true;
         } else {
@@ -397,6 +403,7 @@ class ChatController extends Notifier<ChatState> {
       return;
     }
     if (event.type == 'reconnecting') {
+      _rememberGapBoundary();
       _disconnected();
     } else if (event.type == 'server.connected' ||
         event.type == 'reconnected') {
@@ -405,6 +412,7 @@ class ChatController extends Notifier<ChatState> {
       // Start from the newest cursor after an SSE gap, including when a live
       // event already overlaps that page but intervening history is missing.
       _historyInitialized = false;
+      _repairGap = true;
       if (_refreshing != null) {
         _refreshAgain = true;
       } else {
@@ -724,13 +732,49 @@ class ChatController extends Notifier<ChatState> {
       reader,
       generation,
       _messageEndpoint,
-      () => reader.messagePage(
-        key.sessionId,
-        directory: directory,
-        before: cursor,
-        limit: limit,
-      ),
+      () async {
+        var page = await reader.messagePage(
+          key.sessionId,
+          directory: directory,
+          before: cursor,
+          limit: limit,
+        );
+        if (older || !_repairGap || before.messages.isEmpty) return page;
+        final known =
+            _gapBoundaryIds ??
+            before.messages.map((message) => message.info.id).toSet();
+        final cursors = <String>{};
+        var window = limit;
+        var merged = page.messages;
+        while (_current(generation) &&
+            page.hasMore &&
+            !page.messages.any((message) => known.contains(message.info.id))) {
+          final next = page.nextCursor;
+          if (next != null && !cursors.add(next)) {
+            throw const FormatException('Cursor lặp lại.');
+          }
+          if (next == null) window += limit;
+          page = await reader.messagePage(
+            key.sessionId,
+            directory: directory,
+            before: next,
+            limit: next == null ? window : limit,
+          );
+          final updated = mergeChatMessages(merged, page.messages);
+          if (updated.length == merged.length && page.nextCursor == null) break;
+          merged = updated;
+        }
+        return MessagePage(
+          messages: merged,
+          nextCursor: page.nextCursor,
+          limit: page.limit,
+        );
+      },
       (page) {
+        if (!older && _repairGap) {
+          _repairGap = false;
+          _gapBoundaryIds = null;
+        }
         final shared = ref.read(laneClientProvider(key.serverId));
         if (!older &&
             shared is MultiAgentClient &&
@@ -924,6 +968,13 @@ class ChatController extends Notifier<ChatState> {
     _discardReadFailures();
   }
 
+  void _rememberGapBoundary() {
+    _gapBoundaryIds ??= state.messages
+        .where((message) => message.delivery == MessageDelivery.confirmed)
+        .map((message) => message.info.id)
+        .toSet();
+  }
+
   void reconnect() {
     ref.read(connectionManagerProvider.notifier).retryNow(key.serverId);
   }
@@ -1106,6 +1157,32 @@ class ChatController extends Notifier<ChatState> {
     List<OpencodeEvent> buffer, {
     void Function(String messageId)? onUnanchoredDelta,
   }) {
+    if (_client is BridgeSessionClient && onUnanchoredDelta != null) {
+      // Bridge deltas are normalized to whole parts. After a gap, such a part
+      // can contain an old prefix plus a new suffix while missing the middle.
+      // Confirm conflicting parts after this page instead of trusting their
+      // apparent completeness when replaying the buffered events.
+      for (final event in buffer) {
+        if (event.type != 'message.part.updated') continue;
+        final part = jsonObject(event.properties['part']);
+        final id = jsonString(part['messageID']);
+        final message = messages
+            .where((message) => message.info.id == id)
+            .firstOrNull;
+        final snapshot = message?.parts
+            .where((row) => row.id == part['id'])
+            .firstOrNull;
+        final text = part['text'];
+        final authoritative = snapshot?.data['text'];
+        if (id != null &&
+            text is String &&
+            authoritative is String &&
+            text != authoritative &&
+            !text.startsWith(authoritative)) {
+          onUnanchoredDelta(id);
+        }
+      }
+    }
     // A page cannot prove deletion. Use the pre-request prefix so replay does
     // not append buffered deltas twice to a message missing from this page.
     final snapshot = state.copyWith(
@@ -1556,7 +1633,7 @@ class ChatController extends Notifier<ChatState> {
     final generation = _generation;
     state = state.copyWith(replying: {...state.replying, id: choice});
     try {
-      await action().timeout(const Duration(seconds: 10));
+      await action().timeout(const Duration(seconds: 90));
       if (_current(generation) && state.replying.containsKey(id)) {
         _replyTimers.remove(id)?.cancel();
         _replyTimers[id] = Timer(const Duration(seconds: 2), () {

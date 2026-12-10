@@ -16,8 +16,8 @@ class RcBridgeClient {
     required this.baseUrl,
     required String password,
     this.timeout = const Duration(seconds: 10),
-    Duration connectTimeout = const Duration(seconds: 5),
-    Duration idleTimeout = const Duration(seconds: 20),
+    Duration connectTimeout = const Duration(seconds: 70),
+    Duration idleTimeout = const Duration(days: 365),
     bool reconnectAutomatically = true,
     Duration Function(int)? retryDelay,
     void Function(String)? diagnostics,
@@ -44,7 +44,6 @@ class RcBridgeClient {
   final void Function(String) _log;
   final _authFailures = <(String, String), BridgeEvent>{};
   late final _BridgeEvents _events;
-  int _requestFailures = 0;
   DateTime? scannedAt;
   bool processSignals = false;
   int? autoArchiveMinutes;
@@ -638,7 +637,9 @@ class RcBridgeClient {
     query: query,
     body: body,
     onResponse: onResponse,
-    requestTimeout: path.endsWith('/handoff-packet')
+    requestTimeout: path.startsWith('/permissions/') && path.endsWith('/reply')
+        ? const Duration(seconds: 90)
+        : path.endsWith('/handoff-packet')
         ? const Duration(seconds: 135)
         : path.endsWith('/messages')
         ? historyReadTimeout
@@ -699,22 +700,7 @@ class RcBridgeClient {
             return raw.isEmpty ? null : jsonDecode(raw);
           }())
           .timeout(requestTimeout ?? timeout);
-      _requestFailures = 0;
       return result;
-    } catch (error) {
-      final transport =
-          error is TimeoutException ||
-          error is SocketException ||
-          error is HttpException;
-      if (!transport) _requestFailures = 0;
-      if (reportTransport &&
-          transport &&
-          !_scope.closed &&
-          ++_requestFailures >= 2) {
-        _events.disconnected();
-        _events._operation?.close();
-      }
-      rethrow;
     } finally {
       operation.close();
     }

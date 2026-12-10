@@ -14546,6 +14546,32 @@ class BridgeHTTPServer(ThreadingHTTPServer):
         self.bridge.log.info("http.connection_error")
 
 
+class TimedRequestReader:
+    """Measure only receiving HTTP bytes; never retain their values in metrics."""
+    def __init__(self, reader):
+        self.reader = reader
+        self.seconds = 0.0
+        self.bytes = 0
+
+    def _receive(self, method, *args):
+        started = time.monotonic()
+        try:
+            value = getattr(self.reader, method)(*args)
+            self.bytes += len(value)
+            return value
+        finally:
+            self.seconds += time.monotonic() - started
+
+    def read(self, *args):
+        return self._receive("read", *args)
+
+    def readline(self, *args):
+        return self._receive("readline", *args)
+
+    def __getattr__(self, name):
+        return getattr(self.reader, name)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "rc-bridge/" + VERSION
@@ -14579,9 +14605,13 @@ class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         self.request_started = time.monotonic()
         self.response_status, self.response_error = None, "-"
+        self.write_seconds, self.response_bytes = 0.0, 0
+        reader = self.rfile
+        received = self.rfile = TimedRequestReader(reader)
         try:
             super().handle_one_request()
         finally:
+            self.rfile = reader
             duration_ms = (time.monotonic() - self.request_started) * 1000
             route = self.metric_route()
             if (self.response_status is not None and route != "/events" and
@@ -14589,8 +14619,12 @@ class Handler(BaseHTTPRequestHandler):
                 method = getattr(self, "command", None)
                 if method not in ("GET", "POST", "PATCH", "DELETE", "PUT", "HEAD", "OPTIONS", "CONNECT", "TRACE"):
                     method = "OTHER"
-                self.server.bridge.log.info("http.request method=%s route=%s status=%d code=%s duration_ms=%.1f",
-                                            method, route, self.response_status, self.response_error, duration_ms)
+                self.server.bridge.log.info(
+                    "http.request method=%s route=%s status=%d code=%s duration_ms=%.1f "
+                    "receive_ms=%.1f process_ms=%.1f write_ms=%.1f request_bytes=%d response_bytes=%d",
+                    method, route, self.response_status, self.response_error, duration_ms,
+                    received.seconds * 1000, max(0, duration_ms - (received.seconds + self.write_seconds) * 1000),
+                    self.write_seconds * 1000, received.bytes, self.response_bytes)
 
     def send_response(self, code, message=None):
         self.response_status = code
@@ -14619,16 +14653,21 @@ class Handler(BaseHTTPRequestHandler):
         code = error.get("code") if isinstance(error, dict) else None
         self.response_error = code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code) else "-"
         raw = encode(body).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        for key, value in (headers or {}).items():
-            self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(raw)
-        self.close_connection = True
+        started = time.monotonic()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.response_bytes += self.wfile.write(raw)
+            self.wfile.flush()
+        finally:
+            self.write_seconds += time.monotonic() - started
+            self.close_connection = True
 
     def body(self):
         try:

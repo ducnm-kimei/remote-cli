@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/connection/connection_failure.dart';
+import '../../core/connection/reconnect_history.dart';
 import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/bridge/rcc_installer.dart';
@@ -15,6 +16,17 @@ import '../lanes/bridge_connection_provider.dart';
 import 'cli_login_steps.dart';
 import 'cli_selection.dart';
 import 'server_repository.dart';
+
+String _reconnectReason(String reason) => switch (reason) {
+  'silent_30s' => 'Im lặng 30 giây',
+  'socket_closed' => 'Socket đóng',
+  'network_changed' => 'Thiết bị đổi mạng',
+  'old_recovered' => 'Giữ đường cũ đã hồi phục',
+  'replacement_ready' => 'Chuyển sang kết nối mới',
+  'replacement_timeout' => 'Mất kết nối sau hạn phục hồi',
+  'manual_retry' => 'Thử lại thủ công',
+  _ => 'Kết nối lại',
+};
 
 class ConnectionScreen extends ConsumerStatefulWidget {
   const ConnectionScreen({
@@ -90,6 +102,9 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
         ?.where((profile) => profile.id == widget.serverId)
         .firstOrNull;
     final manageCli = widget.manageCli || _manageCli;
+    final reconnectHistory = ref.watch(
+      reconnectHistoryProvider(widget.serverId),
+    );
     if (_shouldLeave(connection)) {
       // A root host-key dialog can pause this route's provider listener. A fast
       // handshake may reach ready before that dialog finishes closing.
@@ -145,6 +160,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                       ),
                     ],
                   ),
+                SlowNetworkNotice(connection: connection),
                 if (rcc != null && connection.status == ConnectionStatus.ready)
                   _RccAliasRow(serverId: widget.serverId, rcc: rcc),
                 for (final step in _steps.entries.where(
@@ -413,6 +429,24 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     label: const Text('Ngắt kết nối'),
                   ),
                 ],
+                if (manageCli || reconnectHistory.isNotEmpty)
+                  ExpansionTile(
+                    key: const ValueKey('reconnect-history'),
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('Lịch sử kết nối lại'),
+                    children: [
+                      if (reconnectHistory.isEmpty)
+                        const ListTile(title: Text('Chưa có lần kết nối lại.')),
+                      for (final event in reconnectHistory.reversed)
+                        ListTile(
+                          dense: true,
+                          title: Text(
+                            'Đường ${event.path.name == 'urgent' ? 'gấp' : 'tải'} · ${_reconnectReason(event.reason)}',
+                          ),
+                          subtitle: Text(event.at.toLocal().toIso8601String()),
+                        ),
+                    ],
+                  ),
               ],
             ),
           ),

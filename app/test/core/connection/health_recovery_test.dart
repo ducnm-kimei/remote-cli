@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_failure.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/connection/dual_ssh_connection.dart';
 import 'package:remote_cli/core/opencode/bootstrap.dart';
 import 'package:remote_cli/core/opencode/opencode_connection.dart';
 import 'package:remote_cli/core/opencode/sse_client.dart';
@@ -217,28 +218,25 @@ void main() {
   );
 
   test(
-    'automatic reconnect stops after its one unsuccessful restart',
+    'SSH replacement does not restart an unresponsive HTTP backend',
     () async {
       fixture.healthResponds = true;
       await manager.connect(id);
       fixture.healthResponds = false;
       connector.recoverAfterRestart = false;
-      (manager.sshFor(id)! as FakeSshConnection).ended.complete();
-      await fixture.waitFor(
-        () => state().status == ConnectionStatus.reconnecting,
-      );
-      manager.retryNow(id);
-      await fixture.waitFor(() => state().status == ConnectionStatus.failed);
-      expect(connector.restarts, 1);
-      final calls = connector.calls;
+      final routes = manager.sshFor(id)! as DualSshConnection;
+      final client = manager.clientFor(id);
+      (routes.urgent.active! as FakeSshConnection).ended.complete();
+      await fixture.waitFor(() => routes.urgent.revision == 1);
+      expect(connector.restarts, 0);
       for (var i = 0; i < 5; i++) {
         manager.retryNow(id);
         manager.networkChanged([ConnectivityResult.wifi]);
         await manager.checkAllHealth();
       }
-      expect(state().status, ConnectionStatus.failed);
-      expect(connector.calls, calls);
-      expect(connector.restarts, 1);
+      expect(state().status, ConnectionStatus.ready);
+      expect(manager.clientFor(id), same(client));
+      expect(connector.restarts, 0);
     },
   );
 
@@ -246,6 +244,9 @@ void main() {
     fixture.healthResponds = true;
     await manager.connect(id);
     expect(state().status, ConnectionStatus.ready);
+    await fixture.waitFor(
+      () => (manager.sshFor(id)! as DualSshConnection).bulk.active != null,
+    );
     final calls = connector.calls;
     fixture.failHealthTimes = 1;
     await manager.checkHealth(id);
@@ -256,7 +257,7 @@ void main() {
   });
 
   test(
-    'six reconnects close hanging health/SSE/channels before opening new ones',
+    'six SSH replacements retain URLs and close abandoned SSE channels',
     () async {
       fixture.healthResponds = true;
       fixture.sseResponds = true;
@@ -274,11 +275,11 @@ void main() {
         });
         await connected.future.timeout(const Duration(seconds: 1));
         fixture.healthResponds = false;
-        (manager.sshFor(id)! as FakeSshConnection).ended.complete();
-        await fixture.waitFor(
-          () => state().status == ConnectionStatus.reconnecting,
-        );
-        expect(state().status, ConnectionStatus.reconnecting);
+        final routes = manager.sshFor(id)! as DualSshConnection;
+        final revision = routes.urgent.revision;
+        (routes.urgent.active! as FakeSshConnection).ended.complete();
+        await fixture.waitFor(() => routes.urgent.revision > revision);
+        expect(state().status, ConnectionStatus.ready);
         fixture.healthResponds = true;
         manager.retryNow(id);
         await fixture.waitFor(() => state().status == ConnectionStatus.ready);
@@ -297,24 +298,19 @@ void main() {
   );
 
   test(
-    'the restart budget survives backoff after an interrupted recovery',
+    'transport recovery preserves backend restart budget and client identity',
     () async {
       fixture.healthResponds = true;
       await manager.connect(id);
       fixture.healthResponds = false;
       connector.recoverAfterRestart = false;
-      connector.failChannelsAfterRestart = 1;
-      (manager.sshFor(id)! as FakeSshConnection).ended.complete();
-      await fixture.waitFor(
-        () => state().status == ConnectionStatus.reconnecting,
-      );
-      manager.retryNow(id);
-      await fixture.waitFor(() => state().reconnectAttempt == 2);
-      expect(connector.restarts, 1);
-      manager.retryNow(id);
-      await fixture.waitFor(() => state().status == ConnectionStatus.failed);
-      expect(state().error!.code, ConnectionErrorCode.opencodeUnresponsive);
-      expect(connector.restarts, 1);
+      final client = manager.clientFor(id);
+      final routes = manager.sshFor(id)! as DualSshConnection;
+      (routes.urgent.active! as FakeSshConnection).ended.complete();
+      await fixture.waitFor(() => routes.urgent.revision == 1);
+      expect(state().status, ConnectionStatus.ready);
+      expect(manager.clientFor(id), same(client));
+      expect(connector.restarts, 0);
       expect(fixture.maxHealth, 1);
     },
   );

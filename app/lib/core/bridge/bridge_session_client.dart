@@ -385,7 +385,13 @@ class BridgeSessionClient extends OpencodeClient
       for (final part in message.parts) _part(part, sessionId, message.id),
     ];
     for (final part in parts) {
-      _parts.putIfAbsent('$sessionId/${message.id}/${part['id']}', () => part);
+      final key = '$sessionId/${message.id}/${part['id']}';
+      final old = _parts[key];
+      if (old == null ||
+          history &&
+              '${part['text'] ?? ''}'.length >= '${old['text'] ?? ''}'.length) {
+        _parts[key] = part;
+      }
     }
     return ChatMessage.fromJson({'info': info, 'parts': parts});
   }

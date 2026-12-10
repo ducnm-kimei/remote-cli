@@ -162,7 +162,7 @@ void main() {
       0,
       reason: 'Probe the bridge whose SSE failed.',
     );
-    expect(connector.calls, 1);
+    expect(connector.calls, 2);
     expect(ssh.closed, isFalse);
     expect(streams.single.closed, isFalse);
     final chat = container.read(chatControllerProvider(chatKey));

@@ -45,13 +45,14 @@ final laneClientProvider = Provider.family<OpencodeClient?, String>((
   ref,
   serverId,
 ) {
-  final connection = ref.watch(
-    connectionManagerProvider.select((connections) => connections[serverId]),
+  final manager = ref.read(connectionManagerProvider.notifier);
+  final original = ref.watch(
+    connectionManagerProvider.select(
+      (connections) => connections[serverId]?.status == ConnectionStatus.ready
+          ? manager.clientFor(serverId)
+          : null,
+    ),
   );
-  if (connection?.status != ConnectionStatus.ready) return null;
-  final original = ref
-      .read(connectionManagerProvider.notifier)
-      .clientFor(serverId);
   final client = original == null
       ? null
       : ref.watch(
@@ -76,7 +77,12 @@ final laneClientProvider = Provider.family<OpencodeClient?, String>((
 
 final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
   (ref) =>
-      (uri) => SseClient(baseUrl: uri, reconnectAutomatically: false),
+      (uri) => SseClient(
+        baseUrl: uri,
+        reconnectAutomatically: false,
+        connectTimeout: const Duration(seconds: 70),
+        idleTimeout: const Duration(days: 365),
+      ),
 );
 
 final sessionCompletionSchedulerProvider =
@@ -691,11 +697,7 @@ class LanesController extends Notifier<LaneState> {
       client.bridge.onReconnect = () {
         if (!_current(generation)) return;
         _backendConnection('rc-bridge', true);
-        if (_refreshing != null) {
-          _refreshAgain = true;
-        } else {
-          unawaited(refresh(silent: true));
-        }
+        unawaited(_recoverEventGap('rc-bridge', generation));
       };
       client.bridge.onConnected = () {
         if (_current(generation)) _backendConnection('rc-bridge', true);
@@ -792,6 +794,193 @@ class LanesController extends Notifier<LaneState> {
     );
   }
 
+  /// EventBus has no replay. The new stream is already subscribed before this
+  /// runs; repair pending requests and known active sessions without listing
+  /// projects/sessions again or replacing the visible clients.
+  Future<void> _recoverEventGap(String backend, int generation) async {
+    final client = _client;
+    if (client == null) return;
+    final epoch = _backendEpochs[backend];
+    final sources = client is MultiAgentClient
+        ? <OpencodeClient>[
+            if (backend == 'opencode' && client.opencode != null)
+              client.opencode!,
+            if (backend == 'rc-bridge') ...client.backends.values,
+          ]
+        : <OpencodeClient>[client];
+    final buffer = <OpencodeEvent>[];
+    final subscription = events.listen(buffer.add);
+    void publish(OpencodeEvent event) {
+      if (!_current(generation)) return;
+      _events.add(event);
+      _onEvent(event);
+    }
+
+    try {
+      await Future.wait(
+        sources.map((source) async {
+          final id = source is BridgeSessionClient
+              ? source.backend
+              : AgentBackendId.opencode;
+          if (source is BridgeSessionClient) {
+            source.beginRefresh(preservePages: true);
+          }
+          final known = state.lanes.values
+              .where((lane) => lane.backend == id)
+              .toList();
+          final directories = source is BridgeSessionClient
+              ? {''}
+              : known.map((lane) => lane.directory).toSet();
+          if (directories.isEmpty) directories.add('');
+          for (final directory in directories) {
+            final permissions = await source.pendingPermissions(
+              directory: directory,
+            );
+            final questions = await source.pendingQuestions(
+              directory: directory,
+            );
+            if (!_current(generation)) return;
+            void sync(
+              String type,
+              List<PendingRequest> requests,
+              Map<String, String> old,
+            ) {
+              final pending = {
+                for (final request in requests)
+                  request.id: <String, dynamic>{
+                    'id': request.id,
+                    'sessionID': request.sessionId,
+                    ...request.data,
+                  },
+              };
+              for (final event in buffer.toList()) {
+                if (!event.type.startsWith('$type.')) continue;
+                if (event.sessionID != null &&
+                    backendForSession(event.sessionID!) != id) {
+                  continue;
+                }
+                final requestId =
+                    jsonString(event.properties['requestID']) ??
+                    jsonString(event.properties['id']);
+                if (event.type == '$type.asked' && requestId != null) {
+                  pending[requestId] = event.properties;
+                } else {
+                  pending.remove(requestId);
+                }
+              }
+              for (final entry in old.entries.toList()) {
+                if (backendForSession(entry.value) == id &&
+                    (source is BridgeSessionClient ||
+                        state.lanes[entry.value]?.directory == directory) &&
+                    !pending.containsKey(entry.key)) {
+                  publish(
+                    OpencodeEvent(
+                      type: '$type.replied',
+                      properties: {
+                        'sessionID': entry.value,
+                        'requestID': entry.key,
+                      },
+                    ),
+                  );
+                }
+              }
+              for (final request in pending.values) {
+                if (!old.containsKey(request['id'])) {
+                  publish(
+                    OpencodeEvent(
+                      type: '$type.asked',
+                      directory: directory,
+                      properties: request,
+                    ),
+                  );
+                }
+              }
+            }
+
+            sync('permission', permissions, state.permissions);
+            sync('question', questions, state.questions);
+          }
+          if (source is BridgeSessionClient) {
+            final selected = ref.read(selectedSessionProvider);
+            for (final lane in known.where(
+              (lane) =>
+                  lane.isRunning ||
+                  lane.isWaiting ||
+                  selected?.sessionId == lane.id,
+            )) {
+              final session = await source.refreshSession(lane.id);
+              if (!_current(generation)) return;
+              if (buffer.any(
+                (event) =>
+                    event.sessionID == lane.id &&
+                    event.type.startsWith('session.'),
+              )) {
+                continue;
+              }
+              publish(
+                OpencodeEvent(
+                  type: 'session.updated',
+                  properties: {
+                    'info': source.normalizeSession(session).toJson(),
+                  },
+                ),
+              );
+              publish(
+                OpencodeEvent(
+                  type: 'session.status',
+                  properties: {
+                    'sessionID': lane.id,
+                    'status': {
+                      'type': session.status.name,
+                      'state': session.state?.name,
+                    },
+                  },
+                ),
+              );
+            }
+          } else {
+            for (final directory in directories) {
+              final statuses = await source.sessionStatus(directory: directory);
+              for (final lane in known.where(
+                (lane) => lane.directory == directory,
+              )) {
+                if (buffer.any(
+                  (event) =>
+                      event.sessionID == lane.id &&
+                      event.type.startsWith('session.'),
+                )) {
+                  continue;
+                }
+                publish(
+                  OpencodeEvent(
+                    type: 'session.status',
+                    directory: directory,
+                    properties: {
+                      'sessionID': lane.id,
+                      'status': {'type': statuses[lane.id]?.type ?? 'idle'},
+                    },
+                  ),
+                );
+              }
+            }
+          }
+          if (_current(generation) && _backendEpochs[backend] == epoch) {
+            _events.add(
+              OpencodeEvent(
+                type: 'backend.synchronized',
+                properties: {'backend': id.name},
+              ),
+            );
+          }
+        }),
+      );
+    } catch (_) {
+      // Retain data; active chat also polls these small endpoints independently.
+    } finally {
+      await subscription.cancel();
+    }
+  }
+
   Future<void> _openSse(OpencodeClient opencode, int generation) async {
     final previous = _sse;
     final subscription = _subscription;
@@ -824,6 +1013,7 @@ class LanesController extends Notifier<LaneState> {
         if (!_current(generation) || !identical(_sse, sse)) return;
         switch (event.type) {
           case 'reconnecting':
+            recovering = true;
             _staleMonitor?.stop();
             _sseRecovery?.failed();
           case 'reconnected':
@@ -832,9 +1022,12 @@ class LanesController extends Notifier<LaneState> {
             _backendConnection('opencode', true);
             // The first server.connected is also the snapshot/SSE boundary.
             // Recovery updates only this backend's subscribers and stays silent.
+            final hadGap = recovering;
             recovering = false;
             // Also close the gap between the snapshot and SSE subscription.
-            if (_refreshing != null) {
+            if (hadGap) {
+              unawaited(_recoverEventGap('opencode', generation));
+            } else if (_refreshing != null) {
               _refreshAgain = true;
             } else {
               unawaited(refresh(silent: true));
@@ -844,7 +1037,7 @@ class LanesController extends Notifier<LaneState> {
               recovering = false;
               _sseRecovery?.connected();
               _backendConnection('opencode', true);
-              unawaited(refresh(silent: true));
+              unawaited(_recoverEventGap('opencode', generation));
             }
             _events.add(event);
             _onEvent(event);
