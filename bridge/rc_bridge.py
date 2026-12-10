@@ -7248,6 +7248,14 @@ def peer_uid(connection):
 
 
 class Bridge:
+    # Defaults keep instances built via object.__new__ (test fixtures) safe before
+    # a scan replaces them. Immutable/never-mutated-in-place so they cannot leak.
+    background_work = {}
+    background_suppressed = frozenset()
+    background_phantoms = frozenset()
+    background_processes = {}
+    background_pending = ()
+
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
                  home=None, alias_output=None, auto_archive_minutes=5, auto_archive_dry_run=False,
@@ -9406,7 +9414,10 @@ class Bridge:
                 elif backend == "codex":
                     readable = opened_native is not None or self._native_rollout_exists(native)
                 elif backend == "opencode":
-                    readable = self._opencode_session_exists(sid)
+                    # An OpenCode process that reports a session id is already a
+                    # known session (task 143 records pid -> sessionID while live);
+                    # the shared-server file is only a fallback signal.
+                    readable = bool(native) or self._opencode_session_exists(sid)
                 elif backend == "antigravity":
                     readable = self._antigravity_session_exists(native)
             return {"sid": sid, "native": native, "backend": backend,

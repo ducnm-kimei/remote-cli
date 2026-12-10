@@ -61,14 +61,13 @@ class BackgroundWorkTest(archive_tests.AutoArchiveTest):
     def test_codex_opencode_and_antigravity_children_without_sessions_are_background(self):
         parent, native, path = self.claude_parent()
         indexes = {self.account(): [self.entry(path)]}
-        ids = {"codex": str(uuid.uuid4()), "opencode": "ses_" + uuid.uuid4().hex[:12],
-               "antigravity": str(uuid.uuid4())}
+        ids = {"codex": str(uuid.uuid4()), "antigravity": str(uuid.uuid4())}
         processes = {500: self.parent_process(500, native)}
+        # A fresh `opencode run` reports no session id; it is background work.
         for offset, backend in enumerate(("codex", "opencode", "antigravity"), start=1):
-            processes[500 + offset] = self.child(500 + offset, 500, backend, ids[backend])
+            processes[500 + offset] = self.child(500 + offset, 500, backend, ids.get(backend))
         matches = self.run_signals(processes, indexes)
-        expected = {"codex": "cdx:" + ids["codex"], "opencode": ids["opencode"],
-                    "antigravity": "agy:" + ids["antigravity"]}
+        expected = {"codex": "cdx:" + ids["codex"], "antigravity": "agy:" + ids["antigravity"]}
         for sid in expected.values():
             self.assertNotIn(sid, matches)
             self.assertIn(sid, self.bridge.background_suppressed)
@@ -108,10 +107,10 @@ class BackgroundWorkTest(archive_tests.AutoArchiveTest):
 
     def test_two_children_count_together(self):
         parent, native, path = self.claude_parent()
-        first, second = str(uuid.uuid4()), "ses_" + uuid.uuid4().hex[:12]
+        first = str(uuid.uuid4())
         processes = {500: self.parent_process(500, native),
                      501: self.child(501, 500, "claude"),
-                     502: self.child(502, 500, "opencode", second)}
+                     502: self.child(502, 500, "opencode")}
         registry = {501: self.scoped(first)}
         self.run_signals(processes, {self.account(): [self.entry(path)]}, registry)
         self.assertEqual(self.bridge.background_work[parent]["count"], 2)
