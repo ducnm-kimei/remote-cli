@@ -21,10 +21,7 @@ OpencodeEvent _event(Map<String, dynamic> backgroundWork, int updated) =>
 void main() {
   test('background row appears by count and disappears without a leftover', () {
     var state = LaneState();
-    state = apply(
-      state,
-      _event({'count': 2, 'since': 100.0}, 1000),
-    );
+    state = apply(state, _event({'count': 2, 'since': 100.0}, 1000));
     final shown = state.lanes['ses_parent']!;
     expect(shown.backgroundWork.active, isTrue);
     expect(shown.backgroundWork.count, 2);

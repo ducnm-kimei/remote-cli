@@ -1612,7 +1612,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             key: ValueKey('pending-activity'),
                                           );
                                         }
-                                        index -= pendingIndicator +
+                                        index -=
+                                            pendingIndicator +
                                             backgroundIndicator;
                                         if (index == timeline.length) {
                                           return SizedBox(
