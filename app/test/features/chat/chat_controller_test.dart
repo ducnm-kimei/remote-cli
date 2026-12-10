@@ -31,7 +31,10 @@ class _FakeHandoffController extends HandoffController {
   Map<String, LaneHandoffState> build() => {};
 
   @override
-  Future<HandoffDecision> compacted(String id, {ChatModel? selectedModel}) async {
+  Future<HandoffDecision> compacted(
+    String id, {
+    ChatModel? selectedModel,
+  }) async {
     compactedCalls++;
     return const HandoffDecision();
   }

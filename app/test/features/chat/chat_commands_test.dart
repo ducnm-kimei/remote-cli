@@ -135,7 +135,9 @@ void main() {
       expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
     });
 
-    testWidgets('/compact reports a queued terminal compaction', (tester) async {
+    testWidgets('/compact reports a queued terminal compaction', (
+      tester,
+    ) async {
       final client = FakeChatClient()
         ..compactionOutcome = ContextCompactionOutcome.queued;
       final container = _container(
