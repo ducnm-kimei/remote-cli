@@ -1,0 +1,388 @@
+{
+  "commands": [
+    {
+      "command": "git merge feature",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "git -C /project merge --no-ff feature",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "git -c core.editor=true merge feature",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "gh pr merge 12",
+      "label": "gh pr merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "gh --repo owner/repo pr merge 12 --squash",
+      "label": "gh pr merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "scripts/ship.sh 019",
+      "label": "scripts/ship.sh",
+      "onlyMerge": true
+    },
+    {
+      "command": "./scripts/ship.sh 019",
+      "label": "scripts/ship.sh",
+      "onlyMerge": true
+    },
+    {
+      "command": "/project/scripts/ship.sh 019",
+      "label": "scripts/ship.sh",
+      "onlyMerge": true
+    },
+    {
+      "command": "bash scripts/ship.sh 019",
+      "label": "scripts/ship.sh",
+      "onlyMerge": true
+    },
+    {
+      "command": "cd /project && git merge feature",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "flutter test; gh pr merge 12",
+      "label": "gh pr merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "bash -lc \"git merge feature\"",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "eval \"git merge x\"",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "time -p git merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "! git merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "git -C 2 > /dev/null merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "env CI=1 git merge feature",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "sudo -u developer git merge feature",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "env -u DEBUG git merge feature",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "git \\\n merge feature",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "if true; then gh pr merge 1; fi",
+      "label": "gh pr merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "for b in a b; do git merge $b; done",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "for f in $(git merge x); do echo \"$f\"; done",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "case x in a) git merge x;; *) pwd;; esac",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "f() { git merge x; }; f",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "git worktree list | while read -r w; do git -C \"$w\" merge x; done",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "echo $(git merge x)",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "echo `gh pr merge 12`",
+      "label": "gh pr merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "bash <<'EOF'\ngit merge x\nEOF",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "sh <<'EOF'\nscripts/ship.sh 047\nEOF",
+      "label": "scripts/ship.sh",
+      "onlyMerge": true
+    },
+    {
+      "command": "source /dev/stdin <<'EOF'\ngh pr merge 12\nEOF",
+      "label": "gh pr merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "cat <<'EOF' | bash\ngit merge x\nEOF",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "cat <<EOF\n$(git merge x)\nEOF",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "git merge-base main HEAD",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "git branch --merged",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "git branch --no-merged main",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "echo merge",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "echo \"git merge feature\"",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "printf '%s' 'gh pr merge 12'",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "git log --grep=merge",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "rg \"git merge\" README.md",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "cat scripts/ship.sh",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "git merge --abort",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "git merge --quit",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "gh pr merge --help",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "# git merge feature\ngit status",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "some-merge-helper main",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "git \"merge-base\" HEAD main",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "git --help merge",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "command -v git merge",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "eval \"$X\"",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "bash -c \"$VAR\"",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "read -s pw",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "env -S \"git merge x\"",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "git commit -m \"$(cat <<'EOF'\nDocument git merge without running it\nEOF\n)\"",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "cat > f <<'EOF'\ngit merge x\n$(git merge y)\nEOF",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "tee f <<'EOF'\ngh pr merge 12\nEOF",
+      "label": null,
+      "onlyMerge": false
+    },
+    {
+      "command": "git merge main && echo $((1+1))",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "n=$((n+1)); gh pr merge 5 --squash",
+      "label": "gh pr merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "scripts/ship.sh 150 x.md; echo $((2))",
+      "label": "scripts/ship.sh",
+      "onlyMerge": false
+    },
+    {
+      "command": "git merge x <<<\"$((1))\"",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "eval \"git merge $B\"",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "$(which git) merge x",
+      "label": "git merge",
+      "onlyMerge": false
+    },
+    {
+      "command": "timeout 60 git merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "xargs git merge",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "nice -n 10 git merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "nohup git merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "stdbuf -oL git merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "setsid git merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    },
+    {
+      "command": "timeout -s 5 60 git merge x",
+      "label": "git merge",
+      "onlyMerge": true
+    }
+  ],
+  "tools": [
+    {
+      "tool": "git_merge",
+      "label": "git merge"
+    },
+    {
+      "tool": "git.merge",
+      "label": "git merge"
+    },
+    {
+      "tool": "merge_pull_request",
+      "label": "gh pr merge"
+    },
+    {
+      "tool": "github.merge_pull_request",
+      "label": "gh pr merge"
+    },
+    {
+      "tool": "mcp__github__merge_pull_request",
+      "label": "gh pr merge"
+    },
+    {
+      "tool": "gh_pr_merge",
+      "label": "gh pr merge"
+    },
+    {
+      "tool": "Bash",
+      "label": null
+    },
+    {
+      "tool": "Read",
+      "label": null
+    }
+  ]
+}

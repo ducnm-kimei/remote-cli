@@ -152,6 +152,14 @@ void main() {
     );
     // Native lanes have their own bounded response-history lookup at bootstrap.
     final nativeHistoryReads = List.of(opencode.historyDirectories);
+    List<String> cancelledRequestIds() {
+      final ids = <String>[];
+      for (final cancelled in gateway.cancelled) {
+        if (!ids.contains(cancelled.requestId)) ids.add(cancelled.requestId);
+      }
+      return ids;
+    }
+
     for (final (index, reply) in ['once', 'always', 'reject'].indexed) {
       await fake.emit('permission.requested', {
         'id': 'permission-$index',
@@ -174,7 +182,14 @@ void main() {
           .singleWhere((action) => action.response.value == reply)
           .response;
       gateway.action(action);
-      await _until(() => gateway.cancelled.length == index + 1);
+      // The action dispatcher and the bridge's permission.resolved both clear
+      // the same request, so match removed request IDs in answer order instead
+      // of counting cancellation calls.
+      final answered = [
+        for (var i = 0; i <= index; i++) 'claude:permission-$i',
+      ];
+      await _until(() => cancelledRequestIds().length == answered.length);
+      expect(cancelledRequestIds(), answered);
       gateway.action(action);
     }
     expect(fake.decisions, ['once', 'always', 'reject']);

@@ -205,11 +205,11 @@ void main() {
   }
 
   test(
-    'unparsed operations remain visible with both automation flags enabled',
+    'Auto access approves unparsed operations instead of leaving cards',
     () async {
       await automation.setAutoAccess(true);
       await automation.setAutoMerge(true);
-      for (final input in <Map<String, dynamic>>[
+      final inputs = <Map<String, dynamic>>[
         {'requiresManualApproval': true},
         {
           'requiresManualApproval': true,
@@ -223,15 +223,16 @@ void main() {
           },
           'requiresManualApproval': true,
         },
-      ]) {
-        final request = ask('manual-${wire.pending.length}', input);
+      ];
+      for (final entry in inputs.indexed) {
+        final request = ask('manual-${entry.$1}', entry.$2);
         expect(permissionKind(request), AutomatedPermissionKind.manual);
         await automation.settled(request.id);
       }
-      expect(wire.calls.where((call) => call.$1 == 'POST'), isEmpty);
+      expect(wire.calls.where((call) => call.$1 == 'POST'), hasLength(4));
       expect(
         container.read(sessionAutomationProvider(_key)).visibleRequests,
-        hasLength(4),
+        isEmpty,
       );
     },
   );

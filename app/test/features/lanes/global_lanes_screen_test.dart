@@ -1383,6 +1383,50 @@ void main() {
     },
   );
 
+  testWidgets('force close reports children that could not be closed', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    final wire = AccountHandoffWire();
+    addTearDown(() async {
+      await wire.bus.close();
+      await wire.close();
+    });
+    manager.clients['mac'] = accountHandoffClient(
+      wire,
+      AccountHandoffNativeClient(wire),
+    );
+    container.invalidate(laneClientProvider('mac'));
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(
+          testServer(
+            id: 'mac',
+            name: 'Mac mini',
+          ).withBackends(AgentBackendId.values.toSet()),
+        );
+    wire.rows['stuck'] = {
+      ...AccountHandoffWire.sessionRow('stuck', 'claude'),
+      'status': 'error',
+      'state': 'stopped',
+    };
+    wire.archiveErrors.add({
+      'backend': 'claude',
+      'id': 'child',
+      'code': 'child_close_failed',
+    });
+    await container.read(lanesControllerProvider('mac').notifier).refresh();
+    await tester.pumpAndSettle();
+    await openActions(tester, 'mac/claude:stuck');
+    await tester.tap(find.text('Đóng phiên'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Đóng phiên').last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('phiên con chưa đóng'), findsOneWidget);
+    await tester.tap(find.byTooltip('Đóng thông báo'));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets(
     'delete asks for confirmation and calls DELETE on the matching server',
     (tester) async {

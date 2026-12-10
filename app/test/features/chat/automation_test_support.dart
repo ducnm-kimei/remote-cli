@@ -40,20 +40,72 @@ class _AutomationBridgeWire extends RcBridgeClient {
 }
 
 class AutomationBridgeClient extends BridgeSessionClient {
-  AutomationBridgeClient(AgentBackendId backend, {bool permissions = true})
-    : super(
-        _AutomationBridgeWire(),
-        backend,
-        BridgeBackendInfo.fromJson({
-          'id': backend.name,
-          'installed': true,
-          'capabilities': {
-            'permissions': permissions,
-            'prompt': true,
-            'history': true,
-          },
-        }),
-      );
+  AutomationBridgeClient(
+    AgentBackendId backend, {
+    bool permissions = true,
+    bool automation = false,
+  }) : super(
+         _AutomationBridgeWire(),
+         backend,
+         BridgeBackendInfo.fromJson({
+           'id': backend.name,
+           'installed': true,
+           'capabilities': {
+             'permissions': permissions,
+             'prompt': true,
+             'history': true,
+             'permissionAutomation': automation,
+           },
+         }),
+       );
+  final automationWrites = <Map<String, bool?>>[];
+  BridgeAutomationState? automation;
+  bool failAutomation = false;
+
+  @override
+  Future<BridgeAutomationState> automationState(String sessionId) async =>
+      automation ??
+      BridgeAutomationState.fromJson({
+        'autoAccess': false,
+        'autoMerge': false,
+        'autoAccessSource': 'default',
+        'autoMergeSource': 'default',
+      });
+
+  @override
+  Future<BridgeAutomationState> setAutomation(
+    String sessionId, {
+    required bool? autoAccess,
+    required bool? autoMerge,
+  }) async {
+    automationWrites.add({'autoAccess': autoAccess, 'autoMerge': autoMerge});
+    if (failAutomation) throw StateError('automation failed');
+    final before =
+        automation ??
+        BridgeAutomationState.fromJson({
+          'autoAccess': false,
+          'autoMerge': false,
+          'autoAccessSource': 'default',
+          'autoMergeSource': 'default',
+        });
+    automation = BridgeAutomationState.fromJson({
+      'autoAccess': autoAccess ?? before.autoAccess,
+      'autoMerge': autoMerge ?? before.autoMerge,
+      'autoAccessSource': autoAccess == null
+          ? before.autoAccessSource
+          : 'session',
+      'autoMergeSource': autoMerge == null ? before.autoMergeSource : 'session',
+      'parentSessionId': before.parentSessionId,
+      'autoAccessInheritedFrom': autoAccess == null
+          ? before.autoAccessInheritedFrom
+          : null,
+      'autoMergeInheritedFrom': autoMerge == null
+          ? before.autoMergeInheritedFrom
+          : null,
+    });
+    return automation!;
+  }
+
   List<PermissionRequest> pending = [];
   final replies = <Map<String, dynamic>>[];
   final prompts = <String>[];
@@ -118,11 +170,35 @@ class AutomationBridgeClient extends BridgeSessionClient {
   }
 }
 
+class ClientAvailability extends Notifier<bool> {
+  ClientAvailability(this.initial);
+  final bool initial;
+
+  @override
+  bool build() => initial;
+
+  void set(bool value) => state = value;
+}
+
+final clientAvailabilityProvider = NotifierProvider<ClientAvailability, bool>(
+  () => ClientAvailability(true),
+);
+
 class AutomationHarness {
   AutomationHarness({
     FakeSecureStore? storage,
     void Function(OpencodeDiagnostic)? diagnostics,
+    bool bridgeAutomation = false,
+    bool clientAvailable = true,
   }) : storage = storage ?? FakeSecureStore() {
+    claude = AutomationBridgeClient(
+      AgentBackendId.claude,
+      automation: bridgeAutomation,
+    );
+    antigravity = AutomationBridgeClient(
+      AgentBackendId.antigravity,
+      automation: bridgeAutomation,
+    );
     lanes = FakeLanesController(
       'server',
       LaneState(
@@ -143,7 +219,9 @@ class AutomationHarness {
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(this.storage),
-        laneClientProvider('server').overrideWithValue(client),
+        laneClientProvider('server').overrideWith(
+          (ref) => ref.watch(clientAvailabilityProvider) ? client : null,
+        ),
         lanesControllerProvider('server').overrideWith(() => lanes),
         if (diagnostics != null)
           opencodeDiagnosticsProvider.overrideWithValue(diagnostics),
@@ -152,11 +230,15 @@ class AutomationHarness {
   }
   final FakeSecureStore storage;
   final opencode = FakeChatClient();
-  final claude = AutomationBridgeClient(AgentBackendId.claude);
-  final antigravity = AutomationBridgeClient(AgentBackendId.antigravity);
+  late final AutomationBridgeClient claude;
+  late final AutomationBridgeClient antigravity;
   late final MultiAgentClient client;
   late final FakeLanesController lanes;
   late final ProviderContainer container;
+
+  void setClientAvailable(bool value) {
+    container.read(clientAvailabilityProvider.notifier).set(value);
+  }
 
   static String session(AgentBackendId backend) =>
       backend == AgentBackendId.opencode

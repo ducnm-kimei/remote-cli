@@ -270,6 +270,10 @@ class NotificationCoordinator {
     if (_disposed) return;
     final event = transition.event;
     final ChatKey key = (serverId: serverId, sessionId: event.sessionID ?? '');
+    if (event.type == 'permission.replied') {
+      unawaited(_clearResolvedPermission(serverId, transition));
+      return;
+    }
     if (event.type == 'permission.asked') {
       final previous = _permissionDecisions[key] ?? Future<void>.value();
       final decision = previous.then((_) async {
@@ -318,6 +322,51 @@ class NotificationCoordinator {
       return;
     }
     _evaluateTransition(serverId, transition);
+  }
+
+  Future<void> _clearResolvedPermission(
+    String serverId,
+    LaneTransition transition,
+  ) async {
+    final event = transition.event;
+    final requestId =
+        jsonString(event.properties['requestID']) ??
+        jsonString(event.properties['id']);
+    final sessionId = event.sessionID;
+    if (requestId == null ||
+        requestId.isEmpty ||
+        sessionId == null ||
+        sessionId.isEmpty) {
+      return;
+    }
+    final target = NotificationPayload(
+      serverId: serverId,
+      sessionId: sessionId,
+      backend: backendForSession(sessionId),
+    );
+    final banner = ref.read(notificationBannerProvider);
+    if (banner?.kind == NotificationKind.permission &&
+        banner?.requestId == requestId &&
+        banner?.target?.serverId == serverId &&
+        banner?.target?.laneId == sessionId) {
+      ref.read(notificationBannerProvider.notifier).dismiss();
+    }
+    try {
+      await _gateway.cancelAction(
+        PendingNotificationAction(
+          target: target,
+          kind: NotificationKind.permission,
+          requestId: requestId,
+          directory:
+              transition.after.lanes[sessionId]?.directory ??
+              event.directory ??
+              '-',
+          value: 'once',
+        ),
+      );
+    } catch (_) {
+      // A resolved request needs no replacement alert.
+    }
   }
 
   Future<void> _clearAutomaticPermissionNotice(

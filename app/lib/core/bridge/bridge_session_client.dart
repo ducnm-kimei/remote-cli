@@ -257,9 +257,9 @@ class BridgeSessionClient extends OpencodeClient
     if (!serverArchive) {
       throw StateError('Bridge chưa hỗ trợ thao tác này.');
     }
-    final session = normalizeSession(
-      await bridge.archiveSession(local(id), !restore),
-    );
+    final archived = await bridge.archiveSession(local(id), !restore);
+    if (archived.hasErrors) throw StateError(sessionChildrenOpenMessage);
+    final session = normalizeSession(archived);
     _snapshot = null;
     return session;
   }
@@ -787,6 +787,19 @@ class BridgeSessionClient extends OpencodeClient
     ],
     'metadata': request.input,
   };
+
+  Future<BridgeAutomationState> automationState(String sessionId) =>
+      bridge.sessionAutomation(local(sessionId));
+
+  Future<BridgeAutomationState> setAutomation(
+    String sessionId, {
+    required bool? autoAccess,
+    required bool? autoMerge,
+  }) => bridge.setSessionAutomation(
+    local(sessionId),
+    autoAccess: autoAccess,
+    autoMerge: autoMerge,
+  );
 
   @override
   Future<List<PermissionRequest>> permissionRequests({

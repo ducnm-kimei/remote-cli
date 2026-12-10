@@ -62,6 +62,7 @@ class BridgeCapabilities extends UnmodifiableMapView<String, dynamic> {
   bool get imageInput => this['imageInput'] == true;
   bool get terminalQueue => this['terminalQueue'] == true;
   bool get bgAttach => this['bgAttach'] == true;
+  bool get permissionAutomation => this['permissionAutomation'] == true;
   String? get permissionMode => this['permissionMode'] as String?;
 }
 
@@ -227,6 +228,9 @@ class BackgroundWork {
   };
 }
 
+const sessionChildrenOpenMessage =
+    'Còn phiên con chưa đóng được nên thao tác chưa hoàn tất.';
+
 class BridgeSession {
   BridgeSession.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
@@ -272,7 +276,14 @@ class BridgeSession {
           ? bridgeObject(json['permissions'])
           : const {},
       handoffPacketId = json['handoffPacketId'] as String?,
-      warning = json['warning'] as String?;
+      warning = json['warning'] as String?,
+      errors = json['errors'] is List
+          ? List.unmodifiable(
+              (json['errors'] as List).whereType<Map>().map(
+                (value) => bridgeObject(value),
+              ),
+            )
+          : const <Map<String, dynamic>>[];
 
   final String id;
   final String backend;
@@ -305,6 +316,9 @@ class BridgeSession {
   final Map<String, dynamic> error, permissions;
   final String? handoffPacketId;
   final String? warning;
+  final List<Map<String, dynamic>> errors;
+
+  bool get hasErrors => errors.isNotEmpty;
 
   bool get terminalBusy =>
       backend == 'codex' && (liveOnTerminal == true || liveKind != null) ||
@@ -367,6 +381,30 @@ class BridgeMessage {
   final String? finish;
   final Map<String, dynamic> tokens;
   final List<BridgePart> parts;
+}
+
+class BridgeAutomationState {
+  BridgeAutomationState.fromJson(Map<String, dynamic> json)
+    : autoAccess = json['autoAccess'] == true,
+      autoMerge = json['autoMerge'] == true,
+      autoAccessSource = json['autoAccessSource'] as String? ?? 'default',
+      autoMergeSource = json['autoMergeSource'] as String? ?? 'default',
+      parentSessionId = json['parentSessionId'] as String?,
+      autoAccessInheritedFrom = json['autoAccessInheritedFrom'] as String?,
+      autoMergeInheritedFrom = json['autoMergeInheritedFrom'] as String?;
+
+  final bool autoAccess;
+  final bool autoMerge;
+  final String autoAccessSource;
+  final String autoMergeSource;
+  final String? parentSessionId;
+  final String? autoAccessInheritedFrom;
+  final String? autoMergeInheritedFrom;
+
+  bool get autoAccessExplicit => autoAccessSource == 'session';
+  bool get autoMergeExplicit => autoMergeSource == 'session';
+  bool get followsAccess => autoAccessSource == 'parent';
+  bool get followsMerge => autoMergeSource == 'parent';
 }
 
 class BridgePermission {

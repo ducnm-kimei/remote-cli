@@ -333,6 +333,722 @@ def ref_json(key):
     return {"backend": backend, "id": sid}
 
 
+# Shared merge analysis with app/lib/features/chat/permission_automation_policy.dart.
+# It is a bounded reader, never a shell interpreter: it only needs to tell an
+# executable merge from text that merely mentions "merge".
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_SHELL_WRAPPERS = {"env", "sudo", "command", "exec", "builtin", "!", "time", "nohup",
+                    "timeout", "nice", "stdbuf", "setsid", "xargs"}
+_SHELL_LOGIN = {"login", "signin", "passwd", "getpass"}
+_SHELL_LOGIN_TOOLS = {"gh", "glab", "claude", "opencode", "antigravity", "gcloud", "az", "aws"}
+_SHELL_DECLARATIONS = {"local", "export", "readonly", "declare", "typeset", "[", "[[", "test"}
+
+
+class ShellAnalysis:
+    __slots__ = ("merge_label", "reason", "only_merge")
+
+    def __init__(self, merge_label=None, reason=None, only_merge=False):
+        self.merge_label, self.reason, self.only_merge = merge_label, reason, only_merge
+
+
+_SHELL_UNSAFE = ShellAnalysis(reason="unsafe")
+
+
+class _ShellWord:
+    __slots__ = ("text", "dynamic")
+
+    def __init__(self, text, dynamic):
+        self.text, self.dynamic = text, dynamic
+
+
+def _combine_analysis(results):
+    label = next((item.merge_label for item in results if item.merge_label), None)
+    reason = next((item.reason for item in results if item.reason), None)
+    only_merge = bool(results) and all(item.only_merge for item in results)
+    return ShellAnalysis(label, reason, only_merge)
+
+
+def _ship_script(word):
+    return word == "scripts/ship.sh" or word.endswith("/scripts/ship.sh")
+
+
+def _command_start(words):
+    index = 0
+    while index < len(words):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[index]):
+            index += 1
+            continue
+        wrapper = words[index].split("/")[-1]
+        if wrapper not in _SHELL_WRAPPERS:
+            break
+        index += 1
+        while index < len(words) and words[index].startswith("-"):
+            option = words[index]
+            index += 1
+            if wrapper == "env" and (option.startswith("-S") or option.startswith("--split-string")):
+                return -1
+            if wrapper == "command" and option in ("-v", "-V"):
+                return len(words)
+            if option == "--":
+                break
+            if ((wrapper == "sudo" and option in ("-u", "-g", "-h", "-p", "-C", "-T", "-D", "-R", "-a",
+                                                  "--user", "--group", "--unset", "--chdir")) or
+                    (wrapper == "env" and option in ("-u", "--unset", "-C", "--chdir")) or
+                    (wrapper == "timeout" and option in ("-s", "-k", "--signal", "--kill-after")) or
+                    (wrapper == "nice" and option in ("-n", "--adjustment")) or
+                    (wrapper == "stdbuf" and option in ("-i", "-o", "-e")) or
+                    (wrapper == "xargs" and option in (
+                        "-a", "-d", "-E", "-e", "-I", "-L", "-n", "-P", "-s",
+                        "--arg-file", "--delimiter", "--max-lines", "--max-args",
+                        "--max-procs", "--max-chars", "--eof", "--replace"))):
+                index += 1
+        if wrapper == "timeout" and index < len(words):
+            index += 1  # timeout duration, then the wrapped command
+    return index
+
+
+def _subcommand(args, value_options):
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in value_options:
+            index += 2
+        elif not arg.startswith("-"):
+            return index
+        else:
+            index += 1
+    return None
+
+
+def _merge_words_label(words, depth=0):
+    index = _command_start(words)
+    if index < 0 or index >= len(words):
+        return None
+    executable = words[index].split("/")[-1]
+    args = words[index + 1:]
+    if executable in _SHELLS and args and _ship_script(args[0]):
+        return "scripts/ship.sh"
+    if _ship_script(words[index]):
+        return "scripts/ship.sh"
+    if executable == "git":
+        sub = _subcommand(args, {"-C", "-c", "--git-dir", "--work-tree"})
+        if (sub is not None and args[sub] == "merge" and
+                not any(item in ("--help", "-h") for item in args[:sub]) and
+                not any(item in ("--abort", "--quit", "--help", "-h") for item in args[sub + 1:])):
+            return "git merge"
+    if executable == "gh":
+        sub = _subcommand(args, {"-R", "--repo", "--hostname"})
+        if (sub is not None and args[sub] == "pr" and len(args) > sub + 1 and
+                args[sub + 1] == "merge" and
+                not any(item in ("--help", "-h") for item in args[:sub]) and
+                not any(item in ("--help", "-h") for item in args[sub + 2:])):
+            return "gh pr merge"
+    return None
+
+
+def _interactive_read(args):
+    value_options = {"-a", "-d", "-i", "-n", "-N", "-t", "-u"}
+    options = True
+    index = 0
+    while index < len(args):
+        arg = args[index].text
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("-"):
+            flags = arg[1:]
+            for offset, flag in enumerate(flags):
+                if flag in ("s", "p"):
+                    return True
+                if "-" + flag in value_options:
+                    if offset == len(flags) - 1:
+                        index += 1
+                    break
+        elif re.search(r"pass|password|token|secret|key", arg, re.I):
+            return True
+        index += 1
+    return False
+
+
+class _HereDocument:
+    __slots__ = ("command", "delimiter", "expand", "strip_tabs")
+
+    def __init__(self, command, delimiter, expand, strip_tabs):
+        self.command, self.delimiter = command, delimiter
+        self.expand, self.strip_tabs = expand, strip_tabs
+
+
+class _ShellCommand:
+    __slots__ = ("words", "children", "substitutions", "documents", "piped_from",
+                 "redirected_input", "terminal_input", "read_loop")
+
+    def __init__(self):
+        self.words, self.children, self.substitutions = [], [], []
+        self.documents = []
+        self.piped_from = None
+        self.redirected_input = False
+        self.terminal_input = False
+        self.read_loop = False
+
+    def analyze(self, depth, in_read_loop=False, streamed_input=False):
+        loop = in_read_loop or self.read_loop
+        streamed = (not self.terminal_input and
+                    (streamed_input or self.redirected_input or self.piped_from is not None))
+        results = list(self.substitutions)
+        results.extend(child.analyze(depth, in_read_loop=loop, streamed_input=streamed)
+                       for child in self.children)
+        text = [word.text for word in self.words]
+        start = _command_start(text)
+        if start < 0:
+            return _SHELL_UNSAFE
+        if start >= len(self.words):
+            for document in self.documents:
+                if document[1]:
+                    results.append(_ShellParser(document[0], depth + 1).expansions())
+            return _combine_analysis(results)
+        if self.words[start].dynamic:
+            return _SHELL_UNSAFE
+        executable = text[start].split("/")[-1].lower()
+        args = self.words[start + 1:]
+        if (executable in _SHELL_LOGIN or
+                (executable in _SHELL_LOGIN_TOOLS and
+                 any(word.text in ("login", "signin", "sign-in") for word in args)) or
+                (executable == "read" and _interactive_read(args) and not (loop and streamed))):
+            return ShellAnalysis(reason="credentials")
+        if executable in _SHELL_DECLARATIONS:
+            return _combine_analysis(results + [ShellAnalysis(only_merge=True)])
+        shell = executable in _SHELLS
+        evaluates = executable == "eval"
+        sources = executable in ("source", ".")
+        only_merge = False
+        option = -1
+        if shell:
+            for index, word in enumerate(args):
+                if re.match(r"^-[a-z]*c[a-z]*$", word.text):
+                    option = index
+                    break
+        if option >= 0:
+            if option + 1 >= len(args) or args[option + 1].dynamic:
+                return _SHELL_UNSAFE
+            nested = _analyze_shell(args[option + 1].text, depth + 1)
+            results.append(nested)
+            only_merge = nested.only_merge
+        elif evaluates and args:
+            if any(word.dynamic for word in args):
+                return _SHELL_UNSAFE
+            nested = _analyze_shell(" ".join(word.text for word in args), depth + 1)
+            results.append(nested)
+            only_merge = nested.only_merge
+        elif shell or evaluates or sources:
+            input_documents = list(self.documents)
+            if self.piped_from is not None:
+                input_documents.extend(self.piped_from.documents)
+            if input_documents:
+                nested = _combine_analysis([
+                    _SHELL_UNSAFE if (document[1] and re.search(r"\$|`", document[0]))
+                    else _analyze_shell(document[0], depth + 1)
+                    for document in input_documents])
+                results.append(nested)
+                only_merge = nested.only_merge
+            elif (sources or self.redirected_input or self.piped_from is not None or
+                  any(word.dynamic for word in args)):
+                return _SHELL_UNSAFE
+            else:
+                label = _merge_words_label(text, depth)
+                results.append(ShellAnalysis(merge_label=label))
+                only_merge = label is not None
+        else:
+            if executable in ("git", "gh"):
+                sub = _subcommand([word.text for word in args],
+                                  {"-C", "-c", "--git-dir", "--work-tree"} if executable == "git"
+                                  else {"-R", "--repo", "--hostname"})
+                if (sub is not None and
+                        (args[sub].dynamic or
+                         (executable == "gh" and args[sub].text == "pr" and len(args) > sub + 1 and
+                          args[sub + 1].dynamic))):
+                    return _SHELL_UNSAFE
+            label = _merge_words_label(text, depth)
+            results.append(ShellAnalysis(merge_label=label))
+            only_merge = label is not None or executable == "cd"
+        if not shell and not evaluates and not sources:
+            for document in self.documents:
+                if document[1]:
+                    results.append(_ShellParser(document[0], depth + 1).expansions())
+        combined = _combine_analysis(results)
+        return ShellAnalysis(combined.merge_label, combined.reason,
+                             only_merge and all(item.only_merge for item in self.substitutions))
+
+
+class _ShellParser:
+    def __init__(self, source, depth, index=0):
+        self.source, self.depth, self.index = source, depth, index
+        self._end = None
+        self._documents = []
+
+    @property
+    def ended(self):
+        return self.index >= len(self.source)
+
+    @property
+    def char(self):
+        return self.source[self.index]
+
+    def invalid(self):
+        raise ValueError("Unsupported shell syntax")
+
+    def parse(self, end=None):
+        if self.depth > 4:
+            self.invalid()
+        self._end = end
+        commands = self._list(end=end, allow_empty=True)
+        if end is not None:
+            if self.ended or self.char != end:
+                self.invalid()
+            self.index += 1
+        return _combine_analysis([command.analyze(self.depth) for command in commands])
+
+    def expansions(self):
+        if self.depth > 4:
+            return _SHELL_UNSAFE
+        results = []
+        while not self.ended:
+            if self.char == "\\":
+                self.index += 2
+            elif self.source.startswith("$(", self.index) or self.char == "`":
+                results.append(self._substitution())
+            else:
+                self.index += 1
+        return _combine_analysis(results)
+
+    def _space(self):
+        while not self.ended:
+            if self.char in " \t\r":
+                self.index += 1
+            elif self.source.startswith("\\\n", self.index):
+                self.index += 2
+            elif self.char == "#":
+                while not self.ended and self.char != "\n":
+                    self.index += 1
+            else:
+                break
+
+    def _lines(self):
+        self._space()
+        while not self.ended and self.char == "\n":
+            self.index += 1
+            self._read_documents()
+            self._space()
+
+    def _at(self, word):
+        if not self.source.startswith(word, self.index):
+            return False
+        if word in (")", ";;", ";&", ";;&"):
+            return True
+        nxt = self.index + len(word)
+        return (nxt == len(self.source) or self.source[nxt] == self._end or
+                self.source[nxt] in " \t\r\n;|&()<>")
+
+    def _expect(self, word):
+        self._space()
+        if not self._at(word):
+            self.invalid()
+        self.index += len(word)
+
+    def _list(self, stops=frozenset(), end=None, nesting=0, allow_empty=False):
+        commands = []
+        needs_command = False
+        after_command = False
+        piped_from = None
+        while True:
+            self._space()
+            if not self.ended and self.char == "\n":
+                self.index += 1
+                self._read_documents()
+                if not needs_command:
+                    after_command = False
+                continue
+            stop = next((item for item in stops if self._at(item)), None)
+            if self.ended or self.char == end or stop is not None:
+                if (needs_command or self._documents or
+                        (not commands and not allow_empty) or
+                        (after_command and stop is not None and
+                         stop not in (";;", ";&", ";;&"))):
+                    self.invalid()
+                return commands
+            if after_command:
+                if self.char not in ";|&":
+                    self.invalid()
+                separator = self.char
+                self.index += 1
+                doubled = not self.ended and self.char == separator
+                if separator == ";" and doubled:
+                    self.invalid()
+                if doubled:
+                    self.index += 1
+                needs_command = separator == "|" or (separator == "&" and doubled)
+                if separator == "|" and not doubled:
+                    piped_from = commands[-1]
+                after_command = False
+                continue
+            command = self._command(nesting)
+            command.piped_from = piped_from
+            piped_from = None
+            commands.append(command)
+            needs_command = False
+            after_command = True
+
+    def _command(self, nesting):
+        if nesting > 64:
+            self.invalid()
+        self._space()
+        if self.ended or self.char in ";|&)" or self.char == self._end:
+            self.invalid()
+        command = _ShellCommand()
+        if self._at("!"):
+            self.index += 1
+            command.children.append(self._command(nesting + 1))
+        elif self._at("if"):
+            self.index += 2
+            while True:
+                command.children.extend(self._list(stops={"then"}, nesting=nesting + 1))
+                self._expect("then")
+                command.children.extend(self._list(stops={"elif", "else", "fi"}, nesting=nesting + 1))
+                if not self._at("elif"):
+                    break
+                self.index += 4
+            if self._at("else"):
+                self.index += 4
+                command.children.extend(self._list(stops={"fi"}, nesting=nesting + 1))
+            self._expect("fi")
+        elif self._at("while") or self._at("until"):
+            command.read_loop = True
+            self.index += 5
+            command.children.extend(self._list(stops={"do"}, nesting=nesting + 1))
+            self._expect("do")
+            command.children.extend(self._list(stops={"done"}, nesting=nesting + 1))
+            self._expect("done")
+        elif self._at("for"):
+            self.index += 3
+            self._space()
+            variable = self._word(command)
+            if variable.dynamic or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", variable.text):
+                self.invalid()
+            self._space()
+            if self._at("in"):
+                self.index += 2
+                while True:
+                    self._space()
+                    if self.ended or self.char in ";\n":
+                        break
+                    if self.char in "|&()<>":
+                        self.invalid()
+                    self._word(command)
+            if self.ended or self.char not in ";\n":
+                self.invalid()
+            self.index += 1
+            self._read_documents()
+            self._lines()
+            self._expect("do")
+            command.children.extend(self._list(stops={"done"}, nesting=nesting + 1))
+            self._expect("done")
+        elif self._at("case"):
+            self.index += 4
+            self._space()
+            self._word(command)
+            self._lines()
+            self._expect("in")
+            self._lines()
+            while not self._at("esac"):
+                if self.ended:
+                    self.invalid()
+                if self.char == "(":
+                    self.index += 1
+                while True:
+                    self._space()
+                    self._word(command)
+                    self._space()
+                    if self.ended:
+                        self.invalid()
+                    if self.char != "|":
+                        break
+                    self.index += 1
+                self._expect(")")
+                command.children.extend(self._list(stops={";;", ";&", ";;&", "esac"},
+                                                   nesting=nesting + 1, allow_empty=True))
+                if self._at("esac"):
+                    break
+                separator = next((item for item in (";;&", ";;", ";&") if self._at(item)), None)
+                if separator is None:
+                    self.invalid()
+                self.index += len(separator)
+                self._lines()
+            self._expect("esac")
+        elif self._at("{") or self.char == "(":
+            brace = self.char == "{"
+            self.index += 1
+            command.children.extend(self._list(stops={"}"} if brace else frozenset(),
+                                               end=None if brace else ")", nesting=nesting + 1))
+            self._expect("}" if brace else ")")
+        elif (self._at("function") or
+              re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)", self.source[self.index:]) is not None):
+            keyword = self._at("function")
+            if keyword:
+                self.index += 8
+            self._space()
+            name = self._word(command)
+            if name.dynamic or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name.text):
+                self.invalid()
+            self._space()
+            if not self.ended and self.char == "(":
+                self.index += 1
+                self._expect(")")
+            elif not keyword:
+                self.invalid()
+            self._lines()
+            if self.ended or (not self._at("{") and self.char != "("):
+                self.invalid()
+            command.children.append(self._command(nesting + 1))
+        elif self._at("[["):
+            self.index += 2
+            command.words.append(_ShellWord("[[", False))
+            while True:
+                self._lines()
+                if self.ended:
+                    self.invalid()
+                if self._at("]]"):
+                    self.index += 2
+                    break
+                if self.char in "()<>|&!":
+                    self.index += 1
+                else:
+                    self._word(command)
+        else:
+            if any(self._at(word) for word in
+                   ("then", "elif", "else", "fi", "do", "done", "in", "esac", "}")):
+                self.invalid()
+            while True:
+                self._space()
+                if self.ended or self.char == self._end or self.char in "\n;|&()":
+                    break
+                if self.char in "<>":
+                    self._redirect(command)
+                else:
+                    command.words.append(self._word(command))
+            if not command.words and not command.redirected_input and not command.substitutions:
+                self.invalid()
+            if command.words and command.words[0].text == "[" and command.words[-1].text != "]":
+                self.invalid()
+            return command
+        self._space()
+        while not self.ended and self.char in "<>":
+            self._redirect(command)
+            self._space()
+        return command
+
+    def _word(self, command):
+        text = []
+        quote = None
+        dynamic = False
+        started = False
+        while not self.ended:
+            if quote is None and (self.char == self._end or self.char in " \t\r\n;|&()<>"):
+                break
+            started = True
+            if self.char == "\\" and quote != "'":
+                self.index += 1
+                if self.ended:
+                    self.invalid()
+                if self._end == "`" and self.char == "`":
+                    self.invalid()
+                if self.char != "\n":
+                    if quote == '"' and self.char not in '$`"\\':
+                        text.append("\\")
+                    text.append(self.char)
+                self.index += 1
+            elif self.char == quote:
+                quote = None
+                self.index += 1
+            elif quote is None and self.char in "\"'":
+                quote = self.char
+                self.index += 1
+            elif quote != "'" and (self.source.startswith("$(", self.index) or self.char == "`"):
+                command.substitutions.append(self._substitution())
+                text.append("$()")
+                dynamic = True
+            else:
+                if self.char == "$" and quote != "'":
+                    dynamic = True
+                text.append(self.char)
+                self.index += 1
+        if quote is not None or not started:
+            self.invalid()
+        return _ShellWord("".join(text), dynamic)
+
+    def _substitution(self):
+        if self.source.startswith("$((", self.index):
+            self.invalid()
+        backtick = self.char == "`"
+        nested = _ShellParser(self.source, self.depth + 1,
+                              self.index + (1 if backtick else 2))
+        result = nested.parse(end="`" if backtick else ")")
+        self.index = nested.index
+        return result
+
+    def _redirect(self, command):
+        if (self.index > 0 and self.source[self.index - 1].isdigit() and
+                command.words and command.words[-1].text.isdigit()):
+            command.words.pop()
+        is_input = self.char == "<"
+        heredoc = (self.source.startswith("<<", self.index) and
+                   not self.source.startswith("<<<", self.index))
+        strip_tabs = False
+        if heredoc:
+            command.redirected_input = True
+            self.index += 2
+            if not self.ended and self.char == "-":
+                strip_tabs = True
+                self.index += 1
+        else:
+            operator = self.char
+            self.index += 1
+            if not self.ended and self.char in (operator, "&", "|"):
+                self.index += 1
+            if not self.ended and self.char == operator:
+                self.index += 1
+            if is_input:
+                command.redirected_input = True
+        while not self.ended and self.char in " \t":
+            self.index += 1
+        start = self.index
+        target = self._word(command)
+        if is_input:
+            command.terminal_input = (target.text == "/dev/tty" or
+                                      target.text.startswith("/dev/pts/"))
+        if heredoc:
+            if target.dynamic or not target.text:
+                self.invalid()
+            raw = self.source[start:self.index]
+            self._documents.append(_HereDocument(
+                command, target.text, re.search(r"['\"\\\\]", raw) is None, strip_tabs))
+
+    def _read_documents(self):
+        for document in self._documents:
+            body = []
+            closed = False
+            while not self.ended:
+                newline = self.source.find("\n", self.index)
+                line = self.source[self.index:self.source.__len__() if newline < 0 else newline]
+                self.index = len(self.source) if newline < 0 else newline + 1
+                value = re.sub(r"^\t+", "", line) if document.strip_tabs else line
+                if value == document.delimiter:
+                    closed = True
+                    break
+                body.append(value)
+            if not closed:
+                self.invalid()
+            document.command.documents.append(("\n".join(body) + "\n" if body else "", document.expand))
+        self._documents.clear()
+
+
+def _raw_merge_label(source):
+    # Only used when the bounded parser cannot reach a conclusion. An unparsed
+    # executable merge must still ask; it is never treated as merge-only.
+    if re.search(r"(?<![\w.-])git\b[^\n;|&]*\b(?<!-)merge(?![\w-])", source, re.I):
+        return "git merge"
+    if re.search(r"(?<![\w.-])gh\b[^\n;|&]*\bpr\b[^\n;|&]*\b(?<!-)merge(?![\w-])",
+                 source, re.I):
+        return "gh pr merge"
+    if re.search(r"(?:^|[\s;&|(])(?:[^\s;&|()]*/)?scripts/ship\.sh(?=$|[\s;&|)])",
+                 source):
+        return "scripts/ship.sh"
+    return None
+
+
+def _analyze_shell(source, depth=0):
+    if depth > 4:
+        return ShellAnalysis(merge_label=_raw_merge_label(source), reason="unsafe")
+    try:
+        result = _ShellParser(source, depth).parse()
+        if result.reason is not None and result.merge_label is None:
+            label = _raw_merge_label(source)
+            if label is not None:
+                return ShellAnalysis(merge_label=label, reason=result.reason)
+        return result
+    except (ValueError, IndexError):
+        return ShellAnalysis(merge_label=_raw_merge_label(source), reason="shellSyntax")
+
+
+def merge_command_label(command):
+    return _analyze_shell(command).merge_label
+
+
+def only_merge_command(command):
+    return _analyze_shell(command).only_merge
+
+
+_TOOL_MERGE_LABELS = {
+    "git_merge": "git merge",
+    "git.merge": "git merge",
+    "merge_pull_request": "gh pr merge",
+    "github.merge_pull_request": "gh pr merge",
+    "mcp__github__merge_pull_request": "gh pr merge",
+    "gh_pr_merge": "gh pr merge",
+}
+
+
+def _request_commands(tool, tool_input):
+    sources = [tool_input]
+    nested = tool_input.get("input") if isinstance(tool_input, dict) else None
+    if isinstance(nested, dict):
+        sources.append(nested)
+    commands = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("command", "cmd", "command_line", "CommandLine", "commandLine"):
+            value = source.get(key)
+            if isinstance(value, str):
+                commands.append(value)
+    return list(dict.fromkeys(commands))
+
+
+def permission_merge_label(tool, tool_input):
+    tool = tool.lower() if isinstance(tool, str) else ""
+    if tool in _TOOL_MERGE_LABELS:
+        return _TOOL_MERGE_LABELS[tool]
+    for command in _request_commands(tool, tool_input):
+        label = merge_command_label(command)
+        if label:
+            return label
+    return None
+
+
+def permission_only_merge(tool, tool_input):
+    tool = tool.lower() if isinstance(tool, str) else ""
+    commands = _request_commands(tool, tool_input)
+    if not commands and tool not in _TOOL_MERGE_LABELS:
+        return False
+    return all(only_merge_command(command) for command in commands)
+
+
+def permission_is_question(tool, tool_input):
+    fields = [tool if isinstance(tool, str) else ""]
+    for source in (tool_input, tool_input.get("input") if isinstance(tool_input, dict) else None):
+        if isinstance(source, dict):
+            for key in ("type", "kind"):
+                value = source.get(key)
+                if isinstance(value, str):
+                    fields.append(value)
+    return re.search(r"question|askuser|ask_user", " ".join(fields).lower()) is not None
+
+
+def permission_is_denied(tool_input):
+    for source in (tool_input, tool_input.get("input") if isinstance(tool_input, dict) else None):
+        if isinstance(source, dict) and any(
+                source.get(key) == "deny" for key in ("effect", "decision")):
+            return True
+    return False
+
+
 class SessionLinks:
     """One durable forest for every CLI, shared by bridge, hooks and job wrappers.
 
@@ -676,6 +1392,12 @@ class SessionLinks:
             for key in keys:
                 result[key] = self._tree_parent(db, key)
         return result
+
+    def node_members(self, key):
+        """All generations of one display node, newest first."""
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            return self._members_in(db, key)
 
     def descendants(self, key):
         """Canonical descendants in bottom-up order as (child, parent) pairs."""
@@ -2215,6 +2937,12 @@ def content_of(row):
     return [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
 
 
+def task_notification(row):
+    """Bridge/CLI background-task notices are protocol records, not user text."""
+    origin = row.get("origin")
+    return isinstance(origin, dict) and origin.get("kind") == "task-notification"
+
+
 def message_id(row):
     message = row.get("message")
     return str((message.get("id") if isinstance(message, dict) else None) or row.get("uuid") or "")
@@ -2263,6 +2991,8 @@ def claude_message_usage(row):
 def normal_message(row, outputs=None):
     role = row.get("type")
     if role not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta"):
+        return None
+    if task_notification(row):
         return None
     if row.get("error") and auth_required(row, "claude"):
         return None
@@ -2347,6 +3077,8 @@ class ClaudeResponseMetadata:
 
     def consume(self, row):
         if row.get("isSidechain") or row.get("parent_tool_use_id") or row.get("isMeta"):
+            return
+        if task_notification(row):
             return
         kind, parts = row.get("type"), content_of(row)
         message = row.get("message")
@@ -3329,6 +4061,8 @@ class ClaudeTurnMetadata:
     def consume(self, row):
         if row.get("isSidechain") or row.get("parent_tool_use_id"):
             return
+        if task_notification(row):
+            return
         kind = row.get("type")
         message = row.get("message")
         message = message if isinstance(message, dict) else {}
@@ -3377,14 +4111,41 @@ class ClaudeTurnMetadata:
             self.ended = self.state == "finished"
 
 
+RECOVERY_MESSAGE_PREFIX = "Previous conversation (reference only"
+
+
 def real_user_title(text):
     return isinstance(text, str) and bool(text.strip()) and not text.lstrip().startswith((
         "<local-command-caveat>", "<command-name>", "<command-message>", "<command-args>",
-        "<local-command-stdout>", "[Request interrupted"))
+        "<local-command-stdout>", "[Request interrupted")) and not text.strip().startswith(
+        RECOVERY_MESSAGE_PREFIX)
+
+
+def title_from_text(text):
+    """User text usable as a lane name; recovery context is never a name."""
+    return text[:120] if real_user_title(text) else ""
+
+
+def usable_title(value):
+    """A cached or stored name that is not the recovery reference context."""
+    return value if isinstance(value, str) and not value.strip().startswith(RECOVERY_MESSAGE_PREFIX) else ""
+
+
+def recovery_cache_value(raw, version):
+    """Decode the versioned recovery cache; ignore rows from older releases."""
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if (isinstance(value, dict) and value.get("version") == version
+            and isinstance(value.get("orphaned"), list)):
+        return set(value["orphaned"])
+    return None
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 13
+    METADATA_VERSION = 14
+    RECOVERY_CACHE_VERSION = 2
 
     def __init__(self, projects, db=None, attach_policy=None):
         self.projects = Path(projects)
@@ -3409,7 +4170,7 @@ class ClaudeFiles:
             return False
         for row in json_rows(path):
             if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain") or
-                    row.get("parent_tool_use_id")):
+                    row.get("parent_tool_use_id") or task_notification(row)):
                 continue
             for part in content_of(row):
                 text = part.get("text")
@@ -3463,6 +4224,27 @@ class ClaudeFiles:
         return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                       reverse=True)
 
+    def remember_path(self, path, info):
+        """Add or refresh one transcript without rescanning the project tree.
+
+        The list index is replaced wholesale by cold scans, so only touch it
+        when it already exists; before the first scan ``entries()`` walks the
+        directories itself. Order matches ``entries()`` exactly.
+        """
+        path = Path(path)
+        self.paths[path.stem] = path
+        if self.index is None:
+            return
+        entry = (info.st_mtime_ns, str(path), info)
+        for position, old in enumerate(self.index):
+            if old[1] == str(path):
+                self.index[position] = entry
+                break
+        else:
+            self.index.append(entry)
+        self.index.sort(key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
+                        reverse=True)
+
     def metadata(self, path, info, check_recovery=False, bounded=False, force_first_user=False):
         key = str(path)
         signature = (info.st_mtime_ns, info.st_size)
@@ -3490,15 +4272,16 @@ class ClaudeFiles:
         entrypoint, turn, last_user_at, last_limit = None, ClaudeTurnMetadata(), 0, None
         # Names cached from an earlier read win over the bounded head window:
         # a title line must survive once it drifts outside the 32 KiB budget.
-        previous_custom = previous.get("titleCustom", "")
-        previous_agent = previous.get("titleAgent", "")
-        previous_ai = previous.get("titleAi", "")
+        previous_custom = usable_title(previous.get("titleCustom", ""))
+        previous_agent = usable_title(previous.get("titleAgent", ""))
+        previous_ai = usable_title(previous.get("titleAi", ""))
         custom_title, agent_name, ai_title = previous_custom, previous_agent, previous_ai
-        first_user = previous.get("scannedTitle", "") if info.st_size > 16384 else ""
+        first_user = usable_title(previous.get("scannedTitle", "")) if info.st_size > 16384 else ""
         interactive = previous.get("interactiveSession", False)
         pending_todos = previous.get("unfinishedTodos", False)
         derived_opener = previous.get("derivedOpener")
         derived_previous = previous.get("derivedPrevious")
+        derived_scanned = False
         response = ClaudeResponseMetadata()
         with path.open("rb") as stream:
             head = stream.read(16384)
@@ -3550,6 +4333,7 @@ class ClaudeFiles:
                     elif kind == "derived-from" and isinstance(row.get("sessions"), list):
                         # Only the opener and the immediately previous generation
                         # matter; null ids and unknown entry types are ignored.
+                        derived_scanned = True
                         for source in row["sessions"]:
                             if not isinstance(source, dict) or source.get("type") == "unknown":
                                 continue
@@ -3560,7 +4344,8 @@ class ClaudeFiles:
                                 derived_opener = source_id
                             elif via in ("fork", "compact") and source_id != path.stem:
                                 derived_previous = source_id
-                    elif index == 0 and kind == "user" and not first_user and not row.get("isMeta"):
+                    elif (index == 0 and kind == "user" and not first_user and
+                          not row.get("isMeta") and not task_notification(row)):
                         first_user = next((p.get("text", "").strip()[:120] for p in content_of(row)
                                            if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
@@ -3571,8 +4356,9 @@ class ClaudeFiles:
                     if limit and not limit.get("warning"):
                         last_limit = limit
                     elif (row.get("type") == "result" and not row.get("is_error") or
-                          row.get("type") == "user" and any(p.get("type") == "text" and real_user_title(p.get("text"))
-                                                            for p in content_of(row))):
+                          row.get("type") == "user" and not task_notification(row) and
+                          any(p.get("type") == "text" and real_user_title(p.get("text"))
+                              for p in content_of(row))):
                         last_limit = None
                     last_user_at = max(last_user_at, turn.last_user_at)
                     message = row.get("message")
@@ -3599,7 +4385,7 @@ class ClaudeFiles:
                     created = created or row.get("timestamp")
                     entrypoint = entrypoint or row.get("entrypoint")
                 if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain") or
-                        row.get("parent_tool_use_id")):
+                        row.get("parent_tool_use_id") or task_notification(row)):
                     continue
                 first_user = next((part.get("text", "").strip()[:120] for part in content_of(row)
                                    if part.get("type") == "text" and real_user_title(part.get("text"))), "")
@@ -3642,6 +4428,10 @@ class ClaudeFiles:
             session["derivedOpener"] = derived_opener
         if derived_previous:
             session["derivedPrevious"] = derived_previous
+        # A bounded head/tail read covers the whole file only up to 32 KiB. The
+        # opener record normally sits in the head, so absence is trustworthy
+        # when the row was seen or the file is small enough to be fully covered.
+        session["derivedScanned"] = derived_scanned or info.st_size <= 32768
         if scanned_first and not bounded:
             session["firstUserScanned"] = True
         if bounded and not title and info.st_size > len(head):
@@ -3774,21 +4564,28 @@ class ClaudeFiles:
         # Inspect IDs only. Tool arguments must never enter diagnostics.
         info = path.stat()
         signature = (info.st_mtime_ns, info.st_size)
+        versioned = (self.RECOVERY_CACHE_VERSION, *signature)
         cached = getattr(self, "orphan_cache", {}).get(path)
-        if cached and cached[0] == signature:
+        if cached and cached[0] == versioned:
             return cached[1]
         if self.db:
             row = self.db.execute("SELECT value FROM claude_recovery WHERE path=? AND mtime=? AND size=?",
                                   (str(path), *signature)).fetchone()
             if row:
-                orphaned = set(json.loads(row[0]))
-                if not hasattr(self, "orphan_cache"):
-                    self.orphan_cache = {}
-                self.orphan_cache[path] = (signature, orphaned)
-                return orphaned
+                orphaned = recovery_cache_value(row[0], self.RECOVERY_CACHE_VERSION)
+                if orphaned is not None:
+                    if not hasattr(self, "orphan_cache"):
+                        self.orphan_cache = {}
+                    self.orphan_cache[path] = (versioned, orphaned)
+                    return orphaned
         resolved, orphaned = set(), set()
         for row in json_rows(path, reverse=True, stream=stream):
             if row.get("isSidechain") or row.get("parent_tool_use_id"):
+                continue
+            # Only conversation records carry real tool calls. Copies of the API
+            # request (e.g. type "api-request-blob") repeat tool_use blocks and
+            # must never make a resolved call look orphaned.
+            if row.get("type") not in ("user", "assistant"):
                 continue
             for part in content_of(row):
                 if part.get("type") == "tool_result":
@@ -3798,10 +4595,11 @@ class ClaudeFiles:
                         orphaned.add(part["id"])
         if not hasattr(self, "orphan_cache"):
             self.orphan_cache = {}
-        self.orphan_cache[path] = (signature, orphaned)
+        self.orphan_cache[path] = (versioned, orphaned)
         if self.db:
             self.db.execute("INSERT OR REPLACE INTO claude_recovery VALUES (?,?,?,?)",
-                            (str(path), *signature, encode(sorted(orphaned))))
+                            (str(path), *signature,
+                             encode({"version": self.RECOVERY_CACHE_VERSION, "orphaned": sorted(orphaned)})))
             self.db.commit()
         return orphaned
 
@@ -4810,7 +5608,8 @@ class CodexAdapter:
             profile.update(setupOnly=False, compatibility=self.protocol, controlReason=None,
                 capabilities=dict(CODEX_CAPABILITIES, **{key: True for key in
                     ("sessions", "history", "prompt", "interrupt", "stream", "resume", "permissions",
-                     "models", "rename", "delete", "archive", "complete", "compact", "forceArchive")},
+                     "models", "rename", "delete", "archive", "complete", "compact", "forceArchive",
+                     "permissionAutomation")},
                     protocol=self.protocol, permissionMode="interactive", imageInput=image_input,
                     **({} if image_input else {"imageInputReason": "Model Codex hiện có chỉ nhận văn bản."})))
         except ApiError:
@@ -5249,6 +6048,16 @@ class CodexAdapter:
                 approvalScopeReason="Codex duyệt từng yêu cầu; dùng Tự duyệt để áp dụng chính sách của phiên.")
             request = {"id": str(uuid.uuid4()), "backend": "codex", "sessionId": runtime.sid,
                 "tool": tool, "input": tool_input, "toolUseId": params["itemId"], "createdAt": now()}
+            if self.bridge.automation_allows(runtime.sid, "codex", tool, tool_input):
+                if method == supported[2]:
+                    profile = params.get("permissions")
+                    result = {"permissions": {key: value for key, value in profile.items()
+                                              if value is not None}, "scope": "turn"}
+                else:
+                    result = {"decision": "accept"}
+                self.bridge.log.info("permissions.automation approved=1")
+                self.rpc.write({"id": frame["id"], "result": result})
+                return
             self.bridge.pending[request["id"]] = {"request": request, "ready": threading.Event(),
                 "codexId": frame["id"], "codexMethod": method, "codexParams": params,
                 "deadline": time.monotonic() + self.bridge.permission_seconds}
@@ -5256,10 +6065,10 @@ class CodexAdapter:
             self.bridge.bus.emit("permission.requested", runtime.sid, request, "codex")
             runtime.emit("session.status", {"status": "busy", "state": "waiting"})
 
-    def reply(self, pending, decision, cancelled=False):
+    def reply(self, pending, decision, cancelled=False, require_write=True):
         if decision == "always":
             raise ApiError(400, "unsupported_decision", "Codex chỉ hỗ trợ duyệt từng yêu cầu trong ứng dụng.")
-        if decision == "once" and not cancelled:
+        if decision == "once" and not cancelled and require_write:
             self.require_write(self.session(pending["request"]["sessionId"]))
         if pending["codexMethod"] == "item/permissions/requestApproval":
             profile = pending["codexParams"]["permissions"]
@@ -6165,6 +6974,39 @@ class BackgroundAttachments:
             self.agents_cache[aid] = (time.monotonic(), found)
             return found
 
+    def _fresh_agents(self, aid):
+        # No cache: this is the last check before an automatic attach.
+        binary = getattr(self.bridge, "binary", None)
+        if not binary:
+            return {}
+        return claude_background_agents(binary, self._environment(aid))
+
+    def _fresh_background(self, aid, native):
+        """Re-read the registry and processes now; never trust a snapshot.
+
+        Returns the current row only when the session's daemon is still the
+        same live process. A stale registry file, a stopped daemon or a reused
+        pid all yield None so an automatic attach can never wake it again.
+        """
+        account = self.bridge.accounts.get(aid)
+        if not account:
+            return None
+        try:
+            signals = ClaudeSignals(account["configDir"])
+            row = signals.background().get(native)
+        except (OSError, ValueError):
+            row = None
+        if row is not None:
+            pid = row.get("pid")
+            started = process_started(pid) if type(pid) is int and pid > 0 else None
+            if started is None or not matches_process_start(pid, row.get("procStart"), started):
+                return None
+            return row
+        row = self._fresh_agents(aid).get(native)
+        if row is not None and is_background_agent(row) and self._alive(row.get("pid"), None):
+            return row
+        return None
+
     def _alive(self, pid, processes):
         if type(pid) is not int or pid <= 0:
             return False
@@ -6501,6 +7343,17 @@ class BackgroundAttachments:
             with self.lock:
                 self.failures.pop(key, None)
             return
+        if not force:
+            # Last check before spawning: a snapshot captured before `claude
+            # stop` can still claim the session is live and reopen it.
+            fresh = self._fresh_background(aid, native)
+            directory = (fresh.get("cwd") or fresh.get("directory")) if fresh else None
+            if (fresh is None or not isinstance(directory, str) or not os.path.isabs(directory)
+                    or not self._auto_attach(directory)):
+                with self.lock:
+                    self.failures.pop(key, None)
+                    self.pending.pop(key, None)
+                return
         params = {"aid": aid, "native": native, "short": short,
                   "config": config, "launcher": launcher, "trigger": trigger,
                   "directory": directory}
@@ -6698,7 +7551,8 @@ def temporary_session_title(title):
         return True
     value = title.strip()
     return (not value or value in TEMPORARY_SESSION_TITLES
-            or value.startswith("Claude Code · "))
+            or value.startswith("Claude Code · ")
+            or value.startswith(RECOVERY_MESSAGE_PREFIX))
 
 
 class LiveSessionWatcher:
@@ -6979,6 +7833,11 @@ class LiveSessionWatcher:
             files = self.bridge.file_accounts.get(aid)
             if not account or account.get("hidden") or files is None:
                 return
+            current, history = self.bridge.claude_native_map(aid)
+            if native in history:
+                # A superseded conversation must never overwrite the live lane.
+                return
+            owned = current.get(native)
             try:
                 value = files.metadata(path, info, bounded=True)
             except (OSError, ValueError):
@@ -6986,7 +7845,55 @@ class LiveSessionWatcher:
             value["status"] = "active" if time.time() - info.st_mtime < 120 else "idle"
             value = self.bridge.scoped_session(value, aid)
             sid = value["id"]
+            if owned is not None:
+                sid = owned
+                value["id"] = sid
+                stored = self.bridge.claude_stored_session(sid) or {}
+                if stored.get("recoveryHistory"):
+                    # Recovery keeps the app's name even when the fresh native
+                    # transcript starts with the reference-only context.
+                    title = stored.get("title")
+                    if isinstance(title, str) and not temporary_session_title(title):
+                        value["title"] = title
+        # Realtime tree bookkeeping happens outside Bridge.lock: resolving the
+        # opener may probe the project tree on disk, and this path must not make
+        # the list wait. The edge is written before the payload is classified.
+        tree_known = self.bridge._sync_derived_edges(value, probe=True)
+        with self.bridge.lock:
+            self.bridge.check_open()
+            current = self.bridge.file_accounts.get(aid)
+            if current is not None:
+                current.remember_path(path, info)
+            self.bridge._note_session(value)
+            value = self.bridge.classify_session(value, owned is not None,
+                                                 tree_known=tree_known)
         self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
+        # A parent that arrives after its child resolves the edge now and
+        # republishes the child instead of leaving it stuck at the root.
+        for child_key in self.bridge._resolve_tree_pending(native):
+            self._emit_key(child_key)
+        policy = getattr(self.bridge, "attach_policy", None)
+        if policy is not None and policy.is_leader(value.get("directory")):
+            # Only tasks whose displayed leader node actually changed; a leader
+            # merely appending content must not call session() for its tasks.
+            for task_key in self.bridge._republish_tasks_for_leader(value):
+                self._emit_key(task_key)
+
+    def _emit_key(self, key):
+        try:
+            value = self.bridge.session(key.split(":", 1)[1], check_recovery=False)
+        except Exception:
+            return
+        if isinstance(value, dict):
+            # This update is already current; mark the completion watcher so it
+            # does not publish an immediate duplicate of the same fields.
+            signature = tuple(value.get(field) for field in
+                              ("updatedAt", "state", "status", "archived",
+                               "liveOnTerminal", "waitingFor"))
+            with self.bridge.lock:
+                self.bridge.completion_watch[value["id"]] = signature
+            self.bridge.bus.emit("session.updated", value["id"], value,
+                                 value.get("backend", "claude"))
 
     def _claude_registry(self, spec, path):
         aid = spec["account"]
@@ -7018,10 +7925,7 @@ class LiveSessionWatcher:
         recorded = row.get("procStart")
         if recorded is not None and not matches_process_start(pid, recorded, started):
             return
-        sid = native if self.bridge.legacy_projects else aid + ":" + native
         if self.bridge.background_phantom_process(pid, "claude", native):
-            return
-        if self._key("claude", sid) in self.known:
             return
         cwd = row.get("cwd")
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
@@ -7032,12 +7936,32 @@ class LiveSessionWatcher:
             account = self.bridge.accounts.get(aid)
             if not account or account.get("hidden"):
                 return
+            current, history = self.bridge.claude_native_map(aid)
+            if native in history:
+                return
+            owned = current.get(native)
+            if owned is not None:
+                sid = owned
+            else:
+                sid = native if self.bridge.legacy_projects else aid + ":" + native
+            if self._key("claude", sid) in self.known:
+                return
             value = {"id": sid, "nativeId": native, "backend": "claude", "account": aid,
                      "accountLabel": account["label"], "directory": cwd, "title": "Claude Code",
                      "createdAt": timestamp(info.st_mtime), "updatedAt": timestamp(info.st_mtime),
                      "status": "active" if busy else "idle",
                      "state": "waiting" if row.get("status") == "waiting" else "running" if busy else "idle",
                      "origin": session_origin(row.get("entrypoint")), "liveOnTerminal": True}
+            if owned is not None:
+                stored = self.bridge.claude_stored_session(sid) or {}
+                value["origin"] = stored.get("origin", "app")
+                value["createdAt"] = stored.get("createdAt", value["createdAt"])
+                directory = stored.get("directory")
+                if isinstance(directory, str) and os.path.isabs(directory):
+                    value["directory"] = directory
+                title = stored.get("title")
+                if isinstance(title, str) and not temporary_session_title(title):
+                    value["title"] = title
         self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
 
     def _codex_file(self, path, info):
@@ -7255,6 +8179,8 @@ class Bridge:
     background_phantoms = frozenset()
     background_processes = {}
     background_pending = ()
+    _native_map_generation = 0
+    _native_map_cache = None
 
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -7270,6 +8196,14 @@ class Bridge:
         self.resume_lock = threading.Lock()
         self.handoff_lock = threading.Lock()
         self.helper_processes = set()
+        # Display-only tree hints kept in memory (bounded); the durable relation
+        # ledger is never rewritten for them.
+        self.tree_dirs = {}
+        self.tree_activity = {}
+        self.tree_tasks = {}
+        self.tree_task_parent = {}
+        self.tree_pending_openers = {}
+        self.tree_pending_previous = {}
         self.summary_timeout = 120
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
@@ -7283,6 +8217,7 @@ class Bridge:
         # guards execute, cursor consumption, commit and close, including callers
         # outside HTTP. SQLite's timeout also bounds contention with other processes.
         self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), timeout=10, check_same_thread=False)
+        self.db.set_trace_callback(self._on_database_statement)
         self.session_links = SessionLinks(self.state, self.clock)
         self.session_links.import_files()
         os.chmod(str(self.state / "bridge.sqlite3"), 0o600)
@@ -7304,6 +8239,8 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS claude_recovery (path TEXT PRIMARY KEY, mtime INTEGER,
                     size INTEGER, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS session_automation (
+                    id TEXT PRIMARY KEY, auto_access INTEGER, auto_merge INTEGER);
                 CREATE TABLE IF NOT EXISTS session_provenance (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS account_limits (account TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS resume_jobs (session TEXT PRIMARY KEY, at REAL NOT NULL,
@@ -8505,6 +9442,39 @@ class Bridge:
             return None
         return self.relation_key("claude", found[0] + ":" + native)
 
+    def _claude_native_accounts(self, native):
+        """Accounts whose project tree contains this native transcript on disk."""
+        if not isinstance(native, str) or not re.fullmatch(r"[\w:-]{1,200}", native):
+            return []
+        found = []
+        for aid, files in list(self.file_accounts.items()):
+            if native in files.paths:
+                found.append(aid)
+                continue
+            try:
+                with os.scandir(files.projects) as projects:
+                    for project in projects:
+                        if not project.is_dir(follow_symlinks=False):
+                            continue
+                        candidate = Path(project.path) / (native + ".jsonl")
+                        try:
+                            if candidate.is_file() and not candidate.is_symlink():
+                                found.append(aid)
+                                break
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return list(dict.fromkeys(found))
+
+    def _claude_key_for_native_direct(self, native):
+        """Probe `<native>.jsonl` on disk instead of trusting a stale index."""
+        accounts = self._claude_native_accounts(native)
+        if len(accounts) != 1:
+            return None
+        sid = native if self.legacy_projects else accounts[0] + ":" + native
+        return self.relation_key("claude", sid)
+
     def _derived_metadata(self, value):
         if value.get("derivedOpener") or value.get("derivedPrevious"):
             return value
@@ -8523,26 +9493,7 @@ class Bridge:
         cached = files.cache.get(str(path))
         return cached[1] if cached else {}
 
-    def sync_derived_links(self, values):
-        """Persist launch/subprocess openers and fork/compact continuations."""
-        edges, pairs = [], []
-        for value in values:
-            if value.get("backend") != "claude":
-                continue
-            meta = self._derived_metadata(value)
-            opener, previous = meta.get("derivedOpener"), meta.get("derivedPrevious")
-            if not opener and not previous:
-                continue
-            own_key = self.relation_key("claude", value["id"])
-            account = value.get("account") or self.default_account
-            if opener:
-                key = self._claude_key_for_native(opener)
-                if key and key != own_key:
-                    edges.append((key, own_key))
-            if previous and previous != (value.get("nativeId") or value["id"].split(":")[-1]):
-                key = self._claude_key_for_native(previous, account)
-                if key and key != own_key:
-                    pairs.append((key, own_key))
+    def _write_derived(self, edges, pairs):
         if pairs:
             try:
                 self.session_links.add_lineages(pairs)
@@ -8558,6 +9509,392 @@ class Bridge:
                         self.session_links.add(*edge)
                     except (ValueError, TypeError):
                         pass
+
+    def _resolve_claude_ref(self, reference, probe, preferred=None):
+        """Resolve a derived-from id, distinguishing "not seen yet"."""
+        if probe:
+            accounts = self._claude_native_accounts(reference)
+            if not accounts:
+                return None, "missing"
+            if len(accounts) != 1:
+                return None, "ambiguous"
+            sid = reference if self.legacy_projects else accounts[0] + ":" + reference
+            return self.relation_key("claude", sid), "ok"
+        key = self._claude_key_for_native(reference, preferred)
+        return key, ("ok" if key else "unknown")
+
+    def _sync_derived_edges(self, value, probe=False):
+        """Record one session's opener/continuation before it is classified.
+
+        Returns whether the absence of a tree parent is trustworthy. When an
+        opener record exists but cannot be resolved to exactly one account the
+        caller must omit ``treeParentId`` instead of claiming a root.
+        """
+        if value.get("backend") != "claude":
+            return True
+        meta = self._derived_metadata(value)
+        opener = value.get("derivedOpener") or meta.get("derivedOpener")
+        previous = value.get("derivedPrevious") or meta.get("derivedPrevious")
+        known = bool(value.get("derivedScanned", meta.get("derivedScanned", False)))
+        if not opener and not previous:
+            return known
+        own_key = self.relation_key("claude", value["id"])
+        account = value.get("account") or self.default_account
+        native = value.get("nativeId") or value["id"].split(":")[-1]
+        edges, pairs = [], []
+        resolved = True
+        if opener:
+            key, state = self._resolve_claude_ref(opener, probe)
+            if key and key != own_key:
+                edges.append((key, own_key))
+            else:
+                resolved = False
+                if probe and state == "missing":
+                    self._remember_pending_ref("tree_pending_openers", opener, own_key)
+        if previous and previous != native:
+            key, state = self._resolve_claude_ref(previous, probe, account)
+            if key and key != own_key:
+                pairs.append((key, own_key))
+            else:
+                resolved = False
+                if probe and state == "missing":
+                    self._remember_pending_ref("tree_pending_previous", previous, own_key)
+        self._write_derived(edges, pairs)
+        return known and resolved
+
+    def _stored_directory(self, key):
+        backend, sid = key.split(":", 1)
+        try:
+            row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row:
+            try:
+                value = json.loads(row[0])
+                if isinstance(value, dict) and value.get("directory"):
+                    return value["directory"]
+            except (TypeError, ValueError):
+                pass
+        if backend == "claude":
+            account = sid.split(":")[0] if ":" in sid else self.default_account
+            native = sid.split(":")[-1]
+            files = self.file_accounts.get(account)
+            if files is not None:
+                path = files.paths.get(native)
+                if path is None:
+                    path = next((Path(name) for _, name, _ in files.index or []
+                                 if Path(name).stem == native), None)
+                if path is None:
+                    found = files.find(native)
+                    return found[0].get("directory") if found else None
+                cached = files.cache.get(str(path))
+                if cached:
+                    return cached[1].get("directory")
+                try:
+                    return files.metadata(path, path.stat(), bounded=True).get("directory")
+                except (OSError, ValueError):
+                    return None
+        return None
+
+    def _leader_rooted(self, key, directory, directories=None, check_lineage=True):
+        """A leader, or a fork/compact continuation of one, is always a root."""
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return False
+        if policy.is_leader(directory):
+            return True
+        if not check_lineage:
+            # Without a display parent the node is already a root; no lineage
+            # lookup is needed and large lists stay cheap.
+            return False
+        try:
+            members = self.session_links.node_members(key)
+        except Exception:
+            return False
+        for member in members:
+            if member == key:
+                continue
+            other = (directories or {}).get(member) or self._stored_directory(member)
+            if policy.is_leader(other):
+                return True
+        return False
+
+    @staticmethod
+    def _bounded_put(store, key, limit):
+        store.pop(key, None)
+        store[key] = None
+        while len(store) > limit:
+            store.pop(next(iter(store)))
+
+    def _note_session(self, value, track=True):
+        """Remember a Claude directory/activity for display-only sprint rules."""
+        if value.get("backend") != "claude":
+            return
+        directory = value.get("directory")
+        if not isinstance(directory, str) or not directory:
+            return
+        key = self.relation_key("claude", value["id"])
+        directories = getattr(self, "tree_dirs", None)
+        if directories is None:
+            self.tree_dirs = directories = {}
+        directories.pop(key, None)
+        directories[key] = directory
+        while len(directories) > 4096:
+            directories.pop(next(iter(directories)))
+        activity = getattr(self, "tree_activity", None)
+        if activity is None:
+            self.tree_activity = activity = {}
+        moment = max(timestamp_seconds(value.get("updatedAt")),
+                     timestamp_seconds(value.get("lastUserAt")))
+        if moment:
+            activity[key] = max(activity.get(key, 0), moment)
+            while len(activity) > 4096:
+                activity.pop(next(iter(activity)))
+        policy = getattr(self, "attach_policy", None)
+        if policy is not None and policy.is_task(directory):
+            tasks = getattr(self, "tree_tasks", None)
+            if tasks is None:
+                self.tree_tasks = tasks = {}
+            self._bounded_put(tasks, key, 1024)
+            if track:
+                parents = getattr(self, "tree_task_parent", None)
+                if parents is None:
+                    self.tree_task_parent = parents = {}
+                self._bounded_put(parents, key, 1024)
+                parents[key] = self._task_leader_key(key, directory)
+
+    def _activity_value(self, key, activity=None):
+        if activity is not None:
+            return activity.get(key) or 0
+        return getattr(self, "tree_activity", {}).get(key) or 0
+
+    def _lane_project(self, directory):
+        """(parent folder, prefix before the lane code) for a lane directory.
+
+        On HP every project lives under one ``Workspace`` folder, and
+        ``lane_title`` only returns the sprint code. The project identity must
+        therefore also include the name part before that code, e.g.
+        ``wcrm-cook2-S15-11`` and ``wcrm-cook2-S15`` both yield
+        ``(<parent>, "wcrm-cook2-")``.
+        """
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not isinstance(directory, str) or not directory:
+            return None
+        name = os.path.basename(os.path.normpath(directory))
+        lane = policy.lane_title(directory)
+        if not name or not lane or len(lane) > len(name):
+            return None
+        if name[-len(lane):].lower() != lane.lower():
+            return None
+        return (os.path.dirname(os.path.normpath(directory)), name[:-len(lane)].lower())
+
+    def _sprint_matches(self, task_directory, leader_directory):
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return False
+        if not (policy.is_task(task_directory) and policy.is_leader(leader_directory)):
+            return False
+        project = self._lane_project(task_directory)
+        if project is None or project != self._lane_project(leader_directory):
+            return False
+        task_lane = policy.lane_title(task_directory).lower()
+        leader_lane = policy.lane_title(leader_directory).lower()
+        if not task_lane or not leader_lane:
+            return False
+        return task_lane == leader_lane or task_lane.startswith(leader_lane + "-")
+
+    def _same_sprint_directory(self, first, second):
+        """Whether two lane directories are the same sprint tree (task/phase)."""
+        if not isinstance(first, str) or not isinstance(second, str):
+            return False
+        if not first or not second:
+            return False
+        if os.path.normpath(first) == os.path.normpath(second):
+            return True
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return False
+        if self._lane_project(first) != self._lane_project(second):
+            return False
+        first_lane = policy.lane_title(first).lower()
+        second_lane = policy.lane_title(second).lower()
+        if not first_lane or not second_lane:
+            return False
+        return (first_lane == second_lane or first_lane.startswith(second_lane + "-") or
+                second_lane.startswith(first_lane + "-"))
+
+    def _leader_index(self, directories, activity=None):
+        """project prefix -> (leader lane, newest node key, activity)."""
+        policy = getattr(self, "attach_policy", None)
+        index, seen = {}, set()
+        if policy is None:
+            return index
+        for leader_key, directory in directories.items():
+            if not policy.is_leader(directory):
+                continue
+            project = self._lane_project(directory)
+            if project is None:
+                continue
+            try:
+                members = self.session_links.node_members(leader_key)
+            except Exception:
+                members = [leader_key]
+            newest = members[0] if members else leader_key
+            if newest in seen:
+                continue
+            lane = policy.lane_title(directory).lower()
+            if not lane:
+                continue
+            seen.add(newest)
+            moment = max((self._activity_value(member, activity) for member in members), default=0)
+            index.setdefault(project, []).append((lane, newest, moment))
+        return index
+
+    def _leader_from_index(self, task_directory, index):
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not policy.is_task(task_directory):
+            return None
+        lane = policy.lane_title(task_directory).lower()
+        if not lane:
+            return None
+        project = self._lane_project(task_directory)
+        if project is None:
+            return None
+        best = None
+        for leader_lane, newest, moment in index.get(project, ()):
+            if lane == leader_lane or lane.startswith(leader_lane + "-"):
+                if best is None or moment > best[1]:
+                    best = (newest, moment)
+        return best[0] if best else None
+
+    def _task_leader_key(self, key, directory=None):
+        """Newest leader node for a task, matched by project and lane code."""
+        policy = getattr(self, "attach_policy", None)
+        directories = getattr(self, "tree_dirs", None)
+        if policy is None or directories is None:
+            return None
+        directory = directory or directories.get(key)
+        if not isinstance(directory, str) or not policy.is_task(directory):
+            return None
+        lane = policy.lane_title(directory).lower()
+        project = self._lane_project(directory)
+        if not lane or project is None:
+            return None
+        best = None
+        for leader_key, leader_directory in list(directories.items()):
+            if not policy.is_leader(leader_directory):
+                continue
+            if self._lane_project(leader_directory) != project:
+                continue
+            leader_lane = policy.lane_title(leader_directory).lower()
+            if not leader_lane or not (lane == leader_lane or lane.startswith(leader_lane + "-")):
+                continue
+            try:
+                members = self.session_links.node_members(leader_key)
+            except Exception:
+                members = [leader_key]
+            newest = members[0] if members else leader_key
+            moment = max((self._activity_value(member) for member in members), default=0)
+            if best is None or moment > best[1]:
+                best = (newest, moment)
+        return best[0] if best else None
+
+    def _remember_pending_ref(self, store_name, reference, child_key):
+        if not isinstance(reference, str) or not reference:
+            return
+        store = getattr(self, store_name, None)
+        if store is None:
+            store = {}
+            setattr(self, store_name, store)
+        bucket = store.get(reference)
+        if bucket is None:
+            bucket = {}
+            store[reference] = bucket
+        self._bounded_put(bucket, child_key, 256)
+        while len(store) > 512:
+            store.pop(next(iter(store)))
+
+    def _resolve_tree_pending(self, native):
+        """Newly seen opener/previous resolves children that arrived first."""
+        openers = getattr(self, "tree_pending_openers", None)
+        previous = getattr(self, "tree_pending_previous", None)
+        waiting_openers = openers.pop(native, {}) if openers else {}
+        waiting_previous = previous.pop(native, {}) if previous else {}
+        affected = list(waiting_openers) + list(waiting_previous)
+        if not affected:
+            return []
+        key = self._claude_key_for_native_direct(native)
+        if key is None:
+            return []
+        self._write_derived([(key, child) for child in waiting_openers],
+                            [(key, child) for child in waiting_previous])
+        return list(dict.fromkeys(affected))
+
+    def _task_keys_for_leader(self, leader_value):
+        directories = getattr(self, "tree_dirs", {})
+        tasks = getattr(self, "tree_tasks", {})
+        leader_directory = leader_value.get("directory")
+        if not tasks or not isinstance(leader_directory, str):
+            return []
+        return [key for key in list(tasks)
+                if self._sprint_matches(directories.get(key), leader_directory)]
+
+    def _selected_sprint_leader(self, leader_directory):
+        """The newest leader node tasks of this sprint should point to."""
+        policy = getattr(self, "attach_policy", None)
+        directories = getattr(self, "tree_dirs", None)
+        if policy is None or directories is None:
+            return None
+        project = self._lane_project(leader_directory)
+        lane = policy.lane_title(leader_directory).lower()
+        if project is None or not lane:
+            return None
+        best, seen = None, set()
+        for leader_key, directory in list(directories.items()):
+            if not policy.is_leader(directory):
+                continue
+            if self._lane_project(directory) != project:
+                continue
+            if policy.lane_title(directory).lower() != lane:
+                continue
+            try:
+                members = self.session_links.node_members(leader_key)
+            except Exception:
+                members = [leader_key]
+            newest = members[0] if members else leader_key
+            if newest in seen:
+                continue
+            seen.add(newest)
+            moment = max((self._activity_value(member) for member in members), default=0)
+            if best is None or moment > best[1]:
+                best = (newest, moment)
+        return best[0] if best else None
+
+    def _republish_tasks_for_leader(self, leader_value):
+        """Tasks whose displayed leader node changed, never on plain writes."""
+        leader_directory = leader_value.get("directory")
+        if not isinstance(leader_directory, str):
+            return []
+        selected = self._selected_sprint_leader(leader_directory)
+        if selected is None:
+            return []
+        parents = getattr(self, "tree_task_parent", None)
+        if parents is None:
+            self.tree_task_parent = parents = {}
+        affected = []
+        for key in self._task_keys_for_leader(leader_value):
+            if parents.get(key) == selected:
+                continue
+            self._bounded_put(parents, key, 1024)
+            parents[key] = selected
+            affected.append(key)
+        return affected
+
+    def sync_derived_links(self, values):
+        """Persist launch/subprocess openers and fork/compact continuations."""
+        for value in values:
+            if value.get("backend") == "claude":
+                self._sync_derived_edges(value)
 
     def relation_closed(self, key, seen=False):
         ref = ref_json(key)
@@ -9267,8 +10604,9 @@ class Bridge:
             rows = self.agy.native if isinstance(getattr(self.agy, "native", None), list) else []
             if any(isinstance(row, dict) and row.get("sessionId") == native for row in rows):
                 return True
-            row = self.db.execute("SELECT 1 FROM agy_sessions WHERE conversation=? LIMIT 1",
-                                  (native,)).fetchone()
+            with self.lock:
+                row = self.db.execute("SELECT 1 FROM agy_sessions WHERE conversation=? LIMIT 1",
+                                      (native,)).fetchone()
             return row is not None
         except (OSError, ValueError):
             return False
@@ -9677,6 +11015,73 @@ class Bridge:
             session["id"] = account + ":" + session["id"]
         return session
 
+    def invalidate_claude_native_map(self):
+        self._native_map_generation += 1
+        self._native_map_cache = None
+
+    def _on_database_statement(self, statement):
+        # Any write to ``sessions`` can move a native id between lanes, so drop
+        # the shared native index from the one place every write must pass.
+        if "sessions" not in statement and "SESSIONS" not in statement:
+            return
+        head = statement.lstrip()[:16].upper()
+        if not head.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
+            return
+        self.invalidate_claude_native_map()
+
+    def _build_claude_native_map(self):
+        current_all, history_all = {}, {}
+        try:
+            rows = self.db.execute("SELECT id,value FROM sessions").fetchall()
+        except Exception:
+            return current_all, history_all
+        stored_rows = []
+        for sid, raw in rows:
+            try:
+                stored = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(stored, dict) or stored.get("backend") != "claude":
+                continue
+            account = stored.get("account", self.default_account)
+            stored_rows.append((sid, account, stored))
+        for sid, account, stored in stored_rows:
+            native = stored.get("nativeId", sid.split(":")[-1])
+            if isinstance(native, str) and native:
+                current_all.setdefault(account, {})[native] = sid
+        for sid, account, stored in stored_rows:
+            current = current_all.setdefault(account, {})
+            for native in stored.get("recoveryHistory") or []:
+                if isinstance(native, str) and native and native not in current:
+                    history_all.setdefault(account, {})[native] = sid
+        return current_all, history_all
+
+    def claude_native_map(self, account):
+        """Native conversation ids owned by this account's app sessions.
+
+        Returns ``(current, history)``. ``current`` maps the live ``nativeId`` to
+        the app session id; ``history`` maps superseded native ids from
+        ``recoveryHistory`` to the app session id. The list and the watcher
+        share one cached index, rebuilt only when a session identity changes.
+        """
+        generation = self._native_map_generation
+        cache = self._native_map_cache
+        if cache is None or cache[0] != generation:
+            current_all, history_all = self._build_claude_native_map()
+            cache = (generation, current_all, history_all)
+            self._native_map_cache = cache
+        return cache[1].get(account, {}), cache[2].get(account, {})
+
+    def claude_stored_session(self, sid):
+        row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not row:
+            return None
+        try:
+            value = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
     def check_open(self):
         # Called under self.lock before touching the shared SQLite connection.
         if self.closed.is_set():
@@ -9828,16 +11233,19 @@ class Bridge:
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(
-                    archive=True, complete=True, forceArchive=True, sessionTree=True)
+                    archive=True, complete=True, forceArchive=True, sessionTree=True,
+                    permissionAutomation=True)
             backend["capabilities"]["terminalQueue"] = True
             backend["capabilities"]["bgAttach"] = True
             backend["capabilities"]["sessionTree"] = True
             if include_codex:
-                result["backends"].append(dict(codex if codex and "id" in codex else {
+                codex_row = dict(codex if codex and "id" in codex else {
                     "id": "codex", "installed": bool(self.codex_binary),
                     "capabilities": dict(CODEX_CAPABILITIES), "setupOnly": True,
                     "controlReason": "Không xác minh được Codex; điều khiển đang tắt." if codex else
-                                     "Đang xác minh phiên bản Codex; điều khiển đang tắt."},
+                                     "Đang xác minh phiên bản Codex; điều khiển đang tắt."})
+                result["backends"].append(dict(
+                    codex_row,
                     discoveryPending=codex is None or self.codex_probes.pending(check_auth, self.codex_binary)))
             backend["capabilities"]["diskCleanup"] = True
             if not check_auth:
@@ -9852,7 +11260,8 @@ class Bridge:
     def sessions(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
         return self.session_page(backend, limit, before, directory, account, archived)[0]
 
-    def classify_session(self, session, app_owned=False, waiting=False, parents=None, tree_parents=None):
+    def classify_session(self, session, app_owned=False, waiting=False, parents=None, tree_parents=None,
+                         tree_known=True, directories=None, task_leaders=None):
         if app_owned:
             session["origin"] = "app"
         session.setdefault("origin", "terminal")
@@ -9876,15 +11285,49 @@ class Bridge:
             else:
                 session["parentSessionId"] = parent
         tree_parent = self.session_links.tree_parent(key) if tree_parents is None else tree_parents.get(key)
+        leader_root = self._leader_rooted(key, session.get("directory"), directories,
+                                         check_lineage=bool(tree_parent))
+        # A task always belongs to its sprint's leader node, whichever process
+        # actually launched it. This only changes the displayed parent.
+        task_leader = None
+        if not leader_root and session.get("backend") == "claude":
+            if task_leaders is not None:
+                task_leader = task_leaders.get(key)
+            else:
+                task_leader = self._task_leader_key(key, session.get("directory"))
+        if task_leader and tree_parent and task_leader != tree_parent:
+            parent_directory = (directories or getattr(self, "tree_dirs", {})).get(tree_parent)
+            if parent_directory is None:
+                parent_directory = self._stored_directory(tree_parent)
+            # A phase opened by its own task keeps that closer parent; only a
+            # task opened outside its sprint tree is re-homed to the leader.
+            # A task opened by an older/other leader node still moves to the
+            # newest leader node for the sprint.
+            policy = getattr(self, "attach_policy", None)
+            if (parent_directory and policy is not None and
+                    not policy.is_leader(parent_directory) and
+                    self._same_sprint_directory(session.get("directory"), parent_directory)):
+                task_leader = None
+        if task_leader:
+            tree_parent = task_leader
         session["treeParentId"] = None
-        if tree_parent:
+        if not leader_root and tree_parent:
             tree_backend, tree_id = tree_parent.split(":", 1)
             if tree_backend == session["backend"]:
                 session["treeParentId"] = "cdx:" + tree_id if tree_backend == "codex" else tree_id
             else:
                 session["treeParentId"] = tree_parent
-        else:
-            session["treeParentId"] = session.get("parentSessionId")
+        elif not leader_root:
+            if tree_known:
+                # Certain root: fully read and no opener, or the leader rule.
+                session["treeParentId"] = session.get("parentSessionId")
+            else:
+                # Partial metadata cannot prove a root; omit the key so the app
+                # never mistakes an unknown parent for an explicit null.
+                session.pop("treeParentId", None)
+        # Only an event carrying this marker may clear a parent the app already
+        # knows; an unmarked legacy null is treated as "unknown".
+        session["treeParentVerified"] = bool(tree_known or leader_root or task_leader)
         session["liveOnTerminal"] = False
         signal_row = None
         if session.get("backend") == "claude":
@@ -10286,6 +11729,8 @@ class Bridge:
         title = stored.get("title") or ""
         if not isinstance(title, str) or not title.strip():
             return True
+        if title.strip().startswith(RECOVERY_MESSAGE_PREFIX):
+            return True
         directory = native.get("directory") or stored.get("directory") or ""
         fallback = "Claude Code · " + (Path(directory).name or "/")
         if title.strip() in ("Claude Code", "Antigravity", "OpenCode", "Codex") or title.strip() == fallback.strip():
@@ -10448,7 +11893,8 @@ class Bridge:
                     if listing:
                         candidates = {row["id"]: dict(row) for row in stored_rows.values()
                                       if row.get("backend") == "claude" and row.get("account", self.default_account) == aid}
-                        aliases = {row.get("nativeId", sid.split(":")[-1]): sid for sid, row in candidates.items()}
+                        current, _ = self.claude_native_map(aid)
+                        aliases = dict(current)
                         for _, name, info in files.entries():
                             native = Path(name).stem
                             sid = aliases.get(native, native if self.legacy_projects else aid + ":" + native)
@@ -10498,14 +11944,16 @@ class Bridge:
             if backend != "claude":
                 sessions.update(self.agy.sessions(discover=False))
             # Recovery uses a new native conversation but retains the app identity.
+            # The same mapping serves the list and the live watcher.
             aliases = {}
-            for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
-                stored = json.loads(raw)
-                if stored.get("backend") == "claude":
-                    aid = stored.get("account", self.default_account)
-                    for native_id in stored.get("recoveryHistory", []) + [stored.get("nativeId", sid.split(":")[-1])]:
-                        alias = native_id if self.legacy_projects else aid + ":" + native_id
-                        aliases[alias] = sid
+            for aid in self.accounts:
+                current, history = self.claude_native_map(aid)
+                for native_id, sid in current.items():
+                    alias = native_id if self.legacy_projects else aid + ":" + native_id
+                    aliases[alias] = sid
+                for native_id, sid in history.items():
+                    alias = native_id if self.legacy_projects else aid + ":" + native_id
+                    aliases[alias] = sid
             for alias, sid in aliases.items():
                 if alias != sid and alias in sessions:
                     value = dict(sessions.pop(alias), id=sid)
@@ -10556,9 +12004,32 @@ class Bridge:
             parents = self.session_links.parents(keys)
             tree_parents = self.session_links.tree_parents(keys)
             relation_values = dict(zip(keys, sessions.values()))
+            directories = {key: value.get("directory") for key, value in relation_values.items()}
+            activity = {key: max(timestamp_seconds(value.get("updatedAt")),
+                                 timestamp_seconds(value.get("lastUserAt")))
+                        for key, value in relation_values.items()}
+            for value in relation_values.values():
+                self._note_session(value, track=False)
+            leader_index = self._leader_index(directories, activity)
+            task_leaders = {}
+            for key, value in relation_values.items():
+                if value.get("backend") == "claude":
+                    leader = self._leader_from_index(value.get("directory"), leader_index)
+                    if leader:
+                        task_leaders[key] = leader
+            policy = getattr(self, "attach_policy", None)
+            parents_index = getattr(self, "tree_task_parent", None)
+            if policy is not None:
+                if parents_index is None:
+                    self.tree_task_parent = parents_index = {}
+                for key, value in relation_values.items():
+                    if value.get("backend") == "claude" and policy.is_task(value.get("directory")):
+                        self._bounded_put(parents_index, key, 1024)
+                        parents_index[key] = task_leaders.get(key)
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids, parents=parents,
-                                      tree_parents=tree_parents)
+                                      tree_parents=tree_parents, directories=directories,
+                                      task_leaders=task_leaders)
                 self.apply_lane_title(value, relation_values.get(
                     parents.get(self.relation_key(value["backend"], sid))))
                 # Listing keeps the caller's order contract: response order skips the recovery scan.
@@ -10718,7 +12189,9 @@ class Bridge:
         app_owned = stored is not None or self.db.execute(
             "SELECT 1 FROM prompts WHERE session IN (?,?) LIMIT 1", (sid, legacy_id)).fetchone() is not None
         waiting = any(value["request"]["sessionId"] == sid for value in self.pending.values())
-        self.classify_session(session, app_owned, waiting)
+        self._note_session(session)
+        tree_known = self._sync_derived_edges(session, probe=True)
+        self.classify_session(session, app_owned, waiting, tree_known=tree_known)
         if check_recovery:
             self.refresh_recovery(session)
         parent = None
@@ -10774,7 +12247,8 @@ class Bridge:
             self._stop_background_children(session["id"])
             errors = self._force_close_descendants(session)
             if errors:
-                return dict(session, archived=False, errors=errors)
+                return dict(session, archived=bool(self.flag(session["id"]).get("archived")),
+                            errors=errors)
         # Relation scans and SQLite reads never hold the bridge lock.
         if automatic and body["archived"] and self.relation_protected(session, takeover):
             raise ApiError(409, "session_children_open", "Phiên còn phiên con hoặc chưa im đủ 5 phút.")
@@ -10879,6 +12353,10 @@ class Bridge:
             if child in blocked:
                 continue
             sid = child.split(":", 1)[1]
+            # Claude's own subagents run inside the parent process; their ids are
+            # not sessions, so there is nothing separate to close and no error.
+            if re.search(r":agent-[\w-]+$", sid):
+                continue
             try:
                 if self.flag(sid).get("archived"):
                     continue
@@ -11821,7 +13299,7 @@ class Bridge:
         session.update(updatedAt=now(), status="idle", origin="app", state="idle", lastUserAt=time.time(), turnEnded=False)
         if session["title"] in ("Claude Code", "Antigravity"):
             lane = self.lane_title(session.get("directory"))
-            session["title"] = lane or text[:120] or "Ảnh đính kèm"
+            session["title"] = lane or title_from_text(text) or "Ảnh đính kèm"
             # Message-derived names are only a fallback; native names win.
             session["titleAuto"] = True
         if requested_model:
@@ -11887,7 +13365,7 @@ class Bridge:
         user = {"id": pid, "role": "user", "createdAt": now(), "parts": parts}
         self.store_message(sid, user)
         if session["title"] == "Codex":
-            session["title"] = self.lane_title(session.get("directory")) or text[:120] or "Ảnh đính kèm"
+            session["title"] = self.lane_title(session.get("directory")) or title_from_text(text) or "Ảnh đính kèm"
             # Message-derived names are only a fallback; native names win.
             session["titleAuto"] = True
         session.update(origin="app", state="idle", status="idle")
@@ -11947,6 +13425,120 @@ class Bridge:
                 raise ApiError(503, "interrupt_failed", "Chưa xác nhận được tiến trình CLI đã dừng.")
         return {"ok": True}
 
+    def automation_backend(self, sid):
+        head = sid.split(":", 1)[0]
+        if head in ("codex", "cdx"):
+            return "codex"
+        if head in ("antigravity", "agy"):
+            return "antigravity"
+        return "claude"
+
+    def automation_key(self, backend, sid):
+        raw = sid.split(":", 1)[1] if sid.startswith(backend + ":") else sid
+        if backend == "claude":
+            return self.relation_key("claude", raw)
+        if backend == "codex":
+            return "codex:" + (raw[4:] if raw.startswith("cdx:") else raw)
+        if backend == "antigravity":
+            return "antigravity:" + raw
+        return self.relation_key(backend, raw)
+
+    def _automation_values(self, key):
+        access = merge = None
+        access_source = merge_source = None
+        current, seen = key, set()
+        while current and current not in seen:
+            seen.add(current)
+            with self.lock:
+                row = self.db.execute(
+                    "SELECT auto_access,auto_merge FROM session_automation WHERE id=?",
+                    (current,)).fetchone()
+            if row:
+                if access is None and row[0] is not None:
+                    access, access_source = bool(row[0]), current
+                if merge is None and row[1] is not None:
+                    merge, merge_source = bool(row[1]), current
+            current = self.session_links.tree_parent(current)
+        return access or False, merge or False, access_source, merge_source
+
+    def automation_state(self, sid):
+        backend = self.automation_backend(sid)
+        key = self.automation_key(backend, sid)
+        access, merge, access_source, merge_source = self._automation_values(key)
+        parent = self.session_links.tree_parent(key)
+
+        def source(value):
+            return "session" if value == key else "parent" if value else "default"
+
+        return {"sessionId": key, "parentSessionId": parent,
+                "autoAccess": access, "autoMerge": merge,
+                "autoAccessSource": source(access_source),
+                "autoMergeSource": source(merge_source),
+                "autoAccessInheritedFrom": access_source if access_source and access_source != key else None,
+                "autoMergeInheritedFrom": merge_source if merge_source and merge_source != key else None}
+
+    def automation_allows(self, sid, backend, tool, tool_input):
+        values = tool_input if isinstance(tool_input, dict) else {}
+        if permission_is_question(tool, values) or permission_is_denied(values):
+            return False
+        key = self.automation_key(backend, sid)
+        access, merge, _access_source, _merge_source = self._automation_values(key)
+        if permission_merge_label(tool, values) is not None:
+            return merge and (access or permission_only_merge(tool, values))
+        return access
+
+    def set_automation(self, sid, body):
+        if not isinstance(body, dict):
+            raise ApiError(400, "invalid_request", "Cờ tự duyệt không hợp lệ.")
+        updates = {}
+        for key, column in (("autoAccess", "auto_access"), ("autoMerge", "auto_merge")):
+            if key not in body:
+                continue
+            value = body[key]
+            if value is not None and type(value) is not bool:
+                raise ApiError(400, "invalid_request", "Cờ tự duyệt phải là bật, tắt hoặc chưa đặt.")
+            updates[column] = None if value is None else int(value)
+        if not updates:
+            raise ApiError(400, "invalid_request", "Cần ít nhất một cờ tự duyệt.")
+        backend = self.automation_backend(sid)
+        key = self.automation_key(backend, sid)
+        with self.lock:
+            self.check_open()
+            row = self.db.execute("SELECT auto_access,auto_merge FROM session_automation WHERE id=?",
+                                  (key,)).fetchone()
+            values = {"auto_access": row[0] if row else None, "auto_merge": row[1] if row else None}
+            values.update(updates)
+            if values["auto_access"] is None and values["auto_merge"] is None:
+                self.db.execute("DELETE FROM session_automation WHERE id=?", (key,))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO session_automation VALUES (?,?,?)",
+                                (key, values["auto_access"], values["auto_merge"]))
+            self.db.commit()
+        self.sweep_automation()
+        self.log.info("permissions.automation flags=%d", len(updates))
+        return self.automation_state(sid)
+
+    def sweep_automation(self):
+        with self.lock:
+            pending_requests = list(self.pending.values())
+        approved = 0
+        for pending in pending_requests:
+            request = pending["request"]
+            if not self.automation_allows(request["sessionId"], request["backend"],
+                                          request["tool"], request.get("input") or {}):
+                continue
+            with self.lock:
+                if self.pending.get(request["id"]) is not pending:
+                    continue
+                try:
+                    self._resolve(pending, "once", require_write=False)
+                except (ApiError, OSError, ValueError):
+                    continue
+                approved += 1
+        if approved:
+            self.log.info("permissions.automation approved=%d", approved)
+        return approved
+
     def permissions(self):
         with self.lock:
             return [value["request"] for value in self.pending.values()]
@@ -11962,10 +13554,10 @@ class Bridge:
             self._resolve(pending, decision, body.get("message"))
         return {"ok": True}
 
-    def _resolve(self, pending, decision, message=None, cancelled=False):
+    def _resolve(self, pending, decision, message=None, cancelled=False, require_write=True):
         request = pending["request"]
         if "codexId" in pending:
-            self.codex.reply(pending, decision, cancelled)
+            self.codex.reply(pending, decision, cancelled, require_write=require_write)
         elif "options" in pending:
             option_id = pending["options"].get(decision)
             if decision != "reject" and option_id is None:
@@ -12011,6 +13603,10 @@ class Bridge:
                        "input": tool_input if isinstance(tool_input, dict) else {"value": tool_input}, "createdAt": now()}
             if isinstance(call.get("toolCallId"), str):
                 request["toolUseId"] = call["toolCallId"]
+            if (self.automation_allows(runtime.sid, "antigravity", request["tool"], request["input"]) and
+                    "once" in mapping):
+                self.log.info("permissions.automation approved=1")
+                return {"outcome": {"outcome": "selected", "optionId": mapping["once"]}}
             pending = {"request": request, "ready": threading.Event(), "options": mapping}
             self.pending[request["id"]] = pending
             self.bus.emit("permission.requested", runtime.sid, request, "antigravity")
@@ -12039,6 +13635,9 @@ class Bridge:
                 return {"behavior": "deny", "message": "Session không còn hoạt động."}
             if rule in self.always:
                 return {"behavior": "allow", "updatedInput": tool_input}
+            if self.automation_allows(sid, "claude", tool, tool_input):
+                self.log.info("permissions.automation approved=1")
+                return {"behavior": "allow", "updatedInput": tool_input}
             request = {"id": str(uuid.uuid4()), "backend": "claude", "sessionId": sid,
                        "tool": tool, "input": tool_input, "createdAt": now()}
             if isinstance(arguments.get("tool_use_id"), str):
@@ -12057,6 +13656,10 @@ class Bridge:
         while not self.closed.wait(min(2, max(0.05, self.idle_seconds / 2))):
             try:
                 self.poll_completed_sessions()
+            except (ApiError, OSError, ValueError):
+                pass
+            try:
+                self.sweep_automation()
             except (ApiError, OSError, ValueError):
                 pass
             expired, idle_candidates = [], []
@@ -12282,6 +13885,10 @@ class ClaudeProcess:
         kind = row.get("type")
         if row.get("parent_tool_use_id"):
             return  # Nested agent frames cannot mutate the main assistant message.
+        if task_notification(row):
+            # A resumed session announces killed background tasks first. Its
+            # result is not the bridge-sent turn and must not finish the turn.
+            return
         error_frame = (kind == "error" or row.get("error") or row.get("is_error") or row.get("isApiErrorMessage") or
                        row.get("apiError") == "usage_limit_reached" or
                        str(row.get("subtype", "")).startswith("error") or
@@ -12958,6 +14565,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
                   "/accounts/:id/restore", "/accounts/:id/logout", "/permissions/:id/reply",
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
+                  "/sessions/:id/automation",
                   "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
                   "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/recover",
                   "/sessions/:id/view", "/sessions/:id/attach", "/sessions/:id/detach")
@@ -12995,6 +14603,9 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch()
 
     def do_PATCH(self):
+        self.dispatch()
+
+    def do_PUT(self):
         self.dispatch()
 
     def do_DELETE(self):
@@ -13093,6 +14704,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–500.")
                     bridge.view_session(path[1], strict=False)
                     result = bridge.messages(path[1], limit, query.get("before", [None])[0])
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "automation":
+                    result = bridge.automation_state(path[1])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
                     result = bridge.resume_status(path[1])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":
@@ -13149,6 +14762,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(201, bridge.create(self.body()))
                 elif path == ["sessions", "disk", "delete"]:
                     self.respond(200, bridge.delete_disk(self.body()))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "automation":
+                    self.respond(200, bridge.set_automation(path[1], self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "prompt":
                     self.respond(202, bridge.prompt(path[1], self.body()))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "compact":

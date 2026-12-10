@@ -549,6 +549,51 @@ class StopTest(Harness):
         self.assertTrue(bridge.flag(sid)["archived"])
 
 
+class FreshAttachTest(Harness):
+    def snapshots(self, native):
+        return {"acct": (True, {native: {"liveKind": "bg"}}, {})}
+
+    def processes(self):
+        return {self.worker_pid: {"ppid": 1, "started": self.worker_started,
+                                  "backend": "claude", "nativeId": UUID}}
+
+    def test_stale_snapshot_cannot_reopen_a_stopped_session(self):
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                attachments.sync(self.snapshots(UUID), self.processes())
+                attachments.sync(self.snapshots(UUID), self.processes())
+            time.sleep(0.2)
+            self.assertEqual(self.lines(self.attach_record), [])
+        finally:
+            attachments.close()
+
+    def test_automatic_attach_currently_needs_a_fresh_directory(self):
+        self.registry(UUID, cwd=None)
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                attachments.sync(self.snapshots(UUID), self.processes())
+            time.sleep(0.2)
+            self.assertEqual(self.lines(self.attach_record), [])
+        finally:
+            attachments.close()
+
+    def test_live_registry_with_a_directory_still_attaches_from_a_stale_snapshot(self):
+        self.registry(UUID)
+        bridge = self.bridge()
+        attachments = rc.BackgroundAttachments(bridge)
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_RCC_SLEEP": "30"}):
+                attachments.sync(self.snapshots(UUID), self.processes())
+                self.wait_for(lambda: self.lines(self.attach_record))
+            self.assertEqual(self.lines(self.attach_record), ["claude attach " + SHORT])
+        finally:
+            attachments.close()
+
+
 class CliPathTest(unittest.TestCase):
     def test_cli_directory_and_local_bin_lead_without_duplicates(self):
         with tempfile.TemporaryDirectory(prefix="cli-path-") as temp:

@@ -593,6 +593,27 @@ class RcBridgeClient {
         developer.log('Skipped invalid permission record', name: 'rc-bridge'),
   );
 
+  Future<BridgeAutomationState> sessionAutomation(String sessionId) async =>
+      BridgeAutomationState.fromJson(
+        bridgeObject(
+          await request('GET', '${_sessionPath(sessionId)}/automation'),
+        ),
+      );
+
+  Future<BridgeAutomationState> setSessionAutomation(
+    String sessionId, {
+    required bool? autoAccess,
+    required bool? autoMerge,
+  }) async => BridgeAutomationState.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '${_sessionPath(sessionId)}/automation',
+        body: {'autoAccess': autoAccess, 'autoMerge': autoMerge},
+      ),
+    ),
+  );
+
   Future<void> replyPermission(
     String id,
     BridgePermissionDecision decision, {

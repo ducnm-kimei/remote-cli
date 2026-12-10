@@ -79,6 +79,49 @@ still ask to attach one specific session with `POST /sessions/{id}/attach`
 `POST /sessions/{id}/detach`; detach only stops the bridge-owned attach, never
 the session or its daemon.
 
+## Per-session permission automation (task 152)
+
+The bridge owns automatic approvals so a closed app, background gap or failing
+notification cannot leave a request waiting. Every backend advertises capability
+`permissionAutomation`. Two switches are stored per session in the private
+SQLite database with three states each: on, off and unset.
+
+```http
+GET  /sessions/{id}/automation
+POST /sessions/{id}/automation
+{"autoAccess": true, "autoMerge": null}
+```
+
+`POST` accepts either or both flags; `null` clears that switch back to unset. The
+response is the effective state, with `autoAccessSource`/`autoMergeSource` set
+to `session`, `parent` or `default` and `parentSessionId` from the durable
+`session_links` forest. A switch follows the nearest ancestor that set it until
+the user sets that switch here; unsetting a child switch resumes following the
+parent. Relations recorded after a pending request was created are rechecked.
+
+The decision table is:
+
+| Auto access | Auto merge | Ordinary request | Merge request |
+|---|---|---|---|
+| off | off | ask | ask |
+| on | off | allow | ask |
+| off | on | ask | allow only when the request is merge-only |
+| on | on | allow | allow |
+
+Auto access allows every non-merge request, including dynamic/eval commands,
+credential-looking commands and shell the bridge cannot classify. Questions
+(AskUserQuestion) and explicit CLI deny rules still ask. Merge detection matches
+`app/lib/features/chat/permission_automation_policy.dart` (`git merge`,
+`gh pr merge`, `scripts/ship.sh`, merge tool names, nested `$(...)` and shell
+heredocs); plain text containing "merge" is not a merge. Both implementations
+run `bridge/tests/fixtures/permission_automation_cases.json`.
+
+An allowed request returns immediately as a one-time permission, never enters
+`/permissions` and never emits `permission.requested`. Turning a switch on
+re-evaluates pending requests for that session and its inheriting descendants;
+the app removes the card and notification on the resulting
+`permission.resolved`. Logs contain counts only, never commands or arguments.
+
 ## Session tree (task 140)
 
 Claude transcripts can contain a `derived-from` record. The bridge reads it from
@@ -104,6 +147,41 @@ while other children still close, and the response contains an `errors` list.
 User-closed native ids are marked by an empty mode-0600 file under
 `<state>/closed/` (directory 0700); restoring the session removes the marker so
 external wrappers can open it again.
+
+### Realtime tree and leader roots (task 147)
+
+When the file watcher sees a new or changed Claude transcript it updates that
+file's list index incrementally (no directory rescan), resolves the opener by
+probing `<opener>.jsonl` directly instead of trusting a possibly stale index,
+writes the edge, and only then classifies and emits the event. A new session is
+therefore placed under its parent immediately, without waiting for the app to
+refresh or for the 300-second scan.
+
+Edges are synced before every single-session response (`session()`, watcher and
+other `session.updated` paths). If the metadata window cannot prove a root, the
+`treeParentId` key is omitted rather than sent as `null`; `null` is reserved for
+a confirmed root. The list response still always carries the key. Events that are certain mark
+`treeParentVerified: true`; the app only clears a known parent on a marked
+event (or a full list snapshot), so an unmarked legacy `null` is ignored.
+
+A session whose directory matches `AttachPolicy.is_leader` (from `attach.json`)
+is always a root: its `treeParentId` is `null` even when the relation ledger
+records an opener, and a `fork`/`compact` continuation of a leader is also a
+root. Leaders may still be the display parent of a task. The durable relation
+edges are unchanged, so archive protection still sees the process lineage.
+
+A task directory always displays under the leader node of its own sprint, even
+when a coordinator process (not the leader) actually launched it. The sprint is
+matched from the task-142 lane code plus the parent folder and the name prefix
+before that code (so two projects under the same folder with the same sprint
+code are not confused), without
+hard-coded project names; `fork`/`compact` generations are one node pointing at
+the newest generation, and multiple leader nodes pick the most recently active
+one. A phase opened by its own task keeps the task as parent. If the opener
+transcript has not appeared yet, the child id is remembered (bounded) and the
+child is republished as `session.updated` when the opener arrives; tasks are
+likewise republished only when their displayed leader node actually changes
+(a new leader/arrival or generation), never on plain content appends.
 
 ## Cross-CLI parents (task 143)
 

@@ -27,6 +27,8 @@ enum PermissionManualReason {
 
 bool isMergeCommand(String command) => mergeCommandLabel(command) != null;
 
+bool onlyMergeCommand(String command) => _analyzeShell(command).onlyMerge;
+
 // Parse executable positions, keeping quoted arguments intact. In particular,
 // `echo "git merge x"`, merge-base and --merged are not merge operations.
 String? mergeCommandLabel(String command, [int depth = 0]) {
@@ -91,6 +93,11 @@ int _commandStart(List<String> words) {
       '!',
       'time',
       'nohup',
+      'timeout',
+      'nice',
+      'stdbuf',
+      'setsid',
+      'xargs',
     }.contains(wrapper)) {
       break;
     }
@@ -122,9 +129,42 @@ int _commandStart(List<String> words) {
                 '--chdir',
               }.contains(option)) ||
           (wrapper == 'env' &&
-              const {'-u', '--unset', '-C', '--chdir'}.contains(option))) {
+              const {'-u', '--unset', '-C', '--chdir'}.contains(option)) ||
+          (wrapper == 'timeout' &&
+              const {
+                '-s',
+                '-k',
+                '--signal',
+                '--kill-after',
+              }.contains(option)) ||
+          (wrapper == 'nice' &&
+              const {'-n', '--adjustment'}.contains(option)) ||
+          (wrapper == 'stdbuf' && const {'-i', '-o', '-e'}.contains(option)) ||
+          (wrapper == 'xargs' &&
+              const {
+                '-a',
+                '-d',
+                '-E',
+                '-e',
+                '-I',
+                '-L',
+                '-n',
+                '-P',
+                '-s',
+                '--arg-file',
+                '--delimiter',
+                '--max-lines',
+                '--max-args',
+                '--max-procs',
+                '--max-chars',
+                '--eof',
+                '--replace',
+              }.contains(option))) {
         index++;
       }
+    }
+    if (wrapper == 'timeout' && index < words.length) {
+      index++; // timeout duration, then the wrapped command
     }
   }
   return index;
@@ -167,13 +207,52 @@ _ShellAnalysis _combine(List<_ShellAnalysis> results) => _ShellAnalysis(
 );
 
 _ShellAnalysis _analyzeShell(String source, [int depth = 0]) {
-  if (depth > 4) return _unsafeShell;
+  if (depth > 4) {
+    return _ShellAnalysis(
+      mergeLabel: _rawMergeLabel(source),
+      reason: PermissionManualReason.unsafeCommand,
+    );
+  }
   try {
-    return _ShellParser(source, depth).parse();
+    final result = _ShellParser(source, depth).parse();
+    if (result.reason != null && result.mergeLabel == null) {
+      final label = _rawMergeLabel(source);
+      if (label != null) {
+        return _ShellAnalysis(mergeLabel: label, reason: result.reason);
+      }
+    }
+    return result;
   } on FormatException {
-    return const _ShellAnalysis(reason: PermissionManualReason.shellSyntax);
+    return _ShellAnalysis(
+      mergeLabel: _rawMergeLabel(source),
+      reason: PermissionManualReason.shellSyntax,
+    );
   }
 }
+
+// When the bounded parser cannot reach a conclusion, an unparsed executable
+// merge must still be treated as merge (never merge-only): asking once too often
+// is safer than auto-approving a merge with Auto merge off.
+String? _rawMergeLabel(String source) => switch (source) {
+  final value
+      when RegExp(
+        r'(?<![\w.-])git\b[^\n;|&]*\b(?<!-)merge(?![\w-])',
+        caseSensitive: false,
+      ).hasMatch(value) =>
+    'git merge',
+  final value
+      when RegExp(
+        r'(?<![\w.-])gh\b[^\n;|&]*\bpr\b[^\n;|&]*\b(?<!-)merge(?![\w-])',
+        caseSensitive: false,
+      ).hasMatch(value) =>
+    'gh pr merge',
+  final value
+      when RegExp(
+        r'(?:^|[\s;&|(])(?:[^\s;&|()]*/)?scripts/ship\.sh(?=$|[\s;&|)])',
+      ).hasMatch(value) =>
+    'scripts/ship.sh',
+  _ => null,
+};
 
 typedef _ShellWord = ({String text, bool dynamic});
 
@@ -891,17 +970,29 @@ List<String> _permissionCommands(PermissionRequest request) {
   return commands.toSet().toList();
 }
 
+/// Questions and explicit deny rules stay manual even when Auto access is on.
+/// Hard, unfamiliar or credential-looking commands are ordinary access now.
+bool permissionNeedsManualOnly(PermissionRequest request) {
+  final reason = permissionManualReason(request);
+  return reason == PermissionManualReason.question ||
+      reason == PermissionManualReason.denied;
+}
+
 bool shouldAutoApprove(
   SessionPermissionPolicy policy,
   PermissionRequest request,
-) =>
-    request.allowsReply(PermissionReply.once) &&
-    switch (permissionKind(request)) {
-      AutomatedPermissionKind.access => policy.autoAccess,
-      AutomatedPermissionKind.merge =>
-        policy.autoMerge && (policy.autoAccess || _onlyMergeRequest(request)),
-      AutomatedPermissionKind.manual => false,
-    };
+) {
+  if (!request.allowsReply(PermissionReply.once) ||
+      permissionNeedsManualOnly(request)) {
+    return false;
+  }
+  final merge = permissionMergeLabel(request) != null;
+  if (merge) {
+    return policy.autoMerge &&
+        (policy.autoAccess || _onlyMergeRequest(request));
+  }
+  return policy.autoAccess;
+}
 
 String autoPermissionLabel(PermissionRequest request) =>
     permissionMergeLabel(request) ??
