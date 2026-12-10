@@ -329,9 +329,16 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       parentSessionId: info.containsKey('parentSessionId')
           ? jsonString(info['parentSessionId'])
           : old?.parentSessionId,
-      treeParentId: info.containsKey('treeParentId')
-          ? jsonString(info['treeParentId'])
-          : old?.treeParentId,
+      treeParentId: () {
+        final incoming = info['treeParentId'];
+        final parent = jsonString(incoming);
+        if (parent != null) return parent;
+        // An incremental null is ambiguous: older bridges send it when the
+        // opener has not been read/synced yet. Only a marked event may clear
+        // the known parent; a full list snapshot still applies null normally.
+        if (incoming == null && info['treeParentVerified'] == true) return null;
+        return old?.treeParentId;
+      }(),
       waitingFor: info.containsKey('waitingFor')
           ? jsonString(info['waitingFor'])
           : old?.waitingFor,

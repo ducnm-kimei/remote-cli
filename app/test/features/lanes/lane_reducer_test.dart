@@ -1,4 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/bridge/bridge_session_client.dart';
+import 'package:remote_cli/core/bridge/models.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/lanes/lane_reducer.dart';
@@ -457,38 +460,76 @@ void main() {
     expect(() => state.groups.single.lanes.clear(), throwsUnsupportedError);
   });
 
-  test('treeParentId updates, and an explicit null clears the old parent', () {
+  test('treeParentId: strings apply, incremental null keeps, verified or list clears', () {
+    Map<String, dynamic> info(Map<String, dynamic> extra) => {
+      'id': 'ses_1',
+      'projectID': 'p',
+      'directory': '/workspace/backend',
+      'time': {
+        'created': time.millisecondsSinceEpoch,
+        'updated': time.millisecondsSinceEpoch,
+      },
+      ...extra,
+    };
+    AccountSession account(String? treeParentId) => AccountSession(
+      source: BridgeSession.fromJson({
+        'id': 'ses_1',
+        'backend': 'opencode',
+        'title': 'Lane ses_1',
+        'directory': '/workspace/backend',
+        'createdAt': time.toIso8601String(),
+        'updatedAt': time.toIso8601String(),
+        'status': 'idle',
+        'treeParentId': ?treeParentId,
+      }),
+      id: 'ses_1',
+      backend: AgentBackendId.opencode,
+      directory: '/workspace/backend',
+      projectId: 'p',
+      title: 'Lane ses_1',
+      updatedAt: time,
+    );
+
     var state = apply(LaneState(projects: [project]), created('ses_1'));
     state = apply(
       state,
       event('session.updated', {
-        'info': {
-          'id': 'ses_1',
-          'projectID': 'p',
-          'directory': '/workspace/backend',
-          'treeParentId': 'claude:leader',
-          'time': {
-            'created': time.millisecondsSinceEpoch,
-            'updated': time.millisecondsSinceEpoch,
-          },
-        },
+        'info': info({'treeParentId': 'claude:leader'}),
       }),
     );
     expect(state.lanes['ses_1']!.treeParentId, 'claude:leader');
 
+    // An ordinary event cannot erase a parent that is already known.
     state = apply(
       state,
       event('session.updated', {
-        'info': {
-          'id': 'ses_1',
-          'projectID': 'p',
-          'directory': '/workspace/backend',
-          'treeParentId': null,
-          'time': {
-            'created': time.millisecondsSinceEpoch,
-            'updated': time.millisecondsSinceEpoch,
-          },
-        },
+        'info': info({'treeParentId': null}),
+      }),
+    );
+    expect(state.lanes['ses_1']!.treeParentId, 'claude:leader');
+
+    // A full list snapshot is authoritative and may return the lane to root.
+    state = laneSnapshot(
+      projects: [project],
+      sessions: [account(null)],
+      statuses: {},
+      permissions: [],
+      questions: [],
+      previous: state,
+    );
+    expect(state.lanes['ses_1']!.treeParentId, isNull);
+
+    // A marked (verified) event may also clear it explicitly.
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': info({'treeParentId': 'claude:leader'}),
+      }),
+    );
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': info({'treeParentId': null, 'treeParentVerified': true}),
       }),
     );
     expect(state.lanes['ses_1']!.treeParentId, isNull);

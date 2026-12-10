@@ -677,6 +677,12 @@ class SessionLinks:
                 result[key] = self._tree_parent(db, key)
         return result
 
+    def node_members(self, key):
+        """All generations of one display node, newest first."""
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            return self._members_in(db, key)
+
     def descendants(self, key):
         """Canonical descendants in bottom-up order as (child, parent) pairs."""
         key = session_ref(key)
@@ -3384,7 +3390,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 13
+    METADATA_VERSION = 14
 
     def __init__(self, projects, db=None, attach_policy=None):
         self.projects = Path(projects)
@@ -3463,6 +3469,27 @@ class ClaudeFiles:
         return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                       reverse=True)
 
+    def remember_path(self, path, info):
+        """Add or refresh one transcript without rescanning the project tree.
+
+        The list index is replaced wholesale by cold scans, so only touch it
+        when it already exists; before the first scan ``entries()`` walks the
+        directories itself. Order matches ``entries()`` exactly.
+        """
+        path = Path(path)
+        self.paths[path.stem] = path
+        if self.index is None:
+            return
+        entry = (info.st_mtime_ns, str(path), info)
+        for position, old in enumerate(self.index):
+            if old[1] == str(path):
+                self.index[position] = entry
+                break
+        else:
+            self.index.append(entry)
+        self.index.sort(key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
+                        reverse=True)
+
     def metadata(self, path, info, check_recovery=False, bounded=False, force_first_user=False):
         key = str(path)
         signature = (info.st_mtime_ns, info.st_size)
@@ -3499,6 +3526,7 @@ class ClaudeFiles:
         pending_todos = previous.get("unfinishedTodos", False)
         derived_opener = previous.get("derivedOpener")
         derived_previous = previous.get("derivedPrevious")
+        derived_scanned = False
         response = ClaudeResponseMetadata()
         with path.open("rb") as stream:
             head = stream.read(16384)
@@ -3550,6 +3578,7 @@ class ClaudeFiles:
                     elif kind == "derived-from" and isinstance(row.get("sessions"), list):
                         # Only the opener and the immediately previous generation
                         # matter; null ids and unknown entry types are ignored.
+                        derived_scanned = True
                         for source in row["sessions"]:
                             if not isinstance(source, dict) or source.get("type") == "unknown":
                                 continue
@@ -3642,6 +3671,10 @@ class ClaudeFiles:
             session["derivedOpener"] = derived_opener
         if derived_previous:
             session["derivedPrevious"] = derived_previous
+        # A bounded head/tail read covers the whole file only up to 32 KiB. The
+        # opener record normally sits in the head, so absence is trustworthy
+        # when the row was seen or the file is small enough to be fully covered.
+        session["derivedScanned"] = derived_scanned or info.st_size <= 32768
         if scanned_first and not bounded:
             session["firstUserScanned"] = True
         if bounded and not title and info.st_size > len(head):
@@ -6986,7 +7019,44 @@ class LiveSessionWatcher:
             value["status"] = "active" if time.time() - info.st_mtime < 120 else "idle"
             value = self.bridge.scoped_session(value, aid)
             sid = value["id"]
+        # Realtime tree bookkeeping happens outside Bridge.lock: resolving the
+        # opener may probe the project tree on disk, and this path must not make
+        # the list wait. The edge is written before the payload is classified.
+        tree_known = self.bridge._sync_derived_edges(value, probe=True)
+        with self.bridge.lock:
+            self.bridge.check_open()
+            current = self.bridge.file_accounts.get(aid)
+            if current is not None:
+                current.remember_path(path, info)
+            self.bridge._note_session(value)
+            value = self.bridge.classify_session(value, tree_known=tree_known)
         self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
+        # A parent that arrives after its child resolves the edge now and
+        # republishes the child instead of leaving it stuck at the root.
+        for child_key in self.bridge._resolve_tree_pending(native):
+            self._emit_key(child_key)
+        policy = getattr(self.bridge, "attach_policy", None)
+        if policy is not None and policy.is_leader(value.get("directory")):
+            # Only tasks whose displayed leader node actually changed; a leader
+            # merely appending content must not call session() for its tasks.
+            for task_key in self.bridge._republish_tasks_for_leader(value):
+                self._emit_key(task_key)
+
+    def _emit_key(self, key):
+        try:
+            value = self.bridge.session(key.split(":", 1)[1], check_recovery=False)
+        except Exception:
+            return
+        if isinstance(value, dict):
+            # This update is already current; mark the completion watcher so it
+            # does not publish an immediate duplicate of the same fields.
+            signature = tuple(value.get(field) for field in
+                              ("updatedAt", "state", "status", "archived",
+                               "liveOnTerminal", "waitingFor"))
+            with self.bridge.lock:
+                self.bridge.completion_watch[value["id"]] = signature
+            self.bridge.bus.emit("session.updated", value["id"], value,
+                                 value.get("backend", "claude"))
 
     def _claude_registry(self, spec, path):
         aid = spec["account"]
@@ -7270,6 +7340,14 @@ class Bridge:
         self.resume_lock = threading.Lock()
         self.handoff_lock = threading.Lock()
         self.helper_processes = set()
+        # Display-only tree hints kept in memory (bounded); the durable relation
+        # ledger is never rewritten for them.
+        self.tree_dirs = {}
+        self.tree_activity = {}
+        self.tree_tasks = {}
+        self.tree_task_parent = {}
+        self.tree_pending_openers = {}
+        self.tree_pending_previous = {}
         self.summary_timeout = 120
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
@@ -8505,6 +8583,39 @@ class Bridge:
             return None
         return self.relation_key("claude", found[0] + ":" + native)
 
+    def _claude_native_accounts(self, native):
+        """Accounts whose project tree contains this native transcript on disk."""
+        if not isinstance(native, str) or not re.fullmatch(r"[\w:-]{1,200}", native):
+            return []
+        found = []
+        for aid, files in list(self.file_accounts.items()):
+            if native in files.paths:
+                found.append(aid)
+                continue
+            try:
+                with os.scandir(files.projects) as projects:
+                    for project in projects:
+                        if not project.is_dir(follow_symlinks=False):
+                            continue
+                        candidate = Path(project.path) / (native + ".jsonl")
+                        try:
+                            if candidate.is_file() and not candidate.is_symlink():
+                                found.append(aid)
+                                break
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return list(dict.fromkeys(found))
+
+    def _claude_key_for_native_direct(self, native):
+        """Probe `<native>.jsonl` on disk instead of trusting a stale index."""
+        accounts = self._claude_native_accounts(native)
+        if len(accounts) != 1:
+            return None
+        sid = native if self.legacy_projects else accounts[0] + ":" + native
+        return self.relation_key("claude", sid)
+
     def _derived_metadata(self, value):
         if value.get("derivedOpener") or value.get("derivedPrevious"):
             return value
@@ -8523,26 +8634,7 @@ class Bridge:
         cached = files.cache.get(str(path))
         return cached[1] if cached else {}
 
-    def sync_derived_links(self, values):
-        """Persist launch/subprocess openers and fork/compact continuations."""
-        edges, pairs = [], []
-        for value in values:
-            if value.get("backend") != "claude":
-                continue
-            meta = self._derived_metadata(value)
-            opener, previous = meta.get("derivedOpener"), meta.get("derivedPrevious")
-            if not opener and not previous:
-                continue
-            own_key = self.relation_key("claude", value["id"])
-            account = value.get("account") or self.default_account
-            if opener:
-                key = self._claude_key_for_native(opener)
-                if key and key != own_key:
-                    edges.append((key, own_key))
-            if previous and previous != (value.get("nativeId") or value["id"].split(":")[-1]):
-                key = self._claude_key_for_native(previous, account)
-                if key and key != own_key:
-                    pairs.append((key, own_key))
+    def _write_derived(self, edges, pairs):
         if pairs:
             try:
                 self.session_links.add_lineages(pairs)
@@ -8558,6 +8650,392 @@ class Bridge:
                         self.session_links.add(*edge)
                     except (ValueError, TypeError):
                         pass
+
+    def _resolve_claude_ref(self, reference, probe, preferred=None):
+        """Resolve a derived-from id, distinguishing "not seen yet"."""
+        if probe:
+            accounts = self._claude_native_accounts(reference)
+            if not accounts:
+                return None, "missing"
+            if len(accounts) != 1:
+                return None, "ambiguous"
+            sid = reference if self.legacy_projects else accounts[0] + ":" + reference
+            return self.relation_key("claude", sid), "ok"
+        key = self._claude_key_for_native(reference, preferred)
+        return key, ("ok" if key else "unknown")
+
+    def _sync_derived_edges(self, value, probe=False):
+        """Record one session's opener/continuation before it is classified.
+
+        Returns whether the absence of a tree parent is trustworthy. When an
+        opener record exists but cannot be resolved to exactly one account the
+        caller must omit ``treeParentId`` instead of claiming a root.
+        """
+        if value.get("backend") != "claude":
+            return True
+        meta = self._derived_metadata(value)
+        opener = value.get("derivedOpener") or meta.get("derivedOpener")
+        previous = value.get("derivedPrevious") or meta.get("derivedPrevious")
+        known = bool(value.get("derivedScanned", meta.get("derivedScanned", False)))
+        if not opener and not previous:
+            return known
+        own_key = self.relation_key("claude", value["id"])
+        account = value.get("account") or self.default_account
+        native = value.get("nativeId") or value["id"].split(":")[-1]
+        edges, pairs = [], []
+        resolved = True
+        if opener:
+            key, state = self._resolve_claude_ref(opener, probe)
+            if key and key != own_key:
+                edges.append((key, own_key))
+            else:
+                resolved = False
+                if probe and state == "missing":
+                    self._remember_pending_ref("tree_pending_openers", opener, own_key)
+        if previous and previous != native:
+            key, state = self._resolve_claude_ref(previous, probe, account)
+            if key and key != own_key:
+                pairs.append((key, own_key))
+            else:
+                resolved = False
+                if probe and state == "missing":
+                    self._remember_pending_ref("tree_pending_previous", previous, own_key)
+        self._write_derived(edges, pairs)
+        return known and resolved
+
+    def _stored_directory(self, key):
+        backend, sid = key.split(":", 1)
+        try:
+            row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row:
+            try:
+                value = json.loads(row[0])
+                if isinstance(value, dict) and value.get("directory"):
+                    return value["directory"]
+            except (TypeError, ValueError):
+                pass
+        if backend == "claude":
+            account = sid.split(":")[0] if ":" in sid else self.default_account
+            native = sid.split(":")[-1]
+            files = self.file_accounts.get(account)
+            if files is not None:
+                path = files.paths.get(native)
+                if path is None:
+                    path = next((Path(name) for _, name, _ in files.index or []
+                                 if Path(name).stem == native), None)
+                if path is None:
+                    found = files.find(native)
+                    return found[0].get("directory") if found else None
+                cached = files.cache.get(str(path))
+                if cached:
+                    return cached[1].get("directory")
+                try:
+                    return files.metadata(path, path.stat(), bounded=True).get("directory")
+                except (OSError, ValueError):
+                    return None
+        return None
+
+    def _leader_rooted(self, key, directory, directories=None, check_lineage=True):
+        """A leader, or a fork/compact continuation of one, is always a root."""
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return False
+        if policy.is_leader(directory):
+            return True
+        if not check_lineage:
+            # Without a display parent the node is already a root; no lineage
+            # lookup is needed and large lists stay cheap.
+            return False
+        try:
+            members = self.session_links.node_members(key)
+        except Exception:
+            return False
+        for member in members:
+            if member == key:
+                continue
+            other = (directories or {}).get(member) or self._stored_directory(member)
+            if policy.is_leader(other):
+                return True
+        return False
+
+    @staticmethod
+    def _bounded_put(store, key, limit):
+        store.pop(key, None)
+        store[key] = None
+        while len(store) > limit:
+            store.pop(next(iter(store)))
+
+    def _note_session(self, value, track=True):
+        """Remember a Claude directory/activity for display-only sprint rules."""
+        if value.get("backend") != "claude":
+            return
+        directory = value.get("directory")
+        if not isinstance(directory, str) or not directory:
+            return
+        key = self.relation_key("claude", value["id"])
+        directories = getattr(self, "tree_dirs", None)
+        if directories is None:
+            self.tree_dirs = directories = {}
+        directories.pop(key, None)
+        directories[key] = directory
+        while len(directories) > 4096:
+            directories.pop(next(iter(directories)))
+        activity = getattr(self, "tree_activity", None)
+        if activity is None:
+            self.tree_activity = activity = {}
+        moment = max(timestamp_seconds(value.get("updatedAt")),
+                     timestamp_seconds(value.get("lastUserAt")))
+        if moment:
+            activity[key] = max(activity.get(key, 0), moment)
+            while len(activity) > 4096:
+                activity.pop(next(iter(activity)))
+        policy = getattr(self, "attach_policy", None)
+        if policy is not None and policy.is_task(directory):
+            tasks = getattr(self, "tree_tasks", None)
+            if tasks is None:
+                self.tree_tasks = tasks = {}
+            self._bounded_put(tasks, key, 1024)
+            if track:
+                parents = getattr(self, "tree_task_parent", None)
+                if parents is None:
+                    self.tree_task_parent = parents = {}
+                self._bounded_put(parents, key, 1024)
+                parents[key] = self._task_leader_key(key, directory)
+
+    def _activity_value(self, key, activity=None):
+        if activity is not None:
+            return activity.get(key) or 0
+        return getattr(self, "tree_activity", {}).get(key) or 0
+
+    def _lane_project(self, directory):
+        """(parent folder, prefix before the lane code) for a lane directory.
+
+        On HP every project lives under one ``Workspace`` folder, and
+        ``lane_title`` only returns the sprint code. The project identity must
+        therefore also include the name part before that code, e.g.
+        ``wcrm-cook2-S15-11`` and ``wcrm-cook2-S15`` both yield
+        ``(<parent>, "wcrm-cook2-")``.
+        """
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not isinstance(directory, str) or not directory:
+            return None
+        name = os.path.basename(os.path.normpath(directory))
+        lane = policy.lane_title(directory)
+        if not name or not lane or len(lane) > len(name):
+            return None
+        if name[-len(lane):].lower() != lane.lower():
+            return None
+        return (os.path.dirname(os.path.normpath(directory)), name[:-len(lane)].lower())
+
+    def _sprint_matches(self, task_directory, leader_directory):
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return False
+        if not (policy.is_task(task_directory) and policy.is_leader(leader_directory)):
+            return False
+        project = self._lane_project(task_directory)
+        if project is None or project != self._lane_project(leader_directory):
+            return False
+        task_lane = policy.lane_title(task_directory).lower()
+        leader_lane = policy.lane_title(leader_directory).lower()
+        if not task_lane or not leader_lane:
+            return False
+        return task_lane == leader_lane or task_lane.startswith(leader_lane + "-")
+
+    def _same_sprint_directory(self, first, second):
+        """Whether two lane directories are the same sprint tree (task/phase)."""
+        if not isinstance(first, str) or not isinstance(second, str):
+            return False
+        if not first or not second:
+            return False
+        if os.path.normpath(first) == os.path.normpath(second):
+            return True
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return False
+        if self._lane_project(first) != self._lane_project(second):
+            return False
+        first_lane = policy.lane_title(first).lower()
+        second_lane = policy.lane_title(second).lower()
+        if not first_lane or not second_lane:
+            return False
+        return (first_lane == second_lane or first_lane.startswith(second_lane + "-") or
+                second_lane.startswith(first_lane + "-"))
+
+    def _leader_index(self, directories, activity=None):
+        """project prefix -> (leader lane, newest node key, activity)."""
+        policy = getattr(self, "attach_policy", None)
+        index, seen = {}, set()
+        if policy is None:
+            return index
+        for leader_key, directory in directories.items():
+            if not policy.is_leader(directory):
+                continue
+            project = self._lane_project(directory)
+            if project is None:
+                continue
+            try:
+                members = self.session_links.node_members(leader_key)
+            except Exception:
+                members = [leader_key]
+            newest = members[0] if members else leader_key
+            if newest in seen:
+                continue
+            lane = policy.lane_title(directory).lower()
+            if not lane:
+                continue
+            seen.add(newest)
+            moment = max((self._activity_value(member, activity) for member in members), default=0)
+            index.setdefault(project, []).append((lane, newest, moment))
+        return index
+
+    def _leader_from_index(self, task_directory, index):
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not policy.is_task(task_directory):
+            return None
+        lane = policy.lane_title(task_directory).lower()
+        if not lane:
+            return None
+        project = self._lane_project(task_directory)
+        if project is None:
+            return None
+        best = None
+        for leader_lane, newest, moment in index.get(project, ()):
+            if lane == leader_lane or lane.startswith(leader_lane + "-"):
+                if best is None or moment > best[1]:
+                    best = (newest, moment)
+        return best[0] if best else None
+
+    def _task_leader_key(self, key, directory=None):
+        """Newest leader node for a task, matched by project and lane code."""
+        policy = getattr(self, "attach_policy", None)
+        directories = getattr(self, "tree_dirs", None)
+        if policy is None or directories is None:
+            return None
+        directory = directory or directories.get(key)
+        if not isinstance(directory, str) or not policy.is_task(directory):
+            return None
+        lane = policy.lane_title(directory).lower()
+        project = self._lane_project(directory)
+        if not lane or project is None:
+            return None
+        best = None
+        for leader_key, leader_directory in list(directories.items()):
+            if not policy.is_leader(leader_directory):
+                continue
+            if self._lane_project(leader_directory) != project:
+                continue
+            leader_lane = policy.lane_title(leader_directory).lower()
+            if not leader_lane or not (lane == leader_lane or lane.startswith(leader_lane + "-")):
+                continue
+            try:
+                members = self.session_links.node_members(leader_key)
+            except Exception:
+                members = [leader_key]
+            newest = members[0] if members else leader_key
+            moment = max((self._activity_value(member) for member in members), default=0)
+            if best is None or moment > best[1]:
+                best = (newest, moment)
+        return best[0] if best else None
+
+    def _remember_pending_ref(self, store_name, reference, child_key):
+        if not isinstance(reference, str) or not reference:
+            return
+        store = getattr(self, store_name, None)
+        if store is None:
+            store = {}
+            setattr(self, store_name, store)
+        bucket = store.get(reference)
+        if bucket is None:
+            bucket = {}
+            store[reference] = bucket
+        self._bounded_put(bucket, child_key, 256)
+        while len(store) > 512:
+            store.pop(next(iter(store)))
+
+    def _resolve_tree_pending(self, native):
+        """Newly seen opener/previous resolves children that arrived first."""
+        openers = getattr(self, "tree_pending_openers", None)
+        previous = getattr(self, "tree_pending_previous", None)
+        waiting_openers = openers.pop(native, {}) if openers else {}
+        waiting_previous = previous.pop(native, {}) if previous else {}
+        affected = list(waiting_openers) + list(waiting_previous)
+        if not affected:
+            return []
+        key = self._claude_key_for_native_direct(native)
+        if key is None:
+            return []
+        self._write_derived([(key, child) for child in waiting_openers],
+                            [(key, child) for child in waiting_previous])
+        return list(dict.fromkeys(affected))
+
+    def _task_keys_for_leader(self, leader_value):
+        directories = getattr(self, "tree_dirs", {})
+        tasks = getattr(self, "tree_tasks", {})
+        leader_directory = leader_value.get("directory")
+        if not tasks or not isinstance(leader_directory, str):
+            return []
+        return [key for key in list(tasks)
+                if self._sprint_matches(directories.get(key), leader_directory)]
+
+    def _selected_sprint_leader(self, leader_directory):
+        """The newest leader node tasks of this sprint should point to."""
+        policy = getattr(self, "attach_policy", None)
+        directories = getattr(self, "tree_dirs", None)
+        if policy is None or directories is None:
+            return None
+        project = self._lane_project(leader_directory)
+        lane = policy.lane_title(leader_directory).lower()
+        if project is None or not lane:
+            return None
+        best, seen = None, set()
+        for leader_key, directory in list(directories.items()):
+            if not policy.is_leader(directory):
+                continue
+            if self._lane_project(directory) != project:
+                continue
+            if policy.lane_title(directory).lower() != lane:
+                continue
+            try:
+                members = self.session_links.node_members(leader_key)
+            except Exception:
+                members = [leader_key]
+            newest = members[0] if members else leader_key
+            if newest in seen:
+                continue
+            seen.add(newest)
+            moment = max((self._activity_value(member) for member in members), default=0)
+            if best is None or moment > best[1]:
+                best = (newest, moment)
+        return best[0] if best else None
+
+    def _republish_tasks_for_leader(self, leader_value):
+        """Tasks whose displayed leader node changed, never on plain writes."""
+        leader_directory = leader_value.get("directory")
+        if not isinstance(leader_directory, str):
+            return []
+        selected = self._selected_sprint_leader(leader_directory)
+        if selected is None:
+            return []
+        parents = getattr(self, "tree_task_parent", None)
+        if parents is None:
+            self.tree_task_parent = parents = {}
+        affected = []
+        for key in self._task_keys_for_leader(leader_value):
+            if parents.get(key) == selected:
+                continue
+            self._bounded_put(parents, key, 1024)
+            parents[key] = selected
+            affected.append(key)
+        return affected
+
+    def sync_derived_links(self, values):
+        """Persist launch/subprocess openers and fork/compact continuations."""
+        for value in values:
+            if value.get("backend") == "claude":
+                self._sync_derived_edges(value)
 
     def relation_closed(self, key, seen=False):
         ref = ref_json(key)
@@ -9852,7 +10330,8 @@ class Bridge:
     def sessions(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
         return self.session_page(backend, limit, before, directory, account, archived)[0]
 
-    def classify_session(self, session, app_owned=False, waiting=False, parents=None, tree_parents=None):
+    def classify_session(self, session, app_owned=False, waiting=False, parents=None, tree_parents=None,
+                         tree_known=True, directories=None, task_leaders=None):
         if app_owned:
             session["origin"] = "app"
         session.setdefault("origin", "terminal")
@@ -9876,15 +10355,49 @@ class Bridge:
             else:
                 session["parentSessionId"] = parent
         tree_parent = self.session_links.tree_parent(key) if tree_parents is None else tree_parents.get(key)
+        leader_root = self._leader_rooted(key, session.get("directory"), directories,
+                                         check_lineage=bool(tree_parent))
+        # A task always belongs to its sprint's leader node, whichever process
+        # actually launched it. This only changes the displayed parent.
+        task_leader = None
+        if not leader_root and session.get("backend") == "claude":
+            if task_leaders is not None:
+                task_leader = task_leaders.get(key)
+            else:
+                task_leader = self._task_leader_key(key, session.get("directory"))
+        if task_leader and tree_parent and task_leader != tree_parent:
+            parent_directory = (directories or getattr(self, "tree_dirs", {})).get(tree_parent)
+            if parent_directory is None:
+                parent_directory = self._stored_directory(tree_parent)
+            # A phase opened by its own task keeps that closer parent; only a
+            # task opened outside its sprint tree is re-homed to the leader.
+            # A task opened by an older/other leader node still moves to the
+            # newest leader node for the sprint.
+            policy = getattr(self, "attach_policy", None)
+            if (parent_directory and policy is not None and
+                    not policy.is_leader(parent_directory) and
+                    self._same_sprint_directory(session.get("directory"), parent_directory)):
+                task_leader = None
+        if task_leader:
+            tree_parent = task_leader
         session["treeParentId"] = None
-        if tree_parent:
+        if not leader_root and tree_parent:
             tree_backend, tree_id = tree_parent.split(":", 1)
             if tree_backend == session["backend"]:
                 session["treeParentId"] = "cdx:" + tree_id if tree_backend == "codex" else tree_id
             else:
                 session["treeParentId"] = tree_parent
-        else:
-            session["treeParentId"] = session.get("parentSessionId")
+        elif not leader_root:
+            if tree_known:
+                # Certain root: fully read and no opener, or the leader rule.
+                session["treeParentId"] = session.get("parentSessionId")
+            else:
+                # Partial metadata cannot prove a root; omit the key so the app
+                # never mistakes an unknown parent for an explicit null.
+                session.pop("treeParentId", None)
+        # Only an event carrying this marker may clear a parent the app already
+        # knows; an unmarked legacy null is treated as "unknown".
+        session["treeParentVerified"] = bool(tree_known or leader_root or task_leader)
         session["liveOnTerminal"] = False
         signal_row = None
         if session.get("backend") == "claude":
@@ -10556,9 +11069,32 @@ class Bridge:
             parents = self.session_links.parents(keys)
             tree_parents = self.session_links.tree_parents(keys)
             relation_values = dict(zip(keys, sessions.values()))
+            directories = {key: value.get("directory") for key, value in relation_values.items()}
+            activity = {key: max(timestamp_seconds(value.get("updatedAt")),
+                                 timestamp_seconds(value.get("lastUserAt")))
+                        for key, value in relation_values.items()}
+            for value in relation_values.values():
+                self._note_session(value, track=False)
+            leader_index = self._leader_index(directories, activity)
+            task_leaders = {}
+            for key, value in relation_values.items():
+                if value.get("backend") == "claude":
+                    leader = self._leader_from_index(value.get("directory"), leader_index)
+                    if leader:
+                        task_leaders[key] = leader
+            policy = getattr(self, "attach_policy", None)
+            parents_index = getattr(self, "tree_task_parent", None)
+            if policy is not None:
+                if parents_index is None:
+                    self.tree_task_parent = parents_index = {}
+                for key, value in relation_values.items():
+                    if value.get("backend") == "claude" and policy.is_task(value.get("directory")):
+                        self._bounded_put(parents_index, key, 1024)
+                        parents_index[key] = task_leaders.get(key)
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids, parents=parents,
-                                      tree_parents=tree_parents)
+                                      tree_parents=tree_parents, directories=directories,
+                                      task_leaders=task_leaders)
                 self.apply_lane_title(value, relation_values.get(
                     parents.get(self.relation_key(value["backend"], sid))))
                 # Listing keeps the caller's order contract: response order skips the recovery scan.
@@ -10718,7 +11254,9 @@ class Bridge:
         app_owned = stored is not None or self.db.execute(
             "SELECT 1 FROM prompts WHERE session IN (?,?) LIMIT 1", (sid, legacy_id)).fetchone() is not None
         waiting = any(value["request"]["sessionId"] == sid for value in self.pending.values())
-        self.classify_session(session, app_owned, waiting)
+        self._note_session(session)
+        tree_known = self._sync_derived_edges(session, probe=True)
+        self.classify_session(session, app_owned, waiting, tree_known=tree_known)
         if check_recovery:
             self.refresh_recovery(session)
         parent = None
