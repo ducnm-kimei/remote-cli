@@ -123,6 +123,45 @@ class SessionTreeTest(archive_tests.AutoArchiveTest):
         self.assertEqual(len(result["errors"]), 1)
         self.assertTrue(result["errors"][0]["id"].endswith(ghost))
 
+    def lineage_tree(self):
+        old, new, old_child, new_child = (str(uuid.uuid4()) for _ in range(4))
+        for native in (old, new, old_child, new_child):
+            self.transcript_with(native, age=0)
+        scope = self.bridge.default_account + ":"
+        links = self.bridge.session_links
+        links.add("claude:" + scope + old, "claude:" + scope + old_child)
+        links.add_lineage("claude:" + scope + old, "claude:" + scope + new)
+        links.add("claude:" + scope + new, "claude:" + scope + new_child)
+        self.scan()
+        return {"old": scope + old, "new": scope + new,
+                "old_child": scope + old_child, "new_child": scope + new_child}
+
+    def test_manual_close_old_generation_spares_continuation_and_children(self):
+        tree = self.lineage_tree()
+        self.bridge.archive(tree["old"], {"archived": True})
+        self.assertTrue(self.flag(tree["old"])["archived"])
+        for name in ("new", "old_child", "new_child"):
+            self.assertFalse(self.flag(tree[name]).get("archived", False), name)
+
+    def test_force_close_old_generation_spares_continuation_and_children(self):
+        tree = self.lineage_tree()
+        self.bridge.archive(tree["old"], {"archived": True, "force": True})
+        self.assertTrue(self.flag(tree["old"])["archived"])
+        for name in ("new", "old_child", "new_child"):
+            self.assertFalse(self.flag(tree[name]).get("archived", False), name)
+
+    def test_manual_close_newest_generation_closes_children_of_old(self):
+        tree = self.lineage_tree()
+        self.bridge.archive(tree["new"], {"archived": True})
+        for name in ("new", "old_child", "new_child"):
+            self.assertTrue(self.flag(tree[name])["archived"], name)
+
+    def test_force_close_newest_generation_closes_children_of_old(self):
+        tree = self.lineage_tree()
+        self.bridge.archive(tree["new"], {"archived": True, "force": True})
+        for name in ("new", "old_child", "new_child"):
+            self.assertTrue(self.flag(tree[name])["archived"], name)
+
     def test_automatic_bulk_does_not_close_parent_while_child_has_queued_work(self):
         root, child = (str(uuid.uuid4()) for _ in range(2))
         root_id, child_id = self.bridge.default_account + ":" + root, self.bridge.default_account + ":" + child

@@ -682,6 +682,10 @@ class SessionLinks:
         key = session_ref(key)
         with self.lock, self.connect() as db:
             root = self._newest_in(db, key)
+            if root != key:
+                # A superseded generation no longer owns the node: closing it must
+                # not cascade into its continuation or any descendant.
+                return []
             pairs, seen = [], set()
 
             def walk(node):

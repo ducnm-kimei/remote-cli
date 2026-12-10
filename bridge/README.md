@@ -97,7 +97,9 @@ closure (`completed`, inactivity, superseded, `bulk`, `handoff`) still waits for
 open descendants, including queued work, prompts, background jobs and
 grandchildren; continuation generations inherit that protection. A user close
 (manual archive or `force`) instead closes the recorded tree from leaves to
-root through the existing `force` path. A failed child keeps its ancestors open
+root through the existing `force` path; a superseded older generation closes
+only itself, while closing the newest generation also closes children opened by
+older ones. A failed child keeps its ancestors open
 while other children still close, and the response contains an `errors` list.
 User-closed native ids are marked by an empty mode-0600 file under
 `<state>/closed/` (directory 0700); restoring the session removes the marker so
