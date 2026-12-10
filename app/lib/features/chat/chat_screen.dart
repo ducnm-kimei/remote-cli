@@ -19,10 +19,15 @@ import '../../core/agents/cli_login.dart';
 import '../../core/bridge/bridge_session_client.dart'
     show BridgeSessionClient, maxClaudeImageBytes, terminalBusyMessage;
 import '../../core/bridge/models.dart'
-    show TerminalQueueItem, TerminalQueueItemState, TerminalQueueMode;
+    show
+        RcBridgeException,
+        TerminalQueueItem,
+        TerminalQueueItemState,
+        TerminalQueueMode;
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
+import '../../core/opencode/opencode_client.dart' show ContextCompactionOutcome;
 import '../../core/storage/chat_image_store.dart';
 import '../../core/opencode/semver.dart';
 import '../../ui/theme/ios_theme.dart';
@@ -210,19 +215,29 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   Future<void> _compactNow() async {
     try {
-      await _controller.compact();
+      final outcome = await _controller.compact();
+      if (outcome == ContextCompactionOutcome.queued) {
+        _showComposerMessage('Đã xếp lệnh nén, terminal sẽ chạy khi rảnh.');
+      }
     } catch (error) {
-      if (!mounted) return;
-      final detail = error is StateError ? error.message : '$error';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Không nén được context: $detail '
-            'Hãy dùng “Đóng phiên” nếu CLI từ chối vì context đã quá đầy.',
-          ),
-        ),
-      );
+      _showCompactError(error);
     }
+  }
+
+  void _showCompactError(Object error) {
+    // Bridge errors are already user-facing Vietnamese; the handoff suggestion
+    // only fits native CLI context-limit failures.
+    final detail = error is RcBridgeException
+        ? error.message
+        : error is StateError
+        ? error.message
+        : '$error';
+    _showComposerMessage(
+      error is RcBridgeException
+          ? detail
+          : 'Không nén được context: $detail '
+                'Hãy dùng “Đóng phiên” nếu CLI từ chối vì context đã quá đầy.',
+    );
   }
 
   void _showComposerMessage(String message) {
@@ -250,19 +265,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           );
           return;
         }
+        final ContextCompactionOutcome outcome;
         try {
-          await _controller.compact();
+          outcome = await _controller.compact();
         } catch (error) {
-          final detail = error is StateError ? error.message : '$error';
-          _showComposerMessage(
-            'Không nén được context: $detail '
-            'Hãy dùng “Đóng phiên” nếu CLI từ chối vì context đã quá đầy.',
-          );
+          _showCompactError(error);
           return;
         }
         if (!mounted) return;
         _clearComposer();
-        _showComposerMessage('Đã nén context phiên hiện tại.');
+        _showComposerMessage(
+          outcome == ContextCompactionOutcome.queued
+              ? 'Đã xếp lệnh nén, terminal sẽ chạy khi rảnh.'
+              : 'Đã nén context phiên hiện tại.',
+        );
         return;
       case ChatCommand.clear:
         await _startFreshSession(capabilities);

@@ -783,7 +783,7 @@ mixin _GuardedRequests on OpencodeClient {
   String? get contextCompactionUnavailableReason =>
       delegate.contextCompactionUnavailableReason;
   @override
-  Future<void> compactSession(
+  Future<ContextCompactionOutcome> compactSession(
     String sessionId, {
     required String directory,
     ChatModel? model,

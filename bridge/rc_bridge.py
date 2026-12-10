@@ -5133,9 +5133,10 @@ class TerminalQueue:
         "<local-command-caveat>", "<command-name>", "<command-message>", "<command-args>",
         "<local-command-stdout>", "<local-command-stderr>", "<system-reminder>", "[Request interrupted")
 
-    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0):
+    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0, compact_confirm_seconds=60.0):
         self.bridge, self.directory = bridge, Path(directory)
         self.tick, self.confirm_seconds = tick, confirm_seconds
+        self.compact_confirm_seconds = compact_confirm_seconds
         self.wake = threading.Event()
         self.delivery = threading.Lock()
         with bridge.lock, bridge.db:
@@ -5148,8 +5149,8 @@ class TerminalQueue:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN mode TEXT NOT NULL DEFAULT 'idle'")
             if "interrupted" not in columns:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0")
-            bridge.db.execute("UPDATE terminal_queue SET state='unknown', error='inject_not_delivered'"
-                              " WHERE state='sending'")
+            bridge.db.execute("UPDATE terminal_queue SET state='unknown', error=CASE WHEN text='/compact'"
+                              " THEN 'compact_unconfirmed' ELSE 'inject_not_delivered' END WHERE state='sending'")
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
@@ -5283,6 +5284,26 @@ class TerminalQueue:
         with self.bridge.lock:
             return [row for row in self.rows(sid) if row["id"] == pid][0]
 
+    def queue_compact(self, session):
+        """Queue `/compact` once for a session that is running under rcc.
+
+        Compaction must never interrupt a running turn, so it always uses idle
+        mode. A row that is queued, being typed, or typed but unconfirmed is
+        proof enough: never type `/compact` a second time.
+        """
+        sid = session["id"]
+        with self.bridge.lock:
+            self.bridge.check_open()
+            existing = self.bridge.db.execute(
+                "SELECT 1 FROM terminal_queue WHERE session=? AND text='/compact'"
+                " AND state IN ('queued','sending','unknown') LIMIT 1", (sid,)).fetchone()
+            if not existing:
+                self.bridge.db.execute(
+                    "INSERT INTO terminal_queue (id,session,text,state,created,mode)"
+                    " VALUES (?,?,?,'queued',?, 'idle')", ("compact:" + str(uuid.uuid4()), sid, "/compact", now()))
+        self.wake.set()
+        return {"accepted": True, "queued": True}
+
     def interrupt_queued(self, session, terminal=None):
         """Press Escape once for the oldest `now` message, only when that is safe."""
         terminal = terminal or self.find(session)
@@ -5339,10 +5360,30 @@ class TerminalQueue:
         native = files.find(session.get("nativeId", session["id"].split(":")[-1]))
         return Path(native[1]) if native else None
 
-    def delivered(self, path, offset, text):
+    @staticmethod
+    def compact_acknowledged(row):
+        """A slash command row or compact boundary proves `/compact` reached Claude."""
+        if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+            return True
+        if row.get("type") != "user" or row.get("isSidechain"):
+            return False
+        try:
+            content = row["message"]["content"]
+        except (KeyError, TypeError):
+            return False
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = " ".join(part.get("text", "") for part in content if isinstance(part, dict))
+        else:
+            return False
+        return "<command-name>/compact</command-name>" in text
+
+    def delivered(self, path, offset, text, compact=False):
         """A new user row with this text proves that Claude took the message."""
         wanted = " ".join(text.split())[:200]
-        end = time.monotonic() + self.confirm_seconds
+        timeout = self.compact_confirm_seconds if compact else self.confirm_seconds
+        end = time.monotonic() + timeout
         while not self.bridge.closed.is_set():
             try:
                 with path.open("rb") as stream:
@@ -5351,6 +5392,8 @@ class TerminalQueue:
                 for raw in data.splitlines():
                     try:
                         row = json.loads(raw)
+                        if compact and self.compact_acknowledged(row):
+                            return True
                         if row.get("type") != "user" or row.get("isSidechain"):
                             continue
                         content = row["message"]["content"]
@@ -5446,8 +5489,12 @@ class TerminalQueue:
                     self.mark(seq, "unknown", "inject_not_delivered")
                     continue
                 if reply.get("ok"):
-                    if self.delivered(path, offset, text):
+                    if self.delivered(path, offset, text, compact=text == "/compact"):
                         self.mark(seq, "delivered")
+                    elif text == "/compact":
+                        # The command was typed exactly once. A slow native
+                        # compaction is unknown, not a delivery failure.
+                        self.mark(seq, "unknown", "compact_unconfirmed")
                     else:
                         self.mark(seq, "unknown", "inject_not_delivered")
                 elif reply.get("typed") is False and reply.get("error") in ("terminal_busy", "terminal_draft"):
@@ -10484,10 +10531,21 @@ class Bridge:
             backend = self.session(sid)["backend"]
         if backend == "antigravity":
             raise ApiError(501, "compaction_unsupported", self.agy.capabilities["compactReason"])
-        if backend == "claude" and not self.claude_compaction_profile().get("compact"):
-            raise ApiError(501, "compaction_unsupported", "Claude Code chưa xác nhận /compact trong chế độ stream-json.")
         if backend not in ("claude", "codex"):
             raise ApiError(501, "compaction_unsupported", "CLI chưa hỗ trợ nén context qua bridge.")
+        if backend == "claude":
+            with self.lock:
+                session = self.session(sid)
+            terminal = self.terminal_queue.find(session)
+            if terminal:
+                return self.terminal_queue.queue_compact(session)
+            if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+                raise ApiError(409, "terminal_control_unavailable",
+                               "Phiên đang chạy trên terminal nhưng chưa gắn điều khiển rcc. "
+                               "Hãy gắn điều khiển hoặc mở lại phiên bằng `rcc claude` rồi thử nén context.")
+            if not self.claude_compaction_profile().get("compact"):
+                raise ApiError(501, "compaction_unsupported",
+                               "Claude Code chưa xác nhận /compact trong chế độ stream-json.")
         self.inspect_session(sid, force=True)
         with self.lock:
             session = self.session(sid)

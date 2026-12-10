@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 import uuid
+from unittest import mock
 
 from test_bridge import ROOT, rc
 from test_rcc import FAKE_CLI, RCC
@@ -279,6 +280,64 @@ class QueueTest(unittest.TestCase):
         meta.with_suffix(".sock").write_text("")
         self.assertEqual(self.queue.terminals(), [])
         self.assertEqual(list(self.queue.directory.iterdir()), [])
+
+    def compact(self):
+        with mock.patch.object(self.bridge, "claude_compaction_profile",
+                               return_value={"compact": True}), \
+                mock.patch.object(self.bridge, "inspect_session"):
+            return self.bridge.compact(self.sid)
+
+    def test_compact_on_idle_terminal_types_the_slash_command_once(self):
+        terminal = self.terminal()
+        with self.queue.delivery:
+            self.assertEqual(self.compact(), {"accepted": True, "queued": True})
+            self.assertEqual(self.compact(), {"accepted": True, "queued": True})
+        self.settle()
+        self.assertEqual(terminal.sent, ["/compact"])
+        self.assertEqual(self.item()["state"], "delivered")
+
+    def test_compact_waits_while_terminal_is_busy_then_types_once(self):
+        terminal = self.terminal()
+        terminal.state = "busy"
+        self.compact()
+        self.settle()
+        self.assertEqual((self.item()["state"], terminal.sent), ("queued", []))
+        terminal.state = "idle"
+        self.settle()
+        self.assertEqual(terminal.sent, ["/compact"])
+        self.assertEqual(self.item()["state"], "delivered")
+
+    def test_slow_compact_ack_is_not_reported_as_not_delivered(self):
+        terminal = self.terminal()
+        terminal.record = False
+        self.queue.compact_confirm_seconds, self.queue.confirm_seconds = 5.0, 0.2
+        self.compact()
+        sender = threading.Thread(target=self.settle)
+        sender.start()
+        deadline = time.monotonic() + 5
+        while self.item()["state"] != "sending" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.4)  # Past the normal confirm window, still within the compact one.
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "system", "subtype": "compact_boundary",
+                                     "session_id": self.native}) + "\n")
+        sender.join(timeout=5)
+        self.assertFalse(sender.is_alive())
+        item = self.item()
+        self.assertEqual((item["state"], item["error"]), ("delivered", None))
+
+    def test_compact_without_rcc_explains_how_to_attach_control(self):
+        session = {"id": self.sid, "backend": "claude", "status": "idle", "state": "idle",
+                   "nativeId": self.native, "liveOnTerminal": True, "liveKind": "interactive"}
+        with mock.patch.object(self.bridge, "inspect_session"), \
+                mock.patch.object(self.bridge, "session", return_value=session), \
+                mock.patch.object(self.bridge.terminal_queue, "find", return_value=None), \
+                mock.patch.object(self.bridge, "_prompt", side_effect=AssertionError("must not spawn")):
+            with self.assertRaises(rc.ApiError) as raised:
+                self.bridge.compact(self.sid)
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(raised.exception.code, "terminal_control_unavailable")
+        self.assertIn("rcc claude", raised.exception.message)
 
     def test_http_add_list_cancel(self):
         terminal = self.terminal()

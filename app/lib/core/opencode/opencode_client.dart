@@ -65,6 +65,8 @@ class OpencodeHealth {
   }
 }
 
+enum ContextCompactionOutcome { completed, queued }
+
 class OpencodeClient {
   const OpencodeClient({
     required this.baseUrl,
@@ -608,7 +610,7 @@ class OpencodeClient {
     );
   });
 
-  Future<void> compactSession(
+  Future<ContextCompactionOutcome> compactSession(
     String sessionId, {
     required String directory,
     ChatModel? model,
@@ -622,7 +624,7 @@ class OpencodeClient {
           '/session/${Uri.encodeComponent(sessionId)}/compact',
           body: {'id': newMessageId(), 'delivery': 'queue'},
         );
-        return;
+        return false;
       }
       final selected =
           model ?? (await chatOptions(directory: directory)).defaultModel;
@@ -643,14 +645,15 @@ class OpencodeClient {
       if (result != true) {
         throw StateError('CLI chưa xác nhận yêu cầu nén context.');
       }
+      return false;
     },
   );
 
-  Future<void> runContextCompaction(
+  Future<ContextCompactionOutcome> runContextCompaction(
     String sessionId, {
     required String directory,
-    required Future<void> Function() compact,
-  }) {
+    required Future<bool> Function() compact,
+  }) async {
     if (!supportsContextCompaction) {
       throw UnsupportedError(
         contextCompactionUnavailableReason ?? 'CLI chưa hỗ trợ nén context.',
@@ -662,7 +665,8 @@ class OpencodeClient {
         actions.unconfirmed.containsKey(sessionId)) {
       throw StateError('Phiên đang bận; hãy chờ trước khi nén context.');
     }
-    return sendTurn(sessionId, null, () async {
+    var queued = false;
+    await sendTurn(sessionId, null, () async {
       final statuses = await sessionStatus(directory: directory);
       final permissions = await pendingPermissions(directory: directory);
       final questions = await pendingQuestions(directory: directory);
@@ -673,8 +677,11 @@ class OpencodeClient {
           'Phiên đang chạy hoặc chờ phản hồi; chưa thể nén context.',
         );
       }
-      await compact();
+      queued = await compact();
     });
+    return queued
+        ? ContextCompactionOutcome.queued
+        : ContextCompactionOutcome.completed;
   }
 
   Future<void> abort(String sessionId, {required String directory}) =>

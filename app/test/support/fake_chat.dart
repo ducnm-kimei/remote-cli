@@ -118,14 +118,17 @@ class FakeChatClient extends FakeLaneClient {
   int aborts = 0;
   int compactions = 0;
   Completer<void>? compactionGate;
+  ContextCompactionOutcome compactionOutcome =
+      ContextCompactionOutcome.completed;
   @override
-  Future<void> compactSession(
+  Future<ContextCompactionOutcome> compactSession(
     String sessionId, {
     required String directory,
     ChatModel? model,
   }) async {
     compactions++;
     if (compactionGate != null) await compactionGate!.future;
+    return compactionOutcome;
   }
 
   bool failPrompt = false;

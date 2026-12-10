@@ -1311,7 +1311,7 @@ class ChatController extends Notifier<ChatState> {
   Future<void> discardFailed(String id) =>
       ref.read(outboxControllerProvider(key.serverId).notifier).discard(id);
 
-  Future<void> compact() async {
+  Future<ContextCompactionOutcome> compact() async {
     final client = _requireClient();
     final handoff = ref.read(
       handoffControllerProvider(key.serverId),
@@ -1330,9 +1330,10 @@ class ChatController extends Notifier<ChatState> {
     final model =
         preferences.model ?? state.lastModel ?? state.options.defaultModel;
     final generation = _generation;
+    var outcome = ContextCompactionOutcome.completed;
     state = state.copyWith(compacting: true);
     try {
-      await client.compactSession(
+      outcome = await client.compactSession(
         key.sessionId,
         directory: _directory,
         model: model,
@@ -1350,11 +1351,12 @@ class ChatController extends Notifier<ChatState> {
         }
       }
     }
-    if (_current(generation)) {
+    if (outcome == ContextCompactionOutcome.completed && _current(generation)) {
       await ref
           .read(handoffControllerProvider(key.serverId).notifier)
           .compacted(key.sessionId, selectedModel: model);
     }
+    return outcome;
   }
 
   Future<void> stop() async {

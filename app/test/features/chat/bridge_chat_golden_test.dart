@@ -76,12 +76,13 @@ class _FixtureClient extends BridgeSessionClient {
   final bool busy;
   int compactions = 0;
   @override
-  Future<void> compactSession(
+  Future<ContextCompactionOutcome> compactSession(
     String sessionId, {
     required String directory,
     ChatModel? model,
   }) async {
     compactions++;
+    return ContextCompactionOutcome.completed;
   }
 
   @override

@@ -135,6 +135,25 @@ void main() {
       expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
     });
 
+    testWidgets('/compact reports a queued terminal compaction', (tester) async {
+      final client = FakeChatClient()
+        ..compactionOutcome = ContextCompactionOutcome.queued;
+      final container = _container(
+        client,
+        FakeLanesController('server', _laneState()),
+      );
+      addTearDown(container.dispose);
+      await _show(tester, container);
+
+      await _sendText(tester, '/compact');
+
+      expect(client.compactions, 1);
+      expect(
+        find.text('Đã xếp lệnh nén, terminal sẽ chạy khi rảnh.'),
+        findsOneWidget,
+      );
+    });
+
     testWidgets('/compactx is sent as a normal message', (tester) async {
       final client = FakeChatClient();
       final container = _container(
