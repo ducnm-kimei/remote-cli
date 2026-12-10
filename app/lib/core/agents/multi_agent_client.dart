@@ -682,7 +682,7 @@ class MultiAgentClient extends OpencodeClient {
   });
 
   @override
-  Future<void> compactSession(
+  Future<ContextCompactionOutcome> compactSession(
     String sessionId, {
     required String directory,
     ChatModel? model,

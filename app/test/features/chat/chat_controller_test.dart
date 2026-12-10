@@ -8,6 +8,7 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
 import 'package:remote_cli/features/handoff/handoff_controller.dart';
+import 'package:remote_cli/features/handoff/handoff_policy.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/progress/progress_state.dart';
@@ -24,9 +25,19 @@ class _FakeHandoffController extends HandoffController {
   Completer<void>? beforeSendGate;
   Object? beforeSendError;
   bool moved = false;
+  int compactedCalls = 0;
 
   @override
   Map<String, LaneHandoffState> build() => {};
+
+  @override
+  Future<HandoffDecision> compacted(
+    String id, {
+    ChatModel? selectedModel,
+  }) async {
+    compactedCalls++;
+    return const HandoffDecision();
+  }
 
   @override
   Future<bool> beforeSend(
@@ -118,6 +129,15 @@ void main() {
     expect(state().requests, hasLength(1));
     await expectLater(controller().compact(), throwsStateError);
     expect(client.compactions, 0);
+  });
+
+  test('queued compaction is not treated as finished', () async {
+    await start();
+    client.compactionOutcome = ContextCompactionOutcome.queued;
+    final outcome = await controller().compact();
+    expect(outcome, ContextCompactionOutcome.queued);
+    expect(client.compactions, 1);
+    expect(handoff.compactedCalls, 0);
   });
 
   test('compaction stays in the current session when idle despite recovery or terminal state', () async {

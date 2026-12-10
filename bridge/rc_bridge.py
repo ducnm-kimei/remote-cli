@@ -3004,15 +3004,25 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 10
+    METADATA_VERSION = 12
 
-    def __init__(self, projects, db=None):
+    def __init__(self, projects, db=None, attach_policy=None):
         self.projects = Path(projects)
         self.cache = {}
         self.paths = {}
         self.db = db
+        self.attach_policy = attach_policy or DEFAULT_ATTACH_POLICY
         self.more, self.boundary = False, None
         self.index = None
+
+    def lane_title(self, directory):
+        # A workflow lane (leader/task worktree) is named after its directory so
+        # the first prompt inside it never renames the session.
+        if not directory:
+            return ""
+        if self.attach_policy.is_leader(directory) or self.attach_policy.is_task(directory):
+            return AttachPolicy._name(directory)
+        return ""
 
     def entries(self, directory=None, on_error=None):
         if self.index is not None:
@@ -3059,13 +3069,14 @@ class ClaudeFiles:
         return sorted(found, key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                       reverse=True)
 
-    def metadata(self, path, info, check_recovery=False, bounded=False):
+    def metadata(self, path, info, check_recovery=False, bounded=False, force_first_user=False):
         key = str(path)
         signature = (info.st_mtime_ns, info.st_size)
         cached = self.cache.get(key)
         previous = dict(cached[1]) if cached else {}
         # A bounded read that has not found a title is incomplete for full reads.
-        if cached and cached[0] == signature and (bounded or not cached[1].get("titlePending")):
+        if (cached and cached[0] == signature and (bounded or not cached[1].get("titlePending"))
+                and (not force_first_user or cached[1].get("firstUserScanned"))):
             return dict(cached[1])
         if self.db:
             old = self.db.execute("SELECT value FROM claude_metadata WHERE path=?", (key,)).fetchone()
@@ -3077,11 +3088,19 @@ class ClaudeFiles:
                 value = json.loads(row[0])
                 if (value.get("metadataVersion") == self.METADATA_VERSION and
                         (bounded or not value.get("titlePending")) and
-                        "origin" in value and "state" in value):
+                        "origin" in value and "state" in value and
+                        (not force_first_user or value.get("firstUserScanned"))):
                     self.cache[key] = (signature, value)
                     return dict(value)
-        directory, title, created, model = "", "", None, None
+        directory, created, model = "", None, None
         entrypoint, turn, last_user_at, last_limit = None, ClaudeTurnMetadata(), 0, None
+        # Names cached from an earlier read win over the bounded head window:
+        # a title line must survive once it drifts outside the 32 KiB budget.
+        previous_custom = previous.get("titleCustom", "")
+        previous_agent = previous.get("titleAgent", "")
+        previous_ai = previous.get("titleAi", "")
+        custom_title, agent_name, ai_title = previous_custom, previous_agent, previous_ai
+        first_user = previous.get("scannedTitle", "") if info.st_size > 16384 else ""
         interactive = previous.get("interactiveSession", False)
         pending_todos = previous.get("unfinishedTodos", False)
         response = ClaudeResponseMetadata()
@@ -3119,11 +3138,22 @@ class ClaudeFiles:
                                 todo.get("status") not in ("completed", "cancelled") for todo in todos)
                             if unfinished or index == 1 or info.st_size <= 32768:
                                 pending_todos = unfinished
-                    if row.get("type") == "custom-title":
-                        title = row.get("customTitle") or title
-                    elif index == 0 and row.get("type") == "user" and not title and not row.get("isMeta"):
-                        title = next((p.get("text", "").strip()[:120] for p in content_of(row)
-                                      if p.get("type") == "text" and real_user_title(p.get("text"))), "")
+                    kind = row.get("type")
+                    if kind == "custom-title":
+                        name = row.get("customTitle")
+                        if name and (index == 1 or not previous_custom):
+                            custom_title = name
+                    elif kind == "agent-name":
+                        name = row.get("agentName")
+                        if name and (index == 1 or not previous_agent):
+                            agent_name = name
+                    elif kind == "ai-title":
+                        name = row.get("aiTitle")
+                        if name and (index == 1 or not previous_ai):
+                            ai_title = name
+                    elif index == 0 and kind == "user" and not first_user and not row.get("isMeta"):
+                        first_user = next((p.get("text", "").strip()[:120] for p in content_of(row)
+                                           if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
                     response.consume(row)
                     # Reuse the already loaded head/tail. Historical text-only
@@ -3145,14 +3175,15 @@ class ClaudeFiles:
             response.candidate = None
             turn.state = "idle"  # An incomplete final record may still be streaming.
             turn.ended = False
-        scanned = ""
-        if not title and info.st_size > len(head):
-            # Transcripts are append-only, so a title found once stays valid.
-            title = scanned = previous.get("scannedTitle", "")
-        if not bounded and not title and info.st_size > len(head):
-            # A long slash-command preamble can push the first real request out
-            # of the head window. Stream only until that request, once per cache
-            # version; ordinary lists retain their 32 KiB head/tail budget.
+        # A bounded head/tail read can miss the first real request behind a long
+        # slash-command preamble. Only pay for the full scan when needed: no name
+        # was found, or a stored legacy title asks us to verify the first user.
+        scanned_first = bool(first_user) or info.st_size <= len(head)
+        if (not bounded and not first_user and info.st_size > len(head)
+                and (force_first_user or not (custom_title or self.lane_title(directory) or agent_name or ai_title))):
+            # Stream only until that request, once per cache version; ordinary
+            # lists retain their 32 KiB head/tail budget.
+            scanned_first = True
             for row in json_rows(path):
                 if not row.get("isSidechain") and not row.get("parent_tool_use_id"):
                     directory = directory or row.get("cwd", "")
@@ -3161,11 +3192,25 @@ class ClaudeFiles:
                 if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain") or
                         row.get("parent_tool_use_id")):
                     continue
-                title = next((part.get("text", "").strip()[:120] for part in content_of(row)
-                              if part.get("type") == "text" and real_user_title(part.get("text"))), "")
-                if title:
-                    scanned = title
+                first_user = next((part.get("text", "").strip()[:120] for part in content_of(row)
+                                   if part.get("type") == "text" and real_user_title(part.get("text"))), "")
+                if first_user:
                     break
+        lane = self.lane_title(directory)
+        # Priority: user-set custom title, workflow lane directory, agent name,
+        # AI title, then the first real user message.
+        if custom_title:
+            title, title_native = custom_title, True
+        elif lane:
+            title, title_native = lane, True
+        elif agent_name:
+            title, title_native = agent_name, True
+        elif ai_title:
+            title, title_native = ai_title, True
+        elif first_user:
+            title, title_native = first_user, False
+        else:
+            title, title_native = "", False
         session = {"id": path.stem, "backend": "claude", "title": title or "Claude Code · " + (Path(directory).name or "/"),
                    "directory": directory, "createdAt": created or timestamp(info.st_mtime),
                    "updatedAt": timestamp(info.st_mtime), "status": "idle",
@@ -3175,9 +3220,18 @@ class ClaudeFiles:
                      "autoArchiveEligible": entrypoint == "sdk-cli" and not interactive,
                      "metadataVersion": self.METADATA_VERSION}
         session["createdAtTrusted"] = bool(timestamp_seconds(created))
-        if scanned:
-            session["scannedTitle"] = scanned
-        elif bounded and not title and info.st_size > len(head):
+        session["titleNative"] = title_native
+        if custom_title:
+            session["titleCustom"] = custom_title
+        if agent_name:
+            session["titleAgent"] = agent_name
+        if ai_title:
+            session["titleAi"] = ai_title
+        if first_user:
+            session["scannedTitle"] = first_user
+        if scanned_first and not bounded:
+            session["firstUserScanned"] = True
+        if bounded and not title and info.st_size > len(head):
             session["titlePending"] = True
         if previous.get("createdAtTrusted") and timestamp_seconds(previous.get("createdAt")):
             session.update(createdAt=previous["createdAt"], createdAtTrusted=True)
@@ -5087,9 +5141,10 @@ class TerminalQueue:
         "<local-command-caveat>", "<command-name>", "<command-message>", "<command-args>",
         "<local-command-stdout>", "<local-command-stderr>", "<system-reminder>", "[Request interrupted")
 
-    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0):
+    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0, compact_confirm_seconds=60.0):
         self.bridge, self.directory = bridge, Path(directory)
         self.tick, self.confirm_seconds = tick, confirm_seconds
+        self.compact_confirm_seconds = compact_confirm_seconds
         self.wake = threading.Event()
         self.delivery = threading.Lock()
         with bridge.lock, bridge.db:
@@ -5102,8 +5157,8 @@ class TerminalQueue:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN mode TEXT NOT NULL DEFAULT 'idle'")
             if "interrupted" not in columns:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0")
-            bridge.db.execute("UPDATE terminal_queue SET state='unknown', error='inject_not_delivered'"
-                              " WHERE state='sending'")
+            bridge.db.execute("UPDATE terminal_queue SET state='unknown', error=CASE WHEN text='/compact'"
+                              " THEN 'compact_unconfirmed' ELSE 'inject_not_delivered' END WHERE state='sending'")
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
@@ -5237,6 +5292,36 @@ class TerminalQueue:
         with self.bridge.lock:
             return [row for row in self.rows(sid) if row["id"] == pid][0]
 
+    def queue_compact(self, session):
+        """Queue `/compact` once for a session that is running under rcc.
+
+        Compaction must never interrupt a running turn, so it always uses idle
+        mode. A row that is queued or being typed is proof enough: never schedule
+        a duplicate while the first one is still in flight. An unconfirmed row
+        only blocks until the user asks again, which replaces it.
+        """
+        sid = session["id"]
+        with self.bridge.lock:
+            self.bridge.check_open()
+            existing = {row[0] for row in self.bridge.db.execute(
+                "SELECT state FROM terminal_queue WHERE session=? AND text='/compact'"
+                " AND state IN ('queued','sending','unknown')", (sid,))}
+            if existing & {"queued", "sending"}:
+                return {"accepted": True, "queued": True}
+            # A previous /compact was typed but never confirmed. Pressing the
+            # button again is a new request: replace that stale row, but never
+            # retry it on our own.
+            with self.bridge.db:
+                if "unknown" in existing:
+                    self.bridge.db.execute(
+                        "DELETE FROM terminal_queue WHERE session=? AND text='/compact' AND state='unknown'",
+                        (sid,))
+                self.bridge.db.execute(
+                    "INSERT INTO terminal_queue (id,session,text,state,created,mode)"
+                    " VALUES (?,?,?,'queued',?, 'idle')", ("compact:" + str(uuid.uuid4()), sid, "/compact", now()))
+        self.wake.set()
+        return {"accepted": True, "queued": True}
+
     def interrupt_queued(self, session, terminal=None):
         """Press Escape once for the oldest `now` message, only when that is safe."""
         terminal = terminal or self.find(session)
@@ -5293,10 +5378,30 @@ class TerminalQueue:
         native = files.find(session.get("nativeId", session["id"].split(":")[-1]))
         return Path(native[1]) if native else None
 
-    def delivered(self, path, offset, text):
+    @staticmethod
+    def compact_acknowledged(row):
+        """A slash command row or compact boundary proves `/compact` reached Claude."""
+        if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+            return True
+        if row.get("type") != "user" or row.get("isSidechain"):
+            return False
+        try:
+            content = row["message"]["content"]
+        except (KeyError, TypeError):
+            return False
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = " ".join(part.get("text", "") for part in content if isinstance(part, dict))
+        else:
+            return False
+        return "<command-name>/compact</command-name>" in text
+
+    def delivered(self, path, offset, text, compact=False):
         """A new user row with this text proves that Claude took the message."""
         wanted = " ".join(text.split())[:200]
-        end = time.monotonic() + self.confirm_seconds
+        timeout = self.compact_confirm_seconds if compact else self.confirm_seconds
+        end = time.monotonic() + timeout
         while not self.bridge.closed.is_set():
             try:
                 with path.open("rb") as stream:
@@ -5305,6 +5410,8 @@ class TerminalQueue:
                 for raw in data.splitlines():
                     try:
                         row = json.loads(raw)
+                        if compact and self.compact_acknowledged(row):
+                            return True
                         if row.get("type") != "user" or row.get("isSidechain"):
                             continue
                         content = row["message"]["content"]
@@ -5400,8 +5507,12 @@ class TerminalQueue:
                     self.mark(seq, "unknown", "inject_not_delivered")
                     continue
                 if reply.get("ok"):
-                    if self.delivered(path, offset, text):
+                    if self.delivered(path, offset, text, compact=text == "/compact"):
                         self.mark(seq, "delivered")
+                    elif text == "/compact":
+                        # The command was typed exactly once. A slow native
+                        # compaction is unknown, not a delivery failure.
+                        self.mark(seq, "unknown", "compact_unconfirmed")
                     else:
                         self.mark(seq, "unknown", "inject_not_delivered")
                 elif reply.get("typed") is False and reply.get("error") in ("terminal_busy", "terminal_draft"):
@@ -6759,7 +6870,8 @@ class Bridge:
             self.accounts = discover_claude_accounts(self.home, alias_output=alias_output,
                 registry=self.account_registry.value, include_hidden=True)
         self.file_accounts = {aid: ClaudeFiles(projects if projects is not None else
-                                              Path(account["configDir"]) / "projects", self.db)
+                                              Path(account["configDir"]) / "projects", self.db,
+                                              self.attach_policy)
                               for aid, account in self.accounts.items()}
         self.claude_signals = {aid: ClaudeSignals(account["configDir"]) for aid, account in self.accounts.items()}
         self.signals_lock = threading.Lock()
@@ -7386,7 +7498,7 @@ class Bridge:
                 self.account_registry.save(value)
             aid = row["id"]
             self.accounts[aid] = dict(row, hidden=False, isDefault=False)
-            self.file_accounts[aid] = ClaudeFiles(config / "projects", self.db)
+            self.file_accounts[aid] = ClaudeFiles(config / "projects", self.db, self.attach_policy)
             self.claude_signals[aid] = ClaudeSignals(config)
             self.accounts_changed()
             return dict(self.account_metadata(self.accounts[aid]), loggedIn=False)
@@ -9216,6 +9328,34 @@ class Bridge:
                  "sandboxes": sorted(path for path in paths if path != root)}
                 for root, paths in sorted(roots.items())]
 
+    def stored_title_auto(self, stored, native):
+        """Whether a stored title was generated rather than chosen by the user."""
+        if stored.get("titleAuto"):
+            return True
+        title = stored.get("title") or ""
+        if not isinstance(title, str):
+            return False
+        directory = native.get("directory") or ""
+        fallback = "Claude Code · " + (Path(directory).name or "/")
+        if title.strip() == fallback.strip():
+            return True
+        first = native.get("scannedTitle")
+        if not first and native.get("titleNative"):
+            # Older rows stored the first prompt without a titleAuto marker.
+            # Read just far enough to confirm, then cache the scan by signature.
+            aid = native.get("account", self.default_account)
+            files = self.file_accounts.get(aid)
+            native_id = native.get("nativeId", native.get("id", "").split(":")[-1])
+            path = files.paths.get(native_id) if files else None
+            if path:
+                try:
+                    full = files.metadata(path, path.stat(), force_first_user=True)
+                    first = full.get("scannedTitle", "")
+                    native["scannedTitle"] = first
+                except (OSError, ValueError):
+                    first = ""
+        return bool(first) and title.strip()[:120] == first.strip()[:120]
+
     def resolve_title(self, session):
         if not session.pop("titlePending", False):
             return
@@ -9393,9 +9533,13 @@ class Bridge:
                     if stored["updatedAt"] < sessions[sid]["updatedAt"] or "state" not in stored:
                         stored["state"] = sessions[sid].get("state", "idle")
                     stored["updatedAt"] = max(stored["updatedAt"], sessions[sid]["updatedAt"])
-                    if stored["title"] in ("Claude Code", "Antigravity") or not real_user_title(stored["title"]):
-                        stored["title"] = sessions[sid]["title"]
-                        stored["titlePending"] = sessions[sid].get("titlePending", False)
+                    native_title = sessions[sid]
+                    if (stored["title"] in ("Claude Code", "Antigravity") or not real_user_title(stored["title"])
+                            or (native_title.get("titleNative") and self.stored_title_auto(stored, native_title))):
+                        stored["title"] = native_title["title"]
+                        stored["titlePending"] = native_title.get("titlePending", False)
+                        stored["titleNative"] = native_title.get("titleNative", False)
+                        stored.pop("titleAuto", None)
                     stored["status"] = sessions[sid]["status"]
                 if stored["backend"] == "claude" and sid not in self.runtimes:
                     # A recent bridge transcript is not evidence of a live CLI.
@@ -9519,8 +9663,10 @@ class Bridge:
                 session["lastUserAt"] = last_user_at
                 merge_response(session, value)
                 session["updatedAt"] = latest_timestamp(session["updatedAt"], value["updatedAt"])
-                if not real_user_title(session["title"]):
+                if not real_user_title(session["title"]) or (value.get("titleNative") and self.stored_title_auto(session, value)):
                     session["title"] = value["title"]
+                    session["titleNative"] = value.get("titleNative", False)
+                    session.pop("titleAuto", None)
                 session["status"] = native[0]["status"]
                 if value["nativeId"] in self.terminal_ids:
                     session["status"] = "active"
@@ -10431,10 +10577,21 @@ class Bridge:
             backend = self.session(sid)["backend"]
         if backend == "antigravity":
             raise ApiError(501, "compaction_unsupported", self.agy.capabilities["compactReason"])
-        if backend == "claude" and not self.claude_compaction_profile().get("compact"):
-            raise ApiError(501, "compaction_unsupported", "Claude Code chưa xác nhận /compact trong chế độ stream-json.")
         if backend not in ("claude", "codex"):
             raise ApiError(501, "compaction_unsupported", "CLI chưa hỗ trợ nén context qua bridge.")
+        if backend == "claude":
+            with self.lock:
+                session = self.session(sid)
+            terminal = self.terminal_queue.find(session)
+            if terminal:
+                return self.terminal_queue.queue_compact(session)
+            if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+                raise ApiError(409, "terminal_control_unavailable",
+                               "Phiên đang chạy trên terminal nhưng chưa gắn điều khiển rcc. "
+                               "Hãy gắn điều khiển hoặc mở lại phiên bằng `rcc claude` rồi thử nén context.")
+            if not self.claude_compaction_profile().get("compact"):
+                raise ApiError(501, "compaction_unsupported",
+                               "Claude Code chưa xác nhận /compact trong chế độ stream-json.")
         self.inspect_session(sid, force=True)
         with self.lock:
             session = self.session(sid)
@@ -10578,6 +10735,9 @@ class Bridge:
         session.update(updatedAt=now(), status="idle", origin="app", state="idle", lastUserAt=time.time(), turnEnded=False)
         if session["title"] in ("Claude Code", "Antigravity"):
             session["title"] = text[:120] or "Ảnh đính kèm"
+            if backend == "claude":
+                # First-message naming is only a fallback; native names above it win.
+                session["titleAuto"] = True
         if requested_model:
             session["model"] = requested_model
         self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))

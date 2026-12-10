@@ -76,12 +76,13 @@ class _FixtureClient extends BridgeSessionClient {
   final bool busy;
   int compactions = 0;
   @override
-  Future<void> compactSession(
+  Future<ContextCompactionOutcome> compactSession(
     String sessionId, {
     required String directory,
     ChatModel? model,
   }) async {
     compactions++;
+    return ContextCompactionOutcome.completed;
   }
 
   @override
@@ -177,23 +178,22 @@ void main() {
       expect(find.byKey(const ValueKey('context-meter')), findsOneWidget);
       expect(client.compactions, 0);
       expect(
-        find.byKey(const ValueKey('context-budget-warning')),
+        find.byKey(const ValueKey('context-warning-badge')),
         findsOneWidget,
       );
-      await tester.tap(find.byKey(const ValueKey('compact-context-warning')));
+      expect(
+        find.byKey(const ValueKey('context-budget-warning')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('context-meter')));
+      await tester.pumpAndSettle();
+      expect(find.text('Context của lane'), findsOneWidget);
+      expect(find.byKey(const ValueKey('compact-context')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('compact-context')));
       await tester.pumpAndSettle();
       expect(client.compactions, 1);
       await tester.tap(find.byKey(const ValueKey('context-meter')));
       await tester.pumpAndSettle();
-      expect(
-        find.descendant(
-          of: find.byType(SnackBar),
-          matching: find.textContaining('ngân sách 150K'),
-        ),
-        findsOneWidget,
-      );
-      expect(find.text('Context của lane'), findsOneWidget);
-      expect(find.byKey(const ValueKey('compact-context')), findsOneWidget);
       await tester.tap(find.text('Chuyển tài khoản/CLI…'));
       await tester.pumpAndSettle();
       expect(find.byType(AccountHandoffChoices), findsOneWidget);

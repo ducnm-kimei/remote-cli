@@ -180,7 +180,7 @@ class BridgeSessionClient extends OpencodeClient
   String? get contextCompactionUnavailableReason => capabilities.compactReason;
 
   @override
-  Future<void> compactSession(
+  Future<ContextCompactionOutcome> compactSession(
     String sessionId, {
     required String directory,
     ChatModel? model,
@@ -188,11 +188,12 @@ class BridgeSessionClient extends OpencodeClient
     sessionId,
     directory: directory,
     compact: () async {
-      await bridge.request(
+      final result = await bridge.request(
         'POST',
         '/sessions/${Uri.encodeComponent(local(sessionId))}/compact',
         body: {},
       );
+      return result is Map && result['queued'] == true;
     },
   );
 
