@@ -3377,14 +3377,41 @@ class ClaudeTurnMetadata:
             self.ended = self.state == "finished"
 
 
+RECOVERY_MESSAGE_PREFIX = "Previous conversation (reference only"
+
+
 def real_user_title(text):
     return isinstance(text, str) and bool(text.strip()) and not text.lstrip().startswith((
         "<local-command-caveat>", "<command-name>", "<command-message>", "<command-args>",
-        "<local-command-stdout>", "[Request interrupted"))
+        "<local-command-stdout>", "[Request interrupted")) and not text.strip().startswith(
+        RECOVERY_MESSAGE_PREFIX)
+
+
+def title_from_text(text):
+    """User text usable as a lane name; recovery context is never a name."""
+    return text[:120] if real_user_title(text) else ""
+
+
+def usable_title(value):
+    """A cached or stored name that is not the recovery reference context."""
+    return value if isinstance(value, str) and not value.strip().startswith(RECOVERY_MESSAGE_PREFIX) else ""
+
+
+def recovery_cache_value(raw, version):
+    """Decode the versioned recovery cache; ignore rows from older releases."""
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if (isinstance(value, dict) and value.get("version") == version
+            and isinstance(value.get("orphaned"), list)):
+        return set(value["orphaned"])
+    return None
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 13
+    METADATA_VERSION = 14
+    RECOVERY_CACHE_VERSION = 2
 
     def __init__(self, projects, db=None, attach_policy=None):
         self.projects = Path(projects)
@@ -3490,11 +3517,11 @@ class ClaudeFiles:
         entrypoint, turn, last_user_at, last_limit = None, ClaudeTurnMetadata(), 0, None
         # Names cached from an earlier read win over the bounded head window:
         # a title line must survive once it drifts outside the 32 KiB budget.
-        previous_custom = previous.get("titleCustom", "")
-        previous_agent = previous.get("titleAgent", "")
-        previous_ai = previous.get("titleAi", "")
+        previous_custom = usable_title(previous.get("titleCustom", ""))
+        previous_agent = usable_title(previous.get("titleAgent", ""))
+        previous_ai = usable_title(previous.get("titleAi", ""))
         custom_title, agent_name, ai_title = previous_custom, previous_agent, previous_ai
-        first_user = previous.get("scannedTitle", "") if info.st_size > 16384 else ""
+        first_user = usable_title(previous.get("scannedTitle", "")) if info.st_size > 16384 else ""
         interactive = previous.get("interactiveSession", False)
         pending_todos = previous.get("unfinishedTodos", False)
         derived_opener = previous.get("derivedOpener")
@@ -3774,21 +3801,28 @@ class ClaudeFiles:
         # Inspect IDs only. Tool arguments must never enter diagnostics.
         info = path.stat()
         signature = (info.st_mtime_ns, info.st_size)
+        versioned = (self.RECOVERY_CACHE_VERSION, *signature)
         cached = getattr(self, "orphan_cache", {}).get(path)
-        if cached and cached[0] == signature:
+        if cached and cached[0] == versioned:
             return cached[1]
         if self.db:
             row = self.db.execute("SELECT value FROM claude_recovery WHERE path=? AND mtime=? AND size=?",
                                   (str(path), *signature)).fetchone()
             if row:
-                orphaned = set(json.loads(row[0]))
-                if not hasattr(self, "orphan_cache"):
-                    self.orphan_cache = {}
-                self.orphan_cache[path] = (signature, orphaned)
-                return orphaned
+                orphaned = recovery_cache_value(row[0], self.RECOVERY_CACHE_VERSION)
+                if orphaned is not None:
+                    if not hasattr(self, "orphan_cache"):
+                        self.orphan_cache = {}
+                    self.orphan_cache[path] = (versioned, orphaned)
+                    return orphaned
         resolved, orphaned = set(), set()
         for row in json_rows(path, reverse=True, stream=stream):
             if row.get("isSidechain") or row.get("parent_tool_use_id"):
+                continue
+            # Only conversation records carry real tool calls. Copies of the API
+            # request (e.g. type "api-request-blob") repeat tool_use blocks and
+            # must never make a resolved call look orphaned.
+            if row.get("type") not in ("user", "assistant"):
                 continue
             for part in content_of(row):
                 if part.get("type") == "tool_result":
@@ -3798,10 +3832,11 @@ class ClaudeFiles:
                         orphaned.add(part["id"])
         if not hasattr(self, "orphan_cache"):
             self.orphan_cache = {}
-        self.orphan_cache[path] = (signature, orphaned)
+        self.orphan_cache[path] = (versioned, orphaned)
         if self.db:
             self.db.execute("INSERT OR REPLACE INTO claude_recovery VALUES (?,?,?,?)",
-                            (str(path), *signature, encode(sorted(orphaned))))
+                            (str(path), *signature,
+                             encode({"version": self.RECOVERY_CACHE_VERSION, "orphaned": sorted(orphaned)})))
             self.db.commit()
         return orphaned
 
@@ -6165,6 +6200,39 @@ class BackgroundAttachments:
             self.agents_cache[aid] = (time.monotonic(), found)
             return found
 
+    def _fresh_agents(self, aid):
+        # No cache: this is the last check before an automatic attach.
+        binary = getattr(self.bridge, "binary", None)
+        if not binary:
+            return {}
+        return claude_background_agents(binary, self._environment(aid))
+
+    def _fresh_background(self, aid, native):
+        """Re-read the registry and processes now; never trust a snapshot.
+
+        Returns the current row only when the session's daemon is still the
+        same live process. A stale registry file, a stopped daemon or a reused
+        pid all yield None so an automatic attach can never wake it again.
+        """
+        account = self.bridge.accounts.get(aid)
+        if not account:
+            return None
+        try:
+            signals = ClaudeSignals(account["configDir"])
+            row = signals.background().get(native)
+        except (OSError, ValueError):
+            row = None
+        if row is not None:
+            pid = row.get("pid")
+            started = process_started(pid) if type(pid) is int and pid > 0 else None
+            if started is None or not matches_process_start(pid, row.get("procStart"), started):
+                return None
+            return row
+        row = self._fresh_agents(aid).get(native)
+        if row is not None and is_background_agent(row) and self._alive(row.get("pid"), None):
+            return row
+        return None
+
     def _alive(self, pid, processes):
         if type(pid) is not int or pid <= 0:
             return False
@@ -6501,6 +6569,17 @@ class BackgroundAttachments:
             with self.lock:
                 self.failures.pop(key, None)
             return
+        if not force:
+            # Last check before spawning: a snapshot captured before `claude
+            # stop` can still claim the session is live and reopen it.
+            fresh = self._fresh_background(aid, native)
+            directory = (fresh.get("cwd") or fresh.get("directory")) if fresh else None
+            if (fresh is None or not isinstance(directory, str) or not os.path.isabs(directory)
+                    or not self._auto_attach(directory)):
+                with self.lock:
+                    self.failures.pop(key, None)
+                    self.pending.pop(key, None)
+                return
         params = {"aid": aid, "native": native, "short": short,
                   "config": config, "launcher": launcher, "trigger": trigger,
                   "directory": directory}
@@ -6698,7 +6777,8 @@ def temporary_session_title(title):
         return True
     value = title.strip()
     return (not value or value in TEMPORARY_SESSION_TITLES
-            or value.startswith("Claude Code · "))
+            or value.startswith("Claude Code · ")
+            or value.startswith(RECOVERY_MESSAGE_PREFIX))
 
 
 class LiveSessionWatcher:
@@ -6979,6 +7059,11 @@ class LiveSessionWatcher:
             files = self.bridge.file_accounts.get(aid)
             if not account or account.get("hidden") or files is None:
                 return
+            current, history = self.bridge.claude_native_map(aid)
+            if native in history:
+                # A superseded conversation must never overwrite the live lane.
+                return
+            owned = current.get(native)
             try:
                 value = files.metadata(path, info, bounded=True)
             except (OSError, ValueError):
@@ -6986,6 +7071,16 @@ class LiveSessionWatcher:
             value["status"] = "active" if time.time() - info.st_mtime < 120 else "idle"
             value = self.bridge.scoped_session(value, aid)
             sid = value["id"]
+            if owned is not None:
+                sid = owned
+                value["id"] = sid
+                stored = self.bridge.claude_stored_session(sid) or {}
+                if stored.get("recoveryHistory"):
+                    # Recovery keeps the app's name even when the fresh native
+                    # transcript starts with the reference-only context.
+                    title = stored.get("title")
+                    if isinstance(title, str) and not temporary_session_title(title):
+                        value["title"] = title
         self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
 
     def _claude_registry(self, spec, path):
@@ -7018,10 +7113,7 @@ class LiveSessionWatcher:
         recorded = row.get("procStart")
         if recorded is not None and not matches_process_start(pid, recorded, started):
             return
-        sid = native if self.bridge.legacy_projects else aid + ":" + native
         if self.bridge.background_phantom_process(pid, "claude", native):
-            return
-        if self._key("claude", sid) in self.known:
             return
         cwd = row.get("cwd")
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
@@ -7032,12 +7124,32 @@ class LiveSessionWatcher:
             account = self.bridge.accounts.get(aid)
             if not account or account.get("hidden"):
                 return
+            current, history = self.bridge.claude_native_map(aid)
+            if native in history:
+                return
+            owned = current.get(native)
+            if owned is not None:
+                sid = owned
+            else:
+                sid = native if self.bridge.legacy_projects else aid + ":" + native
+            if self._key("claude", sid) in self.known:
+                return
             value = {"id": sid, "nativeId": native, "backend": "claude", "account": aid,
                      "accountLabel": account["label"], "directory": cwd, "title": "Claude Code",
                      "createdAt": timestamp(info.st_mtime), "updatedAt": timestamp(info.st_mtime),
                      "status": "active" if busy else "idle",
                      "state": "waiting" if row.get("status") == "waiting" else "running" if busy else "idle",
                      "origin": session_origin(row.get("entrypoint")), "liveOnTerminal": True}
+            if owned is not None:
+                stored = self.bridge.claude_stored_session(sid) or {}
+                value["origin"] = stored.get("origin", "app")
+                value["createdAt"] = stored.get("createdAt", value["createdAt"])
+                directory = stored.get("directory")
+                if isinstance(directory, str) and os.path.isabs(directory):
+                    value["directory"] = directory
+                title = stored.get("title")
+                if isinstance(title, str) and not temporary_session_title(title):
+                    value["title"] = title
         self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
 
     def _codex_file(self, path, info):
@@ -7255,6 +7367,8 @@ class Bridge:
     background_phantoms = frozenset()
     background_processes = {}
     background_pending = ()
+    _native_map_generation = 0
+    _native_map_cache = None
 
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -7283,6 +7397,7 @@ class Bridge:
         # guards execute, cursor consumption, commit and close, including callers
         # outside HTTP. SQLite's timeout also bounds contention with other processes.
         self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), timeout=10, check_same_thread=False)
+        self.db.set_trace_callback(self._on_database_statement)
         self.session_links = SessionLinks(self.state, self.clock)
         self.session_links.import_files()
         os.chmod(str(self.state / "bridge.sqlite3"), 0o600)
@@ -9267,8 +9382,9 @@ class Bridge:
             rows = self.agy.native if isinstance(getattr(self.agy, "native", None), list) else []
             if any(isinstance(row, dict) and row.get("sessionId") == native for row in rows):
                 return True
-            row = self.db.execute("SELECT 1 FROM agy_sessions WHERE conversation=? LIMIT 1",
-                                  (native,)).fetchone()
+            with self.lock:
+                row = self.db.execute("SELECT 1 FROM agy_sessions WHERE conversation=? LIMIT 1",
+                                      (native,)).fetchone()
             return row is not None
         except (OSError, ValueError):
             return False
@@ -9676,6 +9792,73 @@ class Bridge:
         if not self.legacy_projects:
             session["id"] = account + ":" + session["id"]
         return session
+
+    def invalidate_claude_native_map(self):
+        self._native_map_generation += 1
+        self._native_map_cache = None
+
+    def _on_database_statement(self, statement):
+        # Any write to ``sessions`` can move a native id between lanes, so drop
+        # the shared native index from the one place every write must pass.
+        if "sessions" not in statement and "SESSIONS" not in statement:
+            return
+        head = statement.lstrip()[:16].upper()
+        if not head.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
+            return
+        self.invalidate_claude_native_map()
+
+    def _build_claude_native_map(self):
+        current_all, history_all = {}, {}
+        try:
+            rows = self.db.execute("SELECT id,value FROM sessions").fetchall()
+        except Exception:
+            return current_all, history_all
+        stored_rows = []
+        for sid, raw in rows:
+            try:
+                stored = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(stored, dict) or stored.get("backend") != "claude":
+                continue
+            account = stored.get("account", self.default_account)
+            stored_rows.append((sid, account, stored))
+        for sid, account, stored in stored_rows:
+            native = stored.get("nativeId", sid.split(":")[-1])
+            if isinstance(native, str) and native:
+                current_all.setdefault(account, {})[native] = sid
+        for sid, account, stored in stored_rows:
+            current = current_all.setdefault(account, {})
+            for native in stored.get("recoveryHistory") or []:
+                if isinstance(native, str) and native and native not in current:
+                    history_all.setdefault(account, {})[native] = sid
+        return current_all, history_all
+
+    def claude_native_map(self, account):
+        """Native conversation ids owned by this account's app sessions.
+
+        Returns ``(current, history)``. ``current`` maps the live ``nativeId`` to
+        the app session id; ``history`` maps superseded native ids from
+        ``recoveryHistory`` to the app session id. The list and the watcher
+        share one cached index, rebuilt only when a session identity changes.
+        """
+        generation = self._native_map_generation
+        cache = self._native_map_cache
+        if cache is None or cache[0] != generation:
+            current_all, history_all = self._build_claude_native_map()
+            cache = (generation, current_all, history_all)
+            self._native_map_cache = cache
+        return cache[1].get(account, {}), cache[2].get(account, {})
+
+    def claude_stored_session(self, sid):
+        row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not row:
+            return None
+        try:
+            value = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
 
     def check_open(self):
         # Called under self.lock before touching the shared SQLite connection.
@@ -10286,6 +10469,8 @@ class Bridge:
         title = stored.get("title") or ""
         if not isinstance(title, str) or not title.strip():
             return True
+        if title.strip().startswith(RECOVERY_MESSAGE_PREFIX):
+            return True
         directory = native.get("directory") or stored.get("directory") or ""
         fallback = "Claude Code · " + (Path(directory).name or "/")
         if title.strip() in ("Claude Code", "Antigravity", "OpenCode", "Codex") or title.strip() == fallback.strip():
@@ -10448,7 +10633,8 @@ class Bridge:
                     if listing:
                         candidates = {row["id"]: dict(row) for row in stored_rows.values()
                                       if row.get("backend") == "claude" and row.get("account", self.default_account) == aid}
-                        aliases = {row.get("nativeId", sid.split(":")[-1]): sid for sid, row in candidates.items()}
+                        current, _ = self.claude_native_map(aid)
+                        aliases = dict(current)
                         for _, name, info in files.entries():
                             native = Path(name).stem
                             sid = aliases.get(native, native if self.legacy_projects else aid + ":" + native)
@@ -10498,14 +10684,16 @@ class Bridge:
             if backend != "claude":
                 sessions.update(self.agy.sessions(discover=False))
             # Recovery uses a new native conversation but retains the app identity.
+            # The same mapping serves the list and the live watcher.
             aliases = {}
-            for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
-                stored = json.loads(raw)
-                if stored.get("backend") == "claude":
-                    aid = stored.get("account", self.default_account)
-                    for native_id in stored.get("recoveryHistory", []) + [stored.get("nativeId", sid.split(":")[-1])]:
-                        alias = native_id if self.legacy_projects else aid + ":" + native_id
-                        aliases[alias] = sid
+            for aid in self.accounts:
+                current, history = self.claude_native_map(aid)
+                for native_id, sid in current.items():
+                    alias = native_id if self.legacy_projects else aid + ":" + native_id
+                    aliases[alias] = sid
+                for native_id, sid in history.items():
+                    alias = native_id if self.legacy_projects else aid + ":" + native_id
+                    aliases[alias] = sid
             for alias, sid in aliases.items():
                 if alias != sid and alias in sessions:
                     value = dict(sessions.pop(alias), id=sid)
@@ -11821,7 +12009,7 @@ class Bridge:
         session.update(updatedAt=now(), status="idle", origin="app", state="idle", lastUserAt=time.time(), turnEnded=False)
         if session["title"] in ("Claude Code", "Antigravity"):
             lane = self.lane_title(session.get("directory"))
-            session["title"] = lane or text[:120] or "Ảnh đính kèm"
+            session["title"] = lane or title_from_text(text) or "Ảnh đính kèm"
             # Message-derived names are only a fallback; native names win.
             session["titleAuto"] = True
         if requested_model:
@@ -11887,7 +12075,7 @@ class Bridge:
         user = {"id": pid, "role": "user", "createdAt": now(), "parts": parts}
         self.store_message(sid, user)
         if session["title"] == "Codex":
-            session["title"] = self.lane_title(session.get("directory")) or text[:120] or "Ảnh đính kèm"
+            session["title"] = self.lane_title(session.get("directory")) or title_from_text(text) or "Ảnh đính kèm"
             # Message-derived names are only a fallback; native names win.
             session["titleAuto"] = True
         session.update(origin="app", state="idle", status="idle")
