@@ -1,6 +1,7 @@
 import '../../core/opencode/models.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/models.dart' show BackgroundWork;
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/chat_models.dart';
 import '../progress/progress_state.dart';
@@ -159,6 +160,7 @@ LaneState laneSnapshot({
           ? jsonString(session.toJson()['treeParentId'])
           : null,
       waitingFor: session is AccountSession ? session.source.waitingFor : null,
+      backgroundWork: session.backgroundWork,
       title: session.title,
       model: session.model,
       directory: session.directory.isEmpty
@@ -333,6 +335,9 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       waitingFor: info.containsKey('waitingFor')
           ? jsonString(info['waitingFor'])
           : old?.waitingFor,
+      backgroundWork: info.containsKey('backgroundWork')
+          ? BackgroundWork.fromJson(info['backgroundWork'])
+          : old?.backgroundWork ?? BackgroundWork.none,
       model: info.containsKey('model') ? jsonString(info['model']) : old?.model,
       title: () {
         final incoming = jsonString(info['title']);

@@ -221,6 +221,7 @@ class BridgeSessionClient extends OpencodeClient
       archivedAt: session.archived == true
           ? session.archivedAt ?? session.createdAt
           : null,
+      backgroundWork: session.backgroundWork,
     );
   }
 
@@ -987,6 +988,7 @@ class AccountSession extends OpencodeSession {
     super.createdAt,
     super.lastAssistantResponse,
     super.archivedAt,
+    super.backgroundWork,
   });
   final BridgeSession source;
 
@@ -1025,6 +1027,7 @@ class AccountSession extends OpencodeSession {
               ? source.parentSessionId
               : backendSessionId(backend, source.parentSessionId!)),
     'treeParentId': source.treeParentId,
+    'backgroundWork': source.backgroundWork.toJson(),
     'waitingFor': source.waitingFor,
     if (source.error.isNotEmpty) 'error': source.error,
     'needsRecovery': source.needsRecovery,

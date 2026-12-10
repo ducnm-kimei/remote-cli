@@ -7019,6 +7019,8 @@ class LiveSessionWatcher:
         if recorded is not None and not matches_process_start(pid, recorded, started):
             return
         sid = native if self.bridge.legacy_projects else aid + ":" + native
+        if self.bridge.background_phantom_process(pid, "claude", native):
+            return
         if self._key("claude", sid) in self.known:
             return
         cwd = row.get("cwd")
@@ -7391,6 +7393,11 @@ class Bridge:
         self.session_counts = {}
         self.processes, self.process_live = {}, {}
         self.process_sessions = {}
+        self.background_work = {}
+        self.background_suppressed = set()
+        self.background_phantoms = set()
+        self.background_processes = {}
+        self.background_pending = []
         self.last_live, self.missing_since = {}, {}
         self.single_at = {}
         self.scan_interval = 300
@@ -8144,6 +8151,7 @@ class Bridge:
                     files.index = entries
                     files.paths = {Path(name).stem: Path(name) for _, name, _ in entries}
                 self.scanned_at, self.scan_at = now(), time.monotonic()
+            self._publish_background()
             # Bg sessions are attached lazily and at most once per scan.
             if refresh or force:
                 attachments = getattr(self, "bg_attachments", None)
@@ -8240,6 +8248,7 @@ class Bridge:
                     session.get("state") in ("running", "waiting"))
 
     def apply_flags(self, session, restore=True):
+        session["backgroundWork"] = self.background_work_value(session["id"])
         account_hidden = (session.get("backend") == "claude" and
                           self.accounts.get(session.get("account", self.default_account), {}).get("hidden"))
         restore = restore and not account_hidden
@@ -8309,6 +8318,7 @@ class Bridge:
         if (session.get("state") in ("running", "waiting") or
                     session.get("status") in ("busy", "active") or
                     self.process_live.get(sid, {}).get("liveKind") == "headless" or
+                    (self.background_work.get(sid) or {}).get("count") or
                     runtime and (runtime.status == "busy" or runtime.stopping or
                         runtime.process is not None and runtime.process.poll() is None or
                         getattr(runtime, "turn_done", None) is not None and not runtime.turn_done.is_set()) or
@@ -8335,6 +8345,7 @@ class Bridge:
             return True
         return (session.get("liveOnTerminal") or session.get("state") in ("running", "waiting") or
                 session.get("status") in ("busy", "active") or sid in self.process_live or
+                (self.background_work.get(sid) or {}).get("count") or
                 any(value["request"]["sessionId"] == sid for value in self.pending.values()))
 
     def completion_protected(self, session):
@@ -8689,6 +8700,8 @@ class Bridge:
         return result["blocked"] or result["readyAt"] is not None and self.clock() < result["readyAt"]
 
     def relation_check_result(self, session, except_opened=None):
+        if (self.background_work.get(session["id"]) or {}).get("count"):
+            return {"blocked": True, "readyAt": None, "hasChildren": True, "reason": "child_running"}
         if session["backend"] == "claude":
             self.discover_session_children(session["id"])
         return self.session_links.check(self.relation_key(session["backend"], session["id"]),
@@ -8697,6 +8710,8 @@ class Bridge:
     def relation_hold_detail(self, session):
         """Return (hold kind, counted reason) without the bridge lock held."""
         key = self.relation_key(session["backend"], session["id"])
+        if (self.background_work.get(session["id"]) or {}).get("count"):
+            return ("background", "child_running")
         if self.session_links.held(key):
             return ("held", "child_running")
         result = self.relation_check_result(session)
@@ -9209,6 +9224,121 @@ class Bridge:
                           changed, self.auto_archive_dry_run, archived, archived)
         return changed
 
+    def _native_rollout_exists(self, native):
+        if not native:
+            return False
+        try:
+            root = Path(getattr(self.codex, "codex_home", None) or os.environ.get("CODEX_HOME")
+                        or (self.home / ".codex")) / "sessions"
+            if not root.is_dir():
+                return False
+            for path in root.rglob("rollout-*" + native + ".jsonl"):
+                if path.is_file():
+                    return True
+        except OSError:
+            return False
+        return False
+
+    def _opencode_session_exists(self, sid):
+        try:
+            data = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
+            root = data / "opencode" / "storage" / "session"
+            if not root.is_dir():
+                return False
+            for project in root.iterdir():
+                if project.is_dir() and (project / (sid + ".json")).is_file():
+                    return True
+        except OSError:
+            return False
+        return False
+
+    def _antigravity_session_exists(self, native):
+        if not native:
+            return False
+        try:
+            rows = self.agy.native if isinstance(getattr(self.agy, "native", None), list) else []
+            if any(isinstance(row, dict) and row.get("sessionId") == native for row in rows):
+                return True
+            row = self.db.execute("SELECT 1 FROM agy_sessions WHERE conversation=? LIMIT 1",
+                                  (native,)).fetchone()
+            return row is not None
+        except (OSError, ValueError):
+            return False
+
+    def _apply_background_work(self, work, suppressed, phantoms, children):
+        """Replace the background snapshot; keep `since` stable while count stays up."""
+        previous = self.background_work
+        updated = {}
+        for sid, count in work.items():
+            if count <= 0:
+                continue
+            old = previous.get(sid)
+            since = old.get("since") if old and old.get("count") else time.time()
+            updated[sid] = {"count": count, "since": since}
+        previous_counts = {sid: (row.get("count") or 0) for sid, row in previous.items()}
+        changed = [sid for sid in set(previous_counts) | set(updated)
+                   if previous_counts.get(sid, 0) != (updated.get(sid) or {}).get("count", 0)]
+        self.background_work = updated
+        self.background_suppressed = set(suppressed)
+        self.background_phantoms = set(phantoms)
+        self.background_processes = {sid: list(rows) for sid, rows in children.items()}
+        if changed:
+            self.background_pending = list(set(self.background_pending) | set(changed))
+
+    def _publish_background(self):
+        """Emit one session.updated per parent whose background count changed."""
+        with self.lock:
+            pending, self.background_pending = self.background_pending, []
+        for sid in pending:
+            try:
+                with self.lock:
+                    value = self._session(sid, check_recovery=False)
+            except ApiError:
+                continue
+            self.bus.emit("session.updated", sid, value, value["backend"])
+
+    def _stop_background_children(self, sid):
+        with self.lock:
+            rows = list(self.background_processes.get(sid, ()))
+        for pid, started in rows:
+            try:
+                stop_session_cli_process(pid, started)
+            except (OSError, ValueError):
+                pass
+
+    def background_work_value(self, sid):
+        row = self.background_work.get(sid) or {}
+        count = row.get("count") or 0
+        return {"count": count, "since": row.get("since") if count else None}
+
+    def is_background_phantom(self, backend, native):
+        return (backend, native) in self.background_phantoms
+
+    def background_phantom_process(self, pid, backend, native):
+        """Watcher-time guard: a headless one-shot child of a known session."""
+        if (backend, native) in self.background_phantoms:
+            return True
+        try:
+            processes = process_snapshot()
+        except Exception:
+            return False
+        row = processes.get(pid)
+        if not row or not row.get("headless") or row.get("backend") != backend:
+            return False
+        if backend == "claude":
+            for files in self.file_accounts.values():
+                if native in files.paths:
+                    return False
+                if any(Path(name).stem == native for _, name, _ in (files.index or [])):
+                    return False
+        ancestor, seen = row.get("ppid"), {pid}
+        while ancestor and ancestor not in seen:
+            seen.add(ancestor)
+            if ancestor in self.process_sessions:
+                return True
+            ancestor = processes.get(ancestor, {}).get("ppid")
+        return False
+
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None,
                          environments=None, background=()):
         with self.lock:
@@ -9228,19 +9358,20 @@ class Bridge:
                 value = json.loads(raw)
                 if value.get("backend") == "claude":
                     known.setdefault(value.get("nativeId", sid.split(":")[-1]), []).append(sid)
-        for pid, row in processes.items():
-            if pid in excluded or not row.get("backend"):
-                continue
+
+        def resolve(pid, row):
             native, backend = row.get("nativeId"), row["backend"]
             headless = bool(row.get("headless"))
+            opened_native = None
             if not native and backend in ("codex", "antigravity") and _alive(pid):
                 # The child CLI writes exactly one rollout/conversation file while
                 # it runs; an ambiguous set is unknown rather than guessed.
                 try:
-                    native = native_from_open_files(backend, process_open_files(pid))
+                    opened_native = native_from_open_files(backend, process_open_files(pid))
                 except Exception:
-                    native = None
-            sid = None
+                    opened_native = None
+                native = opened_native
+            sid, candidates = None, []
             if backend == "claude":
                 candidates = by_native.get(native, []) if native else []
                 if not native and headless:
@@ -9268,7 +9399,77 @@ class Bridge:
                 owner = known[native][0]
                 if self.legacy_projects or owner.split(":")[0] == sid.split(":")[0]:
                     sid = owner
-            if not sid:
+            readable = False
+            if sid is not None:
+                if backend == "claude":
+                    readable = bool(candidates) or bool(native and by_native.get(native))
+                elif backend == "codex":
+                    readable = opened_native is not None or self._native_rollout_exists(native)
+                elif backend == "opencode":
+                    readable = self._opencode_session_exists(sid)
+                elif backend == "antigravity":
+                    readable = self._antigravity_session_exists(native)
+            return {"sid": sid, "native": native, "backend": backend,
+                    "headless": headless, "readable": readable}
+
+        records = {}
+        for pid, row in processes.items():
+            if pid in excluded or not row.get("backend"):
+                continue
+            records[pid] = resolve(pid, row)
+
+        # A headless child with no readable session is background work of its
+        # nearest readable ancestor session. It never becomes a list entry and
+        # never emits session.created; an unknown parent keeps today's listing.
+        work, suppressed, phantoms, children = {}, set(), set(), {}
+        if getattr(processes, "available", True):
+            def ancestor_session(pid):
+                ancestor, visited = processes.get(pid, {}).get("ppid"), {pid}
+                while ancestor and ancestor not in visited:
+                    visited.add(ancestor)
+                    record = records.get(ancestor)
+                    if record and record["sid"] and (not record["headless"] or record["readable"]):
+                        return record["sid"]
+                    ancestor = processes.get(ancestor, {}).get("ppid")
+                return None
+
+            for pid, record in records.items():
+                if not record["headless"] or record["readable"]:
+                    continue
+                parent = ancestor_session(pid)
+                if parent is None and environments:
+                    opener = environment_opener(processes, pid, environments.get(pid))
+                    if opener:
+                        backend, value = opener
+                        if backend == "opencode_pid":
+                            recorded = self.process_sessions.get(int(value)) if value.isdigit() else None
+                            parent_key = (recorded[1] if recorded and recorded[0] ==
+                                          processes.get(int(value), {}).get("started") else None)
+                        else:
+                            parent_key = self._environment_key(backend, value)
+                        if parent_key:
+                            parent = self._key_session_id(parent_key)
+                if parent is None:
+                    continue
+                work[parent] = work.get(parent, 0) + 1
+                children.setdefault(parent, []).append(
+                    (pid, processes.get(pid, {}).get("started")))
+                if record["sid"]:
+                    suppressed.add(record["sid"])
+                if record["native"]:
+                    phantoms.add((record["backend"], record["native"]))
+            for pid, sid in list(pids.items()):
+                if sid in suppressed:
+                    pids.pop(pid, None)
+
+        for pid, row in processes.items():
+            if pid in excluded or not row.get("backend"):
+                continue
+            record = records.get(pid)
+            if record is None:
+                continue
+            sid, backend, headless = record["sid"], record["backend"], record["headless"]
+            if not sid or sid in suppressed:
                 continue
             if pid in exact and getattr(processes, "available", True):
                 if not headless or row.get("resumed"):
@@ -9291,6 +9492,8 @@ class Bridge:
                 pid: (processes.get(pid, {}).get("started"),
                       self.relation_key(processes[pid]["backend"], sid))
                 for pid, sid in pids.items() if processes.get(pid, {}).get("backend")}
+            if getattr(processes, "available", True):
+                self._apply_background_work(work, suppressed, phantoms, children)
         for pid, sid in pids.items():
             if sid not in matches:
                 continue
@@ -9441,6 +9644,7 @@ class Bridge:
                 self.processes = processes
                 self.signals_at = observed_at
             self.single_at[sid] = time.monotonic()
+        self._publish_background()
 
     def native_session(self, sid, account):
         native = sid.split(":", 1)[-1]
@@ -9642,6 +9846,7 @@ class Bridge:
             session["origin"] = "app"
         session.setdefault("origin", "terminal")
         sid = session["id"]
+        session["backgroundWork"] = self.background_work_value(sid)
         if app_owned or session["origin"] in ("app", "desktop") or session.get("interactiveSession"):
             self.remember_session_provenance(sid, False)
         elif session.get("autoArchiveEligible") is True:
@@ -10186,7 +10391,8 @@ class Bridge:
                 rows, cursor = self.codex.session_page(limit, before, directory, archived)
                 for row in rows:
                     row.setdefault("treeParentId", None)
-                return rows, cursor
+                    row["backgroundWork"] = self.background_work_value(row["id"])
+                return [row for row in rows if row["id"] not in self.background_suppressed], cursor
         response_order = not listing and order == "assistant_response"
         cursors = {}
         if before:
@@ -10211,7 +10417,8 @@ class Bridge:
                 ids = {sid for sid, value in self.process_live.items() if value["backend"] == "opencode"}
                 ids.update(sid for sid, in self.db.execute("SELECT id FROM session_provenance WHERE kind='oneshot'")
                            if sid.startswith("ses_"))
-                return [self._session(sid, check_recovery=False) for sid in sorted(ids)], None
+                return [self._session(sid, check_recovery=False) for sid in sorted(ids)
+                        if sid not in self.background_suppressed], None
             sessions, more = {}, False
             app_ids = {self.session_id(row[0]) for row in self.db.execute(
                 "SELECT id FROM sessions UNION SELECT session FROM prompts")}
@@ -10331,6 +10538,8 @@ class Bridge:
             for sid, runtime in self.runtimes.items():
                 if sid in sessions:
                     sessions[sid]["status"] = runtime.status
+            for sid in self.background_suppressed:
+                sessions.pop(sid, None)
             self.sync_derived_links(sessions.values())
             keys = [self.relation_key(value["backend"], sid) for sid, value in sessions.items()]
             parents = self.session_links.parents(keys)
@@ -10420,9 +10629,13 @@ class Bridge:
 
     def _session(self, sid, check_recovery=True):
         self.check_open()
+        if sid in self.background_suppressed:
+            raise ApiError(404, "session_not_found", "Không tìm thấy session.")
         if sid.startswith("cdx:"):
             with self.codex.checked():
-                return self.apply_lane_title(self.codex.session(sid))
+                value = self.apply_lane_title(self.codex.session(sid))
+                value["backgroundWork"] = self.background_work_value(sid)
+                return value
         if sid.split(":")[-1] in self.helper_ids:
             raise ApiError(404, "session_not_found", "Không tìm thấy session.")
         if sid.startswith("ses_"):
@@ -10433,6 +10646,7 @@ class Bridge:
                          autoArchiveEligible=self.automated_session({"id": sid}),
                          origin="workflow" if self.automated_session({"id": sid}) else "terminal",
                          **({} if sid in self.process_live else {"status": "idle", "state": "idle", "liveOnTerminal": False}))
+            value["backgroundWork"] = self.background_work_value(sid)
             value.setdefault("title", "OpenCode")
             saved = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
             if saved:
@@ -10546,6 +10760,7 @@ class Bridge:
             automatic = body.get("reason") in ("bulk", "handoff")
         if body["archived"] and not automatic:
             # A user close cascades through the recorded forest, children first.
+            self._stop_background_children(session["id"])
             errors = self._force_close_descendants(session)
             if errors:
                 return dict(session, archived=False, errors=errors)
@@ -10669,6 +10884,8 @@ class Bridge:
 
     def force_archive(self, sid, cascade=True):
         sid = self.session_id(sid)
+        # Closing a parent also stops its unreadable background children.
+        self._stop_background_children(sid)
         if cascade:
             with self.lock:
                 root = self.session(sid, check_recovery=False)
@@ -10899,6 +11116,7 @@ class Bridge:
                 if sid not in live:
                     self.opencode_watch.remove(sid)
                     self.bus.emit("session.status", sid, {"status": "idle", "state": "idle"}, "opencode")
+        self._publish_background()
         for sid in ids:
             try:
                 with self.lock:

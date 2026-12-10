@@ -1,5 +1,6 @@
 import '../agents/agent_backend_id.dart';
 import '../agents/project_label.dart';
+import '../bridge/models.dart' show BackgroundWork;
 
 Map<String, dynamic> jsonObject(Object? value) => value is Map
     ? {
@@ -130,10 +131,12 @@ class OpencodeSession {
     this.backend = AgentBackendId.opencode,
     this.projectRoot,
     this.model,
+    this.backgroundWork = BackgroundWork.none,
   });
 
   final String id;
   final String projectId;
+  final BackgroundWork backgroundWork;
   final String directory;
   final String? parentId;
   final String title;
@@ -165,6 +168,7 @@ class OpencodeSession {
       archivedAt: time['archived'] is num && (time['archived'] as num) > 0
           ? jsonTime(time['archived'])
           : null,
+      backgroundWork: BackgroundWork.fromJson(json['backgroundWork']),
     );
   }
 
@@ -174,6 +178,7 @@ class OpencodeSession {
     'directory': directory,
     if (projectRoot != null) 'projectRoot': projectRoot,
     if (model != null) 'model': model,
+    if (backgroundWork.active) 'backgroundWork': backgroundWork.toJson(),
     'title': title,
     if (backend != AgentBackendId.opencode) 'backend': backend.name,
     if (parentId != null) 'parentID': parentId,

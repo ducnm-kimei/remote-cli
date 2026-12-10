@@ -861,6 +861,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       (ref.read(laneClientProvider(widget.serverId))?.supportsProviderLogin ??
           false);
 
+  Widget _backgroundWorkRow(int count) => Padding(
+    key: const ValueKey('background-work'),
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        const SizedBox(
+          width: 14,
+          height: 14,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          count > 1 ? 'Đang xử lý nền… ($count)' : 'Đang xử lý nền…',
+          style: TextStyle(
+            fontSize: 12,
+            fontStyle: FontStyle.italic,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    ),
+  );
+
   Widget _timelineItem(
     AgentTimelineItem item,
     ChatState state,
@@ -993,6 +1017,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final timeline = transcript.items;
     final pendingIndicator =
         state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
+    final backgroundIndicator = widget.lane.backgroundWork.active ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
     ref.listen(chatPreferencesProvider(_key), (before, next) {
       if (before?.draft == next.draft || _text.text == next.draft) return;
@@ -1555,6 +1580,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       itemCount:
                                           timeline.length +
                                           pendingIndicator +
+                                          backgroundIndicator +
                                           (state.hasOlderMessages ||
                                                   state.loadingOlder
                                               ? 1
@@ -1570,16 +1596,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             : timeline.length -
                                                   timelineIndex -
                                                   1 +
-                                                  pendingIndicator;
+                                                  pendingIndicator +
+                                                  backgroundIndicator;
                                       },
                                       itemBuilder: (context, index) {
-                                        if (pendingIndicator == 1 &&
+                                        if (backgroundIndicator == 1 &&
                                             index == 0) {
+                                          return _backgroundWorkRow(
+                                            widget.lane.backgroundWork.count,
+                                          );
+                                        }
+                                        if (pendingIndicator == 1 &&
+                                            index == backgroundIndicator) {
                                           return const ActivityIndicatorRow(
                                             key: ValueKey('pending-activity'),
                                           );
                                         }
-                                        index -= pendingIndicator;
+                                        index -= pendingIndicator +
+                                            backgroundIndicator;
                                         if (index == timeline.length) {
                                           return SizedBox(
                                             key: const ValueKey('chat-older'),
