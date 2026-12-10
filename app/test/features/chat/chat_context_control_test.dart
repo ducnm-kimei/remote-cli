@@ -81,4 +81,73 @@ void main() {
       semantics.dispose();
     },
   );
+
+  testWidgets('warning shows a red badge inside the context control', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(
+          colorScheme: const ColorScheme.light(error: Colors.red),
+        ),
+        home: Scaffold(
+          body: ChatContextControl(
+            decision: const HandoffDecision(
+              trigger: HandoffTrigger.budget,
+              contextTokens: 160000,
+              threshold: 150000,
+              reason: 'Vượt ngân sách.',
+            ),
+            budget: 150000,
+            onTap: () {},
+          ),
+        ),
+      ),
+    );
+    final badge = find.byKey(const ValueKey('context-warning-badge'));
+    expect(badge, findsOneWidget);
+    expect(tester.widget<Text>(badge).style?.color, Colors.red);
+    expect(
+      find.bySemanticsLabel(RegExp('Context sắp vượt ngân sách')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('context-budget-warning')), findsNothing);
+    semantics.dispose();
+  });
+
+  testWidgets('no warning means no badge', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ChatContextControl(
+            decision: const HandoffDecision(contextTokens: 1000),
+            budget: 150000,
+            onTap: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.byKey(const ValueKey('context-warning-badge')), findsNothing);
+  });
+
+  testWidgets('compacting is reported in the context control', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ChatContextControl(
+            decision: const HandoffDecision(
+              trigger: HandoffTrigger.budget,
+              contextTokens: 160000,
+              threshold: 150000,
+            ),
+            budget: 150000,
+            compacting: true,
+            onTap: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Đang nén…'), findsOneWidget);
+  });
 }

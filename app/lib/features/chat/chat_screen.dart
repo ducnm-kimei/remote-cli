@@ -51,7 +51,6 @@ import 'chat_controller.dart';
 import 'chat_image_picker.dart';
 import 'agent_timeline.dart';
 import 'chat_controls.dart';
-import 'context_budget_warning.dart';
 import 'chat_state.dart';
 import 'message_view.dart';
 import 'model_picker.dart';
@@ -1279,14 +1278,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               ),
                             ),
                           if (capabilities.compact ||
-                              capabilities.handoff &&
+                              (capabilities.handoff &&
                                   (widget.lane.backend ==
                                           AgentBackendId.opencode ||
-                                      lastUsage(state.messages) != null))
+                                      lastUsage(state.messages) != null)) ||
+                              decision.needed ||
+                              decision.warning)
                             Flexible(
                               flex: 2,
                               child: ChatContextControl(
                                 decision: decision,
+                                compacting: state.compacting,
                                 usageKnown:
                                     widget.lane.backend ==
                                         AgentBackendId.opencode ||
@@ -1318,7 +1320,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                                   Navigator.pop(dialogContext);
                                                   compactNow();
                                                 },
-                                          child: const Text('Nén'),
+                                          child: Text(
+                                            state.compacting
+                                                ? 'Đang nén…'
+                                                : 'Nén',
+                                          ),
                                         ),
                                       if (capabilities.handoff)
                                         CupertinoDialogAction(
@@ -1361,15 +1367,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       if (transferring) const HandoffProgress(),
                       HandoffAccountIdentity(chatKey: _key),
                       HandoffChatPanel(chatKey: _key),
-                      ContextBudgetWarning(
-                        decision: decision,
-                        capabilities: capabilities,
-                        blocked: contextActionBlocked,
-                        compactBlocked: compactBlocked,
-                        compacting: state.compacting,
-                        onCompact: compactNow,
-                        onHandoff: handoffNow,
-                      ),
                       if (handoff?.error case final error?)
                         Padding(
                           padding: const EdgeInsets.all(8),

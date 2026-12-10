@@ -70,15 +70,18 @@ class ChatContextControl extends StatelessWidget {
     required this.budget,
     required this.onTap,
     this.usageKnown = true,
+    this.compacting = false,
   });
 
   final HandoffDecision decision;
   final int budget;
   final VoidCallback onTap;
   final bool usageKnown;
+  final bool compacting;
 
   @override
   Widget build(BuildContext context) {
+    final showWarning = decision.needed || decision.warning;
     final knownWindow = decision.contextLimit > 0;
     final limit = knownWindow ? decision.contextLimit : budget;
     final fraction = limit > 0
@@ -102,14 +105,41 @@ class ChatContextControl extends StatelessWidget {
                 : ', chưa rõ cửa sổ model'}',
       child: ChatControl(
         key: const ValueKey('context-meter'),
-        label: usageKnown ? tokenLabel(decision.contextTokens) : 'Context',
-        tooltip: !usageKnown
+        label: compacting
+            ? 'Đang nén…'
+            : usageKnown
+            ? tokenLabel(decision.contextTokens)
+            : 'Context',
+        tooltip: compacting
+            ? 'Đang nén…'
+            : !usageKnown
             ? 'Chưa có số liệu context từ CLI'
             : knownWindow
             ? 'Context của lane'
             : 'Context ${tokenLabel(decision.contextTokens)}${budget > 0 ? ' / ngân sách ${tokenLabel(budget)}' : ' · chưa rõ cửa sổ model'}',
         onPressed: onTap,
-        child: !usageKnown
+        child: showWarning
+            ? SizedBox(
+                width: 22,
+                height: 14,
+                child: Center(
+                  child: Semantics(
+                    container: true,
+                    label: 'Context sắp vượt ngân sách',
+                    child: Text(
+                      '!',
+                      key: const ValueKey('context-warning-badge'),
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w900,
+                        height: 1,
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : !usageKnown
             ? null
             : SizedBox(
                 width: 22,
