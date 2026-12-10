@@ -779,7 +779,8 @@ void main() {
     ) async {
       final bridge = _MetadataBridge()
         ..kind = 'bg'
-        ..bgAttachCapability = true;
+        ..bgAttachCapability = true
+        ..queueCapability = true;
       final client = _client(bridge);
       final lane = _lane(client, bridge);
       final container = ProviderContainer(
