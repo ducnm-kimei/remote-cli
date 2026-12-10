@@ -51,17 +51,30 @@ class SessionTitleTest(unittest.TestCase):
                                 {"type": "custom-title", "customTitle": "My Title"}])
         self.assertEqual(self.title(path), "My Title")
 
-    def test_lane_directory_name_outranks_agent_and_ai_titles(self):
+    def test_lane_directory_code_outranks_agent_and_ai_titles(self):
         cwd = str(self.root / "wcrm-cook2-S25")
         path = self.transcript([self.user("check s25", cwd),
                                 {"type": "agent-name", "agentName": "Agent Name"},
                                 {"type": "ai-title", "aiTitle": "AI Title"}])
-        self.assertEqual(self.title(path), "wcrm-cook2-S25")
+        self.assertEqual(self.title(path), "S25")
 
-    def test_task_lane_directory_uses_its_basename(self):
+    def test_task_lane_code_keeps_its_phase_suffix(self):
         cwd = str(self.root / "wcrm-cook2-S25-11")
         path = self.transcript([self.user("check s25", cwd)])
-        self.assertEqual(self.title(path), "wcrm-cook2-S25-11")
+        self.assertEqual(self.title(path), "S25-11")
+
+    def test_lane_code_is_uppercase(self):
+        cwd = str(self.root / "spamkt-cook2-s10")
+        path = self.transcript([self.user("check s10", cwd)])
+        self.assertEqual(self.title(path), "S10")
+
+    def test_lane_code_pattern_is_configurable(self):
+        policy = rc.AttachPolicy(policy="all", leader_pattern=r".*", task_pattern=r".*",
+                                 lane_code_pattern=r"(?i)(k\d+)$")
+        files = rc.ClaudeFiles(self.projects, self.db, policy)
+        cwd = str(self.root / "team-k7")
+        path = self.transcript([self.user("check k7", cwd)])
+        self.assertEqual(files.metadata(path, path.stat())["title"], "K7")
 
     def test_latest_agent_name_outranks_ai_title(self):
         cwd = str(self.root / "plain")
@@ -92,6 +105,55 @@ class SessionTitleTest(unittest.TestCase):
             stream.write(json.dumps({"type": "progress", "padding": "y" * 60000}) + "\n")
         self.assertEqual(self.files.metadata(path, path.stat(), bounded=True)["title"], "Agent One")
 
+    def test_legacy_title_matching_a_later_user_turn_yields_to_the_lane_code(self):
+        cwd = str(self.root / "wcrm-cook2-S25-11")
+        path = self.transcript([self.user("Previous conversation (reference only)", cwd),
+                                self.user("check s25", cwd), self.assistant()])
+        self.stored(path, "check s25", auto=False)
+        bridge = self.bridge_fixture()
+        page, _ = bridge.session_page("claude", order="assistant_response")
+        self.assertEqual(page[0]["title"], "S25-11")
+
+    def test_legacy_title_matching_an_app_message_yields_to_the_lane_code(self):
+        cwd = str(self.root / "wcrm-cook2-S25-11")
+        path = self.transcript([self.user("Previous conversation (reference only)", cwd),
+                                self.assistant()])
+        self.stored(path, "check s25", auto=False)
+        bridge = self.bridge_fixture()
+        self.db.execute("INSERT INTO messages VALUES (?,?,?)", (path.stem, "m", json.dumps({
+            "id": "m", "role": "user", "parts": [{"type": "text", "text": "check s25"}]})))
+        page, _ = bridge.session_page("claude", order="assistant_response")
+        self.assertEqual(page[0]["title"], "S25-11")
+
+    def test_unverifiable_legacy_title_in_a_lane_is_kept(self):
+        cwd = str(self.root / "wcrm-cook2-S25-11")
+        path = self.transcript([self.user("hello", cwd), self.assistant()])
+        self.stored(path, "My Own Name", auto=False)
+        bridge = self.bridge_fixture()
+        page, _ = bridge.session_page("claude", order="assistant_response")
+        self.assertEqual(page[0]["title"], "My Own Name")
+
+    def test_each_cli_uses_the_lane_code(self):
+        bridge = self.bridge_fixture()
+        cwd = str(self.root / "project-cook2-s10")
+        for backend in ("codex", "opencode", "antigravity"):
+            with self.subTest(backend=backend):
+                value = {"id": backend + ":native", "backend": backend, "directory": cwd,
+                         "title": "Generated title", "titleAuto": True}
+                self.assertEqual(bridge.apply_lane_title(value)["title"], "S10")
+
+    def test_phase_child_of_a_task_lane_shows_the_lane_code_and_phase(self):
+        cwd = str(self.root / "wcrm-cook2-S25-11")
+        parent = self.transcript([self.user("task", cwd), self.assistant()])
+        child = self.transcript([self.user("phase", cwd), self.assistant()])
+        bridge = self.bridge_fixture()
+        bridge.session_links.parents = mock.Mock(
+            return_value={bridge.relation_key("claude", child.stem): "claude:" + parent.stem})
+        page, _ = bridge.session_page("claude", order="assistant_response")
+        titles = {row["id"]: row["title"] for row in page}
+        self.assertEqual(titles[parent.stem], "S25-11")
+        self.assertEqual(titles[child.stem], "S25-11 · phase")
+
     def bridge_fixture(self):
         bridge = object.__new__(rc.Bridge)
         bridge.accounts = {"fixture": {"hidden": False, "label": "Fixture"}}
@@ -106,6 +168,7 @@ class SessionTitleTest(unittest.TestCase):
         bridge.lock = threading.RLock()
         bridge.closed = threading.Event()
         bridge.pending, bridge.runtimes, bridge.terminal_ids, bridge.helper_ids = {}, {}, set(), set()
+        bridge.attach_policy = rc.DEFAULT_ATTACH_POLICY
         bridge.claude_signals = {"fixture": mock.Mock(live_sessions={})}
         bridge.session_links = mock.Mock(parents=lambda keys: {})
         bridge.refresh_snapshot = lambda *args: None
@@ -159,7 +222,7 @@ class SessionTitleTest(unittest.TestCase):
         self.stored(path, "check s25", auto=False)
         bridge = self.bridge_fixture()
         page, _ = bridge.session_page("claude", order="assistant_response")
-        self.assertEqual(page[0]["title"], "wcrm-cook2-S25")
+        self.assertEqual(page[0]["title"], "S25")
 
     def test_legacy_fallback_title_yields_to_native_names(self):
         cwd = str(self.root / "plain")
@@ -179,7 +242,7 @@ class SessionTitleTest(unittest.TestCase):
         self.stored(path, "First message", auto=False)
         bridge = self.bridge_fixture()
         page, _ = bridge.session_page("claude", order="assistant_response")
-        self.assertEqual(page[0]["title"], "wcrm-cook2-S25")
+        self.assertEqual(page[0]["title"], "S25")
 
 
 if __name__ == "__main__":

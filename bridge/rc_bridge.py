@@ -64,6 +64,9 @@ CLAUDE_IMAGE_INPUT = True
 # own short-lived work and never take typed input from the app.
 DEFAULT_LEADER_PATTERN = r"(?i)-s\d+$"
 DEFAULT_TASK_PATTERN = r"(?i)-s\d+-[^/]+$"
+# The lane code is the trailing `s10` / `s10-01` / `S25-16c` part of a lane
+# directory. It is configurable with the same attach.json as the patterns.
+DEFAULT_LANE_CODE_PATTERN = r"(?i)(s\d+(?:-[a-z0-9]+)*)$"
 ATTACH_POLICIES = ("leaders", "all", "none")
 
 
@@ -71,14 +74,18 @@ class AttachPolicy:
     """Which live background sessions get an automatic `rcc claude attach`."""
 
     def __init__(self, policy="leaders", leader_pattern=DEFAULT_LEADER_PATTERN,
-                 task_pattern=DEFAULT_TASK_PATTERN):
+                 task_pattern=DEFAULT_TASK_PATTERN, lane_code_pattern=DEFAULT_LANE_CODE_PATTERN,
+                 lane_pattern=None):
         if policy not in ATTACH_POLICIES:
             raise ValueError("invalid attach policy")
+        lane_code_pattern = lane_pattern or lane_code_pattern
         self.policy = policy
         self.leader_pattern = leader_pattern
         self.task_pattern = task_pattern
+        self.lane_code_pattern = lane_code_pattern
         self.leader = re.compile(leader_pattern)
         self.task = re.compile(task_pattern)
+        self.lane_code = re.compile(lane_code_pattern)
 
     @staticmethod
     def _name(directory):
@@ -93,6 +100,17 @@ class AttachPolicy:
     def is_leader(self, directory):
         name = self._name(directory)
         return bool(name and self.leader.search(name))
+
+    def lane_title(self, directory):
+        """The uppercase lane code, or the basename when no code can be read."""
+        name = self._name(directory)
+        if not name or not (self.is_leader(directory) or self.is_task(directory)):
+            return ""
+        match = self.lane_code.search(name)
+        if not match:
+            return name
+        code = match.group(1) if self.lane_code.groups else match.group(0)
+        return code.upper()
 
     def auto_attach(self, directory):
         if self.policy == "all":
@@ -123,10 +141,11 @@ def load_attach_policy(home, log=None):
         policy = raw.get("policy", "leaders")
         leader = raw.get("leaderDirectoryPattern", DEFAULT_LEADER_PATTERN)
         task = raw.get("taskDirectoryPattern", DEFAULT_TASK_PATTERN)
+        lane = raw.get("laneCodePattern", raw.get("lanePattern", DEFAULT_LANE_CODE_PATTERN))
         if (not isinstance(policy, str) or not isinstance(leader, str)
-                or not isinstance(task, str)):
+                or not isinstance(task, str) or not isinstance(lane, str)):
             raise ValueError("invalid attach config")
-        return AttachPolicy(policy, leader, task)
+        return AttachPolicy(policy, leader, task, lane)
     except FileNotFoundError:
         return DEFAULT_ATTACH_POLICY
     except (OSError, ValueError, re.error):
@@ -3016,13 +3035,27 @@ class ClaudeFiles:
         self.index = None
 
     def lane_title(self, directory):
-        # A workflow lane (leader/task worktree) is named after its directory so
-        # the first prompt inside it never renames the session.
+        # A workflow lane (leader/task worktree) is named after its code so the
+        # first prompt inside it never renames the session.
         if not directory:
             return ""
-        if self.attach_policy.is_leader(directory) or self.attach_policy.is_task(directory):
-            return AttachPolicy._name(directory)
-        return ""
+        return self.attach_policy.lane_title(directory)
+
+    def matches_user_title(self, path, title):
+        """Whether any real user turn in this transcript has this title text."""
+        want = title.strip()[:120]
+        if not want:
+            return False
+        for row in json_rows(path):
+            if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain") or
+                    row.get("parent_tool_use_id")):
+                continue
+            for part in content_of(row):
+                text = part.get("text")
+                if (part.get("type") == "text" and real_user_title(text) and
+                        text.strip()[:120] == want):
+                    return True
+        return False
 
     def entries(self, directory=None, on_error=None):
         if self.index is not None:
@@ -3948,15 +3981,17 @@ class AntigravityAdapter:
             if not timestamp_seconds(modified):
                 # Unknown metadata is not new activity, including after restart.
                 modified = timestamp(0)
-            result[sid] = {"id": sid, "backend": "antigravity", "directory": directory,
-                           "title": row.get("title") or "Antigravity", "createdAt": row.get("createdAt") if timestamp_seconds(row.get("createdAt")) else timestamp(0),
-                           "createdAtTrusted": bool(timestamp_seconds(row.get("createdAt"))),
-                           "updatedAt": modified,
-                           "status": row.get("status") if row.get("status") in ("busy", "active", "error") else "idle",
-                           "origin": row.get("origin") if row.get("origin") in ("terminal", "desktop", "background")
-                           else session_origin(row.get("entrypoint")),
-                           "state": row.get("state") if row.get("state") in
-                           ("running", "waiting", "finished", "stopped", "idle") else "idle"}
+            value = {"id": sid, "backend": "antigravity", "directory": directory,
+                     "title": row.get("title") or "Antigravity", "titleAuto": True,
+                     "createdAt": row.get("createdAt") if timestamp_seconds(row.get("createdAt")) else timestamp(0),
+                     "createdAtTrusted": bool(timestamp_seconds(row.get("createdAt"))),
+                     "updatedAt": modified,
+                     "status": row.get("status") if row.get("status") in ("busy", "active", "error") else "idle",
+                     "origin": row.get("origin") if row.get("origin") in ("terminal", "desktop", "background")
+                     else session_origin(row.get("entrypoint")),
+                     "state": row.get("state") if row.get("state") in
+                     ("running", "waiting", "finished", "stopped", "idle") else "idle"}
+            result[sid] = self.bridge.apply_lane_title(value)
         return result
 
     def conversation(self, sid):
@@ -4469,11 +4504,21 @@ class CodexAdapter:
         sid = "cdx:" + thread["id"]
         stored = self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
         value = json.loads(stored[0]) if stored else {}
+        stored_title = value.get("title")
+        if thread.get("name"):
+            title, title_auto = thread["name"], False
+        elif stored_title and not self.bridge.title_is_auto(value, dict(value, directory=thread["cwd"])):
+            title, title_auto = stored_title, False
+        else:
+            title, title_auto = thread.get("preview") or stored_title or "Codex", True
         value.update(id=sid, nativeId=thread["id"], backend="codex", directory=thread["cwd"],
-            model=thread.get("model"),
-            title=thread.get("name") or value.get("title") or thread.get("preview") or "Codex",
+            model=thread.get("model"), title=title,
             createdAt=timestamp(thread["createdAt"]), createdAtTrusted=True, updatedAt=timestamp(thread["updatedAt"]),
             status="active" if status == "active" else "error" if status == "systemError" else "idle")
+        if title_auto:
+            value["titleAuto"] = True
+        else:
+            value.pop("titleAuto", None)
         value.setdefault("origin", "terminal")
         value.setdefault("state", "idle")
         if status != "active" and value["state"] in ("running", "waiting"):
@@ -4492,7 +4537,7 @@ class CodexAdapter:
         value["autoArchiveEligible"] = self.bridge.automated_session(value)
         if value["autoArchiveEligible"]:
             value["origin"] = "workflow"
-        return value
+        return self.bridge.apply_lane_title(value)
 
     def turns(self, native):
         return [turn for page in self.pages("thread/turns/list", {"threadId": native,
@@ -6626,14 +6671,15 @@ class LiveSessionWatcher:
         title = row.get("title")
         value = {"id": sid, "backend": "opencode",
                  "title": title if isinstance(title, str) and title.strip() else "OpenCode",
-                 "directory": directory,
+                 "titleAuto": True, "directory": directory,
                  "createdAt": timestamp(created) if created else timestamp(info.st_mtime),
                  "updatedAt": timestamp(updated) if updated else timestamp(info.st_mtime),
                  "createdAtTrusted": bool(created), "status": "idle", "state": "idle",
                  "origin": "terminal", "liveOnTerminal": False,
                  "autoArchiveEligible": self.bridge.automated_session({"id": sid}),
                  "time": {"created": created_ms, "updated": updated_ms}}
-        self._emit("opencode", sid, value, (info.st_mtime_ns, info.st_size))
+        self._emit("opencode", sid, self.bridge.apply_lane_title(value),
+                   (info.st_mtime_ns, info.st_size))
 
     def _antigravity(self, baseline=False):
         with self.bridge.lock:
@@ -9328,16 +9374,50 @@ class Bridge:
                  "sandboxes": sorted(path for path in paths if path != root)}
                 for root, paths in sorted(roots.items())]
 
-    def stored_title_auto(self, stored, native):
-        """Whether a stored title was generated rather than chosen by the user."""
+    def lane_title(self, directory):
+        policy = getattr(self, "attach_policy", None)
+        return policy.lane_title(directory) if policy is not None else ""
+
+    def app_sent_title(self, session, title):
+        """Whether the app stored this exact title as one of its user messages."""
+        want = title.strip()[:120]
+        if not want:
+            return False
+        ids = list(dict.fromkeys(value for value in (session.get("id"), session.get("nativeId"))
+                                 if isinstance(value, str) and value))
+        if not ids:
+            return False
+        marks = ",".join("?" for _ in ids)
+        try:
+            rows = self.db.execute("SELECT value FROM messages WHERE session IN (" + marks + ")",
+                                   tuple(ids)).fetchall()
+        except sqlite3.Error:
+            return False
+        for (raw,) in rows:
+            try:
+                message = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            for part in message.get("parts") or []:
+                text = part.get("text") if isinstance(part, dict) else None
+                if isinstance(text, str) and text.strip()[:120] == want:
+                    return True
+        return False
+
+    def title_is_auto(self, stored, native):
+        """Whether a title was assigned automatically instead of chosen by a user."""
         if stored.get("titleAuto"):
             return True
-        title = stored.get("title") or ""
-        if not isinstance(title, str):
+        if stored.get("titleCustom") or stored.get("titleChosen"):
             return False
-        directory = native.get("directory") or ""
+        title = stored.get("title") or ""
+        if not isinstance(title, str) or not title.strip():
+            return True
+        directory = native.get("directory") or stored.get("directory") or ""
         fallback = "Claude Code · " + (Path(directory).name or "/")
-        if title.strip() == fallback.strip():
+        if title.strip() in ("Claude Code", "Antigravity", "OpenCode", "Codex") or title.strip() == fallback.strip():
             return True
         first = native.get("scannedTitle")
         if not first and native.get("titleNative"):
@@ -9354,7 +9434,49 @@ class Bridge:
                     native["scannedTitle"] = first
                 except (OSError, ValueError):
                     first = ""
-        return bool(first) and title.strip()[:120] == first.strip()[:120]
+        if first and title.strip()[:120] == first.strip()[:120]:
+            return True
+        lane = self.lane_title(directory)
+        if lane:
+            # Legacy rows have no marker. In a lane folder a stored title that
+            # repeats any app-sent or transcript user turn is still automatic.
+            if self.app_sent_title(stored, title):
+                return True
+            aid = native.get("account", stored.get("account", self.default_account))
+            files = self.file_accounts.get(aid)
+            native_id = native.get("nativeId", native.get("id", "").split(":")[-1])
+            path = files.paths.get(native_id) if files else None
+            if path:
+                try:
+                    if files.matches_user_title(path, title):
+                        return True
+                except (OSError, ValueError):
+                    pass
+        return False
+
+    def stored_title_auto(self, stored, native):
+        """Whether a stored title was generated rather than chosen by the user."""
+        return self.title_is_auto(stored, native)
+
+    def apply_lane_title(self, session, parent=None):
+        """Keep the lane code unless the user chose the title themselves."""
+        lane = self.lane_title(session.get("directory"))
+        if not lane:
+            return session
+        title = session.get("title") or ""
+        if not isinstance(title, str):
+            title = ""
+        if (not session.get("titleCustom") and not session.get("titleChosen") and
+                not title.startswith(lane) and self.title_is_auto(session, session)):
+            session["title"] = lane
+            session["titleNative"] = True
+        if (parent and session.get("title") == lane and
+                self.attach_policy.is_task(session.get("directory")) and
+                parent.get("directory") == session.get("directory") and
+                not session.get("handoffFrom") and not session.get("recoveryHistory") and
+                session.get("origin") not in ("app", "desktop")):
+            session["title"] = lane + " · phase"
+        return session
 
     def resolve_title(self, session):
         if not session.pop("titlePending", False):
@@ -9551,8 +9673,12 @@ class Bridge:
                     sessions[sid]["status"] = runtime.status
             parents = self.session_links.parents(self.relation_key(value["backend"], sid)
                                                 for sid, value in sessions.items())
+            relation_values = {self.relation_key(value["backend"], sid): value
+                               for sid, value in sessions.items()}
             for sid, value in sessions.items():
                 self.classify_session(value, sid in app_ids, sid in waiting_ids, parents=parents)
+                self.apply_lane_title(value, relation_values.get(
+                    parents.get(self.relation_key(value["backend"], sid))))
                 # Listing keeps the caller's order contract: response order skips the recovery scan.
                 if order is None if listing else not response_order:
                     self.refresh_recovery(value)
@@ -9634,17 +9760,28 @@ class Bridge:
         self.check_open()
         if sid.startswith("cdx:"):
             with self.codex.checked():
-                return self.codex.session(sid)
+                return self.apply_lane_title(self.codex.session(sid))
         if sid.split(":")[-1] in self.helper_ids:
             raise ApiError(404, "session_not_found", "Không tìm thấy session.")
         if sid.startswith("ses_"):
             if not getattr(self.processes, "available", True):
                 raise ApiError(503, "process_probe_unavailable", "Chưa xác minh được tiến trình CLI.")
-            return dict(self.process_live.get(sid, {}), id=sid, backend="opencode", title="OpenCode",
-                        directory="", createdAt=self.scanned_at or now(), updatedAt=self.scanned_at or now(),
-                        autoArchiveEligible=self.automated_session({"id": sid}),
-                        origin="workflow" if self.automated_session({"id": sid}) else "terminal",
-                        **({} if sid in self.process_live else {"status": "idle", "state": "idle", "liveOnTerminal": False}))
+            value = dict(self.process_live.get(sid, {}), id=sid, backend="opencode",
+                         directory="", createdAt=self.scanned_at or now(), updatedAt=self.scanned_at or now(),
+                         autoArchiveEligible=self.automated_session({"id": sid}),
+                         origin="workflow" if self.automated_session({"id": sid}) else "terminal",
+                         **({} if sid in self.process_live else {"status": "idle", "state": "idle", "liveOnTerminal": False}))
+            value.setdefault("title", "OpenCode")
+            saved = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            if saved:
+                row = json.loads(saved[0])
+                value["directory"] = value.get("directory") or row.get("directory") or ""
+                if value.get("title") == "OpenCode" and row.get("title"):
+                    value["title"] = row["title"]
+                for key in ("titleAuto", "titleChosen", "titleCustom"):
+                    if row.get(key):
+                        value[key] = row[key]
+            return self.apply_lane_title(value)
         # Non-HTTP embedders can read a newly created transcript directly. This
         # lookup is scoped to the requested UUID; it does not rebuild the list.
         stored = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -9697,6 +9834,14 @@ class Bridge:
         self.classify_session(session, app_owned, waiting)
         if check_recovery:
             self.refresh_recovery(session)
+        parent = None
+        parent_key = self.session_links.parent(self.relation_key(session["backend"], session["id"]))
+        if parent_key:
+            row = self.db.execute("SELECT value FROM sessions WHERE id=?",
+                                  (parent_key.split(":", 1)[1],)).fetchone()
+            if row:
+                parent = json.loads(row[0])
+        self.apply_lane_title(session, parent)
         return self.apply_flags(session)
 
     def attach_session(self, sid):
@@ -10345,6 +10490,8 @@ class Bridge:
                    "title": body.get("title", "Claude Code" if backend == "claude" else "Antigravity"), "createdAt": now(),
                    "createdAtTrusted": True,
                    "updatedAt": now(), "status": "idle", "origin": "app", "state": "idle"}
+        if body.get("title"):
+            session["titleChosen"] = True
         if "model" in body:
             session["model"] = body["model"]
         if "permissions" in body:
@@ -10734,10 +10881,10 @@ class Bridge:
         session.pop("error", None)
         session.update(updatedAt=now(), status="idle", origin="app", state="idle", lastUserAt=time.time(), turnEnded=False)
         if session["title"] in ("Claude Code", "Antigravity"):
-            session["title"] = text[:120] or "Ảnh đính kèm"
-            if backend == "claude":
-                # First-message naming is only a fallback; native names above it win.
-                session["titleAuto"] = True
+            lane = self.lane_title(session.get("directory"))
+            session["title"] = lane or text[:120] or "Ảnh đính kèm"
+            # Message-derived names are only a fallback; native names win.
+            session["titleAuto"] = True
         if requested_model:
             session["model"] = requested_model
         self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
@@ -10800,7 +10947,11 @@ class Bridge:
             parts.append({"id": pid + ":" + str(len(parts)), "type": "text", "text": "📎 Ảnh đính kèm: " + image["name"]})
         user = {"id": pid, "role": "user", "createdAt": now(), "parts": parts}
         self.store_message(sid, user)
-        session.update(origin="app", state="idle", status="idle", title=text[:120] if session["title"] == "Codex" else session["title"])
+        if session["title"] == "Codex":
+            session["title"] = self.lane_title(session.get("directory")) or text[:120] or "Ảnh đính kèm"
+            # Message-derived names are only a fallback; native names win.
+            session["titleAuto"] = True
+        session.update(origin="app", state="idle", status="idle")
         self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(session)))
         self.db.commit()
         self.bus.emit("message.created", sid, user, "codex")
