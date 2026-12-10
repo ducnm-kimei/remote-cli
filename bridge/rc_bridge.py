@@ -10774,7 +10774,8 @@ class Bridge:
             self._stop_background_children(session["id"])
             errors = self._force_close_descendants(session)
             if errors:
-                return dict(session, archived=False, errors=errors)
+                return dict(session, archived=bool(self.flag(session["id"]).get("archived")),
+                            errors=errors)
         # Relation scans and SQLite reads never hold the bridge lock.
         if automatic and body["archived"] and self.relation_protected(session, takeover):
             raise ApiError(409, "session_children_open", "Phiên còn phiên con hoặc chưa im đủ 5 phút.")
@@ -10879,6 +10880,10 @@ class Bridge:
             if child in blocked:
                 continue
             sid = child.split(":", 1)[1]
+            # Claude's own subagents run inside the parent process; their ids are
+            # not sessions, so there is nothing separate to close and no error.
+            if re.search(r":agent-[\w-]+$", sid):
+                continue
             try:
                 if self.flag(sid).get("archived"):
                     continue

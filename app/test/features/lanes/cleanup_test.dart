@@ -54,6 +54,7 @@ class _ArchiveWire extends RcBridgeClient {
   _ArchiveWire()
     : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'fixture');
   bool archived = false;
+  List<Map<String, dynamic>> errors = [];
   final queries = <Map<String, String>>[];
   Map<String, dynamic> get row => {
     'id': 'a:fixture',
@@ -66,6 +67,7 @@ class _ArchiveWire extends RcBridgeClient {
     'state': 'finished',
     'origin': 'terminal',
     'archived': archived,
+    'errors': errors,
   };
   @override
   Future<Object?> request(
@@ -242,6 +244,47 @@ void main() {
     );
     expect(await legacy.supportsSessionArchive(), isFalse);
   });
+
+  test(
+    'archive errors are failures; empty errors keep the old result',
+    () async {
+      final wire = _ArchiveWire();
+      addTearDown(wire.close);
+      final client = BridgeSessionClient(
+        wire,
+        AgentBackendId.claude,
+        BridgeBackendInfo.fromJson({
+          'id': 'claude',
+          'installed': true,
+          'capabilities': {'archive': true, 'sessions': true},
+        }),
+      );
+      wire.errors = [
+        {'backend': 'claude', 'id': 'child', 'code': 'child_close_failed'},
+      ];
+      await expectLater(
+        client.updateSession(
+          'claude:a:fixture',
+          directory: '/fixture',
+          archivedAt: now,
+        ),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            contains('phiên con chưa đóng'),
+          ),
+        ),
+      );
+      wire.errors = [];
+      final archived = await client.updateSession(
+        'claude:a:fixture',
+        directory: '/fixture',
+        archivedAt: now,
+      );
+      expect(archived.archivedAt, isNotNull);
+    },
+  );
 
   test('grouping settings persist per server', () async {
     final store = FakeSecureStore();

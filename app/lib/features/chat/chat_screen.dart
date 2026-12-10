@@ -815,10 +815,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ),
         ),
       );
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Không đóng được phiên. Hãy thử lại.')),
+        SnackBar(
+          content: Text(
+            error is StateError
+                ? error.message
+                : 'Không đóng được phiên. Hãy thử lại.',
+          ),
+        ),
       );
     }
   }

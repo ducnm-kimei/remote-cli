@@ -42,6 +42,7 @@ class AccountHandoffWire extends RcBridgeClient {
   bool failArchive = false, failCreate = false, failPrompt = false;
   bool forceArchiveCapability = true;
   RcBridgeException? archiveError;
+  final archiveErrors = <Map<String, dynamic>>[];
   bool acceptLostPrompt = false, loseCreateResponse = false;
   bool nativeLoggedIn = true, antigravityLoggedIn = true;
   final failedPaths = <String>{};
@@ -209,6 +210,7 @@ class AccountHandoffWire extends RcBridgeClient {
           ...rows[id]!,
           'archived': true,
           'archivedAt': DateTime.now().toUtc().toIso8601String(),
+          'errors': archiveErrors,
         };
       }
       return rows[id];

@@ -160,13 +160,11 @@ class SessionCleanupService {
             '/sessions/${Uri.encodeComponent(client.local(fresh.id))}',
             body: {'archived': true, 'reason': 'bulk'},
           );
+          final session = BridgeSession.fromJson(jsonObject(response));
+          if (session.hasErrors) throw StateError(sessionChildrenOpenMessage);
           ref
               .read(lanesControllerProvider(key.serverId).notifier)
-              .updateBridgeSession(
-                client.normalizeSession(
-                  BridgeSession.fromJson(jsonObject(response)),
-                ),
-              );
+              .updateBridgeSession(client.normalizeSession(session));
           return;
         }
       }
@@ -226,6 +224,7 @@ class SessionCleanupService {
       true,
       force: true,
     );
+    if (closed.hasErrors) throw StateError(sessionChildrenOpenMessage);
     ref
         .read(lanesControllerProvider(key.serverId).notifier)
         .updateBridgeSession(client.normalizeSession(closed));
