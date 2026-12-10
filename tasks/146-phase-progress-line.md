@@ -1,34 +1,39 @@
 ---
 id: "146"
-title: Phase chạy bằng claude -p không hiện thành phiên riêng, chỉ hiện một dòng tiến trình trong phiên task
+title: Tiến trình con không lưu phiên (mọi CLI) hiện một dòng trong phiên cha, không thành phiên rỗng
 phase: 5
-depends: ["140", "141"]
+depends: ["140", "141", "143"]
 ---
 ## Mục tiêu
-Phiên `claude -p --no-session-persistence` (phase của workflow) không có transcript nên bấm vào là trống. Không đưa chúng vào danh sách phiên nữa; phiên cha (task) hiện **một dòng** như `Đang chạy: S11-04 · phase B · 3 phút` khi còn phase đang chạy, mất khi phase xong (người dùng chốt, 2026-12-10).
+Phase/tiến trình con chạy một lần (`claude -p`, `codex exec`, `opencode run`, `agy -p`) mà **không để lại phiên đọc được** thì không đưa vào danh sách phiên (bấm vào là trống). Phiên cha (leader/task, **của bất kỳ CLI nào**) hiện **một dòng** `Đang chạy: <nhãn> · <thời gian>` khi còn tiến trình con, mất khi xong (người dùng chốt, 2026-12-10, áp dụng mọi CLI, gồm full OpenCode).
 
-## Dữ liệu đã đo (Claude Code 2.1.341, Mac)
-`claude -p "…" --no-session-persistence --name "S11-04 · phase B"` ghi vào `<config>/sessions/<pid>.json` khi đang chạy:
-`{"pid","sessionId","cwd","startedAt","kind":"interactive","entrypoint":"sdk-cli","name":"S11-04 · phase B","status":"busy"}`.
-- Không có transcript. Xong thì file registry biến mất.
-- Không có `--name` thì không có `name`.
-- Cha của phase lấy từ cây tiến trình (`parentSessionId`), đã chạy đúng.
-- `phase.sh` dòng 125 hiện có `--no-session-persistence` và **chưa** có `--name`: người dùng tự thêm `--name "<task> · phase <x>"` ở workflow.
+## Dữ liệu đã đo
+| CLI | Tiến trình con một lần | Không lưu phiên | Nhãn lấy từ |
+|---|---|---|---|
+| Claude 2.1.341 | `claude -p` | `--no-session-persistence` | `name` trong `<config>/sessions/<pid>.json` (đo: `--name "S11-04 · phase B"` → `name` đúng, `status: busy`, `entrypoint: sdk-cli`; xong thì file mất; không có `--name` thì không có `name`) |
+| OpenCode 1.19.6 | `opencode run` | phase full OC dùng thư mục dữ liệu riêng (`~/.local/share/opencode-workflow-stable`), server chung không thấy | argv `--title <nhãn>` (có trong `opencode run --help`) |
+| Codex 0.161.0 | `codex exec` | `--ephemeral` | không có tuỳ chọn tên: nhãn mặc định |
+| Antigravity 1.5.25 | `agy -p` | chưa thấy tuỳ chọn không lưu | không có tuỳ chọn tên: nhãn mặc định |
+
+- Cha của tiến trình con lấy từ cây tiến trình hoặc cạnh của task 140/143 (đã đo: Claude, Codex, OpenCode, Antigravity đều đúng).
+- `phase.sh` hiện có `--no-session-persistence` và chưa có `--name`; người dùng tự thêm `--name`/`--title` ở workflow.
+- **Chưa đo:** trong full OpenCode, bản thân leader/task (không chỉ phase) có hiện trong danh sách app không (chúng cũng chạy trong thư mục dữ liệu riêng, nếu không `--attach` thì server chung không thấy). Phải đo bằng đúng lệnh của `oc-backend.sh`/`opencode.sh` trước khi code phần OpenCode và ghi kết quả vào báo cáo; nếu leader/task OC không hiện được thì nói rõ, không tự mở rộng phạm vi.
 
 ## Phạm vi (file/thư mục được phép sửa)
 `bridge/rc_bridge.py`, `bridge/tests/`, `app/lib/`, `app/test/`.
 
 ## Yêu cầu chi tiết
-1. Bridge: phiên Claude chỉ có trong registry (không có transcript), `entrypoint: sdk-cli`, có cha xác định được, **không** nằm trong danh sách phiên và không phát `session.created` riêng. Phiên `-p` **có** transcript vẫn là phiên bình thường.
-2. Bridge: phiên cha có trường `activeChildren`: mảng (tối đa 8) `{label, status, startedAt}`; `label` lấy từ `name` trong registry, không có thì `Tiến trình con`; `status` `busy`/`waiting`/`idle`. Cập nhật qua `session.updated` của phiên cha khi có phase bắt đầu hoặc kết thúc; trường luôn gửi (mảng rỗng khi không có).
-3. Bridge: phase đang chạy vẫn tính là "con còn việc" cho việc bảo vệ không đóng cha (task 140); đóng cha thì dừng phase như phiên con thường.
-4. App: màn chat và hàng danh sách của phiên cha hiện một dòng gọn `Đang chạy: <label> · <thời gian>` (nhiều phase thì `<label> +N`), cập nhật thời gian theo giây khi đang mở, biến mất khi mảng rỗng. Không thêm phiên nào vào danh sách.
-5. `label` chỉ là văn bản hiển thị: cắt tối đa 80 ký tự, bỏ ký tự điều khiển, không coi là id.
-6. Phase không có cha xác định được: hiện ở danh sách như hiện nay (không giấu).
-7. Bỏ mục 8 của task 141 ("Phiên này không lưu nội dung") nếu đã làm, vì phiên đó không còn hiện nữa.
+1. Một cách phát hiện chung: tiến trình con của một phiên cha, thuộc 4 CLI ở bảng, **không có phiên đọc được** (Claude: không transcript; Codex: không rollout; OpenCode: không có trên server chung; Antigravity: không có hội thoại) → không vào danh sách phiên và không phát `session.created`. Có phiên đọc được thì vẫn là phiên bình thường.
+2. Phiên cha có trường `activeChildren`: mảng (tối đa 8) `{label, cli, status, startedAt}`, luôn gửi (rỗng khi không có), cập nhật qua `session.updated` của cha khi tiến trình con bắt đầu hoặc kết thúc. `label` theo cột "Nhãn lấy từ"; không có thì `Tiến trình con (<cli>)`.
+3. `label` chỉ để hiển thị: cắt 80 ký tự, bỏ ký tự điều khiển, không coi là id, không ghi log phần argv còn lại (prompt có thể chứa dữ liệu).
+4. Tiến trình con đang chạy vẫn tính là "con còn việc" cho bảo vệ không đóng cha (140); người dùng đóng cha thì dừng tiến trình con như phiên con thường.
+5. App: màn chat và hàng danh sách của cha hiện `Đang chạy: <nhãn> · <thời gian>` (nhiều thì `<nhãn> +N`), thời gian chạy theo giây khi đang mở, biến mất khi mảng rỗng. Không thêm phiên vào danh sách.
+6. Tiến trình con không xác định được cha: hiện ở danh sách như hiện nay.
+7. Bỏ mục "Phiên này không lưu nội dung" của task 141 nếu đã làm.
+8. Lỗi đọc `/proc`/`ps` không làm hỏng danh sách phiên.
 
 ## Tiêu chí nghiệm thu (kiểm tra được)
-Test bridge: registry giả có phase `sdk-cli` có tên, cha là task → không có trong danh sách, `activeChildren` của task có đúng một mục; phase xong → mảng rỗng và có `session.updated`; phase có transcript → vẫn là phiên; không cha → vẫn hiện; tên dài/ký tự lạ được làm sạch. Test app: dòng hiện/ẩn đúng, `+N`, không làm lệch hàng danh sách.
+Test bridge cho **từng CLI** (4): tiến trình con giả không có phiên đọc được, cha là task → không vào danh sách, `activeChildren` đúng nhãn; xong → mảng rỗng + `session.updated`; có phiên đọc được → vẫn là phiên; không cha → vẫn hiện; nhãn dài/ký tự lạ được làm sạch; một CLI khác làm cha của một CLI khác (ví dụ OpenCode task gọi `claude -p`). Test app: dòng hiện/ẩn, `+N`, không lệch hàng.
 
 ## Ngoài phạm vi
-Sửa `phase.sh` (người dùng tự làm), hiện nội dung phase, phase của OpenCode/Codex.
+Sửa script workflow, hiện nội dung của tiến trình con, phiên trong server dùng chung.
