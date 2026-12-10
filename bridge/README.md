@@ -79,6 +79,30 @@ still ask to attach one specific session with `POST /sessions/{id}/attach`
 `POST /sessions/{id}/detach`; detach only stops the bridge-owned attach, never
 the session or its daemon.
 
+## Session tree (task 140)
+
+Claude transcripts can contain a `derived-from` record. The bridge reads it from
+the existing 16 KiB head/tail metadata window (never a full-file scan) and keeps
+the result keyed by the file signature; `METADATA_VERSION` invalidates older
+caches. A `launch`/`subprocess` entry whose `started` id equals this session is
+its opener. A `fork`/`compact` entry records a continuation; the generational
+chain is one tree node, so children of an old id are displayed under the newest
+generation. Openers are resolved to exactly one account; missing or ambiguous
+ids are ignored. Edges and continuations are durable in the same SessionLinks
+SQLite ledger, remain immutable, and reject self-parenting and cycles.
+
+Every listed session now carries `treeParentId` (always present, `null` at a
+root) and the Claude backend advertises capability `sessionTree`. Automatic
+closure (`completed`, inactivity, superseded, `bulk`, `handoff`) still waits for
+open descendants, including queued work, prompts, background jobs and
+grandchildren; continuation generations inherit that protection. A user close
+(manual archive or `force`) instead closes the recorded tree from leaves to
+root through the existing `force` path. A failed child keeps its ancestors open
+while other children still close, and the response contains an `errors` list.
+User-closed native ids are marked by an empty mode-0600 file under
+`<state>/closed/` (directory 0700); restoring the session removes the marker so
+external wrappers can open it again.
+
 ## Connection-screen login (task 029)
 
 The SSH-only `--auth-action status|login|save --auth-backend claude|antigravity

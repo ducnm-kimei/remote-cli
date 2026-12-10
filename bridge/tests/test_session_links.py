@@ -303,7 +303,7 @@ class BridgeTreeTest(unittest.TestCase):
             self.scan()
         self.assertTrue(self.flag(parent)["archived"])
 
-    def test_manual_archive_bypasses_open_child_and_restore_keeps_parent_interactive(self):
+    def test_manual_archive_closes_tree_and_restore_keeps_parent_interactive(self):
         parent, _ = self.transcript(age=1000)
         child, _ = self.transcript(age=0)
         self.bridge.session_links.add("claude:" + parent, "claude:" + child)
@@ -312,7 +312,8 @@ class BridgeTreeTest(unittest.TestCase):
         self.bridge.archive(parent, {"archived": True})
         self.assertTrue(self.flag(parent)["archived"])
         self.assertEqual(self.flag(parent)["archivedBy"], "manual")
-        self.assertFalse(self.flag(child).get("archived", False))
+        self.assertTrue(self.flag(child)["archived"])
+        self.assertEqual(self.flag(child)["archivedBy"], "manual")
         self.bridge.archive(parent, {"archived": False})
         self.assertFalse(self.value(parent)["autoArchiveEligible"])
         # A restore starts a new five-minute window, also across a restart.
@@ -324,11 +325,7 @@ class BridgeTreeTest(unittest.TestCase):
         self.clock += 120
         self.scan()
         self.assertTrue(self.flag(child)["archived"])
-        # The parent stays for one more window after its child closed.
-        self.scan()
-        self.assertFalse(self.flag(parent)["archived"])
-        self.clock += 301
-        self.scan()
+        # The restored parent archives after its own five-minute window.
         self.assertTrue(self.flag(parent)["archived"])
 
     def test_completion_does_not_skip_unarchived_idle_child_and_unknown_is_held(self):

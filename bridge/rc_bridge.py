@@ -371,6 +371,8 @@ class SessionLinks:
                 CREATE INDEX IF NOT EXISTS launch_opener ON launches(opener);
                 CREATE TABLE IF NOT EXISTS protections(id TEXT PRIMARY KEY, pinned INTEGER, until REAL);
                 CREATE TABLE IF NOT EXISTS native_children(id TEXT PRIMARY KEY, path TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS lineage(id TEXT PRIMARY KEY, previous TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS lineage_previous ON lineage(previous);
             """)
         os.chmod(self.database, 0o600)
 
@@ -407,6 +409,8 @@ class SessionLinks:
             return cache[key]
 
         for opener, opened, pid, started in edges:
+            if self._newest_in(db, opener) == self._newest_in(db, opened):
+                raise ValueError("A continuation node cannot open itself")
             prior = self.validate_edge(opener, opened, parent_of)
             if not prior:
                 db.execute("INSERT INTO edges VALUES (?,?)", (opened, opener))
@@ -570,6 +574,133 @@ class SessionLinks:
                                          ",".join("?" for _ in batch) + ")", batch))
         return result
 
+    @staticmethod
+    def _newest_in(db, key):
+        seen = set()
+        while key and key not in seen:
+            seen.add(key)
+            row = db.execute("SELECT id FROM lineage WHERE previous=? ORDER BY rowid DESC LIMIT 1",
+                             (key,)).fetchone()
+            if not row:
+                return key
+            key = row[0]
+        return key
+
+    @staticmethod
+    def _members_in(db, key):
+        """Newest generation first, then each earlier generation of the same node."""
+        newest = SessionLinks._newest_in(db, key)
+        members, seen, current = [], set(), newest
+        while current and current not in seen:
+            members.append(current)
+            seen.add(current)
+            row = db.execute("SELECT previous FROM lineage WHERE id=?", (current,)).fetchone()
+            current = row[0] if row else None
+        return members
+
+    @staticmethod
+    def _children_in(db, key):
+        return [row[0] for row in db.execute("SELECT opened FROM edges WHERE opener=?", (key,))]
+
+    @staticmethod
+    def _opener_in(db, key):
+        row = db.execute("SELECT opener FROM edges WHERE opened=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def add_lineage(self, previous, newer):
+        """Record fork/compact continuation; the oldest generation keeps its opener."""
+        previous, newer = session_ref(previous), session_ref(newer)
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._add_lineage(db, previous, newer)
+
+    @staticmethod
+    def _add_lineage(db, previous, newer):
+        if previous == newer:
+            return
+        row = db.execute("SELECT previous FROM lineage WHERE id=?", (newer,)).fetchone()
+        if row:
+            return
+        # An existing path newer -> ... -> previous would close a cycle.
+        seen, current = set(), newer
+        while current and current not in seen:
+            seen.add(current)
+            row = db.execute("SELECT id FROM lineage WHERE previous=? ORDER BY rowid DESC LIMIT 1",
+                             (current,)).fetchone()
+            if not row:
+                break
+            current = row[0]
+            if current == previous:
+                return
+        db.execute("INSERT INTO lineage VALUES (?,?)", (newer, previous))
+
+    def add_lineages(self, pairs):
+        normalized = [(session_ref(previous), session_ref(newer)) for previous, newer in pairs]
+        if not normalized:
+            return
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for previous, newer in normalized:
+                self._add_lineage(db, previous, newer)
+
+    def same_node(self, first, second):
+        first, second = session_ref(first), session_ref(second)
+        with self.lock, self.connect() as db:
+            return self._newest_in(db, first) == self._newest_in(db, second)
+
+    def tree_parent(self, key):
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            return self._tree_parent(db, key)
+
+    @staticmethod
+    def _tree_parent(db, key):
+        newest = SessionLinks._newest_in(db, key)
+        members = SessionLinks._members_in(db, newest)
+        parent = None
+        for member in members:
+            parent = SessionLinks._opener_in(db, member)
+            if parent:
+                break
+        if not parent:
+            return None
+        parent = SessionLinks._newest_in(db, parent)
+        return None if parent in members else parent
+
+    def tree_parents(self, keys):
+        keys = list(dict.fromkeys(session_ref(key) for key in keys))
+        result = {}
+        if not keys:
+            return result
+        with self.lock, self.connect() as db:
+            for key in keys:
+                result[key] = self._tree_parent(db, key)
+        return result
+
+    def descendants(self, key):
+        """Canonical descendants in bottom-up order as (child, parent) pairs."""
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            root = self._newest_in(db, key)
+            pairs, seen = [], set()
+
+            def walk(node):
+                if node in seen:
+                    return
+                seen.add(node)
+                children = []
+                for member in self._members_in(db, node):
+                    children.extend(self._children_in(db, member))
+                for raw in dict.fromkeys(children):
+                    child = self._newest_in(db, raw)
+                    if child in seen:
+                        continue
+                    walk(child)
+                    pairs.append((child, node))
+
+            walk(root)
+            return pairs
+
     def protect(self, key, pinned, until):
         with self.lock, self.connect() as db:
             db.execute("INSERT OR REPLACE INTO protections VALUES (?,?,?)", (session_ref(key), int(pinned), until))
@@ -586,9 +717,11 @@ class SessionLinks:
     def held(self, key):
         with self.lock, self.connect() as db:
             key = session_ref(key)
-            row = db.execute("SELECT pinned,until FROM protections WHERE id=?", (key,)).fetchone()
-            leases = list(db.execute("SELECT pid,started FROM leases WHERE id=?", (key,)))
-        if row and (row[0] or (row[1] or 0) > self.clock()):
+            rows, leases = [], []
+            for member in self._members_in(db, key):
+                rows.extend(db.execute("SELECT pinned,until FROM protections WHERE id=?", (member,)))
+                leases.extend(db.execute("SELECT pid,started FROM leases WHERE id=?", (member,)))
+        if any(row[0] or (row[1] or 0) > self.clock() for row in rows):
             return True
         for pid, started in leases:
             actual = process_started(pid)
@@ -647,38 +780,56 @@ class SessionLinks:
         degraded = degraded_native or unknown(key)
         observations = []
         with self.connect() as db:
-            def parent_of(child):
-                row = db.execute("SELECT opener FROM edges WHERE opened=?", (child,)).fetchone()
-                return row[0] if row else None
+            lineage_present = db.execute("SELECT 1 FROM lineage LIMIT 1").fetchone() is not None
+
+            def members_of(owner):
+                return SessionLinks._members_in(db, owner) if lineage_present else [owner]
+
+            def newest(child):
+                return SessionLinks._newest_in(db, child) if lineage_present else child
 
             def children_of(parent):
-                return [row[0] for row in db.execute("SELECT opened FROM edges WHERE opener=?", (parent,))]
+                found = []
+                for member in members_of(parent):
+                    found.extend(SessionLinks._children_in(db, member))
+                return list(dict.fromkeys(newest(child) for child in found))
+
+            def parent_of(child):
+                for member in members_of(child):
+                    opener = SessionLinks._opener_in(db, member)
+                    if opener:
+                        return opener
+                return None
 
             def launched(owner):
-                return db.execute("SELECT 1 FROM launches WHERE opener=? LIMIT 1", (owner,)).fetchone() is not None
+                return any(db.execute("SELECT 1 FROM launches WHERE opener=? LIMIT 1",
+                                      (member,)).fetchone() is not None for member in members_of(owner))
 
             def node(child):
                 row = db.execute("SELECT closed_at,seen FROM nodes WHERE id=?", (child,)).fetchone()
                 return (row[0], row[1]) if row else (None, 0)
 
             def held(owner):
-                row = db.execute("SELECT pinned,until FROM protections WHERE id=?", (owner,)).fetchone()
-                if row and (row[0] or (row[1] or 0) > moment):
-                    return True
-                for pid, started in db.execute("SELECT pid,started FROM leases WHERE id=?", (owner,)):
-                    actual = process_started(pid)
-                    if actual is not None and int(actual) == int(started):
+                for member in members_of(owner):
+                    row = db.execute("SELECT pinned,until FROM protections WHERE id=?", (member,)).fetchone()
+                    if row and (row[0] or (row[1] or 0) > moment):
                         return True
-                    if actual is None:
-                        try:
-                            os.kill(pid, 0)
+                    for pid, started in db.execute("SELECT pid,started FROM leases WHERE id=?", (member,)):
+                        actual = process_started(pid)
+                        if actual is not None and int(actual) == int(started):
                             return True
-                        except ProcessLookupError:
-                            pass
-                        except OSError:
-                            return True
+                        if actual is None:
+                            try:
+                                os.kill(pid, 0)
+                                return True
+                            except ProcessLookupError:
+                                pass
+                            except OSError:
+                                return True
                 return False
 
+            if except_opened is not None:
+                except_opened = newest(except_opened)
             direct = children_of(key)
             if except_opened is not None and parent_of(except_opened) != key:
                 return {"blocked": True, "readyAt": None, "hasChildren": bool(direct),
@@ -690,7 +841,7 @@ class SessionLinks:
                 blocked = degraded or key_held
                 return {"blocked": blocked, "readyAt": None, "hasChildren": False,
                         "reason": reason(blocked) if not key_held else "child_running"}
-            visited, latest = {key}, 0
+            visited, latest = set(members_of(key)), 0
             blocked = degraded
             todo = list(direct)
             if todo == [except_opened]:
@@ -702,7 +853,7 @@ class SessionLinks:
                 if len(visited) > 256:
                     blocked = child_unknown = True
                     break
-                child = todo.pop()
+                child = newest(todo.pop())
                 # Only an explicitly named direct child can take over the source.
                 if child == except_opened and parent_of(child) == key:
                     continue
@@ -3023,7 +3174,7 @@ def real_user_title(text):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 12
+    METADATA_VERSION = 13
 
     def __init__(self, projects, db=None, attach_policy=None):
         self.projects = Path(projects)
@@ -3136,6 +3287,8 @@ class ClaudeFiles:
         first_user = previous.get("scannedTitle", "") if info.st_size > 16384 else ""
         interactive = previous.get("interactiveSession", False)
         pending_todos = previous.get("unfinishedTodos", False)
+        derived_opener = previous.get("derivedOpener")
+        derived_previous = previous.get("derivedPrevious")
         response = ClaudeResponseMetadata()
         with path.open("rb") as stream:
             head = stream.read(16384)
@@ -3184,6 +3337,19 @@ class ClaudeFiles:
                         name = row.get("aiTitle")
                         if name and (index == 1 or not previous_ai):
                             ai_title = name
+                    elif kind == "derived-from" and isinstance(row.get("sessions"), list):
+                        # Only the opener and the immediately previous generation
+                        # matter; null ids and unknown entry types are ignored.
+                        for source in row["sessions"]:
+                            if not isinstance(source, dict) or source.get("type") == "unknown":
+                                continue
+                            source_id, via, started = source.get("id"), source.get("via"), source.get("started")
+                            if not isinstance(source_id, str) or not source_id:
+                                continue
+                            if via in ("launch", "subprocess") and started == path.stem:
+                                derived_opener = source_id
+                            elif via in ("fork", "compact") and source_id != path.stem:
+                                derived_previous = source_id
                     elif index == 0 and kind == "user" and not first_user and not row.get("isMeta"):
                         first_user = next((p.get("text", "").strip()[:120] for p in content_of(row)
                                            if p.get("type") == "text" and real_user_title(p.get("text"))), "")
@@ -3262,6 +3428,10 @@ class ClaudeFiles:
             session["titleAi"] = ai_title
         if first_user:
             session["scannedTitle"] = first_user
+        if derived_opener:
+            session["derivedOpener"] = derived_opener
+        if derived_previous:
+            session["derivedPrevious"] = derived_previous
         if scanned_first and not bounded:
             session["firstUserScanned"] = True
         if bounded and not title and info.st_size > len(head):
@@ -7748,6 +7918,34 @@ class Bridge:
             modified = max(modified, timestamp_seconds(self.agy.status_modified.get(native)))
         return max(modified, flag.get("activityAt") or 0)
 
+    def _native_id(self, sid):
+        row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        value = json.loads(row[0]) if row else {}
+        native = value.get("nativeId") or sid.split(":")[-1]
+        return native if isinstance(native, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,200}", native) else None
+
+    def mark_session_closed(self, sid):
+        """An empty 0600 marker tells external wrappers not to reopen this native id."""
+        native = self._native_id(sid)
+        if not native:
+            return
+        directory = self.state / "closed"
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(directory, 0o700)
+            private_file(directory / native, "")
+        except OSError:
+            pass
+
+    def clear_session_closed(self, sid):
+        native = self._native_id(sid)
+        if not native:
+            return
+        try:
+            (self.state / "closed" / native).unlink()
+        except OSError:
+            pass
+
     def set_archive(self, sid, archived, activity, manual=False, reason=None, native=True):
         if sid.startswith("cdx:") and native:
             with self.codex.checked():
@@ -7762,6 +7960,10 @@ class Bridge:
                 self.db.execute("UPDATE session_flags SET archived=0,restored_at=?,restore_hold=?,force_closed_at=NULL WHERE id=?",
                                 (at, time.time() if manual else None, sid))
                 self.force_closed.pop(sid, None)
+        if archived and manual:
+            self.mark_session_closed(sid)
+        elif not archived:
+            self.clear_session_closed(sid)
         backend = "codex" if sid.startswith("cdx:") else "antigravity" if sid.startswith("agy:") else "claude"
         self.session_links.observe(self.relation_key(backend, sid), archived, self.clock())
 
@@ -8006,6 +8208,76 @@ class Bridge:
             key = session_ref({"backend": backend, "id": self.session_id(id)})
         return key
 
+    def _claude_key_for_native(self, native, preferred=None):
+        """Resolve one native id to exactly one account; ambiguity means no edge."""
+        if not isinstance(native, str) or not re.fullmatch(r"[\w:-]{1,200}", native):
+            return None
+        found = []
+        for aid, files in self.file_accounts.items():
+            indexed = any(Path(name).stem == native for _, name, _ in files.index or [])
+            if indexed or native in files.paths:
+                found.append(aid)
+        found = list(dict.fromkeys(found))
+        if not found and preferred in self.accounts and ":" not in native:
+            return self.relation_key("claude", preferred + ":" + native)
+        if len(found) != 1:
+            return None
+        return self.relation_key("claude", found[0] + ":" + native)
+
+    def _derived_metadata(self, value):
+        if value.get("derivedOpener") or value.get("derivedPrevious"):
+            return value
+        if value.get("backend") != "claude":
+            return {}
+        account = value.get("account") or self.default_account
+        files = self.file_accounts.get(account)
+        if files is None:
+            return {}
+        native = value.get("nativeId") or value["id"].split(":")[-1]
+        path = files.paths.get(native)
+        if path is None:
+            path = next((Path(name) for _, name, _ in files.index or [] if Path(name).stem == native), None)
+        if path is None:
+            return {}
+        cached = files.cache.get(str(path))
+        return cached[1] if cached else {}
+
+    def sync_derived_links(self, values):
+        """Persist launch/subprocess openers and fork/compact continuations."""
+        edges, pairs = [], []
+        for value in values:
+            if value.get("backend") != "claude":
+                continue
+            meta = self._derived_metadata(value)
+            opener, previous = meta.get("derivedOpener"), meta.get("derivedPrevious")
+            if not opener and not previous:
+                continue
+            own_key = self.relation_key("claude", value["id"])
+            account = value.get("account") or self.default_account
+            if opener:
+                key = self._claude_key_for_native(opener)
+                if key and key != own_key:
+                    edges.append((key, own_key))
+            if previous and previous != (value.get("nativeId") or value["id"].split(":")[-1]):
+                key = self._claude_key_for_native(previous, account)
+                if key and key != own_key:
+                    pairs.append((key, own_key))
+        if pairs:
+            try:
+                self.session_links.add_lineages(pairs)
+            except (ValueError, TypeError):
+                pass
+        if edges:
+            edges = [edge for edge in edges if not self.session_links.same_node(*edge)]
+            try:
+                self.session_links.add_many(edges)
+            except (ValueError, TypeError):
+                for edge in edges:
+                    try:
+                        self.session_links.add(*edge)
+                    except (ValueError, TypeError):
+                        pass
+
     def relation_closed(self, key, seen=False):
         ref = ref_json(key)
         with self.session_links.connect() as db:
@@ -8062,8 +8334,23 @@ class Bridge:
         try:
             value = self.session(ref["id"], check_recovery=False)
             if (value.get("state") in ("running", "waiting") or value.get("status") in ("busy", "active") or
+                    value.get("waitingFor") or
                     self.process_live.get(value["id"], {}).get("liveKind") == "headless"):
                 return False
+            sid = value["id"]
+            if any(request.get("request", {}).get("sessionId") == sid for request in self.pending.values()):
+                return False
+            try:
+                if self.terminal_queue.rows(sid):
+                    return False
+            except Exception:
+                return None
+            if value.get("backend") == "claude":
+                account = self.account_for(value)
+                native = value.get("nativeId") or sid.split(":")[-1]
+                _, _, jobs = self.signal_snapshots.get(account, (False, {}, {}))
+                if (jobs.get(native) or {}).get("state") in ("blocked", "needs", "running", "working"):
+                    return False
             self.session_links.observe(key, bool(value.get("archived")))
             return bool(value.get("archived"))
         except ApiError as error:
@@ -8379,6 +8666,7 @@ class Bridge:
                 candidates.append((sid, source))
             elif not flag.get("archived"):
                 held[self.inactivity_age_reason(source, flag, cutoff)] += 1
+        self.sync_derived_links(sources.values())
         parents = self.session_links.parents(
             self.relation_key(source["backend"], sid) for sid, source in candidates)
         changed, archived = 0, 0
@@ -8974,9 +9262,11 @@ class Bridge:
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
-                item.setdefault("capabilities", {}).update(archive=True, complete=True, forceArchive=True)
+                item.setdefault("capabilities", {}).update(
+                    archive=True, complete=True, forceArchive=True, sessionTree=True)
             backend["capabilities"]["terminalQueue"] = True
             backend["capabilities"]["bgAttach"] = True
+            backend["capabilities"]["sessionTree"] = True
             if include_codex:
                 result["backends"].append(dict(codex if codex and "id" in codex else {
                     "id": "codex", "installed": bool(self.codex_binary),
@@ -8997,7 +9287,7 @@ class Bridge:
     def sessions(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
         return self.session_page(backend, limit, before, directory, account, archived)[0]
 
-    def classify_session(self, session, app_owned=False, waiting=False, parents=None):
+    def classify_session(self, session, app_owned=False, waiting=False, parents=None, tree_parents=None):
         if app_owned:
             session["origin"] = "app"
         session.setdefault("origin", "terminal")
@@ -9015,6 +9305,13 @@ class Bridge:
         if parent:
             parent_backend, parent_id = parent.split(":", 1)
             session["parentSessionId"] = parent_id if parent_backend == session["backend"] else parent
+        tree_parent = self.session_links.tree_parent(key) if tree_parents is None else tree_parents.get(key)
+        session["treeParentId"] = None
+        if tree_parent:
+            tree_backend, tree_id = tree_parent.split(":", 1)
+            session["treeParentId"] = tree_id if tree_backend == session["backend"] else tree_parent
+        else:
+            session["treeParentId"] = session.get("parentSessionId")
         session["liveOnTerminal"] = False
         signal_row = None
         if session.get("backend") == "claude":
@@ -9118,6 +9415,7 @@ class Bridge:
             # a real runtime/process signal clears the marker for future turns.
             if runtime or external or signal_row:
                 self.force_closed.pop(sid, None)
+                self.clear_session_closed(sid)
                 self.db.execute("UPDATE session_flags SET force_closed_at=NULL WHERE id=?", (sid,))
             else:
                 session.update(status="idle", state="idle", liveOnTerminal=False)
@@ -9474,7 +9772,9 @@ class Bridge:
                 self.attach_policy.is_task(session.get("directory")) and
                 parent.get("directory") == session.get("directory") and
                 not session.get("handoffFrom") and not session.get("recoveryHistory") and
-                session.get("origin") not in ("app", "desktop")):
+                session.get("origin") not in ("app", "desktop") and
+                # A Claude phase is `claude -p`; a reopened task session is not one.
+                (session.get("backend") != "claude" or session.get("origin") == "workflow")):
             session["title"] = lane + " · phase"
         return session
 
@@ -9526,7 +9826,10 @@ class Bridge:
                 self.check_open()
                 if refresh:
                     self.codex.archive_inactive()
-                return self.codex.session_page(limit, before, directory, archived)
+                rows, cursor = self.codex.session_page(limit, before, directory, archived)
+                for row in rows:
+                    row.setdefault("treeParentId", None)
+                return rows, cursor
         response_order = not listing and order == "assistant_response"
         cursors = {}
         if before:
@@ -9671,12 +9974,14 @@ class Bridge:
             for sid, runtime in self.runtimes.items():
                 if sid in sessions:
                     sessions[sid]["status"] = runtime.status
-            parents = self.session_links.parents(self.relation_key(value["backend"], sid)
-                                                for sid, value in sessions.items())
-            relation_values = {self.relation_key(value["backend"], sid): value
-                               for sid, value in sessions.items()}
+            self.sync_derived_links(sessions.values())
+            keys = [self.relation_key(value["backend"], sid) for sid, value in sessions.items()]
+            parents = self.session_links.parents(keys)
+            tree_parents = self.session_links.tree_parents(keys)
+            relation_values = dict(zip(keys, sessions.values()))
             for sid, value in sessions.items():
-                self.classify_session(value, sid in app_ids, sid in waiting_ids, parents=parents)
+                self.classify_session(value, sid in app_ids, sid in waiting_ids, parents=parents,
+                                      tree_parents=tree_parents)
                 self.apply_lane_title(value, relation_values.get(
                     parents.get(self.relation_key(value["backend"], sid))))
                 # Listing keeps the caller's order contract: response order skips the recovery scan.
@@ -9882,6 +10187,11 @@ class Bridge:
             if body["archived"] and self.own_archive_protected(session):
                 raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ; không thể lưu trữ.")
             automatic = body.get("reason") in ("bulk", "handoff")
+        if body["archived"] and not automatic:
+            # A user close cascades through the recorded forest, children first.
+            errors = self._force_close_descendants(session)
+            if errors:
+                return dict(session, archived=False, errors=errors)
         # Relation scans and SQLite reads never hold the bridge lock.
         if automatic and body["archived"] and self.relation_protected(session, takeover):
             raise ApiError(409, "session_children_open", "Phiên còn phiên con hoặc chưa im đủ 5 phút.")
@@ -9966,8 +10276,51 @@ class Bridge:
             self.bus.emit("session.updated", sid, current, current["backend"])
             return current
 
-    def force_archive(self, sid):
+    def _force_close_descendants(self, session):
+        """Close every recorded descendant bottom-up; leave ancestors on failure."""
+        key = self.relation_key(session["backend"], session["id"])
+        try:
+            pairs = self.session_links.descendants(key)
+        except Exception as error:
+            log_internal_error(self.log, "sessions.tree_descendants_error", error)
+            return [{"code": "relation_unknown", "message": "Không đọc được quan hệ phiên."}]
+        parent_of = {child: parent for child, parent in pairs}
+        blocked, errors = set(), []
+
+        def block(child):
+            while child:
+                blocked.add(child)
+                child = parent_of.get(child)
+
+        for child, _parent in pairs:
+            if child in blocked:
+                continue
+            sid = child.split(":", 1)[1]
+            try:
+                if self.flag(sid).get("archived"):
+                    continue
+                self.force_archive(sid, cascade=False)
+                if not self.flag(sid).get("archived"):
+                    raise ApiError(409, "child_close_failed", "Không đóng được phiên con.")
+            except Exception as error:
+                block(child)
+                ref = ref_json(child)
+                errors.append({"backend": ref["backend"], "id": ref["id"],
+                               "code": getattr(error, "code", "child_close_failed"),
+                               "message": getattr(error, "message", "Không đóng được phiên con.")})
+        return errors
+
+    def force_archive(self, sid, cascade=True):
         sid = self.session_id(sid)
+        if cascade:
+            with self.lock:
+                root = self.session(sid, check_recovery=False)
+            errors = self._force_close_descendants(root)
+            if errors:
+                result = dict(root)
+                result["archived"] = bool(self.flag(root["id"]).get("archived"))
+                result["errors"] = errors
+                return result
         if sid.startswith("cdx:"):
             with self.lock:
                 session = self.session(sid, check_recovery=False)

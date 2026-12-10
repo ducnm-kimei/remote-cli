@@ -145,14 +145,17 @@ class SessionTitleTest(unittest.TestCase):
     def test_phase_child_of_a_task_lane_shows_the_lane_code_and_phase(self):
         cwd = str(self.root / "wcrm-cook2-S25-11")
         parent = self.transcript([self.user("task", cwd), self.assistant()])
-        child = self.transcript([self.user("phase", cwd), self.assistant()])
+        child = self.transcript([dict(self.user("phase", cwd), entrypoint="sdk-cli"), self.assistant()])
+        reopened = self.transcript([dict(self.user("task", cwd), entrypoint="cli"), self.assistant()])
         bridge = self.bridge_fixture()
         bridge.session_links.parents = mock.Mock(
-            return_value={bridge.relation_key("claude", child.stem): "claude:" + parent.stem})
+            return_value={bridge.relation_key("claude", row.stem): "claude:" + parent.stem
+                          for row in (child, reopened)})
         page, _ = bridge.session_page("claude", order="assistant_response")
         titles = {row["id"]: row["title"] for row in page}
         self.assertEqual(titles[parent.stem], "S25-11")
         self.assertEqual(titles[child.stem], "S25-11 · phase")
+        self.assertEqual(titles[reopened.stem], "S25-11")
 
     def bridge_fixture(self):
         bridge = object.__new__(rc.Bridge)
@@ -170,7 +173,8 @@ class SessionTitleTest(unittest.TestCase):
         bridge.pending, bridge.runtimes, bridge.terminal_ids, bridge.helper_ids = {}, {}, set(), set()
         bridge.attach_policy = rc.DEFAULT_ATTACH_POLICY
         bridge.claude_signals = {"fixture": mock.Mock(live_sessions={})}
-        bridge.session_links = mock.Mock(parents=lambda keys: {})
+        bridge.session_links = mock.Mock(parents=lambda keys: {}, tree_parents=lambda keys: {})
+        bridge.sync_derived_links = lambda values: None
         bridge.refresh_snapshot = lambda *args: None
         bridge.refresh_recovery = lambda value: None
         bridge.classify_session = lambda *args, **kwargs: None
