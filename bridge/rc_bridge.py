@@ -2221,6 +2221,12 @@ def content_of(row):
     return [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
 
 
+def task_notification(row):
+    """Bridge/CLI background-task notices are protocol records, not user text."""
+    origin = row.get("origin")
+    return isinstance(origin, dict) and origin.get("kind") == "task-notification"
+
+
 def message_id(row):
     message = row.get("message")
     return str((message.get("id") if isinstance(message, dict) else None) or row.get("uuid") or "")
@@ -2269,6 +2275,8 @@ def claude_message_usage(row):
 def normal_message(row, outputs=None):
     role = row.get("type")
     if role not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta"):
+        return None
+    if task_notification(row):
         return None
     if row.get("error") and auth_required(row, "claude"):
         return None
@@ -2353,6 +2361,8 @@ class ClaudeResponseMetadata:
 
     def consume(self, row):
         if row.get("isSidechain") or row.get("parent_tool_use_id") or row.get("isMeta"):
+            return
+        if task_notification(row):
             return
         kind, parts = row.get("type"), content_of(row)
         message = row.get("message")
@@ -3335,6 +3345,8 @@ class ClaudeTurnMetadata:
     def consume(self, row):
         if row.get("isSidechain") or row.get("parent_tool_use_id"):
             return
+        if task_notification(row):
+            return
         kind = row.get("type")
         message = row.get("message")
         message = message if isinstance(message, dict) else {}
@@ -3442,7 +3454,7 @@ class ClaudeFiles:
             return False
         for row in json_rows(path):
             if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain") or
-                    row.get("parent_tool_use_id")):
+                    row.get("parent_tool_use_id") or task_notification(row)):
                 continue
             for part in content_of(row):
                 text = part.get("text")
@@ -3616,7 +3628,8 @@ class ClaudeFiles:
                                 derived_opener = source_id
                             elif via in ("fork", "compact") and source_id != path.stem:
                                 derived_previous = source_id
-                    elif index == 0 and kind == "user" and not first_user and not row.get("isMeta"):
+                    elif (index == 0 and kind == "user" and not first_user and
+                          not row.get("isMeta") and not task_notification(row)):
                         first_user = next((p.get("text", "").strip()[:120] for p in content_of(row)
                                            if p.get("type") == "text" and real_user_title(p.get("text"))), "")
                     turn.consume(row)
@@ -3627,8 +3640,9 @@ class ClaudeFiles:
                     if limit and not limit.get("warning"):
                         last_limit = limit
                     elif (row.get("type") == "result" and not row.get("is_error") or
-                          row.get("type") == "user" and any(p.get("type") == "text" and real_user_title(p.get("text"))
-                                                            for p in content_of(row))):
+                          row.get("type") == "user" and not task_notification(row) and
+                          any(p.get("type") == "text" and real_user_title(p.get("text"))
+                              for p in content_of(row))):
                         last_limit = None
                     last_user_at = max(last_user_at, turn.last_user_at)
                     message = row.get("message")
@@ -3655,7 +3669,7 @@ class ClaudeFiles:
                     created = created or row.get("timestamp")
                     entrypoint = entrypoint or row.get("entrypoint")
                 if (row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain") or
-                        row.get("parent_tool_use_id")):
+                        row.get("parent_tool_use_id") or task_notification(row)):
                     continue
                 first_user = next((part.get("text", "").strip()[:120] for part in content_of(row)
                                    if part.get("type") == "text" and real_user_title(part.get("text"))), "")
@@ -13014,6 +13028,10 @@ class ClaudeProcess:
         kind = row.get("type")
         if row.get("parent_tool_use_id"):
             return  # Nested agent frames cannot mutate the main assistant message.
+        if task_notification(row):
+            # A resumed session announces killed background tasks first. Its
+            # result is not the bridge-sent turn and must not finish the turn.
+            return
         error_frame = (kind == "error" or row.get("error") or row.get("is_error") or row.get("isApiErrorMessage") or
                        row.get("apiError") == "usage_limit_reached" or
                        str(row.get("subtype", "")).startswith("error") or

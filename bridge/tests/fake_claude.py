@@ -13,6 +13,31 @@ def send(value):
     print(json.dumps(value), flush=True)
 
 
+def ask_permission(config):
+    server = config["mcpServers"]["rcbridge"]
+    helper = subprocess.Popen([server["command"]] + server["args"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "approve", "arguments": {
+            "tool_name": "Bash", "input": {"command": "pwd"}, "tool_use_id": "tool-1"}}}]
+    helper.stdin.write("\n".join(json.dumps(row) for row in requests) + "\n")
+    helper.stdin.flush()
+    replies = [json.loads(helper.stdout.readline()) for _ in range(3)]
+    decision = json.loads(replies[-1]["result"]["content"][0]["text"])
+    Path("permission.decision").write_text(json.dumps(decision))
+    helper.stdin.close()
+    helper.wait(timeout=3)
+    helper.stdout.close()
+
+
+def task_notification_frames():
+    path = Path(__file__).parent / "fixtures" / "claude_task_notification_stream.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 if "--version" in sys.argv:
     print("2.1.337 (Claude Code)")
     sys.exit(0)
@@ -76,24 +101,20 @@ for line in sys.stdin:
         continue
     if text == "wait":
         time.sleep(60)
+    if text == "task-notification":
+        frames = task_notification_frames()
+        notice = next(index for index, row in enumerate(frames)
+                      if row.get("type") == "result" and
+                      (row.get("origin") or {}).get("kind") == "task-notification")
+        for row in frames[:notice + 1]:
+            send(row)
+        Path("notification.emitted").write_text("1")
+        ask_permission(config)
+        for row in frames[notice + 1:]:
+            send(row)
+        continue
     if text.startswith("permission"):
-        server = config["mcpServers"]["rcbridge"]
-        helper = subprocess.Popen([server["command"]] + server["args"], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, text=True)
-        requests = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "approve", "arguments": {
-                "tool_name": "Bash", "input": {"command": "pwd"}, "tool_use_id": "tool-1"}}}]
-        helper.stdin.write("\n".join(json.dumps(row) for row in requests) + "\n")
-        helper.stdin.flush()
-        replies = [json.loads(helper.stdout.readline()) for _ in range(3)]
-        decision = json.loads(replies[-1]["result"]["content"][0]["text"])
-        Path("permission.decision").write_text(json.dumps(decision))
-        helper.stdin.close()
-        helper.wait(timeout=3)
-        helper.stdout.close()
+        ask_permission(config)
     mid = "msg_" + message["uuid"]
     def event(payload):
         send({"type": "stream_event", "session_id": sid, "event": payload})
