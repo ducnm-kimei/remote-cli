@@ -9,6 +9,14 @@ import 'assistant_response.dart';
 
 DateTime _latest(DateTime a, DateTime? b) => b != null && b.isAfter(a) ? b : a;
 
+bool _temporarySessionTitle(String? title) {
+  final value = title?.trim() ?? '';
+  return value.isEmpty ||
+      value == 'Claude Code' ||
+      value == 'Antigravity' ||
+      value.startsWith('Claude Code · ');
+}
+
 bool _activityEvent(String type) =>
     type.startsWith('message.') ||
     type.startsWith('permission.') ||
@@ -320,7 +328,16 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           ? jsonString(info['waitingFor'])
           : old?.waitingFor,
       model: info.containsKey('model') ? jsonString(info['model']) : old?.model,
-      title: jsonString(info['title']) ?? old?.title ?? session.title,
+      title: () {
+        final incoming = jsonString(info['title']);
+        final previous = old?.title ?? session.title;
+        if (incoming == null ||
+            (_temporarySessionTitle(incoming) &&
+                !_temporarySessionTitle(previous))) {
+          return previous;
+        }
+        return incoming;
+      }(),
       directory: session.directory.isEmpty
           ? project.worktree
           : session.directory,

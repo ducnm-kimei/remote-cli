@@ -6483,6 +6483,18 @@ def _epoch_seconds(value):
     return number / 1000.0 if number > 100000000000 else number
 
 
+TEMPORARY_SESSION_TITLES = frozenset({"Claude Code", "Antigravity"})
+
+
+def temporary_session_title(title):
+    """True for placeholder names used while a session has no real title yet."""
+    if not isinstance(title, str):
+        return True
+    value = title.strip()
+    return (not value or value in TEMPORARY_SESSION_TITLES
+            or value.startswith("Claude Code · "))
+
+
 class LiveSessionWatcher:
     """Cheap per-backend directory/stat watcher that emits session events."""
 
@@ -6709,6 +6721,35 @@ class LiveSessionWatcher:
         except Exception:
             pass
 
+    def _stored_title(self, sid):
+        try:
+            with self.bridge.lock:
+                row = self.bridge.db.execute(
+                    "SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        try:
+            stored = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        title = stored.get("title") if isinstance(stored, dict) else None
+        return title if not temporary_session_title(title) else None
+
+    def _session_value(self, sid, value):
+        pending = bool(value.get("titlePending"))
+        title = value.get("title")
+        if not (pending or temporary_session_title(title)):
+            return value
+        stored = self._stored_title(sid)
+        value = dict(value)
+        if stored:
+            value["title"] = stored
+        else:
+            value.pop("title", None)
+        return value
+
     def _emit(self, backend, sid, value, fingerprint):
         key = self._key(backend, sid)
         created = key not in self.known
@@ -6717,6 +6758,7 @@ class LiveSessionWatcher:
         self.known[key] = fingerprint
         if not isinstance(value, dict):
             return
+        value = self._session_value(sid, value)
         self.bridge.bus.emit("session.created" if created else "session.updated",
                              sid, value, backend)
 

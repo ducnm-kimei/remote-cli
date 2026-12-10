@@ -213,6 +213,36 @@ void main() {
     expect(partial.lanes['ses_1']!.title, 'Renamed');
   });
 
+  test('temporary titles never overwrite a real session name', () {
+    var state = apply(
+      initial(),
+      event('session.updated', {
+        'info': {'id': 'ses_1', 'title': 'S10-01'},
+      }),
+    );
+    expect(state.lanes['ses_1']!.title, 'S10-01');
+    for (final temp in [
+      'Claude Code',
+      'Claude Code · backend',
+      'Antigravity',
+    ]) {
+      state = apply(
+        state,
+        event('session.updated', {
+          'info': {'id': 'ses_1', 'title': temp},
+        }),
+      );
+      expect(state.lanes['ses_1']!.title, 'S10-01');
+    }
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': {'id': 'ses_1', 'title': 'S10-02'},
+      }),
+    );
+    expect(state.lanes['ses_1']!.title, 'S10-02');
+  });
+
   test('child sessions stay hidden for creation and updates', () {
     var state = apply(initial(), created('ses_child', parentId: 'ses_1'));
     expect(state.lanes.keys, ['ses_1']);

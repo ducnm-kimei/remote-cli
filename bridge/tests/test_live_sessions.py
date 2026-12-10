@@ -81,6 +81,42 @@ class LiveSessionsTest(unittest.TestCase):
                                     if e["type"] == "session.updated" and e["sessionId"] == sid])
         self.assertEqual(len(updated), 1)
 
+    def title_pending_transcript(self, sid, directory):
+        path = self.projects / "p-project" / (sid + ".jsonl")
+        path.parent.mkdir(exist_ok=True)
+        head = {"type": "assistant", "cwd": directory,
+                "timestamp": "2026-12-05T10:01:42.717386Z",
+                "message": {"role": "assistant", "model": "m",
+                            "content": [{"type": "text", "text": "hi"}]}}
+        filler = {"type": "assistant", "cwd": directory,
+                  "message": {"role": "assistant",
+                              "content": [{"type": "text", "text": "x" * 1024}]}}
+        path.write_text(json.dumps(head) + "\n" + (json.dumps(filler) + "\n") * 40)
+        return path
+
+    def test_transcript_keeps_stored_title_instead_of_placeholder(self):
+        sid = str(uuid.uuid4())
+        with self.bridge.lock:
+            self.bridge.db.execute(
+                "INSERT OR REPLACE INTO sessions (id,value) VALUES (?,?)",
+                (sid, json.dumps({"id": sid, "backend": "claude", "title": "S10-01"})))
+            self.bridge.db.commit()
+        self.title_pending_transcript(sid, str(self.work))
+        found = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                  if e["sessionId"] == sid])
+        self.assertTrue(found)
+        for record in found:
+            self.assertEqual(record["data"].get("title"), "S10-01")
+
+    def test_transcript_without_stored_title_omits_placeholder(self):
+        sid = str(uuid.uuid4())
+        self.title_pending_transcript(sid, str(self.work))
+        found = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                  if e["sessionId"] == sid])
+        self.assertTrue(found)
+        for record in found:
+            self.assertNotIn("title", record["data"])
+
     def test_claude_registry_emits_created_for_live_pid(self):
         sessions = self.work / "sessions"
         sessions.mkdir()
