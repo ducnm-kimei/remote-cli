@@ -3100,7 +3100,7 @@ class ClaudeFiles:
         previous_agent = previous.get("titleAgent", "")
         previous_ai = previous.get("titleAi", "")
         custom_title, agent_name, ai_title = previous_custom, previous_agent, previous_ai
-        first_user = previous.get("scannedTitle", "")
+        first_user = previous.get("scannedTitle", "") if info.st_size > 16384 else ""
         interactive = previous.get("interactiveSession", False)
         pending_todos = previous.get("unfinishedTodos", False)
         response = ClaudeResponseMetadata()
