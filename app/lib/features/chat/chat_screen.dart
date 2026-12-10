@@ -950,11 +950,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final bgClient = selectedClient is BridgeSessionClient
         ? selectedClient
         : null;
+    final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
     final canBgAttach = shouldOfferBgAttach(
       supported: capabilities.bgAttach && bgClient != null,
       liveKind: state.liveKind,
+      terminalSynced: queueState.synced,
+      injectable: queueState.injectable,
     );
-    final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
     final queueItems = queueState.items;
     final queueMode = terminalQueueActive(
       capability: capabilities.terminalQueue,

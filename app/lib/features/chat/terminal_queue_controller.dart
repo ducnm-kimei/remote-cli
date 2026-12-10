@@ -32,6 +32,7 @@ class TerminalQueueState {
     this.items = const [],
     this.loaded = false,
     this.injectable,
+    this.synced = false,
     this.refreshing = false,
     this.error,
     this.storageError,
@@ -40,6 +41,9 @@ class TerminalQueueState {
   final List<TerminalQueueItem> items;
   final bool loaded;
   final bool? injectable;
+
+  /// Whether the server has answered, so a null [injectable] means no terminal.
+  final bool synced;
   final bool refreshing;
   final String? error;
   final String? storageError;
@@ -52,6 +56,7 @@ class TerminalQueueState {
     bool? loaded,
     bool? injectable,
     bool clearInjectable = false,
+    bool? synced,
     bool? refreshing,
     String? error,
     bool clearError = false,
@@ -61,6 +66,7 @@ class TerminalQueueState {
     items: items ?? this.items,
     loaded: loaded ?? this.loaded,
     injectable: clearInjectable ? null : injectable ?? this.injectable,
+    synced: synced ?? this.synced,
     refreshing: refreshing ?? this.refreshing,
     error: clearError ? null : error ?? this.error,
     storageError: clearStorageError ? null : storageError ?? this.storageError,
@@ -150,6 +156,8 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
               item,
         ],
         injectable: snapshot.injectable,
+        clearInjectable: snapshot.injectable == null,
+        synced: true,
         loaded: true,
         refreshing: false,
         clearError: !silent,

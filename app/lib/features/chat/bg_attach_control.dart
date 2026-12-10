@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 bool shouldOfferBgAttach({
   required bool supported,
   required String? liveKind,
-}) => supported && liveKind == 'bg';
+  required bool terminalSynced,
+  required bool? injectable,
+}) => supported && liveKind == 'bg' && terminalSynced && injectable != true;
 
 class BgAttachControl extends StatefulWidget {
   const BgAttachControl({super.key, required this.attach});
