@@ -231,6 +231,30 @@ class HeadlessTest(unittest.TestCase):
         value = self.value(sid)
         self.assertEqual((value["state"], value["liveOnTerminal"], value["liveKind"]), ("finished", True, "interactive"))
 
+    def test_registered_headless_worker_is_not_taken_for_the_session_writing_in_its_cwd(self):
+        # A cook phase runs `claude -p` in the task's directory while the task session keeps
+        # writing its transcript there. The registry names the worker's own session, so the
+        # same-cwd guess must not turn it into the task session.
+        task, _ = self.session_fixture(finished=False)
+        worker = str(uuid.uuid4())
+        directory = self.configs[0] / "sessions"
+        directory.mkdir()
+        started = int(time.time()) - 1
+        (directory / "123.json").write_text(json.dumps({"pid": 123, "sessionId": worker, "procStart": started,
+            "status": "busy", "kind": "interactive", "entrypoint": "sdk-cli", "cwd": str(self.work)}))
+        self.open_bridge()
+        rows = {**self.process(None, 123), **self.process(task, 124, headless=False)}
+        environment = {123: {"CLAUDE_CODE_SESSION_ID": task}}
+        self.bridge.scan_at = None
+        with mock.patch.object(rc, "process_snapshot", return_value=rows), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.work)), \
+                mock.patch.object(rc, "process_environments", return_value=environment):
+            self.bridge.refresh_snapshot(refresh=True)
+        self.assertNotEqual(self.value(task).get("liveKind"), "headless")
+        self.assertIn(self.bridge.default_account + ":" + worker, self.bridge.background_suppressed |
+                      {self.bridge.session_id(worker)})
+        self.assertEqual(1, self.bridge.background_work_value(self.bridge.session_id(task))["count"])
+
     def test_regular_http_reads_snapshot_header_without_process_agy_or_directory_scan(self):
         self.session_fixture()
         self.open_bridge()

@@ -11617,7 +11617,10 @@ class Bridge:
             sid, candidates = None, []
             if backend == "claude":
                 candidates = by_native.get(native, []) if native else []
-                if not native and headless:
+                # A process the registry already names owns that exact session. The same-cwd
+                # guess is only for processes nobody has identified: a cook phase runs
+                # `claude -p` in the task's directory while the task keeps writing there.
+                if not native and headless and pid not in registry:
                     cwd = unidentified.get(pid)
                     if cwd and list(unidentified.values()).count(cwd) == 1:
                         slug = re.sub(r"[^a-zA-Z0-9]", "-", cwd)
