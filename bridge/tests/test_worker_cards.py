@@ -480,6 +480,173 @@ class WorkerCardsTest(unittest.TestCase):
             self.assertNotIn(str(self.work), json.dumps(card))
 
 
+class OpenCodeWorkerCardsTest(unittest.TestCase):
+    """161: an OpenCode child session (parentID) is a card in its opener's chat."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="opencode-workers-")
+        self.work = Path(self.temp.name)
+        self.home = self.work / "home"
+        self.storage = self.home / ".local/share/opencode/storage"
+        (self.storage / "session" / "p").mkdir(parents=True)
+        (self.storage / "todo").mkdir(parents=True)
+        self.bridge = rc.Bridge("pw", state=self.work / "state", binary=False, agy_binary=False,
+                                home=self.home, heartbeat_seconds=0.05)
+        self.directory = self.work / "proj-S15-09"
+        self.directory.mkdir()
+        self.epoch = int(time.time()) - 600
+        # Serve the last complete snapshot instead of running a real process scan.
+        self.bridge.scan_at = time.monotonic()
+        self.bridge._snapshot_scan_ok = True
+        self.bridge.scanned_at = rc.timestamp(time.time())
+
+    def tearDown(self):
+        self.bridge.close()
+        self.temp.cleanup()
+
+    def native(self):
+        return "ses_" + uuid.uuid4().hex[:12]
+
+    def session_file(self, sid, parent=None, created=None):
+        path = self.storage / "session" / "p" / (sid + ".json")
+        created = created or self.epoch
+        value = {"id": sid, "directory": str(self.directory),
+                 "time": {"created": created * 1000, "updated": (created + 1) * 1000}}
+        if parent:
+            value["parentID"] = parent
+        path.write_text(json.dumps(value))
+        return path
+
+    def todo_file(self, sid, items):
+        (self.storage / "todo" / (sid + ".json")).write_text(json.dumps(items))
+
+    def child(self, parent, todos=None):
+        sid = self.native()
+        self.session_file(sid, parent=parent)
+        self.bridge.opencode_native_parents = getattr(self.bridge, "opencode_native_parents", {})
+        self.bridge.opencode_native_parents[sid] = parent
+        self.bridge.session_links.add("opencode:" + parent, "opencode:" + sid)
+        self.bridge.remember_session_provenance(sid, True)
+        if todos is not None:
+            self.todo_file(sid, todos)
+        return sid
+
+    def parent(self):
+        sid = self.native()
+        self.session_file(sid)
+        self.bridge.remember_session_provenance(sid, True)
+        return sid
+
+    def sessions(self):
+        self.bridge.scan_at = time.monotonic()
+        rows, _ = self.bridge.session_page("opencode")
+        return {row["id"]: row for row in rows}
+
+    def cards(self, sid):
+        self.bridge.worker_cards_cache[sid] = self.bridge.worker_cards(sid)
+        return [row for row in self.bridge.messages(sid, 100, None) if row.get("type") == "workerTask"]
+
+    @staticmethod
+    def steps(done, total):
+        return [{"content": "step " + str(index),
+                 "status": "completed" if index < done else "pending"} for index in range(total)]
+
+    def test_the_session_file_parent_id_is_recorded_as_a_worker_edge(self):
+        parent = self.parent()
+        sid = self.native()
+        path = self.session_file(sid, parent=parent)
+        self.bridge.live_watcher._opencode_file(path, path.stat())
+        self.assertEqual(self.bridge.opencode_native_parents.get(sid), parent)
+        self.assertEqual(self.bridge.session_links.parent("opencode:" + sid),
+                         "opencode:" + parent)
+
+    def test_opencode_children_become_cards_not_sessions(self):
+        parent = self.parent()
+        first = self.child(parent, self.steps(2, 5))
+        second = self.child(parent)
+        with self.bridge.lock:
+            self.bridge.process_live[first] = {"status": "active", "state": "running",
+                                               "liveOnTerminal": False, "liveKind": "headless",
+                                               "backend": "opencode"}
+        rows = self.sessions()
+        self.assertIn(parent, rows)
+        self.assertNotIn(first, rows)
+        self.assertNotIn(second, rows)
+        cards = self.cards(parent)
+        self.assertEqual(len(cards), 2)
+        self.assertEqual({card["backend"] for card in cards}, {"opencode"})
+        by_session = {card["sessionId"]: card for card in cards}
+        self.assertEqual(by_session[first]["progress"], {"done": 2, "total": 5})
+        self.assertEqual(by_session[first]["status"], "running")
+        self.assertIsNone(by_session[second]["progress"])
+        self.assertEqual(by_session[second]["status"], "finished")
+        for card in cards:
+            for key in ("id", "title", "startedAt", "updatedAt", "createdAt"):
+                self.assertIn(key, card)
+            self.assertNotIn(str(self.work), json.dumps(card))
+
+    def test_pinned_and_app_opened_children_stay_visible(self):
+        parent = self.parent()
+        pinned = self.child(parent)
+        self.bridge.session_links.protect("opencode:" + pinned, True, None)
+        app = self.child(parent)
+        with self.bridge.lock:
+            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (app, json.dumps({
+                "id": app, "backend": "opencode", "origin": "app", "title": "mine",
+                "directory": str(self.directory), "parentSessionId": parent})))
+            self.bridge.db.commit()
+        rows = self.sessions()
+        self.assertIn(pinned, rows)
+        self.assertIn(app, rows)
+        self.assertEqual(self.cards(parent), [])
+
+    def test_more_than_the_card_limit_folds_into_one_line(self):
+        parent = self.parent()
+        for index in range(5):
+            self.child(parent, self.steps(index % 2, 4))
+        cards = self.bridge.worker_cards(parent, limit=3)
+        self.assertEqual(len(cards), 4)
+        self.assertEqual(3, len([card for card in cards if card["id"].startswith("worker:")]))
+        (more,) = [card for card in cards if card["id"].startswith("workers-more:")]
+        self.assertEqual(more["title"], "+2 tiến trình khác")
+        self.assertEqual(more["backend"], "opencode")
+
+    def test_log_never_contains_todo_text(self):
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        logging.getLogger().addHandler(handler)
+        logging.getLogger().setLevel(logging.DEBUG)
+        self.addCleanup(logging.getLogger().removeHandler, handler)
+        parent = self.parent()
+        self.child(parent, [{"content": "SECRET-OPENCODE-TODO", "status": "completed"}])
+        self.cards(parent)
+        self.assertNotIn("SECRET-OPENCODE-TODO", stream.getvalue())
+        self.assertNotIn(str(self.work), stream.getvalue())
+
+
+class AntigravityWorkerCardsTest(unittest.TestCase):
+    """161 survey: agy exposes no trustworthy parent->child relation, so hide nothing."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="agy-workers-")
+        self.work = Path(self.temp.name)
+        self.home = self.work / "home"
+        (self.home / ".local/share/opencode/storage/session/p").mkdir(parents=True)
+        self.bridge = rc.Bridge("pw", state=self.work / "state", binary=False, agy_binary=False,
+                                home=self.home, heartbeat_seconds=0.05)
+
+    def tearDown(self):
+        self.bridge.close()
+        self.temp.cleanup()
+
+    def test_a_session_without_a_trusted_parent_is_never_hidden(self):
+        row = {"id": "agy:" + str(uuid.uuid4()), "backend": "antigravity",
+               "directory": str(self.work), "origin": "terminal",
+               "autoArchiveEligible": True, "status": "idle", "state": "idle"}
+        self.assertEqual(self.bridge.hide_workers([row]), [row])
+        self.assertEqual(self.bridge.worker_cards(row["id"]), [])
+
+
 class CodexWorkerCardsTest(unittest.TestCase):
     """A Codex worker (exec thread) reports its plan through update_plan in the rollout."""
     request = None

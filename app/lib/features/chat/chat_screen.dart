@@ -915,7 +915,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       projectId: widget.lane.projectId,
       projectRoot: widget.lane.projectRoot,
       updatedAt: DateTime.now(),
-      backend: task.backend,
+      backend: task.backend ?? widget.lane.backend,
       accountId: task.backend == widget.lane.backend
           ? widget.lane.accountId
           : null,

@@ -22,7 +22,7 @@ class WorkerTask {
   });
 
   final String id;
-  final AgentBackendId backend;
+  final AgentBackendId? backend;
   final String status;
   final String title;
   final int? done;
@@ -58,7 +58,7 @@ class WorkerTask {
     final data = jsonObject(part.data['workerTask']);
     final backend = AgentBackendId.parse(data['backend']);
     final id = jsonString(data['id']);
-    if (backend == null || id == null) return null;
+    if (id == null) return null;
     final progress = jsonObject(data['progress']);
     final done = progress['done'];
     final total = progress['total'];
@@ -117,7 +117,14 @@ class WorkerTaskCard extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                CliLogo(task.backend, size: 28),
+                if (task.backend case final backend?)
+                  CliLogo(backend, size: 28)
+                else
+                  const Icon(
+                    Icons.smart_toy_outlined,
+                    key: ValueKey('cli-logo-unknown'),
+                    size: 28,
+                  ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
