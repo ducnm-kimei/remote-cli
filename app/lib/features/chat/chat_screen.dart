@@ -1453,6 +1453,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             ],
                           ),
                         ),
+                      SlowNetworkNotice(connection: serverConnection),
                       if (serverConnection.status ==
                           ConnectionStatus.reconnecting)
                         ReconnectingBanner(

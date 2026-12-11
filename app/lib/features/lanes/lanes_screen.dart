@@ -219,6 +219,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                   ),
                 ],
               ),
+            SlowNetworkNotice(connection: connection),
             if (connection.status == ConnectionStatus.reconnecting)
               ReconnectingBanner(
                 connection: connection,

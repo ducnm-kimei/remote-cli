@@ -1,0 +1,199 @@
+import 'dart:async';
+
+import '../ssh/ssh_connector.dart';
+import '../ssh/ssh_keepalive.dart';
+
+enum SshPathKind { urgent, bulk }
+
+class SshPathEvent {
+  const SshPathEvent(this.path, this.reason, this.at);
+  final SshPathKind path;
+  final String reason;
+  final DateTime at;
+}
+
+/// Races a replacement against the existing socket. No request timeout can
+/// close either transport. Raw inbound bytes and ping replies both prove life.
+class SshPath {
+  SshPath({
+    required this.kind,
+    required this.connect,
+    required this.onChange,
+    required this.onEvent,
+    this.beforeRetire,
+    SshConnection? initial,
+  }) {
+    if (initial != null) _adopt(initial);
+  }
+
+  final SshPathKind kind;
+  final Future<SshConnection> Function(ConnectionCancellation) connect;
+  final void Function() onChange;
+  final void Function(SshPathEvent) onEvent;
+  final Future<void> Function(SshConnection next)? beforeRetire;
+  final changes = StreamController<void>.broadcast(sync: true);
+  SshConnection? active;
+  SshKeepalive? _monitor;
+  StreamSubscription<void>? _activity;
+  ConnectionCancellation? _candidate;
+  Timer? _deadline;
+  Timer? _retry;
+  bool slow = false;
+  bool lost = false;
+  bool _closed = false;
+  bool _initial = false;
+  int revision = 0;
+  bool get recovering => _candidate != null;
+
+  void _record(String reason) =>
+      onEvent(SshPathEvent(kind, reason, DateTime.now().toUtc()));
+
+  void _adopt(SshConnection ssh) {
+    active = ssh;
+    lost = false;
+    slow = false;
+    _monitor?.stop();
+    unawaited(_activity?.cancel());
+    _monitor = SshKeepalive(
+      ping: () async {
+        await ssh.probe();
+        received(ssh);
+      },
+      onLost: () => replace('silent_30s'),
+      onSlow: (value) {
+        if (_closed || !identical(active, ssh)) return;
+        slow = value;
+        onChange();
+      },
+    )..start();
+    if (ssh is SshReceiveActivity) {
+      _activity = (ssh as SshReceiveActivity).received.listen((_) {
+        received(ssh);
+      });
+    }
+    unawaited(
+      ssh.done.then<void>(
+        (_) => _socketClosed(ssh),
+        onError: (Object _) => _socketClosed(ssh),
+      ),
+    );
+  }
+
+  void received(SshConnection source) {
+    if (_closed || !identical(source, active)) return;
+    _monitor?.received();
+    if (_candidate != null) {
+      _cancelRace();
+      _record('old_recovered');
+      lost = false;
+      slow = false;
+      onChange();
+    }
+  }
+
+  void _socketClosed(SshConnection ssh) {
+    if (_closed || !identical(active, ssh)) return;
+    // A closed socket cannot win the race through a delayed ping completion.
+    active = null;
+    _monitor?.stop();
+    unawaited(ssh.close().catchError((Object _) {}));
+    replace('socket_closed');
+  }
+
+  void startBulk() {
+    if (_closed || active != null || _candidate != null) return;
+    _initial = true;
+    replace('initial');
+  }
+
+  void probe() {
+    final ssh = active;
+    if (_closed || ssh == null) return;
+    unawaited(
+      ssh.probe().then<void>((_) => received(ssh), onError: (Object _) {}),
+    );
+  }
+
+  void replace(String reason) {
+    if (_closed) return;
+    if (_candidate != null) {
+      if (reason != 'network_changed' && reason != 'socket_closed') return;
+      _cancelRace();
+    }
+    if (reason != 'initial') _initial = false;
+    if (!_initial) _record(reason);
+    _deadline ??= Timer(const Duration(seconds: 30), () {
+      if (_closed) return;
+      lost = !_initial;
+      if (lost) _record('replacement_timeout');
+      slow = lost;
+      onChange();
+    });
+    _open();
+  }
+
+  void _open() {
+    if (_closed) return;
+    final cancellation = ConnectionCancellation();
+    _candidate = cancellation;
+    unawaited(() async {
+      try {
+        final ssh = await connect(cancellation);
+        if (_closed ||
+            cancellation.isCancelled ||
+            !identical(_candidate, cancellation)) {
+          await ssh.close();
+          return;
+        }
+        final previous = active;
+        _candidate = null; // The winning socket keeps its authentication token.
+        _cancelRace();
+        _adopt(ssh);
+        revision++;
+        if (previous != null) await beforeRetire?.call(ssh);
+        if (_closed || !identical(active, ssh)) return;
+        if (!_initial) _record('replacement_ready');
+        _initial = false;
+        changes.add(null);
+        onChange();
+        // Notify subscribers first: they can start new streams before disposing
+        // the old channel. The application clients and their URLs stay stable.
+        if (previous != null && !identical(previous, ssh)) {
+          unawaited(previous.close());
+        }
+      } catch (_) {
+        if (_closed ||
+            cancellation.isCancelled ||
+            !identical(_candidate, cancellation)) {
+          return;
+        }
+        // A failed bulk connection remains optional. Retry independently without
+        // resetting the original 30-second replacement deadline.
+        _retry = Timer(const Duration(seconds: 5), _open);
+      }
+    }());
+  }
+
+  void _cancelRace() {
+    _candidate?.cancel();
+    _candidate = null;
+    _deadline?.cancel();
+    _deadline = null;
+    _retry?.cancel();
+    _retry = null;
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _cancelRace();
+    _monitor?.stop();
+    unawaited(_activity?.cancel());
+    final connected = active;
+    active = null;
+    if (connected != null) {
+      unawaited(connected.close().catchError((Object _) {}));
+    }
+    unawaited(changes.close());
+  }
+}

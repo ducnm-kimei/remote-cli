@@ -776,10 +776,11 @@ void main() {
     };
     lanes.emitEvent(chatEvent('reconnected'));
     await _flush();
-    expect(state().olderCursor, 'new-gap');
-    await controller().loadOlder().timeout(const Duration(seconds: 3));
-    await controller().loadOlder().timeout(const Duration(seconds: 3));
-    await controller().loadOlder().timeout(const Duration(seconds: 3));
+    expect(state().olderCursor, 'end-gap');
+    expect(
+      state().messages.map((m) => m.info.id),
+      history.map((m) => m.info.id),
+    );
     await controller().loadOlder().timeout(const Duration(seconds: 3));
     expect(
       state().messages.map((m) => m.info.id),

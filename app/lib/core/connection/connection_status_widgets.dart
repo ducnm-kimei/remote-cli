@@ -2,6 +2,28 @@ import 'package:flutter/material.dart';
 
 import 'connection_manager.dart';
 
+class SlowNetworkNotice extends StatelessWidget {
+  const SlowNetworkNotice({super.key, required this.connection});
+  final ServerConnection connection;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!connection.slowNetwork && connection.lostPaths.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      key: const ValueKey('slow-network-notice'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Text(
+        connection.lostPaths.isNotEmpty
+            ? 'Mất kết nối đường ${connection.lostPaths.map((path) => path.name == 'urgent' ? 'gấp' : 'tải').join(', ')}. Đang thử lại…'
+            : 'mạng chậm',
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
+    );
+  }
+}
+
 class ReconnectingBanner extends StatelessWidget {
   const ReconnectingBanner({
     super.key,

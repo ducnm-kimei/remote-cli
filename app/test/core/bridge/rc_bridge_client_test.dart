@@ -549,15 +549,21 @@ void main() {
     expect(failures, 0);
   });
 
-  test('two REST timeouts report a failure for health probing', () async {
-    server.listen((request) {});
-    var failures = 0;
-    client.onTransportFailure = () => failures++;
-    for (var i = 0; i < 2; i++) {
-      await expectLater(client.permissions(), throwsA(isA<TimeoutException>()));
-    }
-    expect(failures, 1);
-  });
+  test(
+    'REST deadlines do not interrupt the event stream or SSH transport',
+    () async {
+      server.listen((request) {});
+      var failures = 0;
+      client.onTransportFailure = () => failures++;
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          client.permissions(),
+          throwsA(isA<TimeoutException>()),
+        );
+      }
+      expect(failures, 0);
+    },
+  );
 
   test(
     'history has an independent timeout and does not count as transport loss',

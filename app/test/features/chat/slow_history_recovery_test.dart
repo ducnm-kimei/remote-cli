@@ -125,7 +125,7 @@ void main() {
       isFalse,
       reason: 'History timeouts must never close SSH.',
     );
-    expect(connector.calls, 1);
+    expect(connector.calls, 2);
     expect(historyReady.isCompleted, isTrue);
     expect(state.connected, isTrue);
     expect(state.loading, isFalse);

@@ -55,6 +55,28 @@ private SQLite database for session metadata, message overlays and durable promp
 IDs, and temporary private MCP sockets/configuration. Logs contain lifecycle/error
 codes only. Prompt text, CLI stdout/stderr and auth output never enter logs.
 
+## Transport and slow request diagnostics (task 153)
+
+Each app server uses two authenticated, host-key-pinned SSH connections. Events,
+permissions, questions, prompt submission and interrupt use the urgent connection;
+history, session lists, attachments and other work use the bulk connection. Bulk
+opens after the app is ready and falls back to urgent while unavailable. Each
+connection independently races a replacement after 30 seconds without inbound
+bytes or a ping reply, retaining the existing socket for another 30 seconds.
+Network changes and socket closure start that race immediately. HTTP deadlines
+never disconnect SSH. The app shows “mạng chậm” after 10 seconds of silence and
+keeps a bounded, content-free reconnect history in server settings.
+
+For slow (at least 1 second) or failed HTTP requests, `http.request` retains
+`duration_ms` and adds `receive_ms`, `process_ms`, `write_ms`, `request_bytes`
+and `response_bytes`. Receive time includes request line, headers and body;
+processing includes routing, backend work and JSON encoding; write time includes
+headers, body write and flush to the socket. Request bytes include HTTP headers;
+response bytes count the JSON body accepted by the writer. These are bridge-side
+measurements, so write completion does not measure delivery to the phone. Routes
+use literal templates such as `/sessions/:id/messages`; IDs, query strings,
+credentials and content are excluded. SSE is excluded from slow request logs.
+
 ## Background attach policy (task 134)
 
 A background session (`claude --bg`) gets a detached `rcc claude attach` only

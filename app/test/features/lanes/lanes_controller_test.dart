@@ -140,30 +140,33 @@ void main() {
     },
   );
 
-  test('SSE connected/reconnected resnapshots and removes stale lane/request state', () async {
-    ready();
-    await flushAsync();
-    streams.single.emit(const OpencodeEvent(type: 'server.connected'));
-    await flushAsync();
-    expect(client.snapshots, 2);
-    streams.single.emit(const OpencodeEvent(type: 'reconnecting'));
-    expect(state().reconnecting, isFalse);
-    expect(state().error, contains('OpenCode'));
-    client.sessionLists = {
-      '/backend': const [
-        OpencodeSession(id: 'ses_new', projectId: 'p', directory: '/backend'),
-      ],
-    };
-    client.permissions = [];
-    client.questions = [];
-    streams.single.emit(const OpencodeEvent(type: 'reconnected'));
-    await flushAsync();
-    expect(state().reconnecting, isFalse);
-    expect(state().lanes.keys, ['ses_new']);
-    expect(state().permissions, isEmpty);
-    expect(state().questions, isEmpty);
-    expect(client.snapshots, 3);
-  });
+  test(
+    'SSE recovery repairs pending state without reloading the session list',
+    () async {
+      ready();
+      await flushAsync();
+      streams.single.emit(const OpencodeEvent(type: 'server.connected'));
+      await flushAsync();
+      expect(client.snapshots, 2);
+      streams.single.emit(const OpencodeEvent(type: 'reconnecting'));
+      expect(state().reconnecting, isFalse);
+      expect(state().error, contains('OpenCode'));
+      client.sessionLists = {
+        '/backend': const [
+          OpencodeSession(id: 'ses_new', projectId: 'p', directory: '/backend'),
+        ],
+      };
+      client.permissions = [];
+      client.questions = [];
+      streams.single.emit(const OpencodeEvent(type: 'reconnected'));
+      await flushAsync();
+      expect(state().reconnecting, isFalse);
+      expect(state().lanes.keys, ['ses_1']);
+      expect(state().permissions, isEmpty);
+      expect(state().questions, isEmpty);
+      expect(client.snapshots, 2);
+    },
+  );
 
   test(
     'events during refresh are replayed over snapshot and requests deduplicate',

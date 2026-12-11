@@ -64,6 +64,11 @@ class BridgeMetricsTest(unittest.TestCase):
         self.assertRegex(text, r"http.request method=GET route=/session-links status=500 code=internal_error duration_ms=\d+\.\d+")
         self.assertRegex(text, r"http.request method=GET route=/session-links status=200 code=- duration_ms=1\d{3}\.\d+")
         self.assertIn("method=POST route=/accounts/:id/logout status=401 code=unauthorized", text)
+        for line in text.splitlines():
+            if "http.request " not in line:
+                continue
+            for field in ("receive_ms", "process_ms", "write_ms", "request_bytes", "response_bytes"):
+                self.assertRegex(line, r"\b" + field + r"=\d+(?:\.\d+)?\b")
         for private in (secret, sid, str(self.project), str(self.work), "PRIVATE TITLE", "Bearer", "Authorization", "route=/events"):
             self.assertNotIn(private, text)
 

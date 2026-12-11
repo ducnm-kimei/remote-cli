@@ -100,6 +100,11 @@ abstract interface class SshHealthProbe {
   Future<void> ping();
 }
 
+/// Raw inbound socket activity, including SSH control packets and partial data.
+abstract interface class SshReceiveActivity {
+  Stream<void> get received;
+}
+
 extension SshHealth on SshConnection {
   Future<void> probe() async {
     final connection = this;
