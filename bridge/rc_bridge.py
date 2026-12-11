@@ -1086,6 +1086,7 @@ class SessionLinks:
                 CREATE TABLE IF NOT EXISTS launches(opener TEXT, token TEXT PRIMARY KEY, pid INTEGER, started REAL);
                 CREATE INDEX IF NOT EXISTS launch_opener ON launches(opener);
                 CREATE TABLE IF NOT EXISTS protections(id TEXT PRIMARY KEY, pinned INTEGER, until REAL);
+                CREATE TABLE IF NOT EXISTS transcriptless(id TEXT PRIMARY KEY, first_seen REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS native_children(id TEXT PRIMARY KEY, path TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS lineage(id TEXT PRIMARY KEY, previous TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS lineage_previous ON lineage(previous);
@@ -1271,6 +1272,20 @@ class SessionLinks:
             db.execute("BEGIN IMMEDIATE")
             for key, closed, at in normalized:
                 self._observe(db, key, closed, at)
+
+    def transcriptless_since(self, key):
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            row = db.execute("SELECT first_seen FROM transcriptless WHERE id=?", (key,)).fetchone()
+            if row:
+                return row[0]
+            first_seen = self.clock()
+            db.execute("INSERT INTO transcriptless VALUES (?,?)", (key, first_seen))
+            return first_seen
+
+    def clear_transcriptless(self, key):
+        with self.lock, self.connect() as db:
+            db.execute("DELETE FROM transcriptless WHERE id=?", (session_ref(key),))
 
     def parent(self, key):
         with self.lock, self.connect() as db:
@@ -1459,7 +1474,7 @@ class SessionLinks:
                     return True
                 except ProcessLookupError:
                     pass
-                except OSError:
+                except (OSError, OverflowError):
                     return True
         return False
 
@@ -1528,8 +1543,24 @@ class SessionLinks:
                 return None
 
             def launched(owner):
-                return any(db.execute("SELECT 1 FROM launches WHERE opener=? LIMIT 1",
-                                      (member,)).fetchone() is not None for member in members_of(owner))
+                for member in members_of(owner):
+                    for pid, started in db.execute(
+                            "SELECT pid,started FROM launches WHERE opener=?", (member,)):
+                        if type(pid) is not int or pid <= 0:
+                            return True
+                        actual = process_started(pid)
+                        if actual is not None:
+                            if started is None or matches_process_start(pid, started, actual):
+                                return True
+                            continue
+                        try:
+                            os.kill(pid, 0)
+                            return True
+                        except ProcessLookupError:
+                            continue
+                        except (OSError, OverflowError):
+                            return True
+                return False
 
             def node(child):
                 row = db.execute("SELECT closed_at,seen FROM nodes WHERE id=?", (child,)).fetchone()
@@ -1550,7 +1581,7 @@ class SessionLinks:
                                 return True
                             except ProcessLookupError:
                                 pass
-                            except OSError:
+                            except (OSError, OverflowError):
                                 return True
                 return False
 
@@ -1603,13 +1634,17 @@ class SessionLinks:
                             alive = True  # Alive but start cannot be read: fail closed.
                         except ProcessLookupError:
                             pass
-                        except OSError:
+                        except (OSError, OverflowError):
                             alive = True
                 previous, seen = node(child)
                 try:
                     closed = resolve(child, bool(seen))
                 except Exception:
                     closed = None
+                if closed is True and previous is None:
+                    # Some resolvers persist a verified closure timestamp while
+                    # proving absence; retain that original quiet-window start.
+                    previous, _ = node(child)
                 child_held = held(child)
                 if alive or child_held or closed is not True:
                     blocked = True
@@ -8333,6 +8368,8 @@ class Bridge:
         self.opencode_watch = set()
         self.scan_condition = threading.Condition()
         self.scan_running = False
+        self.scan_thread_id = None
+        self._snapshot_scan_ok = False
         self.scanned_at, self.scan_at = None, None
         self.session_count_key = None
         self.session_counts = {}
@@ -9036,6 +9073,8 @@ class Bridge:
             if self.closed.is_set():
                 return
             self.scan_running = True
+            self.scan_thread_id = threading.get_ident()
+            self._snapshot_scan_ok = False
         started, new_relations = time.monotonic(), 0
         try:
             observed_at = time.monotonic()
@@ -9096,6 +9135,7 @@ class Bridge:
                     files.index = entries
                     files.paths = {Path(name).stem: Path(name) for _, name, _ in entries}
                 self.scanned_at, self.scan_at = now(), time.monotonic()
+                self._snapshot_scan_ok = True
             self._publish_background()
             # Bg sessions are attached lazily and at most once per scan.
             if refresh or force:
@@ -9113,6 +9153,7 @@ class Bridge:
                 self.log.info("sessions.refresh_snapshot duration_ms=%.1f new_relations=%d", duration_ms, new_relations)
             with self.scan_condition:
                 self.scan_running = False
+                self.scan_thread_id = None
                 self.scan_condition.notify_all()
 
     def flag(self, sid):
@@ -9972,7 +10013,142 @@ class Bridge:
             self.session_links.observe(key, bool(value.get("archived")))
             return bool(value.get("archived"))
         except ApiError as error:
+            if error.status == 404 and ref["backend"] == "claude":
+                native = ref["id"].rsplit(":", 1)[-1]
+                if re.fullmatch(UUID_PATTERN, native):
+                    # An unprovable absence stays unknown even if an earlier
+                    # observation happened to mark this node as seen.
+                    return self._transcriptless_child_closed(key)
             return True if error.status == 404 and seen else None
+
+    def _transcriptless_child_closed(self, key):
+        """Resolve an absent Claude one-shot only from a complete, quiet snapshot."""
+        ref = ref_json(key)
+        if ref["backend"] != "claude":
+            return None
+        sid = ref["id"]
+        native = sid.rsplit(":", 1)[-1]
+        if not re.fullmatch(UUID_PATTERN, native):
+            return None
+
+        # Manual archives and relation probes can run outside the periodic scan.
+        # Refresh once before using indexes to prove that no account has a transcript.
+        with self.scan_condition:
+            own_scan = self.scan_running and self.scan_thread_id == threading.get_ident()
+            complete, scanned_at = bool(self._snapshot_scan_ok), self.scan_at
+        if own_scan:
+            # Never wait for the scan this thread is itself running.
+            if not complete:
+                return None
+        elif not complete or scanned_at is None or time.monotonic() - scanned_at > 3:
+            try:
+                self.refresh_snapshot(force=True)
+            except Exception:
+                return None
+            # The call returns early when another scan is running or has failed;
+            # only a completed scan proves that no account holds a transcript.
+            with self.scan_condition:
+                if not self._snapshot_scan_ok:
+                    return None
+
+        if not getattr(self.processes, "available", True):
+            return None
+        with self.session_links.lock:
+            if (self.session_links.degraded or self.session_links.native_degraded or
+                    self.session_links.native_unknown_projects):
+                return None
+
+        account = sid.rsplit(":", 1)[0] if ":" in sid else self.default_account
+        with self.lock:
+            if account not in self.accounts:
+                return None
+            ids = tuple(dict.fromkeys((sid, native)))
+            marks = ",".join("?" for _ in ids)
+            if (self.db.execute("SELECT 1 FROM sessions WHERE id IN (" + marks + ") LIMIT 1", ids).fetchone() or
+                    self.db.execute("SELECT 1 FROM messages WHERE session IN (" + marks + ") LIMIT 1", ids).fetchone() or
+                    self.db.execute("SELECT 1 FROM prompts WHERE session IN (" + marks + ") LIMIT 1", ids).fetchone()):
+                return False
+            if (sid in self.runtimes or native in self.runtimes or
+                    sid in self.process_live or native in self.process_live or
+                    sid in self.background_work or native in self.background_work or
+                    (self.background_work.get(sid) or self.background_work.get(native) or {}).get("count") or
+                    any(value["request"].get("sessionId") in ids for value in self.pending.values())):
+                return False
+            files = list(self.file_accounts.values())
+            if any(value.index is None for value in files):
+                return None
+            if any(Path(entry[1]).stem == native for value in files for entry in value.index):
+                self.session_links.clear_transcriptless(key)
+                return False
+            # The failed direct lookup above marks this id "not found"; the
+            # complete account indexes are stronger evidence and clear that mark.
+            with self.session_links.lock:
+                self.session_links.native_unknown_sessions.discard(key)
+            signal = self.signal_snapshots.get(account)
+            if signal and (signal[2].get(native) or {}).get("state") in (
+                    "blocked", "needs", "running", "working"):
+                return False
+            try:
+                if any(row["state"] == "queued" for row in self.terminal_queue.rows(sid)):
+                    return False
+            except Exception:
+                return None
+
+        moment = self.clock()
+        lease_started = []
+        unknown_start = False
+        try:
+            with self.session_links.connect() as db:
+                members = SessionLinks._members_in(db, key)
+                placeholders = ",".join("?" for _ in members)
+                protections = list(db.execute(
+                    "SELECT pinned,until FROM protections WHERE id IN (" + placeholders + ")", members))
+                leases = list(db.execute(
+                    "SELECT pid,started FROM leases WHERE id IN (" + placeholders + ")", members))
+                launches = list(db.execute(
+                    "SELECT pid,started FROM launches WHERE opener IN (" + placeholders + ")", members))
+        except (OSError, sqlite3.Error, ValueError):
+            return None
+        if any(pinned or (until or 0) > moment for pinned, until in protections):
+            return False
+
+        for pid, started in leases + launches:
+            if type(pid) is not int or pid <= 0:
+                return None
+            actual = process_started(pid)
+            if actual is not None:
+                if started is None or not matches_process_start(pid, started, actual):
+                    if started is None:
+                        return None
+                    # The PID has been reused; the process that held this record ended.
+                    if isinstance(started, (int, float)) and not isinstance(started, bool):
+                        lease_started.append(float(started))
+                    else:
+                        unknown_start = True
+                    continue
+                return False
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except (OSError, OverflowError):
+                return None
+            else:
+                # A live PID without a readable, matching start time is ambiguous.
+                return None
+            if isinstance(started, (int, float)) and not isinstance(started, bool):
+                lease_started.append(float(started))
+            else:
+                unknown_start = True
+
+        first_seen = self.session_links.transcriptless_since(key)
+        quiet_since = first_seen if unknown_start or not lease_started else max(lease_started)
+        if moment < quiet_since + 300:
+            return False
+        # Preserve the original process/first-seen time so the parent does not
+        # start a second five-minute quiet window after this child is resolved.
+        self.session_links.observe(key, True, quiet_since)
+        return True
 
     def _stale_native_agent(self, key, path):
         """An interrupted native subagent stops blocking once its parent is gone.
@@ -12353,6 +12529,11 @@ class Bridge:
             if child in blocked:
                 continue
             sid = child.split(":", 1)[1]
+            ref = ref_json(child)
+            if (ref["backend"] == "claude" and
+                    re.fullmatch(UUID_PATTERN, ref["id"].rsplit(":", 1)[-1]) and
+                    self._transcriptless_child_closed(child) is True):
+                continue
             # Claude's own subagents run inside the parent process; their ids are
             # not sessions, so there is nothing separate to close and no error.
             if re.search(r":agent-[\w-]+$", sid):

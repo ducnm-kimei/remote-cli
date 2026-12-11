@@ -86,25 +86,27 @@ class DualSshConnection
   Future<void> _primeEvents(SshConnection next) async {
     await Future.wait([
       for (final channel in _channels.toList())
-        if (channel._sse && !channel._closed) () async {
-          channel._handoff = true;
-          _PrimedEvents? primed;
-          try {
-            final remote = await next.forwardLocal(channel.host, channel.port)
-                .timeout(const Duration(seconds: 30));
-            primed = _PrimedEvents(remote);
-            remote.sink.add(channel._request);
-            await primed.ready.future.timeout(const Duration(seconds: 30));
-            if (_closed || !identical(urgent.active, next)) {
-              primed.destroy();
-              return;
+        if (channel._sse && !channel._closed)
+          () async {
+            channel._handoff = true;
+            _PrimedEvents? primed;
+            try {
+              final remote = await next
+                  .forwardLocal(channel.host, channel.port)
+                  .timeout(const Duration(seconds: 30));
+              primed = _PrimedEvents(remote);
+              remote.sink.add(channel._request);
+              await primed.ready.future.timeout(const Duration(seconds: 30));
+              if (_closed || !identical(urgent.active, next)) {
+                primed.destroy();
+                return;
+              }
+              _primed.remove(channel._eventKey)?.destroy();
+              _primed[channel._eventKey] = primed;
+            } catch (_) {
+              primed?.destroy();
             }
-            _primed.remove(channel._eventKey)?.destroy();
-            _primed[channel._eventKey] = primed;
-          } catch (_) {
-            primed?.destroy();
-          }
-        }(),
+          }(),
     ]);
   }
 
@@ -160,7 +162,9 @@ class DualSshConnection
     for (final channel in _channels.toList()) {
       channel.destroy();
     }
-    for (final primed in _primed.values) { primed.destroy(); }
+    for (final primed in _primed.values) {
+      primed.destroy();
+    }
     _primed.clear();
     await Future.wait([urgent.close(), bulk.close()]);
     _done.complete();
@@ -385,28 +389,34 @@ class _RoutedChannel implements SshForwardChannel {
 /// the new EventBus subscription until the existing HTTP client reopens /events.
 class _PrimedEvents implements SshForwardChannel {
   _PrimedEvents(this.channel) {
-    _subscription = channel.stream.listen((bytes) {
-      if (_closed) return;
-      _output.add(bytes);
-      if (!ready.isCompleted) {
-        _headers.addAll(bytes);
-        final header = latin1.decode(_headers, allowInvalid: true);
-        if (header.contains('\r\n\r\n')) {
-          if (RegExp(r'^HTTP/1\.[01] 200 ').hasMatch(header)) {
-            ready.complete();
-          } else {
-            ready.completeError(const HttpException('SSE chưa sẵn sàng.'));
+    _subscription = channel.stream.listen(
+      (bytes) {
+        if (_closed) return;
+        _output.add(bytes);
+        if (!ready.isCompleted) {
+          _headers.addAll(bytes);
+          final header = latin1.decode(_headers, allowInvalid: true);
+          if (header.contains('\r\n\r\n')) {
+            if (RegExp(r'^HTTP/1\.[01] 200 ').hasMatch(header)) {
+              ready.complete();
+            } else {
+              ready.completeError(const HttpException('SSE chưa sẵn sàng.'));
+            }
+            _headers.clear();
           }
-          _headers.clear();
         }
-      }
-    }, onDone: () {
-      if (!ready.isCompleted) ready.completeError(const HttpException('SSE đã đóng.'));
-      unawaited(_output.close());
-    }, onError: (Object error) {
-      if (!ready.isCompleted) ready.completeError(error);
-      _output.addError(error);
-    });
+      },
+      onDone: () {
+        if (!ready.isCompleted) {
+          ready.completeError(const HttpException('SSE đã đóng.'));
+        }
+        unawaited(_output.close());
+      },
+      onError: (Object error) {
+        if (!ready.isCompleted) ready.completeError(error);
+        _output.addError(error);
+      },
+    );
   }
   final SshForwardChannel channel;
   final ready = Completer<void>();

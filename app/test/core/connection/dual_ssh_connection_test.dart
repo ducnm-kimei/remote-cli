@@ -8,10 +8,11 @@ import 'package:remote_cli/core/ssh/ssh_connector.dart';
 import '../../support/fake_ssh.dart';
 
 class Wire implements SshForwardChannel {
-  Wire(this.onRequest) {
+  Wire(this.onRequest, {this.onDestroyed}) {
     input.stream.listen(onRequest);
   }
   final void Function(List<int>) onRequest;
+  final void Function()? onDestroyed;
   final input = StreamController<List<int>>(sync: true);
   final output = StreamController<List<int>>(sync: true);
   bool closed = false;
@@ -28,9 +29,15 @@ class Wire implements SshForwardChannel {
     unawaited(output.close());
   }
 
+  void respondSse() => output.add(
+    utf8.encode('HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n'),
+  );
+
   @override
   void destroy() {
+    if (closed) return;
     closed = true;
+    onDestroyed?.call();
     if (!output.isClosed) unawaited(output.close());
   }
 }
@@ -112,6 +119,66 @@ void main() {
       expect(bulkRequests, 1);
       await tester.runAsync(ssh.close);
       await tester.runAsync(() => historyResult);
+    },
+  );
+
+  test(
+    'opens replacement SSE and waits for its response before retiring old SSE',
+    () async {
+      final old = FakeSshConnection();
+      final fresh = FakeSshConnection();
+      final events = <String>[];
+      late Wire oldWire;
+      late Wire newWire;
+      old.forward = (_, _) async {
+        oldWire = Wire((_) {
+          events.add('old-request');
+          oldWire.respondSse();
+        }, onDestroyed: () => events.add('old-destroyed'));
+        return oldWire;
+      };
+      fresh.forward = (_, _) async {
+        newWire = Wire(
+          (_) => events.add('new-request'),
+          onDestroyed: () => events.add('new-destroyed'),
+        );
+        return newWire;
+      };
+      final replacement = Completer<SshConnection>();
+      final ssh = DualSshConnection(
+        initial: old,
+        connect: (_) => replacement.future,
+        onChange: () {},
+        onEvent: (_) {},
+      );
+      final sse = await request(ssh, 'GET /global/event');
+      final eventSubscription = sse.stream.listen((_) {});
+      await Future<void>.delayed(Duration.zero);
+      expect(events, ['old-request']);
+
+      ssh.urgent.replace('network_changed');
+      replacement.complete(fresh);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(events, contains('new-request'));
+      expect(oldWire.closed, isFalse);
+
+      events.add('new-response');
+      newWire.respondSse();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        events.indexOf('new-request'),
+        lessThan(events.indexOf('old-destroyed')),
+      );
+      expect(
+        events.indexOf('new-response'),
+        lessThan(events.indexOf('old-destroyed')),
+      );
+      expect(oldWire.closed, isTrue);
+
+      await Future.wait([eventSubscription.cancel(), ssh.close()])
+          .timeout(const Duration(seconds: 5));
     },
   );
 
