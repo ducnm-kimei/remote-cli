@@ -9886,12 +9886,16 @@ class Bridge:
         index (with pathlib) for each one cost ~0.7 s while holding Bridge.lock.
         """
         index = files.index or []
+        # One atomic copy: ``remember_path`` sorts the list in place, and a sort leaves it
+        # briefly empty. The cache is keyed on the length of the copy that was read, so an
+        # empty or partial view is rebuilt as soon as the list is whole again.
+        snapshot = list(index)
         cache = getattr(files, "_stem_cache", None)
-        if cache is None or cache[0] is not index or cache[1] != len(index):
+        if cache is None or cache[0] is not index or cache[1] != len(snapshot):
             names = {}
-            for _, name, _ in index:
+            for _, name, _ in snapshot:
                 names.setdefault(Path(name).stem, name)
-            cache = files._stem_cache = (index, len(index), names)
+            cache = files._stem_cache = (index, len(snapshot), names)
         return cache[2]
 
     def _claude_key_for_native(self, native, preferred=None):
@@ -11533,6 +11537,8 @@ class Bridge:
                 self.publish_workers(budget=0.5)
             except Exception as error:
                 log_internal_error(self.log, "sessions.worker_card_error", error)
+            if self.worker_cursor:
+                self.worker_wake.set()  # a pass that ran out of budget continues at once
 
     def _stop_background_children(self, sid):
         with self.lock:
@@ -12918,13 +12924,16 @@ class Bridge:
         status = ("waiting" if "waiting" in statuses else "running" if "running" in statuses else
                   "failed" if "failed" in statuses else "stopped" if "stopped" in statuses else "finished")
         done = total = 0
-        for card in cards:
-            progress = card.get("progress")
-            if progress:
-                done += progress["done"]
-                total += progress["total"]
-        if not total and len(cards) > 1:
-            done, total = statuses.count("finished"), len(cards)
+        reporting = [card for card in cards if card.get("progress")]
+        for card in reporting:
+            done += card["progress"]["done"]
+            total += card["progress"]["total"]
+        if reporting or len(cards) > 1:
+            # A worker without a step list counts as one step: done once it has finished.
+            for card in cards:
+                if not card.get("progress"):
+                    total += 1
+                    done += card["status"] == "finished"
         newest = max(cards, key=lambda card: (timestamp_seconds(card["updatedAt"]), card["id"]))
         started = min(cards, key=lambda card: (timestamp_seconds(card["startedAt"]), card["id"]))["startedAt"]
         openable = [card for card in cards if card["sessionId"]]

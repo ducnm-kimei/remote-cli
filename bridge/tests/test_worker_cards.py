@@ -130,6 +130,28 @@ class WorkerCardsTest(unittest.TestCase):
         self.assertEqual(card["progress"]["total"], 3)
         self.assertEqual(card["workers"]["total"], 3)
 
+    def test_progress_mixes_reporting_and_silent_workers(self):
+        parent, native = self.parent()
+        self.native_agent(parent, native, "q11", [todo_row(todos(2, 5))])
+        for tag in ("q22", "q33"):
+            path = self.native_agent(parent, native, tag, [{"type": "user", "message": {"content": "w"}}])
+        (card,) = self.cards(parent)
+        # 2 of 5 steps, plus two workers without a step list counted as one step each.
+        self.assertEqual(card["progress"]["total"], 7)
+        self.assertEqual(card["workers"]["total"], 3)
+
+    def test_budget_limited_pass_asks_for_another_one(self):
+        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(4)})
+        original = self.bridge.worker_cards
+        self.bridge.worker_cards = lambda sid, *a, **k: (time.sleep(0.06), [])[1]
+        self.bridge.worker_wake.clear()
+        self.bridge.publish_workers(budget=0.1)
+        self.assertNotEqual(0, self.bridge.worker_cursor)
+        self.bridge.publish_workers(budget=5)
+        self.assertEqual(0, self.bridge.worker_cursor)
+        self.bridge.worker_cards = original
+        self.bridge.worker_watch.clear()
+
     def test_card_id_is_stable_while_workers_come_and_go(self):
         parent, native = self.parent()
         self.native_agent(parent, native, "p11", [todo_row(todos(1, 2))])

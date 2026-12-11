@@ -49,6 +49,19 @@ class DbReentryTest(unittest.TestCase):
         source = (helpers.ROOT / "bridge" / "rc_bridge.py").read_text()
         self.assertNotIn("set_trace_callback", source.replace("``set_trace_callback``", ""))
 
+    def test_indexed_names_rebuilds_when_the_index_changes_and_survives_a_sort(self):
+        files = next(iter(self.bridge.file_accounts.values()))
+        files.index = [(1, "/p/a/one.jsonl", None), (2, "/p/a/two.jsonl", None)]
+        self.assertEqual({"one": "/p/a/one.jsonl", "two": "/p/a/two.jsonl"}, self.bridge._indexed_names(files))
+        files.index.append((3, "/p/b/three.jsonl", None))
+        self.assertIn("three", self.bridge._indexed_names(files))
+        files.index.clear()  # what a concurrent in-place sort exposes for a moment
+        self.assertEqual({}, self.bridge._indexed_names(files))
+        files.index.extend([(1, "/p/a/one.jsonl", None), (2, "/p/a/two.jsonl", None), (3, "/p/b/three.jsonl", None)])
+        self.assertEqual({"one", "two", "three"}, set(self.bridge._indexed_names(files)))
+        files.index = None
+        self.assertEqual({}, self.bridge._indexed_names(files))
+
     def test_native_session_reads_sqlite_under_the_bridge_lock(self):
         class Spy:
             def __init__(self, inner, lock):
