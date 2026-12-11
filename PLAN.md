@@ -217,6 +217,6 @@ remote-cli/
 ## 12. Môi trường hiện có (đã kiểm tra)
 
 - macOS 14 (arm64), Flutter 3.47.5, Xcode 16.2, iOS Simulator 17.5 / 18.3
-- opencode 1.19.6 (npm, Node 20 qua nvm), provider `xingchi/gpt-6.1-sol` hoạt động
+- opencode 1.19.6 (npm, Node 20 qua nvm), model thực thi DeepSeek/GLM của `opencode-go`, chọn theo `WORKFLOW.md` (không dùng provider `xingchi` nữa)
 - SSH `localhost:22` đang mở
 - iTerm đã tắt Rosetta; Terminal.app vẫn còn bật Rosetta
