@@ -11695,6 +11695,8 @@ class Bridge:
                             parent_key = self._environment_key(backend, value)
                         if parent_key:
                             parent = self._key_session_id(parent_key)
+                        else:
+                            self._note_unresolved_opener(pid, backend)
                 if parent is None:
                     continue
                 work[parent] = work.get(parent, 0) + 1
@@ -11768,13 +11770,25 @@ class Bridge:
             log_internal_error(self.log, "sessions.environment_link_error", error)
         return matches
 
+    def _note_unresolved_opener(self, pid, backend):
+        """One log line per process whose opener id is known but maps to no session."""
+        seen = self.__dict__.setdefault("_unresolved_openers", set())
+        if pid in seen:
+            return
+        if len(seen) >= 512:
+            seen.clear()
+        seen.add(pid)
+        self.log.info("sessions.worker_opener_unresolved pid=%d opener_backend=%s", pid, backend)
+
     def _environment_key(self, backend, value):
         """Canonical relation key for a raw parent id read from the allowlist."""
         if not isinstance(value, str) or not value:
             return None
         try:
             if backend == "claude":
-                return self._claude_key_for_native(value)
+                # The transcript index is empty on the first scan after a restart and lags
+                # behind a session that has just been written: probe the disk before giving up.
+                return self._claude_key_for_native(value) or self._claude_key_for_native_direct(value)
             if backend == "codex":
                 return self.relation_key("codex", value[4:] if value.startswith("cdx:") else value)
             if backend == "opencode":

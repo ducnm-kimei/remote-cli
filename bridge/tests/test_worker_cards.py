@@ -130,6 +130,15 @@ class WorkerCardsTest(unittest.TestCase):
         self.assertEqual(card["progress"]["total"], 3)
         self.assertEqual(card["workers"]["total"], 3)
 
+    def test_opener_from_environment_resolves_before_the_transcript_index_exists(self):
+        # First scan after a restart: the index is still empty, the transcript is on disk.
+        parent, native = self.parent()
+        files = next(iter(self.bridge.file_accounts.values()))
+        files.index, files.paths = [], {}
+        key = self.bridge._environment_key("claude", native)
+        self.assertEqual(self.bridge.relation_key("claude", parent), key)
+        self.assertIsNone(self.bridge._environment_key("claude", str(uuid.uuid4())))
+
     def test_progress_mixes_reporting_and_silent_workers(self):
         parent, native = self.parent()
         self.native_agent(parent, native, "q11", [todo_row(todos(2, 5))])
