@@ -66,7 +66,12 @@ void main() {
             ),
             home: RepaintBoundary(
               key: const ValueKey('golden-chat'),
-              child: ChatScreen(serverId: 'server', lane: chatLane),
+              child: ChatScreen(
+                serverId: 'server',
+                lane: chatLane,
+                now: DateTime.utc(2026, 12, 6),
+                timeZoneOffset: Duration.zero,
+              ),
             ),
           ),
         ),
