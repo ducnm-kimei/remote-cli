@@ -3350,6 +3350,35 @@ def final_visible_text(message):
                for part in parts[last_tool + 1:])
 
 
+COOK_RESULT_PATTERN = re.compile(r"^\s*COOK_RESULT:\s*(done|stopped|phase)\b", re.MULTILINE)
+
+
+def cook_result_of(data):
+    """The runner marker (`COOK_RESULT: done|stopped|phase`) of the last answer in a transcript
+    window, unless a real message from the user came after it."""
+    result = None
+    for line in data.splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("type")
+        if kind not in ("assistant", "user") or row.get("isSidechain") or row.get("isMeta"):
+            continue
+        texts = [part["text"] for part in content_of(row)
+                 if part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip()]
+        if not texts:
+            continue
+        if kind == "user":
+            result = None
+            continue
+        found = COOK_RESULT_PATTERN.findall("\n".join("\n".join(texts).strip().splitlines()[-15:]))
+        result = found[-1] if found else None
+    return result
+
+
 class ClaudeResponseMetadata:
     """Verified answers in a bounded transcript window; never guess missing time."""
     def __init__(self):
@@ -4431,7 +4460,7 @@ def recovery_cache_value(raw, version):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 14
+    METADATA_VERSION = 15
     RECOVERY_CACHE_VERSION = 2
 
     def __init__(self, projects, db=None, attach_policy=None):
@@ -4701,6 +4730,9 @@ class ClaudeFiles:
                      "interactiveSession": interactive,
                      "autoArchiveEligible": entrypoint == "sdk-cli" and not interactive,
                      "metadataVersion": self.METADATA_VERSION}
+        cook_result = cook_result_of(tail or head)
+        if cook_result:
+            session["cookResult"] = cook_result
         session["createdAtTrusted"] = bool(timestamp_seconds(created))
         session["titleNative"] = title_native
         if custom_title:
@@ -4924,6 +4956,9 @@ class EventBus:
     def __init__(self):
         self.lock = threading.Lock()
         self.listeners = set()
+        # Bumped by every event that can change a session row: cached list pages made
+        # before it are stale (see Bridge.session_page_coalesced).
+        self.generation = 0
 
     def subscribe(self):
         channel = queue.Queue(1024)
@@ -4939,6 +4974,8 @@ class EventBus:
         event = {"id": str(uuid.uuid4()), "type": kind, "backend": backend,
                  "sessionId": sid, "at": now(), "data": data}
         with self.lock:
+            if kind.startswith(("session.", "worker.")):
+                self.generation += 1
             for channel in list(self.listeners):
                 try:
                     channel.put_nowait(event)
@@ -8072,6 +8109,10 @@ class LiveSessionWatcher:
             self.bridge.supersede_sessions()
         except Exception:
             pass
+        try:
+            self.bridge.archive_finished_lanes()
+        except Exception:
+            pass
 
     def _visit(self, spec, path, depth, baseline, changes):
         entry = self.state.setdefault(spec["kind"], {"dirs": {}, "files": {}, "primed": False})
@@ -8543,6 +8584,40 @@ def peer_uid(connection):
     return struct.unpack_from("=II", data)[1]
 
 
+class BridgeConnection(sqlite3.Connection):
+    """The shared connection reports writes after they ran, never from inside SQLite.
+
+    ``set_trace_callback`` makes SQLite call back into Python while it holds the
+    connection mutex. Any thread that holds the GIL and reaches for the same mutex
+    (cursor reads, ``sqlite3_changes``) then waits for a thread that waits for the
+    GIL: the whole bridge stops (task 158, reproduced with a native backtrace).
+    """
+    note = None
+
+    def _noted(self, statement):
+        note = self.note
+        if note is not None and isinstance(statement, str):
+            note(statement)
+
+    def execute(self, statement, *args):
+        try:
+            return super().execute(statement, *args)
+        finally:
+            self._noted(statement)
+
+    def executemany(self, statement, *args):
+        try:
+            return super().executemany(statement, *args)
+        finally:
+            self._noted(statement)
+
+    def executescript(self, script):
+        try:
+            return super().executescript(script)
+        finally:
+            self._noted(script)
+
+
 class Bridge:
     # Defaults keep instances built via object.__new__ (test fixtures) safe before
     # a scan replaces them. Immutable/never-mutated-in-place so they cannot leak.
@@ -8594,8 +8669,9 @@ class Bridge:
         # HTTP, CLI readers and the reaper share this connection. The same RLock
         # guards execute, cursor consumption, commit and close, including callers
         # outside HTTP. SQLite's timeout also bounds contention with other processes.
-        self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), timeout=10, check_same_thread=False)
-        self.db.set_trace_callback(self._on_database_statement)
+        self.db = sqlite3.connect(str(self.state / "bridge.sqlite3"), timeout=10, check_same_thread=False,
+                                  factory=BridgeConnection)
+        self.db.note = self._on_database_statement
         self.session_links = SessionLinks(self.state, self.clock)
         self.session_links.import_files()
         os.chmod(str(self.state / "bridge.sqlite3"), 0o600)
@@ -8722,6 +8798,11 @@ class Bridge:
         self.background_suppressed = set()
         self.worker_cards_seen = {}
         self.worker_watch = {}
+        self.worker_wake = threading.Event()
+        self.worker_cursor = 0
+        self.page_flights = {}
+        self.page_flights_lock = threading.Lock()
+        self.page_cache_seconds = 1.0
         self.worker_hidden_seen = set()
         self.process_workers = {}
         self.background_phantoms = set()
@@ -8765,6 +8846,8 @@ class Bridge:
         self.scanner.start()
         self.resume_timer = threading.Thread(target=self._resume_tick, daemon=True)
         self.resume_timer.start()
+        self.worker_publisher = threading.Thread(target=self._worker_publisher, daemon=True)
+        self.worker_publisher.start()
         self.log.info("bridge.started version=%s", VERSION)
 
     def account_credentials(self, account):
@@ -9842,14 +9925,33 @@ class Bridge:
             key = session_ref({"backend": backend, "id": id[4:]})
         return key
 
+    @staticmethod
+    def _indexed_names(files):
+        """stem -> transcript path for one account, rebuilt only when its index changes.
+
+        ``GET /sessions`` resolves hundreds of derived ids per call; scanning the whole
+        index (with pathlib) for each one cost ~0.7 s while holding Bridge.lock.
+        """
+        index = files.index or []
+        # One atomic copy: ``remember_path`` sorts the list in place, and a sort leaves it
+        # briefly empty. The cache is keyed on the length of the copy that was read, so an
+        # empty or partial view is rebuilt as soon as the list is whole again.
+        snapshot = list(index)
+        cache = getattr(files, "_stem_cache", None)
+        if cache is None or cache[0] is not index or cache[1] != len(snapshot):
+            names = {}
+            for _, name, _ in snapshot:
+                names.setdefault(Path(name).stem, name)
+            cache = files._stem_cache = (index, len(snapshot), names)
+        return cache[2]
+
     def _claude_key_for_native(self, native, preferred=None):
         """Resolve one native id to exactly one account; ambiguity means no edge."""
         if not isinstance(native, str) or not re.fullmatch(r"[\w:-]{1,200}", native):
             return None
         found = []
         for aid, files in self.file_accounts.items():
-            indexed = any(Path(name).stem == native for _, name, _ in files.index or [])
-            if indexed or native in files.paths:
+            if native in self._indexed_names(files) or native in files.paths:
                 found.append(aid)
         found = list(dict.fromkeys(found))
         if not found and preferred in self.accounts and ":" not in native:
@@ -9903,7 +10005,8 @@ class Bridge:
         native = value.get("nativeId") or value["id"].split(":")[-1]
         path = files.paths.get(native)
         if path is None:
-            path = next((Path(name) for _, name, _ in files.index or [] if Path(name).stem == native), None)
+            name = self._indexed_names(files).get(native)
+            path = Path(name) if name is not None else None
         if path is None:
             return {}
         cached = files.cache.get(str(path))
@@ -9998,8 +10101,8 @@ class Bridge:
             if files is not None:
                 path = files.paths.get(native)
                 if path is None:
-                    path = next((Path(name) for _, name, _ in files.index or []
-                                 if Path(name).stem == native), None)
+                    name = self._indexed_names(files).get(native)
+                    path = Path(name) if name is not None else None
                 if path is None:
                     found = files.find(native)
                     return found[0].get("directory") if found else None
@@ -10680,8 +10783,8 @@ class Bridge:
             native = value.get("nativeId", sid.split(":")[-1])
             transcript = transcript or files.paths.get(native)
             if transcript is None:
-                transcript = next((Path(name) for _, name, _ in files.index or []
-                                   if Path(name).stem == native), None)
+                name = self._indexed_names(files).get(native)
+                transcript = Path(name) if name is not None else None
             if transcript is None and value.get("directory"):
                 transcript = files.projects / re.sub(r"[^a-zA-Z0-9]", "-", value["directory"]) / (native + ".jsonl")
         parent = self.relation_key("claude", sid)
@@ -11078,6 +11181,107 @@ class Bridge:
             value.update(cached[1], id=sid, account=account, nativeId=native)
         return value
 
+    def archive_finished_lanes(self):
+        """Archive a cook lane whose last answer is `COOK_RESULT: done` once it is quiet.
+
+        The runner prints the marker when the lane is finished and closes its process, so the
+        five-minute inactivity window only delays hiding it. Leaders never match (a leader that
+        says `done` may still be waiting for the sprint), and every protection of the superseded
+        rule applies: running work, live process, pin, recent view, restore hold, queued input.
+        """
+        if not self.auto_archive_minutes or self.auto_archive_dry_run:
+            return 0
+        if not self.signals_at or time.monotonic() - self.signals_at > 15:
+            return 0
+        if not getattr(self.processes, "available", True):
+            return 0
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return 0
+        with self.lock:
+            self.check_open()
+            values = self._supersede_indexed_sessions()
+            for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
+                try:
+                    stored = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(stored, dict) and stored.get("backend", "claude") == "claude":
+                    values[sid] = {**values.get(sid, {}), **stored}
+            done = {sid: value for sid, value in values.items()
+                    if value.get("cookResult") == "done" and isinstance(value.get("directory"), str)
+                    and policy.is_task(value["directory"]) and not policy.is_leader(value["directory"])}
+            if not done:
+                return 0
+            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt",
+                                       "archiveActivity", "archiveReason", "forceClosedAt"), row[1:]))
+                     for row in self.db.execute(
+                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,"
+                         "archive_activity,archive_reason,force_closed_at FROM session_flags")}
+            queued = {row[0] for row in self.db.execute(
+                "SELECT DISTINCT session FROM terminal_queue WHERE state IN ('queued','sending')")}
+            live = {sid: self.registry_live_process(value) for sid, value in done.items()}
+        try:
+            with self.session_links.lock, self.session_links.connect() as db:
+                protection_rows = list(db.execute("SELECT id, pinned, until FROM protections"))
+                lease_rows = list(db.execute("SELECT id, pid, started FROM leases"))
+        except (OSError, sqlite3.Error):
+            return 0
+        moment = self.session_links.clock()
+        held = {key for key, pinned, until in protection_rows if pinned or (until or 0) > moment}
+        for key, pid, started in lease_rows:
+            actual = process_started(pid)
+            if actual is not None and int(actual) == int(started):
+                held.add(key)
+            elif actual is None:
+                try:
+                    os.kill(pid, 0)
+                    held.add(key)
+                except ProcessLookupError:
+                    pass
+                except (OSError, OverflowError):
+                    held.add(key)
+        rcc = self.live_rcc_sessions()
+        wall = time.time()
+        hold = self.auto_archive_minutes * 60
+        archived = 0
+        for sid, value in done.items():
+            if self.closed.is_set():
+                break
+            flag = flags.get(sid, {})
+            activity = self.activity_time(value, flag)
+            if self._supersede_held(sid, value, flag, activity, wall, hold, queued, live.get(sid, False), rcc, held):
+                continue
+            with self.lock:
+                self.check_open()
+                current = self._supersede_current(value)
+                if self._supersede_local_busy(sid, current):
+                    continue
+            if self._rcc_live(current, rcc) or self._supersede_has_children(current):
+                continue
+            with self.lock:
+                self.check_open()
+                flag = self.flag(sid)
+                if (flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt") or
+                        self._supersede_local_busy(sid, current)):
+                    continue
+                now_ = time.time()
+                activity = self.activity_time(current, flag)
+                if (not activity or now_ - activity <= SUPERSEDE_IDLE_SECONDS or
+                        (flag.get("viewedAt") or 0) > now_ - SUPERSEDE_VIEW_SECONDS or
+                        (flag.get("restoreHold") or 0) > now_ - hold):
+                    continue
+                if self.db.execute("SELECT 1 FROM terminal_queue WHERE session=? AND state IN ('queued','sending')"
+                                   " LIMIT 1", (sid,)).fetchone():
+                    continue
+                self.set_archive(sid, True, activity, manual=False, reason="cook_done")
+                archived += 1
+                updated = self.apply_flags(dict(current), restore=False)
+                self.bus.emit("session.updated", sid, updated, "claude")
+        if archived:
+            self.log.info("sessions.cook_done_archived count=%d", archived)
+        return archived
+
     def _supersede_held(self, sid, value, flag, activity, wall, hold, queued, live, rcc, held):
         """Every archive protection for one generation (tasks 132/135/154)."""
         if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
@@ -11461,10 +11665,28 @@ class Bridge:
             except ApiError:
                 continue
             self.bus.emit("session.updated", sid, value, value["backend"])
-        try:
-            self.publish_workers()
-        except Exception as error:
-            log_internal_error(self.log, "sessions.worker_card_error", error)
+        # Cards are read from transcripts and the relation ledger: never on a request thread.
+        self.request_worker_publish()
+
+    def request_worker_publish(self):
+        wake = getattr(self, "worker_wake", None)
+        if wake is not None:
+            wake.set()
+
+    def _worker_publisher(self):
+        """The only thread that computes worker cards; bursts of requests coalesce into one pass."""
+        while not self.closed.is_set():
+            self.worker_wake.wait(5)  # progress moves without a request too
+            if self.closed.is_set():
+                return
+            time.sleep(0.3)  # let a burst of wake-ups collapse into one pass
+            self.worker_wake.clear()
+            try:
+                self.publish_workers(budget=0.5)
+            except Exception as error:
+                log_internal_error(self.log, "sessions.worker_card_error", error)
+            if self.worker_cursor:
+                self.worker_wake.set()  # a pass that ran out of budget continues at once
 
     def _stop_background_children(self, sid):
         with self.lock:
@@ -11498,7 +11720,7 @@ class Bridge:
             for files in self.file_accounts.values():
                 if native in files.paths:
                     return False
-                if any(Path(name).stem == native for _, name, _ in (files.index or [])):
+                if native in self._indexed_names(files):
                     return False
         ancestor, seen = row.get("ppid"), {pid}
         while ancestor and ancestor not in seen:
@@ -11543,7 +11765,10 @@ class Bridge:
             sid, candidates = None, []
             if backend == "claude":
                 candidates = by_native.get(native, []) if native else []
-                if not native and headless:
+                # A process the registry already names owns that exact session. The same-cwd
+                # guess is only for processes nobody has identified: a cook phase runs
+                # `claude -p` in the task's directory while the task keeps writing there.
+                if not native and headless and pid not in registry:
                     cwd = unidentified.get(pid)
                     if cwd and list(unidentified.values()).count(cwd) == 1:
                         slug = re.sub(r"[^a-zA-Z0-9]", "-", cwd)
@@ -11606,6 +11831,8 @@ class Bridge:
                 return None
 
             for pid, record in records.items():
+                if record["headless"]:
+                    self._note_headless_probe(pid, record, processes, environments)
                 if not record["headless"] or record["readable"]:
                     continue
                 parent = ancestor_session(pid)
@@ -11621,6 +11848,8 @@ class Bridge:
                             parent_key = self._environment_key(backend, value)
                         if parent_key:
                             parent = self._key_session_id(parent_key)
+                        else:
+                            self._note_unresolved_opener(pid, backend)
                 if parent is None:
                     continue
                 work[parent] = work.get(parent, 0) + 1
@@ -11664,7 +11893,9 @@ class Bridge:
                 pid: (processes.get(pid, {}).get("started"),
                       self.relation_key(processes[pid]["backend"], sid))
                 for pid, sid in pids.items() if processes.get(pid, {}).get("backend")}
-            if getattr(processes, "available", True):
+            # Only a full scan sees every registry entry. A single-session read (opening one
+            # session) knows just that session's signals and would wipe the grouping of the rest.
+            if getattr(processes, "available", True) and target is None:
                 self._apply_background_work(work, suppressed, phantoms, children)
         for pid, sid in pids.items():
             if sid not in matches:
@@ -11694,13 +11925,38 @@ class Bridge:
             log_internal_error(self.log, "sessions.environment_link_error", error)
         return matches
 
+    def _note_headless_probe(self, pid, record, processes, environments):
+        """Once per headless process: what the scan knew when it decided about it."""
+        seen = self.__dict__.setdefault("_probed_headless", set())
+        if pid in seen:
+            return
+        if len(seen) >= 512:
+            seen.clear()
+        seen.add(pid)
+        opener = environment_opener(processes, pid, (environments or {}).get(pid))
+        self.log.info("sessions.headless_probe pid=%d readable=%s listed=%s env=%s opener=%s", pid,
+                      record.get("readable"), bool(record.get("sid")), pid in (environments or {}),
+                      opener[0] if opener else None)
+
+    def _note_unresolved_opener(self, pid, backend):
+        """One log line per process whose opener id is known but maps to no session."""
+        seen = self.__dict__.setdefault("_unresolved_openers", set())
+        if pid in seen:
+            return
+        if len(seen) >= 512:
+            seen.clear()
+        seen.add(pid)
+        self.log.info("sessions.worker_opener_unresolved pid=%d opener_backend=%s", pid, backend)
+
     def _environment_key(self, backend, value):
         """Canonical relation key for a raw parent id read from the allowlist."""
         if not isinstance(value, str) or not value:
             return None
         try:
             if backend == "claude":
-                return self._claude_key_for_native(value)
+                # The transcript index is empty on the first scan after a restart and lags
+                # behind a session that has just been written: probe the disk before giving up.
+                return self._claude_key_for_native(value) or self._claude_key_for_native_direct(value)
             if backend == "codex":
                 return self.relation_key("codex", value[4:] if value.startswith("cdx:") else value)
             if backend == "opencode":
@@ -11820,7 +12076,8 @@ class Bridge:
 
     def native_session(self, sid, account):
         native = sid.split(":", 1)[-1]
-        row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        with self.lock:
+            row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
         if row:
             native = json.loads(row[0]).get("nativeId", native)
         return self.file_accounts[account].find(native)
@@ -11844,7 +12101,8 @@ class Bridge:
 
     def _on_database_statement(self, statement):
         # Any write to ``sessions`` can move a native id between lanes, so drop
-        # the shared native index from the one place every write must pass.
+        # the shared native index from the one place every write must pass
+        # (BridgeConnection reports each statement after it ran).
         if "sessions" not in statement and "SESSIONS" not in statement:
             return
         head = statement.lstrip()[:16].upper()
@@ -13047,11 +13305,58 @@ class Bridge:
             cards.append(card)
         return sorted(cards, key=lambda item: (timestamp_seconds(item["startedAt"]), item["id"]))
 
-    def publish_workers(self):
-        """Emit worker.updated for every watched parent whose card changed."""
-        for sid in list(self.worker_watch):
+    def worker_summary(self, sid):
+        """One card per opener: every worker of a session folded into a single chat line."""
+        cards = self.worker_cards(sid)
+        if not cards:
+            return []
+        backend = "codex" if sid.startswith("cdx:") else "claude"
+        statuses = [card["status"] for card in cards]
+        status = ("waiting" if "waiting" in statuses else "running" if "running" in statuses else
+                  "failed" if "failed" in statuses else "stopped" if "stopped" in statuses else "finished")
+        done = total = 0
+        reporting = [card for card in cards if card.get("progress")]
+        for card in reporting:
+            done += card["progress"]["done"]
+            total += card["progress"]["total"]
+        if reporting or len(cards) > 1:
+            # A worker without a step list counts as one step: done once it has finished.
+            for card in cards:
+                if not card.get("progress"):
+                    total += 1
+                    done += card["status"] == "finished"
+        newest = max(cards, key=lambda card: (timestamp_seconds(card["updatedAt"]), card["id"]))
+        started = min(cards, key=lambda card: (timestamp_seconds(card["startedAt"]), card["id"]))["startedAt"]
+        openable = [card for card in cards if card["sessionId"]]
+        target = max(openable, key=lambda card: (timestamp_seconds(card["updatedAt"]), card["id"])) if openable else None
+        return [{"id": "workers:" + self.relation_key(backend, sid), "type": "workerTask", "role": "system",
+                 "backend": newest["backend"], "status": status,
+                 "progress": {"done": done, "total": total} if total else None,
+                 "workers": {"total": len(cards), "finished": statuses.count("finished"),
+                             "running": statuses.count("running") + statuses.count("waiting"),
+                             "failed": statuses.count("failed")},
+                 "title": WORKER_TITLE, "startedAt": started, "updatedAt": newest["updatedAt"],
+                 "createdAt": started, "parts": [],
+                 "sessionId": target["sessionId"] if target else None}]
+
+    def publish_workers(self, budget=None):
+        """Emit worker.updated for every watched parent whose card changed.
+
+        With a ``budget`` (seconds) one pass stops when it is spent and the next pass
+        resumes after the last parent it reached, so no parent starves.
+        """
+        parents = list(self.worker_watch)
+        if not parents:
+            return
+        start = self.worker_cursor % len(parents)
+        parents = parents[start:] + parents[:start]
+        deadline = None if budget is None else time.monotonic() + budget
+        for index, sid in enumerate(parents):
+            if deadline is not None and index and time.monotonic() > deadline:
+                self.worker_cursor = start + index
+                return
             try:
-                cards = self.worker_cards(sid)
+                cards = self.worker_summary(sid)
             except Exception as error:
                 log_internal_error(self.log, "sessions.worker_card_error", error)
                 continue
@@ -13064,6 +13369,7 @@ class Bridge:
                 self.worker_cards_seen[card["id"]] = shape
                 # Events are routed per backend client: use the opener's backend.
                 self.bus.emit("worker.updated", sid, card, "codex" if sid.startswith("cdx:") else "claude")
+        self.worker_cursor = 0
 
     def list_window(self, rows, limit=50):
         """The same account window serves main/archive/search, with live extras."""
@@ -13082,6 +13388,48 @@ class Bridge:
                           value.get("liveKind") == "headless" or value["id"] in waiting or
                           getattr(self.runtimes.get(value["id"]), "status", None) == "busy")
         return sorted(result, key=lambda row: (row["updatedAt"], row["id"]), reverse=True)
+
+    def session_page_coalesced(self, backend=None, limit=200, before=None, directory=None, account=None,
+                               archived=False, refresh=False, order=None):
+        """HTTP entry for GET /sessions: identical requests share one computation.
+
+        Building a page holds Bridge.lock for ~0.7 s on a large HP. The app opens many
+        identical list requests at once when it connects; computing each one serialized
+        every other request behind the lock (measured: 60% of the lock held by this
+        call). Callers that arrive while an identical page is being built wait for it;
+        a finished page is reused for ``page_cache_seconds`` unless a session event
+        happened since. A manual refresh never reuses a finished page.
+        """
+        key = (backend, limit, before, directory, account, archived, refresh, order)
+        with self.page_flights_lock:
+            generation = self.bus.generation
+            flight = self.page_flights.get(key)
+            usable = (flight is not None and flight["generation"] == generation and
+                      (not flight["done"].is_set() or not refresh and
+                       time.monotonic() - flight["finished"] <= self.page_cache_seconds))
+            leader = not usable
+            if leader:
+                if len(self.page_flights) >= 64:
+                    for stale in [name for name, item in self.page_flights.items() if item["done"].is_set()]:
+                        self.page_flights.pop(stale, None)
+                flight = {"generation": generation, "done": threading.Event(), "finished": 0.0,
+                          "result": None, "error": None}
+                self.page_flights[key] = flight
+        if leader:
+            try:
+                flight["result"] = self.session_page(backend, limit, before, directory, account, archived,
+                                                     refresh, order)
+            except BaseException as error:
+                flight["error"] = error
+            finally:
+                # A failed build is never reused: finished=0 makes it expired at once.
+                flight["finished"] = time.monotonic() if flight["error"] is None else 0.0
+                flight["done"].set()
+        elif not flight["done"].wait(120):
+            return self.session_page(backend, limit, before, directory, account, archived, refresh, order)
+        if flight["error"] is not None:
+            raise flight["error"]
+        return copy.deepcopy(flight["result"])
 
     def session_page(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False, refresh=False, order=None):
         # A directory query is a targeted lookup (handoff, recovery), not the list screen:
@@ -14264,7 +14612,7 @@ class Bridge:
         rows = self._messages(sid, limit, before)
         sid = self.session_id(sid)
         try:
-            cards = self.worker_cards(sid)
+            cards = self.worker_summary(sid)
         except Exception as error:
             # Cards are an overlay: never fail the history read (also tolerates partial embedders).
             if getattr(self, "log", None) is not None:
@@ -15042,9 +15390,11 @@ class Bridge:
             except OSError:
                 pass
         self.live_watcher.close()
+        self.worker_wake.set()
         self.reaper.join(timeout=3)
         self.scanner.join(timeout=3)
         self.resume_timer.join(timeout=3)
+        getattr(self, "worker_publisher", None) and self.worker_publisher.join(timeout=3)
         getattr(self, "bg_attachments", None) and self.bg_attachments.close()
         self.terminal_queue.close()
         # Helpers have been killed; wait for their finally blocks before SQLite closes.
@@ -16034,7 +16384,7 @@ class Handler(BaseHTTPRequestHandler):
                         limit = int(query.get("limit", ["200"])[0])
                     except ValueError:
                         raise ApiError(400, "invalid_limit", "Limit phải nằm trong khoảng 1–1000.")
-                    result, cursor = bridge.session_page(query.get("backend", [None])[0], limit,
+                    result, cursor = bridge.session_page_coalesced(query.get("backend", [None])[0], limit,
                         query.get("before", [None])[0], query.get("directory", [None])[0],
                         query.get("account", [None])[0], archived=query.get("archived") == ["1"],
                         refresh=query.get("refresh") == ["1"], order=query.get("order", [None])[0])

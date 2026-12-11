@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import queue
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -98,16 +99,76 @@ class WorkerCardsTest(unittest.TestCase):
         rows = self.sessions()
         self.assertIn(parent, rows)
         self.assertNotIn(child, rows)
-        cards = self.cards(parent)
-        self.assertEqual(len(cards), 2)
-        self.assertEqual({card["backend"] for card in cards}, {"claude"})
-        by_progress = {(card["progress"]["done"], card["progress"]["total"]) for card in cards}
-        self.assertEqual(by_progress, {(3, 8), (1, 2)})
-        for card in cards:
-            self.assertIn(card["status"], ("running", "waiting", "finished", "failed", "stopped"))
-            for key in ("id", "title", "startedAt", "updatedAt"):
-                self.assertIn(key, card)
-        self.assertIn(agent.split(":", 1)[1], "".join(card["id"] for card in cards))
+        # One line for the whole set of workers: steps add up, the count is reported.
+        (card,) = self.cards(parent)
+        self.assertEqual(card["backend"], "claude")
+        self.assertEqual(card["progress"], {"done": 4, "total": 10})
+        self.assertEqual(card["workers"]["total"], 2)
+        self.assertIn(card["status"], ("running", "waiting", "finished", "failed", "stopped"))
+        for key in ("id", "title", "startedAt", "updatedAt"):
+            self.assertIn(key, card)
+        self.assertTrue(card["id"].startswith("workers:"))
+        per_worker = self.bridge.worker_cards(parent)
+        self.assertEqual({(item["progress"]["done"], item["progress"]["total"]) for item in per_worker},
+                         {(3, 8), (1, 2)})
+        self.assertIn(agent.split(":", 1)[1], "".join(item["id"] for item in per_worker))
+
+    def test_many_workers_fold_into_one_card_with_counts(self):
+        parent, native = self.parent()
+        for index in range(5):
+            self.native_agent(parent, native, "m%d%d" % (index, index), [todo_row(todos(index % 2 + 3, 4))])
+        (card,) = self.cards(parent)
+        self.assertEqual(card["workers"]["total"], 5)
+        self.assertEqual(card["workers"]["finished"] + card["workers"]["running"] + card["workers"]["failed"], 5)
+        self.assertEqual(card["progress"]["total"], 20)
+
+    def test_workers_without_steps_report_progress_by_worker_count(self):
+        parent, native = self.parent()
+        for index in range(3):
+            self.native_agent(parent, native, "n%d%d" % (index, index), [{"type": "user", "message": {"content": "w"}}])
+        (card,) = self.cards(parent)
+        self.assertEqual(card["progress"]["total"], 3)
+        self.assertEqual(card["workers"]["total"], 3)
+
+    def test_opener_from_environment_resolves_before_the_transcript_index_exists(self):
+        # First scan after a restart: the index is still empty, the transcript is on disk.
+        parent, native = self.parent()
+        files = next(iter(self.bridge.file_accounts.values()))
+        files.index, files.paths = [], {}
+        key = self.bridge._environment_key("claude", native)
+        self.assertEqual(self.bridge.relation_key("claude", parent), key)
+        self.assertIsNone(self.bridge._environment_key("claude", str(uuid.uuid4())))
+
+    def test_progress_mixes_reporting_and_silent_workers(self):
+        parent, native = self.parent()
+        self.native_agent(parent, native, "q11", [todo_row(todos(2, 5))])
+        for tag in ("q22", "q33"):
+            path = self.native_agent(parent, native, tag, [{"type": "user", "message": {"content": "w"}}])
+        (card,) = self.cards(parent)
+        # 2 of 5 steps, plus two workers without a step list counted as one step each.
+        self.assertEqual(card["progress"]["total"], 7)
+        self.assertEqual(card["workers"]["total"], 3)
+
+    def test_budget_limited_pass_asks_for_another_one(self):
+        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(4)})
+        original = self.bridge.worker_cards
+        self.bridge.worker_cards = lambda sid, *a, **k: (time.sleep(0.06), [])[1]
+        self.bridge.worker_wake.clear()
+        self.bridge.publish_workers(budget=0.1)
+        self.assertNotEqual(0, self.bridge.worker_cursor)
+        self.bridge.publish_workers(budget=5)
+        self.assertEqual(0, self.bridge.worker_cursor)
+        self.bridge.worker_cards = original
+        self.bridge.worker_watch.clear()
+
+    def test_card_id_is_stable_while_workers_come_and_go(self):
+        parent, native = self.parent()
+        self.native_agent(parent, native, "p11", [todo_row(todos(1, 2))])
+        (first,) = self.cards(parent)
+        self.native_agent(parent, native, "p22", [todo_row(todos(2, 2))])
+        (second,) = self.cards(parent)
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(second["workers"]["total"], 2)
 
     def test_no_todo_list_means_no_progress(self):
         parent, native = self.parent()
@@ -208,6 +269,51 @@ class WorkerCardsTest(unittest.TestCase):
         update = next(item for item in events if item and item["type"] == "session.updated"
                       and item["sessionId"] == child)
         self.assertIs(update["data"]["worker"], True)
+
+    def test_requests_never_compute_cards_a_single_background_thread_does(self):
+        # 158: every request used to run publish_workers on its own thread; under the app's
+        # request burst that starved the bridge. Request threads only wake one publisher.
+        parent, native = self.parent()
+        self.headless_child(parent, [todo_row(todos(1, 2))])
+        self.sessions()
+        threads, original = [], self.bridge.worker_cards
+
+        def spy(sid, *args, **kwargs):
+            threads.append(threading.current_thread().name)
+            return original(sid, *args, **kwargs)
+        self.bridge.worker_cards = spy
+        for _ in range(5):
+            self.bridge.request_worker_publish()
+            self.bridge._publish_background()
+        self.assertEqual([], threads, "request threads must not compute worker cards")
+        self.bridge.worker_cards_seen.clear()
+        events = []
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(item and item["type"] == "worker.updated" for item in events):
+            try:
+                events.append(self.channel.get(timeout=0.1))
+            except queue.Empty:
+                pass
+        self.assertTrue(any(item and item["type"] == "worker.updated" for item in events))
+        self.assertTrue(threads and len(set(threads)) == 1 and threads[0] != threading.current_thread().name)
+
+    def test_publish_pass_with_a_budget_resumes_where_it_stopped(self):
+        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(6)})
+        seen = []
+        original = self.bridge.worker_cards
+
+        def slow(sid, *args, **kwargs):
+            seen.append(sid)
+            time.sleep(0.06)
+            return []
+        self.bridge.worker_cards = slow
+        self.bridge.publish_workers(budget=0.1)
+        first = list(seen)
+        self.assertTrue(0 < len(first) < 6)
+        self.bridge.publish_workers(budget=0.1)
+        self.assertEqual(first[-1:] and seen[len(first)], "p%d" % len(first))
+        self.bridge.worker_cards = original
+        self.bridge.worker_watch.clear()
 
     def test_log_never_contains_todo_text(self):
         stream = io.StringIO()
