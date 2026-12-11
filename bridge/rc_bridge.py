@@ -12910,7 +12910,9 @@ class Bridge:
         sid = opener.split(":", 1)[1]
         sid = "cdx:" + sid if opener.startswith("codex:") else sid
         if sid not in self.worker_watch and len(self.worker_watch) >= 64:
-            self.worker_watch.pop(next(iter(self.worker_watch)))
+            evicted = next(iter(self.worker_watch))
+            self.worker_watch.pop(evicted)
+            self.worker_cards_cache.pop(evicted, None)
         self.worker_watch[sid] = time.monotonic()
 
     def _codex_rollout(self, native):
@@ -13098,30 +13100,35 @@ class Bridge:
                 "startedAt": row["createdAt"], "updatedAt": row["updatedAt"],
                 "createdAt": row["createdAt"], "parts": [], "sessionId": sid}
 
-    def _worker_more_card(self, sid, backend, count):
-        """One aggregate line for the workers beyond the per-parent card limit."""
-        moment = now()
+    def _worker_more_card(self, sid, backend, count, moment=None):
+        """One aggregate line for the workers beyond the per-parent card limit.
+
+        ``moment`` is the newest kept card's timestamp so an unchanged set keeps the
+        same shape: recomputing ``now()`` here re-emitted ``worker.updated`` every pass.
+        """
+        moment = moment or now()
         return {"id": "workers-more:" + self.relation_key(backend, sid), "type": "workerTask",
                 "role": "system", "backend": backend, "status": "running", "progress": None,
                 "workers": {"total": count, "finished": 0, "running": count, "failed": 0},
                 "title": "+%d tiến trình khác" % count, "startedAt": moment, "updatedAt": moment,
                 "createdAt": moment, "parts": [], "sessionId": None}
 
-    def worker_cards(self, sid, limit=WORKER_CARD_LIMIT, deadline=None):
+    def worker_cards(self, sid, limit=WORKER_CARD_LIMIT, deadline=None, state=None):
         """Cards for the workers this session opened, bounded by ``limit``.
 
         Children and their metadata are read in batches (one connection per batch),
-        and a pass stops at ``deadline`` even inside one heavy parent. Anything past
-        the limit folds into one "+K tiến trình khác" card.
+        and a pass stops at ``deadline`` even inside one heavy parent. The newest
+        ``limit`` cards are kept; older ones fold into one "+K tiến trình khác" card.
+        ``state["partial"]`` reports a deadline stop so the caller keeps the old cache.
         """
         backend = "codex" if sid.startswith("cdx:") else "claude"
         root = self.relation_key(backend, sid)
         seen = {root}
         frontier = [root]
-        cards, extras = [], 0
-        depth = 0
+        found, depth, partial = [], 0, False
         while frontier and depth <= WORKER_DEPTH_LIMIT:
             if deadline is not None and time.monotonic() > deadline:
+                partial = True
                 break
             children = self.session_links.child_nodes_many(frontier)
             batch = []
@@ -13137,14 +13144,12 @@ class Bridge:
             next_frontier = []
             for child in batch:
                 if deadline is not None and time.monotonic() > deadline:
+                    partial = True
                     break
-                if len(cards) >= limit:
-                    extras += 1
-                    continue
                 card = self._worker_card(child, meta)
                 if card is None:
                     continue
-                cards.append(card)
+                found.append(card)
                 if card["sessionId"] and depth < WORKER_DEPTH_LIMIT:
                     child_backend = "codex" if card["sessionId"].startswith("cdx:") else "claude"
                     child_key = self.relation_key(child_backend, card["sessionId"])
@@ -13152,9 +13157,14 @@ class Bridge:
                         next_frontier.append(child_key)
             frontier = next_frontier
             depth += 1
-        cards.sort(key=lambda item: (timestamp_seconds(item["startedAt"]), item["id"]))
+        found.sort(key=lambda item: (timestamp_seconds(item["startedAt"]), item["id"]))
+        cards = found[-limit:] if limit > 0 else []
+        extras = len(found) - len(cards)
         if extras:
-            cards.append(self._worker_more_card(sid, backend, extras))
+            moment = (cards or found)[-1]["updatedAt"]
+            cards.append(self._worker_more_card(sid, backend, extras, moment))
+        if state is not None:
+            state["partial"] = partial
         return cards
 
     def publish_workers(self, budget=None):
@@ -13174,11 +13184,16 @@ class Bridge:
             if deadline is not None and index and time.monotonic() > deadline:
                 self.worker_cursor = (start + index) % len(watched)
                 return
+            state = {}
             try:
-                cards = self.worker_cards(sid, deadline=deadline)
+                cards = self.worker_cards(sid, deadline=deadline, state=state)
             except Exception as error:
                 log_internal_error(self.log, "sessions.worker_card_error", error)
                 continue
+            if state.get("partial"):
+                # Keep the previous complete cache and resume at this parent next pass.
+                self.worker_cursor = (start + index) % len(watched)
+                return
             self.worker_cards_cache[sid] = cards
             for card in cards:
                 shape = json.dumps(card, sort_keys=True)
@@ -13190,7 +13205,9 @@ class Bridge:
                 # Events are routed per backend client: use the opener's backend.
                 self.bus.emit("worker.updated", sid, card, "codex" if sid.startswith("cdx:") else "claude")
         self.worker_cursor = 0 if len(parents) >= len(watched) else (start + len(parents)) % len(watched)
-        if len(watched) > WORKER_PARENT_LIMIT:
+        if self.worker_cursor:
+            # The cycle is not complete yet: continue at once. Once it is complete,
+            # the 5 s tick decides, so 21+ parents cannot spin the background thread.
             self.request_worker_publish()
 
     def list_window(self, rows, limit=50):

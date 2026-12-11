@@ -388,6 +388,81 @@ class WorkerCardsTest(unittest.TestCase):
             thread.join(5)
             files.metadata = original
 
+    def test_cap_keeps_the_newest_cards_and_only_counts_workers(self):
+        parent, native = self.parent()
+        keys = []
+        for index in range(4):
+            key = self.native_agent(parent, native, "t%d%d" % (index, index), [todo_row(todos(1, 2))])
+            keys.append(key)
+            path = Path(self.bridge.session_links.native_path(key))
+            os.utime(path, (self.epoch + index, self.epoch + index))
+        pinned = self.headless_child(parent)
+        self.bridge.session_links.protect("claude:" + pinned, True, None)
+        cards = self.bridge.worker_cards(parent, limit=2)
+        kept = [card for card in cards if card["id"].startswith("worker:")]
+        self.assertEqual({"worker:" + key for key in keys[-2:]}, {card["id"] for card in kept})
+        (more,) = [card for card in cards if card["id"].startswith("workers-more:")]
+        self.assertEqual(2, more["workers"]["total"])
+
+    def test_more_card_shape_is_stable_between_passes(self):
+        # M2 (review vòng 3): now() in the aggregate card re-sent worker.updated every pass.
+        parent, native = self.parent()
+        for index in range(5):
+            self.native_agent(parent, native, "u%d%d" % (index, index), [todo_row(todos(1, 2))])
+        first = self.bridge.worker_cards(parent, limit=3)
+        time.sleep(0.05)
+        second = self.bridge.worker_cards(parent, limit=3)
+        self.assertTrue(any(card["id"].startswith("workers-more:") for card in first))
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+
+    def test_full_cycle_with_more_than_twenty_parents_stops_requesting(self):
+        # M1 (review vòng 3): 21+ watched parents used to wake the publisher forever.
+        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(30)})
+        requests = []
+        original_cards, original_request = (
+            self.bridge.worker_cards, self.bridge.request_worker_publish)
+        self.bridge.worker_cards = lambda sid, *a, **k: []
+        self.bridge.request_worker_publish = lambda: requests.append(1)
+        try:
+            for _ in range(10):
+                self.bridge.publish_workers()
+                if self.bridge.worker_cursor == 0:
+                    break
+            self.assertEqual(0, self.bridge.worker_cursor)
+            self.assertEqual(2, len(requests),
+                             "only the unfinished passes may ask for another one")
+        finally:
+            self.bridge.worker_cards = original_cards
+            self.bridge.request_worker_publish = original_request
+            self.bridge.worker_watch.clear()
+
+    def test_partial_deadline_keeps_the_previous_cache(self):
+        self.bridge.worker_watch["p0"] = 0
+        self.bridge.worker_cards_cache["p0"] = ["old"]
+        original = self.bridge.worker_cards
+
+        def partial(sid, *args, **kwargs):
+            if kwargs.get("state") is not None:
+                kwargs["state"]["partial"] = True
+            return []
+        self.bridge.worker_cards = partial
+        try:
+            self.bridge.publish_workers(budget=5)
+            self.assertEqual(["old"], self.bridge.worker_cards_cache.get("p0"))
+        finally:
+            self.bridge.worker_cards = original
+            self.bridge.worker_watch.clear()
+            self.bridge.worker_cards_cache.pop("p0", None)
+
+    def test_evicting_a_watched_parent_drops_its_card_cache(self):
+        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(64)})
+        evicted = next(iter(self.bridge.worker_watch))
+        self.bridge.worker_cards_cache[evicted] = ["old"]
+        self.bridge._watch_worker_parent("claude:new")
+        self.assertNotIn(evicted, self.bridge.worker_watch)
+        self.assertNotIn(evicted, self.bridge.worker_cards_cache)
+        self.bridge.worker_watch.clear()
+
     def test_log_never_contains_todo_text(self):
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)

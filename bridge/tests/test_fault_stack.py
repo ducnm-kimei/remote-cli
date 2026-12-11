@@ -103,7 +103,7 @@ class HangWatchdogTest(unittest.TestCase):
         lock.acquire()
         try:
             bridge.start_hang_watchdog(self._bridge(lock), stream, log,
-                                       interval=0.1, limit=0.3, probe_timeout=0.05)
+                                       interval=0.05, limit=0.15, probe_timeout=0.02)
 
             def dumped():
                 stream.seek(0)
