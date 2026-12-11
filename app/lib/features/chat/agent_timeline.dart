@@ -381,7 +381,11 @@ class AgentTimeline {
           boundary(entry);
         }
       }
-      if (message.info.role != 'assistant') {
+      if (message.parts.any((part) => part.type == 'workerTask')) {
+        // A worker progress card sits between rows without ending the turn.
+        flushActivity();
+        items.add(UserTimelineItem(message));
+      } else if (message.info.role != 'assistant') {
         finish();
         items.add(UserTimelineItem(message));
         for (final part in message.parts) {

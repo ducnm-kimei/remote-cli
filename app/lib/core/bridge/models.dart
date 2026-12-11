@@ -369,10 +369,15 @@ class BridgeMessage {
       tokens = json['tokens'] is Map<String, dynamic>
           ? Map.unmodifiable(bridgeObject(json['tokens']))
           : const {},
-      parts = bridgeList(json['parts'], BridgePart.fromJson);
+      parts = bridgeList(json['parts'], BridgePart.fromJson),
+      workerTask = json['type'] == 'workerTask'
+          ? Map.unmodifiable(bridgeObject(json))
+          : null;
 
   final String id;
   final String role;
+  // Task 157: a coding worker shown as a progress card inside the opener's chat.
+  final Map<String, dynamic>? workerTask;
   final bool pending;
   final DateTime createdAt;
   final DateTime? completedAt;
