@@ -82,6 +82,8 @@ class ProcessWorkerCardsTest(unittest.TestCase):
         return {row["id"]: row for row in rows}
 
     def cards(self, sid):
+        # 158: request threads read the cache the background publisher fills.
+        self.bridge.worker_cards_cache[sid] = self.bridge.worker_cards(sid)
         return [row for row in self.bridge.messages(sid, 100, None)
                 if row.get("type") == "workerTask"]
 

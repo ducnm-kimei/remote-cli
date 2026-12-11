@@ -1,34 +1,45 @@
 ---
 id: "158"
-title: Bridge không còn đứng cứng; danh sách phiên nhanh; một dòng cho tiến trình viết code
+title: Bridge không quá tải khi app nối, app tự đăng ký lại khi gặp 401 lúc đang chạy, lưu trữ phiên nền không báo 404
 phase: 5
-depends: []
+depends: ["154", "155", "156", "157"]
 ---
-Nhánh tổng sau PR #108 (task 154–157). Mọi mục dưới đây đã có nguyên nhân **được đo**, không phải phỏng đoán.
+## Mục tiêu
+Sau khi cập nhật lên bản tích hợp 154–157 (PR #108), app trên iPhone vẫn không dùng được bridge trên HP: không tải được model khi tạo session mới, lưu trữ thủ công lỗi, và ba lần bridge đứng im ngay sau khi iPhone nối. Task này sửa các nguyên nhân đã đo được. Không thêm tính năng mới.
 
-## Nguyên nhân đã chứng minh (11/12/2026, HP)
-1. **Bridge đứng cứng (4 lần).** Tái hiện cô lập trên HP (cổng 4098, bản sao dữ liệu, `gdb`): kẹt sau 22–27 giây dưới tải. Stack native: một luồng trong `sqlite3_step` giữ mutex của kết nối và chờ GIL để chạy hàm Python gọi ngược; luồng khác giữ GIL và chờ đúng mutex đó. Hàm gọi ngược là `set_trace_callback` trên kết nối dùng chung `Bridge.db`. Chương trình tối thiểu (chỉ sqlite + trace callback + nhiều luồng) cũng đứng cứng; bỏ callback thì chạy 3,8 triệu truy vấn không kẹt. Task 157 đưa vào đường truy cập `self.db` không giữ khóa (`native_session`) từ nhiều luồng.
-2. **Bão `/sessions`.** Bộ đo thời gian giữ khóa: `_session_page` giữ `Bridge.lock` 50–60% thời gian. Hồ sơ cProfile: ~70% thời gian của một lần dựng trang là `_claude_key_for_native` quét toàn bộ chỉ mục transcript bằng `pathlib` cho từng phiên (task 154, `sync_derived_links`): hơn 270.000 lần/3 lần gọi.
-3. **Thẻ tiến trình của 157** chạy trong mọi luồng request (`publish_workers` ngay trong `prompt`, `session()`, `_reap`): 127.906 mẫu CPU ở `_worker_card` dưới tải.
+## Đã thấy (11/12/2026, HP; bridge do chính app khởi động, simulator + iPhone)
+1. **Bão request khi app nối.** Một thiết bị (simulator, bản mới) vừa nối đã gửi **35 lệnh `GET /sessions` trong 30 giây** (13:57:00–13:57:30), cộng `/permissions`, `/projects/resolve`. Bridge lên 72% CPU, mỗi `GET /sessions` mất trung bình 3,8 giây (tối đa 10 giây), `/info` có lúc 9,4 giây. Một `GET /sessions` đứng riêng mất ~1,5 giây. Trong ngày, trước PR #108, `GET /sessions` đã chậm (trung vị 1,4–6,5 giây, p90 tới 26 giây). Request trong đợt bùng phát có nhiều biến thể (`request_bytes` 286/291/297/302): app hỏi nhiều trang/biến thể cùng lúc.
+2. **iPhone đang bị 401 liên tục khi đang chạy.** Cứ mỗi phút, lúc `:39`, `POST /session-links/protect` trả 401 từ một thiết bị trong khi simulator nhận 200 cùng route. `/info` 401 ~74 lần trong 4 phút. iPhone không có lần nối SSH mới nào, tức là nó dùng lại đường đã mở và mật khẩu của nó không còn nằm trong tập mật khẩu của bridge (tệp `passwords.json` đã bị xoá khi dọn dẹp lúc điều tra). Task 156 chỉ đăng ký mật khẩu trong `ensureServer` (lúc nối); khi 401 xảy ra giữa chừng thì app không đăng ký lại, nên `/info` (danh sách model/backend) cũng 401 và "tạo session mới không load được model".
+3. **Lưu trữ thủ công lỗi 404.** `PATCH /sessions/:id` trả `404 session_not_found` sau 0,3 ms (13:59:07, 13:59:10, 13:59:13, 13:59:15) và `GET /sessions/:id/messages` cũng 404. Thời gian 0,3 ms nghĩa là bridge từ chối ngay ở bước kiểm tra đầu của `_session` (`sid in self.background_suppressed`, `rc_bridge.py` ~13153, hoặc `helper_ids`), không phải tra DB rồi không thấy. `background_suppressed` do bản chụp tiến trình nền (task 146, `_apply_background_work`) lập ra: phiên nào là tiến trình con thì bị coi là "ẩn". App vẫn hiển thị dòng đó (danh sách cũ trong bộ nhớ hoặc cây) nhưng mọi thao tác trực tiếp lên nó đều 404.
+4. **Ba lần bridge đứng im** (13:22, 13:42, 13:49) đều ngay sau khi iPhone nối và gửi lại đúng 4 `POST /sessions/:id/prompt` (550/443/618/429 byte) cùng `POST /projects/resolve`. Dump stack lúc đó có nhiều luồng cùng nằm trong `publish_workers → worker_cards → _worker_card → worker_row` (task 157) gọi từ `prompt`/`session`/`_reap`; các luồng khác chờ khoá. Nguyên nhân chính xác chưa chứng minh; simulator không có hàng đợi prompt nên không kẹt.
+5. Sổ quan hệ trên HP lớn: 10.517 nút, 8.818 cạnh, 8.438 `native_children` (không phải vài phiên như fixture của test).
 
-## Đã sửa (bridge/rc_bridge.py)
-1. `BridgeConnection` (lớp con `sqlite3.Connection`): ghi nhận lệnh ghi bảng `sessions` **sau khi chạy**, không còn `set_trace_callback`. `native_session` giữ `self.lock` khi đọc.
-2. `_indexed_names(files)`: bảng `stem → đường dẫn` dựng một lần cho mỗi chỉ mục, thay 5 chỗ quét tuyến tính. Một lần dựng trang trên HP: 0,57–0,75 s → 0,21–0,23 s.
-3. `session_page_coalesced` cho `GET /sessions`: các yêu cầu giống hệt đang chạy dùng chung một lần tính; trang đã xong dùng lại tối đa 1 s trừ khi có sự kiện `session.*`/`worker.*` (EventBus.generation). `refresh=1` không bao giờ dùng lại trang đã xong; lỗi không được lưu.
-4. Luồng nền `_worker_publisher` là nơi duy nhất tính thẻ; request chỉ đánh thức (`request_worker_publish`). Mỗi lượt có ngân sách 0,5 s và tiếp tục từ phiên cha dừng lại.
-5. **Một dòng cho mọi tiến trình viết code:** `worker_summary` gộp mọi tiến trình của một phiên cha thành một thẻ `workers:<khoá phiên>`: trạng thái chung, % cộng dồn số bước (không có bước nào thì theo số tiến trình xong), `workers {total, finished, running, failed}`, `sessionId` của tiến trình mới nhất mở được.
+## Phạm vi (file/thư mục được phép sửa)
+`bridge/rc_bridge.py`, `bridge/tests/`, `bridge/README.md`, `app/lib/core/bridge/`, `app/lib/features/chat/`, `app/lib/features/lanes/`, `app/test/`.
 
-## Đã sửa (app)
-`WorkerTask`/`WorkerTaskCard`: đọc `workers`, hiện dòng "N tiến trình · M hoàn tất" khi N > 1.
+## Yêu cầu chi tiết
+1. **Gộp `GET /sessions` trùng nhau.** Các lệnh `GET /sessions` có cùng tham số (account, backend, trang, cursor, bộ lọc) đến trong lúc một lệnh giống hệt đang tính thì **chờ kết quả đó** (single-flight) thay vì tự tính lại. Kết quả được dùng lại tối đa ~2 giây với cùng tham số nếu snapshot chưa đổi (`scan_at` chưa đổi và không có sự kiện làm danh sách đổi). Mọi thay đổi trạng thái phiên (tạo, đóng, lưu trữ, đổi tên) phải làm mất cache ngay. Không được trả danh sách cũ quá 2 giây sau một thay đổi mà chính client đó vừa gây ra. Log mỗi đợt có `sessions.coalesced count=N`.
+2. **`publish_workers` (157) không chạy trong luồng của request.** Chỉ một luồng nền (single-flight, có `closed` để dừng) tính thẻ; request `prompt`, `session`, `messages` chỉ đánh dấu "cần tính lại" rồi trả về ngay, không chờ. Luồng nền có hạn tổng thời gian mỗi lượt (ví dụ 5 giây), vượt thì bỏ dở và tính tiếp lượt sau, không giữ khoá chung (`self.lock`, khoá của sổ quan hệ) trong lúc đọc tệp hay chạy truy vấn nặng. `GET /sessions/:id/messages` đọc thẻ từ bộ nhớ đệm do luồng nền cập nhật (có thể cũ vài giây), không tự tính. Thẻ của phiên cha chưa có trong bộ đệm thì trả danh sách tin nhắn không thẻ, **không chờ**.
+3. **Giới hạn công việc mỗi lượt của 157 theo kích thước dữ liệu thật.** Mỗi lượt xử lý tối đa N phiên cha được theo dõi (ưu tiên phiên đang mở/đang chạy) và tối đa M thẻ mỗi phiên cha (mặc định N=20, M=50, đổi được bằng hằng số có tên). Quá M thì chỉ giữ M thẻ mới nhất kèm một thẻ tổng hợp "+K tiến trình khác". Truy vấn sổ quan hệ gộp theo lô (một truy vấn cho cả nhóm con), không mở một kết nối sqlite cho từng con.
+4. **Lưu trữ/đóng/đổi tên phiên nền không báo 404.** `PATCH /sessions/:id` (và `DELETE`) lên một phiên đang nằm trong `background_suppressed` hoặc `helper_ids` trả **200 idempotent** (`{"ok":true,"suppressed":true}`) không đổi gì, thay vì 404; `GET /sessions/:id/messages` của phiên đó trả danh sách rỗng 200 chứ không 404. Ngoài ra bridge phát `session.deleted` cho id đó (một lần mỗi lần bridge nhìn thấy nó bị ẩn) để app gỡ dòng đang hiển thị. Các 404 thật (id không tồn tại ở bất kỳ đâu) giữ nguyên.
+5. **App tự đăng ký lại khi 401 lúc đang chạy.** `RcBridgeClient` (hoặc lớp bọc request) khi nhận 401 từ bridge (không phải do mật khẩu sai chủ ý): gọi một hàm dùng chung với `ensureServer` để chạy `--register-password` qua SSH (cùng cơ chế đã có ở 156), rồi **thử lại đúng request đó một lần**. Chỉ một lần đăng ký tại một thời điểm cho mỗi server (các request 401 đến cùng lúc chờ chung một lần đăng ký, không bắn N lần). Sau khi đăng ký mà vẫn 401 thì dừng thử trong 60 giây và hiện lỗi "Bridge không chấp nhận mật khẩu của thiết bị này" kèm nút "Khởi động lại bridge" (đường `forceRestart` hiện có). Tuyệt đối không restart bridge tự động vì 401.
+6. **App không bắn bão `/sessions`.** Khi nối hoặc nhận sự kiện, các lần tải danh sách phiên cho cùng server được gộp: tối đa **2 yêu cầu `/sessions` chạy song song** cho một server, các yêu cầu còn lại xếp hàng và nếu cùng tham số thì dùng chung kết quả (debounce 300 ms). Sự kiện `session.updated`/`worker.updated` không được tự kích hoạt tải lại toàn bộ danh sách; chỉ cập nhật đúng dòng trong bộ nhớ, trừ khi sự kiện báo danh sách đã đổi cấu trúc (thêm/xoá).
+7. **Phát hiện bridge đứng im và cho người dùng biết.** Nếu `/info` không trả lời (timeout) 3 lần liên tiếp (mỗi lần cách ~15 giây) mà tiến trình bridge còn nghe, app hiện "Bridge không phản hồi" với nút "Khởi động lại bridge" (cảnh báo rõ: các lượt đang chạy sẽ bị cắt). **Không tự restart.** Trạng thái này xoá khi `/info` trả lời lại.
+8. **Chẩn đoán lần sau.** Bridge bật `faulthandler.register(signal.SIGUSR1, file=<bridge.log mở thêm>, all_threads=True)` khi khởi động (chỉ POSIX), để `kill -USR1 <pid>` ghi stack mọi luồng vào log ngay cả khi các luồng bị kẹt. Không ghi nội dung mật khẩu/prompt. Ghi trong README cách dùng.
 
 ## Tiêu chí nghiệm thu
-- `test_db_reentry` (4), `test_page_coalesce` (7), `test_worker_cards` (17, gồm thẻ gộp, mã thẻ ổn định, ngân sách lượt, request không tự tính thẻ), `worker_task_card_test` (app) xanh; mọi test bridge và Flutter hiện có xanh.
-- Cô lập trên HP, cùng dữ liệu: bản main kẹt trong 22–27 s; bản sửa không kẹt trong 420 s (24 client) và 120–150 s (4 client).
+- Test bridge (đỏ trước, xanh sau, kiểm cả hai):
+  - 20 luồng gọi `GET /sessions` cùng tham số cùng lúc → hàm tính toán chạy ≤ 2 lần; sau khi tạo/lưu trữ phiên thì lệnh kế tiếp thấy thay đổi.
+  - `prompt` gọi khi luồng nền của `publish_workers` đang bị chặn (giả lập khoá bị giữ) → `prompt` vẫn trả 202 trong < 1 giây; `GET /messages` không chờ.
+  - Dữ liệu cỡ thật: một phiên cha với 500 cây con native (`native_children`) và sổ 10.000 nút → một lượt `publish_workers` xong trong < 2 giây và dùng không quá một kết nối sqlite mỗi lô; số thẻ không vượt M kèm thẻ tổng hợp.
+  - `PATCH`/`DELETE`/`GET messages` lên phiên trong `background_suppressed`/`helper_ids` → 200 idempotent; id không tồn tại → 404; có phát `session.deleted`.
+  - `faulthandler` đăng ký (kiểm bằng cách gửi SIGUSR1 vào tiến trình bridge thật trong test và thấy stack trong log).
+- Test app: 401 giữa chừng → đúng một lần đăng ký (dù có 5 request 401 cùng lúc) rồi request gốc được thử lại và thành công; sau đăng ký vẫn 401 → dừng 60 giây, hiện lỗi, không tự restart; 3 lần `/info` timeout → hiện trạng thái "không phản hồi", không tự restart; tải `/sessions` khi nối không quá 2 yêu cầu song song và các yêu cầu trùng tham số dùng chung kết quả.
+- Không làm hỏng test hiện có: giữ nguyên hành vi của `/sessions` về nội dung, phân trang và thứ tự; test của 154–157 vẫn đạt.
+- `scripts/verify.sh` xanh.
+- **Kiểm trên HP thật sau khi cài** (ghi vào báo cáo, không tự kết luận đạt nếu chưa làm): (a) simulator hoặc iPhone nối vào bridge do app tự khởi động → số lệnh `GET /sessions` trong 30 giây đầu ≤ 8 và `/info` không quá 2 giây; (b) lưu trữ thủ công một dòng S15-xx không còn 404; (c) tạo session mới tải được danh sách model; (d) iPhone và simulator cùng nối, không 401.
 
-## Chưa làm (tách task riêng)
-- Lưu trữ tự động phiên cook đã xong (`COOK_RESULT: done|stopped`), hội tụ nhanh phiên cũ bị thay thế.
-- PATCH/DELETE phiên nền trả 404 thay vì 200 idempotent.
-- App tự đăng ký lại mật khẩu khi gặp 401 giữa chừng; giới hạn số `/sessions` song song; nút "Bridge không phản hồi".
-
-## Phạm vi
-`bridge/rc_bridge.py`, `bridge/tests/`, `app/lib/features/chat/worker_task_card.dart`, `app/test/features/chat/`.
+## Ghi chú
+- Không xoá `passwords.json` trên server khi kiểm thử: thiết bị đã đăng ký sẽ bị 401 (đã xảy ra lúc điều tra 11/12). Muốn dọn mật khẩu thử thì dùng lệnh đăng ký lại, không xoá tệp.
+- Bản app cũ trên một thiết bị khác có thể ghi đè `rc_bridge.py` bằng bản cũ (đã xảy ra: bản cũ trên simulator lúc 13:55). Không xử lý ở task này; ghi nhận để cân nhắc kiểm tra phiên bản script trước khi ghi đè.
+- Thiết kế hiện tại của 156 cố ý không restart khi `/info` chậm; điều đó đúng, nhưng làm bridge đứng im không tự phục hồi. Mục 7 chỉ báo cho người dùng, không tự động hoá.

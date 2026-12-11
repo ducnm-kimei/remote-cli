@@ -39,6 +39,7 @@ import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
 import 'claude_accounts.dart';
 import 'claude_account_picker.dart';
+import 'bridge_keychain_warning.dart';
 import 'session_polling.dart';
 import '../../core/notify/notification_banner.dart';
 import '../../core/agents/project_label.dart';
@@ -2346,6 +2347,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                 onSelected: (id) => setState(() => _accountId = id),
                 onRetry: () =>
                     ref.invalidate(claudeAccountInfoProvider(_serverId)),
+                onRestart: () async {
+                  await ref.read(restartBridgeProvider)(_serverId);
+                  if (mounted) {
+                    ref.invalidate(claudeAccountInfoProvider(_serverId));
+                  }
+                },
               ),
             ],
             _label('Project'),

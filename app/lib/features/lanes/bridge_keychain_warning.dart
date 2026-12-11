@@ -101,3 +101,73 @@ class _BridgeKeychainWarningState extends ConsumerState<BridgeKeychainWarning> {
     );
   }
 }
+
+const bridgeUnresponsiveMessage =
+    'Bridge không phản hồi /info. Các lượt đang chạy sẽ bị cắt nếu bạn khởi động lại bridge.';
+
+class BridgeUnresponsiveWarning extends ConsumerStatefulWidget {
+  const BridgeUnresponsiveWarning({super.key, required this.serverId});
+
+  final String serverId;
+
+  @override
+  ConsumerState<BridgeUnresponsiveWarning> createState() =>
+      _BridgeUnresponsiveWarningState();
+}
+
+class _BridgeUnresponsiveWarningState
+    extends ConsumerState<BridgeUnresponsiveWarning> {
+  bool _restarting = false;
+  String? _error;
+
+  Future<void> _restart() async {
+    setState(() {
+      _restarting = true;
+      _error = null;
+    });
+    try {
+      await ref.read(restartBridgeProvider)(widget.serverId);
+      if (mounted) {
+        ref
+            .read(bridgeUnresponsiveProvider(widget.serverId).notifier)
+            .set(false);
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _error = error is RcBridgeException ? error.message : 'Không khởi động lại được bridge. Hãy kết nối lại server rồi thử lại.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _restarting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!ref.watch(bridgeUnresponsiveProvider(widget.serverId))) {
+      return const SizedBox.shrink();
+    }
+    return Material(
+      color: Theme.of(context).colorScheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(bridgeUnresponsiveMessage),
+            if (_error != null) Text(_error!),
+            TextButton.icon(
+              onPressed: _restarting ? null : _restart,
+              icon: const Icon(Icons.restart_alt),
+              label: Text(
+                _restarting ? 'Đang khởi động lại…' : 'Khởi động lại bridge',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

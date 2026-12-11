@@ -55,6 +55,13 @@ private SQLite database for session metadata, message overlays and durable promp
 IDs, and temporary private MCP sockets/configuration. Logs contain lifecycle/error
 codes only. Prompt text, CLI stdout/stderr and auth output never enter logs.
 
+On POSIX, `SIGUSR1` dumps every thread's Python stack to the same `bridge.log`
+without stopping the process. When a request or a background pass stops making
+progress, find the bridge PID (for example `lsof -nP -iTCP:4097 -sTCP:LISTEN`)
+and run `kill -USR1 <pid>`, then inspect the newest traceback in
+`~/.local/state/remote-cli/bridge.log`. The dump contains code locations and
+thread names only; no prompt, password or environment value is written.
+
 ## Transport and slow request diagnostics (task 153)
 
 Each app server uses two authenticated, host-key-pinned SSH connections. Events,
