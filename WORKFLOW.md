@@ -5,7 +5,7 @@
 | Ai | Làm gì | Không làm gì |
 |---|---|---|
 | **Claude Code** (phiên điều phối) | Phân tích, brainstorm, lập kế hoạch, chia task, viết đặc tả task, review diff, quyết định sửa / merge, báo người dùng | Không tự viết code ứng dụng |
-| **opencode** (`xingchi/gpt-6.1-sol`) | Thực thi task: viết code, test, sửa theo review | Không push, không tạo PR, không merge, không sửa file ngoài worktree của task |
+| **opencode** (DeepSeek hoặc GLM, xem "Chọn model") | Thực thi task: viết code, test, sửa theo review | Không push, không tạo PR, không merge, không sửa file ngoài worktree của task |
 | **Script** (`scripts/`) | Tạo worktree, gọi opencode, chạy kiểm tra, commit, PR, merge, dọn dẹp | — |
 | **Người dùng** | Trả lời khi được hỏi, test trên máy thật | — |
 
@@ -72,4 +72,21 @@ depends: []
 | `scripts/ship.sh NNN` | rebase + verify → PR → squash merge → lưu trữ session opencode của task (`oc-archive.py`) → dọn dẹp |
 | `scripts/status.sh` | Liệt kê task, worktree, PR đang mở |
 
-Biến môi trường: `OC_MODEL` (mặc định `xingchi/gpt-6.1-sol`), `OC_ATTACH` (URL `opencode serve` để phiên hiện trên app), `OC_TIMEOUT` (giây, mặc định 3600).
+## Chọn model
+
+Chỉ dùng model DeepSeek hoặc GLM (`opencode-go/*`), không dùng provider `xingchi`. `scripts/oc-model.py` chọn cho từng lượt chạy, theo thứ tự:
+
+1. Biến `OC_MODEL` (nếu đặt) — ép cứng.
+2. `model: glm | deepseek | <provider/model>` trong front matter đặc tả.
+3. Từ vòng sửa thứ 2: GLM.
+4. Chấm điểm đặc tả, **≥2 điểm → GLM** (`opencode-go/glm-5.4`), còn lại → DeepSeek (`opencode-go/deepseek-v4.1-flash`):
+
+| Dấu hiệu | Điểm |
+|---|---|
+| Phạm vi gồm cả `app/` lẫn `bridge/` | 1 |
+| Mỗi nhóm rủi ro: quyền/bảo mật, kết nối, đồng thời, dữ liệu (tối đa 2) | 1 |
+| Từ 12 yêu cầu + tiêu chí nghiệm thu trở lên | 1 |
+
+Xem trước: `python3 scripts/oc-model.py tasks/NNN-*.md`. Đổi model của hai bậc bằng `OC_MODEL_HEAVY`, `OC_MODEL_LIGHT`.
+
+Biến môi trường khác: `OC_ATTACH` (URL `opencode serve` để phiên hiện trên app), `OC_TIMEOUT` (giây, mặc định 3600).

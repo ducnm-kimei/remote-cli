@@ -7,7 +7,8 @@ ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 # When called from inside a worktree, ROOT must still be the main checkout.
 ROOT="$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")"
 export ROOT
-OC_MODEL="${OC_MODEL:-xingchi/gpt-6.1-sol}"
+# Empty: scripts/oc-model.py picks DeepSeek or GLM per task. Set to force a model.
+OC_MODEL="${OC_MODEL:-}"
 # Run agents on the shared opencode server (the one the app connects to) so their
 # sessions show up live in the app with notifications. Set OC_ATTACH= to disable.
 OC_ATTACH="${OC_ATTACH-http://127.0.0.1:4096}"
@@ -65,6 +66,15 @@ run_opencode() {
   wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"; n="$(next_run "$id")"
   out="$rd/run-$n.jsonl"
   title="task $id: $(task_field "$(task_spec "$id")" title)"
+  # Local, so continuations and retries (recursive calls) keep the same model.
+  local OC_MODEL="${OC_MODEL:-}"
+  if [[ -z "$OC_MODEL" ]]; then
+    local rounds picked
+    rounds="$(find "$rd" -maxdepth 1 -name 'fix-[0-9]*.md' | wc -l | tr -d ' ')"
+    picked="$(python3 "$ROOT/scripts/oc-model.py" "$(task_spec "$id")" "$rounds")" || die "không chọn được model"
+    OC_MODEL="${picked%%$'\t'*}"
+    log "model $OC_MODEL (${picked#*$'\t'})"
+  fi
   local args=(run --format json --model "$OC_MODEL" --auto)
   if [[ -n "${OC_ATTACH:-}" ]]; then
     if curl -fsS -m 3 "$OC_ATTACH/global/health" >/dev/null 2>&1; then
