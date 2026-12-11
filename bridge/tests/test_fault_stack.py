@@ -6,6 +6,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 from test_bridge import ROOT, wait_for
@@ -63,7 +65,7 @@ if __name__ == "__main__":
 
 
 class HangWatchdogTest(unittest.TestCase):
-    """158: a bridge that stops answering writes its own stacks, once per hang."""
+    """158: a bridge whose lock stays held writes its own stacks, once per hang."""
 
     @staticmethod
     def _load():
@@ -73,56 +75,61 @@ class HangWatchdogTest(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    @staticmethod
+    def _bridge(lock):
+        # The watchdog only needs the bridge lock; no HTTP listener exists.
+        return type("BridgeStub", (), {"lock": lock})()
+
     def _stream(self):
         handle = tempfile.TemporaryFile("w+", encoding="utf-8")
         self.addCleanup(handle.close)
         return handle
 
-    def test_silent_listener_dumps_stacks_once(self):
+    @staticmethod
+    def _log():
+        class Log:
+            def __init__(self):
+                self.lines = []
+
+            def info(self, fmt, *args):
+                self.lines.append(fmt % args if args else fmt)
+        return Log()
+
+    def test_held_lock_dumps_stacks_once(self):
         bridge = self._load()
         stream = self._stream()
-        with socket.socket() as silent:
-            silent.bind(("127.0.0.1", 0))
-            silent.listen(8)  # accepts into the backlog, never answers
-            port = silent.getsockname()[1]
-            bridge.start_hang_watchdog(port, stream, None, interval=0.1, limit=0.4, probe_timeout=0.2)
+        log = self._log()
+        lock = threading.Lock()
+        lock.acquire()
+        try:
+            bridge.start_hang_watchdog(self._bridge(lock), stream, log,
+                                       interval=0.1, limit=0.3, probe_timeout=0.05)
 
             def dumped():
                 stream.seek(0)
                 return "bridge.hung_detected" in stream.read()
 
             wait_for(dumped, timeout=10, description="hung dump")
-            import time
-            time.sleep(0.8)  # still silent: must not dump again
+            time.sleep(0.6)  # still held: must not dump again
             stream.seek(0)
             text = stream.read()
+        finally:
+            lock.release()
         self.assertEqual(text.count("bridge.hung_detected"), 1)
         self.assertIn("most recent call first", text)
+        self.assertTrue(any("bridge.hung_detected" in line for line in log.lines))
 
-    def test_answering_listener_never_dumps(self):
-        import http.server
-        import threading
-        import time
+    def test_free_lock_never_dumps_or_logs_auth_failures(self):
         bridge = self._load()
         stream = self._stream()
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(401)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
-        bridge.start_hang_watchdog(server.server_address[1], stream, None, interval=0.1, limit=0.3, probe_timeout=0.5)
-        time.sleep(1.2)
+        log = self._log()
+        lock = threading.Lock()
+        bridge.start_hang_watchdog(self._bridge(lock), stream, log,
+                                   interval=0.05, limit=0.2, probe_timeout=0.2)
+        time.sleep(0.6)
         stream.seek(0)
         self.assertEqual(stream.read(), "")
+        self.assertFalse(any("auth.failed" in line for line in log.lines), log.lines)
 
     def test_without_a_log_stream_nothing_starts(self):
-        self.assertIsNone(self._load().start_hang_watchdog(1, None))
+        self.assertIsNone(self._load().start_hang_watchdog(self._bridge(threading.Lock()), None))

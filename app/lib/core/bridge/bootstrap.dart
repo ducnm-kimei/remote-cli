@@ -469,13 +469,18 @@ print('unchanged' if same else 'changed', digest)
   Future<bool> reauthenticate() async {
     final blocked = _authBlockedUntil;
     if (blocked != null && DateTime.now().isBefore(blocked)) return false;
-    final accepted = await (_reauth ??= _reauthenticateOnce().whenComplete(() {
-      _reauth = null;
-    }));
-    _authBlockedUntil = accepted
-        ? null
-        : DateTime.now().add(const Duration(seconds: 60));
-    return accepted;
+    var accepted = false;
+    try {
+      accepted = await (_reauth ??= _reauthenticateOnce().whenComplete(() {
+        _reauth = null;
+      }));
+      return accepted;
+    } finally {
+      // A registration that throws still starts the 60 s backoff.
+      _authBlockedUntil = accepted
+          ? null
+          : DateTime.now().add(const Duration(seconds: 60));
+    }
   }
 
   Future<bool> _reauthenticateOnce() async {

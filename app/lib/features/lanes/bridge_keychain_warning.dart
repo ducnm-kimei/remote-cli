@@ -105,6 +105,8 @@ class _BridgeKeychainWarningState extends ConsumerState<BridgeKeychainWarning> {
 const bridgeUnresponsiveMessage =
     'Bridge không phản hồi /info. Các lượt đang chạy sẽ bị cắt nếu bạn khởi động lại bridge.';
 
+const bridgeAuthRejectedMessage = 'Bridge từ chối xác thực';
+
 class BridgeUnresponsiveWarning extends ConsumerStatefulWidget {
   const BridgeUnresponsiveWarning({super.key, required this.serverId});
 
@@ -131,6 +133,9 @@ class _BridgeUnresponsiveWarningState
         ref
             .read(bridgeUnresponsiveProvider(widget.serverId).notifier)
             .set(false);
+        ref
+            .read(bridgeAuthRejectedProvider(widget.serverId).notifier)
+            .set(false);
       }
     } catch (error) {
       if (mounted) {
@@ -145,7 +150,9 @@ class _BridgeUnresponsiveWarningState
 
   @override
   Widget build(BuildContext context) {
-    if (!ref.watch(bridgeUnresponsiveProvider(widget.serverId))) {
+    final unresponsive = ref.watch(bridgeUnresponsiveProvider(widget.serverId));
+    final authRejected = ref.watch(bridgeAuthRejectedProvider(widget.serverId));
+    if (!unresponsive && !authRejected) {
       return const SizedBox.shrink();
     }
     return Material(
@@ -156,7 +163,11 @@ class _BridgeUnresponsiveWarningState
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(bridgeUnresponsiveMessage),
+            Text(
+              authRejected
+                  ? bridgeAuthRejectedMessage
+                  : bridgeUnresponsiveMessage,
+            ),
             if (_error != null) Text(_error!),
             TextButton.icon(
               onPressed: _restarting ? null : _restart,

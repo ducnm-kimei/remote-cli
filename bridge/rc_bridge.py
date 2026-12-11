@@ -4578,7 +4578,8 @@ class ClaudeFiles:
         self.index.sort(key=lambda item: (timestamp(item[2].st_mtime), Path(item[1]).stem, item[1]),
                         reverse=True)
 
-    def metadata(self, path, info, check_recovery=False, bounded=False, force_first_user=False):
+    def metadata(self, path, info, check_recovery=False, bounded=False, force_first_user=False,
+                 use_db=True):
         key = str(path)
         signature = (info.st_mtime_ns, info.st_size)
         cached = self.cache.get(key)
@@ -4587,7 +4588,7 @@ class ClaudeFiles:
         if (cached and cached[0] == signature and (bounded or not cached[1].get("titlePending"))
                 and (not force_first_user or cached[1].get("firstUserScanned"))):
             return dict(cached[1])
-        if self.db:
+        if use_db and self.db:
             old = self.db.execute("SELECT value FROM claude_metadata WHERE path=?", (key,)).fetchone()
             if old:
                 previous = json.loads(old[0])
@@ -4778,7 +4779,7 @@ class ClaudeFiles:
         if last_limit:
             session.update(error=last_limit, state="stopped", status="error")
         self.cache[key] = (signature, dict(session))
-        if self.db:
+        if use_db and self.db:
             self.db.execute("INSERT OR REPLACE INTO claude_metadata VALUES (?,?,?,?,?)",
                             (key, *signature, directory, encode(session)))
         return session
@@ -11541,6 +11542,26 @@ class Bridge:
         except (OSError, ValueError):
             return False
 
+    def _emit_session_deleted_once(self, sid):
+        """Emit ``session.deleted`` at most once per hiding episode.
+
+        Snapshot scans, idempotent acks and manual deletes can all observe the same
+        hidden session. Normalising the id here keeps them from announcing it twice.
+        """
+        key = self.session_id(sid)
+        emitted = getattr(self, "hidden_emitted", None)
+        if emitted is None:
+            emitted = self.hidden_emitted = set()
+        if key in emitted:
+            return False
+        if len(emitted) >= 4096:
+            emitted.clear()
+        emitted.add(key)
+        backend = "codex" if key.startswith("cdx:") else (
+            "opencode" if key.startswith("ses_") else "claude")
+        self.bus.emit("session.deleted", key, {"id": key}, backend)
+        return True
+
     def _apply_background_work(self, work, suppressed, phantoms, children):
         """Replace the background snapshot; keep `since` stable while count stays up."""
         previous = self.background_work
@@ -11557,17 +11578,20 @@ class Bridge:
         self.background_work = updated
         previous_suppressed = getattr(self, "background_suppressed", frozenset())
         self.background_suppressed = set(suppressed)
-        emitted = getattr(self, "hidden_emitted", None)
-        if emitted is None:
-            emitted = self.hidden_emitted = set()
         # Tell the app once per hiding episode so it can drop a row it still shows.
-        for sid in set(suppressed) - set(previous_suppressed):
-            if sid not in emitted:
-                if len(emitted) >= 4096:
-                    emitted.clear()
-                emitted.add(sid)
-                self.bus.emit("session.deleted", sid, {"id": sid}, "claude")
-        emitted.intersection_update(set(suppressed))
+        seen = {self.session_id(sid) for sid in previous_suppressed}
+        for sid in suppressed:
+            key = self.session_id(sid)
+            if key not in seen:
+                seen.add(key)
+                self._emit_session_deleted_once(key)
+        emitted = getattr(self, "hidden_emitted", None)
+        if emitted is not None:
+            # Keep background ids and helper acks; dropping a helper here made the
+            # next direct operation emit session.deleted again on every scan.
+            keep = {self.session_id(sid) for sid in suppressed}
+            keep.update(self.session_id(sid) for sid in getattr(self, "helper_ids", ()))
+            emitted.intersection_update(keep)
         self.background_phantoms = set(phantoms)
         self.background_processes = {sid: list(rows) for sid, rows in children.items()}
         if changed:
@@ -12923,6 +12947,113 @@ class Bridge:
             return "stopped", info.st_mtime
         return "running", info.st_mtime
 
+    def _worker_transcript(self, account, native):
+        """Find one Claude transcript path without touching the shared database."""
+        files = self.file_accounts.get(account)
+        if files is None or not isinstance(native, str):
+            return None
+        path = files.paths.get(native)
+        if path is not None:
+            try:
+                if path.is_file() and not path.is_symlink():
+                    return path
+            except OSError:
+                return None
+        if not re.fullmatch(UUID_PATTERN, native):
+            return None
+        try:
+            with os.scandir(files.projects) as projects:
+                for project in projects:
+                    candidate = Path(project.path) / (native + ".jsonl")
+                    if (project.is_dir(follow_symlinks=False) and candidate.is_file()
+                            and not candidate.is_symlink()):
+                        files.paths[native] = candidate
+                        return candidate
+        except OSError:
+            pass
+        return None
+
+    def _worker_session_snapshot(self, sid):
+        """Copy a worker's RAM row under the lock, then parse its transcript outside it.
+
+        ``_session`` scans transcripts while holding Bridge.lock, so up to 50 cards per
+        parent blocked every request. Keep the lock only for the in-memory/DB copy and
+        read the transcript with ``use_db=False``: no disk or SQLite runs under the lock.
+        """
+        native = sid.split(":")[-1]
+        if sid.startswith("cdx:"):
+            with self.lock:
+                self.check_open()
+                stored = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                live = dict(self.process_live.get(sid, {}))
+                runtime = self.runtimes.get(sid)
+                runtime_status = runtime.status if runtime is not None else None
+            if not stored:
+                return None, None
+            session = json.loads(stored[0])
+            native = session.get("nativeId", native)
+            session.setdefault("id", sid)
+            session.setdefault("backend", "codex")
+            if live:
+                session.update(live)
+            if runtime_status is not None:
+                session["status"] = runtime_status
+            return session, self._codex_rollout(native)
+        with self.lock:
+            self.check_open()
+            if sid in self.background_suppressed or native in self.helper_ids:
+                return None, None
+            aid = sid.split(":")[0] if ":" in sid else self.default_account
+            if aid not in self.accounts:
+                return None, None
+            stored = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            provenance = self.db.execute(
+                "SELECT kind FROM session_provenance WHERE id=?", (sid,)).fetchone()
+            provenance_kind = provenance[0] if provenance else None
+            terminal = native in self.terminal_ids
+            live = dict(self.process_live.get(sid, {}))
+            runtime = self.runtimes.get(sid)
+            runtime_status = runtime.status if runtime is not None else None
+            signal = dict(self.claude_signals[aid].live_sessions.get(native) or {})
+        files = self.file_accounts[aid]
+        session = json.loads(stored[0]) if stored else None
+        if session is None:
+            path = self._worker_transcript(aid, native)
+            if path is None:
+                return None, None
+            try:
+                info = path.stat()
+                session = dict(files.metadata(path, info, use_db=False))
+            except (OSError, ValueError):
+                return None, None
+            session = self.scoped_session(session, aid)
+        else:
+            native = session.get("nativeId", native)
+            path = self._worker_transcript(aid, native)
+        session.setdefault("id", sid)
+        session.setdefault("backend", "claude")
+        session.setdefault("account", aid)
+        session.setdefault("nativeId", native)
+        if live:
+            session.update(live)
+        if runtime_status is not None:
+            session["status"] = runtime_status
+        elif terminal:
+            session["status"] = "active"
+        if signal:
+            if signal.get("updatedAt"):
+                session["updatedAt"] = latest_timestamp(session.get("updatedAt"), signal["updatedAt"])
+            if (signal.get("status") in ("active", "busy") or
+                    signal.get("state") in ("running", "waiting")):
+                session.update(status=signal.get("status", session.get("status")),
+                               state=signal.get("state", session.get("state")))
+        if provenance_kind is not None:
+            session["autoArchiveEligible"] = (
+                provenance_kind == "oneshot" and
+                session.get("origin") not in ("app", "desktop") and
+                not session.get("interactiveSession"))
+        return session, path
+
     def _worker_card(self, child, meta=None):
         ref = ref_json(child)
         if ref["backend"] not in ("claude", "codex"):
@@ -12949,9 +13080,10 @@ class Bridge:
                     "createdAt": timestamp(started), "parts": [], "sessionId": None}
         sid = "cdx:" + ref["id"] if ref["backend"] == "codex" else self.session_id(ref["id"])
         try:
-            with self.lock:
-                row = self._session(sid, check_recovery=False)
+            row, path = self._worker_session_snapshot(sid)
         except ApiError:
+            return None
+        if row is None:
             return None
         if not self.worker_row(row):
             return None
@@ -12960,13 +13092,6 @@ class Bridge:
                   "stopped" if state == "stopped" else "finished")
         if state == "stopped" and row.get("error"):
             status = "failed"
-        native = row.get("nativeId", sid.split(":")[-1])
-        path = None
-        if ref["backend"] == "claude":
-            found = self.native_session(sid, self.account_for(row))
-            path = found[1] if found else None
-        else:
-            path = self._codex_rollout(native)
         progress = latest_plan_progress(path, ref["backend"]) if path else None
         return {"id": "worker:" + child, "type": "workerTask", "role": "system", "backend": ref["backend"],
                 "status": status, "progress": progress, "title": WORKER_TITLE,
@@ -13424,18 +13549,10 @@ class Bridge:
     def suppressed_ack(self, sid):
         """Acknowledge a hidden id once, telling the app to drop the stale row."""
         restored = self.session_id(sid)
-        if not self.hidden_session(sid):
-            return None
-        emitted = getattr(self, "hidden_emitted", None)
-        if emitted is None:
-            emitted = self.hidden_emitted = set()
-        if restored not in emitted:
-            if len(emitted) >= 4096:
-                emitted.clear()
-            emitted.add(restored)
-            backend = "codex" if restored.startswith("cdx:") else (
-                "opencode" if restored.startswith("ses_") else "claude")
-            self.bus.emit("session.deleted", restored, {"id": restored}, backend)
+        with self.lock:
+            if not self.hidden_session(sid):
+                return None
+            self._emit_session_deleted_once(restored)
         return {"ok": True, "suppressed": True}
 
     def session(self, sid, check_recovery=True):
@@ -16463,29 +16580,29 @@ HANG_PROBE_SECONDS = 10
 HANG_LIMIT_SECONDS = 20
 
 
-def start_hang_watchdog(port, stream, log=None, interval=HANG_PROBE_SECONDS, limit=HANG_LIMIT_SECONDS,
+def start_hang_watchdog(bridge, stream, log=None, interval=HANG_PROBE_SECONDS, limit=HANG_LIMIT_SECONDS,
                         probe_timeout=3.0):
-    """Dump every thread's stack once per hang, without taking any bridge lock.
+    """Dump every thread's stack once per hang, by probing the bridge lock itself.
 
-    A deadlock keeps the process alive but stops answering, so the watchdog asks the
-    listener itself (any HTTP status counts as alive). When there has been no answer
-    for ``limit`` seconds it logs ``bridge.hung_detected`` and writes all stacks to
-    ``stream`` (bridge.log). The dump holds file/line only: no prompts or passwords.
+    A worker stuck on ``Bridge.lock`` leaves the accept loop answering every request
+    (an unauthenticated ``/info`` returns 401 at once), so HTTP cannot tell a hang
+    from a busy bridge. Acquiring the same lock for a short timeout and releasing it
+    immediately detects that failure directly, without writing an ``auth.failed`` line.
+    When the lock stays held for ``limit`` seconds it logs ``bridge.hung_detected`` and
+    writes all stacks to ``stream`` (bridge.log). The dump holds file/line only: no
+    prompts or passwords.
     """
     if stream is None:
         return None
-    import http.client
+    lock = getattr(bridge, "lock", bridge)
 
     def alive():
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=probe_timeout)
-        try:
-            connection.request("GET", "/info?auth=false")
-            connection.getresponse().read(1)
-            return True
-        except (OSError, http.client.HTTPException):
+        if not lock.acquire(timeout=probe_timeout):
             return False
+        try:
+            return True
         finally:
-            connection.close()
+            lock.release()
 
     def watch():
         silent_since = None
@@ -16558,7 +16675,7 @@ def main():
     bridge = Bridge(password, auto_archive_minutes=args.auto_archive_minutes,
                     auto_archive_dry_run=args.auto_archive_dry_run)
     fault_stream = install_fault_handler(bridge.state, bridge.log)
-    start_hang_watchdog(args.port, fault_stream, bridge.log)
+    start_hang_watchdog(bridge, fault_stream, bridge.log)
     bridge.opencode_plugin_path = install_opencode_plugin(bridge.home)
     server = None
     try:

@@ -355,6 +355,39 @@ class WorkerCardsTest(unittest.TestCase):
         self.bridge.worker_cards = original
         self.bridge.worker_watch.clear()
 
+    def test_slow_transcript_read_does_not_hold_the_bridge_lock(self):
+        # M2 (review vòng 2): _worker_card used to scan transcripts under Bridge.lock,
+        # so 50 cards per parent blocked every request. A slow read must not hold it.
+        parent, _ = self.parent()
+        self.headless_child(parent, [todo_row(todos(1, 2))])
+        files = next(iter(self.bridge.file_accounts.values()))
+        entered, release = threading.Event(), threading.Event()
+        original = files.metadata
+
+        def slow(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return original(*args, **kwargs)
+
+        files.metadata = slow
+        result = {}
+        try:
+            thread = threading.Thread(
+                target=lambda: result.setdefault("cards", self.bridge.worker_cards(parent)))
+            thread.start()
+            self.assertTrue(entered.wait(2), "worker card never read the transcript")
+            started = time.monotonic()
+            acquired = self.bridge.lock.acquire(timeout=0.5)
+            elapsed = time.monotonic() - started
+            if acquired:
+                self.bridge.lock.release()
+            self.assertTrue(acquired, "Bridge.lock stayed held during transcript IO")
+            self.assertLess(elapsed, 0.5)
+        finally:
+            release.set()
+            thread.join(5)
+            files.metadata = original
+
     def test_log_never_contains_todo_text(self):
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)

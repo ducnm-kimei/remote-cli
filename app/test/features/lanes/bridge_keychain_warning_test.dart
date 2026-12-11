@@ -97,4 +97,34 @@ void main() {
       isNotNull,
     );
   });
+
+  testWidgets('bridge auth rejection shows the restart warning', (
+    tester,
+  ) async {
+    var calls = 0;
+    final container = ProviderContainer(
+      overrides: [
+        restartBridgeProvider.overrideWithValue((serverId) async {
+          expect(serverId, 'mac');
+          calls++;
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.read(bridgeAuthRejectedProvider('mac').notifier).set(true);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+          home: Scaffold(body: BridgeUnresponsiveWarning(serverId: 'mac')),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Bridge từ chối xác thực'), findsOneWidget);
+    await tester.tap(find.text('Khởi động lại bridge'));
+    await tester.pumpAndSettle();
+    expect(calls, 1);
+    expect(find.text('Bridge từ chối xác thực'), findsNothing);
+  });
 }

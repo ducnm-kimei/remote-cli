@@ -88,15 +88,13 @@ class RcBridgeClient {
         reportTransport: false,
       );
       return true;
-    } on RcBridgeException {
-      // An HTTP error is still proof that this tunnel answered.
-      return true;
-    } on FormatException {
-      // A malformed backend response cannot prove SSH loss either.
-      return true;
-    } catch (_) {
-      // A timeout means the bridge did not answer /info this round.
+    } on TimeoutException {
+      // Only a /info timeout counts as "bridge unresponsive".
       return false;
+    } catch (_) {
+      // HTTP errors, malformed bodies and SSH/tunnel drops mean the tunnel never
+      // answered /info: reconnect handles them, they are not a hung bridge.
+      return true;
     }
   }
 
@@ -846,13 +844,18 @@ class RcBridgeClient {
   Future<bool> _authorize() async {
     final blocked = _authBlockedUntil;
     if (blocked != null && DateTime.now().isBefore(blocked)) return false;
-    final accepted = await (_reauth ??= onUnauthorized!().whenComplete(() {
-      _reauth = null;
-    }));
-    _authBlockedUntil = accepted
-        ? null
-        : DateTime.now().add(const Duration(seconds: 60));
-    return accepted;
+    var accepted = false;
+    try {
+      accepted = await (_reauth ??= onUnauthorized!().whenComplete(() {
+        _reauth = null;
+      }));
+      return accepted;
+    } finally {
+      // A failed re-registration must also start the 60 s backoff.
+      _authBlockedUntil = accepted
+          ? null
+          : DateTime.now().add(const Duration(seconds: 60));
+    }
   }
 
   Future<void> close() async {
