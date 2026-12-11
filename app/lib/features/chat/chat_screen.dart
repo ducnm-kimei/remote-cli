@@ -58,6 +58,7 @@ import 'chat_image_picker.dart';
 import 'agent_timeline.dart';
 import 'chat_controls.dart';
 import 'chat_state.dart';
+import 'message_time.dart';
 import 'message_view.dart';
 import 'model_picker.dart';
 import 'request_cards.dart';
@@ -923,12 +924,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ChatState state,
     bool canRetry,
     AgentTimeline transcript,
+    ChatTimestampIndex timestamps,
   ) => switch (item) {
     UserTimelineItem(:final message)
         when WorkerTask.fromMessage(message) != null =>
       WorkerTaskCard(
         key: ValueKey(message.info.id),
         task: WorkerTask.fromMessage(message)!,
+        timeLabel: timestamps.labelFor(message.info.id),
         onOpen: () => openWorkerTask(
           context,
           WorkerTask.fromMessage(message)!,
@@ -947,6 +950,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           : MessageView(
               message: message,
               busy: state.active,
+              showTime: timestamps.shows(message.info.id),
               onEdit: () => unawaited(_editFailed(message.info.id)),
               onDiscard: () => unawaited(_discardFailed(message.info.id)),
               onRetry: canRetry
@@ -968,6 +972,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ActivityBlock() => ActivityBlockView(
       key: PageStorageKey(item.id),
       block: item,
+      timeLabel: timestamps.labelFor(item.parts.last.messageId),
       active:
           state.thinking &&
           transcript.activeBlockIndex == transcript.indices[item.id],
@@ -984,6 +989,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           state.thinking &&
           identical(item, transcript.items.lastOrNull) &&
           transcript.activeBlockIndex == null,
+      timeLabel: timestamps.visibleLabel(item.messages.last.id),
     ),
     RequestTimelineItem(:final request) => RequestTimelineView(
       key: _requestKeys.putIfAbsent(request.id, GlobalKey.new),
@@ -1059,6 +1065,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             progressAnchors: state.progressAnchors,
           );
     final timeline = transcript.items;
+    final timestamps = ChatTimestampIndex.fromMessages(state.messages);
     final pendingIndicator =
         state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
     final backgroundIndicator = widget.lane.backgroundWork.active ? 1 : 0;
@@ -1691,6 +1698,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                                 !transferring &&
                                                 outgoing == null,
                                             transcript,
+                                            timestamps,
                                           ),
                                         );
                                       },
