@@ -254,6 +254,14 @@ class HeadlessTest(unittest.TestCase):
         self.assertIn(self.bridge.default_account + ":" + worker, self.bridge.background_suppressed |
                       {self.bridge.session_id(worker)})
         self.assertEqual(1, self.bridge.background_work_value(self.bridge.session_id(task))["count"])
+        # Opening one session re-reads only that session's signals; it must not wipe the
+        # grouping the full scan found for every other process.
+        with mock.patch.object(rc, "process_snapshot", return_value=rows), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.work)), \
+                mock.patch.object(rc, "process_environments", return_value=environment):
+            self.bridge.inspect_session(task, force=True)
+        self.assertIn(self.bridge.session_id(worker), self.bridge.background_suppressed)
+        self.assertEqual(1, self.bridge.background_work_value(self.bridge.session_id(task))["count"])
 
     def test_regular_http_reads_snapshot_header_without_process_agy_or_directory_scan(self):
         self.session_fixture()

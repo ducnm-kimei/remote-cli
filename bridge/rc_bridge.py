@@ -3350,6 +3350,35 @@ def final_visible_text(message):
                for part in parts[last_tool + 1:])
 
 
+COOK_RESULT_PATTERN = re.compile(r"^\s*COOK_RESULT:\s*(done|stopped|phase)\b", re.MULTILINE)
+
+
+def cook_result_of(data):
+    """The runner marker (`COOK_RESULT: done|stopped|phase`) of the last answer in a transcript
+    window, unless a real message from the user came after it."""
+    result = None
+    for line in data.splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("type")
+        if kind not in ("assistant", "user") or row.get("isSidechain") or row.get("isMeta"):
+            continue
+        texts = [part["text"] for part in content_of(row)
+                 if part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip()]
+        if not texts:
+            continue
+        if kind == "user":
+            result = None
+            continue
+        found = COOK_RESULT_PATTERN.findall("\n".join("\n".join(texts).strip().splitlines()[-15:]))
+        result = found[-1] if found else None
+    return result
+
+
 class ClaudeResponseMetadata:
     """Verified answers in a bounded transcript window; never guess missing time."""
     def __init__(self):
@@ -4431,7 +4460,7 @@ def recovery_cache_value(raw, version):
 
 
 class ClaudeFiles:
-    METADATA_VERSION = 14
+    METADATA_VERSION = 15
     RECOVERY_CACHE_VERSION = 2
 
     def __init__(self, projects, db=None, attach_policy=None):
@@ -4701,6 +4730,9 @@ class ClaudeFiles:
                      "interactiveSession": interactive,
                      "autoArchiveEligible": entrypoint == "sdk-cli" and not interactive,
                      "metadataVersion": self.METADATA_VERSION}
+        cook_result = cook_result_of(tail or head)
+        if cook_result:
+            session["cookResult"] = cook_result
         session["createdAtTrusted"] = bool(timestamp_seconds(created))
         session["titleNative"] = title_native
         if custom_title:
@@ -8077,6 +8109,10 @@ class LiveSessionWatcher:
             self.bridge.supersede_sessions()
         except Exception:
             pass
+        try:
+            self.bridge.archive_finished_lanes()
+        except Exception:
+            pass
 
     def _visit(self, spec, path, depth, baseline, changes):
         entry = self.state.setdefault(spec["kind"], {"dirs": {}, "files": {}, "primed": False})
@@ -11134,6 +11170,107 @@ class Bridge:
             value.update(cached[1], id=sid, account=account, nativeId=native)
         return value
 
+    def archive_finished_lanes(self):
+        """Archive a cook lane whose last answer is `COOK_RESULT: done` once it is quiet.
+
+        The runner prints the marker when the lane is finished and closes its process, so the
+        five-minute inactivity window only delays hiding it. Leaders never match (a leader that
+        says `done` may still be waiting for the sprint), and every protection of the superseded
+        rule applies: running work, live process, pin, recent view, restore hold, queued input.
+        """
+        if not self.auto_archive_minutes or self.auto_archive_dry_run:
+            return 0
+        if not self.signals_at or time.monotonic() - self.signals_at > 15:
+            return 0
+        if not getattr(self.processes, "available", True):
+            return 0
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return 0
+        with self.lock:
+            self.check_open()
+            values = self._supersede_indexed_sessions()
+            for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
+                try:
+                    stored = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(stored, dict) and stored.get("backend", "claude") == "claude":
+                    values[sid] = {**values.get(sid, {}), **stored}
+            done = {sid: value for sid, value in values.items()
+                    if value.get("cookResult") == "done" and isinstance(value.get("directory"), str)
+                    and policy.is_task(value["directory"]) and not policy.is_leader(value["directory"])}
+            if not done:
+                return 0
+            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt",
+                                       "archiveActivity", "archiveReason", "forceClosedAt"), row[1:]))
+                     for row in self.db.execute(
+                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,"
+                         "archive_activity,archive_reason,force_closed_at FROM session_flags")}
+            queued = {row[0] for row in self.db.execute(
+                "SELECT DISTINCT session FROM terminal_queue WHERE state IN ('queued','sending')")}
+            live = {sid: self.registry_live_process(value) for sid, value in done.items()}
+        try:
+            with self.session_links.lock, self.session_links.connect() as db:
+                protection_rows = list(db.execute("SELECT id, pinned, until FROM protections"))
+                lease_rows = list(db.execute("SELECT id, pid, started FROM leases"))
+        except (OSError, sqlite3.Error):
+            return 0
+        moment = self.session_links.clock()
+        held = {key for key, pinned, until in protection_rows if pinned or (until or 0) > moment}
+        for key, pid, started in lease_rows:
+            actual = process_started(pid)
+            if actual is not None and int(actual) == int(started):
+                held.add(key)
+            elif actual is None:
+                try:
+                    os.kill(pid, 0)
+                    held.add(key)
+                except ProcessLookupError:
+                    pass
+                except (OSError, OverflowError):
+                    held.add(key)
+        rcc = self.live_rcc_sessions()
+        wall = time.time()
+        hold = self.auto_archive_minutes * 60
+        archived = 0
+        for sid, value in done.items():
+            if self.closed.is_set():
+                break
+            flag = flags.get(sid, {})
+            activity = self.activity_time(value, flag)
+            if self._supersede_held(sid, value, flag, activity, wall, hold, queued, live.get(sid, False), rcc, held):
+                continue
+            with self.lock:
+                self.check_open()
+                current = self._supersede_current(value)
+                if self._supersede_local_busy(sid, current):
+                    continue
+            if self._rcc_live(current, rcc) or self._supersede_has_children(current):
+                continue
+            with self.lock:
+                self.check_open()
+                flag = self.flag(sid)
+                if (flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt") or
+                        self._supersede_local_busy(sid, current)):
+                    continue
+                now_ = time.time()
+                activity = self.activity_time(current, flag)
+                if (not activity or now_ - activity <= SUPERSEDE_IDLE_SECONDS or
+                        (flag.get("viewedAt") or 0) > now_ - SUPERSEDE_VIEW_SECONDS or
+                        (flag.get("restoreHold") or 0) > now_ - hold):
+                    continue
+                if self.db.execute("SELECT 1 FROM terminal_queue WHERE session=? AND state IN ('queued','sending')"
+                                   " LIMIT 1", (sid,)).fetchone():
+                    continue
+                self.set_archive(sid, True, activity, manual=False, reason="cook_done")
+                archived += 1
+                updated = self.apply_flags(dict(current), restore=False)
+                self.bus.emit("session.updated", sid, updated, "claude")
+        if archived:
+            self.log.info("sessions.cook_done_archived count=%d", archived)
+        return archived
+
     def _supersede_held(self, sid, value, flag, activity, wall, hold, queued, live, rcc, held):
         """Every archive protection for one generation (tasks 132/135/154)."""
         if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
@@ -11745,7 +11882,9 @@ class Bridge:
                 pid: (processes.get(pid, {}).get("started"),
                       self.relation_key(processes[pid]["backend"], sid))
                 for pid, sid in pids.items() if processes.get(pid, {}).get("backend")}
-            if getattr(processes, "available", True):
+            # Only a full scan sees every registry entry. A single-session read (opening one
+            # session) knows just that session's signals and would wipe the grouping of the rest.
+            if getattr(processes, "available", True) and target is None:
                 self._apply_background_work(work, suppressed, phantoms, children)
         for pid, sid in pids.items():
             if sid not in matches:
