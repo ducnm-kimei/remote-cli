@@ -190,6 +190,26 @@ class ProcessWorkerCardsTest(unittest.TestCase):
         self.assertIn(self.child_sid, rows)
         self.assertEqual(self.cards(self.parent_sid), [])
 
+    def test_interactive_parent_without_directory_keeps_process_visible(self):
+        self.transcript(self.parent_native)
+        self.registry(self.parent_pid, self.parent_native, directory=self.task)
+        other_pid = 42011
+        other_native = str(uuid.uuid4())
+        path = self.home / ".claude" / "sessions" / (str(other_pid) + ".json")
+        path.write_text(json.dumps({
+            "pid": other_pid, "procStart": self.started, "sessionId": other_native,
+            "status": "idle", "kind": "interactive", "entrypoint": "cli"}))
+        self.registry(self.child_pid, self.child_native, directory=self.task)
+        rows = self.snapshot()
+        rows[other_pid] = {"ppid": 1, "started": self.started,
+                           "backend": "claude", "headless": False}
+        with mock.patch.object(rc, "process_snapshot", return_value=rows), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.task)):
+            self.bridge.refresh_snapshot(force=True)
+        result = self.sessions()
+        self.assertIn(self.child_sid, result)
+        self.assertEqual(self.cards(self.parent_sid), [])
+
     def test_pinned_process_session_stays_visible(self):
         self.fixture()
         self.bridge.session_links.protect("claude:" + self.child_sid, True, None)
@@ -197,6 +217,13 @@ class ProcessWorkerCardsTest(unittest.TestCase):
         rows = self.sessions()
         self.assertIn(self.child_sid, rows)
         self.assertEqual(self.cards(self.parent_sid), [])
+
+    def test_pinned_after_confirmation_drops_the_card_without_a_scan(self):
+        self.fixture()
+        self.assertEqual(len(self.cards(self.parent_sid)), 1)
+        self.bridge.session_links.protect("claude:" + self.child_sid, True, None)
+        self.assertEqual(self.cards(self.parent_sid), [])
+        self.assertNotIn(self.child_sid, self.bridge.process_workers)
 
     def test_interactive_session_is_never_a_worker(self):
         self.fixture()

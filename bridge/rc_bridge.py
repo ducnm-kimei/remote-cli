@@ -12783,8 +12783,9 @@ class Bridge:
         for sid, entry in started:
             self.log.info("sessions.process_worker status=started pid=%d backend=claude dir=%s",
                           entry["pid"], os.path.basename(os.path.normpath(entry["directory"])))
-        for _sid in finished:
-            self.log.info("sessions.process_worker status=finished backend=claude")
+        for sid in finished:
+            self.log.info("sessions.process_worker status=%s backend=claude",
+                          cache.get(sid, {}).get("status", "stopped"))
         for sid in removed:
             try:
                 self.bus.emit("session.updated", sid, {"id": sid, "backend": "claude", "worker": False},
@@ -12809,6 +12810,7 @@ class Bridge:
             registry_pids = registry_pids if registry_pids is not None else found_pids
             registry_dirs = registry_dirs if registry_dirs is not None else found_dirs
         interactive, headless = {}, {}
+        ambiguous_parent = False
         for pid, row in processes.items():
             if row.get("backend") != "claude":
                 continue
@@ -12827,6 +12829,10 @@ class Bridge:
                 headless[sid] = (pid, row.get("started"), directory)
             elif directory:
                 interactive[sid] = (pid, directory)
+            else:
+                # An interactive session whose cwd is unknown could be a second
+                # parent of any task folder: keep every headless process visible.
+                ambiguous_parent = True
         cache = getattr(self, "process_cwd_cache", None)
         if cache:
             live = {(pid, row.get("started")) for pid, row in processes.items()}
@@ -12845,6 +12851,9 @@ class Bridge:
         workers = getattr(self, "process_workers", {})
         confirmed = {}
         for sid, (pid, start, directory) in headless.items():
+            if ambiguous_parent:
+                # A second interactive parent without a directory cannot be ruled out.
+                continue
             if sid in interactive or not directory or not policy.is_task(directory):
                 continue
             key = self.relation_key("claude", sid)
@@ -13077,8 +13086,16 @@ class Bridge:
             if _depth < 4 and card["sessionId"]:
                 cards.extend(self.worker_cards(card["sessionId"], _depth + 1, seen))
         known = {card["id"] for card in cards}
-        for child, entry in list(getattr(self, "process_workers", {}).items()):
+        workers = getattr(self, "process_workers", {})
+        for child, entry in list(workers.items()):
             if entry.get("parent") != sid:
+                continue
+            try:
+                pinned = self.session_links.pinned(self.relation_key("claude", child))
+            except Exception:
+                pinned = False
+            if pinned:
+                workers.pop(child, None)
                 continue
             card = self._process_worker_card(child)
             if card is None or card["id"] in known:
