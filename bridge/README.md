@@ -205,6 +205,34 @@ child is republished as `session.updated` when the opener arrives; tasks are
 likewise republished only when their displayed leader node actually changes
 (a new leader/arrival or generation), never on plain content appends.
 
+### One row per session (task 154)
+
+A resume/compact chain is archived from its older generations, not just the
+newest one. The supersede tick reads the `lineage` ledger and the transcript
+index, so a chain that exists only in terminal sessions still collapses to one
+row; the old generation does not need a row in the `sessions` table. An older
+generation is archived with reason `superseded` once it has been idle for the
+usual 30-second window and has no live process (registry, runtime, rcc or
+lease). Its children do not hold it: the relation check walks the whole chain
+and those children display under the newest generation instead. A generation
+that receives new activity is restored by the existing rule and is not archived
+again while its activity is newer than the continuation's.
+
+A fresh session (no `fork`/`compact` record) can also replace an older sibling.
+The bridge records that as lineage only when all evidence is present: the same
+account and directory, the same known opener, the same display title, the new
+session started after the old session's last activity, and the old session has
+no live process. Missing evidence keeps the task-135 sibling rule, which may
+archive the old row but never re-parents its children.
+
+The supersede tick considers Claude terminal sessions from the transcript index
+as both old and replacement candidates. It uses metadata already cached by the
+scan/watcher plus `stat`, never reads transcripts, and shares the existing
+per-tick batch limit. Manual/force archives, recent views, `restoreHold`, pins,
+pending permissions/questions, queued input, in-flight turns and live processes
+all still block archiving. Every archive emits `session.updated`; logs contain
+counts only, never titles or paths.
+
 ## Cross-CLI parents (task 143)
 
 `derived-from` only describes Claude transcripts. For a direct child CLI process
