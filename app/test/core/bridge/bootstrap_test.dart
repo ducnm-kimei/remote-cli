@@ -231,38 +231,192 @@ void main() {
     },
   );
 
-  test('401 never stops an unverified process on the bridge port', () async {
-    final exec = FakeExecutor((command) {
-      if (command == RcBridgeBootstrap.pythonCommand) {
-        return execOutput('Python 3.10.0');
-      }
-      if (command == RcBridgeBootstrap.uploadCommand) {
-        return execOutput('unchanged $sha');
-      }
-      if (command == RcBridgeBootstrap.healthCommand) {
-        return execOutput('{}\n401');
-      }
-      if (command == RcBridgeBootstrap.checkListenerCommand) {
-        return execOutput('', exitCode: 73);
-      }
-      return execOutput('');
+  group('device passwords (task 156)', () {
+    FakeExecutor build({
+      required List<String> healths,
+      int registerExit = 0,
+      bool listener = true,
+      String uploaded = 'unchanged',
+    }) {
+      var probes = 0;
+      return FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.10.0');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('$uploaded $sha');
+        }
+        if (command == RcBridgeBootstrap.registerPasswordCommand) {
+          return execOutput('{"ok":true}', exitCode: registerExit);
+        }
+        if (command == RcBridgeBootstrap.checkListenerCommand) {
+          return execOutput('', exitCode: listener ? 0 : 73);
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          final index = probes < healths.length ? probes : healths.length - 1;
+          probes++;
+          final value = healths[index];
+          return value == 'timeout'
+              ? execOutput('', exitCode: 28)
+              : execOutput(value);
+        }
+        return execOutput('');
+      });
+    }
+
+    RcBridgeBootstrap make(FakeExecutor exec, {String id = 'a'}) =>
+        RcBridgeBootstrap(
+          exec,
+          secureStore: MemorySecrets(),
+          serverId: id,
+          loadScript: () async => 'script',
+          startTimeout: const Duration(milliseconds: 200),
+          pollInterval: const Duration(milliseconds: 20),
+          registerRetryDelay: const Duration(milliseconds: 5),
+        );
+
+    void expectNoRestart(FakeExecutor exec) {
+      expect(
+        exec.commands,
+        isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+      );
+      expect(exec.commands, isNot(contains(RcBridgeBootstrap.startCommand)));
+    }
+
+    test('401 registers the password and retries without restarting', () async {
+      final exec = build(healths: ['{}\n401', '{}\n401', healthy]);
+      final bootstrap = make(exec);
+      await bootstrap.ensureServer();
+      expect(
+        exec.commands,
+        containsAllInOrder([
+          RcBridgeBootstrap.healthCommand,
+          RcBridgeBootstrap.registerPasswordCommand,
+          RcBridgeBootstrap.healthCommand,
+        ]),
+      );
+      final index = exec.streamedCommands.indexOf(
+        RcBridgeBootstrap.registerPasswordCommand,
+      );
+      expect(utf8.decode(exec.streamedInputs[index]!), endsWith('\n'));
+      expectNoRestart(exec);
     });
-    await expectLater(
-      RcBridgeBootstrap(
-        exec,
-        secureStore: MemorySecrets(),
-        serverId: 'a',
-        loadScript: () async => 'script',
-      ).ensureServer(),
-      throwsA(
-        isA<RcBridgeException>().having((e) => e.code, 'code', 'port_occupied'),
-      ),
+
+    test('persistent 401 reports unauthorized and never restarts', () async {
+      final exec = build(healths: ['{}\n401']);
+      await expectLater(
+        make(exec).ensureServer(),
+        throwsA(
+          isA<RcBridgeException>().having(
+            (e) => e.code,
+            'code',
+            'unauthorized',
+          ),
+        ),
+      );
+      expect(
+        exec.commands.where((c) => c == RcBridgeBootstrap.healthCommand),
+        hasLength(greaterThanOrEqualTo(4)),
+      );
+      expectNoRestart(exec);
+    });
+
+    test('registration failure is reported and never restarts', () async {
+      final exec = build(healths: ['{}\n401'], registerExit: 255);
+      await expectLater(
+        make(exec).ensureServer(),
+        throwsA(
+          isA<RcBridgeException>().having(
+            (e) => e.code,
+            'code',
+            'register_failed',
+          ),
+        ),
+      );
+      expectNoRestart(exec);
+    });
+
+    test(
+      'slow /info with a listening port waits, then health_timeout',
+      () async {
+        final exec = build(healths: ['timeout']);
+        await expectLater(
+          make(exec).ensureServer(),
+          throwsA(
+            isA<RcBridgeException>().having(
+              (e) => e.code,
+              'code',
+              'health_timeout',
+            ),
+          ),
+        );
+        expectNoRestart(exec);
+      },
     );
-    expect(
-      exec.commands,
-      isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+
+    test('slow /info that recovers is reused without restart', () async {
+      final exec = build(healths: ['timeout', 'timeout', healthy]);
+      await make(exec).ensureServer();
+      expectNoRestart(exec);
+    });
+
+    test('different scriptSha256 still restarts gracefully', () async {
+      final exec = build(
+        healths: [healthy.replaceFirst(sha, 'b' * 64), healthy],
+        uploaded: 'changed',
+      );
+      await make(exec).ensureServer();
+      expect(
+        exec.commands,
+        containsAllInOrder([
+          RcBridgeBootstrap.stopListenerCommand,
+          RcBridgeBootstrap.startCommand,
+        ]),
+      );
+    });
+
+    test('forceRestart restarts', () async {
+      final exec = build(healths: [healthy]);
+      await make(exec).ensureServer(forceRestart: true);
+      expect(
+        exec.commands,
+        containsAllInOrder([
+          RcBridgeBootstrap.stopListenerCommand,
+          RcBridgeBootstrap.startCommand,
+        ]),
+      );
+    });
+
+    test('no listener starts a new bridge without stopping', () async {
+      final exec = build(healths: ['timeout', healthy], listener: false);
+      await make(exec).ensureServer();
+      expect(exec.commands, contains(RcBridgeBootstrap.startCommand));
+      expect(
+        exec.commands,
+        isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+      );
+    });
+
+    test(
+      'two devices alternating ten times never restart the bridge',
+      () async {
+        final exec = build(healths: [healthy]);
+        final store = MemorySecrets();
+        for (var i = 0; i < 10; i++) {
+          await RcBridgeBootstrap(
+            exec,
+            secureStore: store,
+            serverId: i.isEven ? 'phone' : 'sim',
+            loadScript: () async => 'script',
+          ).ensureServer();
+        }
+        expectNoRestart(exec);
+        expect(
+          exec.commands,
+          isNot(contains(RcBridgeBootstrap.registerPasswordCommand)),
+        );
+      },
     );
-    expect(exec.commands, isNot(contains(RcBridgeBootstrap.startCommand)));
   });
 
   test('old daemon restarts even when the login helper already uploaded the new script', () async {

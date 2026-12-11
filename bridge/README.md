@@ -404,3 +404,7 @@ select an isolated installation/account/model for that smoke. A missing CLI or
 unknown/logged-out account skips the smoke without starting interactive login.
 The survey in `docs/multi-cli/DESIGN.md` records what was actually run and what
 remains unverified with an authenticated account.
+
+## Mật khẩu theo thiết bị
+
+Bridge chấp nhận tối đa 16 mật khẩu, lưu dưới dạng băm HMAC-SHA256 có muối trong `~/.local/state/remote-cli/passwords.json` (mode 0600, không lưu mật khẩu rõ). Mật khẩu truyền lúc khởi động cũng được thêm vào tập này. Thiết bị thêm mật khẩu mà không restart bằng `rc_bridge.py --register-password` (mật khẩu ở dòng đầu stdin). Bridge tự đọc lại tệp khi đổi và log bộ đếm xác thực thất bại theo phút (`auth.failed`).
