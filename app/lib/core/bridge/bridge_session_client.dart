@@ -383,6 +383,14 @@ class BridgeSessionClient extends OpencodeClient
     _infos['$sessionId/${message.id}'] = info;
     final parts = [
       for (final part in message.parts) _part(part, sessionId, message.id),
+      if (message.workerTask case final task?)
+        {
+          'id': 'worker',
+          'messageID': message.id,
+          'sessionID': sessionId,
+          'type': 'workerTask',
+          'workerTask': task,
+        },
     ];
     for (final part in parts) {
       final key = '$sessionId/${message.id}/${part['id']}';
@@ -871,6 +879,14 @@ class BridgeSessionClient extends OpencodeClient
         });
       case 'session.created':
       case 'session.updated':
+        if (data['worker'] == true) {
+          // A coding worker is a progress card in its opener's chat, not a row.
+          _sessions.remove(event.sessionId);
+          yield normalized('session.deleted', {
+            'info': {'id': id},
+          });
+          return;
+        }
         final session = normalizeSession(BridgeSession.fromJson(data));
         yield normalized(event.type, {'info': session.toJson()});
       case 'session.status':
@@ -907,6 +923,15 @@ class BridgeSessionClient extends OpencodeClient
             'message': message,
             'promptId': data['promptId'],
           });
+        }
+      case 'worker.updated':
+        // The same card id is replaced in place; no new message per change.
+        final message = normalizeMessage(BridgeMessage.fromJson(data), id);
+        yield normalized('message.updated', {
+          'info': _infos['$id/${message.info.id}'],
+        });
+        for (final part in message.parts) {
+          yield normalized('message.part.updated', {'part': part.data});
         }
       case 'message.created':
         if (data['pending'] == true) return;

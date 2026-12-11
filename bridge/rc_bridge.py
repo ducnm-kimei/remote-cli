@@ -1413,6 +1413,39 @@ class SessionLinks:
                 result[key] = self._tree_parent(db, key)
         return result
 
+    def child_nodes(self, key):
+        """Newest generation of every direct child of one display node."""
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            found = []
+            for member in self._members_in(db, self._newest_in(db, key)):
+                found.extend(self._newest_in(db, raw) for raw in self._children_in(db, member))
+            return list(dict.fromkeys(found))
+
+    def pinned(self, key):
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            marks = self._members_in(db, key)
+            return any(row[0] for row in db.execute(
+                "SELECT pinned FROM protections WHERE id IN (" + ",".join("?" for _ in marks) + ")", marks))
+
+    def pinned_among(self, keys):
+        """Keys (or any generation of their node) the user pinned, in one read."""
+        keys = list(dict.fromkeys(session_ref(key) for key in keys))
+        found = set()
+        with self.lock, self.connect() as db:
+            for key in keys:
+                marks = self._members_in(db, key)
+                if any(row[0] for row in db.execute(
+                        "SELECT pinned FROM protections WHERE id IN (" + ",".join("?" for _ in marks) + ")", marks)):
+                    found.add(key)
+        return found
+
+    def native_path(self, key):
+        with self.lock, self.connect() as db:
+            row = db.execute("SELECT path FROM native_children WHERE id=?", (session_ref(key),)).fetchone()
+            return row[0] if row else None
+
     def node_members(self, key):
         """All generations of one display node, newest first."""
         key = session_ref(key)
@@ -3114,6 +3147,81 @@ def content_of(row):
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     return [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
+
+
+PLAN_TAIL_BYTES = 512 * 1024
+PLAN_CACHE_LIMIT = 256
+WORKER_TITLE = "Tiến trình viết code"
+
+
+def plan_progress(items):
+    """Count completed steps of a CLI-reported todo/plan list; never keep the text."""
+    if not isinstance(items, list):
+        return None
+    steps = [item for item in items if isinstance(item, dict)]
+    if not steps:
+        return None
+    return {"done": sum(1 for item in steps if item.get("status") == "completed"), "total": len(steps)}
+
+
+def _claude_plan_rows(row):
+    for part in content_of(row):
+        if part.get("type") == "tool_use" and part.get("name") == "TodoWrite":
+            inputs = part.get("input")
+            if isinstance(inputs, dict) and isinstance(inputs.get("todos"), list):
+                yield inputs["todos"]
+
+
+def _codex_plan_rows(row):
+    payload = row.get("payload")
+    if (row.get("type") == "response_item" and isinstance(payload, dict) and
+            payload.get("type") == "function_call" and payload.get("name") == "update_plan"):
+        arguments = payload.get("arguments")
+        try:
+            arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+        except ValueError:
+            return
+        if isinstance(arguments, dict) and isinstance(arguments.get("plan"), list):
+            yield arguments["plan"]
+
+
+_PLAN_CACHE = {}
+
+
+def latest_plan_progress(path, backend):
+    """Newest todo (Claude) or update_plan (Codex) list from a bounded transcript tail."""
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return None
+    signature = (info.st_mtime_ns, info.st_size)
+    cached = _PLAN_CACHE.get((str(path), backend))
+    if cached and cached[0] == signature:
+        return cached[1]
+    reader = _codex_plan_rows if backend == "codex" else _claude_plan_rows
+    latest, found = None, False
+    try:
+        with open(path, "rb") as stream:
+            if info.st_size > PLAN_TAIL_BYTES:
+                stream.seek(info.st_size - PLAN_TAIL_BYTES)
+                stream.readline()  # The first line of a tail window may be cut.
+            for raw in stream:
+                if b"TodoWrite" not in raw and b"update_plan" not in raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    for items in reader(row):
+                        latest, found = items, True
+    except OSError:
+        return None
+    result = plan_progress(latest) if found else None
+    if len(_PLAN_CACHE) >= PLAN_CACHE_LIMIT:
+        _PLAN_CACHE.pop(next(iter(_PLAN_CACHE)))
+    _PLAN_CACHE[(str(path), backend)] = (signature, result)
+    return result
 
 
 def task_notification(row):
@@ -8609,6 +8717,9 @@ class Bridge:
         self.process_sessions = {}
         self.background_work = {}
         self.background_suppressed = set()
+        self.worker_cards_seen = {}
+        self.worker_watch = {}
+        self.worker_hidden_seen = set()
         self.background_phantoms = set()
         self.background_processes = {}
         self.background_pending = []
@@ -11336,6 +11447,10 @@ class Bridge:
             except ApiError:
                 continue
             self.bus.emit("session.updated", sid, value, value["backend"])
+        try:
+            self.publish_workers()
+        except Exception as error:
+            log_internal_error(self.log, "sessions.worker_card_error", error)
 
     def _stop_background_children(self, sid):
         with self.lock:
@@ -12502,6 +12617,222 @@ class Bridge:
             except OSError:
                 pass
 
+    # ---- Coding workers: shown as progress cards inside the opener's messages ----
+
+    @staticmethod
+    def _worker_candidate(row):
+        """Cheap row-only evidence: headless, not user-owned, not renamed."""
+        return (row.get("backend") in ("claude", "codex") and row.get("autoArchiveEligible") is True and
+                row.get("origin") not in ("app", "desktop") and not row.get("interactiveSession") and
+                not row.get("titleCustom") and not row.get("titleChosen"))
+
+    @staticmethod
+    def _opener_key(row):
+        parent = row.get("parentSessionId")
+        if not isinstance(parent, str) or not parent:
+            return None
+        if parent.startswith("cdx:"):
+            return "codex:" + parent[4:]
+        if parent.split(":", 1)[0] in ("claude", "codex", "antigravity", "opencode"):
+            return parent
+        return "claude:" + parent
+
+    def _opener_directory(self, opener, known=None):
+        sid = opener.split(":", 1)[1]
+        sid = "cdx:" + sid if opener.startswith("codex:") else sid
+        if known and sid in known:
+            return known[sid]
+        with self.lock:
+            if opener.startswith("codex:"):
+                saved = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                return json.loads(saved[0]).get("directory") if saved else None
+            return self._stored_directory(opener)
+
+    def _worker_confirmed(self, row, opener, pinned, known=None):
+        """A coding helper works in the opener's own workspace. A session opened
+        for another project/task directory is a task of its own and stays listed."""
+        if not opener or pinned:
+            return False
+        opener_directory = self._opener_directory(opener, known)
+        directory = row.get("directory")
+        return bool(opener_directory and directory and
+                    os.path.realpath(opener_directory) == os.path.realpath(directory))
+
+    def worker_row(self, row):
+        """True when one session is certainly a headless worker opened by another session.
+
+        Every condition must hold; anything uncertain keeps the session visible.
+        """
+        if not self._worker_candidate(row):
+            return False
+        key = self.relation_key(row["backend"], row["id"])
+        return self._worker_confirmed(row, self.session_links.parent(key), self.session_links.pinned(key))
+
+    def hide_workers(self, rows):
+        """Drop workers from a list page and re-home their children to the nearest visible row."""
+        rows = list(rows)
+        candidates = [row for row in rows if self._worker_candidate(row)]
+        if not candidates:
+            return rows
+        keys = {row["id"]: self.relation_key(row["backend"], row["id"]) for row in candidates}
+        # Classified Claude rows already carry the opener from the batched read.
+        openers = {row["id"]: self._opener_key(row) for row in candidates}
+        missing = [keys[row["id"]] for row in candidates
+                   if row["backend"] == "codex" and not openers[row["id"]]]
+        if missing:
+            found = self.session_links.parents(missing)
+            openers = {sid: opener or found.get(keys[sid]) for sid, opener in openers.items()}
+        pinned = self.session_links.pinned_among(keys.values())
+        known = {row["id"]: row.get("directory") for row in rows}
+        hidden = {row["id"]: row for row in candidates
+                  if self._worker_confirmed(row, openers.get(row["id"]), keys[row["id"]] in pinned, known)}
+        if not hidden:
+            return rows
+        visible = []
+        for row in rows:
+            if row["id"] in hidden:
+                continue
+            parent, seen = row.get("treeParentId"), set()
+            while parent in hidden and parent not in seen:
+                seen.add(parent)
+                parent = hidden[parent].get("treeParentId")
+            if parent != row.get("treeParentId"):
+                row["treeParentId"] = parent
+            visible.append(row)
+        for sid, row in hidden.items():
+            self._watch_worker_parent(openers[sid])
+            if sid not in self.worker_hidden_seen:
+                if len(self.worker_hidden_seen) >= 4096:
+                    self.worker_hidden_seen.clear()
+                self.worker_hidden_seen.add(sid)
+                # The app removes the row it may already hold for this worker.
+                self.bus.emit("session.updated", sid, dict(row, worker=True), row["backend"])
+        return visible
+
+    def _watch_worker_parent(self, opener):
+        sid = opener.split(":", 1)[1]
+        sid = "cdx:" + sid if opener.startswith("codex:") else sid
+        if sid not in self.worker_watch and len(self.worker_watch) >= 64:
+            self.worker_watch.pop(next(iter(self.worker_watch)))
+        self.worker_watch[sid] = time.monotonic()
+
+    def _codex_rollout(self, native):
+        try:
+            root = Path(getattr(self.codex, "codex_home", None) or os.environ.get("CODEX_HOME")
+                        or (self.home / ".codex")) / "sessions"
+            if root.is_dir():
+                return next((path for path in root.rglob("rollout-*" + native + ".jsonl") if path.is_file()), None)
+        except OSError:
+            pass
+        return None
+
+    @staticmethod
+    def _native_agent_state(path):
+        """finished/stopped/running for a subagent transcript, read from its tail only."""
+        try:
+            info = Path(path).stat()
+            with open(path, "rb") as stream:
+                stream.seek(max(0, info.st_size - 32768))
+                window = stream.read(32768)
+        except OSError:
+            return "running", None
+        turn = ClaudeTurnMetadata()
+        for line in window.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                turn.consume(dict(row, isSidechain=False, parent_tool_use_id=None))
+        if window.endswith(b"\n") and turn.ended and not turn.pending:
+            return ("finished" if turn.state == "finished" else "stopped"), info.st_mtime
+        if time.time() - info.st_mtime >= 1800:
+            return "stopped", info.st_mtime
+        return "running", info.st_mtime
+
+    def _worker_card(self, child):
+        ref = ref_json(child)
+        if ref["backend"] not in ("claude", "codex") or self.session_links.pinned(child):
+            return None
+        native_path = self.session_links.native_path(child)
+        if native_path:
+            path = Path(native_path)
+            if path.is_symlink():
+                return None
+            status, modified = self._native_agent_state(path)
+            if modified is None:
+                return None
+            started = modified
+            try:
+                started = min(modified, path.stat().st_ctime)
+            except OSError:
+                pass
+            return {"id": "worker:" + child, "type": "workerTask", "role": "system", "backend": "claude",
+                    "status": status, "progress": latest_plan_progress(path, "claude"),
+                    "title": WORKER_TITLE, "startedAt": timestamp(started), "updatedAt": timestamp(modified),
+                    "createdAt": timestamp(started), "parts": [], "sessionId": None}
+        sid = "cdx:" + ref["id"] if ref["backend"] == "codex" else self.session_id(ref["id"])
+        try:
+            with self.lock:
+                row = self._session(sid, check_recovery=False)
+        except ApiError:
+            return None
+        if not self.worker_row(row):
+            return None
+        state = row.get("state")
+        status = ("waiting" if state == "waiting" else "running" if state == "running" else
+                  "stopped" if state == "stopped" else "finished")
+        if state == "stopped" and row.get("error"):
+            status = "failed"
+        native = row.get("nativeId", sid.split(":")[-1])
+        path = None
+        if ref["backend"] == "claude":
+            found = self.native_session(sid, self.account_for(row))
+            path = found[1] if found else None
+        else:
+            path = self._codex_rollout(native)
+        progress = latest_plan_progress(path, ref["backend"]) if path else None
+        return {"id": "worker:" + child, "type": "workerTask", "role": "system", "backend": ref["backend"],
+                "status": status, "progress": progress, "title": WORKER_TITLE,
+                "startedAt": row["createdAt"], "updatedAt": row["updatedAt"],
+                "createdAt": row["createdAt"], "parts": [], "sessionId": sid}
+
+    def worker_cards(self, sid, _depth=0, _seen=None):
+        """One card per worker opened by this session (and by its hidden workers)."""
+        backend = "codex" if sid.startswith("cdx:") else "claude"
+        key = self.relation_key(backend, sid)
+        seen = _seen if _seen is not None else {key}
+        cards = []
+        for child in self.session_links.child_nodes(key):
+            if child in seen:
+                continue
+            seen.add(child)
+            card = self._worker_card(child)
+            if card is None:
+                continue
+            cards.append(card)
+            if _depth < 4 and card["sessionId"]:
+                cards.extend(self.worker_cards(card["sessionId"], _depth + 1, seen))
+        return sorted(cards, key=lambda item: (timestamp_seconds(item["startedAt"]), item["id"]))
+
+    def publish_workers(self):
+        """Emit worker.updated for every watched parent whose card changed."""
+        for sid in list(self.worker_watch):
+            try:
+                cards = self.worker_cards(sid)
+            except Exception as error:
+                log_internal_error(self.log, "sessions.worker_card_error", error)
+                continue
+            for card in cards:
+                shape = json.dumps(card, sort_keys=True)
+                if self.worker_cards_seen.get(card["id"]) == shape:
+                    continue
+                if len(self.worker_cards_seen) >= 2048:
+                    self.worker_cards_seen.clear()
+                self.worker_cards_seen[card["id"]] = shape
+                # Events are routed per backend client: use the opener's backend.
+                self.bus.emit("worker.updated", sid, card, "codex" if sid.startswith("cdx:") else "claude")
+
     def list_window(self, rows, limit=50):
         """The same account window serves main/archive/search, with live extras."""
         groups = {}
@@ -12542,6 +12873,7 @@ class Bridge:
                 for row in rows:
                     row.setdefault("treeParentId", None)
                     row["backgroundWork"] = self.background_work_value(row["id"])
+                rows = self.hide_workers(rows)
                 return [row for row in rows if row["id"] not in self.background_suppressed], cursor
         response_order = not listing and order == "assistant_response"
         cursors = {}
@@ -12732,6 +13064,7 @@ class Bridge:
             result = []
             for sid, value in sessions.items():
                 self.apply_flags(value)
+            sessions = {value["id"]: value for value in self.hide_workers(sessions.values())}
             if listing:
                 page = self.list_window(sessions.values(), limit)
                 page = [value for value in page if archived is None or value["archived"] == archived]
@@ -13696,6 +14029,35 @@ class Bridge:
             self.db.commit()
 
     def messages(self, sid, limit, before):
+        rows = self._messages(sid, limit, before)
+        sid = self.session_id(sid)
+        try:
+            cards = self.worker_cards(sid)
+        except Exception as error:
+            log_internal_error(self.log, "sessions.worker_card_error", error)
+            return rows
+        if not cards:
+            return rows
+        self._watch_worker_parent(self.relation_key("codex" if sid.startswith("cdx:") else "claude", sid))
+        for card in cards:
+            self.worker_cards_seen[card["id"]] = json.dumps(card, sort_keys=True)
+        # Cards fill the time range this page covers; the newest page is open-ended.
+        first = timestamp_seconds(rows[0]["createdAt"]) if rows and len(rows) >= limit else None
+        upper = None
+        if before:
+            with self.lock:
+                saved = self.db.execute("SELECT value FROM messages WHERE session=? AND id=?",
+                                        (sid, before)).fetchone()
+            upper = timestamp_seconds(json.loads(saved[0])["createdAt"]) if saved else (
+                timestamp_seconds(rows[-1]["createdAt"]) + 1e-6 if rows else None)
+        picked = [card for card in cards
+                  if (first is None or timestamp_seconds(card["startedAt"]) >= first) and
+                  (upper is None or timestamp_seconds(card["startedAt"]) < upper)]
+        # Stable sort: a real message always precedes a card with the same time, so
+        # the first row of a full page (the paging cursor) is never a card.
+        return sorted(list(rows) + picked, key=lambda item: timestamp_seconds(item["createdAt"]))
+
+    def _messages(self, sid, limit, before):
         sid = self.session_id(sid)
         with self.lock:
             session = self.session(sid)
@@ -13785,7 +14147,7 @@ class Bridge:
         if self.recovery_protected(session):
             raise ApiError(409, "claude_resume_incomplete",
                            "Phiên vẫn đang chạy hoặc chờ quyền. Hãy dừng lượt hiện tại trước khi tiếp tục phiên.")
-        history = self.messages(sid, 100, None)
+        history = self._messages(sid, 100, None)
         context = []
         for message in history:
             text = "\n".join(part.get("text", "") for part in message["parts"] if part["type"] == "text")

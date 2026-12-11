@@ -116,7 +116,10 @@ class ChatState {
 
   bool get thinking {
     if (!active) return false;
-    final latest = messages.lastOrNull;
+    // A worker progress card is not part of the conversation turn.
+    final latest = messages
+        .where((m) => !m.parts.any((p) => p.type == 'workerTask'))
+        .lastOrNull;
     if (latest == null || latest.info.role != 'assistant') return true;
     if (latest.info.error != null) return false;
     if (latest.info.completedAt == null) return true;

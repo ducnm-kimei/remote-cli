@@ -233,6 +233,32 @@ pending permissions/questions, queued input, in-flight turns and live processes
 all still block archiving. Every archive emits `session.updated`; logs contain
 counts only, never titles or paths.
 
+## Coding workers as progress cards (task 157)
+
+A headless Claude/Codex session opened by another session *in the same
+workspace* (known opener edge, `autoArchiveEligible`, not app/desktop-created,
+not pinned, not renamed) is a **worker**. When any condition is uncertain the
+session stays a normal row.
+
+- Workers are removed from `GET /sessions` and the tree; their children are
+  re-homed to the nearest visible ancestor (`treeParentId`). The first time a
+  worker is hidden the bridge emits `session.updated` with `worker: true` so an
+  app can drop a row it already holds. `GET /sessions/:id` still works.
+- `GET /sessions/:id/messages` of the opener also returns one item per worker
+  (and per native `agent-*` subagent) with `type: "workerTask"`, a stable
+  `id` (`worker:<relation key>`), `backend`, `status`
+  (`running|waiting|finished|failed|stopped`), `progress` (`{done,total}` or
+  `null`), `title`, `startedAt`, `updatedAt`, `sessionId` (null when the worker
+  has no openable session). Legacy fields (`role: "system"`, `createdAt`,
+  `parts: []`) keep older apps parsing. Cards sit in time order; on a paged
+  read they fill the page's time range.
+- `progress` counts completed steps of the newest Claude `TodoWrite` list or
+  Codex `update_plan` plan found in the last 512 KiB of the worker transcript or
+  rollout; no list (or an empty one) gives `null`. Only counts are kept; todo
+  text is never logged or sent.
+- Changes are pushed as `worker.updated` (same card id, replaced in place) on the
+  opener's session id for openers the bridge has recently listed or served.
+
 ## Cross-CLI parents (task 143)
 
 `derived-from` only describes Claude transcripts. For a direct child CLI process
