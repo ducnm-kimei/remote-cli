@@ -161,7 +161,8 @@ class AntigravityTest(unittest.TestCase):
                 self.refresh()
                 agy = self.discovered_info()["backends"][1]
                 self.assertIs(agy["loggedIn"], expected)
-            self.assertEqual(kill_group.call_count, 2)
+            # SIGTERM then SIGKILL of the whole group per probe: helpers that ignore SIGTERM must not be orphaned.
+            self.assertEqual(kill_group.call_count, 4)
         self.assertTrue(processes)
         self.assertTrue(all(process.poll() is not None for process in processes))
         self.assertFalse((self.work / "agy-prompts.jsonl").exists())
@@ -441,6 +442,13 @@ class AntigravityTest(unittest.TestCase):
             {"sessionId": second, "cwd": str(self.work), "title": "Second", "updatedAt": "2026-12-04T00:00:00Z"}]))
         (self.work / "agy-paged").touch()
         (self.work / "agy-replay-permission").touch()
+        # Native discovery is cached for 30 s and refreshed in the background: let any
+        # refresh that started before the fixture existed finish, then load a fresh listing.
+        wait_for(lambda: not self.bridge.agy.refresh_lock.locked(), description="background agy refresh")
+        self.bridge.agy.profile()
+        wait_for(lambda: self.bridge.agy.acp, description="agy ACP profile")
+        self.bridge.agy.native_at = None
+        self.bridge.agy.list_native()
         sessions = self.request("GET", "/sessions?backend=antigravity")[1]
         self.assertEqual([row["title"] for row in sessions], ["Native", "Second"])
         sid = "agy:" + native_id
