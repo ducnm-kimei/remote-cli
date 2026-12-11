@@ -51,6 +51,7 @@ import '../handoff/account_handoff_widgets.dart';
 import '../handoff/account_handoff_controller.dart';
 import '../progress/progress_widgets.dart';
 import 'bg_attach_control.dart';
+import 'worker_task_card.dart';
 import 'chat_commands.dart';
 import 'chat_controller.dart';
 import 'chat_image_picker.dart';
@@ -891,12 +892,49 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ),
   );
 
+  // The worker is not in the session list; open its chat from the card with
+  // the opener's workspace (a worker always shares it).
+  void _openWorker(WorkerTask task) {
+    final lane = Lane(
+      id: task.sessionId!,
+      title: task.title,
+      directory: widget.lane.directory,
+      projectId: widget.lane.projectId,
+      projectRoot: widget.lane.projectRoot,
+      updatedAt: DateTime.now(),
+      backend: task.backend,
+      accountId: task.backend == widget.lane.backend
+          ? widget.lane.accountId
+          : null,
+    );
+    Navigator.of(context).push(
+      CupertinoPageRoute<void>(
+        builder: (context) => ChatScreen(
+          serverId: widget.serverId,
+          lane: lane,
+          onBack: () => Navigator.of(context).pop(),
+        ),
+      ),
+    );
+  }
+
   Widget _timelineItem(
     AgentTimelineItem item,
     ChatState state,
     bool canRetry,
     AgentTimeline transcript,
   ) => switch (item) {
+    UserTimelineItem(:final message)
+        when WorkerTask.fromMessage(message) != null =>
+      WorkerTaskCard(
+        key: ValueKey(message.info.id),
+        task: WorkerTask.fromMessage(message)!,
+        onOpen: () => openWorkerTask(
+          context,
+          WorkerTask.fromMessage(message)!,
+          _openWorker,
+        ),
+      ),
     UserTimelineItem(:final message) =>
       widget.lane.backend == AgentBackendId.codex &&
               message.info.role == 'system'

@@ -1379,6 +1379,11 @@ class SessionLinks:
         with self.lock, self.connect() as db:
             return self._newest_in(db, first) == self._newest_in(db, second)
 
+    def newest(self, key):
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            return self._newest_in(db, key)
+
     def tree_parent(self, key):
         key = session_ref(key)
         with self.lock, self.connect() as db:
@@ -1407,6 +1412,39 @@ class SessionLinks:
             for key in keys:
                 result[key] = self._tree_parent(db, key)
         return result
+
+    def child_nodes(self, key):
+        """Newest generation of every direct child of one display node."""
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            found = []
+            for member in self._members_in(db, self._newest_in(db, key)):
+                found.extend(self._newest_in(db, raw) for raw in self._children_in(db, member))
+            return list(dict.fromkeys(found))
+
+    def pinned(self, key):
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            marks = self._members_in(db, key)
+            return any(row[0] for row in db.execute(
+                "SELECT pinned FROM protections WHERE id IN (" + ",".join("?" for _ in marks) + ")", marks))
+
+    def pinned_among(self, keys):
+        """Keys (or any generation of their node) the user pinned, in one read."""
+        keys = list(dict.fromkeys(session_ref(key) for key in keys))
+        found = set()
+        with self.lock, self.connect() as db:
+            for key in keys:
+                marks = self._members_in(db, key)
+                if any(row[0] for row in db.execute(
+                        "SELECT pinned FROM protections WHERE id IN (" + ",".join("?" for _ in marks) + ")", marks)):
+                    found.add(key)
+        return found
+
+    def native_path(self, key):
+        with self.lock, self.connect() as db:
+            row = db.execute("SELECT path FROM native_children WHERE id=?", (session_ref(key),)).fetchone()
+            return row[0] if row else None
 
     def node_members(self, key):
         """All generations of one display node, newest first."""
@@ -1464,6 +1502,28 @@ class SessionLinks:
                 leases.extend(db.execute("SELECT pid,started FROM leases WHERE id=?", (member,)))
         if any(row[0] or (row[1] or 0) > self.clock() for row in rows):
             return True
+        for pid, started in leases:
+            actual = process_started(pid)
+            if actual is not None and int(actual) == int(started):
+                return True
+            if actual is None:
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    pass
+                except (OSError, OverflowError):
+                    return True
+        return False
+
+    def member_held(self, key):
+        """Protections/leases for exactly one generation, not its lineage siblings."""
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            row = db.execute("SELECT pinned,until FROM protections WHERE id=?", (key,)).fetchone()
+            if row and (row[0] or (row[1] or 0) > self.clock()):
+                return True
+            leases = list(db.execute("SELECT pid,started FROM leases WHERE id=?", (key,)))
         for pid, started in leases:
             actual = process_started(pid)
             if actual is not None and int(actual) == int(started):
@@ -2594,7 +2654,7 @@ class BackendCredentials:
             return [binary, "login", "--device-auth" if login else "status"]
         raise ValueError("Backend không được hỗ trợ.")
 
-    def status(self, backend, binary, base=None):
+    def status(self, backend, binary, base=None, cancel=None):
         environment = self.environment(backend, base)
         if backend == "codex":
             return codex_login_status(binary, environment)
@@ -2612,7 +2672,7 @@ class BackendCredentials:
                     **{key: value[source][:256] for key, source in
                        (("email", "email"), ("plan", "subscriptionType"))
                        if isinstance(value.get(source), str)}}
-        return {"loggedIn": agy_login_status(binary, environment)}
+        return {"loggedIn": agy_login_status(binary, environment, cancel)}
 
 
 def credential_file(path):
@@ -2738,12 +2798,40 @@ def read_auth_output(stream, backend, reject, diagnostic=None):
         stream.close()
 
 
-def agy_login_status(binary, environment):
+def stop_process_group(process):
+    """End a start_new_session child and everything it spawned, then reap it (no orphans)."""
+    def signal_group(number):
+        try:
+            os.killpg(process.pid, number)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # macOS can reject a PTY group as its child exits.
+            (process.terminate if number == signal.SIGTERM else process.kill)()
+    signal_group(signal.SIGTERM)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    # The leader exiting does not end helpers that ignored SIGTERM.
+    signal_group(signal.SIGKILL)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def agy_login_status(binary, environment, cancel=None):
     """Reopen the real interactive CLI without sending a prompt or billing tokens.
 
     agy has no documented machine-readable auth status command. Only an explicit
     authenticated banner is proof; an unfamiliar renderer returns unknown.
     """
+    def cancelled():
+        return cancel is not None and getattr(cancel, "is_set", lambda: False)() is True
+
+    if cancelled():
+        return None
     if environment.get("GEMINI_API_KEY") or environment.get("GOOGLE_API_KEY"):
         return True
     home = Path(environment.get("HOME") or Path.home())
@@ -2763,17 +2851,28 @@ def agy_login_status(binary, environment):
     process = None
     output = ""
     try:
-        process = subprocess.Popen([binary], stdin=slave, stdout=slave, stderr=slave,
-                                   env={**environment, "BROWSER": "false", "NO_COLOR": "1"},
-                                   start_new_session=True)
+        try:
+            process = subprocess.Popen([binary], stdin=slave, stdout=slave, stderr=slave,
+                                       env={**environment, "BROWSER": "false", "NO_COLOR": "1"},
+                                       start_new_session=True)
+        except OSError:
+            return None  # Probe failure is unknown, not an authenticated session.
         os.close(slave)
         slave = None
-        deadline = time.monotonic() + 8
+        started = last_byte = time.monotonic()
+        deadline = started + 8
+        received = False
         while time.monotonic() < deadline and len(output) < 65536:
+            if cancelled():
+                break
             if not select.select([master], [], [], 0.2)[0]:
                 if process.poll() is not None:
                     break
+                # No banner will come from a silent TUI: give up early instead of holding the caller.
+                if time.monotonic() - last_byte > (2 if received else 3):
+                    break
                 continue
+            received, last_byte = True, time.monotonic()
             try:
                 chunk = os.read(master, 4096)
             except OSError:
@@ -2795,24 +2894,102 @@ def agy_login_status(binary, environment):
         if slave is not None:
             os.close(slave)
         if process is not None:
+            stop_process_group(process)
+
+
+MAX_DEVICE_PASSWORDS = 16
+MAX_PASSWORD_LENGTH = 4096
+
+
+class PasswordStore:
+    """Salted HMAC hashes of accepted bridge passwords; never the passwords themselves."""
+
+    def __init__(self, state):
+        self.path = Path(state) / "passwords.json"
+        self.lock_path = Path(state) / "passwords.lock"
+        self._stamp = None
+        self._salt = b""
+        self._hashes = []
+        self._guard = threading.Lock()
+
+    @staticmethod
+    def _digest(salt, password):
+        return hmac.new(salt, password.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
+
+    def _read(self):
+        try:
+            data = json.loads(self.path.read_text())
+            salt = bytes.fromhex(data["salt"])
+            hashes = [str(item["hash"]) for item in data["entries"]
+                      if isinstance(item.get("hash"), str)]
+            return salt, hashes[-MAX_DEVICE_PASSWORDS:]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return b"", []
+
+    def register(self, password):
+        """Add a password (most recent last), evicting the oldest beyond the limit."""
+        if not password or len(password) > MAX_PASSWORD_LENGTH:
+            raise ValueError("invalid password length")
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            salt, hashes = self._read()
+            if not salt:
+                salt, hashes = os.urandom(16), []
+            digest = self._digest(salt, password)
+            hashes = [item for item in hashes if item != digest] + [digest]
+            hashes = hashes[-MAX_DEVICE_PASSWORDS:]
+            payload = json.dumps({"salt": salt.hex(), "entries": [{"hash": item} for item in hashes]})
+            temporary = self.path.with_name("passwords.json.%d.tmp" % os.getpid())
+            tfd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                if process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except PermissionError:
-                        # macOS can reject a PTY group as its child exits.
-                        process.terminate()
-                process.wait(timeout=1)
-            except ProcessLookupError:
-                process.wait()
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except PermissionError:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                with os.fdopen(tfd, "w") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(str(temporary), str(self.path))
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+        finally:
+            os.close(fd)
+
+    def _refresh(self):
+        try:
+            info = self.path.stat()
+            stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        except OSError:
+            stamp = None
+        with self._guard:
+            if stamp != self._stamp:
+                self._salt, self._hashes = self._read() if stamp else (b"", [])
+                self._stamp = stamp
+            return self._salt, list(self._hashes)
+
+    def verify(self, password):
+        salt, hashes = self._refresh()
+        if not salt or not password or len(password) > MAX_PASSWORD_LENGTH:
+            return False
+        digest = self._digest(salt, password)
+        matched = False
+        for item in hashes:  # no early exit: timing does not reveal which entry matched
+            matched |= hmac.compare_digest(digest, item)
+        return matched
+
+
+def register_password_cli():
+    """SSH-only helper: the password arrives on the first stdin line and is never echoed."""
+    password = sys.stdin.readline(MAX_PASSWORD_LENGTH + 2).rstrip("\r\n")
+    if not password or len(password) > MAX_PASSWORD_LENGTH:
+        return 2
+    try:
+        os.umask(0o077)
+        PasswordStore(Path.home() / ".local/state/remote-cli").register(password)
+    except (OSError, ValueError):
+        return 1
+    print('{"ok":true}')
+    return 0
 
 
 def auth_cli(args):
@@ -2970,6 +3147,81 @@ def content_of(row):
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     return [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
+
+
+PLAN_TAIL_BYTES = 512 * 1024
+PLAN_CACHE_LIMIT = 256
+WORKER_TITLE = "Tiến trình viết code"
+
+
+def plan_progress(items):
+    """Count completed steps of a CLI-reported todo/plan list; never keep the text."""
+    if not isinstance(items, list):
+        return None
+    steps = [item for item in items if isinstance(item, dict)]
+    if not steps:
+        return None
+    return {"done": sum(1 for item in steps if item.get("status") == "completed"), "total": len(steps)}
+
+
+def _claude_plan_rows(row):
+    for part in content_of(row):
+        if part.get("type") == "tool_use" and part.get("name") == "TodoWrite":
+            inputs = part.get("input")
+            if isinstance(inputs, dict) and isinstance(inputs.get("todos"), list):
+                yield inputs["todos"]
+
+
+def _codex_plan_rows(row):
+    payload = row.get("payload")
+    if (row.get("type") == "response_item" and isinstance(payload, dict) and
+            payload.get("type") == "function_call" and payload.get("name") == "update_plan"):
+        arguments = payload.get("arguments")
+        try:
+            arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+        except ValueError:
+            return
+        if isinstance(arguments, dict) and isinstance(arguments.get("plan"), list):
+            yield arguments["plan"]
+
+
+_PLAN_CACHE = {}
+
+
+def latest_plan_progress(path, backend):
+    """Newest todo (Claude) or update_plan (Codex) list from a bounded transcript tail."""
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return None
+    signature = (info.st_mtime_ns, info.st_size)
+    cached = _PLAN_CACHE.get((str(path), backend))
+    if cached and cached[0] == signature:
+        return cached[1]
+    reader = _codex_plan_rows if backend == "codex" else _claude_plan_rows
+    latest, found = None, False
+    try:
+        with open(path, "rb") as stream:
+            if info.st_size > PLAN_TAIL_BYTES:
+                stream.seek(info.st_size - PLAN_TAIL_BYTES)
+                stream.readline()  # The first line of a tail window may be cut.
+            for raw in stream:
+                if b"TodoWrite" not in raw and b"update_plan" not in raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    for items in reader(row):
+                        latest, found = items, True
+    except OSError:
+        return None
+    result = plan_progress(latest) if found else None
+    if len(_PLAN_CACHE) >= PLAN_CACHE_LIMIT:
+        _PLAN_CACHE.pop(next(iter(_PLAN_CACHE)))
+    _PLAN_CACHE[(str(path), backend)] = (signature, result)
+    return result
 
 
 def task_notification(row):
@@ -4926,6 +5178,11 @@ class AgyHistory:
 
 
 class AntigravityAdapter:
+    AUTH_KNOWN_SECONDS = 30
+    AUTH_UNKNOWN_SECONDS = 600
+    NATIVE_SECONDS = 30
+    NATIVE_FAILED_SECONDS = 600
+
     def __init__(self, bridge, binary, env):
         self.bridge, self.base_env = bridge, env
         self.disabled = binary is False
@@ -4933,6 +5190,17 @@ class AntigravityAdapter:
         self.version, self.logged_in = None, None
         self.profile_at, self.native_at = None, None
         self.auth_at, self.auth_signature = None, None
+        # An inconclusive probe (None) opens the interactive CLI for seconds, so it backs off for
+        # minutes; a real answer is cheap to keep fresh.
+        self.auth_ttl = self.AUTH_KNOWN_SECONDS
+        self.native_ttl = self.NATIVE_SECONDS
+        self.refresh_lock = threading.Lock()
+        self.native_lock = threading.Lock()
+        self.profile_ready = False  # True once a first profile has been published
+        self.refresh_wanted = threading.Event()
+        self.refresh_thread = None
+        self.active_client = None
+        self.active_client_lock = threading.Lock()
         self.auth_lock = threading.Lock()
         self.profile_lock = threading.Lock()
         self.profile_state_lock = threading.RLock()
@@ -4970,30 +5238,83 @@ class AntigravityAdapter:
     def env(self):
         return self.bridge.credentials.environment("antigravity", self.base_env)
 
-    def login_status(self):
+    def login_status(self, force=False):
         signature = self.bridge.credentials.signature("antigravity")
-        if (self.logged_in is not None and self.auth_at is not None and
-                signature == self.auth_signature and time.monotonic() - self.auth_at < 30):
+        if (not force and self.auth_at is not None and signature == self.auth_signature
+                and time.monotonic() - self.auth_at < self.auth_ttl):
             return self.logged_in
         if not self.auth_lock.acquire(blocking=False):
-            return None
+            return self.logged_in  # Another thread is probing; never wait for the CLI here.
         try:
-            self.logged_in = None
+            value = None
             if self.binary:
                 try:
-                    value = self.bridge.credentials.status("antigravity", self.binary, self.base_env)
-                    self.logged_in = value.get("loggedIn")
+                    status = self.bridge.credentials.status("antigravity", self.binary, self.base_env,
+                                                            cancel=getattr(self.bridge, "closed", None))
+                    value = status.get("loggedIn")
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
                     pass  # Shared with --auth-action status; never log auth output.
+            self.logged_in = value
+            self.auth_ttl = self.AUTH_KNOWN_SECONDS if value is not None else self.AUTH_UNKNOWN_SECONDS
             self.auth_at, self.auth_signature = time.monotonic(), signature
             return self.logged_in
         finally:
             self.auth_lock.release()
 
+    def refresh_async(self):
+        """Refresh login, statuses and native sessions off the scan path (single flight)."""
+        if self.disabled or self.bridge.closed.is_set():
+            return False
+        if not self.refresh_lock.acquire(blocking=False):
+            self.refresh_wanted.set()  # Run once more after the current worker.
+            return False
+        try:
+            self.refresh_thread = threading.Thread(target=self._refresh_worker, name="agy-refresh", daemon=True)
+            self.refresh_thread.start()
+        except BaseException:
+            self.refresh_lock.release()
+            raise
+        return True
+
+    def _refresh_worker(self):
+        try:
+            while not self.bridge.closed.is_set():
+                self.refresh_wanted.clear()
+                try:
+                    self.login_status()
+                    self.conversation_statuses()
+                    self.list_native()
+                except Exception:
+                    pass  # Keep the previous values; never log CLI output/argv.
+                if not self.refresh_wanted.is_set():
+                    break
+        finally:
+            self.refresh_thread = None
+            self.refresh_lock.release()
+
+    def close(self):
+        """Stop background probing; the bridge has already cancelled its CLI children."""
+        thread = self.refresh_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10)
+        with self.active_client_lock:
+            client = self.active_client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
     def profile(self):
         if self.profile_at is not None and time.monotonic() - self.profile_at < 30:
             return
         if not self.profile_lock.acquire(blocking=False):
+            if not self.profile_ready:
+                # Nothing was ever published (no binary/settings/ACP flags): wait for the first probe
+                # that is already running instead of reading a blank profile (refresh thread vs a send).
+                # A warm refresh keeps serving the previously verified profile and never waits.
+                with self.profile_lock:
+                    pass
             return
         try:
             with self.profile_state_lock:
@@ -5015,7 +5336,8 @@ class AntigravityAdapter:
                             candidate.capabilities[key] = self.capabilities[key]
                 self.__dict__.update(binary=candidate.binary, version=candidate.version,
                     acp=candidate.acp, settings=candidate.settings, capabilities=candidate.capabilities,
-                    prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic())
+                    prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic(),
+                    profile_ready=True)
         finally:
             self.profile_lock.release()
 
@@ -5128,14 +5450,22 @@ class AntigravityAdapter:
 
     def list_native(self):
         self.profile()
-        if not self.binary or not self.acp:
+        if not self.binary or not self.acp or self.login_status() is False:
             return self.native
-        if self.native_at is not None and time.monotonic() - self.native_at < 2:
+        # One listing at a time: a second caller waits for it and then reuses its result.
+        with self.native_lock:
+            return self._list_native()
+
+    def _list_native(self):
+        if self.native_at is not None and time.monotonic() - self.native_at < self.native_ttl:
             return self.native
         self.native_at = time.monotonic()
+        self.native_ttl = self.NATIVE_FAILED_SECONDS  # Success below shortens it again.
         client = None
         try:
             client = AgyACP(self, str(self.bridge.state.resolve()))
+            with self.active_client_lock:
+                self.active_client = client
             initialized = client.initialize()
             caps = initialized.get("agentCapabilities", {})
             if "list" not in caps.get("sessionCapabilities", {}):
@@ -5150,6 +5480,7 @@ class AntigravityAdapter:
                 cursor = result.get("nextCursor")
                 if not cursor:
                     self.native = rows
+                    self.native_ttl = self.NATIVE_SECONDS
                     break
                 if not isinstance(cursor, str) or cursor in cursors:
                     raise ApiError(502, "agy_invalid_output", "Con trỏ Antigravity không hợp lệ.")
@@ -5158,6 +5489,8 @@ class AntigravityAdapter:
         except ApiError:
             pass  # Session discovery must not override the shared credential status.
         finally:
+            with self.active_client_lock:
+                self.active_client = None
             if client:
                 client.close()
         return self.native
@@ -5185,7 +5518,11 @@ class AntigravityAdapter:
             links = dict((conversation, sid) for sid, conversation in self.bridge.db.execute(
                 "SELECT session,conversation FROM agy_sessions"))
         result = {}
-        for row in self.list_native() if discover else self.native:
+        if discover and self.native_at is None:
+            self.list_native()  # Cold start only: nothing to serve yet, so wait for the first listing.
+        elif discover:
+            self.refresh_async()  # Warm cache: serve it and refresh in the background.
+        for row in self.native:
             native_id, directory = row.get("sessionId"), row.get("cwd")
             if not isinstance(native_id, str) or not native_id or not isinstance(directory, str) or not os.path.isabs(directory):
                 continue
@@ -8242,6 +8579,12 @@ class Bridge:
         self.summary_timeout = 120
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
+        self.passwords = PasswordStore(self.state)
+        self.auth_failures = {}
+        try:
+            self.passwords.register(password)
+        except (OSError, ValueError):
+            self.log.info("bridge.password_store_failed")
         self.lock = threading.RLock()
         self.closed = threading.Event()
         self.account_probes = DiscoveryProbes(self.closed, 4)
@@ -8377,6 +8720,9 @@ class Bridge:
         self.process_sessions = {}
         self.background_work = {}
         self.background_suppressed = set()
+        self.worker_cards_seen = {}
+        self.worker_watch = {}
+        self.worker_hidden_seen = set()
         self.background_phantoms = set()
         self.background_processes = {}
         self.background_pending = []
@@ -9064,6 +9410,8 @@ class Bridge:
             self.check_open()
         with self.scan_condition:
             if self.scan_running:
+                if self.scan_at is not None and not force:
+                    return  # Serve the previous snapshot instead of queueing behind a slow scan.
                 while self.scan_running and not self.closed.is_set():
                     self.scan_condition.wait(1)
                 return
@@ -9076,9 +9424,17 @@ class Bridge:
             self.scan_thread_id = threading.get_ident()
             self._snapshot_scan_ok = False
         started, new_relations = time.monotonic(), 0
+        steps, step_at = {}, started
+
+        def mark(name):
+            nonlocal step_at
+            moment = time.monotonic()
+            steps[name] = steps.get(name, 0) + (moment - step_at) * 1000
+            step_at = moment
         try:
             observed_at = time.monotonic()
             processes = process_snapshot()
+            mark("procs_ms")
             with self.lock:
                 self.check_open()
                 roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
@@ -9118,12 +9474,15 @@ class Bridge:
                     if files.projects not in unreadable:
                         with self.session_links.lock:
                             self.session_links.native_unknown_projects.discard(files.projects)
-            self.agy.conversation_statuses()
-            self.agy.native = self.agy.list_native()
+            # Antigravity probes (login TUI, statuses, ACP list) take seconds: never inside the scan.
+            self.agy.refresh_async()
+            mark("index_ms")
             new_relations = self.discover_native_children(indexes)
+            mark("children_ms")
             environments = process_environments(processes, background_pids | set(excluded))
             live = self._process_signals(processes, excluded, indexes, registry, links,
                                          environments=environments, background=background_pids)
+            mark("signals_ms")
             with self.lock:
                 self.check_open()
                 if observed_at >= self.signals_at:
@@ -9137,6 +9496,7 @@ class Bridge:
                 self.scanned_at, self.scan_at = now(), time.monotonic()
                 self._snapshot_scan_ok = True
             self._publish_background()
+            mark("signals_ms")
             # Bg sessions are attached lazily and at most once per scan.
             if refresh or force:
                 attachments = getattr(self, "bg_attachments", None)
@@ -9145,12 +9505,16 @@ class Bridge:
                         attachments.sync(snapshots, processes)
                     except Exception as error:
                         log_internal_error(self.log, "sessions.bg_attach_sync_error", error)
+            mark("attach_ms")
             # Reuse the same metadata/process snapshot; never open transcripts here.
             self.auto_archive(indexes, apply=refresh)
+            mark("archive_ms")
         finally:
             duration_ms = (time.monotonic() - started) * 1000
             if duration_ms >= 1000 or new_relations:
-                self.log.info("sessions.refresh_snapshot duration_ms=%.1f new_relations=%d", duration_ms, new_relations)
+                self.log.info("sessions.refresh_snapshot duration_ms=%.1f new_relations=%d %s", duration_ms, new_relations,
+                              " ".join("%s=%.0f" % (name, steps.get(name, 0)) for name in (
+                                  "procs_ms", "index_ms", "children_ms", "signals_ms", "attach_ms", "archive_ms")))
             with self.scan_condition:
                 self.scan_running = False
                 self.scan_thread_id = None
@@ -10640,8 +11004,129 @@ class Bridge:
         except Exception:
             return True
 
+    def _supersede_indexed_sessions(self):
+        """Claude transcripts already read into memory during the last scan."""
+        result = {}
+        for aid, files in self.file_accounts.items():
+            if self.accounts.get(aid, {}).get("hidden"):
+                continue
+            for _, name, info in files.index or []:
+                path = Path(name)
+                cached = files.cache.get(str(path))
+                if cached is None:
+                    # Persisted metadata from an earlier scan/list is existing
+                    # data: a single primary-key lookup, never a transcript read.
+                    try:
+                        row = self.db.execute(
+                            "SELECT value FROM claude_metadata WHERE path=? AND mtime=? AND size=?",
+                            (name, info.st_mtime_ns, info.st_size)).fetchone()
+                    except sqlite3.Error:
+                        row = None
+                    if row:
+                        try:
+                            stored_value = json.loads(row[0])
+                        except (TypeError, ValueError):
+                            stored_value = None
+                        if (isinstance(stored_value, dict) and
+                                stored_value.get("metadataVersion") == ClaudeFiles.METADATA_VERSION):
+                            cached = ((info.st_mtime_ns, info.st_size), stored_value)
+                            files.cache[str(path)] = cached
+                if cached is None or cached[0] != (info.st_mtime_ns, info.st_size):
+                    continue
+                # Only metadata already in memory; never read a transcript here.
+                value = self.scoped_session(cached[1], aid)
+                value["updatedAt"] = latest_timestamp(value.get("updatedAt"), timestamp(info.st_mtime))
+                result[value["id"]] = value
+        return result
+
+    def _supersede_value(self, sid):
+        """Minimal metadata for a lineage generation that is not in the list."""
+        account = sid.rsplit(":", 1)[0] if ":" in sid else self.default_account
+        if account not in self.accounts:
+            account = self.default_account
+        native = sid.rsplit(":", 1)[-1]
+        value = {"id": sid, "backend": "claude", "account": account, "nativeId": native}
+        files = self.file_accounts.get(account)
+        if files is None:
+            return value
+        path = files.paths.get(native)
+        if path is None:
+            path = next((Path(entry[1]) for entry in files.index or []
+                         if Path(entry[1]).stem == native), None)
+        if path is None:
+            return value
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return value
+        if not stat.S_ISREG(info.st_mode):
+            return value
+        value["updatedAt"] = timestamp(info.st_mtime)
+        cached = files.cache.get(str(path))
+        if cached and cached[0] == (info.st_mtime_ns, info.st_size):
+            value.update(cached[1], id=sid, account=account, nativeId=native)
+        return value
+
+    def _supersede_held(self, sid, value, flag, activity, wall, hold, queued, live, rcc, held):
+        """Every archive protection for one generation (tasks 132/135/154)."""
+        if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
+            return True
+        account = value.get("account", self.default_account)
+        if self.accounts.get(account, {}).get("hidden"):
+            return True
+        if not activity or wall - activity <= SUPERSEDE_IDLE_SECONDS:
+            return True
+        if (flag.get("viewedAt") or 0) > wall - SUPERSEDE_VIEW_SECONDS:
+            return True
+        if (flag.get("restoreHold") or 0) > wall - hold:
+            return True
+        if sid in queued or live:
+            return True
+        if self.relation_key("claude", sid) in held:
+            return True
+        if self._rcc_live(value, rcc):
+            return True
+        return self._supersede_local_busy(sid, value)
+
+    def _supersede_successor(self, sid, value, activity, group, values, tree_parent, used):
+        """A fresh sibling that provably replaces this session (task 154)."""
+        directory = value.get("directory")
+        title = value.get("title")
+        account = value.get("account", self.default_account)
+        if not isinstance(directory, str) or not directory:
+            return None
+        if not isinstance(title, str) or not title:
+            return None
+        key = self.relation_key("claude", sid)
+        opener = tree_parent(key)
+        if not opener:
+            return None
+        best = None
+        for _, other in group or ():
+            if other == sid:
+                continue
+            other_value = values.get(other)
+            if other_value is None or other_value.get("account", self.default_account) != account:
+                continue
+            other_directory = other_value.get("directory")
+            if (not isinstance(other_directory, str) or
+                    os.path.normpath(other_directory) != os.path.normpath(directory)):
+                continue
+            other_title = other_value.get("title")
+            if not isinstance(other_title, str) or other_title != title:
+                continue
+            other_key = self.relation_key("claude", other)
+            if other_key in used or tree_parent(other_key) != opener:
+                continue
+            started = timestamp_seconds(other_value.get("createdAt"))
+            if not started or started <= activity:
+                continue
+            if best is None or started < best[0]:
+                best = (started, other)
+        return best[1] if best else None
+
     def supersede_sessions(self):
-        """Archive Claude sessions whose process ended and a newer sibling replaced them."""
+        """Archive Claude sessions whose process ended and a newer session replaced them."""
         if not self.auto_archive_minutes:
             return 0
         if not self.signals_at or time.monotonic() - self.signals_at > 15:
@@ -10665,45 +11150,140 @@ class Bridge:
                          "archive_activity,archive_reason,force_closed_at FROM session_flags")}
             queued = {row[0] for row in self.db.execute(
                 "SELECT DISTINCT session FROM terminal_queue WHERE state IN ('queued','sending')")}
-            live = {sid: self.registry_live_process(value) for sid, value in stored.items()}
-            accounts = dict(self.accounts)
-        if not stored:
+            # Terminal-only Claude sessions live in the transcript index; use the
+            # metadata that scan/watch already read into memory, never a new read.
+            values = self._supersede_indexed_sessions()
+            values.update(stored)
+            live = {sid: self.registry_live_process(value) for sid, value in values.items()}
+        if not values:
             return 0
         rcc = self.live_rcc_sessions()
         wall = time.time()
         groups = {}
-        for sid, value in stored.items():
+        for sid, value in values.items():
             directory = value.get("directory")
             if not isinstance(directory, str) or not os.path.isabs(directory):
                 continue
             key = (value.get("account", self.default_account), os.path.normpath(directory))
             groups.setdefault(key, []).append((timestamp_seconds(value.get("createdAt")), sid))
         hold = self.auto_archive_minutes * 60
-        changed = archived = examined = 0
-        for sid, value in stored.items():
-            if self.closed.is_set() or examined >= SUPERSEDE_BATCH:
-                break
+        # One snapshot per tick: flags/activity in memory filter most sessions,
+        # and the shared relation ledger is read once instead of per session.
+        try:
+            with self.session_links.lock, self.session_links.connect() as db:
+                pairs = list(db.execute("SELECT id, previous FROM lineage"))
+                edge_map = dict(db.execute("SELECT opened, opener FROM edges"))
+                protection_rows = list(db.execute("SELECT id, pinned, until FROM protections"))
+                lease_rows = list(db.execute("SELECT id, pid, started FROM leases"))
+        except (OSError, sqlite3.Error):
+            pairs, edge_map, protection_rows, lease_rows = [], {}, [], []
+        previous_of = {newer: previous for newer, previous in pairs}
+        next_of = {}
+        for newer, previous in pairs:
+            next_of[previous] = newer
+
+        def newest_key(key):
+            seen = set()
+            while key in next_of and key not in seen:
+                seen.add(key)
+                key = next_of[key]
+            return key
+
+        def tree_parent(key):
+            members, seen, current = [], set(), newest_key(key)
+            while current and current not in seen:
+                members.append(current)
+                seen.add(current)
+                current = previous_of.get(current)
+            opener = next((edge_map[member] for member in members if member in edge_map), None)
+            if not opener:
+                return None
+            parent = newest_key(opener)
+            return None if parent in members else parent
+
+        moment = self.session_links.clock()
+        held = set()
+        for key, pinned, until in protection_rows:
+            if pinned or (until or 0) > moment:
+                held.add(key)
+        for key, pid, started in lease_rows:
+            actual = process_started(pid)
+            if actual is not None and int(actual) == int(started):
+                held.add(key)
+            elif actual is None:
+                try:
+                    os.kill(pid, 0)
+                    held.add(key)
+                except ProcessLookupError:
+                    pass
+                except (OSError, OverflowError):
+                    held.add(key)
+
+        budget = [SUPERSEDE_BATCH]
+
+        def take():
+            if self.closed.is_set() or budget[0] <= 0:
+                return False
+            budget[0] -= 1
+            return True
+
+        changed = archived = 0
+
+        # A fresh (not resumed) session can replace an older sibling when every
+        # identity signal matches. Record lineage so its children move to the
+        # newest generation and no longer hold the old row.
+        used = set(previous_of)
+        if not self.auto_archive_dry_run:
+            for sid, value in values.items():
+                flag = flags.get(sid, {})
+                activity = self.activity_time(value, flag)
+                if self._supersede_held(sid, value, flag, activity, wall, hold, queued,
+                                        live.get(sid, False), rcc, held):
+                    continue
+                directory = value.get("directory")
+                group = (groups.get((value.get("account", self.default_account),
+                                     os.path.normpath(directory))) if isinstance(directory, str) else None)
+                started = timestamp_seconds(value.get("createdAt"))
+                if not self._supersede_replaced(sid, activity, started, group):
+                    continue
+                key = self.relation_key("claude", sid)
+                if newest_key(key) != key:
+                    continue
+                successor = self._supersede_successor(sid, value, activity, group, values,
+                                                      tree_parent, used)
+                if successor is None:
+                    continue
+                if not take():
+                    break
+                other = self.relation_key("claude", successor)
+                try:
+                    self.session_links.add_lineage(key, other)
+                except (ValueError, TypeError):
+                    continue
+                used.add(other)
+                previous_of[other] = key
+                next_of[key] = other
+
+        # Keep the task-135 sibling rule for sessions that are not already a
+        # continuation; a lineage generation is archived by the last pass so its
+        # children never hold it.
+        for sid, value in values.items():
             flag = flags.get(sid, {})
-            if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
-                continue
-            account = value.get("account", self.default_account)
-            if accounts.get(account, {}).get("hidden"):
-                continue
             activity = self.activity_time(value, flag)
-            if not activity or wall - activity <= SUPERSEDE_IDLE_SECONDS:
+            if self._supersede_held(sid, value, flag, activity, wall, hold, queued,
+                                    live.get(sid, False), rcc, held):
                 continue
-            if (flag.get("viewedAt") or 0) > wall - SUPERSEDE_VIEW_SECONDS:
-                continue
-            if (flag.get("restoreHold") or 0) > wall - hold:
-                continue
-            if sid in queued or live.get(sid):
+            key = self.relation_key("claude", sid)
+            if newest_key(key) != key:
                 continue
             directory = value.get("directory")
-            group = groups.get((account, os.path.normpath(directory))) if isinstance(directory, str) else None
+            group = (groups.get((value.get("account", self.default_account),
+                                 os.path.normpath(directory))) if isinstance(directory, str) else None)
             started = timestamp_seconds(value.get("createdAt"))
             if not self._supersede_replaced(sid, activity, started, group):
                 continue
-            examined += 1
+            if not take():
+                break
             current = self._supersede_current(value)
             activity = self.activity_time(current, flag)
             if not activity or wall - activity <= SUPERSEDE_IDLE_SECONDS:
@@ -10740,6 +11320,58 @@ class Bridge:
                 archived += 1
                 value = self.apply_flags(dict(current), restore=False)
                 self.bus.emit("session.updated", sid, value, "claude")
+
+        # A resume/compact chain archives every older generation. The chain may
+        # contain only transcript-index sessions, and children of an older
+        # generation stay with the newest one instead of holding the old row.
+        for key in dict.fromkeys(previous_of.values()):
+            if self.closed.is_set() or budget[0] <= 0:
+                break
+            if not key.startswith("claude:"):
+                continue
+            sid = key.split(":", 1)[1]
+            newest = newest_key(key)
+            if newest == key:
+                continue
+            flag = flags.get(sid, {})
+            if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
+                continue  # nothing can change: do not spend the batch on it
+            newest_sid = newest.split(":", 1)[1]
+            value = values.get(sid) or self._supersede_value(sid)
+            activity = self.activity_time(value, flag)
+            newest_value = values.get(newest_sid) or self._supersede_value(newest_sid)
+            newest_activity = self.activity_time(newest_value, flags.get(newest_sid, {}))
+            # Newer activity on the old generation means it is not superseded;
+            # a restored old row is therefore not archived again immediately.
+            if not newest_activity or activity >= newest_activity:
+                continue
+            old_live = live[sid] if sid in live else self.registry_live_process(value)
+            if self._supersede_held(sid, value, flag, activity, wall, hold, queued,
+                                    old_live, rcc, held):
+                continue
+            if not take():
+                break
+            with self.lock:
+                self.check_open()
+                flag = self.flag(sid)
+                moment = time.time()
+                activity = self.activity_time(value, flag)
+                if (flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt") or
+                        not activity or moment - activity <= SUPERSEDE_IDLE_SECONDS or
+                        (flag.get("viewedAt") or 0) > moment - SUPERSEDE_VIEW_SECONDS or
+                        (flag.get("restoreHold") or 0) > moment - hold or
+                        sid in queued or old_live or
+                        self._supersede_local_busy(sid, value)):
+                    continue
+                if self.auto_archive_dry_run:
+                    changed += 1
+                    continue
+                self.set_archive(sid, True, activity, manual=False, reason="superseded")
+                changed += 1
+                archived += 1
+                emitted = self.apply_flags(dict(value), restore=False)
+                self.bus.emit("session.updated", sid, emitted, "claude")
+
         if archived:
             self.log.info("sessions.auto_archive count=%d dry_run=%s archived=%d superseded=%d",
                           changed, self.auto_archive_dry_run, archived, archived)
@@ -10818,6 +11450,10 @@ class Bridge:
             except ApiError:
                 continue
             self.bus.emit("session.updated", sid, value, value["backend"])
+        try:
+            self.publish_workers()
+        except Exception as error:
+            log_internal_error(self.log, "sessions.worker_card_error", error)
 
     def _stop_background_children(self, sid):
         with self.lock:
@@ -11984,6 +12620,231 @@ class Bridge:
             except OSError:
                 pass
 
+    # ---- Coding workers: shown as progress cards inside the opener's messages ----
+
+    @staticmethod
+    def _worker_candidate(row):
+        """Cheap row-only evidence: headless, not user-owned, not renamed."""
+        return (row.get("backend") in ("claude", "codex") and row.get("autoArchiveEligible") is True and
+                row.get("origin") not in ("app", "desktop") and not row.get("interactiveSession") and
+                not row.get("titleCustom") and not row.get("titleChosen"))
+
+    @staticmethod
+    def _opener_key(row):
+        parent = row.get("parentSessionId")
+        if not isinstance(parent, str) or not parent:
+            return None
+        if parent.startswith("cdx:"):
+            return "codex:" + parent[4:]
+        if parent.split(":", 1)[0] in ("claude", "codex", "antigravity", "opencode"):
+            return parent
+        return "claude:" + parent
+
+    def _opener_directory(self, opener, known=None):
+        sid = opener.split(":", 1)[1]
+        sid = "cdx:" + sid if opener.startswith("codex:") else sid
+        if known and sid in known:
+            return known[sid]
+        with self.lock:
+            if opener.startswith("codex:"):
+                saved = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                return json.loads(saved[0]).get("directory") if saved else None
+            return self._stored_directory(opener)
+
+    def _worker_confirmed(self, row, opener, pinned, known=None):
+        """A coding helper works in the opener's own workspace. A session opened
+        for another project/task directory is a task of its own and stays listed."""
+        if not opener or pinned:
+            return False
+        opener_directory = self._opener_directory(opener, known)
+        directory = row.get("directory")
+        return bool(opener_directory and directory and
+                    os.path.realpath(opener_directory) == os.path.realpath(directory))
+
+    def worker_row(self, row):
+        """True when one session is certainly a headless worker opened by another session.
+
+        Every condition must hold; anything uncertain keeps the session visible.
+        """
+        if not self._worker_candidate(row):
+            return False
+        key = self.relation_key(row["backend"], row["id"])
+        return self._worker_confirmed(row, self.session_links.parent(key), self.session_links.pinned(key))
+
+    def hide_workers(self, rows):
+        """Drop workers from a list page and re-home their children to the nearest visible row."""
+        rows = list(rows)
+        try:
+            return self._hide_workers(rows)
+        except Exception as error:
+            # Unsure means visible: a failure must never hide or drop a user's session.
+            if getattr(self, "log", None) is not None:
+                log_internal_error(self.log, "sessions.worker_hide_error", error)
+            return rows
+
+    def _hide_workers(self, rows):
+        candidates = [row for row in rows if self._worker_candidate(row)]
+        if not candidates:
+            return rows
+        keys = {row["id"]: self.relation_key(row["backend"], row["id"]) for row in candidates}
+        # Classified Claude rows already carry the opener from the batched read.
+        openers = {row["id"]: self._opener_key(row) for row in candidates}
+        missing = [keys[row["id"]] for row in candidates
+                   if row["backend"] == "codex" and not openers[row["id"]]]
+        if missing:
+            found = self.session_links.parents(missing)
+            openers = {sid: opener or found.get(keys[sid]) for sid, opener in openers.items()}
+        pinned = self.session_links.pinned_among(keys.values())
+        known = {row["id"]: row.get("directory") for row in rows}
+        hidden = {row["id"]: row for row in candidates
+                  if self._worker_confirmed(row, openers.get(row["id"]), keys[row["id"]] in pinned, known)}
+        if not hidden:
+            return rows
+        visible = []
+        for row in rows:
+            if row["id"] in hidden:
+                continue
+            parent, seen = row.get("treeParentId"), set()
+            while parent in hidden and parent not in seen:
+                seen.add(parent)
+                parent = hidden[parent].get("treeParentId")
+            if parent != row.get("treeParentId"):
+                row["treeParentId"] = parent
+            visible.append(row)
+        for sid, row in hidden.items():
+            self._watch_worker_parent(openers[sid])
+            if sid not in self.worker_hidden_seen:
+                if len(self.worker_hidden_seen) >= 4096:
+                    self.worker_hidden_seen.clear()
+                self.worker_hidden_seen.add(sid)
+                # The app removes the row it may already hold for this worker.
+                self.bus.emit("session.updated", sid, dict(row, worker=True), row["backend"])
+        return visible
+
+    def _watch_worker_parent(self, opener):
+        sid = opener.split(":", 1)[1]
+        sid = "cdx:" + sid if opener.startswith("codex:") else sid
+        if sid not in self.worker_watch and len(self.worker_watch) >= 64:
+            self.worker_watch.pop(next(iter(self.worker_watch)))
+        self.worker_watch[sid] = time.monotonic()
+
+    def _codex_rollout(self, native):
+        try:
+            root = Path(getattr(self.codex, "codex_home", None) or os.environ.get("CODEX_HOME")
+                        or (self.home / ".codex")) / "sessions"
+            if root.is_dir():
+                return next((path for path in root.rglob("rollout-*" + native + ".jsonl") if path.is_file()), None)
+        except OSError:
+            pass
+        return None
+
+    @staticmethod
+    def _native_agent_state(path):
+        """finished/stopped/running for a subagent transcript, read from its tail only."""
+        try:
+            info = Path(path).stat()
+            with open(path, "rb") as stream:
+                stream.seek(max(0, info.st_size - 32768))
+                window = stream.read(32768)
+        except OSError:
+            return "running", None
+        turn = ClaudeTurnMetadata()
+        for line in window.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                turn.consume(dict(row, isSidechain=False, parent_tool_use_id=None))
+        if window.endswith(b"\n") and turn.ended and not turn.pending:
+            return ("finished" if turn.state == "finished" else "stopped"), info.st_mtime
+        if time.time() - info.st_mtime >= 1800:
+            return "stopped", info.st_mtime
+        return "running", info.st_mtime
+
+    def _worker_card(self, child):
+        ref = ref_json(child)
+        if ref["backend"] not in ("claude", "codex") or self.session_links.pinned(child):
+            return None
+        native_path = self.session_links.native_path(child)
+        if native_path:
+            path = Path(native_path)
+            if path.is_symlink():
+                return None
+            status, modified = self._native_agent_state(path)
+            if modified is None:
+                return None
+            started = modified
+            try:
+                started = min(modified, path.stat().st_ctime)
+            except OSError:
+                pass
+            return {"id": "worker:" + child, "type": "workerTask", "role": "system", "backend": "claude",
+                    "status": status, "progress": latest_plan_progress(path, "claude"),
+                    "title": WORKER_TITLE, "startedAt": timestamp(started), "updatedAt": timestamp(modified),
+                    "createdAt": timestamp(started), "parts": [], "sessionId": None}
+        sid = "cdx:" + ref["id"] if ref["backend"] == "codex" else self.session_id(ref["id"])
+        try:
+            with self.lock:
+                row = self._session(sid, check_recovery=False)
+        except ApiError:
+            return None
+        if not self.worker_row(row):
+            return None
+        state = row.get("state")
+        status = ("waiting" if state == "waiting" else "running" if state == "running" else
+                  "stopped" if state == "stopped" else "finished")
+        if state == "stopped" and row.get("error"):
+            status = "failed"
+        native = row.get("nativeId", sid.split(":")[-1])
+        path = None
+        if ref["backend"] == "claude":
+            found = self.native_session(sid, self.account_for(row))
+            path = found[1] if found else None
+        else:
+            path = self._codex_rollout(native)
+        progress = latest_plan_progress(path, ref["backend"]) if path else None
+        return {"id": "worker:" + child, "type": "workerTask", "role": "system", "backend": ref["backend"],
+                "status": status, "progress": progress, "title": WORKER_TITLE,
+                "startedAt": row["createdAt"], "updatedAt": row["updatedAt"],
+                "createdAt": row["createdAt"], "parts": [], "sessionId": sid}
+
+    def worker_cards(self, sid, _depth=0, _seen=None):
+        """One card per worker opened by this session (and by its hidden workers)."""
+        backend = "codex" if sid.startswith("cdx:") else "claude"
+        key = self.relation_key(backend, sid)
+        seen = _seen if _seen is not None else {key}
+        cards = []
+        for child in self.session_links.child_nodes(key):
+            if child in seen:
+                continue
+            seen.add(child)
+            card = self._worker_card(child)
+            if card is None:
+                continue
+            cards.append(card)
+            if _depth < 4 and card["sessionId"]:
+                cards.extend(self.worker_cards(card["sessionId"], _depth + 1, seen))
+        return sorted(cards, key=lambda item: (timestamp_seconds(item["startedAt"]), item["id"]))
+
+    def publish_workers(self):
+        """Emit worker.updated for every watched parent whose card changed."""
+        for sid in list(self.worker_watch):
+            try:
+                cards = self.worker_cards(sid)
+            except Exception as error:
+                log_internal_error(self.log, "sessions.worker_card_error", error)
+                continue
+            for card in cards:
+                shape = json.dumps(card, sort_keys=True)
+                if self.worker_cards_seen.get(card["id"]) == shape:
+                    continue
+                if len(self.worker_cards_seen) >= 2048:
+                    self.worker_cards_seen.clear()
+                self.worker_cards_seen[card["id"]] = shape
+                # Events are routed per backend client: use the opener's backend.
+                self.bus.emit("worker.updated", sid, card, "codex" if sid.startswith("cdx:") else "claude")
+
     def list_window(self, rows, limit=50):
         """The same account window serves main/archive/search, with live extras."""
         groups = {}
@@ -12024,6 +12885,7 @@ class Bridge:
                 for row in rows:
                     row.setdefault("treeParentId", None)
                     row["backgroundWork"] = self.background_work_value(row["id"])
+                rows = self.hide_workers(rows)
                 return [row for row in rows if row["id"] not in self.background_suppressed], cursor
         response_order = not listing and order == "assistant_response"
         cursors = {}
@@ -12214,6 +13076,7 @@ class Bridge:
             result = []
             for sid, value in sessions.items():
                 self.apply_flags(value)
+            sessions = {value["id"]: value for value in self.hide_workers(sessions.values())}
             if listing:
                 page = self.list_window(sessions.values(), limit)
                 page = [value for value in page if archived is None or value["archived"] == archived]
@@ -13178,6 +14041,37 @@ class Bridge:
             self.db.commit()
 
     def messages(self, sid, limit, before):
+        rows = self._messages(sid, limit, before)
+        sid = self.session_id(sid)
+        try:
+            cards = self.worker_cards(sid)
+        except Exception as error:
+            # Cards are an overlay: never fail the history read (also tolerates partial embedders).
+            if getattr(self, "log", None) is not None:
+                log_internal_error(self.log, "sessions.worker_card_error", error)
+            return rows
+        if not cards:
+            return rows
+        self._watch_worker_parent(self.relation_key("codex" if sid.startswith("cdx:") else "claude", sid))
+        for card in cards:
+            self.worker_cards_seen[card["id"]] = json.dumps(card, sort_keys=True)
+        # Cards fill the time range this page covers; the newest page is open-ended.
+        first = timestamp_seconds(rows[0]["createdAt"]) if rows and len(rows) >= limit else None
+        upper = None
+        if before:
+            with self.lock:
+                saved = self.db.execute("SELECT value FROM messages WHERE session=? AND id=?",
+                                        (sid, before)).fetchone()
+            upper = timestamp_seconds(json.loads(saved[0])["createdAt"]) if saved else (
+                timestamp_seconds(rows[-1]["createdAt"]) + 1e-6 if rows else None)
+        picked = [card for card in cards
+                  if (first is None or timestamp_seconds(card["startedAt"]) >= first) and
+                  (upper is None or timestamp_seconds(card["startedAt"]) < upper)]
+        # Stable sort: a real message always precedes a card with the same time, so
+        # the first row of a full page (the paging cursor) is never a card.
+        return sorted(list(rows) + picked, key=lambda item: timestamp_seconds(item["createdAt"]))
+
+    def _messages(self, sid, limit, before):
         sid = self.session_id(sid)
         with self.lock:
             session = self.session(sid)
@@ -13267,7 +14161,7 @@ class Bridge:
         if self.recovery_protected(session):
             raise ApiError(409, "claude_resume_incomplete",
                            "Phiên vẫn đang chạy hoặc chờ quyền. Hãy dừng lượt hiện tại trước khi tiếp tục phiên.")
-        history = self.messages(sid, 100, None)
+        history = self._messages(sid, 100, None)
         context = []
         for message in history:
             text = "\n".join(part.get("text", "") for part in message["parts"] if part["type"] == "text")
@@ -13911,6 +14805,7 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
+        self.agy.close()
         self.codex.close()
         self.account_probes.close()
         self.backend_probes.close()
@@ -14864,10 +15759,31 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError):
             raise ApiError(400, "invalid_json", "Nội dung JSON không hợp lệ hoặc quá lớn.")
 
+    def authorized(self, bridge):
+        header = self.headers.get("Authorization", "")
+        supplied = None
+        if header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(header[6:], validate=True).decode("utf-8")
+                if decoded.startswith("rc:"):
+                    supplied = decoded[3:]
+            except (ValueError, UnicodeDecodeError):
+                supplied = None
+        expected = "Basic " + base64.b64encode(("rc:" + bridge.password).encode()).decode()
+        ok = hmac.compare_digest(header.encode(), expected.encode())
+        if supplied is not None and bridge.passwords.verify(supplied):
+            ok = True
+        if not ok:
+            # Per-minute counter only: neither passwords, hashes nor headers are logged.
+            minute = int(time.time() // 60)
+            count = bridge.auth_failures.get(minute, 0) + 1
+            bridge.auth_failures = {minute: count}
+            bridge.log.info("auth.failed count_this_minute=%d", count)
+        return ok
+
     def dispatch(self):
         bridge = self.server.bridge
-        expected = "Basic " + base64.b64encode(("rc:" + bridge.password).encode()).decode()
-        if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), expected.encode()):
+        if not self.authorized(bridge):
             self.respond(401, {"error": {"code": "unauthorized", "message": "Cần xác thực bridge."}},
                          {"WWW-Authenticate": 'Basic realm="rc-bridge"'})
             return
@@ -15227,6 +16143,7 @@ def main():
                         help="Archive inactive sessions after N minutes (default: 5; 0 disables).")
     parser.add_argument("--auto-archive-dry-run", action="store_true",
                         help="Count auto-archive candidates without changing archive flags.")
+    parser.add_argument("--register-password", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--check-listener", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stop-listener", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--mcp-stdio", action="store_true", help=argparse.SUPPRESS)
@@ -15243,6 +16160,8 @@ def main():
         if not args.auth_backend:
             parser.error("Thiếu backend xác thực.")
         sys.exit(auth_cli(args))
+    if args.register_password:
+        sys.exit(register_password_cli())
     if args.self_test:
         self_test()
         return

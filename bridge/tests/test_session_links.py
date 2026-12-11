@@ -494,9 +494,11 @@ class BridgeTreeTest(unittest.TestCase):
 
     def test_paged_parent_metadata_uses_batch_and_preserves_cross_backend_and_same_backend(self):
         self.bridge.auto_archive_minutes = 0
-        parent, _ = self.transcript()
-        child, _ = self.transcript()
-        cross, _ = self.transcript()
+        # 157: a headless child in the opener's workspace is a progress card, not a
+        # row, so this tree/metadata test uses interactive children.
+        parent, _ = self.transcript(automated=False)
+        child, _ = self.transcript(automated=False)
+        cross, _ = self.transcript(automated=False)
         root = self.bridge.relation_key("claude", parent)
         self.bridge.session_links.add(root, self.bridge.relation_key("claude", child))
         self.bridge.session_links.add("antigravity:agy:external", self.bridge.relation_key("claude", cross))

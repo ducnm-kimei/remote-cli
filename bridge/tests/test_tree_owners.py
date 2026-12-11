@@ -172,7 +172,10 @@ class TreeOwnersTest(unittest.TestCase):
         rows = self.page()
         self.assertEqual(rows[self.scoped(task_old)]["treeParentId"], newest)
         self.assertEqual(rows[self.scoped(task_new)]["treeParentId"], newest)
-        self.assertEqual(rows[self.scoped(phase)]["treeParentId"], self.scoped(task_old))
+        # 157: a headless phase in its task's workspace is a progress card of the
+        # task, no longer a list row; its opener edge is unchanged.
+        self.assertNotIn(self.scoped(phase), rows)
+        self.assertEqual(self.bridge.session(self.scoped(phase))["treeParentId"], self.scoped(task_old))
         self.assertEqual(self.bridge.session(self.scoped(task_old))["treeParentId"], newest)
         self.assertEqual(self.bridge.session(self.scoped(phase))["treeParentId"],
                          self.scoped(task_old))

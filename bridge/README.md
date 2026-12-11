@@ -205,6 +205,60 @@ child is republished as `session.updated` when the opener arrives; tasks are
 likewise republished only when their displayed leader node actually changes
 (a new leader/arrival or generation), never on plain content appends.
 
+### One row per session (task 154)
+
+A resume/compact chain is archived from its older generations, not just the
+newest one. The supersede tick reads the `lineage` ledger and the transcript
+index, so a chain that exists only in terminal sessions still collapses to one
+row; the old generation does not need a row in the `sessions` table. An older
+generation is archived with reason `superseded` once it has been idle for the
+usual 30-second window and has no live process (registry, runtime, rcc or
+lease). Its children do not hold it: the relation check walks the whole chain
+and those children display under the newest generation instead. A generation
+that receives new activity is restored by the existing rule and is not archived
+again while its activity is newer than the continuation's.
+
+A fresh session (no `fork`/`compact` record) can also replace an older sibling.
+The bridge records that as lineage only when all evidence is present: the same
+account and directory, the same known opener, the same display title, the new
+session started after the old session's last activity, and the old session has
+no live process. Missing evidence keeps the task-135 sibling rule, which may
+archive the old row but never re-parents its children.
+
+The supersede tick considers Claude terminal sessions from the transcript index
+as both old and replacement candidates. It uses metadata already cached by the
+scan/watcher plus `stat`, never reads transcripts, and shares the existing
+per-tick batch limit. Manual/force archives, recent views, `restoreHold`, pins,
+pending permissions/questions, queued input, in-flight turns and live processes
+all still block archiving. Every archive emits `session.updated`; logs contain
+counts only, never titles or paths.
+
+## Coding workers as progress cards (task 157)
+
+A headless Claude/Codex session opened by another session *in the same
+workspace* (known opener edge, `autoArchiveEligible`, not app/desktop-created,
+not pinned, not renamed) is a **worker**. When any condition is uncertain the
+session stays a normal row.
+
+- Workers are removed from `GET /sessions` and the tree; their children are
+  re-homed to the nearest visible ancestor (`treeParentId`). The first time a
+  worker is hidden the bridge emits `session.updated` with `worker: true` so an
+  app can drop a row it already holds. `GET /sessions/:id` still works.
+- `GET /sessions/:id/messages` of the opener also returns one item per worker
+  (and per native `agent-*` subagent) with `type: "workerTask"`, a stable
+  `id` (`worker:<relation key>`), `backend`, `status`
+  (`running|waiting|finished|failed|stopped`), `progress` (`{done,total}` or
+  `null`), `title`, `startedAt`, `updatedAt`, `sessionId` (null when the worker
+  has no openable session). Legacy fields (`role: "system"`, `createdAt`,
+  `parts: []`) keep older apps parsing. Cards sit in time order; on a paged
+  read they fill the page's time range.
+- `progress` counts completed steps of the newest Claude `TodoWrite` list or
+  Codex `update_plan` plan found in the last 512 KiB of the worker transcript or
+  rollout; no list (or an empty one) gives `null`. Only counts are kept; todo
+  text is never logged or sent.
+- Changes are pushed as `worker.updated` (same card id, replaced in place) on the
+  opener's session id for openers the bridge has recently listed or served.
+
 ## Cross-CLI parents (task 143)
 
 `derived-from` only describes Claude transcripts. For a direct child CLI process
@@ -328,6 +382,16 @@ helper: configured API keys report ready, account login is checked by
 leaves status unknown. ACP lists native sessions and loads history; its responses
 do not override the shared login status.
 
+Antigravity probes never run inside the session scan (`refresh_snapshot`): the login
+PTY, `conversations list` and ACP `session/list` run in one coalesced background
+thread (`AntigravityAdapter.refresh_async`) and the scan and HTTP handlers serve
+the cached values. The PTY probe gives up after 3 s of silence (2 s after the last
+byte), an inconclusive result is retried only after 10 minutes (a definite one
+after 30 s), the native list is cached for 30 s, and every probe child is ended as
+a whole process group and reaped. `sessions.refresh_snapshot` logs per-step timings
+(`procs_ms`, `index_ms`, `children_ms`, `signals_ms`, `attach_ms`, `archive_ms`)
+when a scan takes at least one second.
+
 ACP `session/request_permission` appears in bridge `/permissions` and SSE as
 `permission.requested`. Decisions select the original agy option ID by kind:
 `once` → `allow_once`, `always` → `allow_always`, `reject` → `reject_once`.
@@ -366,3 +430,7 @@ select an isolated installation/account/model for that smoke. A missing CLI or
 unknown/logged-out account skips the smoke without starting interactive login.
 The survey in `docs/multi-cli/DESIGN.md` records what was actually run and what
 remains unverified with an authenticated account.
+
+## Mật khẩu theo thiết bị
+
+Bridge chấp nhận tối đa 16 mật khẩu, lưu dưới dạng băm HMAC-SHA256 có muối trong `~/.local/state/remote-cli/passwords.json` (mode 0600, không lưu mật khẩu rõ). Mật khẩu truyền lúc khởi động cũng được thêm vào tập này. Thiết bị thêm mật khẩu mà không restart bằng `rc_bridge.py --register-password` (mật khẩu ở dòng đầu stdin). Bridge tự đọc lại tệp khi đổi và log bộ đếm xác thực thất bại theo phút (`auth.failed`).

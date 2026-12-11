@@ -1,0 +1,276 @@
+"""157: coding workers appear as progress cards in the parent's messages, not as sessions."""
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import queue
+import tempfile
+import time
+import unittest
+import uuid
+
+from test_bridge import rc
+
+
+def todo_row(todos, tool="TodoWrite"):
+    return {"type": "assistant", "timestamp": "2026-12-11T01:00:00Z", "message": {"content": [
+        {"type": "tool_use", "id": "t" + str(uuid.uuid4())[:6], "name": tool, "input": {"todos": todos}}]}}
+
+
+def todos(done, total):
+    return [{"content": "step " + str(index), "status": "completed" if index < done else "pending"}
+            for index in range(total)]
+
+
+class WorkerCardsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="worker-cards-")
+        self.work = Path(self.temp.name)
+        self.home = self.work / "home"
+        self.projects = self.home / ".claude" / "projects"
+        self.projects.mkdir(parents=True)
+        (self.home / ".local/share/opencode/storage/session/p").mkdir(parents=True)
+        self.bridge = rc.Bridge("pw", state=self.work / "state", binary=False, agy_binary=False,
+                                home=self.home, heartbeat_seconds=0.05)
+        self.channel = self.bridge.bus.subscribe()
+        self.directory = self.work / "proj"
+        self.directory.mkdir()
+        self.epoch = time.time() - 600
+
+    def tearDown(self):
+        self.bridge.bus.unsubscribe(self.channel)
+        self.bridge.close()
+        self.temp.cleanup()
+
+    def scoped(self, native):
+        return native if self.bridge.legacy_projects else self.bridge.default_account + ":" + native
+
+    def transcript(self, native, rows=(), entrypoint="cli"):
+        path = self.projects / "p-project" / (native + ".jsonl")
+        path.parent.mkdir(exist_ok=True)
+        lines = [json.dumps({"type": "user", "cwd": str(self.directory), "entrypoint": entrypoint,
+                             "timestamp": "2026-12-11T00:59:00Z", "message": {"content": "hi"}})]
+        lines += [json.dumps(row) for row in rows]
+        lines.append(json.dumps({"type": "result"}))
+        path.write_text("\n".join(lines) + "\n")
+        os.utime(path, (self.epoch, self.epoch))
+        return path
+
+    def parent(self):
+        native = str(uuid.uuid4())
+        self.transcript(native)
+        return self.scoped(native), native
+
+    def native_agent(self, parent_sid, parent_native, name, rows, finished=True):
+        folder = self.projects / "p-project" / parent_native / "subagents"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ("agent-" + name + ".jsonl")
+        lines = [json.dumps(row) for row in rows]
+        if finished:
+            lines.append(json.dumps({"type": "result"}))
+        path.write_text("\n".join(lines) + "\n")
+        os.utime(path, (self.epoch, self.epoch))
+        key = "claude:" + parent_sid + ":agent-" + name
+        self.bridge.session_links.merge_native_children([("claude:" + parent_sid, key, str(path))])
+        return key
+
+    def headless_child(self, parent_sid, rows=()):
+        native = str(uuid.uuid4())
+        self.transcript(native, rows, entrypoint="sdk-cli")
+        sid = self.scoped(native)
+        self.bridge.session_links.add("claude:" + parent_sid, "claude:" + sid)
+        self.bridge.remember_session_provenance(sid, True)
+        return sid
+
+    def sessions(self):
+        self.bridge.refresh_snapshot(force=True)
+        rows, _ = self.bridge.session_page("claude")
+        return {row["id"]: row for row in rows}
+
+    def cards(self, sid):
+        return [row for row in self.bridge.messages(sid, 100, None) if row.get("type") == "workerTask"]
+
+    def test_workers_leave_the_list_and_become_cards(self):
+        parent, native = self.parent()
+        agent = self.native_agent(parent, native, "aa11", [todo_row(todos(3, 8))])
+        child = self.headless_child(parent, [todo_row(todos(1, 2))])
+        rows = self.sessions()
+        self.assertIn(parent, rows)
+        self.assertNotIn(child, rows)
+        cards = self.cards(parent)
+        self.assertEqual(len(cards), 2)
+        self.assertEqual({card["backend"] for card in cards}, {"claude"})
+        by_progress = {(card["progress"]["done"], card["progress"]["total"]) for card in cards}
+        self.assertEqual(by_progress, {(3, 8), (1, 2)})
+        for card in cards:
+            self.assertIn(card["status"], ("running", "waiting", "finished", "failed", "stopped"))
+            for key in ("id", "title", "startedAt", "updatedAt"):
+                self.assertIn(key, card)
+        self.assertIn(agent.split(":", 1)[1], "".join(card["id"] for card in cards))
+
+    def test_no_todo_list_means_no_progress(self):
+        parent, native = self.parent()
+        self.native_agent(parent, native, "bb22", [{"type": "user", "message": {"content": "work"}}])
+        (card,) = self.cards(parent)
+        self.assertIsNone(card["progress"])
+
+    def test_latest_todo_list_replaces_older_one(self):
+        parent, native = self.parent()
+        self.native_agent(parent, native, "cc33",
+                          [todo_row(todos(1, 5)), todo_row(todos(4, 4))])
+        (card,) = self.cards(parent)
+        self.assertEqual(card["progress"], {"done": 4, "total": 4})
+        self.assertEqual(card["status"], "finished")
+
+    def test_empty_todo_list_has_no_progress(self):
+        parent, native = self.parent()
+        self.native_agent(parent, native, "dd44", [todo_row(todos(1, 3)), todo_row([])])
+        (card,) = self.cards(parent)
+        self.assertIsNone(card["progress"])
+
+    def test_card_updates_in_place_without_new_entry(self):
+        parent, native = self.parent()
+        path = self.projects / "p-project" / native / "subagents" / "agent-ee55.jsonl"
+        self.native_agent(parent, native, "ee55", [todo_row(todos(1, 4))], finished=False)
+        (first,) = self.cards(parent)
+        self.assertEqual(first["status"], "running")
+        with path.open("a") as stream:
+            stream.write(json.dumps(todo_row(todos(3, 4))) + "\n")
+        (second,) = self.cards(parent)
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(second["progress"], {"done": 3, "total": 4})
+
+    def test_card_is_inserted_by_time_among_messages(self):
+        parent, native = self.parent()
+        self.native_agent(parent, native, "ff66", [todo_row(todos(1, 2))])
+        rows = self.bridge.messages(parent, 100, None)
+        times = [row["createdAt"] for row in rows]
+        self.assertEqual(times, sorted(times))
+        self.assertTrue(any(row.get("type") == "workerTask" for row in rows))
+
+    def test_user_created_pinned_or_interactive_children_stay_sessions(self):
+        parent, _ = self.parent()
+        pinned = self.headless_child(parent)
+        self.bridge.session_links.protect("claude:" + pinned, True, None)
+        interactive = self.headless_child(parent)
+        self.bridge.remember_session_provenance(interactive, False)
+        app_native = str(uuid.uuid4())
+        self.transcript(app_native, entrypoint="sdk-cli")
+        app_child = self.scoped(app_native)
+        self.bridge.session_links.add("claude:" + parent, "claude:" + app_child)
+        self.bridge.remember_session_provenance(app_child, True)
+        with self.bridge.lock:
+            self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (app_child, json.dumps({
+                "id": app_child, "backend": "claude", "origin": "app", "title": "mine",
+                "directory": str(self.directory), "createdAt": rc.now(), "updatedAt": rc.now(),
+                "account": self.bridge.default_account, "nativeId": app_native,
+                "status": "idle", "state": "idle"})))
+            self.bridge.db.commit()
+        rows = self.sessions()
+        for sid in (pinned, interactive, app_child):
+            self.assertIn(sid, rows)
+        self.assertEqual(self.cards(parent), [])
+
+    def test_unknown_relationship_keeps_session_visible(self):
+        native = str(uuid.uuid4())
+        self.transcript(native, entrypoint="sdk-cli")
+        sid = self.scoped(native)
+        self.bridge.remember_session_provenance(sid, True)
+        self.assertIn(sid, self.sessions())
+
+    def test_grandchild_of_hidden_worker_attaches_to_visible_ancestor(self):
+        parent, _ = self.parent()
+        worker = self.headless_child(parent)
+        grand_native = str(uuid.uuid4())
+        self.transcript(grand_native, entrypoint="cli")
+        grand = self.scoped(grand_native)
+        self.bridge.session_links.add("claude:" + worker, "claude:" + grand)
+        rows = self.sessions()
+        self.assertNotIn(worker, rows)
+        self.assertEqual(rows[grand]["treeParentId"], parent)
+
+    def test_hidden_worker_emits_session_update_and_card_event(self):
+        parent, native = self.parent()
+        child = self.headless_child(parent, [todo_row(todos(1, 2))])
+        self.sessions()
+        events = []
+        deadline = time.monotonic() + 3
+        self.bridge.publish_workers()
+        while time.monotonic() < deadline:
+            try:
+                events.append(self.channel.get(timeout=0.1))
+            except queue.Empty:
+                if any(item and item["type"] == "worker.updated" for item in events):
+                    break
+        kinds = {(item["type"], item["sessionId"]) for item in events if item}
+        self.assertIn(("worker.updated", parent), kinds)
+        update = next(item for item in events if item and item["type"] == "session.updated"
+                      and item["sessionId"] == child)
+        self.assertIs(update["data"]["worker"], True)
+
+    def test_log_never_contains_todo_text(self):
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        logging.getLogger().addHandler(handler)
+        logging.getLogger().setLevel(logging.DEBUG)
+        self.addCleanup(logging.getLogger().removeHandler, handler)
+        parent, native = self.parent()
+        self.native_agent(parent, native, "gg77", [todo_row([
+            {"content": "SECRET-TODO-TEXT", "status": "completed"}])])
+        self.cards(parent)
+        self.sessions()
+        self.assertNotIn("SECRET-TODO-TEXT", stream.getvalue())
+        for card in self.cards(parent):
+            self.assertNotIn("SECRET-TODO-TEXT", json.dumps(card))
+            self.assertNotIn(str(self.work), json.dumps(card))
+
+
+class CodexWorkerCardsTest(unittest.TestCase):
+    """A Codex worker (exec thread) reports its plan through update_plan in the rollout."""
+    request = None
+
+    def setUp(self):
+        import test_codex_sessions as codex_tests
+        self.codex_tests = codex_tests
+        self.fixture = codex_tests.CodexSessionsTest()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.tearDown)
+
+    def rollout(self, sid, plan):
+        native = sid[4:]
+        home = self.fixture.bridge.codex.codex_home or self.fixture.bridge.home / ".codex"
+        folder = Path(home) / "sessions" / "2026" / "12" / "11"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ("rollout-2026-12-11T00-00-00-" + native + ".jsonl")
+        rows = [{"type": "session_meta", "payload": {"id": native}},
+                {"type": "response_item", "payload": {"type": "function_call", "name": "update_plan",
+                 "arguments": json.dumps({"plan": plan}), "call_id": "c1"}}]
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+
+    def test_codex_worker_is_card_with_plan_progress(self):
+        fixture = self.fixture
+        parent = fixture.native_thread(source="cli")
+        worker = fixture.native_thread(source="exec")
+        fixture.bridge.session_links.add("codex:" + parent[4:], "codex:" + worker[4:])
+        code, rows = fixture.request("GET", "/sessions?backend=codex")
+        self.assertEqual(code, 200)
+        self.rollout(worker, [{"step": "a", "status": "completed"}, {"step": "b", "status": "in_progress"},
+                              {"step": "c", "status": "pending"}])
+        ids = {row["id"] for row in rows}
+        self.assertIn(parent, ids)
+        self.assertNotIn(worker, ids)
+        code, messages = fixture.request("GET", "/sessions/" + parent + "/messages")
+        self.assertEqual(code, 200)
+        (card,) = [row for row in messages if row.get("type") == "workerTask"]
+        self.assertEqual(card["backend"], "codex")
+        self.assertEqual(card["progress"], {"done": 1, "total": 3})
+        self.assertEqual(card["sessionId"], worker)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+if __name__ == "__main__":
+    unittest.main()

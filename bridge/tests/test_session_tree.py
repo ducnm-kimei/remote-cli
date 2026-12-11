@@ -33,11 +33,14 @@ class SessionTreeTest(archive_tests.AutoArchiveTest):
         leader, subprocess_parent, child, other = (str(uuid.uuid4()) for _ in range(4))
         self.transcript_with(leader)
         self.transcript_with(subprocess_parent)
+        # 157: headless children of the same workspace are cards, so the tree
+        # derivation is checked with interactive children.
         self.transcript_with(child, [
-            {"via": "launch", "id": leader, "type": "claude_code_session", "started": child}])
+            {"via": "launch", "id": leader, "type": "claude_code_session", "started": child}],
+            automated=False)
         self.transcript_with(other, [
             {"via": "subprocess", "id": subprocess_parent, "type": "claude_code_session",
-             "started": other}])
+             "started": other}], automated=False)
         self.scan()
         rows = self.rows()
         scoped = lambda native: self.bridge.default_account + ":" + native
@@ -53,12 +56,14 @@ class SessionTreeTest(archive_tests.AutoArchiveTest):
         leader, previous, newest, child = (str(uuid.uuid4()) for _ in range(4))
         self.transcript_with(leader)
         self.transcript_with(previous, [
-            {"via": "launch", "id": leader, "type": "claude_code_session", "started": previous}])
+            {"via": "launch", "id": leader, "type": "claude_code_session", "started": previous}],
+            automated=False)
         self.transcript_with(newest, [
             {"via": "launch", "id": leader, "type": "claude_code_session", "started": newest},
-            {"via": "fork", "id": previous, "type": "claude_code_session"}])
+            {"via": "fork", "id": previous, "type": "claude_code_session"}], automated=False)
         self.transcript_with(child, [
-            {"via": "subprocess", "id": previous, "type": "claude_code_session", "started": child}])
+            {"via": "subprocess", "id": previous, "type": "claude_code_session", "started": child}],
+            automated=False)
         self.scan()
         rows = self.rows()
         scoped = self.bridge.default_account + ":"
