@@ -994,6 +994,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           : MessageView(
               message: message,
               busy: state.active,
+              streaming:
+                  state.active && identical(item, transcript.items.lastOrNull),
               showTime: timestamps.shows(message.info.id),
               now: widget.now,
               timeZoneOffset: widget.timeZoneOffset,

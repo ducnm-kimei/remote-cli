@@ -39,6 +39,8 @@ class ChatState {
     Map<String, PartAddress> requestAnchors = const {},
     Map<ProgressEntry, PartAddress> progressAnchors = const {},
     AgentTimeline? agentTimeline,
+    // False only when copyWith reuses the already-frozen list, preserving its
+    // identity for memoized projections.
     bool freezeMessages = true,
   }) : messages = freezeMessages ? List.unmodifiable(messages) : messages,
        requests = List.unmodifiable(requests),

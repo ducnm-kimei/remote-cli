@@ -20,6 +20,7 @@ class MessageView extends StatelessWidget {
     this.onEdit,
     this.onDiscard,
     this.showTime = true,
+    this.streaming = false,
     this.now,
     this.timeZoneOffset,
   });
@@ -29,6 +30,7 @@ class MessageView extends StatelessWidget {
   final VoidCallback? onEdit;
   final VoidCallback? onDiscard;
   final bool showTime;
+  final bool streaming;
   final DateTime? now;
   final Duration? timeZoneOffset;
 
@@ -41,9 +43,9 @@ class MessageView extends StatelessWidget {
       timeZoneOffset: timeZoneOffset,
     );
     final timestamp = showTime ? label : null;
-    // A streaming row keeps the clock slot from the start, so the label
-    // appearing later cannot shift the scroll position.
-    final reserveClock = busy && label != null;
+    // Only the live row reserves a clock slot, so the label appearing later
+    // cannot shift the scroll position and finished rows add no blank space.
+    final reserveClock = streaming && label != null;
     if (!user) {
       final timeline = AgentTimeline.build([message]);
       return Column(

@@ -368,6 +368,68 @@ void main() {
     },
   );
 
+  testWidgets('finished rows add no clock slot so the transcript stays put', (
+    tester,
+  ) async {
+    var active = true;
+    late StateSetter rebuild;
+    final base = DateTime.utc(2026, 12, 11, 2, 5);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              rebuild = setState;
+              return Column(
+                children: [
+                  for (final entry in [
+                    message('o1', createdAt: base, text: 'một'),
+                    message(
+                      'o2',
+                      createdAt: base.add(const Duration(seconds: 10)),
+                      text: 'hai',
+                    ),
+                    message(
+                      'o3',
+                      createdAt: base.add(const Duration(seconds: 20)),
+                      text: 'ba',
+                    ),
+                  ])
+                    MessageView(
+                      message: entry,
+                      busy: active,
+                      streaming: false,
+                      showTime: entry.info.id == 'o3',
+                      now: _now,
+                      timeZoneOffset: _offset,
+                    ),
+                  MessageView(
+                    message: message(
+                      'stream',
+                      role: 'assistant',
+                      createdAt: base.add(const Duration(minutes: 1)),
+                      text: 'Đang stream',
+                    ),
+                    busy: active,
+                    streaming: active,
+                    now: _now,
+                    timeZoneOffset: _offset,
+                  ),
+                  const SizedBox(key: ValueKey('below-rows'), height: 40),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    final before = tester.getTopLeft(find.text('hai'));
+    rebuild(() => active = false);
+    await tester.pump();
+    expect(tester.getTopLeft(find.text('hai')), before);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a streaming row reserves its clock slot, keeping layout still', (
     tester,
   ) async {
@@ -388,6 +450,7 @@ void main() {
                       text: 'Đang stream',
                     ),
                     busy: true,
+                    streaming: true,
                     showTime: showTime,
                     now: _now,
                     timeZoneOffset: _offset,
