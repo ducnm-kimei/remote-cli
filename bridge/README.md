@@ -259,6 +259,33 @@ session stays a normal row.
 - Changes are pushed as `worker.updated` (same card id, replaced in place) on the
   opener's session id for openers the bridge has recently listed or served.
 
+### Workflow `claude -p` processes without a parent edge (task 160)
+
+A phase opened by a workflow script has no ledger `edges` and often no
+transcript (`--no-session-persistence`), so the 157 rule cannot see its parent.
+The bridge adds a second, still fail-open, proof from the process scan:
+
+- the scanned process is headless (`-p`/`--print`, so `liveKind` is `headless`),
+  has no transcript of its own, is not pinned, not app/desktop-created and not
+  renamed;
+- its cwd is a task directory (`attach_policy.is_task`);
+- exactly one live **interactive** task session in that same real directory is
+  alive to be the parent.
+
+Only then is the row hidden from `GET /sessions`/the tree, `session.updated`
+with `worker: true` is emitted, and a `workerTask` card is added to the task
+session's messages and events. Zero or more than one interactive candidate keeps
+the process visible. An interactive `claude` (with a tty) and app-created or
+pinned sessions are never treated as workers. The card has no transcript, so
+`progress` is always `null`, `sessionId` is `null`, and no directory/prompt is
+included; logs carry only pid, backend and the folder's basename.
+
+While the process is alive the card is `running`. When the tracked pid
+disappears the card is finalized in place as `finished` (or `stopped` when an
+exit/error status is already known) and the same card id is kept. Evidence that
+disappears while the process still runs removes the card so the session becomes
+visible again. A finished card ages out of the bounded in-memory cache.
+
 ## Cross-CLI parents (task 143)
 
 `derived-from` only describes Claude transcripts. For a direct child CLI process
