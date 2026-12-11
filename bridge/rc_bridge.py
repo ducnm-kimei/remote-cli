@@ -2815,6 +2815,101 @@ def agy_login_status(binary, environment):
                 process.wait()
 
 
+MAX_DEVICE_PASSWORDS = 16
+MAX_PASSWORD_LENGTH = 4096
+
+
+class PasswordStore:
+    """Salted HMAC hashes of accepted bridge passwords; never the passwords themselves."""
+
+    def __init__(self, state):
+        self.path = Path(state) / "passwords.json"
+        self.lock_path = Path(state) / "passwords.lock"
+        self._stamp = None
+        self._salt = b""
+        self._hashes = []
+        self._guard = threading.Lock()
+
+    @staticmethod
+    def _digest(salt, password):
+        return hmac.new(salt, password.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
+
+    def _read(self):
+        try:
+            data = json.loads(self.path.read_text())
+            salt = bytes.fromhex(data["salt"])
+            hashes = [str(item["hash"]) for item in data["entries"]
+                      if isinstance(item.get("hash"), str)]
+            return salt, hashes[-MAX_DEVICE_PASSWORDS:]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return b"", []
+
+    def register(self, password):
+        """Add a password (most recent last), evicting the oldest beyond the limit."""
+        if not password or len(password) > MAX_PASSWORD_LENGTH:
+            raise ValueError("invalid password length")
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            salt, hashes = self._read()
+            if not salt:
+                salt, hashes = os.urandom(16), []
+            digest = self._digest(salt, password)
+            hashes = [item for item in hashes if item != digest] + [digest]
+            hashes = hashes[-MAX_DEVICE_PASSWORDS:]
+            payload = json.dumps({"salt": salt.hex(), "entries": [{"hash": item} for item in hashes]})
+            temporary = self.path.with_name("passwords.json.%d.tmp" % os.getpid())
+            tfd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(tfd, "w") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(str(temporary), str(self.path))
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+        finally:
+            os.close(fd)
+
+    def _refresh(self):
+        try:
+            info = self.path.stat()
+            stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        except OSError:
+            stamp = None
+        with self._guard:
+            if stamp != self._stamp:
+                self._salt, self._hashes = self._read() if stamp else (b"", [])
+                self._stamp = stamp
+            return self._salt, list(self._hashes)
+
+    def verify(self, password):
+        salt, hashes = self._refresh()
+        if not salt or not password or len(password) > MAX_PASSWORD_LENGTH:
+            return False
+        digest = self._digest(salt, password)
+        matched = False
+        for item in hashes:  # no early exit: timing does not reveal which entry matched
+            matched |= hmac.compare_digest(digest, item)
+        return matched
+
+
+def register_password_cli():
+    """SSH-only helper: the password arrives on the first stdin line and is never echoed."""
+    password = sys.stdin.readline(MAX_PASSWORD_LENGTH + 2).rstrip("\r\n")
+    if not password or len(password) > MAX_PASSWORD_LENGTH:
+        return 2
+    try:
+        os.umask(0o077)
+        PasswordStore(Path.home() / ".local/state/remote-cli").register(password)
+    except (OSError, ValueError):
+        return 1
+    print('{"ok":true}')
+    return 0
+
+
 def auth_cli(args):
     """SSH-only helper: status is a boolean; secrets travel exclusively via stdin."""
     try:
@@ -8242,6 +8337,12 @@ class Bridge:
         self.summary_timeout = 120
         self.state = Path(state or Path.home() / ".local/state/remote-cli")
         self.log = make_logger(self.state)
+        self.passwords = PasswordStore(self.state)
+        self.auth_failures = {}
+        try:
+            self.passwords.register(password)
+        except (OSError, ValueError):
+            self.log.info("bridge.password_store_failed")
         self.lock = threading.RLock()
         self.closed = threading.Event()
         self.account_probes = DiscoveryProbes(self.closed, 4)
@@ -14864,10 +14965,31 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError):
             raise ApiError(400, "invalid_json", "Nội dung JSON không hợp lệ hoặc quá lớn.")
 
+    def authorized(self, bridge):
+        header = self.headers.get("Authorization", "")
+        supplied = None
+        if header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(header[6:], validate=True).decode("utf-8")
+                if decoded.startswith("rc:"):
+                    supplied = decoded[3:]
+            except (ValueError, UnicodeDecodeError):
+                supplied = None
+        expected = "Basic " + base64.b64encode(("rc:" + bridge.password).encode()).decode()
+        ok = hmac.compare_digest(header.encode(), expected.encode())
+        if supplied is not None and bridge.passwords.verify(supplied):
+            ok = True
+        if not ok:
+            # Per-minute counter only: neither passwords, hashes nor headers are logged.
+            minute = int(time.time() // 60)
+            count = bridge.auth_failures.get(minute, 0) + 1
+            bridge.auth_failures = {minute: count}
+            bridge.log.info("auth.failed count_this_minute=%d", count)
+        return ok
+
     def dispatch(self):
         bridge = self.server.bridge
-        expected = "Basic " + base64.b64encode(("rc:" + bridge.password).encode()).decode()
-        if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), expected.encode()):
+        if not self.authorized(bridge):
             self.respond(401, {"error": {"code": "unauthorized", "message": "Cần xác thực bridge."}},
                          {"WWW-Authenticate": 'Basic realm="rc-bridge"'})
             return
@@ -15227,6 +15349,7 @@ def main():
                         help="Archive inactive sessions after N minutes (default: 5; 0 disables).")
     parser.add_argument("--auto-archive-dry-run", action="store_true",
                         help="Count auto-archive candidates without changing archive flags.")
+    parser.add_argument("--register-password", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--check-listener", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stop-listener", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--mcp-stdio", action="store_true", help=argparse.SUPPRESS)
@@ -15243,6 +15366,8 @@ def main():
         if not args.auth_backend:
             parser.error("Thiếu backend xác thực.")
         sys.exit(auth_cli(args))
+    if args.register_password:
+        sys.exit(register_password_cli())
     if args.self_test:
         self_test()
         return

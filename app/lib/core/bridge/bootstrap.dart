@@ -49,6 +49,7 @@ class RcBridgeBootstrap {
     this.loadRccScript,
     this.startTimeout = const Duration(seconds: 20),
     this.pollInterval = const Duration(milliseconds: 300),
+    this.registerRetryDelay = const Duration(milliseconds: 300),
     this.cancellation,
   }) : loadScript = loadScript ?? (() => rootBundle.loadString(rcBridgeAsset));
 
@@ -59,6 +60,7 @@ class RcBridgeBootstrap {
   final Future<String> Function()? loadRccScript;
   final Duration startTimeout;
   final Duration pollInterval;
+  final Duration registerRetryDelay;
   final ConnectionCancellation? cancellation;
   String? _password;
   String? _session;
@@ -87,6 +89,11 @@ if [ "$(uname -s)" = Darwin ]; then
   fi
 fi
 ''');
+  // The bridge keeps salted hashes of every device password; registering never
+  // restarts it. The password travels over stdin only.
+  static String get registerPasswordCommand => _login(
+    'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --register-password',
+  );
   static String get platformCommand => _login('uname -s');
   static String get healthCommand => _login(
     "curl -sS --connect-timeout 2 --max-time 3 --config - -w '\\n%{http_code}' 'http://127.0.0.1:4097/info?auth=false'",
@@ -364,7 +371,26 @@ print('unchanged' if same else 'changed', digest)
       );
     }
     _password = await _bind(_ensurePassword());
-    final initial = await _health();
+    var health = await _health();
+    if (health.$1 == null &&
+        health.$2 != 401 &&
+        !forceRestart &&
+        await _hasVerifiedListener()) {
+      // A listener that answers slowly is not a dead bridge: wait, never restart.
+      health = await _waitForListener();
+    }
+    if (health.$2 == 401 && !forceRestart) {
+      health = await _registerAndRetry();
+      if (health.$1 == null) {
+        throw const RcBridgeException(
+          'unauthorized',
+          'rc-bridge từ chối mật khẩu của thiết bị này dù đã đăng ký. '
+              'Bridge không được khởi động lại để tránh cắt các lượt đang chạy; '
+              'hãy thử lại hoặc chọn khởi động lại bridge thủ công.',
+        );
+      }
+    }
+    final initial = health;
     if (initial.$1 != null &&
         compareSemver(initial.$1!.version, '1.3.0') >= 0 &&
         !forceRestart &&
@@ -378,10 +404,9 @@ print('unchanged' if same else 'changed', digest)
           (await _exec(platformCommand)).stdout.trim() == 'Darwin';
       if (!needsAqua) return initial.$1!;
     }
-    if (initial.$1 != null ||
-        initial.$2 == 401 ||
-        forceRestart ||
-        await _hasVerifiedListener()) {
+    // Restart only for a code update or an explicit request; without a
+    // listener there is nothing to stop. The bridge keeps registered hashes.
+    if (initial.$1 != null || forceRestart) {
       await restartSafely();
     }
     final started = await _stdin(startCommand, '$_password\n');
@@ -406,6 +431,46 @@ print('unchanged' if same else 'changed', digest)
           'ngay sau khi khởi động; xem log tại '
           '~/.local/state/remote-cli/bridge.log trên server để biết nguyên nhân.',
     );
+  }
+
+  Future<(BridgeInfo?, int?)> _waitForListener() async {
+    final deadline = DateTime.now().add(startTimeout);
+    while (true) {
+      cancellation?.check();
+      if (DateTime.now().isAfter(deadline)) {
+        throw const RcBridgeException(
+          'health_timeout',
+          'rc-bridge đang chạy nhưng không phản hồi /info trên cổng 4097. '
+              'Bridge không bị khởi động lại; hãy thử kết nối lại sau.',
+        );
+      }
+      await _bind(Future<void>.delayed(pollInterval));
+      final health = await _health();
+      if (health.$1 != null || health.$2 == 401) return health;
+    }
+  }
+
+  Future<(BridgeInfo?, int?)> _registerAndRetry() async {
+    ExecResult registered;
+    try {
+      registered = await _stdin(registerPasswordCommand, '$_password\n');
+    } on ConnectionCancelled {
+      rethrow;
+    } catch (_) {
+      registered = ExecResult(exitCode: 255, stdout: '', stderr: '');
+    }
+    if (registered.exitCode != 0) {
+      throw const RcBridgeException(
+        'register_failed',
+        'Không đăng ký được mật khẩu thiết bị với rc-bridge trên server.',
+      );
+    }
+    var health = await _health();
+    for (var i = 0; i < 3 && health.$1 == null && health.$2 == 401; i++) {
+      await _bind(Future<void>.delayed(registerRetryDelay));
+      health = await _health();
+    }
+    return health;
   }
 
   Future<bool> _hasVerifiedListener() async =>
