@@ -1379,6 +1379,11 @@ class SessionLinks:
         with self.lock, self.connect() as db:
             return self._newest_in(db, first) == self._newest_in(db, second)
 
+    def newest(self, key):
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            return self._newest_in(db, key)
+
     def tree_parent(self, key):
         key = session_ref(key)
         with self.lock, self.connect() as db:
@@ -1464,6 +1469,28 @@ class SessionLinks:
                 leases.extend(db.execute("SELECT pid,started FROM leases WHERE id=?", (member,)))
         if any(row[0] or (row[1] or 0) > self.clock() for row in rows):
             return True
+        for pid, started in leases:
+            actual = process_started(pid)
+            if actual is not None and int(actual) == int(started):
+                return True
+            if actual is None:
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    pass
+                except (OSError, OverflowError):
+                    return True
+        return False
+
+    def member_held(self, key):
+        """Protections/leases for exactly one generation, not its lineage siblings."""
+        key = session_ref(key)
+        with self.lock, self.connect() as db:
+            row = db.execute("SELECT pinned,until FROM protections WHERE id=?", (key,)).fetchone()
+            if row and (row[0] or (row[1] or 0) > self.clock()):
+                return True
+            leases = list(db.execute("SELECT pid,started FROM leases WHERE id=?", (key,)))
         for pid, started in leases:
             actual = process_started(pid)
             if actual is not None and int(actual) == int(started):
@@ -10640,8 +10667,129 @@ class Bridge:
         except Exception:
             return True
 
+    def _supersede_indexed_sessions(self):
+        """Claude transcripts already read into memory during the last scan."""
+        result = {}
+        for aid, files in self.file_accounts.items():
+            if self.accounts.get(aid, {}).get("hidden"):
+                continue
+            for _, name, info in files.index or []:
+                path = Path(name)
+                cached = files.cache.get(str(path))
+                if cached is None:
+                    # Persisted metadata from an earlier scan/list is existing
+                    # data: a single primary-key lookup, never a transcript read.
+                    try:
+                        row = self.db.execute(
+                            "SELECT value FROM claude_metadata WHERE path=? AND mtime=? AND size=?",
+                            (name, info.st_mtime_ns, info.st_size)).fetchone()
+                    except sqlite3.Error:
+                        row = None
+                    if row:
+                        try:
+                            stored_value = json.loads(row[0])
+                        except (TypeError, ValueError):
+                            stored_value = None
+                        if (isinstance(stored_value, dict) and
+                                stored_value.get("metadataVersion") == ClaudeFiles.METADATA_VERSION):
+                            cached = ((info.st_mtime_ns, info.st_size), stored_value)
+                            files.cache[str(path)] = cached
+                if cached is None or cached[0] != (info.st_mtime_ns, info.st_size):
+                    continue
+                # Only metadata already in memory; never read a transcript here.
+                value = self.scoped_session(cached[1], aid)
+                value["updatedAt"] = latest_timestamp(value.get("updatedAt"), timestamp(info.st_mtime))
+                result[value["id"]] = value
+        return result
+
+    def _supersede_value(self, sid):
+        """Minimal metadata for a lineage generation that is not in the list."""
+        account = sid.rsplit(":", 1)[0] if ":" in sid else self.default_account
+        if account not in self.accounts:
+            account = self.default_account
+        native = sid.rsplit(":", 1)[-1]
+        value = {"id": sid, "backend": "claude", "account": account, "nativeId": native}
+        files = self.file_accounts.get(account)
+        if files is None:
+            return value
+        path = files.paths.get(native)
+        if path is None:
+            path = next((Path(entry[1]) for entry in files.index or []
+                         if Path(entry[1]).stem == native), None)
+        if path is None:
+            return value
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return value
+        if not stat.S_ISREG(info.st_mode):
+            return value
+        value["updatedAt"] = timestamp(info.st_mtime)
+        cached = files.cache.get(str(path))
+        if cached and cached[0] == (info.st_mtime_ns, info.st_size):
+            value.update(cached[1], id=sid, account=account, nativeId=native)
+        return value
+
+    def _supersede_held(self, sid, value, flag, activity, wall, hold, queued, live, rcc, held):
+        """Every archive protection for one generation (tasks 132/135/154)."""
+        if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
+            return True
+        account = value.get("account", self.default_account)
+        if self.accounts.get(account, {}).get("hidden"):
+            return True
+        if not activity or wall - activity <= SUPERSEDE_IDLE_SECONDS:
+            return True
+        if (flag.get("viewedAt") or 0) > wall - SUPERSEDE_VIEW_SECONDS:
+            return True
+        if (flag.get("restoreHold") or 0) > wall - hold:
+            return True
+        if sid in queued or live:
+            return True
+        if self.relation_key("claude", sid) in held:
+            return True
+        if self._rcc_live(value, rcc):
+            return True
+        return self._supersede_local_busy(sid, value)
+
+    def _supersede_successor(self, sid, value, activity, group, values, tree_parent, used):
+        """A fresh sibling that provably replaces this session (task 154)."""
+        directory = value.get("directory")
+        title = value.get("title")
+        account = value.get("account", self.default_account)
+        if not isinstance(directory, str) or not directory:
+            return None
+        if not isinstance(title, str) or not title:
+            return None
+        key = self.relation_key("claude", sid)
+        opener = tree_parent(key)
+        if not opener:
+            return None
+        best = None
+        for _, other in group or ():
+            if other == sid:
+                continue
+            other_value = values.get(other)
+            if other_value is None or other_value.get("account", self.default_account) != account:
+                continue
+            other_directory = other_value.get("directory")
+            if (not isinstance(other_directory, str) or
+                    os.path.normpath(other_directory) != os.path.normpath(directory)):
+                continue
+            other_title = other_value.get("title")
+            if not isinstance(other_title, str) or other_title != title:
+                continue
+            other_key = self.relation_key("claude", other)
+            if other_key in used or tree_parent(other_key) != opener:
+                continue
+            started = timestamp_seconds(other_value.get("createdAt"))
+            if not started or started <= activity:
+                continue
+            if best is None or started < best[0]:
+                best = (started, other)
+        return best[1] if best else None
+
     def supersede_sessions(self):
-        """Archive Claude sessions whose process ended and a newer sibling replaced them."""
+        """Archive Claude sessions whose process ended and a newer session replaced them."""
         if not self.auto_archive_minutes:
             return 0
         if not self.signals_at or time.monotonic() - self.signals_at > 15:
@@ -10665,45 +10813,140 @@ class Bridge:
                          "archive_activity,archive_reason,force_closed_at FROM session_flags")}
             queued = {row[0] for row in self.db.execute(
                 "SELECT DISTINCT session FROM terminal_queue WHERE state IN ('queued','sending')")}
-            live = {sid: self.registry_live_process(value) for sid, value in stored.items()}
-            accounts = dict(self.accounts)
-        if not stored:
+            # Terminal-only Claude sessions live in the transcript index; use the
+            # metadata that scan/watch already read into memory, never a new read.
+            values = self._supersede_indexed_sessions()
+            values.update(stored)
+            live = {sid: self.registry_live_process(value) for sid, value in values.items()}
+        if not values:
             return 0
         rcc = self.live_rcc_sessions()
         wall = time.time()
         groups = {}
-        for sid, value in stored.items():
+        for sid, value in values.items():
             directory = value.get("directory")
             if not isinstance(directory, str) or not os.path.isabs(directory):
                 continue
             key = (value.get("account", self.default_account), os.path.normpath(directory))
             groups.setdefault(key, []).append((timestamp_seconds(value.get("createdAt")), sid))
         hold = self.auto_archive_minutes * 60
-        changed = archived = examined = 0
-        for sid, value in stored.items():
-            if self.closed.is_set() or examined >= SUPERSEDE_BATCH:
-                break
+        # One snapshot per tick: flags/activity in memory filter most sessions,
+        # and the shared relation ledger is read once instead of per session.
+        try:
+            with self.session_links.lock, self.session_links.connect() as db:
+                pairs = list(db.execute("SELECT id, previous FROM lineage"))
+                edge_map = dict(db.execute("SELECT opened, opener FROM edges"))
+                protection_rows = list(db.execute("SELECT id, pinned, until FROM protections"))
+                lease_rows = list(db.execute("SELECT id, pid, started FROM leases"))
+        except (OSError, sqlite3.Error):
+            pairs, edge_map, protection_rows, lease_rows = [], {}, [], []
+        previous_of = {newer: previous for newer, previous in pairs}
+        next_of = {}
+        for newer, previous in pairs:
+            next_of[previous] = newer
+
+        def newest_key(key):
+            seen = set()
+            while key in next_of and key not in seen:
+                seen.add(key)
+                key = next_of[key]
+            return key
+
+        def tree_parent(key):
+            members, seen, current = [], set(), newest_key(key)
+            while current and current not in seen:
+                members.append(current)
+                seen.add(current)
+                current = previous_of.get(current)
+            opener = next((edge_map[member] for member in members if member in edge_map), None)
+            if not opener:
+                return None
+            parent = newest_key(opener)
+            return None if parent in members else parent
+
+        moment = self.session_links.clock()
+        held = set()
+        for key, pinned, until in protection_rows:
+            if pinned or (until or 0) > moment:
+                held.add(key)
+        for key, pid, started in lease_rows:
+            actual = process_started(pid)
+            if actual is not None and int(actual) == int(started):
+                held.add(key)
+            elif actual is None:
+                try:
+                    os.kill(pid, 0)
+                    held.add(key)
+                except ProcessLookupError:
+                    pass
+                except (OSError, OverflowError):
+                    held.add(key)
+
+        budget = [SUPERSEDE_BATCH]
+
+        def take():
+            if self.closed.is_set() or budget[0] <= 0:
+                return False
+            budget[0] -= 1
+            return True
+
+        changed = archived = 0
+
+        # A fresh (not resumed) session can replace an older sibling when every
+        # identity signal matches. Record lineage so its children move to the
+        # newest generation and no longer hold the old row.
+        used = set(previous_of)
+        if not self.auto_archive_dry_run:
+            for sid, value in values.items():
+                flag = flags.get(sid, {})
+                activity = self.activity_time(value, flag)
+                if self._supersede_held(sid, value, flag, activity, wall, hold, queued,
+                                        live.get(sid, False), rcc, held):
+                    continue
+                directory = value.get("directory")
+                group = (groups.get((value.get("account", self.default_account),
+                                     os.path.normpath(directory))) if isinstance(directory, str) else None)
+                started = timestamp_seconds(value.get("createdAt"))
+                if not self._supersede_replaced(sid, activity, started, group):
+                    continue
+                key = self.relation_key("claude", sid)
+                if newest_key(key) != key:
+                    continue
+                successor = self._supersede_successor(sid, value, activity, group, values,
+                                                      tree_parent, used)
+                if successor is None:
+                    continue
+                if not take():
+                    break
+                other = self.relation_key("claude", successor)
+                try:
+                    self.session_links.add_lineage(key, other)
+                except (ValueError, TypeError):
+                    continue
+                used.add(other)
+                previous_of[other] = key
+                next_of[key] = other
+
+        # Keep the task-135 sibling rule for sessions that are not already a
+        # continuation; a lineage generation is archived by the last pass so its
+        # children never hold it.
+        for sid, value in values.items():
             flag = flags.get(sid, {})
-            if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
-                continue
-            account = value.get("account", self.default_account)
-            if accounts.get(account, {}).get("hidden"):
-                continue
             activity = self.activity_time(value, flag)
-            if not activity or wall - activity <= SUPERSEDE_IDLE_SECONDS:
+            if self._supersede_held(sid, value, flag, activity, wall, hold, queued,
+                                    live.get(sid, False), rcc, held):
                 continue
-            if (flag.get("viewedAt") or 0) > wall - SUPERSEDE_VIEW_SECONDS:
-                continue
-            if (flag.get("restoreHold") or 0) > wall - hold:
-                continue
-            if sid in queued or live.get(sid):
+            key = self.relation_key("claude", sid)
+            if newest_key(key) != key:
                 continue
             directory = value.get("directory")
-            group = groups.get((account, os.path.normpath(directory))) if isinstance(directory, str) else None
+            group = (groups.get((value.get("account", self.default_account),
+                                 os.path.normpath(directory))) if isinstance(directory, str) else None)
             started = timestamp_seconds(value.get("createdAt"))
             if not self._supersede_replaced(sid, activity, started, group):
                 continue
-            examined += 1
+            if not take():
+                break
             current = self._supersede_current(value)
             activity = self.activity_time(current, flag)
             if not activity or wall - activity <= SUPERSEDE_IDLE_SECONDS:
@@ -10740,6 +10983,58 @@ class Bridge:
                 archived += 1
                 value = self.apply_flags(dict(current), restore=False)
                 self.bus.emit("session.updated", sid, value, "claude")
+
+        # A resume/compact chain archives every older generation. The chain may
+        # contain only transcript-index sessions, and children of an older
+        # generation stay with the newest one instead of holding the old row.
+        for key in dict.fromkeys(previous_of.values()):
+            if self.closed.is_set() or budget[0] <= 0:
+                break
+            if not key.startswith("claude:"):
+                continue
+            sid = key.split(":", 1)[1]
+            newest = newest_key(key)
+            if newest == key:
+                continue
+            flag = flags.get(sid, {})
+            if flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt"):
+                continue  # nothing can change: do not spend the batch on it
+            newest_sid = newest.split(":", 1)[1]
+            value = values.get(sid) or self._supersede_value(sid)
+            activity = self.activity_time(value, flag)
+            newest_value = values.get(newest_sid) or self._supersede_value(newest_sid)
+            newest_activity = self.activity_time(newest_value, flags.get(newest_sid, {}))
+            # Newer activity on the old generation means it is not superseded;
+            # a restored old row is therefore not archived again immediately.
+            if not newest_activity or activity >= newest_activity:
+                continue
+            old_live = live[sid] if sid in live else self.registry_live_process(value)
+            if self._supersede_held(sid, value, flag, activity, wall, hold, queued,
+                                    old_live, rcc, held):
+                continue
+            if not take():
+                break
+            with self.lock:
+                self.check_open()
+                flag = self.flag(sid)
+                moment = time.time()
+                activity = self.activity_time(value, flag)
+                if (flag.get("archived") or flag.get("archivedBy") == "manual" or flag.get("forceClosedAt") or
+                        not activity or moment - activity <= SUPERSEDE_IDLE_SECONDS or
+                        (flag.get("viewedAt") or 0) > moment - SUPERSEDE_VIEW_SECONDS or
+                        (flag.get("restoreHold") or 0) > moment - hold or
+                        sid in queued or old_live or
+                        self._supersede_local_busy(sid, value)):
+                    continue
+                if self.auto_archive_dry_run:
+                    changed += 1
+                    continue
+                self.set_archive(sid, True, activity, manual=False, reason="superseded")
+                changed += 1
+                archived += 1
+                emitted = self.apply_flags(dict(value), restore=False)
+                self.bus.emit("session.updated", sid, emitted, "claude")
+
         if archived:
             self.log.info("sessions.auto_archive count=%d dry_run=%s archived=%d superseded=%d",
                           changed, self.auto_archive_dry_run, archived, archived)
