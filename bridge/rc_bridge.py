@@ -11680,6 +11680,8 @@ class Bridge:
                 return None
 
             for pid, record in records.items():
+                if record["headless"]:
+                    self._note_headless_probe(pid, record, processes, environments)
                 if not record["headless"] or record["readable"]:
                     continue
                 parent = ancestor_session(pid)
@@ -11769,6 +11771,19 @@ class Bridge:
             # A failed environment read or probe must never drop the session list.
             log_internal_error(self.log, "sessions.environment_link_error", error)
         return matches
+
+    def _note_headless_probe(self, pid, record, processes, environments):
+        """Once per headless process: what the scan knew when it decided about it."""
+        seen = self.__dict__.setdefault("_probed_headless", set())
+        if pid in seen:
+            return
+        if len(seen) >= 512:
+            seen.clear()
+        seen.add(pid)
+        opener = environment_opener(processes, pid, (environments or {}).get(pid))
+        self.log.info("sessions.headless_probe pid=%d readable=%s listed=%s env=%s opener=%s", pid,
+                      record.get("readable"), bool(record.get("sid")), pid in (environments or {}),
+                      opener[0] if opener else None)
 
     def _note_unresolved_opener(self, pid, backend):
         """One log line per process whose opener id is known but maps to no session."""
