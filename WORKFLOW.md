@@ -70,6 +70,7 @@ depends: []
 | `scripts/oc-diff.sh NNN` | In tóm tắt + diff của task so với main (để review) |
 | `scripts/verify.sh [thư mục]` | Kiểm tra: shellcheck, flutter analyze/test nếu có app |
 | `scripts/ship.sh NNN` | rebase + verify → PR → squash merge → lưu trữ session opencode của task (`oc-archive.py`) → dọn dẹp |
+| `scripts/clean-worktrees.sh [--dry-run]` | Dọn worktree đã merge vào main, thư mục mồ côi, bản `build-*` cũ (chỉ giữ bản mới nhất). Không đụng worktree còn thay đổi chưa commit hoặc chưa merge. `ship.sh` và `oc-task.sh` tự gọi |
 | `scripts/status.sh` | Liệt kê task, worktree, PR đang mở |
 
 ## Chọn model
