@@ -11628,7 +11628,7 @@ class Bridge:
                 self.publish_workers(budget=0.5)
             except Exception as error:
                 log_internal_error(self.log, "sessions.worker_card_error", error)
-            if self.worker_cursor:
+            if getattr(self, "worker_cursor", 0):
                 self.worker_wake.set()  # a pass that ran out of budget continues at once
 
     def _stop_background_children(self, sid):
@@ -12907,13 +12907,18 @@ class Bridge:
         return visible
 
     def _watch_worker_parent(self, opener):
+        watch = getattr(self, "worker_watch", None)
+        if watch is None:
+            return
         sid = opener.split(":", 1)[1]
         sid = "cdx:" + sid if opener.startswith("codex:") else sid
-        if sid not in self.worker_watch and len(self.worker_watch) >= 64:
-            evicted = next(iter(self.worker_watch))
-            self.worker_watch.pop(evicted)
-            self.worker_cards_cache.pop(evicted, None)
-        self.worker_watch[sid] = time.monotonic()
+        if sid not in watch and len(watch) >= 64:
+            evicted = next(iter(watch))
+            watch.pop(evicted)
+            cache = getattr(self, "worker_cards_cache", None)
+            if cache is not None:
+                cache.pop(evicted, None)
+        watch[sid] = time.monotonic()
 
     def _codex_rollout(self, native):
         try:
@@ -13173,10 +13178,12 @@ class Bridge:
         Only this background pass computes cards; request threads read the cache.
         A pass stops at ``budget`` and resumes at the next watched parent.
         """
-        watched = list(self.worker_watch)
-        if not watched:
+        watched = list(getattr(self, "worker_watch", None) or ())
+        cache = getattr(self, "worker_cards_cache", None)
+        if not watched or cache is None:
             return
-        start = self.worker_cursor % len(watched)
+        seen = getattr(self, "worker_cards_seen", None)
+        start = getattr(self, "worker_cursor", 0) % len(watched)
         ordered = watched[start:] + watched[:start]
         parents = ordered[:WORKER_PARENT_LIMIT]
         deadline = None if budget is None else time.monotonic() + budget
@@ -13194,14 +13201,16 @@ class Bridge:
                 # Keep the previous complete cache and resume at this parent next pass.
                 self.worker_cursor = (start + index) % len(watched)
                 return
-            self.worker_cards_cache[sid] = cards
+            cache[sid] = cards
             for card in cards:
+                if seen is None:
+                    break
                 shape = json.dumps(card, sort_keys=True)
-                if self.worker_cards_seen.get(card["id"]) == shape:
+                if seen.get(card["id"]) == shape:
                     continue
-                if len(self.worker_cards_seen) >= 2048:
-                    self.worker_cards_seen.clear()
-                self.worker_cards_seen[card["id"]] = shape
+                if len(seen) >= 2048:
+                    seen.clear()
+                seen[card["id"]] = shape
                 # Events are routed per backend client: use the opener's backend.
                 self.bus.emit("worker.updated", sid, card, "codex" if sid.startswith("cdx:") else "claude")
         self.worker_cursor = 0 if len(parents) >= len(watched) else (start + len(parents)) % len(watched)
