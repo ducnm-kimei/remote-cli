@@ -32,6 +32,7 @@ import 'lane_state.dart';
 import 'lane_transition.dart';
 import 'reconnect_snapshot_diff.dart';
 import 'stale_lane_monitor.dart';
+import 'bridge_health_monitor.dart';
 import 'bridge_connection_provider.dart';
 import 'claude_accounts.dart';
 import 'session_preferences.dart';
@@ -141,6 +142,7 @@ class LanesController extends Notifier<LaneState> {
   StreamSubscription<BridgeEvent>? _opencodeBridgeSubscription;
   BackendRecovery? _sseRecovery;
   void Function()? _unregisterBridgeProbe;
+  BridgeHealthMonitor? _bridgeHealth;
   final _backendErrors = <String, String>{};
   final _snapshotErrors = <AgentBackendId, String>{};
   final _backendEpochs = <String, int>{};
@@ -310,6 +312,7 @@ class LanesController extends Notifier<LaneState> {
       unawaited(retries.cancel());
       _sseRecovery?.close();
       _unregisterBridgeProbe?.call();
+      _bridgeHealth?.stop();
       _generation++;
       _staleMonitor?.stop();
       _idleArchiver?.stop();
@@ -641,6 +644,9 @@ class LanesController extends Notifier<LaneState> {
     _sseRecovery = null;
     _unregisterBridgeProbe?.call();
     _unregisterBridgeProbe = null;
+    _bridgeHealth?.stop();
+    _bridgeHealth = null;
+    ref.read(bridgeUnresponsiveProvider(serverId).notifier).set(false);
     _backendErrors.clear();
     _snapshotErrors.clear();
     _backendEpochs.clear();
@@ -738,6 +744,25 @@ class LanesController extends Notifier<LaneState> {
         _events.add(converted);
         _onEvent(converted);
       }, onError: (Object _) => disconnected());
+    }
+    final bridge = client is MultiAgentClient
+        ? client.bridge
+        : client is BridgeSessionClient
+        ? client.bridge
+        : null;
+    if (bridge != null) {
+      _bridgeHealth?.stop();
+      _bridgeHealth = BridgeHealthMonitor(
+        probe: bridge.probeHealth,
+        // Same factory as the stale-lane monitor: tests swap it for a dormant timer.
+        timerFactory: ref.read(staleLaneTimerFactoryProvider),
+        onUnresponsive: (unresponsive) {
+          if (!_current(generation)) return;
+          ref
+              .read(bridgeUnresponsiveProvider(serverId).notifier)
+              .set(unresponsive);
+        },
+      )..start();
     }
     final snapshot = refresh();
     if (!_current(generation)) return;

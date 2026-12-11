@@ -1452,6 +1452,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     children: [
                       if (widget.lane.backend != AgentBackendId.opencode)
                         BridgeKeychainWarning(serverId: widget.serverId),
+                      if (widget.lane.backend != AgentBackendId.opencode)
+                        BridgeUnresponsiveWarning(serverId: widget.serverId),
                       if (transferring) const HandoffProgress(),
                       HandoffAccountIdentity(chatKey: _key),
                       HandoffChatPanel(chatKey: _key),
