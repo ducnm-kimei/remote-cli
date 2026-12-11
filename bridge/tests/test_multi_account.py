@@ -566,7 +566,8 @@ class MultiAccountTest(unittest.TestCase):
                 {"sessionId": "bg", "cwd": str(self.work), "origin": "background", "state": "finished"},
                 {"sessionId": "live", "cwd": str(self.work), "status": "active"},
                 {"sessionId": "wait", "cwd": str(self.work), "state": "waiting"}]
-        with mock.patch.object(self.bridge.agy, "list_native", return_value=rows), mock.patch.object(
+        self.bridge.agy.native = rows
+        with mock.patch.object(
                 self.bridge.agy, "history", side_effect=AssertionError("List loaded history")):
             result = {row["id"]: row for row in self.bridge.sessions("antigravity")}
         self.assertEqual((result["agy:unknown"]["origin"], result["agy:unknown"]["state"]), ("terminal", "idle"))

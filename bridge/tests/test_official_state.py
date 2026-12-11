@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -317,7 +318,7 @@ class AgyOfficialStateTest(unittest.TestCase):
                     rc.subprocess, "run", side_effect=subprocess.TimeoutExpired("fixture", 3)):
                 self.assertEqual(adapter.conversation_statuses(), {})
 
-    def test_active_overlay_and_slow_command_does_not_hold_common_lock(self):
+    def test_background_status_probe_does_not_block_sessions_or_common_lock(self):
         fixture = accounts.MultiAccountTest()
         fixture.setUp()
         try:
@@ -326,28 +327,34 @@ class AgyOfficialStateTest(unittest.TestCase):
             adapter = bridge.agy
             sid = str(uuid.uuid4())
             native = {"sessionId": sid, "cwd": str(fixture.work), "title": "Fixture"}
+            adapter.native = [native]
+            adapter.status_rows, adapter.status_at = {sid: "active"}, time.monotonic() - 4
             output = "ID                                    STATUS  SIZE  MODIFIED  TITLE\n" + sid + "  active  1     now       Fixture"
             entered, release = threading.Event(), threading.Event()
             def command(*args, **kwargs):
+                if args and args[0] and args[0][0] == "ps":
+                    return subprocess.CompletedProcess([], 0, "", "")  # The scan is not the probe under test.
                 entered.set()
                 if not release.wait(20):
                     raise AssertionError("Agy status probe was not released")
                 return subprocess.CompletedProcess([], 0, output, "")
             adapter.binary = "fixture-agy"
             with mock.patch.object(adapter, "profile"), mock.patch.object(adapter, "login_status", return_value=True), mock.patch.object(
-                    adapter, "list_native", return_value=[native]), mock.patch.object(rc.subprocess, "run", side_effect=command):
-                result = []
-                worker = threading.Thread(target=lambda: result.extend(bridge.sessions("antigravity")))
+                    rc.subprocess, "run", side_effect=command):
+                worker = threading.Thread(target=adapter.conversation_statuses)
                 worker.start()
                 try:
                     self.assertTrue(entered.wait(20), "Agy status probe did not start")
+                    # The request path serves the cached native/status snapshot and
+                    # must not queue behind the CLI probe or hold the common lock.
+                    result = bridge.sessions("antigravity")
                     self.assertTrue(bridge.lock.acquire(timeout=5), "Agy status probe held the common lock")
                     bridge.lock.release()
+                    self.assertEqual((result[0]["state"], result[0]["liveOnTerminal"]), ("running", True))
                 finally:
                     release.set()
                 worker.join(20)
                 self.assertFalse(worker.is_alive())
-                self.assertEqual((result[0]["state"], result[0]["liveOnTerminal"]), ("running", True))
         finally:
             fixture.tearDown()
 

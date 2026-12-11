@@ -2594,7 +2594,7 @@ class BackendCredentials:
             return [binary, "login", "--device-auth" if login else "status"]
         raise ValueError("Backend không được hỗ trợ.")
 
-    def status(self, backend, binary, base=None):
+    def status(self, backend, binary, base=None, cancel=None):
         environment = self.environment(backend, base)
         if backend == "codex":
             return codex_login_status(binary, environment)
@@ -2612,7 +2612,7 @@ class BackendCredentials:
                     **{key: value[source][:256] for key, source in
                        (("email", "email"), ("plan", "subscriptionType"))
                        if isinstance(value.get(source), str)}}
-        return {"loggedIn": agy_login_status(binary, environment)}
+        return {"loggedIn": agy_login_status(binary, environment, cancel)}
 
 
 def credential_file(path):
@@ -2738,12 +2738,40 @@ def read_auth_output(stream, backend, reject, diagnostic=None):
         stream.close()
 
 
-def agy_login_status(binary, environment):
+def stop_process_group(process):
+    """End a start_new_session child and everything it spawned, then reap it (no orphans)."""
+    def signal_group(number):
+        try:
+            os.killpg(process.pid, number)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # macOS can reject a PTY group as its child exits.
+            (process.terminate if number == signal.SIGTERM else process.kill)()
+    signal_group(signal.SIGTERM)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    # The leader exiting does not end helpers that ignored SIGTERM.
+    signal_group(signal.SIGKILL)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def agy_login_status(binary, environment, cancel=None):
     """Reopen the real interactive CLI without sending a prompt or billing tokens.
 
     agy has no documented machine-readable auth status command. Only an explicit
     authenticated banner is proof; an unfamiliar renderer returns unknown.
     """
+    def cancelled():
+        return cancel is not None and getattr(cancel, "is_set", lambda: False)() is True
+
+    if cancelled():
+        return None
     if environment.get("GEMINI_API_KEY") or environment.get("GOOGLE_API_KEY"):
         return True
     home = Path(environment.get("HOME") or Path.home())
@@ -2763,17 +2791,28 @@ def agy_login_status(binary, environment):
     process = None
     output = ""
     try:
-        process = subprocess.Popen([binary], stdin=slave, stdout=slave, stderr=slave,
-                                   env={**environment, "BROWSER": "false", "NO_COLOR": "1"},
-                                   start_new_session=True)
+        try:
+            process = subprocess.Popen([binary], stdin=slave, stdout=slave, stderr=slave,
+                                       env={**environment, "BROWSER": "false", "NO_COLOR": "1"},
+                                       start_new_session=True)
+        except OSError:
+            return None  # Probe failure is unknown, not an authenticated session.
         os.close(slave)
         slave = None
-        deadline = time.monotonic() + 8
+        started = last_byte = time.monotonic()
+        deadline = started + 8
+        received = False
         while time.monotonic() < deadline and len(output) < 65536:
+            if cancelled():
+                break
             if not select.select([master], [], [], 0.2)[0]:
                 if process.poll() is not None:
                     break
+                # No banner will come from a silent TUI: give up early instead of holding the caller.
+                if time.monotonic() - last_byte > (2 if received else 3):
+                    break
                 continue
+            received, last_byte = True, time.monotonic()
             try:
                 chunk = os.read(master, 4096)
             except OSError:
@@ -2795,24 +2834,7 @@ def agy_login_status(binary, environment):
         if slave is not None:
             os.close(slave)
         if process is not None:
-            try:
-                if process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except PermissionError:
-                        # macOS can reject a PTY group as its child exits.
-                        process.terminate()
-                process.wait(timeout=1)
-            except ProcessLookupError:
-                process.wait()
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except PermissionError:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-                process.wait()
+            stop_process_group(process)
 
 
 def auth_cli(args):
@@ -4926,6 +4948,11 @@ class AgyHistory:
 
 
 class AntigravityAdapter:
+    AUTH_KNOWN_SECONDS = 30
+    AUTH_UNKNOWN_SECONDS = 600
+    NATIVE_SECONDS = 30
+    NATIVE_FAILED_SECONDS = 600
+
     def __init__(self, bridge, binary, env):
         self.bridge, self.base_env = bridge, env
         self.disabled = binary is False
@@ -4933,6 +4960,16 @@ class AntigravityAdapter:
         self.version, self.logged_in = None, None
         self.profile_at, self.native_at = None, None
         self.auth_at, self.auth_signature = None, None
+        # An inconclusive probe (None) opens the interactive CLI for seconds, so it backs off for
+        # minutes; a real answer is cheap to keep fresh.
+        self.auth_ttl = self.AUTH_KNOWN_SECONDS
+        self.native_ttl = self.NATIVE_SECONDS
+        self.refresh_lock = threading.Lock()
+        self.native_lock = threading.Lock()
+        self.refresh_wanted = threading.Event()
+        self.refresh_thread = None
+        self.active_client = None
+        self.active_client_lock = threading.Lock()
         self.auth_lock = threading.Lock()
         self.profile_lock = threading.Lock()
         self.profile_state_lock = threading.RLock()
@@ -4970,30 +5007,82 @@ class AntigravityAdapter:
     def env(self):
         return self.bridge.credentials.environment("antigravity", self.base_env)
 
-    def login_status(self):
+    def login_status(self, force=False):
         signature = self.bridge.credentials.signature("antigravity")
-        if (self.logged_in is not None and self.auth_at is not None and
-                signature == self.auth_signature and time.monotonic() - self.auth_at < 30):
+        if (not force and self.auth_at is not None and signature == self.auth_signature
+                and time.monotonic() - self.auth_at < self.auth_ttl):
             return self.logged_in
         if not self.auth_lock.acquire(blocking=False):
-            return None
+            return self.logged_in  # Another thread is probing; never wait for the CLI here.
         try:
-            self.logged_in = None
+            value = None
             if self.binary:
                 try:
-                    value = self.bridge.credentials.status("antigravity", self.binary, self.base_env)
-                    self.logged_in = value.get("loggedIn")
+                    status = self.bridge.credentials.status("antigravity", self.binary, self.base_env,
+                                                            cancel=getattr(self.bridge, "closed", None))
+                    value = status.get("loggedIn")
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
                     pass  # Shared with --auth-action status; never log auth output.
+            self.logged_in = value
+            self.auth_ttl = self.AUTH_KNOWN_SECONDS if value is not None else self.AUTH_UNKNOWN_SECONDS
             self.auth_at, self.auth_signature = time.monotonic(), signature
             return self.logged_in
         finally:
             self.auth_lock.release()
 
+    def refresh_async(self):
+        """Refresh login, statuses and native sessions off the scan path (single flight)."""
+        if self.disabled or self.bridge.closed.is_set():
+            return False
+        if not self.refresh_lock.acquire(blocking=False):
+            self.refresh_wanted.set()  # Run once more after the current worker.
+            return False
+        try:
+            self.refresh_thread = threading.Thread(target=self._refresh_worker, name="agy-refresh", daemon=True)
+            self.refresh_thread.start()
+        except BaseException:
+            self.refresh_lock.release()
+            raise
+        return True
+
+    def _refresh_worker(self):
+        try:
+            while not self.bridge.closed.is_set():
+                self.refresh_wanted.clear()
+                try:
+                    self.login_status()
+                    self.conversation_statuses()
+                    self.list_native()
+                except Exception:
+                    pass  # Keep the previous values; never log CLI output/argv.
+                if not self.refresh_wanted.is_set():
+                    break
+        finally:
+            self.refresh_thread = None
+            self.refresh_lock.release()
+
+    def close(self):
+        """Stop background probing; the bridge has already cancelled its CLI children."""
+        thread = self.refresh_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10)
+        with self.active_client_lock:
+            client = self.active_client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
     def profile(self):
         if self.profile_at is not None and time.monotonic() - self.profile_at < 30:
             return
         if not self.profile_lock.acquire(blocking=False):
+            if self.profile_at is None:
+                # Nothing is known yet (no binary/settings/ACP flags): wait for the probe that is
+                # already running instead of reading a blank profile, e.g. a refresh thread vs a send.
+                with self.profile_lock:
+                    pass
             return
         try:
             with self.profile_state_lock:
@@ -5128,14 +5217,22 @@ class AntigravityAdapter:
 
     def list_native(self):
         self.profile()
-        if not self.binary or not self.acp:
+        if not self.binary or not self.acp or self.login_status() is False:
             return self.native
-        if self.native_at is not None and time.monotonic() - self.native_at < 2:
+        # One listing at a time: a second caller waits for it and then reuses its result.
+        with self.native_lock:
+            return self._list_native()
+
+    def _list_native(self):
+        if self.native_at is not None and time.monotonic() - self.native_at < self.native_ttl:
             return self.native
         self.native_at = time.monotonic()
+        self.native_ttl = self.NATIVE_FAILED_SECONDS  # Success below shortens it again.
         client = None
         try:
             client = AgyACP(self, str(self.bridge.state.resolve()))
+            with self.active_client_lock:
+                self.active_client = client
             initialized = client.initialize()
             caps = initialized.get("agentCapabilities", {})
             if "list" not in caps.get("sessionCapabilities", {}):
@@ -5150,6 +5247,7 @@ class AntigravityAdapter:
                 cursor = result.get("nextCursor")
                 if not cursor:
                     self.native = rows
+                    self.native_ttl = self.NATIVE_SECONDS
                     break
                 if not isinstance(cursor, str) or cursor in cursors:
                     raise ApiError(502, "agy_invalid_output", "Con trỏ Antigravity không hợp lệ.")
@@ -5158,6 +5256,8 @@ class AntigravityAdapter:
         except ApiError:
             pass  # Session discovery must not override the shared credential status.
         finally:
+            with self.active_client_lock:
+                self.active_client = None
             if client:
                 client.close()
         return self.native
@@ -5185,7 +5285,11 @@ class AntigravityAdapter:
             links = dict((conversation, sid) for sid, conversation in self.bridge.db.execute(
                 "SELECT session,conversation FROM agy_sessions"))
         result = {}
-        for row in self.list_native() if discover else self.native:
+        if discover and self.native_at is None:
+            self.list_native()  # Cold start only: nothing to serve yet, so wait for the first listing.
+        elif discover:
+            self.refresh_async()  # Warm cache: serve it and refresh in the background.
+        for row in self.native:
             native_id, directory = row.get("sessionId"), row.get("cwd")
             if not isinstance(native_id, str) or not native_id or not isinstance(directory, str) or not os.path.isabs(directory):
                 continue
@@ -9064,6 +9168,8 @@ class Bridge:
             self.check_open()
         with self.scan_condition:
             if self.scan_running:
+                if self.scan_at is not None and not force:
+                    return  # Serve the previous snapshot instead of queueing behind a slow scan.
                 while self.scan_running and not self.closed.is_set():
                     self.scan_condition.wait(1)
                 return
@@ -9076,9 +9182,17 @@ class Bridge:
             self.scan_thread_id = threading.get_ident()
             self._snapshot_scan_ok = False
         started, new_relations = time.monotonic(), 0
+        steps, step_at = {}, started
+
+        def mark(name):
+            nonlocal step_at
+            moment = time.monotonic()
+            steps[name] = steps.get(name, 0) + (moment - step_at) * 1000
+            step_at = moment
         try:
             observed_at = time.monotonic()
             processes = process_snapshot()
+            mark("procs_ms")
             with self.lock:
                 self.check_open()
                 roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
@@ -9118,12 +9232,15 @@ class Bridge:
                     if files.projects not in unreadable:
                         with self.session_links.lock:
                             self.session_links.native_unknown_projects.discard(files.projects)
-            self.agy.conversation_statuses()
-            self.agy.native = self.agy.list_native()
+            # Antigravity probes (login TUI, statuses, ACP list) take seconds: never inside the scan.
+            self.agy.refresh_async()
+            mark("index_ms")
             new_relations = self.discover_native_children(indexes)
+            mark("children_ms")
             environments = process_environments(processes, background_pids | set(excluded))
             live = self._process_signals(processes, excluded, indexes, registry, links,
                                          environments=environments, background=background_pids)
+            mark("signals_ms")
             with self.lock:
                 self.check_open()
                 if observed_at >= self.signals_at:
@@ -9137,6 +9254,7 @@ class Bridge:
                 self.scanned_at, self.scan_at = now(), time.monotonic()
                 self._snapshot_scan_ok = True
             self._publish_background()
+            mark("signals_ms")
             # Bg sessions are attached lazily and at most once per scan.
             if refresh or force:
                 attachments = getattr(self, "bg_attachments", None)
@@ -9145,12 +9263,16 @@ class Bridge:
                         attachments.sync(snapshots, processes)
                     except Exception as error:
                         log_internal_error(self.log, "sessions.bg_attach_sync_error", error)
+            mark("attach_ms")
             # Reuse the same metadata/process snapshot; never open transcripts here.
             self.auto_archive(indexes, apply=refresh)
+            mark("archive_ms")
         finally:
             duration_ms = (time.monotonic() - started) * 1000
             if duration_ms >= 1000 or new_relations:
-                self.log.info("sessions.refresh_snapshot duration_ms=%.1f new_relations=%d", duration_ms, new_relations)
+                self.log.info("sessions.refresh_snapshot duration_ms=%.1f new_relations=%d %s", duration_ms, new_relations,
+                              " ".join("%s=%.0f" % (name, steps.get(name, 0)) for name in (
+                                  "procs_ms", "index_ms", "children_ms", "signals_ms", "attach_ms", "archive_ms")))
             with self.scan_condition:
                 self.scan_running = False
                 self.scan_thread_id = None
@@ -13911,6 +14033,7 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
+        self.agy.close()
         self.codex.close()
         self.account_probes.close()
         self.backend_probes.close()

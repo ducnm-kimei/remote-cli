@@ -328,6 +328,16 @@ helper: configured API keys report ready, account login is checked by
 leaves status unknown. ACP lists native sessions and loads history; its responses
 do not override the shared login status.
 
+Antigravity probes never run inside the session scan (`refresh_snapshot`): the login
+PTY, `conversations list` and ACP `session/list` run in one coalesced background
+thread (`AntigravityAdapter.refresh_async`) and the scan and HTTP handlers serve
+the cached values. The PTY probe gives up after 3 s of silence (2 s after the last
+byte), an inconclusive result is retried only after 10 minutes (a definite one
+after 30 s), the native list is cached for 30 s, and every probe child is ended as
+a whole process group and reaped. `sessions.refresh_snapshot` logs per-step timings
+(`procs_ms`, `index_ms`, `children_ms`, `signals_ms`, `attach_ms`, `archive_ms`)
+when a scan takes at least one second.
+
 ACP `session/request_permission` appears in bridge `/permissions` and SSE as
 `permission.requested`. Decisions select the original agy option ID by kind:
 `once` → `allow_once`, `always` → `allow_always`, `reject` → `reject_once`.
