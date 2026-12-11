@@ -13,14 +13,39 @@ import '../../core/storage/secure_store.dart';
 import 'claude_accounts.dart';
 import '../chat/terminal_session_confirmation.dart';
 
+class _BridgeFlag extends Notifier<bool> {
+  _BridgeFlag(this.serverId);
+  final String serverId;
+
+  @override
+  bool build() => false;
+
+  void set(bool value) => state = value;
+}
+
+// Set by a runtime 401 whose re-registration still failed: the user must
+// restart the bridge explicitly (never automatically).
+final bridgeAuthRejectedProvider =
+    NotifierProvider.family<_BridgeFlag, bool, String>(_BridgeFlag.new);
+
+// Set after three consecutive /info timeouts; cleared as soon as /info answers.
+final bridgeUnresponsiveProvider =
+    NotifierProvider.family<_BridgeFlag, bool, String>(_BridgeFlag.new);
+
 final openBridgeProvider =
     Provider<Future<RcBridgeConnection> Function(SshConnection, String)>((ref) {
       final store = ref.watch(secureStoreProvider);
-      return (ssh, serverId) => RcBridgeBootstrap(
-        ssh,
-        secureStore: store,
-        serverId: serverId,
-      ).connect();
+      return (ssh, serverId) {
+        ref.read(bridgeAuthRejectedProvider(serverId).notifier).set(false);
+        return RcBridgeBootstrap(
+          ssh,
+          secureStore: store,
+          serverId: serverId,
+          onAuthRejected: () {
+            ref.read(bridgeAuthRejectedProvider(serverId).notifier).set(true);
+          },
+        ).connect();
+      };
     }, retry: (count, error) => null);
 
 class BridgeBackends {

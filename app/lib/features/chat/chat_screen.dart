@@ -58,6 +58,7 @@ import 'chat_image_picker.dart';
 import 'agent_timeline.dart';
 import 'chat_controls.dart';
 import 'chat_state.dart';
+import 'message_time.dart';
 import 'message_view.dart';
 import 'model_picker.dart';
 import 'request_cards.dart';
@@ -113,11 +114,19 @@ class ChatScreen extends ConsumerStatefulWidget {
     required this.lane,
     this.onBack,
     this.autoFocusInput = false,
+    this.now,
+    this.timeZoneOffset,
   });
   final String serverId;
   final Lane lane;
   final VoidCallback? onBack;
   final bool autoFocusInput;
+
+  /// Fixed clock and timezone for deterministic tests and goldens. Production
+  /// leaves both null so labels follow the device clock.
+  final DateTime? now;
+  final Duration? timeZoneOffset;
+
   @override
   ConsumerState<ChatScreen> createState() => _ChatScreenState();
 }
@@ -132,6 +141,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   bool _pickingImage = false;
   bool _sendNow = false;
   final _requestKeys = <String, GlobalKey>{};
+  List<ChatMessage>? _timestampMessages;
+  int? _timestampToken;
+  Duration? _timestampOffset;
+  ChatTimestampIndex? _timestampIndex;
   ChatKey get _key => (serverId: widget.serverId, sessionId: widget.lane.id);
   TerminalQueueKey get _queueKey =>
       (serverId: widget.serverId, sessionId: widget.lane.id);
@@ -918,17 +931,51 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     );
   }
 
+  int _timestampMinute(DateTime now) {
+    final local = widget.timeZoneOffset == null
+        ? now.toLocal()
+        : now.toUtc().add(widget.timeZoneOffset!);
+    return (((local.year * 13 + local.month) * 32 + local.day) * 24 +
+                local.hour) *
+            60 +
+        local.minute;
+  }
+
+  /// Reuses the timestamp projection until the message list or the minute
+  /// changes, so unrelated rebuilds do not rescan the transcript.
+  ChatTimestampIndex _timestampsFor(ChatState state) {
+    final now = widget.now ?? DateTime.now();
+    final token = _timestampMinute(now);
+    final cached = _timestampIndex;
+    if (cached != null &&
+        identical(_timestampMessages, state.messages) &&
+        _timestampToken == token &&
+        _timestampOffset == widget.timeZoneOffset) {
+      return cached;
+    }
+    _timestampMessages = state.messages;
+    _timestampToken = token;
+    _timestampOffset = widget.timeZoneOffset;
+    return _timestampIndex = ChatTimestampIndex.fromMessages(
+      state.messages,
+      now: now,
+      timeZoneOffset: widget.timeZoneOffset,
+    );
+  }
+
   Widget _timelineItem(
     AgentTimelineItem item,
     ChatState state,
     bool canRetry,
     AgentTimeline transcript,
+    ChatTimestampIndex timestamps,
   ) => switch (item) {
     UserTimelineItem(:final message)
         when WorkerTask.fromMessage(message) != null =>
       WorkerTaskCard(
         key: ValueKey(message.info.id),
         task: WorkerTask.fromMessage(message)!,
+        timeLabel: timestamps.labelFor(message.info.id),
         onOpen: () => openWorkerTask(
           context,
           WorkerTask.fromMessage(message)!,
@@ -947,6 +994,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           : MessageView(
               message: message,
               busy: state.active,
+              showTime: timestamps.shows(message.info.id),
+              now: widget.now,
+              timeZoneOffset: widget.timeZoneOffset,
               onEdit: () => unawaited(_editFailed(message.info.id)),
               onDiscard: () => unawaited(_discardFailed(message.info.id)),
               onRetry: canRetry
@@ -968,6 +1018,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ActivityBlock() => ActivityBlockView(
       key: PageStorageKey(item.id),
       block: item,
+      timeLabel: timestamps.visibleLabel(item.parts.last.messageId),
       active:
           state.thinking &&
           transcript.activeBlockIndex == transcript.indices[item.id],
@@ -984,6 +1035,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           state.thinking &&
           identical(item, transcript.items.lastOrNull) &&
           transcript.activeBlockIndex == null,
+      timeLabel: timestamps.visibleLabel(item.messages.last.id),
     ),
     RequestTimelineItem(:final request) => RequestTimelineView(
       key: _requestKeys.putIfAbsent(request.id, GlobalKey.new),
@@ -1059,6 +1111,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             progressAnchors: state.progressAnchors,
           );
     final timeline = transcript.items;
+    final timestamps = _timestampsFor(state);
     final pendingIndicator =
         state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
     final backgroundIndicator = widget.lane.backgroundWork.active ? 1 : 0;
@@ -1452,6 +1505,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     children: [
                       if (widget.lane.backend != AgentBackendId.opencode)
                         BridgeKeychainWarning(serverId: widget.serverId),
+                      if (widget.lane.backend != AgentBackendId.opencode)
+                        BridgeUnresponsiveWarning(serverId: widget.serverId),
                       if (transferring) const HandoffProgress(),
                       HandoffAccountIdentity(chatKey: _key),
                       HandoffChatPanel(chatKey: _key),
@@ -1691,6 +1746,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                                 !transferring &&
                                                 outgoing == null,
                                             transcript,
+                                            timestamps,
                                           ),
                                         );
                                       },

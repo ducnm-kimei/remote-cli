@@ -5,6 +5,7 @@ import '../../core/agents/cli_logo.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
 import '../../ui/theme/ios_theme.dart';
+import 'message_time.dart';
 
 /// A coding worker reported by the bridge as an in-chat progress card (task 157).
 class WorkerTask {
@@ -16,6 +17,8 @@ class WorkerTask {
     this.done,
     this.total,
     this.sessionId,
+    this.workerCount,
+    this.finishedCount,
   });
 
   final String id;
@@ -25,6 +28,16 @@ class WorkerTask {
   final int? done;
   final int? total;
   final String? sessionId;
+
+  /// Workers folded into this one line (the bridge sends one card per opener).
+  final int? workerCount;
+  final int? finishedCount;
+
+  bool get hasWorkerCount => workerCount != null && workerCount! > 1;
+
+  String? get workerSummary => hasWorkerCount
+      ? '${workerCount!} tiến trình · ${finishedCount ?? 0} hoàn tất'
+      : null;
 
   bool get hasProgress => done != null && total != null && total! >= 1;
 
@@ -49,6 +62,9 @@ class WorkerTask {
     final progress = jsonObject(data['progress']);
     final done = progress['done'];
     final total = progress['total'];
+    final workers = jsonObject(data['workers']);
+    final workerCount = workers['total'];
+    final finishedCount = workers['finished'];
     return WorkerTask(
       id: id,
       backend: backend,
@@ -57,6 +73,8 @@ class WorkerTask {
       done: done is int ? done : null,
       total: total is int ? total : null,
       sessionId: jsonString(data['sessionId']),
+      workerCount: workerCount is int ? workerCount : null,
+      finishedCount: finishedCount is int ? finishedCount : null,
     );
   }
 
@@ -70,10 +88,16 @@ class WorkerTask {
 }
 
 class WorkerTaskCard extends StatelessWidget {
-  const WorkerTaskCard({super.key, required this.task, this.onOpen});
+  const WorkerTaskCard({
+    super.key,
+    required this.task,
+    this.onOpen,
+    this.timeLabel,
+  });
 
   final WorkerTask task;
   final VoidCallback? onOpen;
+  final String? timeLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -119,6 +143,25 @@ class WorkerTaskCard extends StatelessWidget {
                           ),
                         ],
                       ),
+                      if (task.workerSummary case final summary?) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          summary,
+                          key: const ValueKey('worker-task-workers'),
+                          style: TextStyle(fontSize: 12, color: secondary),
+                        ),
+                      ],
+                      if (timeLabel != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: ChatTimestamp(
+                              key: const ValueKey('worker-task-time'),
+                              label: timeLabel!,
+                            ),
+                          ),
+                        ),
                       if (fraction != null) ...[
                         const SizedBox(height: 8),
                         Row(

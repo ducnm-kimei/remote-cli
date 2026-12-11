@@ -55,6 +55,13 @@ private SQLite database for session metadata, message overlays and durable promp
 IDs, and temporary private MCP sockets/configuration. Logs contain lifecycle/error
 codes only. Prompt text, CLI stdout/stderr and auth output never enter logs.
 
+On POSIX, `SIGUSR1` dumps every thread's Python stack to the same `bridge.log`
+without stopping the process. When a request or a background pass stops making
+progress, find the bridge PID (for example `lsof -nP -iTCP:4097 -sTCP:LISTEN`)
+and run `kill -USR1 <pid>`, then inspect the newest traceback in
+`~/.local/state/remote-cli/bridge.log`. The dump contains code locations and
+thread names only; no prompt, password or environment value is written.
+
 ## Transport and slow request diagnostics (task 153)
 
 Each app server uses two authenticated, host-key-pinned SSH connections. Events,
@@ -258,6 +265,38 @@ session stays a normal row.
   text is never logged or sent.
 - Changes are pushed as `worker.updated` (same card id, replaced in place) on the
   opener's session id for openers the bridge has recently listed or served.
+
+### Workflow `claude -p` processes without a parent edge (task 160)
+
+A phase opened by a workflow script has no ledger `edges` and often no
+transcript (`--no-session-persistence`), so the 157 rule cannot see its parent.
+The bridge adds a second, still fail-open, proof from the process scan:
+
+- the scanned process is headless (`-p`/`--print`, so `liveKind` is `headless`),
+  has no transcript of its own, is not pinned, not app/desktop-created and not
+  renamed;
+- its cwd is a task directory (`attach_policy.is_task`);
+- exactly one live **interactive** task session in that same real directory is
+  alive to be the parent.
+
+Only then is the row hidden from `GET /sessions`/the tree, `session.updated`
+with `worker: true` is emitted, and a `workerTask` card is added to the task
+session's messages and events. Zero or more than one interactive candidate keeps
+the process visible. An interactive `claude` (with a tty) and app-created or
+pinned sessions are never treated as workers. The card has no transcript, so
+`progress` is always `null`, `sessionId` is `null`, and no directory/prompt is
+included; logs carry only pid, backend and the folder's basename.
+
+While the process is alive the card is `running`. When the tracked pid
+disappears the card is finalized in place as `stopped` unless the bridge already
+holds a trustworthy exit status; `finished` is only used for a known clean exit
+(exit code `0`). A missing or unknown exit code (for example a workflow process
+the bridge does not own) is never guessed as `finished`. The same card id is
+kept. Evidence that disappears while the process still runs removes the card so
+the session becomes visible again. A finished card ages out of the bounded
+in-memory cache. Repeated scans reuse the cached worker and a short-lived
+transcript-miss cache, so unchanged processes do not re-enumerate transcripts or
+re-run `lsof` for a cwd.
 
 ## Cross-CLI parents (task 143)
 

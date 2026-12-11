@@ -15,6 +15,7 @@ Map<String, dynamic> card({
   String status = 'running',
   Map<String, int>? progress,
   String? sessionId,
+  Map<String, int>? workers,
 }) => {
   'id': id,
   'type': 'workerTask',
@@ -28,11 +29,16 @@ Map<String, dynamic> card({
   'createdAt': '2026-12-11T01:00:00Z',
   'parts': <Object>[],
   'sessionId': sessionId,
+  'workers': ?workers,
 };
 
-WorkerTask task({Map<String, int>? progress, String? sessionId}) {
+WorkerTask task({
+  Map<String, int>? progress,
+  String? sessionId,
+  Map<String, int>? workers,
+}) {
   final message = BridgeMessage.fromJson(
-    card(progress: progress, sessionId: sessionId),
+    card(progress: progress, sessionId: sessionId, workers: workers),
   );
   final part = ChatPart({
     'id': 'worker',
@@ -46,6 +52,33 @@ WorkerTask task({Map<String, int>? progress, String? sessionId}) {
 Widget host(Widget child) => MaterialApp(home: Scaffold(body: child));
 
 void main() {
+  testWidgets('many workers fold into one line with a count', (tester) async {
+    await tester.pumpWidget(
+      host(
+        WorkerTaskCard(
+          task: task(
+            progress: {'done': 5, 'total': 8},
+            workers: {'total': 8, 'finished': 5, 'running': 3, 'failed': 0},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('8 tiến trình · 5 hoàn tất'), findsOneWidget);
+    expect(find.text('5/8 · 62%'), findsOneWidget);
+    expect(find.byKey(const ValueKey('worker-task-card')), findsOneWidget);
+  });
+
+  testWidgets('a single worker shows no count line', (tester) async {
+    await tester.pumpWidget(
+      host(
+        WorkerTaskCard(
+          task: task(workers: {'total': 1, 'finished': 0, 'running': 1}),
+        ),
+      ),
+    );
+    expect(find.byKey(const ValueKey('worker-task-workers')), findsNothing);
+  });
+
   testWidgets('progress 3/8 shows the bar, 3/8 and 37%', (tester) async {
     await tester.pumpWidget(
       host(WorkerTaskCard(task: task(progress: {'done': 3, 'total': 8}))),

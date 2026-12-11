@@ -39,7 +39,8 @@ class ChatState {
     Map<String, PartAddress> requestAnchors = const {},
     Map<ProgressEntry, PartAddress> progressAnchors = const {},
     AgentTimeline? agentTimeline,
-  }) : messages = List.unmodifiable(messages),
+    bool freezeMessages = true,
+  }) : messages = freezeMessages ? List.unmodifiable(messages) : messages,
        requests = List.unmodifiable(requests),
        replying = Map.unmodifiable(replying),
        todos = List.unmodifiable(todos),
@@ -210,6 +211,7 @@ class ChatState {
   }) => ChatState(
     sessionId: sessionId,
     messages: messages ?? this.messages,
+    freezeMessages: messages != null,
     requests: requests ?? this.requests,
     replying: replying ?? this.replying,
     todos: todos ?? this.todos,
