@@ -32,18 +32,18 @@ class MessageView extends StatelessWidget {
   final DateTime? now;
   final Duration? timeZoneOffset;
 
-  String? get _timestamp => showTime
-      ? formatChatTimestamp(
-          message.info.createdAt,
-          now: now,
-          timeZoneOffset: timeZoneOffset,
-        )
-      : null;
-
   @override
   Widget build(BuildContext context) {
     final user = message.info.role == 'user';
-    final timestamp = _timestamp;
+    final label = formatChatTimestamp(
+      message.info.createdAt,
+      now: now,
+      timeZoneOffset: timeZoneOffset,
+    );
+    final timestamp = showTime ? label : null;
+    // A streaming row keeps the clock slot from the start, so the label
+    // appearing later cannot shift the scroll position.
+    final reserveClock = busy && label != null;
     if (!user) {
       final timeline = AgentTimeline.build([message]);
       return Column(
@@ -66,12 +66,17 @@ class MessageView extends StatelessWidget {
               TurnFooter() => TurnFooterView(footer: item, busy: busy),
               _ => const SizedBox.shrink(),
             },
-          if (timestamp != null)
+          if (timestamp != null || reserveClock)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: ChatTimestamp(label: timestamp),
+              child: SizedBox(
+                height: 16,
+                child: timestamp == null
+                    ? null
+                    : Align(
+                        alignment: Alignment.centerRight,
+                        child: ChatTimestamp(label: timestamp),
+                      ),
               ),
             ),
         ],
@@ -163,15 +168,20 @@ class MessageView extends StatelessWidget {
           ),
         if (user && message.delivery == MessageDelivery.failed)
           Text('Gửi lỗi', style: TextStyle(fontSize: 12, color: bubbleText)),
-        if (timestamp != null)
+        if (timestamp != null || reserveClock)
           Padding(
             padding: const EdgeInsets.only(top: 4),
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: ChatTimestamp(
-                label: timestamp,
-                color: bubbleText.withValues(alpha: .75),
-              ),
+            child: SizedBox(
+              height: 16,
+              child: timestamp == null
+                  ? null
+                  : Align(
+                      alignment: Alignment.centerRight,
+                      child: ChatTimestamp(
+                        label: timestamp,
+                        color: bubbleText.withValues(alpha: .85),
+                      ),
+                    ),
             ),
           ),
       ],

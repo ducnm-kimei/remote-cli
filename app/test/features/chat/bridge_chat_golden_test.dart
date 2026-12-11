@@ -170,7 +170,12 @@ void main() {
         UncontrolledProviderScope(
           container: container,
           child: SheetTestApp(
-            home: ChatScreen(serverId: 'server', lane: lane),
+            home: ChatScreen(
+              serverId: 'server',
+              lane: lane,
+              now: DateTime.utc(2026, 12, 6),
+              timeZoneOffset: Duration.zero,
+            ),
           ),
         ),
       );
@@ -242,7 +247,12 @@ void main() {
         UncontrolledProviderScope(
           container: container,
           child: SheetTestApp(
-            home: ChatScreen(serverId: 'server', lane: lane),
+            home: ChatScreen(
+              serverId: 'server',
+              lane: lane,
+              now: DateTime.utc(2026, 12, 6),
+              timeZoneOffset: Duration.zero,
+            ),
           ),
         ),
       );

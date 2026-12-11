@@ -1,12 +1,34 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/opencode/chat_models.dart';
+import 'package:remote_cli/core/outbox/outbox_controller.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/agent_timeline.dart';
+import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/message_time.dart';
 import 'package:remote_cli/features/chat/message_view.dart';
 import 'package:remote_cli/features/chat/worker_task_card.dart';
+import 'package:remote_cli/features/lanes/lane_state.dart';
+import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
+
+import '../../support/fake_chat.dart';
+import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
+
+class _DormantTimer implements Timer {
+  bool _active = true;
+  @override
+  void cancel() => _active = false;
+  @override
+  bool get isActive => _active;
+  @override
+  int get tick => 0;
+}
 
 const _offset = Duration(hours: 7);
 final _now = DateTime.utc(2026, 12, 11, 10);
@@ -29,6 +51,35 @@ ChatMessage message(
     ChatPart({'id': 'p-$id', 'messageID': id, 'type': 'text', 'text': text}),
   ],
 );
+
+ChatMessage toolMessage(
+  String id, {
+  required DateTime createdAt,
+  required String path,
+}) => ChatMessage.fromJson({
+  'info': {
+    'id': id,
+    'sessionID': chatKey.sessionId,
+    'role': 'assistant',
+    'time': {'created': createdAt.millisecondsSinceEpoch},
+    'modelID': 'gpt-6.1-sol',
+    'providerID': 'xingchi',
+    'agent': 'build',
+  },
+  'parts': [
+    {'id': 'speech-$id', 'messageID': id, 'type': 'text', 'text': 'Bước $id'},
+    {
+      'id': 'tool-$id',
+      'messageID': id,
+      'type': 'tool',
+      'tool': 'read',
+      'state': {
+        'status': 'completed',
+        'input': {'path': path},
+      },
+    },
+  ],
+});
 
 Widget host(Widget child) => MaterialApp(
   theme: IosTheme.material(Brightness.light),
@@ -63,6 +114,45 @@ void main() {
       '10/12/2025 09:05',
     );
     expect(formatChatTimestamp(null), isNull);
+
+    final late = DateTime.utc(2026, 12, 10, 23, 59);
+    final midnight = DateTime.utc(2026, 12, 11);
+    expect(
+      formatChatTimestamp(late, now: midnight, timeZoneOffset: Duration.zero),
+      '10/12 23:59',
+    );
+    final boundary = ChatTimestampIndex.fromMessages(
+      [
+        message('late', createdAt: late),
+        message('midnight', createdAt: midnight),
+      ],
+      now: midnight,
+      timeZoneOffset: Duration.zero,
+    );
+    expect(boundary.shows('late'), isTrue);
+    expect(boundary.shows('midnight'), isTrue);
+  });
+
+  testWidgets('the same instant renders in the configured timezone', (
+    tester,
+  ) async {
+    final createdAt = DateTime.utc(2026, 12, 6, 10);
+    for (final (offset, expected) in [
+      (const Duration(hours: 7), '17:00'),
+      (const Duration(hours: -5), '05:00'),
+    ]) {
+      await tester.pumpWidget(
+        host(
+          MessageView(
+            message: message('tz', createdAt: createdAt),
+            busy: false,
+            now: DateTime.utc(2026, 12, 6, 12),
+            timeZoneOffset: offset,
+          ),
+        ),
+      );
+      expect(find.text(expected), findsOneWidget);
+    }
   });
 
   testWidgets('user and assistant messages show their local clock', (
@@ -90,6 +180,10 @@ void main() {
     );
     expect(find.text('09:05'), findsNWidgets(2));
     expect(find.byType(ChatTimestamp), findsNWidgets(2));
+    final userClock = tester
+        .widgetList<ChatTimestamp>(find.byType(ChatTimestamp))
+        .first;
+    expect(userClock.color!.a, greaterThanOrEqualTo(.85));
     expect(tester.takeException(), isNull);
   });
 
@@ -170,6 +264,71 @@ void main() {
     expect(find.text('09:05'), findsOneWidget);
   });
 
+  testWidgets('tool cards in one minute only show the clock on the last', (
+    tester,
+  ) async {
+    final client = FakeChatClient()
+      ..history = [
+        textMessage(
+          'u',
+          'Hỏi',
+          role: 'user',
+          created: DateTime.utc(2026, 12, 11, 9, 58).millisecondsSinceEpoch,
+        ),
+        toolMessage(
+          'a',
+          createdAt: DateTime.utc(2026, 12, 11, 10, 1),
+          path: 'a.dart',
+        ),
+        toolMessage(
+          'b',
+          createdAt: DateTime.utc(2026, 12, 11, 10, 1, 30),
+          path: 'b.dart',
+        ),
+      ];
+    final lanes = FakeLanesController(
+      'server',
+      LaneState(lanes: {chatLane.id: chatLane}),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        outboxTimerProvider.overrideWithValue((_, _) => _DormantTimer()),
+        laneClientProvider('server').overrideWithValue(client),
+        lanesControllerProvider('server').overrideWith(() => lanes),
+      ],
+    );
+    addTearDown(container.dispose);
+    tester.view.physicalSize = const Size(390, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: IosTheme.material(Brightness.light),
+          home: ChatScreen(
+            serverId: 'server',
+            lane: chatLane,
+            now: DateTime.utc(2026, 12, 11, 12),
+            timeZoneOffset: Duration.zero,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(ActivityBlockView), findsNWidgets(2));
+    expect(
+      find.descendant(
+        of: find.byType(ActivityBlockView),
+        matching: find.byType(ChatTimestamp),
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets(
     'missing or invalid timestamps render no clock and do not crash',
     (tester) async {
@@ -209,11 +368,9 @@ void main() {
     },
   );
 
-  testWidgets('adding a clock to a streaming row keeps the scroll offset', (
+  testWidgets('a streaming row reserves its clock slot, keeping layout still', (
     tester,
   ) async {
-    final controller = ScrollController();
-    addTearDown(controller.dispose);
     var showTime = false;
     late StateSetter rebuild;
     await tester.pumpWidget(
@@ -222,35 +379,35 @@ void main() {
           body: StatefulBuilder(
             builder: (context, setState) {
               rebuild = setState;
-              return ListView.builder(
-                controller: controller,
-                reverse: true,
-                itemCount: 20,
-                itemBuilder: (context, index) => index == 0
-                    ? MessageView(
-                        message: message(
-                          'stream',
-                          role: 'assistant',
-                          text: 'Đang stream',
-                        ),
-                        busy: true,
-                        showTime: showTime,
-                        now: _now,
-                        timeZoneOffset: _offset,
-                      )
-                    : SizedBox(height: 80, child: Text('cũ $index')),
+              return Column(
+                children: [
+                  MessageView(
+                    message: message(
+                      'stream',
+                      role: 'assistant',
+                      text: 'Đang stream',
+                    ),
+                    busy: true,
+                    showTime: showTime,
+                    now: _now,
+                    timeZoneOffset: _offset,
+                  ),
+                  const SizedBox(key: ValueKey('below-stream'), height: 40),
+                ],
               );
             },
           ),
         ),
       ),
     );
-    controller.jumpTo(400);
-    await tester.pump();
-    final before = controller.offset;
+    final before = tester.getTopLeft(
+      find.byKey(const ValueKey('below-stream')),
+    );
     rebuild(() => showTime = true);
     await tester.pump();
-    expect(controller.offset, before);
+    final after = tester.getTopLeft(find.byKey(const ValueKey('below-stream')));
+    expect(after, before);
+    expect(find.byType(ChatTimestamp), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }
