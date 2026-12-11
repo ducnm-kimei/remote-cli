@@ -281,10 +281,15 @@ pinned sessions are never treated as workers. The card has no transcript, so
 included; logs carry only pid, backend and the folder's basename.
 
 While the process is alive the card is `running`. When the tracked pid
-disappears the card is finalized in place as `finished` (or `stopped` when an
-exit/error status is already known) and the same card id is kept. Evidence that
-disappears while the process still runs removes the card so the session becomes
-visible again. A finished card ages out of the bounded in-memory cache.
+disappears the card is finalized in place as `stopped` unless the bridge already
+holds a trustworthy exit status; `finished` is only used for a known clean exit
+(exit code `0`). A missing or unknown exit code (for example a workflow process
+the bridge does not own) is never guessed as `finished`. The same card id is
+kept. Evidence that disappears while the process still runs removes the card so
+the session becomes visible again. A finished card ages out of the bounded
+in-memory cache. Repeated scans reuse the cached worker and a short-lived
+transcript-miss cache, so unchanged processes do not re-enumerate transcripts or
+re-run `lsof` for a cwd.
 
 ## Cross-CLI parents (task 143)
 

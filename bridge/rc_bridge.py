@@ -8724,6 +8724,8 @@ class Bridge:
         self.worker_watch = {}
         self.worker_hidden_seen = set()
         self.process_workers = {}
+        self.process_cwd_cache = {}
+        self.transcript_misses = {}
         self.background_phantoms = set()
         self.background_processes = {}
         self.background_pending = []
@@ -12652,14 +12654,43 @@ class Bridge:
         return pids, directories
 
     def _session_transcript(self, sid):
+        misses = getattr(self, "transcript_misses", None)
+        if misses is None:
+            self.transcript_misses = misses = {}
+        missed_at = misses.get(sid)
+        if missed_at is not None and time.monotonic() - missed_at < 30:
+            return None
         account = sid.split(":", 1)[0] if ":" in sid else self.default_account
         if account not in getattr(self, "accounts", {}):
             account = self.default_account
         try:
             found = self.native_session(sid, account)
         except Exception:
-            return None
-        return found[1] if found else None
+            found = None
+        if found:
+            misses.pop(sid, None)
+            return found[1]
+        # `--no-session-persistence` phases never get a transcript. Remember the
+        # miss briefly so repeated scans do not re-enumerate the projects tree.
+        misses[sid] = time.monotonic()
+        if len(misses) > 512:
+            cutoff = time.monotonic() - 30
+            for key in [key for key, at in misses.items() if at < cutoff]:
+                misses.pop(key, None)
+        return None
+
+    def _process_cwd_cached(self, pid, started):
+        """`lsof` is slow: resolve a missing registry directory at most once per process."""
+        cache = getattr(self, "process_cwd_cache", None)
+        if cache is None:
+            self.process_cwd_cache = cache = {}
+        key = (pid, started)
+        if key not in cache:
+            try:
+                cache[key] = process_cwd(pid)
+            except Exception:
+                cache[key] = None
+        return cache[key]
 
     def _stored_user_owned(self, sid):
         """A session the user opened, pinned or renamed is never a worker."""
@@ -12736,7 +12767,9 @@ class Bridge:
                 if status not in ("finished", "stopped", "failed"):
                     status = self._process_exit_status(sid)
                 if status not in ("finished", "stopped", "failed"):
-                    status = "finished"
+                    # No trustworthy exit code (e.g. a workflow process the bridge
+                    # does not own): never guess a clean exit.
+                    status = "stopped"
                 cache[sid] = dict(old, live=False, status=status, updatedAt=moment)
                 finished.append(sid)
             for sid in removed:
@@ -12790,13 +12823,15 @@ class Bridge:
             directory = registry_dirs.get(sid)
             if row.get("headless"):
                 if not directory:
-                    try:
-                        directory = process_cwd(pid)
-                    except Exception:
-                        directory = None
+                    directory = self._process_cwd_cached(pid, row.get("started"))
                 headless[sid] = (pid, row.get("started"), directory)
             elif directory:
                 interactive[sid] = (pid, directory)
+        cache = getattr(self, "process_cwd_cache", None)
+        if cache:
+            live = {(pid, row.get("started")) for pid, row in processes.items()}
+            for key in [key for key in cache if key not in live]:
+                cache.pop(key, None)
         parents = {}
         for sid, (pid, directory) in interactive.items():
             if not policy.is_task(directory):
@@ -12807,6 +12842,7 @@ class Bridge:
             except Exception:
                 continue
             parents.setdefault(os.path.realpath(directory), []).append(sid)
+        workers = getattr(self, "process_workers", {})
         confirmed = {}
         for sid, (pid, start, directory) in headless.items():
             if sid in interactive or not directory or not policy.is_task(directory):
@@ -12817,7 +12853,11 @@ class Bridge:
                     continue
             except Exception:
                 continue
-            if self._stored_user_owned(sid) or self._session_transcript(sid) is not None:
+            cached = workers.get(sid)
+            unchanged = bool(cached and cached.get("live") and cached.get("pid") == pid and
+                             cached.get("started") == start and cached.get("directory") == directory)
+            if not unchanged and (self._stored_user_owned(sid) or
+                                  self._session_transcript(sid) is not None):
                 continue
             candidates = [parent for parent in parents.get(os.path.realpath(directory), ())
                           if parent != sid]
