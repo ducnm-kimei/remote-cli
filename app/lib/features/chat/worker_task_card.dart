@@ -5,6 +5,7 @@ import '../../core/agents/cli_logo.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
 import '../../ui/theme/ios_theme.dart';
+import 'message_time.dart';
 
 /// A coding worker reported by the bridge as an in-chat progress card (task 157).
 class WorkerTask {
@@ -70,10 +71,16 @@ class WorkerTask {
 }
 
 class WorkerTaskCard extends StatelessWidget {
-  const WorkerTaskCard({super.key, required this.task, this.onOpen});
+  const WorkerTaskCard({
+    super.key,
+    required this.task,
+    this.onOpen,
+    this.timeLabel,
+  });
 
   final WorkerTask task;
   final VoidCallback? onOpen;
+  final String? timeLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -119,6 +126,17 @@ class WorkerTaskCard extends StatelessWidget {
                           ),
                         ],
                       ),
+                      if (timeLabel != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: ChatTimestamp(
+                              key: const ValueKey('worker-task-time'),
+                              label: timeLabel!,
+                            ),
+                          ),
+                        ),
                       if (fraction != null) ...[
                         const SizedBox(height: 8),
                         Row(
