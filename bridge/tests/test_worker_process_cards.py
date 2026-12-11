@@ -108,13 +108,57 @@ class ProcessWorkerCardsTest(unittest.TestCase):
             self.assertIn(key, card)
         self.assertNotIn(str(self.work), json.dumps(card))
 
-    def test_process_exit_finishes_the_card_in_place(self):
+    def test_process_exit_without_exit_code_stops_the_card_in_place(self):
         self.fixture()
         (first,) = self.cards(self.parent_sid)
         self.scan(child=False)
         (second,) = self.cards(self.parent_sid)
         self.assertEqual(second["id"], first["id"])
-        self.assertEqual(second["status"], "finished")
+        self.assertEqual(second["status"], "stopped")
+
+    def test_repeated_scans_do_not_rerun_find_or_lsof(self):
+        task_b = self.work / "proj-s15-04"
+        task_b.mkdir()
+        rows = rc.ProcessSnapshot()
+        rows[self.parent_pid] = {"ppid": 1, "started": self.started,
+                                 "backend": "claude", "headless": False}
+        registry_pids = {self.parent_pid: self.parent_sid}
+        registry_dirs = {self.parent_sid: str(self.task)}
+        for index in range(10):
+            pid = 43001 + index
+            native = str(uuid.uuid4())
+            rows[pid] = {"ppid": 1, "started": self.started,
+                         "backend": "claude", "headless": True}
+            registry_pids[pid] = self.scoped(native)
+            registry_dirs[self.scoped(native)] = str(self.task)
+        for index in range(10):
+            pid = 43101 + index
+            native = str(uuid.uuid4())
+            rows[pid] = {"ppid": 1, "started": self.started,
+                         "backend": "claude", "headless": True}
+            registry_pids[pid] = self.scoped(native)  # No directory: needs lsof.
+        files = self.bridge.file_accounts[self.bridge.default_account]
+        calls = {"find": 0, "cwd": 0}
+        original_find = files.find
+
+        def counting_find(sid):
+            calls["find"] += 1
+            return original_find(sid)
+
+        def counting_cwd(pid):
+            calls["cwd"] += 1
+            return str(task_b)
+
+        with mock.patch.object(files, "find", side_effect=counting_find), \
+                mock.patch.object(rc, "process_cwd", side_effect=counting_cwd):
+            self.bridge._refresh_process_workers(rows, registry_pids=registry_pids,
+                                                 registry_dirs=registry_dirs)
+            first = dict(calls)
+            for _ in range(3):
+                self.bridge._refresh_process_workers(rows, registry_pids=registry_pids,
+                                                     registry_dirs=registry_dirs)
+        self.assertEqual(first, {"find": 20, "cwd": 10})
+        self.assertEqual(calls, first)
 
     def test_two_interactive_sessions_keep_the_process_visible(self):
         self.fixture(interactive=2)
