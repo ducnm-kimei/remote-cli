@@ -5196,6 +5196,7 @@ class AntigravityAdapter:
         self.native_ttl = self.NATIVE_SECONDS
         self.refresh_lock = threading.Lock()
         self.native_lock = threading.Lock()
+        self.profile_ready = False  # True once a first profile has been published
         self.refresh_wanted = threading.Event()
         self.refresh_thread = None
         self.active_client = None
@@ -5308,9 +5309,10 @@ class AntigravityAdapter:
         if self.profile_at is not None and time.monotonic() - self.profile_at < 30:
             return
         if not self.profile_lock.acquire(blocking=False):
-            if self.profile_at is None:
-                # Nothing is known yet (no binary/settings/ACP flags): wait for the probe that is
-                # already running instead of reading a blank profile, e.g. a refresh thread vs a send.
+            if not self.profile_ready:
+                # Nothing was ever published (no binary/settings/ACP flags): wait for the first probe
+                # that is already running instead of reading a blank profile (refresh thread vs a send).
+                # A warm refresh keeps serving the previously verified profile and never waits.
                 with self.profile_lock:
                     pass
             return
@@ -5334,7 +5336,8 @@ class AntigravityAdapter:
                             candidate.capabilities[key] = self.capabilities[key]
                 self.__dict__.update(binary=candidate.binary, version=candidate.version,
                     acp=candidate.acp, settings=candidate.settings, capabilities=candidate.capabilities,
-                    prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic())
+                    prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic(),
+                    profile_ready=True)
         finally:
             self.profile_lock.release()
 
@@ -12671,6 +12674,15 @@ class Bridge:
     def hide_workers(self, rows):
         """Drop workers from a list page and re-home their children to the nearest visible row."""
         rows = list(rows)
+        try:
+            return self._hide_workers(rows)
+        except Exception as error:
+            # Unsure means visible: a failure must never hide or drop a user's session.
+            if getattr(self, "log", None) is not None:
+                log_internal_error(self.log, "sessions.worker_hide_error", error)
+            return rows
+
+    def _hide_workers(self, rows):
         candidates = [row for row in rows if self._worker_candidate(row)]
         if not candidates:
             return rows
@@ -14034,7 +14046,9 @@ class Bridge:
         try:
             cards = self.worker_cards(sid)
         except Exception as error:
-            log_internal_error(self.log, "sessions.worker_card_error", error)
+            # Cards are an overlay: never fail the history read (also tolerates partial embedders).
+            if getattr(self, "log", None) is not None:
+                log_internal_error(self.log, "sessions.worker_card_error", error)
             return rows
         if not cards:
             return rows
