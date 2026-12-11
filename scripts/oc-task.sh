@@ -17,6 +17,7 @@ for dep in $(task_field "$spec" depends | tr -d '[]",'); do
     || die "task $id phụ thuộc task $dep chưa merge vào main"
 done
 
+"$ROOT/scripts/clean-worktrees.sh" || true
 git -C "$ROOT" fetch -q origin main
 if [[ ! -d "$wt" ]]; then
   git -C "$ROOT" worktree add -q -b "$br" "$wt" origin/main
