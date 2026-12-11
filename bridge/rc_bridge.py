@@ -8821,6 +8821,9 @@ class Bridge:
         self.page_flights_lock = threading.Lock()
         self.page_cache_seconds = 2.0
         self.worker_hidden_seen = set()
+        self.process_workers = {}
+        self.process_cwd_cache = {}
+        self.transcript_misses = {}
         self.background_phantoms = set()
         self.background_processes = {}
         self.background_pending = []
@@ -9544,6 +9547,7 @@ class Bridge:
                 helper_pids = {process.pid for process in self.helper_processes}
             excluded = excluded_processes(processes, set(roots) | helper_pids)
             snapshots, registry, indexes = {}, dict(roots), {}
+            registry_dirs = {}
             background_pids = set()
             unreadable = set()
 
@@ -9559,6 +9563,10 @@ class Bridge:
                     snapshots[aid] = signals.snapshot(excluded, processes=processes)
                     registry.update({pid: native if self.legacy_projects else aid + ":" + native
                                      for pid, native in signals.pids.items()})
+                    for native, value in signals.live_sessions.items():
+                        directory = value.get("directory") if isinstance(value, dict) else None
+                        if isinstance(directory, str) and directory:
+                            registry_dirs[native if self.legacy_projects else aid + ":" + native] = directory
                     live = snapshots[aid][1]
                     background_pids.update(pid for pid, native in signals.pids.items()
                                            if live.get(native, {}).get("liveKind") in BACKGROUND_KINDS)
@@ -9583,6 +9591,11 @@ class Bridge:
             live = self._process_signals(processes, excluded, indexes, registry, links,
                                          environments=environments, background=background_pids)
             mark("signals_ms")
+            try:
+                self._refresh_process_workers(processes, registry_pids=registry,
+                                             registry_dirs=registry_dirs)
+            except Exception as error:
+                log_internal_error(self.log, "sessions.process_worker_error", error)
             with self.lock:
                 self.check_open()
                 if observed_at >= self.signals_at:
@@ -12807,6 +12820,251 @@ class Bridge:
 
     # ---- Coding workers: shown as progress cards inside the opener's messages ----
 
+    def _claude_process_registry(self):
+        """Current pid->session and session->cwd maps from the Claude registries."""
+        pids, directories = {}, {}
+        for aid, signals in list(getattr(self, "claude_signals", {}).items()):
+            try:
+                entries = list(signals.pids.items())
+                live = list(signals.live_sessions.items())
+            except Exception:
+                continue
+            for pid, native in entries:
+                if isinstance(native, str) and native:
+                    pids[pid] = native if self.legacy_projects else aid + ":" + native
+            for native, value in live:
+                directory = value.get("directory") if isinstance(value, dict) else None
+                if isinstance(directory, str) and directory:
+                    directories[native if self.legacy_projects else aid + ":" + native] = directory
+        return pids, directories
+
+    def _session_transcript(self, sid):
+        misses = getattr(self, "transcript_misses", None)
+        if misses is None:
+            self.transcript_misses = misses = {}
+        missed_at = misses.get(sid)
+        if missed_at is not None and time.monotonic() - missed_at < 30:
+            return None
+        account = sid.split(":", 1)[0] if ":" in sid else self.default_account
+        if account not in getattr(self, "accounts", {}):
+            account = self.default_account
+        try:
+            found = self.native_session(sid, account)
+        except Exception:
+            found = None
+        if found:
+            misses.pop(sid, None)
+            return found[1]
+        # `--no-session-persistence` phases never get a transcript. Remember the
+        # miss briefly so repeated scans do not re-enumerate the projects tree.
+        misses[sid] = time.monotonic()
+        if len(misses) > 512:
+            cutoff = time.monotonic() - 30
+            for key in [key for key, at in misses.items() if at < cutoff]:
+                misses.pop(key, None)
+        return None
+
+    def _process_cwd_cached(self, pid, started):
+        """`lsof` is slow: resolve a missing registry directory at most once per process."""
+        cache = getattr(self, "process_cwd_cache", None)
+        if cache is None:
+            self.process_cwd_cache = cache = {}
+        key = (pid, started)
+        if key not in cache:
+            try:
+                cache[key] = process_cwd(pid)
+            except Exception:
+                cache[key] = None
+        return cache[key]
+
+    def _stored_user_owned(self, sid):
+        """A session the user opened, pinned or renamed is never a worker."""
+        try:
+            with self.lock:
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+        except Exception:
+            return True  # Unknown means visible.
+        if not row:
+            return False
+        try:
+            value = json.loads(row[0])
+        except (TypeError, ValueError):
+            return True
+        return bool(value.get("origin") in ("app", "desktop") or value.get("interactiveSession") or
+                    value.get("titleCustom") or value.get("titleChosen"))
+
+    def _process_worker_card(self, sid):
+        entry = getattr(self, "process_workers", {}).get(sid)
+        if not entry:
+            return None
+        key = self.relation_key("claude", sid)
+        started = entry.get("startedAt") or now()
+        return {"id": "worker:" + key, "type": "workerTask", "role": "system", "backend": "claude",
+                "status": entry.get("status") or ("running" if entry.get("live") else "finished"),
+                "progress": None, "title": WORKER_TITLE, "startedAt": started,
+                "updatedAt": entry.get("updatedAt") or started, "createdAt": started,
+                "parts": [], "sessionId": None}
+
+    def _process_exit_status(self, sid):
+        """Exit code already held by the bridge for a process it owns, else unknown."""
+        runtime = self.runtimes.get(sid)
+        process = getattr(runtime, "process", None)
+        if process is None:
+            return None
+        try:
+            code = process.poll()
+        except Exception:
+            return None
+        if code is None:
+            return None
+        return "finished" if code == 0 else "stopped"
+
+    def _update_process_workers(self, confirmed, processes):
+        moment = now()
+        started, finished, removed = [], [], []
+        with self.lock:
+            cache = getattr(self, "process_workers", None)
+            if cache is None:
+                self.process_workers = cache = {}
+            previous = dict(cache)
+            for sid, entry in confirmed.items():
+                old = previous.get(sid)
+                if old and not old.get("live"):
+                    continue  # A completed run is not revived by a lingering registry file.
+                if old is None:
+                    started.append((sid, entry))
+                start = entry.get("started")
+                stamp = timestamp(start) if isinstance(start, (int, float)) else moment
+                cache[sid] = {"parent": entry["parent"], "pid": entry["pid"], "started": start,
+                              "directory": entry["directory"], "live": True, "status": "running",
+                              "startedAt": old.get("startedAt") if old else stamp, "updatedAt": moment}
+            for sid, old in previous.items():
+                if sid in confirmed or not old.get("live"):
+                    continue
+                record = processes.get(old.get("pid")) if isinstance(old.get("pid"), int) else None
+                alive = bool(record and (old.get("started") is None or
+                                         record.get("started") == old.get("started")))
+                if alive:
+                    # Evidence disappeared while the process still runs: show it again.
+                    removed.append(sid)
+                    continue
+                status = old.get("exitStatus")
+                if status not in ("finished", "stopped", "failed"):
+                    status = self._process_exit_status(sid)
+                if status not in ("finished", "stopped", "failed"):
+                    # No trustworthy exit code (e.g. a workflow process the bridge
+                    # does not own): never guess a clean exit.
+                    status = "stopped"
+                cache[sid] = dict(old, live=False, status=status, updatedAt=moment)
+                finished.append(sid)
+            for sid in removed:
+                cache.pop(sid, None)
+            if len(cache) > 512:
+                for sid in sorted(cache, key=lambda key: timestamp_seconds(cache[key].get("updatedAt"))):
+                    if len(cache) <= 512:
+                        break
+                    if not cache[sid].get("live"):
+                        cache.pop(sid, None)
+        for sid, entry in started:
+            self.log.info("sessions.process_worker status=started pid=%d backend=claude dir=%s",
+                          entry["pid"], os.path.basename(os.path.normpath(entry["directory"])))
+            # The card is published by the background pass (158): watch the opener now.
+            self._watch_worker_parent(self.relation_key("claude", entry["parent"]))
+        for sid in finished:
+            self.log.info("sessions.process_worker status=%s backend=claude",
+                          cache.get(sid, {}).get("status", "stopped"))
+        if started or finished:
+            self.request_worker_publish()
+        for sid in removed:
+            try:
+                self.bus.emit("session.updated", sid, {"id": sid, "backend": "claude", "worker": False},
+                              "claude")
+            except Exception:
+                pass
+
+    def _refresh_process_workers(self, processes, process_sessions=None, registry_pids=None,
+                                 registry_dirs=None):
+        """A headless `claude -p` process beside exactly one live task session is a worker.
+
+        Every condition must hold; anything uncertain leaves the session visible.
+        """
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not getattr(processes, "available", True):
+            return
+        if process_sessions is None:
+            with self.lock:
+                process_sessions = dict(self.process_sessions)
+        if registry_pids is None or registry_dirs is None:
+            found_pids, found_dirs = self._claude_process_registry()
+            registry_pids = registry_pids if registry_pids is not None else found_pids
+            registry_dirs = registry_dirs if registry_dirs is not None else found_dirs
+        interactive, headless = {}, {}
+        ambiguous_parent = False
+        for pid, row in processes.items():
+            if row.get("backend") != "claude":
+                continue
+            sid = registry_pids.get(pid)
+            if not sid:
+                record = process_sessions.get(pid)
+                key = record[1] if isinstance(record, (tuple, list)) and len(record) == 2 else None
+                if isinstance(key, str) and key.startswith("claude:"):
+                    sid = key.split(":", 1)[1]
+            if not sid:
+                continue
+            directory = registry_dirs.get(sid)
+            if row.get("headless"):
+                if not directory:
+                    directory = self._process_cwd_cached(pid, row.get("started"))
+                headless[sid] = (pid, row.get("started"), directory)
+            elif directory:
+                interactive[sid] = (pid, directory)
+            else:
+                # An interactive session whose cwd is unknown could be a second
+                # parent of any task folder: keep every headless process visible.
+                ambiguous_parent = True
+        cache = getattr(self, "process_cwd_cache", None)
+        if cache:
+            live = {(pid, row.get("started")) for pid, row in processes.items()}
+            for key in [key for key in cache if key not in live]:
+                cache.pop(key, None)
+        parents = {}
+        for sid, (pid, directory) in interactive.items():
+            if not policy.is_task(directory):
+                continue
+            try:
+                if self.session_links.pinned(self.relation_key("claude", sid)):
+                    continue
+            except Exception:
+                continue
+            parents.setdefault(os.path.realpath(directory), []).append(sid)
+        workers = getattr(self, "process_workers", {})
+        confirmed = {}
+        for sid, (pid, start, directory) in headless.items():
+            if ambiguous_parent:
+                # A second interactive parent without a directory cannot be ruled out.
+                continue
+            if sid in interactive or not directory or not policy.is_task(directory):
+                continue
+            key = self.relation_key("claude", sid)
+            try:
+                if self.session_links.pinned(key) or self.session_links.parent(key):
+                    continue
+            except Exception:
+                continue
+            cached = workers.get(sid)
+            unchanged = bool(cached and cached.get("live") and cached.get("pid") == pid and
+                             cached.get("started") == start and cached.get("directory") == directory)
+            if not unchanged and (self._stored_user_owned(sid) or
+                                  self._session_transcript(sid) is not None):
+                continue
+            candidates = [parent for parent in parents.get(os.path.realpath(directory), ())
+                          if parent != sid]
+            if len(candidates) != 1:
+                continue
+            confirmed[sid] = {"parent": candidates[0], "pid": pid, "started": start,
+                              "directory": directory}
+        self._update_process_workers(confirmed, processes)
+
     @staticmethod
     def _worker_candidate(row):
         """Cheap row-only evidence: headless, not user-owned, not renamed."""
@@ -12868,12 +13126,18 @@ class Bridge:
             return rows
 
     def _hide_workers(self, rows):
-        candidates = [row for row in rows if self._worker_candidate(row)]
+        with self.lock:
+            process_parents = {sid: "claude:" + entry["parent"]
+                               for sid, entry in getattr(self, "process_workers", {}).items()
+                               if entry.get("live") and isinstance(entry.get("parent"), str)}
+        candidates = [row for row in rows
+                      if self._worker_candidate(row) or row["id"] in process_parents]
         if not candidates:
             return rows
         keys = {row["id"]: self.relation_key(row["backend"], row["id"]) for row in candidates}
         # Classified Claude rows already carry the opener from the batched read.
-        openers = {row["id"]: self._opener_key(row) for row in candidates}
+        openers = {row["id"]: process_parents.get(row["id"]) or self._opener_key(row)
+                   for row in candidates}
         missing = [keys[row["id"]] for row in candidates
                    if row["backend"] == "codex" and not openers[row["id"]]]
         if missing:
@@ -13157,6 +13421,25 @@ class Bridge:
                         next_frontier.append(child_key)
             frontier = next_frontier
             depth += 1
+        # Phase processes started by a script (task 160) carry no relation row: they come
+        # from the in-memory process cache, so they cost no I/O and compete for the M slots.
+        known = {card["id"] for card in found}
+        workers = getattr(self, "process_workers", {})
+        for child, entry in list(workers.items()):
+            if entry.get("parent") != sid:
+                continue
+            try:
+                pinned = self.session_links.pinned(self.relation_key("claude", child))
+            except Exception:
+                pinned = False
+            if pinned:
+                workers.pop(child, None)
+                continue
+            card = self._process_worker_card(child)
+            if card is None or card["id"] in known:
+                continue
+            known.add(card["id"])
+            found.append(card)
         found.sort(key=lambda item: (timestamp_seconds(item["startedAt"]), item["id"]))
         cards = found[-limit:] if limit > 0 else []
         extras = len(found) - len(cards)
