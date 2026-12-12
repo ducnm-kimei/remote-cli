@@ -9384,6 +9384,8 @@ class Bridge:
     def accounts_changed(self):
         self.info_cache = None
         self.account_probes.invalidate()
+        # Account visibility changes the session list: do not reuse a cached page.
+        self.bus.bump()
         self.bus.emit("accounts.updated", "", {}, "claude")
 
     def add_account(self, body):

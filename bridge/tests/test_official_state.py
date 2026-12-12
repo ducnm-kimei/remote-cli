@@ -122,7 +122,8 @@ class OfficialStateTest(unittest.TestCase):
         cached_at = self.bridge.info_at
         for remaining in (2, 1, 0):
             self.bridge.scan_at = None
-            self.request("/sessions?backend=claude")
+            # Task 158 caches identical pages: ask for a fresh one to rescan.
+            self.request("/sessions?backend=claude&refresh=1")
             with mock.patch.object(rc.ClaudeSignals, "snapshot", side_effect=AssertionError("Info rescanned registry")), mock.patch.object(
                     self.bridge.credentials, "status", side_effect=AssertionError("Info bypassed auth cache")):
                 for endpoint in ("/info", "/info?auth=false"):
