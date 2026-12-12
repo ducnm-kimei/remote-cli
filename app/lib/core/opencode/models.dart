@@ -123,6 +123,9 @@ class OpencodeSession {
     this.projectId = '',
     this.directory = '',
     this.parentId,
+    this.parentSessionId,
+    this.treeParentId,
+    this.treeParentVerified = false,
     this.title = 'Lane chưa có tiêu đề',
     this.updatedAt,
     this.createdAt,
@@ -139,6 +142,9 @@ class OpencodeSession {
   final BackgroundWork backgroundWork;
   final String directory;
   final String? parentId;
+  final String? parentSessionId;
+  final String? treeParentId;
+  final bool treeParentVerified;
   final String title;
   final DateTime? updatedAt;
   final DateTime? createdAt;
@@ -151,6 +157,9 @@ class OpencodeSession {
   factory OpencodeSession.fromJson(Map<String, dynamic> json) {
     final time = jsonObject(json['time']);
     final location = jsonObject(json['location']);
+    final opener = jsonObject(jsonObject(json['metadata'])['rcParent']);
+    final openerBackend = AgentBackendId.parse(opener['backend']);
+    final openerId = jsonString(opener['id']);
     return OpencodeSession(
       id: jsonString(json['id']) ?? '',
       projectId: jsonString(json['projectID']) ?? '',
@@ -160,6 +169,15 @@ class OpencodeSession {
           jsonString(location['directory']) ??
           '',
       parentId: jsonString(json['parentID']),
+      parentSessionId:
+          jsonString(json['parentSessionId']) ??
+          (openerBackend == null || openerId == null
+              ? null
+              : openerId.startsWith('${openerBackend.name}:')
+              ? openerId
+              : '${openerBackend.name}:$openerId'),
+      treeParentId: jsonString(json['treeParentId']),
+      treeParentVerified: json['treeParentVerified'] == true,
       backend: AgentBackendId.parse(json['backend']) ?? AgentBackendId.opencode,
       title: jsonString(json['title']) ?? 'Lane chưa có tiêu đề',
       updatedAt: jsonTime(time['updated']) ?? jsonTime(time['created']),
@@ -182,6 +200,10 @@ class OpencodeSession {
     'title': title,
     if (backend != AgentBackendId.opencode) 'backend': backend.name,
     if (parentId != null) 'parentID': parentId,
+    if (parentSessionId != null) 'parentSessionId': parentSessionId,
+    if (treeParentId != null || treeParentVerified)
+      'treeParentId': treeParentId,
+    if (treeParentVerified) 'treeParentVerified': true,
     ...?lastAssistantResponse?.toJson(),
     if (updatedAt != null || createdAt != null || archivedAt != null)
       'time': {

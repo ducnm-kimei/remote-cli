@@ -43,6 +43,7 @@ class Lane {
     this.liveKind,
     this.parentSessionId,
     this.treeParentId,
+    this.treeParentVerified = false,
     this.waitingFor,
     this.projectRoot,
     this.model,
@@ -64,6 +65,7 @@ class Lane {
   final String? liveKind;
   final String? parentSessionId;
   final String? treeParentId;
+  final bool treeParentVerified;
   final String? waitingFor;
   String get key =>
       backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
@@ -143,6 +145,7 @@ class Lane {
     String? parentSessionId,
     String? treeParentId,
     bool clearTreeParentId = false,
+    bool? treeParentVerified,
     String? waitingFor,
     bool clearWaitingFor = false,
     String? model,
@@ -164,6 +167,7 @@ class Lane {
     liveKind: liveKind ?? this.liveKind,
     parentSessionId: parentSessionId ?? this.parentSessionId,
     treeParentId: clearTreeParentId ? null : treeParentId ?? this.treeParentId,
+    treeParentVerified: treeParentVerified ?? this.treeParentVerified,
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     model: clearModel ? null : model ?? this.model,
     backgroundWork: backgroundWork ?? this.backgroundWork,
@@ -238,6 +242,7 @@ class LaneState {
     Map<String, Map<String, dynamic>> questionDetails = const {},
     Set<String> childSessionIds = const {},
     Map<String, String> sessionParents = const {},
+    Map<String, String> displayParents = const {},
     this.isLoading = false,
     this.hasSnapshot = false,
     this.reconnecting = false,
@@ -249,7 +254,8 @@ class LaneState {
        permissionDetails = Map.unmodifiable(permissionDetails),
        questionDetails = Map.unmodifiable(questionDetails),
        childSessionIds = Set.unmodifiable(childSessionIds),
-       sessionParents = Map.unmodifiable(sessionParents);
+       sessionParents = Map.unmodifiable(sessionParents),
+       displayParents = Map.unmodifiable(displayParents);
 
   final List<OpencodeProject> projects;
   final Map<String, Lane> lanes;
@@ -259,6 +265,7 @@ class LaneState {
   final Map<String, Map<String, dynamic>> questionDetails;
   final Set<String> childSessionIds;
   final Map<String, String> sessionParents;
+  final Map<String, String> displayParents;
   final bool isLoading;
   final bool hasSnapshot;
   final bool reconnecting;
@@ -356,6 +363,7 @@ class LaneState {
     Map<String, Map<String, dynamic>>? questionDetails,
     Set<String>? childSessionIds,
     Map<String, String>? sessionParents,
+    Map<String, String>? displayParents,
     bool? isLoading,
     bool? hasSnapshot,
     bool? reconnecting,
@@ -370,6 +378,7 @@ class LaneState {
     questionDetails: questionDetails ?? this.questionDetails,
     childSessionIds: childSessionIds ?? this.childSessionIds,
     sessionParents: sessionParents ?? this.sessionParents,
+    displayParents: displayParents ?? this.displayParents,
     isLoading: isLoading ?? this.isLoading,
     hasSnapshot: hasSnapshot ?? this.hasSnapshot,
     reconnecting: reconnecting ?? this.reconnecting,

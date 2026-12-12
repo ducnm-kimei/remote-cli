@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -6213,6 +6213,7 @@ class CodexAdapter:
                      "models", "rename", "delete", "archive", "complete", "compact", "forceArchive",
                      "permissionAutomation")},
                     protocol=self.protocol, permissionMode="interactive", imageInput=image_input,
+                    sessionTree=True,
                     **({} if image_input else {"imageInputReason": "Model Codex hiện có chỉ nhận văn bản."})))
         except ApiError:
             profile.update(compatibility="unsupported_protocol", controlReason=codex_protocol_error().message)
@@ -10941,8 +10942,18 @@ class Bridge:
         result = self.relation_check_result(session, except_opened)
         return result["blocked"] or result["readyAt"] is not None and self.clock() < result["readyAt"]
 
+    def _active_sprint_descendant(self, session):
+        directory = session.get("directory")
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not policy.is_leader(directory):
+            return False
+        live = tuple(getattr(self, "process_live", {}).values())
+        return any(value.get("status") in ("active", "busy") and
+                   self._sprint_matches(value.get("directory"), directory) for value in live)
+
     def relation_check_result(self, session, except_opened=None):
-        if (self.background_work.get(session["id"]) or {}).get("count"):
+        if ((self.background_work.get(session["id"]) or {}).get("count") or
+                self._active_sprint_descendant(session)):
             return {"blocked": True, "readyAt": None, "hasChildren": True, "reason": "child_running"}
         if session["backend"] == "claude":
             self.discover_session_children(session["id"])
@@ -10954,6 +10965,8 @@ class Bridge:
         key = self.relation_key(session["backend"], session["id"])
         if (self.background_work.get(session["id"]) or {}).get("count"):
             return ("background", "child_running")
+        if self._active_sprint_descendant(session):
+            return ("sprint", "child_running")
         if self.session_links.held(key):
             return ("held", "child_running")
         result = self.relation_check_result(session)
@@ -10968,6 +10981,57 @@ class Bridge:
                               for child, parent in db.execute("SELECT opened,opener FROM edges")],
                     "degraded": self.session_links.degraded or self.session_links.native_degraded or
                                 bool(self.session_links.native_unknown_projects)}
+
+    def display_session_parents(self, body):
+        """Resolve app-visible rows without adding guessed edges to the ledger."""
+        sessions = body.get("sessions")
+        if not isinstance(sessions, list) or len(sessions) > 1024:
+            raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.")
+        rows = {}
+        try:
+            for row in sessions:
+                key = session_ref(row)
+                if not isinstance(row.get("directory"), str) or len(row["directory"]) > 4096:
+                    raise ValueError("Invalid directory")
+                rows.setdefault(key, row)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.") from None
+
+        # The native app snapshot includes OpenCode leaders outside of the
+        # bridge's process-only rows. Apply the same server sprint configuration
+        # to these rows without converting a display group into launch evidence.
+        parents = self.session_links.tree_parents(rows)
+        policy = self.attach_policy
+        leaders = {}
+        for key, row in rows.items():
+            directory = row["directory"]
+            if policy.is_leader(directory):
+                project = self._lane_project(directory)
+                sprint = policy.lane_title(directory)
+                if project is not None and sprint:
+                    leaders.setdefault((project, sprint), []).append(key)
+
+        for key, row in rows.items():
+            directory = row["directory"]
+            if policy.is_leader(directory):
+                parents.pop(key, None)
+                continue
+            if parents.get(key) or row.get("explicitParent") is True or not policy.is_task(directory):
+                continue
+            project = self._lane_project(directory)
+            sprint = policy.lane_title(directory).split("-", 1)[0]
+            candidates = leaders.get((project, sprint), [])
+            if len(candidates) > 1:
+                # Explicit sprint names distinguish the real leader from old
+                # scratch sessions in the same working directory.
+                identity = re.compile(r"^" + re.escape(sprint) + r"(?:$|[ \t:·])", re.IGNORECASE)
+                candidates = [candidate for candidate in candidates
+                              if isinstance(rows[candidate].get("title"), str) and
+                              identity.match(rows[candidate]["title"])]
+            if len(candidates) == 1:
+                parents[key] = candidates[0]
+        return {"parents": [{"child": ref_json(key), "parent": ref_json(parent)}
+                            for key, parent in parents.items() if parent]}
 
     def discover_native_children(self, indexes):
         with self.session_links.native_scan_lock:
@@ -12460,6 +12524,7 @@ class Bridge:
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       "scriptSha256": SCRIPT_SHA256,
                       "managedBridge": MANAGED_BRIDGE,
+                      "displaySessionTree": True,
                       "guardedUpgrade": True,
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
@@ -12505,20 +12570,9 @@ class Bridge:
     def sessions(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
         return self.session_page(backend, limit, before, directory, account, archived)[0]
 
-    def classify_session(self, session, app_owned=False, waiting=False, parents=None, tree_parents=None,
-                         tree_known=True, directories=None, task_leaders=None):
-        if app_owned:
-            session["origin"] = "app"
-        session.setdefault("origin", "terminal")
+    def describe_session_tree(self, session, parents=None, tree_parents=None, tree_known=True,
+                              directories=None, task_leaders=None):
         sid = session["id"]
-        session["backgroundWork"] = self.background_work_value(sid)
-        if app_owned or session["origin"] in ("app", "desktop") or session.get("interactiveSession"):
-            self.remember_session_provenance(sid, False)
-        elif session.get("autoArchiveEligible") is True:
-            self.remember_session_provenance(sid, True)
-        runtime = self.runtimes.get(sid)
-        session.pop("liveKind", None)
-        session.pop("waitingFor", None)
         session.pop("parentSessionId", None)
         key = self.relation_key(session["backend"], sid)
         parent = self.session_links.parent(key) if parents is None else parents.get(key)
@@ -12573,6 +12627,23 @@ class Bridge:
         # Only an event carrying this marker may clear a parent the app already
         # knows; an unmarked legacy null is treated as "unknown".
         session["treeParentVerified"] = bool(tree_known or leader_root or task_leader)
+        return session
+
+    def classify_session(self, session, app_owned=False, waiting=False, parents=None, tree_parents=None,
+                         tree_known=True, directories=None, task_leaders=None):
+        if app_owned:
+            session["origin"] = "app"
+        session.setdefault("origin", "terminal")
+        sid = session["id"]
+        session["backgroundWork"] = self.background_work_value(sid)
+        if app_owned or session["origin"] in ("app", "desktop") or session.get("interactiveSession"):
+            self.remember_session_provenance(sid, False)
+        elif session.get("autoArchiveEligible") is True:
+            self.remember_session_provenance(sid, True)
+        runtime = self.runtimes.get(sid)
+        session.pop("liveKind", None)
+        session.pop("waitingFor", None)
+        self.describe_session_tree(session, parents, tree_parents, tree_known, directories, task_leaders)
         session["liveOnTerminal"] = False
         signal_row = None
         if session.get("backend") == "claude":
@@ -13393,11 +13464,11 @@ class Bridge:
         for another project/task directory is a task of its own and stays listed."""
         if not opener or pinned:
             return False
-        if row.get("backend") in ("opencode", "antigravity"):
-            # parentID is explicit evidence from the CLI, not a directory guess.
-            return True
         opener_directory = self._opener_directory(opener, known)
         directory = row.get("directory")
+        if row.get("backend") in ("opencode", "antigravity") and not (opener_directory and directory):
+            # Preserve native workers when there is no competing task directory.
+            return True
         return bool(opener_directory and directory and
                     os.path.realpath(opener_directory) == os.path.realpath(directory))
 
@@ -14032,8 +14103,11 @@ class Bridge:
                 if refresh:
                     self.codex.archive_inactive()
                 rows, cursor = self.codex.session_page(limit, before, directory, archived)
+                keys = [self.relation_key("codex", row["id"]) for row in rows]
+                parents = self.session_links.parents(keys)
+                tree_parents = self.session_links.tree_parents(keys)
                 for row in rows:
-                    row.setdefault("treeParentId", None)
+                    self.describe_session_tree(row, parents=parents, tree_parents=tree_parents)
                     row["backgroundWork"] = self.background_work_value(row["id"])
                 rows = self.hide_workers(rows)
                 return [row for row in rows if row["id"] not in self.background_suppressed], cursor
@@ -14326,7 +14400,7 @@ class Bridge:
             raise ApiError(404, "session_not_found", "Không tìm thấy session.")
         if sid.startswith("cdx:"):
             with self.codex.checked():
-                value = self.apply_lane_title(self.codex.session(sid))
+                value = self.apply_lane_title(self.describe_session_tree(self.codex.session(sid)))
                 value["backgroundWork"] = self.background_work_value(sid)
                 return value
         if sid.split(":")[-1] in self.helper_ids:
@@ -14342,9 +14416,6 @@ class Bridge:
             value["backgroundWork"] = self.background_work_value(sid)
             value.setdefault("title", "OpenCode")
             saved = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
-            parent_key = self.session_links.parent(self.relation_key("opencode", sid))
-            if parent_key:
-                value.setdefault("parentSessionId", parent_key.split(":", 1)[1])
             if saved:
                 row = json.loads(saved[0])
                 value["directory"] = value.get("directory") or row.get("directory") or ""
@@ -14359,6 +14430,12 @@ class Bridge:
                 for key in ("titleAuto", "titleChosen", "titleCustom"):
                     if row.get(key):
                         value[key] = row[key]
+            # Prefer ledger parents but preserve stored cross-CLI opener hints
+            # until a confirmed edge arrives.
+            stored_parent = value.get("parentSessionId")
+            self.describe_session_tree(value, tree_known=False)
+            if stored_parent and "parentSessionId" not in value:
+                value["parentSessionId"] = stored_parent
             return self.apply_lane_title(value)
         # Non-HTTP embedders can read a newly created transcript directly. This
         # lookup is scoped to the requested UUID; it does not rebuild the list.
@@ -16847,7 +16924,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, AttributeError):
             return "/:id"
         routes = ("/events", "/info", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/sessions",
-                  "/session-links", "/session-links/check", "/session-links/protect", "/projects/resolve",
+                  "/session-links", "/session-links/check", "/session-links/protect", "/session-links/tree", "/projects/resolve",
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
                   "/accounts/:id/restore", "/accounts/:id/logout", "/permissions/:id/reply",
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
@@ -17113,6 +17190,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, "invalid_schema_hash", "Không nhận ra schema Codex.")
                     status = bridge.codex.recover(digest, retry=body.get("retry") is True)
                     self.respond(200, {"status": status})
+                elif path == ["session-links", "tree"]:
+                    self.respond(200, bridge.display_session_parents(self.body()))
                 elif path == ["session-links", "check"]:
                     self.respond(200, bridge.relation_check(self.body()))
                 elif path == ["session-links", "protect"]:

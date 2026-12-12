@@ -85,6 +85,53 @@ class TreeOwnersTest(unittest.TestCase):
         rows, _ = self.bridge.session_page("claude")
         return {row["id"]: row for row in rows}
 
+    def test_detached_opencode_sprint_uses_only_designated_project_leader_for_display(self):
+        root = str(self.work)
+        rows = [
+            {"backend": "opencode", "id": "ses_active", "directory": root + "/spamkt-cook2-s15-22",
+             "title": "S15-22"},
+            {"backend": "opencode", "id": "ses_leader", "directory": root + "/spamkt-cook2-s15",
+             "title": "S15"},
+            {"backend": "opencode", "id": "ses_scratch", "directory": root + "/spamkt-cook2-s15",
+             "title": "Scratch"},
+            {"backend": "claude", "id": "other-leader", "directory": root + "/wcrm-cook2-S15",
+             "title": "S15"},
+        ]
+        result = self.bridge.display_session_parents({"sessions": rows})
+        self.assertEqual(result["parents"], [
+            {"child": {"backend": "opencode", "id": "ses_active"},
+             "parent": {"backend": "opencode", "id": "ses_leader"}},
+        ])
+        self.assertIsNone(self.bridge.session_links.parent("opencode:ses_active"))
+        self.bridge.process_live["ses_active"] = dict(rows[0], status="active")
+        self.assertEqual(self.bridge.relation_hold_detail(rows[1]), ("sprint", "child_running"))
+        self.assertNotEqual(self.bridge.relation_hold_detail(rows[3]), ("sprint", "child_running"))
+        rows[2]["title"] = "S15"
+        self.assertEqual(self.bridge.display_session_parents({"sessions": rows})["parents"], [])
+
+    def test_display_graph_and_wire_format_accept_each_backend_pair(self):
+        backends = ("opencode", "claude", "codex", "antigravity")
+        ids = {"opencode": "ses_opencode", "claude": self.scoped(str(uuid.uuid4())),
+               "codex": str(uuid.uuid4()), "antigravity": "agy:fixture"}
+        for child_backend in backends:
+            for parent_backend in backends:
+                with self.subTest(child=child_backend, parent=parent_backend):
+                    child = ids[child_backend] + "-" + parent_backend
+                    opener = ids[parent_backend]
+                    self.bridge.session_links.add_many([(parent_backend + ":" + opener,
+                                                             child_backend + ":" + child)])
+                    rows = [{"backend": child_backend, "id": child, "directory": str(self.work)}]
+                    result = self.bridge.display_session_parents({"sessions": rows})
+                    self.assertEqual(result["parents"], [
+                        {"child": {"backend": child_backend, "id": child},
+                         "parent": {"backend": parent_backend, "id": opener}},
+                    ])
+                    values = {"id": child, "backend": child_backend, "directory": str(self.work)}
+                    self.bridge.describe_session_tree(values)
+                    expected = (("cdx:" if child_backend == "codex" else "") + opener
+                                if child_backend == parent_backend else parent_backend + ":" + opener)
+                    self.assertEqual(values["treeParentId"], expected)
+
     def test_leader_openers_never_become_display_parent(self):
         other_project = self.work / "other-proj"
         other_project.mkdir()

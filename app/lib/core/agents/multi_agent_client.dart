@@ -428,7 +428,12 @@ class MultiAgentClient extends OpencodeClient {
           'autoArchiveEligible': signal.autoArchiveEligible,
           'liveKind': signal.liveKind,
           'liveOnTerminal': signal.liveOnTerminal,
-          'parentSessionId': signal.parentSessionId,
+          'parentSessionId': signal.parentSessionId ?? session.parentSessionId,
+          'treeParentId': signal.treeParentVerified
+              ? signal.treeParentId
+              : signal.treeParentId ?? session.treeParentId,
+          'treeParentVerified':
+              signal.treeParentVerified || session.treeParentVerified,
         });
         sessions[session.id] = AccountSession(
           source: source,

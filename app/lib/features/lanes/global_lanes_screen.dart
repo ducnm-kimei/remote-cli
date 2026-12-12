@@ -47,7 +47,6 @@ import '../../core/storage/cleanup_settings.dart';
 import 'cleanup_screen.dart';
 import 'session_cleanup.dart';
 import 'session_tree.dart';
-import 'session_tree_guard.dart';
 import 'project_group_preferences.dart';
 import 'project_directories.dart';
 
@@ -243,9 +242,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         .toList();
     final active = unarchived.where((entry) => !folded(entry)).toList();
     final completed = unarchived.where(folded).toList();
-    final archived = entries
-        .where((entry) => isSessionArchived(entry.lane, entry.flags))
-        .toList();
     final staleEntries = active
         .where(
           (entry) =>
@@ -261,18 +257,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     );
     bool foldedLane(_ServerLanes server, Lane lane) =>
         folded(entryFor(server, lane));
-    String? parentOf(_ServerLanes server, Lane lane) {
-      final treeParent = capabilitiesFor(
-        ref.read(laneClientProvider(server.profile.id)),
-        lane.id,
-      ).sessionTree;
-      return sessionParentIdFor(lane, useTreeParentId: treeParent);
-    }
+    bool archivedLane(_ServerLanes server, Lane lane) =>
+        isSessionArchived(lane, entryFor(server, lane).flags);
 
     bool subtreeActive(_ServerLanes server, SessionNode node) =>
-        !foldedLane(server, node.lane) ||
+        (!archivedLane(server, node.lane) && !foldedLane(server, node.lane)) ||
         node.children.any((child) => subtreeActive(server, child));
 
+    final archivedContext = <({String serverId, String sessionId})>{};
     final searchKeep = <String, Set<String>>{};
     final activeRoots = <({_ServerLanes server, SessionNode root})>[];
     final doneRoots = <({_ServerLanes server, SessionNode root})>[];
@@ -282,13 +274,17 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       }
       final lanes = [
         for (final entry in allEntries)
-          if (entry.server.profile.id == server.profile.id &&
-              !isSessionArchived(entry.lane, entry.flags))
-            entry.lane,
+          if (entry.server.profile.id == server.profile.id) entry.lane,
       ];
-      final tree = buildSessionTree(
+      final tree = visibleSessionTree(
+        server.state,
         lanes,
-        parentOf: (lane) => parentOf(server, lane),
+        archived: (lane) => archivedLane(server, lane),
+      );
+      archivedContext.addAll(
+        tree.nodes.values
+            .where((node) => archivedLane(server, node.lane))
+            .map((node) => entryFor(server, node.lane).key),
       );
       final keep = query.isEmpty
           ? null
@@ -304,6 +300,13 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         ));
       }
     }
+    final archived = entries
+        .where(
+          (entry) =>
+              isSessionArchived(entry.lane, entry.flags) &&
+              !archivedContext.contains(entry.key),
+        )
+        .toList();
     bool pinnedRoot(({_ServerLanes server, SessionNode root}) view) =>
         entryFor(view.server, view.root.lane).flags.pinned;
     final pinnedRoots = activeRoots.where(pinnedRoot).toList();
@@ -842,7 +845,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   }
 
   bool _subtreeActive(_ServerLanes server, SessionNode node) =>
-      !_foldedLane(server, node.lane) ||
+      (!isSessionArchived(node.lane, _entryFor(server, node.lane).flags) &&
+          !_foldedLane(server, node.lane)) ||
       node.children.any((child) => _subtreeActive(server, child));
 
   String _orphanLabel(_ServerLanes server, SessionNode node) {
@@ -1829,13 +1833,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       final descendants = sessionDescendants(
         lanes,
         entry.lane,
-        parentOf: (lane) => sessionParentIdFor(
-          lane,
-          useTreeParentId: capabilitiesFor(
-            ref.read(laneClientProvider(server.profile.id)),
-            lane.id,
-          ).sessionTree,
-        ),
+        parentOf: (lane) => displaySessionParent(server.state, lane),
       );
       if (descendants.isNotEmpty) {
         final running = descendants

@@ -93,6 +93,18 @@ OpencodeProject projectForSession(
       );
 }
 
+bool _nativeWorker(OpencodeSession session, String? parentDirectory) =>
+    session.backend == AgentBackendId.opencode &&
+    session.parentId != null &&
+    session.parentSessionId == null &&
+    session.treeParentId == null &&
+    !session.treeParentVerified &&
+    (session is! AccountSession ||
+        (session.source.parentSessionId == null &&
+            session.source.treeParentId == null &&
+            !session.source.treeParentVerified)) &&
+    (session.directory.isEmpty || session.directory == parentDirectory);
+
 LaneState laneSnapshot({
   required List<OpencodeProject> projects,
   required List<OpencodeSession> sessions,
@@ -124,9 +136,16 @@ LaneState laneSnapshot({
       rootActivityAt[rootId] = _latest(childActivityAt, rootActivityAt[rootId]);
     }
   }
+  final directories = {
+    for (final session in sessions) session.id: session.directory,
+  };
+  final workers = {
+    for (final session in sessions)
+      if (_nativeWorker(session, directories[session.parentId])) session.id,
+  };
   final lanes = <String, Lane>{};
   for (final session in sessions) {
-    if (session.parentId != null || session.id.isEmpty) continue;
+    if (workers.contains(session.id) || session.id.isEmpty) continue;
     final project = projectForSession(allProjects.values.toList(), session);
     allProjects[project.id] = project;
     final old = previous.lanes[session.id];
@@ -154,11 +173,17 @@ LaneState laneSnapshot({
           : null,
       liveKind: session is AccountSession ? session.source.liveKind : null,
       parentSessionId: session is AccountSession
-          ? jsonString(session.toJson()['parentSessionId'])
-          : null,
+          ? jsonString(session.toJson()['parentSessionId']) ?? session.parentId
+          : session.parentSessionId ?? session.parentId ?? old?.parentSessionId,
       treeParentId: session is AccountSession
-          ? jsonString(session.toJson()['treeParentId'])
-          : null,
+          ? session.source.treeParentId ??
+                (session.source.treeParentIncomplete ? old?.treeParentId : null)
+          : session.treeParentId ??
+                (session.treeParentVerified ? null : old?.treeParentId),
+      treeParentVerified: session is AccountSession
+          ? !session.source.treeParentIncomplete ||
+                (old?.treeParentVerified ?? false)
+          : session.treeParentVerified || (old?.treeParentVerified ?? false),
       waitingFor: session is AccountSession ? session.source.waitingFor : null,
       backgroundWork: session.backgroundWork,
       title: session.title,
@@ -217,11 +242,9 @@ LaneState laneSnapshot({
     questionDetails: {
       for (final request in questions) request.id: request.toJson(),
     },
-    childSessionIds: {
-      for (final session in sessions)
-        if (session.parentId != null) session.id,
-    },
+    childSessionIds: workers,
     sessionParents: sessionParents,
+    displayParents: previous.displayParents,
     reconnecting: previous.reconnecting,
   );
 }
@@ -290,8 +313,17 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           '',
       'projectID': jsonString(info['projectID']) ?? old?.projectId ?? '',
     });
-    if (session.parentId != null ||
-        (state.childSessionIds.contains(id) && !info.containsKey('parentID'))) {
+    final nativeParentId =
+        session.parentId ??
+        (info.containsKey('parentID') ? null : state.sessionParents[id]);
+    final remainsWorker =
+        state.childSessionIds.contains(id) &&
+        !info.containsKey('parentID') &&
+        session.parentSessionId == null &&
+        session.treeParentId == null &&
+        !session.treeParentVerified;
+    if (_nativeWorker(session, state.lanes[session.parentId]?.directory) ||
+        remainsWorker) {
       return state.copyWith(
         lanes: {...state.lanes}..remove(id),
         childSessionIds: {...state.childSessionIds, id},
@@ -326,9 +358,11 @@ LaneState apply(LaneState state, OpencodeEvent event) {
       liveKind: info.containsKey('liveKind')
           ? jsonString(info['liveKind'])
           : old?.liveKind,
-      parentSessionId: info.containsKey('parentSessionId')
-          ? jsonString(info['parentSessionId'])
-          : old?.parentSessionId,
+      parentSessionId:
+          session.parentSessionId ??
+          (info.containsKey('parentSessionId')
+              ? nativeParentId
+              : old?.parentSessionId ?? nativeParentId),
       treeParentId: () {
         final incoming = info['treeParentId'];
         final parent = jsonString(incoming);
@@ -339,6 +373,8 @@ LaneState apply(LaneState state, OpencodeEvent event) {
         if (incoming == null && info['treeParentVerified'] == true) return null;
         return old?.treeParentId;
       }(),
+      treeParentVerified:
+          session.treeParentVerified || (old?.treeParentVerified ?? false),
       waitingFor: info.containsKey('waitingFor')
           ? jsonString(info['waitingFor'])
           : old?.waitingFor,
@@ -398,7 +434,10 @@ LaneState apply(LaneState state, OpencodeEvent event) {
           : [...state.projects, project],
       lanes: {...state.lanes, id: lane},
       childSessionIds: {...state.childSessionIds}..remove(id),
-      sessionParents: {...state.sessionParents}..remove(id),
+      sessionParents: {
+        ...({...state.sessionParents}..remove(id)),
+        id: ?nativeParentId,
+      },
     );
   }
   if (event.type == 'session.stale') {

@@ -19,6 +19,9 @@ import '../../ui/shell/session_selection.dart';
 import '../handoff/handoff_repository.dart';
 import '../handoff/handoff_service.dart';
 import 'lane_state.dart';
+import 'session_tree.dart';
+
+export 'session_tree.dart' show laneRelationId, relationId, relationRef;
 import 'lanes_controller.dart';
 import 'session_preferences.dart';
 import 'stale_lane_monitor.dart';
@@ -58,15 +61,6 @@ class SessionTreeParents extends Notifier<Map<String, String>> {
     parents.map((key, value) => MapEntry(key, value as String)),
   );
 }
-
-String relationId(String backend, String id) =>
-    id.startsWith('$backend:') ? id : '$backend:$id';
-Map<String, dynamic> relationRef(String key) {
-  final split = key.indexOf(':');
-  return {'backend': key.substring(0, split), 'id': key.substring(split + 1)};
-}
-
-String laneRelationId(Lane lane) => relationId(lane.backend.name, lane.id);
 
 final sessionTreeGuardProvider = Provider.family<SessionTreeGuard, String>((
   ref,
@@ -236,6 +230,18 @@ class SessionTreeGuard {
         ? transport.delegate
         : transport;
     final root = laneRelationId(lane);
+    if (local != null &&
+        sessionDescendants(
+          local.lanes.values,
+          lane,
+          parentOf: (child) => displaySessionParent(local, child),
+        ).any(
+          (child) =>
+              (child.isRunning || child.isWaiting) &&
+              laneRelationId(child) != takeover,
+        )) {
+      return false;
+    }
     final raw = await read();
     final cache = raw == null
         ? <String, dynamic>{}
@@ -293,11 +299,7 @@ class SessionTreeGuard {
       final parent = child.parentSessionId;
       if (parent != null) {
         edge(
-          parent.startsWith('opencode:') ||
-                  parent.startsWith('claude:') ||
-                  parent.startsWith('antigravity:')
-              ? parent
-              : relationId(child.backend.name, parent),
+          sessionParentRelationKey(child, parent),
           laneRelationId(child),
           verified: false,
         );

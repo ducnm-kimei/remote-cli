@@ -93,6 +93,7 @@ void main() {
     WidgetTester tester, {
     required List<Lane> lanes,
     bool sessionTree = false,
+    Map<String, String> displayParents = const {},
     Size size = const Size(430, 1400),
   }) async {
     usePhoneViewport(tester);
@@ -114,6 +115,7 @@ void main() {
             LaneState(
               projects: [OpencodeProject(id: 'p', worktree: '/fixture')],
               lanes: {for (final lane in lanes) lane.key: lane},
+              displayParents: displayParents,
             ),
           ),
         ),
@@ -171,6 +173,54 @@ void main() {
       tester.getTopLeft(find.text('Task S10-01')).dx,
       greaterThan(tester.getTopLeft(find.text('Leader S10')).dx),
     );
+  });
+
+  testWidgets('keeps an archived OpenCode S15 leader as live task context', (
+    tester,
+  ) async {
+    final leader = Lane(
+      id: 'ses_leader',
+      title: 'OpenCode S15',
+      directory: '/workspace/spamkt-cook2-s15',
+      projectId: 'spamkt',
+      updatedAt: now,
+      archivedAt: now,
+    );
+    final task = Lane(
+      id: 'ses_active',
+      title: 'OpenCode S15-22',
+      directory: '/workspace/spamkt-cook2-s15-22',
+      projectId: 'spamkt',
+      updatedAt: now,
+      status: LaneStatus.busy,
+    );
+    await setup(
+      tester,
+      lanes: [
+        task,
+        leader,
+        lane('unrelated', title: 'Claude S15'),
+      ],
+      displayParents: {'opencode:ses_active': 'opencode:ses_leader'},
+    );
+
+    final leaderRow = find.byKey(
+      const ValueKey('session-row-server/ses_leader'),
+    );
+    final taskRow = find.byKey(const ValueKey('session-row-server/ses_active'));
+    expect(leaderRow, findsOneWidget);
+    expect(taskRow, findsOneWidget);
+    expect(
+      tester.getTopLeft(leaderRow).dy,
+      lessThan(tester.getTopLeft(taskRow).dy),
+    );
+    expect(find.text('Claude S15'), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey('session-toggle-server/ses_leader')),
+    );
+    await tester.pumpAndSettle();
+    expect(taskRow, findsNothing);
+    expect(find.text('Claude S15'), findsOneWidget);
   });
 
   testWidgets('collapsing a parent hides children and surfaces attention', (

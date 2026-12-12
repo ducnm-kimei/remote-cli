@@ -1031,6 +1031,9 @@ class AccountSession extends OpencodeSession {
     required super.title,
     super.model,
     super.parentId,
+    super.parentSessionId,
+    super.treeParentId,
+    super.treeParentVerified,
     super.updatedAt,
     super.createdAt,
     super.lastAssistantResponse,
@@ -1038,6 +1041,19 @@ class AccountSession extends OpencodeSession {
     super.backgroundWork,
   });
   final BridgeSession source;
+
+  String? get _qualifiedParent {
+    final parent = source.parentSessionId ?? parentSessionId;
+    if (parent == null) return null;
+    if (parent.startsWith('opencode:')) return bridgeLocalId(parent);
+    if (parent.startsWith('ses_') ||
+        AgentBackendId.values.any(
+          (candidate) => parent.startsWith('${candidate.name}:'),
+        )) {
+      return parent;
+    }
+    return backendSessionId(backend, parent);
+  }
 
   @override
   Map<String, dynamic> toJson() => {
@@ -1062,18 +1078,10 @@ class AccountSession extends OpencodeSession {
     },
     'liveOnTerminal': ?source.liveOnTerminal,
     'liveKind': source.liveKind,
-    'parentSessionId': source.parentSessionId == null
-        ? null
-        : source.parentSessionId!.startsWith('opencode:')
-        ? bridgeLocalId(source.parentSessionId!)
-        : source.parentSessionId!.startsWith('ses_')
-        ? source.parentSessionId
-        : (source.parentSessionId!.startsWith('claude:') ||
-                  source.parentSessionId!.startsWith('antigravity:') ||
-                  source.parentSessionId!.startsWith('opencode:')
-              ? source.parentSessionId
-              : backendSessionId(backend, source.parentSessionId!)),
-    'treeParentId': source.treeParentId,
+    'parentSessionId': _qualifiedParent,
+    if (source.treeParentId != null || source.treeParentVerified)
+      'treeParentId': source.treeParentId,
+    if (source.treeParentVerified) 'treeParentVerified': true,
     'backgroundWork': source.backgroundWork.toJson(),
     'waitingFor': source.waitingFor,
     if (source.error.isNotEmpty) 'error': source.error,

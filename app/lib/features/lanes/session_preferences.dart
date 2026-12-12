@@ -238,6 +238,7 @@ final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
               completedAfter: hours == 0 ? null : Duration(hours: hours),
               hasOpenedSessions:
                   parents.containsValue(laneRelationId(lane)) ||
+                  state.displayParents.containsValue(laneRelationId(lane)) ||
                   state.sessionParents.containsValue(lane.id) ||
                   state.lanes.values.any(
                     (child) =>
