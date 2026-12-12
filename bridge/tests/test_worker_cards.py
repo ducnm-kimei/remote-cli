@@ -560,6 +560,15 @@ class OpenCodeWorkerCardsTest(unittest.TestCase):
         self.assertEqual(self.bridge.session_links.parent("opencode:" + sid),
                          "opencode:" + parent)
 
+    def test_nested_opencode_worker_stays_hidden_but_sibling_worktree_does_not(self):
+        opener = "opencode:ses_parent"
+        known = {"ses_parent": str(self.directory)}
+        row = {"backend": "opencode", "directory": str(self.directory / "nested")}
+        self.assertTrue(self.bridge._worker_confirmed(row, opener, False, known))
+        sibling = self.directory.with_name(self.directory.name + "-s15-22")
+        self.assertFalse(self.bridge._worker_confirmed(
+            dict(row, directory=str(sibling)), opener, False, known))
+
     def test_opencode_children_become_cards_not_sessions(self):
         parent = self.parent()
         first = self.child(parent, self.steps(2, 5))
