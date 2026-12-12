@@ -177,10 +177,12 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertFalse(self.bridge.codex.unsupported)
 
         sid = self.create()
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "cwd": str(self.work)}
         self.assertEqual(self.request("GET", "/sessions/" + sid)[0], 200)
         self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages"), (200, []))
-        self.assertEqual(self.prompt(sid)[0], 202)
-        self.done(sid)
+        for _ in range(2):
+            self.assertEqual(self.prompt(sid)[0], 202)
+            self.done(sid)
         self.assertFalse(any(row.get("method") == "thread/resume" for row in self.audit()))
         self.assertTrue(self.request("GET", "/sessions/" + sid + "/messages")[1])
 
@@ -735,8 +737,48 @@ class CodexSessionsTest(unittest.TestCase):
         sid = self.native_thread(cwd=str(link))
         self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "cwd": str(self.work)}
         value = self.request("GET", "/sessions/" + sid)[1]
-        self.assertTrue(value["liveOnTerminal"])
-        self.assertEqual(self.prompt(sid)[0], 409)
+        self.assertFalse(value["liveOnTerminal"])
+        status, response = self.prompt(sid)
+        self.assertEqual(status, 409)
+        self.assertEqual(response["error"]["code"], "terminal_owner_unknown")
+
+    def test_attach_keeps_the_new_session_separate_from_a_same_project_terminal(self):
+        (self.state / "codex-mode.txt").write_text("lazy-rollout")
+        sid = self.create()
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "cwd": str(self.work)}
+        self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["liveOnTerminal"])
+        route = "/sessions/" + sid + "/attach"
+        self.assertEqual(self.request("POST", route), (200, {"attached": True, "status": "started"}))
+        self.assertEqual(self.request("POST", route), (200, {"attached": True, "status": "already"}))
+        for _ in range(2):
+            self.assertEqual(self.prompt(sid)[0], 202)
+            self.done(sid)
+        self.assertNotIn(sid, self.bridge.codex.drafts)
+        self.assertEqual(self.request("DELETE", route), (200, {"detached": True, "status": "stopped"}))
+
+    def test_only_a_matching_rollout_writer_marks_a_thread_as_terminal_owned(self):
+        sid = self.native_thread()
+        daemon = {"ppid": 1, "backend": "codex", "server": True}
+        self.processes[456] = daemon
+        other = "/unused/rollout-2026-12-12T10-00-00-" + str(uuid.uuid4()) + ".jsonl"
+        target = "/unused/rollout-2026-12-12T10-00-00-" + sid[4:] + ".jsonl"
+        with mock.patch.object(rc, "process_open_files", return_value=[other]):
+            self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["liveOnTerminal"])
+        daemon.pop("rollouts", None)
+        with mock.patch.object(rc, "process_open_files", return_value=[other, target]):
+            self.assertTrue(self.request("GET", "/sessions/" + sid)[1]["liveOnTerminal"])
+            self.assertEqual(self.request("POST", "/sessions/" + sid + "/attach")[0], 409)
+
+    def test_unused_attachment_expires_before_any_turn(self):
+        sid = self.native_thread()
+        self.bridge.idle_seconds = 0.1
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/attach")[0], 200)
+        self.assertIn(sid, self.bridge.codex.leases)
+        shared.wait_for(lambda: sid not in self.bridge.codex.leases, timeout=5,
+                        description="idle attachment lease to be released")
+        self.assertNotIn(sid, self.bridge.codex.loaded)
+        self.assertNotIn(sid, self.bridge.codex.attached)
+        self.assertNotIn(sid, self.bridge.runtimes)
 
     def test_unidentified_writer_blocks_only_the_same_working_directory(self):
         sid = self.create()

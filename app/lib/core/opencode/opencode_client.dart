@@ -382,6 +382,28 @@ class OpencodeClient {
     );
   }
 
+  Future<Map<String, dynamic>> attachSharedSession(
+    String id, {
+    required String directory,
+  }) async {
+    final value = jsonObject(
+      await request(
+        'GET',
+        '/session/${Uri.encodeComponent(id)}',
+        query: sharedSessionLocation(directory),
+      ),
+    );
+    final session = value['data'] is Map ? jsonObject(value['data']) : value;
+    if (session['id'] != id) {
+      throw const FormatException('Server không xác nhận đúng phiên OpenCode.');
+    }
+    return {'attached': true, 'status': 'already'};
+  }
+
+  Map<String, String> sharedSessionLocation(String directory) => {
+    if (directory.isNotEmpty) 'directory': directory,
+  };
+
   Future<OpencodeSession> updateSession(
     String id, {
     required String directory,

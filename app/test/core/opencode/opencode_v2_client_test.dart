@@ -97,6 +97,14 @@ void main() {
                 }),
               );
             }
+          case '/api/session/ses_first':
+            expect(request.method, 'GET');
+            expect(
+              request.uri.queryParameters['location[directory]'],
+              '/workspace',
+            );
+            request.response.headers.contentType = ContentType.json;
+            request.response.write('{"data":{"id":"ses_first"}}');
           case '/api/event':
             request.response.headers.contentType = ContentType(
               'text',
@@ -124,6 +132,18 @@ void main() {
 
   tearDown(() async {
     await server.close(force: true);
+  });
+
+  test('v2 attaches to one exact session in the shared workspace', () async {
+    final client = OpencodeV2Client(
+      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+      password: password,
+    );
+    addTearDown(client.close);
+    expect(
+      await client.attachSharedSession('ses_first', directory: '/workspace'),
+      {'attached': true, 'status': 'already'},
+    );
   });
 
   test('health distinguishes JSON, unauthorized, HTML and timeout', () async {

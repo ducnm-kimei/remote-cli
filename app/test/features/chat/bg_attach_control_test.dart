@@ -74,4 +74,25 @@ void main() {
     expect(calls, 0);
     expect(find.text('Gắn điều khiển'), findsOneWidget);
   });
+
+  testWidgets('an unconfirmed attachment leaves the action available', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BgAttachControl(
+            background: false,
+            attach: () async => {'attached': false},
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('bg-attach-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Gắn'));
+    await tester.pumpAndSettle();
+    expect(find.text('Gắn điều khiển'), findsOneWidget);
+    expect(find.text('Đã gắn'), findsNothing);
+  });
 }

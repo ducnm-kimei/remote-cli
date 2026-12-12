@@ -29,6 +29,24 @@ void main() {
     expect(health.version, '1.19.6');
   });
 
+  test('attaches only to the selected shared session', () async {
+    final client = await serve((request) {
+      expect(request.method, 'GET');
+      expect(request.uri.queryParameters['directory'], '/work/project');
+      request.response.write('{"id":"ses_selected"}');
+      unawaited(request.response.close());
+    });
+    final attached = await client.attachSharedSession(
+      'ses_selected',
+      directory: '/work/project',
+    );
+    expect(attached['attached'], isTrue);
+    await expectLater(
+      client.attachSharedSession('ses_other', directory: '/work/project'),
+      throwsFormatException,
+    );
+  });
+
   test('rejects non-200 and redirects without following them', () async {
     final client = await serve((request) {
       request.response.statusCode = 302;

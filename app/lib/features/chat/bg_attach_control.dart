@@ -1,6 +1,8 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/bridge/models.dart';
+
 bool shouldOfferBgAttach({
   required bool supported,
   required String? liveKind,
@@ -9,9 +11,14 @@ bool shouldOfferBgAttach({
 }) => supported && liveKind == 'bg' && terminalSynced && injectable != true;
 
 class BgAttachControl extends StatefulWidget {
-  const BgAttachControl({super.key, required this.attach});
+  const BgAttachControl({
+    super.key,
+    required this.attach,
+    this.background = true,
+  });
 
   final Future<Map<String, dynamic>> Function() attach;
+  final bool background;
 
   @override
   State<BgAttachControl> createState() => _BgAttachControlState();
@@ -22,13 +29,15 @@ class _BgAttachControlState extends State<BgAttachControl> {
   bool _attached = false;
 
   Future<void> _run() async {
+    setState(() => _busy = true);
     final confirmed = await showCupertinoDialog<bool>(
       context: context,
       builder: (context) => CupertinoAlertDialog(
         title: const Text('Gắn điều khiển?'),
-        content: const Text(
-          'Thao tác này dựng thêm một tiến trình attach trên server và tốn thêm '
-          'khoảng 130 MB bộ nhớ. Tiếp tục?',
+        content: Text(
+          widget.background
+              ? 'App sẽ mở thêm một tiến trình để điều khiển phiên nền này.'
+              : 'Cho phép app điều khiển phiên đang chọn.',
         ),
         actions: [
           CupertinoDialogAction(
@@ -43,28 +52,41 @@ class _BgAttachControlState extends State<BgAttachControl> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
-    setState(() => _busy = true);
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() => _busy = false);
+      return;
+    }
     try {
-      await widget.attach();
+      final result = await widget.attach();
+      if (result['attached'] != true) {
+        throw StateError('Server chưa xác nhận quyền điều khiển.');
+      }
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _attached = true;
+        _attached = widget.background;
       });
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
-          const SnackBar(content: Text('Đã gắn điều khiển phiên nền.')),
+          const SnackBar(content: Text('Đã gắn điều khiển phiên.')),
         );
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
       setState(() => _busy = false);
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
-          const SnackBar(
-            content: Text('Không gắn được điều khiển. Hãy thử lại.'),
+          SnackBar(
+            content: Text(switch (error) {
+              RcBridgeException(code: 'terminal_busy' || 'session_active') =>
+                'Phiên này đang do terminal điều khiển.',
+              RcBridgeException(code: 'terminal_owner_unknown') => 'Có Codex chạy cùng thư mục. Chưa xác minh được terminal đang giữ phiên nào.',
+              RcBridgeException(code: 'session_busy') =>
+                'Phiên đang chạy. Hãy chờ lượt kết thúc.',
+              _ => 'Không gắn được điều khiển. Hãy thử lại.',
+            }),
           ),
         );
     }

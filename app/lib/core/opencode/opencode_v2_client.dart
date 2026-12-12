@@ -134,6 +134,10 @@ class OpencodeV2Client extends OpencodeClient {
   };
 
   @override
+  Map<String, String> sharedSessionLocation(String directory) =>
+      _location(directory);
+
+  @override
   Future<void> deleteSession(String id, {required String directory}) async {
     await request('DELETE', _sessionPath(id));
     _permissionOwners.removeWhere((_, owner) => owner == id);

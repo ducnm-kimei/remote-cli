@@ -1087,12 +1087,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ? selectedClient
         : null;
     final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
-    final canBgAttach = shouldOfferBgAttach(
-      supported: capabilities.bgAttach && bgClient != null,
-      liveKind: state.liveKind,
-      terminalSynced: queueState.synced,
-      injectable: queueState.injectable,
-    );
+    final backend = widget.lane.backend;
+    final canAttach =
+        capabilities.bgAttach &&
+        (backend == AgentBackendId.opencode
+            ? selectedClient != null
+            : bgClient != null &&
+                  (backend != AgentBackendId.claude ||
+                      shouldOfferBgAttach(
+                        supported: true,
+                        liveKind: state.liveKind,
+                        terminalSynced: queueState.synced,
+                        injectable: queueState.injectable,
+                      )));
     final queueItems = queueState.items;
     final queueMode = terminalQueueActive(
       capability: capabilities.terminalQueue,
@@ -1395,7 +1402,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   children: [
                     Expanded(
                       child: Row(
-                        mainAxisAlignment: canBgAttach
+                        mainAxisAlignment: canAttach
                             ? MainAxisAlignment.start
                             : MainAxisAlignment.center,
                         children: [
@@ -1491,9 +1498,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ],
                       ),
                     ),
-                    if (canBgAttach)
+                    if (canAttach)
                       BgAttachControl(
-                        attach: () => bgClient!.attachControl(widget.lane.id),
+                        key: ValueKey((widget.serverId, widget.lane.id)),
+                        background: backend == AgentBackendId.claude,
+                        attach: () => backend == AgentBackendId.opencode
+                            ? selectedClient!.attachSharedSession(
+                                widget.lane.id,
+                                directory: widget.lane.directory,
+                              )
+                            : bgClient!.attachControl(widget.lane.id),
                       ),
                   ],
                 ),
