@@ -583,4 +583,126 @@ void main() {
       expect(failures, 0);
     },
   );
+
+  test(
+    'five concurrent 401s register once and each request retries once',
+    () async {
+      final gate = Completer<void>();
+      var registrations = 0;
+      var authorized = false;
+      var unauthorizedResponses = 0;
+      var successResponses = 0;
+      final authClient = RcBridgeClient(
+        baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+        password: password,
+        timeout: const Duration(seconds: 2),
+        reconnectAutomatically: false,
+        onUnauthorized: () async {
+          registrations++;
+          await gate.future;
+          authorized = true;
+          return true;
+        },
+      );
+      addTearDown(authClient.close);
+      server.listen((request) async {
+        if (!authorized) {
+          unauthorizedResponses++;
+          respond(request, {
+            'error': {'code': 'unauthorized', 'message': 'x'},
+          }, status: 401);
+          return;
+        }
+        successResponses++;
+        respond(request, []);
+      });
+      final pending = [
+        for (var index = 0; index < 5; index++) authClient.accounts(),
+      ];
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      gate.complete();
+      await Future.wait(pending);
+      expect(registrations, 1);
+      expect(unauthorizedResponses, 5);
+      expect(successResponses, 5);
+    },
+  );
+
+  test(
+    'a 401 after registration stops retries, reports rejection and cools down',
+    () async {
+      var registrations = 0;
+      var rejected = 0;
+      final authClient = RcBridgeClient(
+        baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+        password: password,
+        timeout: const Duration(seconds: 2),
+        reconnectAutomatically: false,
+        onUnauthorized: () async {
+          registrations++;
+          return false;
+        },
+        onAuthRejected: () => rejected++,
+      );
+      addTearDown(authClient.close);
+      server.listen((request) {
+        respond(request, {
+          'error': {'code': 'unauthorized', 'message': 'x'},
+        }, status: 401);
+      });
+      for (var index = 0; index < 2; index++) {
+        await expectLater(
+          authClient.info(),
+          throwsA(
+            isA<RcBridgeException>()
+                .having((error) => error.code, 'code', 'bridge_auth_rejected')
+                .having(
+                  (error) => error.message,
+                  'message',
+                  'Bridge không chấp nhận mật khẩu của thiết bị này',
+                ),
+          ),
+        );
+      }
+      // The second request is inside the 60-second cool-down: no second registration.
+      expect(registrations, 1);
+      expect(rejected, 2);
+    },
+  );
+
+  test('identical concurrent session pages share one request', () async {
+    final gate = Completer<void>();
+    var requests = 0;
+    server.listen((request) async {
+      requests++;
+      await gate.future;
+      respond(request, []);
+    });
+    final pending = [
+      for (var index = 0; index < 10; index++)
+        client.sessionPage(backend: 'claude'),
+    ];
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    gate.complete();
+    await Future.wait(pending);
+    expect(requests, 1);
+  });
+
+  test('different session pages run at most two at a time', () async {
+    var active = 0;
+    var peak = 0;
+    server.listen((request) async {
+      active++;
+      peak = active > peak ? active : peak;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      active--;
+      respond(request, []);
+    });
+    await Future.wait([
+      for (var index = 0; index < 8; index++)
+        client.sessionPage(backend: 'claude', before: 'cursor-$index'),
+    ]);
+    expect(peak, lessThanOrEqualTo(2));
+    expect(peak, greaterThan(1));
+  });
 }

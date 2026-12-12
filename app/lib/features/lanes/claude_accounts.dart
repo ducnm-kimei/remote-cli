@@ -173,19 +173,23 @@ final claudeAccountInfoProvider =
       RcBridgeClient? client;
       try {
         client = await ref.watch(api.future);
+      } on BridgeOpenException catch (error) {
+        throw BridgeAccountLoadException(error.stage.name, code: error.code);
       } catch (error) {
+        final code = error is RcBridgeException ? error.code : null;
         throw BridgeAccountLoadException(
-          'bridge',
-          code: error is RcBridgeException ? error.code : null,
+          code == 'bridge_auth_rejected' ? 'auth' : 'bridge',
+          code: code,
         );
       }
       if (client == null) return const [];
       try {
         return await client.accounts(includeHidden: true, refresh: true);
       } catch (error) {
+        final code = error is RcBridgeException ? error.code : null;
         throw BridgeAccountLoadException(
-          'accounts',
-          code: error is RcBridgeException ? error.code : null,
+          code == 'bridge_auth_rejected' ? 'auth' : 'accounts',
+          code: code,
         );
       }
     }, retry: (count, error) => null);

@@ -182,6 +182,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         child: Column(
           children: [
             if (!chatOnly) BridgeKeychainWarning(serverId: widget.serverId),
+            if (!chatOnly) BridgeUnresponsiveWarning(serverId: widget.serverId),
             if (!chatOnly)
               FreeModelBanner(
                 key: ValueKey('models-${widget.serverId}'),
@@ -794,6 +795,14 @@ class _NewLaneDialogState extends ConsumerState<_NewLaneDialog> {
                   onRetry: () => ref.invalidate(
                     claudeAccountInfoProvider(widget.serverId),
                   ),
+                  onRestart: () async {
+                    await ref.read(restartBridgeProvider)(widget.serverId);
+                    if (mounted) {
+                      ref.invalidate(
+                        claudeAccountInfoProvider(widget.serverId),
+                      );
+                    }
+                  },
                 ),
               ],
               DropdownButtonFormField<String>(

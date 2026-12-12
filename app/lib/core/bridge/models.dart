@@ -161,12 +161,46 @@ class BridgeAccountLimit {
   final DateTime? resetsAt;
 }
 
+/// Which part of opening the bridge failed; shown without paths or secrets.
+enum BridgeOpenStage { ssh, bootstrap, register, tunnel, info }
+
+class BridgeOpenException implements Exception {
+  const BridgeOpenException(this.stage, this.code);
+  final BridgeOpenStage stage;
+  final String? code;
+
+  String get message => switch (stage) {
+    BridgeOpenStage.ssh => 'Không mở được SSH tới server để chuẩn bị bridge. Hãy kiểm tra kết nối rồi thử lại.',
+    BridgeOpenStage.bootstrap =>
+      'Chưa chuẩn bị được bridge trên server (bootstrap). Hãy thử lại.',
+    BridgeOpenStage.register =>
+      'Chưa đăng ký được mật khẩu thiết bị với bridge. Hãy thử lại.',
+    BridgeOpenStage.tunnel =>
+      'Chưa mở được tunnel tới bridge trên server. Hãy thử lại.',
+    BridgeOpenStage.info =>
+      'Bridge đã chạy nhưng chưa trả lời /info. Hãy thử lại.',
+  };
+
+  @override
+  String toString() => 'BridgeOpenException(${stage.name}, $code): $message';
+}
+
 class BridgeAccountLoadException implements Exception {
   const BridgeAccountLoadException(this.stage, {this.code});
   final String stage;
   final String? code;
 
+  bool get authRejected => stage == 'auth';
+
   String get message => switch (stage) {
+    'auth' => 'Bridge không chấp nhận mật khẩu của thiết bị này',
+    'ssh' => 'Không mở được SSH tới server để chuẩn bị bridge. Hãy kiểm tra kết nối rồi thử lại.',
+    'bootstrap' =>
+      'Chưa chuẩn bị được bridge trên server (bootstrap). Hãy thử lại.',
+    'register' =>
+      'Chưa đăng ký được mật khẩu thiết bị với bridge. Hãy thử lại.',
+    'tunnel' => 'Chưa mở được tunnel tới bridge trên server. Hãy thử lại.',
+    'info' => 'Bridge đã chạy nhưng chưa trả lời /info. Hãy thử lại.',
     'bridge' =>
       'Chưa chuẩn bị được kết nối bridge để tải tài khoản Claude. Hãy thử lại.',
     _ =>

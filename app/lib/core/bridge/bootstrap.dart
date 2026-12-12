@@ -51,6 +51,7 @@ class RcBridgeBootstrap {
     this.pollInterval = const Duration(milliseconds: 300),
     this.registerRetryDelay = const Duration(milliseconds: 300),
     this.cancellation,
+    this.onAuthRejected,
   }) : loadScript = loadScript ?? (() => rootBundle.loadString(rcBridgeAsset));
 
   final RemoteExecutor executor;
@@ -62,9 +63,12 @@ class RcBridgeBootstrap {
   final Duration pollInterval;
   final Duration registerRetryDelay;
   final ConnectionCancellation? cancellation;
+  final void Function()? onAuthRejected;
   String? _password;
   String? _session;
   bool? _keychain;
+  Future<bool>? _reauth;
+  DateTime? _authBlockedUntil;
 
   // On a Mac without Command Line Tools, running the /usr/bin/python3 stub
   // opens an installer dialog on the desktop, so check before running it.
@@ -450,15 +454,48 @@ print('unchanged' if same else 'changed', digest)
     }
   }
 
-  Future<(BridgeInfo?, int?)> _registerAndRetry() async {
-    ExecResult registered;
+  Future<ExecResult> _registerPassword() async {
     try {
-      registered = await _stdin(registerPasswordCommand, '$_password\n');
+      return await _stdin(registerPasswordCommand, '$_password\n');
     } on ConnectionCancelled {
       rethrow;
     } catch (_) {
-      registered = ExecResult(exitCode: 255, stdout: '', stderr: '');
+      return ExecResult(exitCode: 255, stdout: '', stderr: '');
     }
+  }
+
+  // Shared by the initial bootstrap and a 401 during a live connection. Only one
+  // registration runs per server at a time; concurrent 401s await the same call.
+  Future<bool> reauthenticate() async {
+    final blocked = _authBlockedUntil;
+    if (blocked != null && DateTime.now().isBefore(blocked)) return false;
+    var accepted = false;
+    try {
+      accepted = await (_reauth ??= _reauthenticateOnce().whenComplete(() {
+        _reauth = null;
+      }));
+      return accepted;
+    } finally {
+      // A registration that throws still starts the 60 s backoff.
+      _authBlockedUntil = accepted
+          ? null
+          : DateTime.now().add(const Duration(seconds: 60));
+    }
+  }
+
+  Future<bool> _reauthenticateOnce() async {
+    final registered = await _registerPassword();
+    if (registered.exitCode != 0) return false;
+    var health = await _health();
+    for (var i = 0; i < 3 && health.$1 == null && health.$2 == 401; i++) {
+      await _bind(Future<void>.delayed(registerRetryDelay));
+      health = await _health();
+    }
+    return health.$1 != null;
+  }
+
+  Future<(BridgeInfo?, int?)> _registerAndRetry() async {
+    final registered = await _registerPassword();
     if (registered.exitCode != 0) {
       throw const RcBridgeException(
         'register_failed',
@@ -476,8 +513,21 @@ print('unchanged' if same else 'changed', digest)
   Future<bool> _hasVerifiedListener() async =>
       (await _exec(checkListenerCommand)).exitCode == 0;
 
+  static BridgeOpenStage stageFor(String? code) => switch (code) {
+    'python_missing' || 'disconnected' => BridgeOpenStage.ssh,
+    'upload_failed' => BridgeOpenStage.bootstrap,
+    'register_failed' || 'unauthorized' => BridgeOpenStage.register,
+    'port_occupied' || 'start_failed' => BridgeOpenStage.tunnel,
+    'health_timeout' || 'protocol_mismatch' => BridgeOpenStage.info,
+    _ => BridgeOpenStage.bootstrap,
+  };
+
   Future<RcBridgeConnection> connect({PortForwarder? forwarder}) async {
-    await ensureServer();
+    try {
+      await ensureServer();
+    } on RcBridgeException catch (error) {
+      throw BridgeOpenException(stageFor(error.code), error.code);
+    }
     // Never fails the connection: a missing rcc only disables terminal input.
     final rcc = await _bind(
       RccInstaller(executor, loadScript: loadRccScript).install(),
@@ -489,6 +539,8 @@ print('unchanged' if same else 'changed', digest)
       client = RcBridgeClient(
         baseUrl: Uri.parse('http://127.0.0.1:$port'),
         password: _password!,
+        onUnauthorized: reauthenticate,
+        onAuthRejected: onAuthRejected,
       );
       final info = await _bind(client.info());
       return RcBridgeConnection(
@@ -499,10 +551,18 @@ print('unchanged' if same else 'changed', digest)
         keychain: _keychain,
         rcc: rcc,
       );
-    } catch (_) {
+    } on RcBridgeException catch (error) {
       await client?.close();
       await tunnel.close();
-      rethrow;
+      throw BridgeOpenException(stageFor(error.code), error.code);
+    } catch (error) {
+      final stage = client == null
+          ? BridgeOpenStage.tunnel
+          : BridgeOpenStage.info;
+      await client?.close();
+      await tunnel.close();
+      if (error is BridgeOpenException) rethrow;
+      throw BridgeOpenException(stage, 'tunnel');
     }
   }
 }
