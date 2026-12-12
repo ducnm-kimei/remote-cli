@@ -30,9 +30,10 @@ git() {
 source scripts/lib.sh
 preflight_git_auth
 '''
-        return subprocess.run(['bash', '-c', script], cwd=ROOT, capture_output=True, text=True,
+        # Bash startup warnings from the caller's locale are unrelated to the helper.
+        return subprocess.run(['bash', '-c', script], cwd=ROOT, capture_output=True, encoding='utf-8',
                               env=dict(os.environ, AUTH_TEST_ROOT=str(ROOT), AUTH_TEST_CODE=str(code),
-                                       GIT_TERMINAL_PROMPT='1'))
+                                       GIT_TERMINAL_PROMPT='1', LC_ALL='C'))
 
     def test_success_is_silent(self):
         result = self.preflight(0)
