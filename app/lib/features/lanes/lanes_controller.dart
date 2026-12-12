@@ -39,6 +39,7 @@ import 'session_preferences.dart';
 import 'session_completion.dart';
 import 'assistant_response.dart';
 import 'opencode_idle_archive.dart';
+import 'session_tree.dart';
 import 'session_tree_guard.dart';
 import 'project_directories.dart';
 
@@ -124,7 +125,7 @@ final visibleLanesProvider = Provider.family<LaneState, String>((
 
   return state.copyWith(
     lanes: {
-      for (final lane in state.listedLanes)
+      for (final lane in withSessionAncestors(state, state.listedLanes))
         if (!registry.isEphemeral(lane.id, title: lane.title))
           lane.id: withOutbox(lane),
     },
@@ -168,6 +169,7 @@ class LanesController extends Notifier<LaneState> {
   final _resumingCompleted = <String>{};
   final _handoffArchives = <String, OpencodeSession>{};
   Timer? _treePresence;
+  Timer? _treeRefresh;
   final _responseReads = <String, Future<void>>{};
   final _responseReadVersions = <String, String>{};
   List<OpencodeSession> _historyCandidates = const [];
@@ -317,6 +319,7 @@ class LanesController extends Notifier<LaneState> {
       _staleMonitor?.stop();
       _idleArchiver?.stop();
       _treePresence?.cancel();
+      _treeRefresh?.cancel();
       unawaited(_subscription?.cancel());
       unawaited(_bridgeSubscription?.cancel());
       unawaited(_opencodeBridgeSubscription?.cancel());
@@ -640,6 +643,8 @@ class LanesController extends Notifier<LaneState> {
     _idleArchiver?.stop();
     _treePresence?.cancel();
     _treePresence = null;
+    _treeRefresh?.cancel();
+    _treeRefresh = null;
     _sseRecovery?.close();
     _sseRecovery = null;
     _unregisterBridgeProbe?.call();
@@ -1135,6 +1140,19 @@ class LanesController extends Notifier<LaneState> {
     final before = state;
     state = apply(state, event);
     final updated = state.lanes[event.sessionID];
+    final client = _client;
+    if ((event.type == 'session.created' || event.type == 'session.updated') &&
+        updated != null &&
+        before.lanes[updated.id]?.directory != updated.directory &&
+        client is MultiAgentClient &&
+        client.bridge.displaySessionTree) {
+      _treeRefresh?.cancel();
+      _treeRefresh = Timer(const Duration(milliseconds: 250), () {
+        if (ref.mounted && identical(_client, client)) {
+          unawaited(refresh(silent: true));
+        }
+      });
+    }
     if (updated != null &&
         (before.lanes[updated.id]?.lastAssistantResponse !=
                 updated.lastAssistantResponse ||
@@ -1612,6 +1630,9 @@ class LanesController extends Notifier<LaneState> {
                 projectId: lane.projectId,
                 projectRoot: lane.projectRoot,
                 backend: lane.backend,
+                parentSessionId: lane.parentSessionId,
+                treeParentId: lane.treeParentId,
+                treeParentVerified: lane.treeParentVerified,
                 updatedAt: lane.updatedAt,
                 archivedAt: lane.archivedAt,
               ),
@@ -1664,6 +1685,51 @@ class LanesController extends Notifier<LaneState> {
         );
         return order != 0 ? order : b.id.compareTo(a.id);
       });
+    var displayParents = state.displayParents;
+    if (client is MultiAgentClient && client.bridge.displaySessionTree) {
+      try {
+        final rows = await client.bridge.sessionDisplayParents([
+          for (final session in recent.take(1024))
+            {
+              ...relationRef(relationId(session.backend.name, session.id)),
+              'directory': session.directory,
+              'title': session.title,
+              'explicitParent':
+                  session.parentSessionId != null ||
+                  session.parentId != null ||
+                  session is AccountSession &&
+                      session.source.parentSessionId != null,
+            },
+        ]);
+        displayParents = {
+          for (final row in rows)
+            _displayReference(row['child']): _displayReference(row['parent']),
+        };
+      } catch (_) {
+        // Keep last known display edges on transport failure.
+      }
+    }
+    final byRelation = {
+      for (final session in recent)
+        relationId(session.backend.name, session.id): session,
+    };
+    final parentRelations = <String>{...displayParents.values};
+    for (final session in recent) {
+      final wire = session is AccountSession ? session.toJson() : null;
+      final parent =
+          jsonString(wire?['treeParentId']) ??
+          session.treeParentId ??
+          jsonString(wire?['parentSessionId']) ??
+          session.parentSessionId ??
+          session.parentId;
+      if (parent != null) {
+        parentRelations.add(parentRelationId(session.backend, parent));
+      }
+    }
+    final parentIds = {
+      for (final key in parentRelations)
+        if (byRelation[key] case final session?) session.id,
+    };
     final sessions = [
       for (final session in recent)
         // Subagent rows are hidden and must not use up the account's window.
@@ -1681,6 +1747,7 @@ class LanesController extends Notifier<LaneState> {
                 ) <=
                 50 ||
             protectedIds.contains(session.id) ||
+            parentIds.contains(session.id) ||
             (session is AccountSession &&
                 const {
                   AgentSessionState.running,
@@ -1783,6 +1850,7 @@ class LanesController extends Notifier<LaneState> {
       activityAt: activityAt,
     );
     snapshot = snapshot.copyWith(
+      displayParents: displayParents,
       lanes: {
         for (final lane in snapshot.lanes.values)
           lane.id: lane.copyWith(
@@ -2101,4 +2169,14 @@ class LanesController extends Notifier<LaneState> {
     await client.abort(lane.id, directory: lane.directory);
     if (!_current(generation)) return;
   }
+}
+
+String _displayReference(Object? value) {
+  final ref = jsonObject(value);
+  final backend = AgentBackendId.parse(ref['backend']);
+  final id = jsonString(ref['id']);
+  if (backend == null || id == null || id.isEmpty) {
+    throw const FormatException('Quan hệ phiên không hợp lệ.');
+  }
+  return relationId(backend.name, id);
 }

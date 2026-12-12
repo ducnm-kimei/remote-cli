@@ -306,6 +306,8 @@ class BridgeSession {
       liveKind = json['liveKind'] as String?,
       parentSessionId = json['parentSessionId'] as String?,
       treeParentId = json['treeParentId'] as String?,
+      treeParentVerified = json['treeParentVerified'] == true,
+      treeParentIncomplete = json['treeParentVerified'] == false,
       waitingFor = json['waitingFor'] as String?,
       account = json['account'] as String?,
       accountLabel = json['accountLabel'] as String?,
@@ -348,6 +350,8 @@ class BridgeSession {
   final String? liveKind;
   final String? parentSessionId;
   final String? treeParentId;
+  final bool treeParentVerified;
+  final bool treeParentIncomplete;
   final String? waitingFor;
   final String? model;
   final String? account;

@@ -33,6 +33,64 @@ void main() {
             (lane) => sessionParentIdFor(lane, useTreeParentId: true),
       );
 
+  test('renders every backend pair using canonical native and bridge IDs', () {
+    for (final opener in AgentBackendId.values) {
+      for (final opened in AgentBackendId.values) {
+        final parent = lane(
+          opener == AgentBackendId.codex ? 'cdx:native' : 'ses_parent',
+          backend: opener,
+        );
+        final parentKey = opener == AgentBackendId.codex
+            ? 'codex:native'
+            : '${opener.name}:ses_parent';
+        final child = lane(
+          'child',
+          backend: opened,
+          parentSessionId: parentKey,
+        );
+        final state = LaneState();
+        final result = buildSessionTree([
+          child,
+          parent,
+        ], parentOf: (row) => displaySessionParent(state, row));
+        expect(result.roots.single.lane, same(parent));
+        expect(result.roots.single.children.single.lane, same(child));
+      }
+    }
+  });
+
+  test('keeps archived leader of an active detached task and hides it after completion', () {
+    final leader = lane(
+      'ses_leader',
+      backend: AgentBackendId.opencode,
+    ).copyWith(archivedAt: now);
+    final task = lane(
+      'ses_task',
+      backend: AgentBackendId.opencode,
+    ).copyWith(status: LaneStatus.busy);
+    final phase = lane(
+      'cdx:phase',
+      backend: AgentBackendId.codex,
+      parentSessionId: 'opencode:ses_task',
+    ).copyWith(pendingPermission: 1);
+    final state = LaneState(
+      displayParents: {'opencode:ses_task': 'opencode:ses_leader'},
+    );
+    final visible = visibleSessionTree(state, [
+      leader,
+      task,
+      phase,
+    ], archived: (row) => row.archivedAt != null);
+    expect(visible.roots.single.lane.archivedAt, now);
+    expect(visible.roots.single.lane.isRunning, isFalse);
+    expect(visible['codex:phase']!.depth, 2);
+    final finished = visibleSessionTree(state, [
+      leader,
+      task.copyWith(status: LaneStatus.idle),
+    ], archived: (row) => row.archivedAt != null);
+    expect(finished.roots.single.lane.id, 'ses_task');
+  });
+
   test('builds leader, task and phase three levels deep', () {
     final leader = lane('leader', title: 'Leader S10');
     final task = lane(

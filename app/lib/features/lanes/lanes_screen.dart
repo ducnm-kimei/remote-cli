@@ -17,6 +17,7 @@ import '../onboarding/model_provider_screen.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_repository.dart';
 import 'lane_state.dart';
+import 'session_tree.dart';
 import 'lanes_controller.dart';
 import 'stale_lane_monitor.dart';
 import 'cleanup_screen.dart';
@@ -286,25 +287,40 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
     final data = ref.watch(handoffRepositoryProvider).asData?.value;
     bool transferred(Lane lane) =>
         data?.outgoing(widget.serverId, lane.id) != null;
-    final groups = [
-      for (final group in state.groups)
-        LaneGroup(
-          group.project,
-          group.lanes
-              .where(
-                (lane) =>
-                    (!(data?.settings.hideTransferred ?? true) ||
-                    !transferred(lane)),
-              )
-              .toList()
-            ..sort((a, b) {
-              final moved = (transferred(a) ? 1 : 0).compareTo(
-                transferred(b) ? 1 : 0,
-              );
-              return moved != 0 ? moved : compareLanes(a, b);
-            }),
-        ),
-    ].where((g) => g.lanes.isNotEmpty).toList();
+    final byKey = visibleSessionTree(
+      state,
+      state.lanes.values.where(
+        (lane) =>
+            !(data?.settings.hideTransferred ?? true) || !transferred(lane),
+      ),
+      archived: (lane) => isSessionArchived(
+        lane,
+        preferences?.flags((serverId: widget.serverId, sessionId: lane.key)) ??
+            const SessionFlags(),
+      ),
+    );
+    final byProject = <String, List<Lane>>{};
+    void add(SessionNode node, String project) {
+      (byProject[project] ??= []).add(node.lane);
+      for (final child in node.children) {
+        add(child, project);
+      }
+    }
+
+    for (final root in byKey.roots) {
+      add(root, state.projectDirectory(root.lane));
+    }
+    final groups =
+        [
+          for (final entry in byProject.entries)
+            LaneGroup(
+              OpencodeProject(id: entry.key, worktree: entry.key),
+              entry.value,
+            ),
+        ]..sort((a, b) {
+          final order = compareProjectGroups(a.lanes, b.lanes);
+          return order != 0 ? order : a.project.id.compareTo(b.project.id);
+        });
     final pins = groups.expand((group) => group.lanes).where(pinned).toList()
       ..sort(compareLanes);
     return RefreshIndicator(
@@ -477,7 +493,14 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                     )) {
                   return const SizedBox.shrink();
                 }
-                return _laneTile(state, lane, transferred(lane));
+                return Padding(
+                  padding: EdgeInsets.only(
+                    left:
+                        (byKey[laneRelationId(lane)]?.depth ?? 0).clamp(0, 3) *
+                        16.0,
+                  ),
+                  child: _laneTile(state, lane, transferred(lane)),
+                );
               },
             ),
           ],

@@ -60,6 +60,7 @@ class RcBridgeClient {
   late final _BridgeEvents _events;
   DateTime? scannedAt;
   bool processSignals = false;
+  bool displaySessionTree = false;
   int? autoArchiveMinutes;
   Future<void>? _scanning;
   String? _codexRecoveryRequested;
@@ -218,6 +219,7 @@ class RcBridgeClient {
       ),
     );
     processSignals = json['processSignals'] == true;
+    displaySessionTree = json['displaySessionTree'] == true;
     var info = BridgeInfo.fromJson(json);
     final codex = info.backends.where((row) => row.id == 'codex').firstOrNull;
     if (codex?.capabilities?.prompt == true &&
@@ -612,6 +614,19 @@ class RcBridgeClient {
     ),
   );
 
+  Future<List<Map<String, dynamic>>> sessionDisplayParents(
+    List<Map<String, dynamic>> sessions,
+  ) async {
+    final response = bridgeObject(
+      await request(
+        'POST',
+        '/session-links/tree',
+        body: {'sessions': sessions},
+      ),
+    );
+    return bridgeList(response['parents'], (row) => row);
+  }
+
   Future<bool> isDirectSessionChild({
     required Map<String, dynamic> opener,
     required Map<String, dynamic> opened,
@@ -849,7 +864,7 @@ class RcBridgeClient {
     bool reportTransport = true,
     bool retried = false,
   }) async {
-    final writes = method != 'GET';
+    final writes = method != 'GET' && path != '/session-links/tree';
     if (writes) _invalidatePages();
     final operation = _scope.open();
     try {

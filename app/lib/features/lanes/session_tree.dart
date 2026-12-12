@@ -1,6 +1,20 @@
 import '../../core/agents/agent_backend_id.dart';
 import 'lane_state.dart';
-import 'session_tree_guard.dart';
+
+String relationId(String backend, String id) {
+  final prefix = '$backend:';
+  final native = id.startsWith(prefix) ? id.substring(prefix.length) : id;
+  return backend == 'codex' && native.startsWith('cdx:')
+      ? '$prefix${native.substring(4)}'
+      : '$prefix$native';
+}
+
+Map<String, dynamic> relationRef(String key) {
+  final split = key.indexOf(':');
+  return {'backend': key.substring(0, split), 'id': key.substring(split + 1)};
+}
+
+String laneRelationId(Lane lane) => relationId(lane.backend.name, lane.id);
 
 /// A lane plus its resolved parent/children for display only.
 class SessionNode {
@@ -59,20 +73,88 @@ class SessionTree {
 
 /// Normalizes an id that may be a bare native id or already carry a backend
 /// prefix (`claude:...`, `opencode:...`).
-String sessionParentRelationKey(Lane child, String raw) {
+String sessionParentRelationKey(Lane child, String raw) =>
+    parentRelationId(child.backend, raw);
+
+String parentRelationId(AgentBackendId childBackend, String raw) {
   final id = raw.trim();
   final split = id.indexOf(':');
   if (split > 0) {
     final prefix = id.substring(0, split);
-    if (AgentBackendId.values.any((backend) => backend.name == prefix)) {
-      return id;
-    }
+    final backend = AgentBackendId.parse(prefix);
+    if (backend != null) return relationId(backend.name, id);
+    if (prefix == 'cdx') return relationId(AgentBackendId.codex.name, id);
+    if (prefix == 'agy') return relationId(AgentBackendId.antigravity.name, id);
   }
-  return relationId(child.backend.name, id);
+  if (id.startsWith('ses_')) {
+    return relationId(AgentBackendId.opencode.name, id);
+  }
+  return relationId(childBackend.name, id);
 }
 
 String? sessionParentIdFor(Lane lane, {required bool useTreeParentId}) =>
     useTreeParentId ? lane.treeParentId : lane.parentSessionId;
+
+String? displaySessionParent(LaneState state, Lane lane) {
+  return lane.treeParentId ??
+      state.displayParents[laneRelationId(lane)] ??
+      (lane.treeParentVerified ? null : lane.parentSessionId);
+}
+
+/// Retain parent rows beyond the ordinary visible window for already listed
+/// children. Matching uses this server's qualified session identities only.
+Iterable<Lane> withSessionAncestors(LaneState state, Iterable<Lane> listed) {
+  final byId = {
+    for (final lane in state.lanes.values) laneRelationId(lane): lane,
+  };
+  final visible = {for (final lane in listed) laneRelationId(lane): lane};
+  for (final lane in visible.values.toList()) {
+    var current = lane;
+    while (true) {
+      final parent = displaySessionParent(state, current);
+      if (parent == null) break;
+      final key = sessionParentRelationKey(current, parent);
+      final row = byId[key];
+      if (row == null || visible.containsKey(key)) break;
+      visible[key] = row;
+      current = row;
+    }
+  }
+  return visible.values;
+}
+
+/// An archived ancestor may provide context for a live descendant, while
+/// keeping its archived state and its own activity counters unchanged.
+SessionTree visibleSessionTree(
+  LaneState state,
+  Iterable<Lane> lanes, {
+  required bool Function(Lane lane) archived,
+}) {
+  String? parentOf(Lane lane) => displaySessionParent(state, lane);
+  final complete = buildSessionTree(lanes, parentOf: parentOf);
+  final context = <String>{};
+  for (final node in complete.nodes.values) {
+    if (!node.lane.isRunning && !node.lane.isWaiting) continue;
+    if (archived(node.lane)) continue;
+    SessionNode? parent = node.parent;
+    while (parent != null && context.add(parent.key)) {
+      parent = parent.parent;
+    }
+  }
+  return buildSessionTree(
+    complete.nodes.values
+        .where((node) => context.contains(node.key) || !archived(node.lane))
+        .map((node) => node.lane),
+    parentOf: parentOf,
+  );
+}
+
+Iterable<SessionNode> sessionTreeRows(SessionTree tree) sync* {
+  for (final root in tree.roots) {
+    yield root;
+    yield* root.descendants;
+  }
+}
 
 SessionTree buildSessionTree(
   Iterable<Lane> lanes, {

@@ -75,6 +75,50 @@ void main() {
     expect(state.lanes.length, cases.length);
   });
 
+  test('preserves task children and cross-CLI opener metadata across snapshot and SSE', () {
+    final nativeChild = OpencodeSession.fromJson({
+      'id': 'ses_task',
+      'projectID': 'p',
+      'directory': '/workspace/branch',
+      'parentID': 'ses_1',
+      'metadata': {
+        'rcParent': {'backend': 'codex', 'id': 'abc'},
+      },
+    });
+    var state = laneSnapshot(
+      projects: [project],
+      sessions: [
+        const OpencodeSession(
+          id: 'ses_1',
+          projectId: 'p',
+          directory: '/workspace/backend',
+        ),
+        const OpencodeSession(
+          id: 'ses_worker',
+          projectId: 'p',
+          directory: '/workspace/backend',
+          parentId: 'ses_1',
+        ),
+        nativeChild,
+      ],
+      statuses: const {'ses_task': OpencodeSessionStatus(type: 'busy')},
+      permissions: const [],
+      questions: const [],
+      previous: LaneState(),
+    );
+
+    expect(state.lanes.keys, containsAll(['ses_1', 'ses_task']));
+    expect(state.lanes['ses_task']?.parentSessionId, 'codex:abc');
+    expect(state.childSessionIds, {'ses_worker'});
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': {'id': 'ses_task', 'title': 'Updated task'},
+      }),
+    );
+    expect(state.lanes['ses_task']?.parentSessionId, 'codex:abc');
+  });
+
   test('real lifecycle: created → busy → permission asked/replied → idle → deleted', () {
     final empty = LaneState(projects: [project]);
     var state = apply(empty, created('ses_1'));
@@ -263,13 +307,14 @@ void main() {
       }),
     );
     expect(state.lanes.keys, ['ses_1']);
+    state = apply(state, created('ses_parent'));
     state = apply(
       state,
       event('session.updated', {
         'info': {'id': 'ses_1', 'parentID': 'ses_parent'},
       }),
     );
-    expect(state.lanes, isEmpty);
+    expect(state.lanes.keys, ['ses_parent']);
   });
 
   test(
