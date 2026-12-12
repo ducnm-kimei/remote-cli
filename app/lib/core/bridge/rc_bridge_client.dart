@@ -21,6 +21,10 @@ class RcBridgeClient {
     bool reconnectAutomatically = true,
     Duration Function(int)? retryDelay,
     void Function(String)? diagnostics,
+    this.upgradeNotice,
+    this.upgradePending,
+    this.legacyUpgradeRequired,
+    this.migrateLegacyBridge,
     this.onUnauthorized,
     this.onAuthRejected,
   }) : _authorization = 'Basic ${base64Encode(utf8.encode('rc:$password'))}',
@@ -41,6 +45,10 @@ class RcBridgeClient {
 
   final Uri baseUrl;
   final Duration timeout;
+  final String? Function()? upgradeNotice;
+  final bool Function()? upgradePending;
+  final bool Function()? legacyUpgradeRequired;
+  final Future<void> Function()? migrateLegacyBridge;
   // Registered once per server by the bootstrap: re-register the device password
   // over SSH, then retry the original request exactly once.
   final Future<bool> Function()? onUnauthorized;
@@ -54,6 +62,8 @@ class RcBridgeClient {
   bool processSignals = false;
   int? autoArchiveMinutes;
   Future<void>? _scanning;
+  String? _codexRecoveryRequested;
+  int codexVerification = 0;
   List<BridgeAccount>? accountSnapshot;
   final _pageFlights = <String, Future<BridgeSessionPage>>{};
   final _pageCache = <String, (DateTime, BridgeSessionPage)>{};
@@ -208,9 +218,83 @@ class RcBridgeClient {
       ),
     );
     processSignals = json['processSignals'] == true;
-    final info = BridgeInfo.fromJson(json);
+    var info = BridgeInfo.fromJson(json);
+    final codex = info.backends.where((row) => row.id == 'codex').firstOrNull;
+    if (codex?.capabilities?.prompt == true &&
+        codex?.discoveryPending == false) {
+      codexVerification++;
+    }
+    final notice = upgradeNotice?.call();
+    if (notice != null && codex != null && codex.capabilities?.prompt != true) {
+      info = _codexInfo(json, {
+        'controlReason': notice,
+        if (upgradePending?.call() == true) 'discoveryPending': true,
+        if (legacyUpgradeRequired?.call() == true)
+          'recoveryStatus': 'legacy_bridge',
+      });
+    }
+    final schema = codex?.schemaSha256;
+    if (codex?.compatibilityReason == 'unknown_schema' &&
+        codex?.recoveryStatus == null &&
+        upgradePending?.call() != true &&
+        schema != null &&
+        _codexRecoveryRequested != schema) {
+      _codexRecoveryRequested = schema;
+      try {
+        final recovery = await _requestCodexRecovery(schema);
+        if (recovery == 'installing') {
+          info = _codexInfo(json, {
+            'discoveryPending': true,
+            'recoveryStatus': 'installing',
+            'controlReason': 'Đang cài bản Codex tương thích cho Remote CLI.',
+          });
+        }
+        if (recovery == 'unavailable') _codexRecoveryRequested = null;
+      } on RcBridgeException {
+        _codexRecoveryRequested = null;
+      } on IOException {
+        _codexRecoveryRequested = null;
+      } on TimeoutException {
+        _codexRecoveryRequested = null;
+      } on FormatException {
+        _codexRecoveryRequested = null;
+      }
+    }
     autoArchiveMinutes = info.autoArchiveMinutes;
     return info;
+  }
+
+  BridgeInfo _codexInfo(
+    Map<String, dynamic> json,
+    Map<String, Object?> fields,
+  ) => BridgeInfo.fromJson({
+    ...json,
+    'backends': [
+      for (final raw in json['backends'] as List)
+        if (bridgeObject(raw)['id'] == 'codex')
+          {...bridgeObject(raw), ...fields}
+        else
+          raw,
+    ],
+  });
+
+  Future<String?> retryCodexRecovery(String schemaSha256) =>
+      _requestCodexRecovery(schemaSha256, retry: true);
+
+  Future<String?> _requestCodexRecovery(
+    String schemaSha256, {
+    bool retry = false,
+  }) async {
+    final json = bridgeObject(
+      await _request(
+        'POST',
+        '/codex/recovery',
+        body: {'schemaSha256': schemaSha256, if (retry) 'retry': true},
+        requestTimeout: const Duration(seconds: 3),
+        reportTransport: false,
+      ),
+    );
+    return json['status'] as String?;
   }
 
   Future<List<BridgeAccount>> accounts({

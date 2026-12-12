@@ -446,8 +446,9 @@ class CliLoginService {
       return OpencodeBootstrap.loginShellCommand(invocation);
     }
     return OpencodeBootstrap.loginShellCommand(
+      '${RcBridgeBootstrap.bridgeHelper}'
       '${action == 'login' ? 'stty -echo; exec ' : ''}'
-      'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" '
+      'python3 "\$rc_script" '
       '--auth-action $action --auth-backend ${id.name} '
       '--auth-binary ${shellQuote(binary)}'
       '${configDir == null ? '' : ' --auth-config-dir ${shellQuote(configDir!)}'}',

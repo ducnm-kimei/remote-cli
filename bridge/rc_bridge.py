@@ -30,6 +30,7 @@ import socketserver
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -45,7 +46,8 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
+MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
     SCRIPT_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -2757,6 +2759,14 @@ CODEX_PROTOCOLS = {
     "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6": "app-server-v2-0.161.0",
     "d60a49a16685d533adca034f43a5782668c1fc67f752fd774482dd5b838adea6": "app-server-v2-0.174.0",
 }
+CODEX_FALLBACK_VERSION = "0.161.0"
+# SHA-256 values published with OpenAI's rust-v0.161.0 release assets.
+CODEX_FALLBACK_ASSETS = {
+    ("darwin", "arm64"): ("aarch64-apple-darwin", "f0feee8537daf8dd6b4e0a36e764549ad14afdbb419d8775aeab9feb20182313"),
+    ("darwin", "x86_64"): ("x86_64-apple-darwin", "53f7c9081ab83684a3d4fb35dbc4b05d3ebb204beb2eab000626c15f0b15e738"),
+    ("linux", "aarch64"): ("aarch64-unknown-linux-musl", "3c02e2ae34be0d06e62557e98fc5c0a783bec5a2fed406fe00e565803bf84ee8"),
+    ("linux", "x86_64"): ("x86_64-unknown-linux-musl", "04d8ab9dbcb9df0edf3c67dca5072a374babfdf762a9bc4ae649ae140b8e2cf0"),
+}
 # A failed Codex handshake blocks new attempts only for this long, then the bridge probes again.
 CODEX_UNSUPPORTED_COOLDOWN = 20
 CODEX_DIAGNOSTIC_SECRET = re.compile(r"(sk-|key-|Bearer\s+)\S+|[A-Za-z0-9_\-]{32,}", re.IGNORECASE)
@@ -2767,6 +2777,58 @@ def redact_diagnostic(text):
 
 def codex_protocol_error():
     return ApiError(502, "codex_protocol_unsupported", "Giao thức Codex chưa được hỗ trợ")
+
+
+def codex_schema(binary, environment, state):
+    with tempfile.TemporaryDirectory(prefix="codex-schema-", dir=str(state)) as directory:
+        result = subprocess.run([binary, "app-server", "generate-json-schema", "--out", directory],
+            env=environment, cwd=str(state), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        if result.returncode:
+            raise codex_protocol_error()
+        schema = Path(directory) / "codex_app_server_protocol.v2.schemas.json"
+        return hashlib.sha256(schema.read_bytes()).hexdigest()
+
+
+def stage_codex_fallback(directory, asset):
+    target, expected = asset
+    name = "codex-package-" + target + ".tar.gz"
+    url = "https://github.com/openai/codex/releases/download/rust-v" + CODEX_FALLBACK_VERSION + "/" + name
+    archive_path = directory / name
+    staging = directory / "package"
+    digest = hashlib.sha256()
+    size = 0
+    limit = 256 * 1024 * 1024
+    deadline = time.monotonic() + 240
+    with urlopen(Request(url, headers={"User-Agent": "remote-cli"}), timeout=15) as response, archive_path.open("wb") as output:
+        while True:
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit or time.monotonic() > deadline:
+                raise ValueError("download_limit")
+            digest.update(chunk)
+            output.write(chunk)
+    if not hmac.compare_digest(digest.hexdigest(), expected):
+        raise ValueError("checksum_mismatch")
+    with tarfile.open(archive_path, "r|gz") as archive:
+        extracted = 0
+        for item in archive:
+            relative = Path(item.name)
+            if (relative.is_absolute() or ".." in relative.parts or not (item.isdir() or item.isreg())):
+                raise ValueError("invalid_package")
+            path = staging / relative
+            if item.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+                continue
+            extracted += item.size
+            if extracted > 4 * limit:
+                raise ValueError("invalid_package")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(item) as source, path.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            path.chmod(0o700 if item.mode & 0o111 else 0o600)
+    return staging
 
 
 def codex_login_status(binary, environment):
@@ -5812,15 +5874,18 @@ def login_session_info(home):
 
 class CodexRPC:
     """Responses never acquire the bridge lock: HTTP callers may hold it while calling."""
-    def __init__(self, adapter, binary, environment):
+    def __init__(self, adapter, binary, environment, sqlite_home=None):
         self.adapter, self.sequence = adapter, 0
+        self.probing = bool(getattr(adapter, "probe_binary", None))
         self.lock = threading.Lock()
         self.pending, self.updates = {}, queue.Queue()
         self.closed = threading.Event()
         # Codex 0.161 rejects the global approval_policy key and exits before answering initialize.
         # The policy is sent per request (approvalPolicy="untrusted" on thread/start and turn/start).
-        self.process = subprocess.Popen([binary, "-c", 'approvals_reviewer="user"',
-            "-c", 'sandbox_mode="read-only"', "app-server", "--listen", "stdio://"],
+        argv = [binary, "-c", 'approvals_reviewer="user"', "-c", 'sandbox_mode="read-only"']
+        if sqlite_home:
+            argv += ["-c", "sqlite_home=" + json.dumps(str(sqlite_home), ensure_ascii=False)]
+        self.process = subprocess.Popen(argv + ["app-server", "--listen", "stdio://"],
             cwd=str(adapter.bridge.state), env=environment, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
             bufsize=1, start_new_session=True)
@@ -5941,9 +6006,13 @@ class CodexRPC:
         while True:
             update = self.updates.get()
             if update is None:
-                if not self.adapter.bridge.closed.is_set():
+                if not self.probing and not self.adapter.bridge.closed.is_set():
                     self.adapter.failed()
                 return
+            if self.probing:
+                if update[0] == "request":
+                    self.invalidate()
+                continue
             try:
                 if update[0] == "request":
                     self.adapter.request(update[1])
@@ -5960,6 +6029,9 @@ class CodexRPC:
             os.killpg(self.process.pid, signal.SIGKILL)
             self.process.wait(timeout=2)
         self.process.stdin.close()
+        self.stderr_reader.join(timeout=2)
+        if not self.stderr_reader.is_alive():
+            self.process.stderr.close()
         if threading.current_thread() is not self.reader:
             self.reader.join(timeout=2)
         if threading.current_thread() is not self.worker:
@@ -5967,9 +6039,16 @@ class CodexRPC:
 
 
 class CodexAdapter:
-    def __init__(self, bridge):
+    def __init__(self, bridge, binary=None):
         self.bridge, self.rpc = bridge, None
         self.setup_lock = threading.Lock()
+        self.probe_binary = binary
+        self.selected_binary = None
+        self.schema_hash = None
+        self.failure_reason = None
+        self.recovery_lock = threading.Lock()
+        self.recovery_status = None
+        self.recovery_key = None
         self.loaded, self.leases, self.response_versions = set(), {}, {}
         self.model_options, self.models_at = [], 0
         self.codex_home = None
@@ -5991,25 +6070,40 @@ class CodexAdapter:
             if self.rpc is not None and not self.rpc.closed.is_set():
                 return self.rpc
             self.rpc = None
-            profile = codex_profile(self.bridge.codex_binary, check_auth=False)
+            self.model_options, self.models_at = [], 0
+            profile = codex_profile(self.probe_binary or self.bridge.codex_binary, check_auth=False)
             if not profile.get("installed"):
                 raise ApiError(503, "codex_missing", "Không tìm thấy Codex trên server.")
             if profile.get("version") is None or not profile.get("binary"):
+                self.failure_reason = "version_probe_failed"
                 raise codex_protocol_error()
             binary = profile["binary"]
             environment = self.bridge.credentials.environment("codex")
             try:
-                # A version string alone cannot prove compatibility. Only the surveyed schema is enabled.
-                with tempfile.TemporaryDirectory(prefix="codex-schema-", dir=str(self.bridge.state)) as directory:
-                    result = subprocess.run([binary, "app-server", "generate-json-schema", "--out", directory],
-                        env=environment, cwd=str(self.bridge.state), stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL, timeout=8)
-                    schema = Path(directory) / "codex_app_server_protocol.v2.schemas.json"
-                    protocol = CODEX_PROTOCOLS.get(hashlib.sha256(schema.read_bytes()).hexdigest())
-                    if result.returncode or protocol is None:
+                managed = bool(self.probe_binary)
+                self.selected_binary = self.schema_hash = None
+                self.failure_reason = "schema_generation_failed"
+                self.schema_hash = codex_schema(binary, environment, self.bridge.state)
+                protocol = CODEX_PROTOCOLS.get(self.schema_hash)
+                if protocol is None:
+                    self.failure_reason = "unknown_schema"
+                    fallback = self.fallback_directory / "bin/codex"
+                    if self.probe_binary or not fallback.is_file():
+                        raise codex_protocol_error()
+                    binary = str(fallback)
+                    managed = True
+                    self.failure_reason = "fallback_probe_failed"
+                    protocol = CODEX_PROTOCOLS.get(codex_schema(binary, environment, self.bridge.state))
+                    if protocol is None:
                         raise codex_protocol_error()
                 self.protocol = protocol
-                rpc = self.rpc = CodexRPC(self, binary, environment)
+                self.failure_reason = "initialize_failed"
+                sqlite_home = None
+                if managed:
+                    sqlite_home = self.bridge.state / ("codex-" + CODEX_FALLBACK_VERSION + "-sqlite")
+                    sqlite_home.mkdir(mode=0o700, exist_ok=True)
+                rpc = self.rpc = (CodexRPC(self, binary, environment, sqlite_home) if managed else
+                                  CodexRPC(self, binary, environment))
                 reply = rpc.call("initialize", {"clientInfo": {"name": "remote_cli", "version": VERSION},
                     "capabilities": {"experimentalApi": False}})
                 if any(not isinstance(reply.get(key), str) or not reply[key] for key in
@@ -6017,6 +6111,7 @@ class CodexAdapter:
                     raise codex_protocol_error()
                 self.codex_home = reply["codexHome"]
                 rpc.write({"method": "initialized", "params": {}})
+                self.selected_binary, self.failure_reason = binary, None
                 return rpc
             except (ApiError, OSError, ValueError, subprocess.TimeoutExpired) as error:
                 self.unsupported = True
@@ -6026,6 +6121,75 @@ class CodexAdapter:
                     self.rpc.invalidate()
                 raise codex_protocol_error() from None
 
+    @property
+    def fallback_directory(self):
+        return self.bridge.state / ("codex-" + CODEX_FALLBACK_VERSION)
+
+    def recovery_failure(self, schema_hash):
+        try:
+            row = json.loads((self.bridge.state / "codex-recovery.json").read_text())
+            if row["schema"] == schema_hash and row["bridge"] == SCRIPT_SHA256:
+                return row["status"]
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return None
+
+    def recover(self, schema_hash, retry=False):
+        with self.recovery_lock:
+            if self.recovery_status == "installing":
+                return self.recovery_status
+            if self.failure_reason != "unknown_schema" or self.schema_hash != schema_hash:
+                return "unavailable"
+            if self.recovery_key == schema_hash and not retry:
+                return self.recovery_status
+            failure = self.recovery_failure(schema_hash)
+            if failure and not retry:
+                self.recovery_key, self.recovery_status = schema_hash, failure
+                return failure
+            self.recovery_key, self.recovery_status = schema_hash, "installing"
+            threading.Thread(target=self.install_fallback, name="codex-recovery", daemon=True).start()
+            return self.recovery_status
+
+    def install_fallback(self):
+        status = "install_failed"
+        system = os.uname()
+        asset = CODEX_FALLBACK_ASSETS.get((system.sysname.lower(), system.machine))
+        try:
+            if asset is None:
+                status = "platform_unsupported"
+                return
+            with (self.bridge.state / "codex-recovery.lock").open("a") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not self.fallback_directory.is_dir():
+                    with tempfile.TemporaryDirectory(prefix="codex-install-", dir=str(self.bridge.state)) as directory:
+                        staged = stage_codex_fallback(Path(directory), asset)
+                        status = "fallback_probe_failed"
+                        probe = CodexAdapter(self.bridge, binary=str(staged / "bin/codex"))
+                        try:
+                            probe.connect()
+                            if not probe.models():
+                                raise codex_protocol_error()
+                            probe.call("thread/list", {"limit": 1})
+                        finally:
+                            probe.close()
+                        if self.bridge.closed.is_set():
+                            return
+                        os.rename(staged, self.fallback_directory)
+                status = "ready"
+                self.unsupported = False
+        except (ApiError, OSError, ValueError, EOFError, tarfile.TarError) as error:
+            self.bridge.log.info("codex.recovery_failed reason=%s", type(error).__name__)
+        finally:
+            if status != "ready" and not self.bridge.closed.is_set():
+                try:
+                    private_file(self.bridge.state / "codex-recovery.json", encode({
+                        "schema": self.recovery_key, "bridge": SCRIPT_SHA256, "status": status}))
+                except OSError:
+                    pass
+            with self.recovery_lock:
+                self.recovery_status = status
+            self.bridge.codex_probes.invalidate()
+
     def info(self, check_auth=True):
         profile = codex_profile(self.bridge.codex_binary, check_auth)
         if not profile.get("installed"):
@@ -6033,6 +6197,15 @@ class CodexAdapter:
         try:
             self.connect()
             models = self.models()
+            if self.selected_binary != profile.get("binary"):
+                profile["systemVersion"] = profile.get("version")
+                profile["version"] = CODEX_FALLBACK_VERSION
+                profile["binary"] = self.selected_binary
+                profile["managedBinary"] = True
+                if check_auth:
+                    profile.pop("authReason", None)
+                    profile.update(codex_login_status(self.selected_binary,
+                                                     self.bridge.credentials.environment("codex")))
             image_input = any("image" in model["inputModalities"] for model in models)
             profile.update(setupOnly=False, compatibility=self.protocol, controlReason=None,
                 capabilities=dict(CODEX_CAPABILITIES, **{key: True for key in
@@ -6043,6 +6216,22 @@ class CodexAdapter:
                     **({} if image_input else {"imageInputReason": "Model Codex hiện có chỉ nhận văn bản."})))
         except ApiError:
             profile.update(compatibility="unsupported_protocol", controlReason=codex_protocol_error().message)
+            profile["compatibilityReason"] = self.failure_reason or "rpc_failed"
+        if self.schema_hash:
+            profile["schemaSha256"] = self.schema_hash
+        if self.failure_reason == "unknown_schema":
+            status = (self.recovery_status if self.schema_hash == self.recovery_key else
+                      self.recovery_failure(self.schema_hash))
+            if status:
+                profile["recoveryStatus"] = status
+            messages = {
+                "installing": "Đang cài bản Codex tương thích cho Remote CLI.",
+                "install_failed": "Không cài được bản Codex tương thích. Hãy thử lại.",
+                "fallback_probe_failed": "Bản Codex đã tải chưa vượt qua kiểm tra giao thức hoặc model.",
+                "platform_unsupported": "Chưa có bản Codex tương thích cho nền tảng này.",
+            }
+            if status in messages:
+                profile["controlReason"] = messages[status]
         return profile
 
     def call(self, method, params, images=()):
@@ -8692,6 +8881,8 @@ class Bridge:
         except (OSError, ValueError):
             self.log.info("bridge.password_store_failed")
         self.lock = threading.RLock()
+        self.upgrade_until = 0
+        self.mutations_in_flight = 0
         self.closed = threading.Event()
         self.account_probes = DiscoveryProbes(self.closed, 4)
         self.backend_probes = DiscoveryProbes(self.closed, 1)
@@ -8980,11 +9171,13 @@ class Bridge:
         try:
             with self.lock:
                 self.check_open()
+                if time.monotonic() < self.upgrade_until:
+                    return
                 jobs = self.db.execute("SELECT session,at,prompt,prompt_id,retries FROM resume_jobs "
                                        "WHERE state IN ('pending','sending') AND at<=?", (self.clock(),)).fetchall()
             for sid, _, prompt, pid, retries in jobs:
                 with self.lock:
-                    if self.closed.is_set():
+                    if self.closed.is_set() or time.monotonic() < self.upgrade_until:
                         return
                     current = self.db.execute("SELECT prompt_id FROM resume_jobs WHERE session=?", (sid,)).fetchone()
                     if not current or current[0] != pid:
@@ -12266,6 +12459,8 @@ class Bridge:
                            "unverified" if "loggedIn" in agy_auth else "checking" if check_auth else "not_checked")
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       "scriptSha256": SCRIPT_SHA256,
+                      "managedBridge": MANAGED_BRIDGE,
+                      "guardedUpgrade": True,
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
@@ -12284,7 +12479,9 @@ class Bridge:
                                      "Đang xác minh phiên bản Codex; điều khiển đang tắt."})
                 result["backends"].append(dict(
                     codex_row,
-                    discoveryPending=codex is None or self.codex_probes.pending(check_auth, self.codex_binary)))
+                    discoveryPending=codex is None or codex_row.get("recoveryStatus") == "installing" or
+                    (not codex_row.get("capabilities", {}).get("prompt") and
+                     self.codex_probes.pending(check_auth, self.codex_binary))))
             backend["capabilities"]["diskCleanup"] = True
             if not check_auth:
                 # SSH login flows perform their own background check. Health
@@ -12294,6 +12491,16 @@ class Bridge:
                 self.info_at = time.monotonic()
             self.info_cache = result
             return self.info_cache
+
+    def prepare_upgrade(self):
+        with self.lock:
+            if (self.mutations_in_flight or self.pending or self.helper_processes or
+                    self.resume_lock.locked() or self.codex.recovery_status == "installing" or
+                    any(runtime.status in ("busy", "active") or getattr(runtime, "stopping", False)
+                        for runtime in self.runtimes.values())):
+                return False
+            self.upgrade_until = time.monotonic() + 45
+            return True
 
     def sessions(self, backend=None, limit=200, before=None, directory=None, account=None, archived=False):
         return self.session_page(backend, limit, before, directory, account, archived)[0]
@@ -16639,7 +16846,7 @@ class Handler(BaseHTTPRequestHandler):
             parts = [unquote(part) for part in urlsplit(self.path).path.strip("/").split("/")]
         except (ValueError, AttributeError):
             return "/:id"
-        routes = ("/events", "/info", "/accounts", "/permissions", "/models", "/sessions",
+        routes = ("/events", "/info", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/sessions",
                   "/session-links", "/session-links/check", "/session-links/protect", "/projects/resolve",
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
                   "/accounts/:id/restore", "/accounts/:id/logout", "/permissions/:id/reply",
@@ -16764,6 +16971,27 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(401, {"error": {"code": "unauthorized", "message": "Cần xác thực bridge."}},
                          {"WWW-Authenticate": 'Basic realm="rc-bridge"'})
             return
+        if self.command == "POST" and self.path == "/upgrade/prepare":
+            ready = bridge.prepare_upgrade()
+            self.respond(200 if ready else 409, {"ready": ready})
+            return
+        if self.command == "GET":
+            self.dispatch_authorized(bridge)
+            return
+        with bridge.lock:
+            upgrading = time.monotonic() < bridge.upgrade_until
+            if not upgrading:
+                bridge.mutations_in_flight += 1
+        if upgrading:
+            self.respond(503, {"error": {"code": "bridge_upgrading", "message": "Đang cập nhật bridge."}})
+            return
+        try:
+            self.dispatch_authorized(bridge)
+        finally:
+            with bridge.lock:
+                bridge.mutations_in_flight -= 1
+
+    def dispatch_authorized(self, bridge):
         try:
             url = urlsplit(self.path)
             path = [unquote(part) for part in url.path.strip("/").split("/")]
@@ -16781,6 +17009,16 @@ class Handler(BaseHTTPRequestHandler):
                     result = dict(result, backends=[dict(backend, accounts=[row for row in backend["accounts"]
                         if query.get("includeHidden") == ["1"] or not row["hidden"]])
                         if backend["id"] == "claude" else backend for backend in result["backends"]])
+                    if MANAGED_BRIDGE and query == {"auth": ["false"]}:
+                        # Older bootstrap checks the file it uploaded on every connect.
+                        # Its disposable copy lives beside the actual running script.
+                        try:
+                            with Path(__file__).with_name("rc_bridge.py").open("rb") as legacy:
+                                source = legacy.read(4 * 1024 * 1024 + 1)
+                            if len(source) <= 4 * 1024 * 1024:
+                                result["scriptSha256"] = hashlib.sha256(source).hexdigest()
+                        except OSError:
+                            pass
                 elif path == ["session-links"]:
                     result = bridge.relation_snapshot()
                 elif path == ["accounts"]:
@@ -16868,7 +17106,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, bridge.archive(path[1], self.body()))
             else:
-                if path == ["session-links", "check"]:
+                if self.command == "POST" and path == ["codex", "recovery"]:
+                    body = self.body()
+                    digest = body.get("schemaSha256")
+                    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        raise ApiError(400, "invalid_schema_hash", "Không nhận ra schema Codex.")
+                    status = bridge.codex.recover(digest, retry=body.get("retry") is True)
+                    self.respond(200, {"status": status})
+                elif path == ["session-links", "check"]:
                     self.respond(200, bridge.relation_check(self.body()))
                 elif path == ["session-links", "protect"]:
                     self.respond(200, bridge.relation_protections(self.body()))
@@ -17011,7 +17256,7 @@ def is_bridge_command(command, script, port):
 
 
 LISTENER_STOP_GRACE = 15  # seconds; Bridge.close() can take several seconds per active runtime
-BRIDGE_OWNED_CHILD = re.compile(r"rc_bridge\.py --mcp-stdio|(^|/)claude( |$)")
+BRIDGE_OWNED_CHILD = re.compile(r"rc_bridge(?:_managed)?\.py --mcp-stdio|(^|/)claude( |$)")
 
 
 def descendant_pids(roots):

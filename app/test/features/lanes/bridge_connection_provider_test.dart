@@ -79,6 +79,7 @@ class _DiscoveringBridge extends FakeBridge {
 class _CodexBridge extends FakeBridge {
   _CodexBridge(this.includeCodex);
   final bool includeCodex;
+  bool installing = false;
 
   @override
   Map<String, dynamic> get info => {
@@ -90,9 +91,13 @@ class _CodexBridge extends FakeBridge {
           'id': 'codex',
           'installed': true,
           'loggedIn': true,
+          if (installing) ...{
+            'discoveryPending': true,
+            'recoveryStatus': 'installing',
+          },
           'capabilities': {
-            'sessions': true,
-            'prompt': true,
+            'sessions': !installing,
+            'prompt': !installing,
             'protocol': 'app-server-v2-0.161.0',
           },
         },
@@ -111,6 +116,66 @@ Map<String, dynamic> _infoWithoutAntigravity(_MutableBridge fake) {
 }
 
 void main() {
+  test(
+    'Codex recovery refreshes the same transport after discovery times out',
+    () async {
+      final fake = _CodexBridge(true)..installing = true;
+      await fake.start();
+      addTearDown(fake.close);
+      final tunnel = _Tunnel();
+      final manager = FakeConnectionManager({
+        'server': const ServerConnection(
+          status: ConnectionStatus.ready,
+          enabledBackends: {AgentBackendId.claude, AgentBackendId.codex},
+        ),
+      })..sshConnections['server'] = FakeSshConnection();
+      var elapsed = Duration.zero;
+      var opens = 0;
+      final container = ProviderContainer(
+        overrides: [
+          connectionManagerProvider.overrideWith(() => manager),
+          openBridgeProvider.overrideWithValue((_, _) async {
+            opens++;
+            return RcBridgeConnection(
+              fake.client,
+              tunnel,
+              BridgeInfo.fromJson(fake.info),
+            );
+          }),
+          bridgeInfoPollingProvider.overrideWithValue(
+            BridgeInfoPolling(
+              interval: const Duration(milliseconds: 10),
+              now: () => elapsed,
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final provider = bridgeBackendsProvider('server');
+      final completed = Completer<BridgeBackends>();
+      final subscription = container.listen(provider, (_, next) {
+        final value = next.asData?.value;
+        if (value != null &&
+            value.clients.containsKey(AgentBackendId.codex) &&
+            !completed.isCompleted) {
+          completed.complete(value);
+        }
+      });
+      addTearDown(subscription.close);
+      final first = (await container.read(provider.future))!;
+      expect(first.clients.keys, {AgentBackendId.claude});
+      elapsed = const Duration(seconds: 40);
+      // Let at least one pending response arrive past the ordinary deadline.
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(completed.isCompleted, isFalse);
+      fake.installing = false;
+      final result = await completed.future.timeout(const Duration(seconds: 2));
+      expect(result.connection, same(first.connection));
+      expect(opens, 1);
+      expect(tunnel.closed, isFalse);
+    },
+  );
+
   for (final includeCodex in [false, true]) {
     test(
       'Codex discovery is additive and keeps the same bridge; includeCodex=$includeCodex',

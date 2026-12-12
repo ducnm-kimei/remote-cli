@@ -35,9 +35,9 @@ class _Tunnel implements PortForwarder {
   Future<void> close() async {}
 }
 
-Future<void> _until(bool Function() done) async {
+Future<void> _until(FutureOr<bool> Function() done) async {
   final deadline = DateTime.now().add(const Duration(seconds: 5));
-  while (!done()) {
+  while (!await done()) {
     if (DateTime.now().isAfter(deadline)) {
       fail('Timed out waiting for bridge notification.');
     }
@@ -111,7 +111,8 @@ void main() {
       directory: FakeBridge.directory,
       value: 'once',
     );
-    await PendingActionQueue(store).enqueue(pending);
+    final queue = PendingActionQueue(store);
+    await queue.enqueue(pending);
     await coordinator.start();
     expect(manager.connectCalls, contains('server'));
     expect(
@@ -129,13 +130,16 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(fake.decisions, isEmpty);
     expect(opencode.replies, isEmpty);
-    expect(await PendingActionQueue(store).read(), hasLength(1));
+    expect(await queue.read(), hasLength(1));
     finishBootstrap();
-    await _until(() => gateway.cancelled.isNotEmpty);
+    // The permission event may dismiss the alert before the reply returns.
+    await _until(
+      () async => gateway.cancelled.isNotEmpty && (await queue.read()).isEmpty,
+    );
     expect(fake.decisions, ['once']);
     expect(fake.requests, contains('POST /permissions/permission-1/reply'));
     expect(opencode.replies, isEmpty);
-    expect(await PendingActionQueue(store).read(), isEmpty);
+    expect(await queue.read(), isEmpty);
     gateway.action(pending);
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(fake.decisions, ['once']);

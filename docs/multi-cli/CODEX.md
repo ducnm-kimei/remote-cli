@@ -81,6 +81,16 @@ thức Codex chưa được hỗ trợ”, tắt điều khiển Codex, giữ c�
 Có thể bỏ qua trường bổ sung vô hại; không đoán ý nghĩa request/approval lạ,
 không fallback sang exec hay TUI. Không gửi prompt khi chưa xác minh.
 
+## Tự khôi phục khi schema thay đổi
+
+App cập nhật bridge qua SSH bằng asset đi kèm khi asset có phiên bản mới hơn. Tăng `VERSION` của bridge khi phát hành mã cần triển khai. Luồng cập nhật xác minh tiến trình đang chạy và hash sau khởi động, giữ bản cũ để phục hồi nếu bản mới lỗi. Bridge từ `1.4.0` giữ chỗ cập nhật khi hết lượt đang chạy. Với bridge cũ chưa có giao diện giữ chỗ, người dùng xác nhận cập nhật trong mục quản lý CLI sau khi các lượt đã kết thúc. Tiến trình mới chạy từ `rc_bridge_managed.py`. App cũ tiếp tục dùng kết nối với bridge này và kiểm tra bản sao `rc_bridge.py` mà nó tải lên.
+
+`/info?includeCodex=1` trả phiên bản, hash schema và `compatibilityReason`. App yêu cầu `POST /codex/recovery` khi nhận `unknown_schema`. Lỗi sinh schema, `initialize`, xác thực và RPC giữ nguyên luồng chẩn đoán tương ứng. Bridge xử lý một lần cài đồng thời, ghi nhớ lần thất bại để tránh tải lại mỗi lần kết nối, và cho phép thử lại trong mục quản lý CLI.
+
+Bản Codex `0.161.0` được cài riêng trong thư mục trạng thái Remote CLI. Gói phát hành chính thức được kiểm SHA-256 trước khi giải nén. Bridge chạy thử schema, `initialize`, `model/list` và `thread/list` trước khi đưa gói vào sử dụng. Codex fallback dùng SQLite riêng, giữ cấu hình tài khoản và thư mục phiên theo `CODEX_HOME`. Khả năng mở lại phiên được tạo bằng CLI mới hơn phụ thuộc vào định dạng dữ liệu và model mà bản cũ đọc được. Khi mở một tiến trình Codex RPC mới, bridge luôn thử schema của Codex hệ thống trước. [Gói phát hành Codex 0.161.0](https://github.com/openai/codex/releases/expanded_assets/rust-v0.161.0)
+
+Codex `0.177.3` trên Mac sinh hash `07815987d36dbce253fcbc4d09a1cc1e375c724be0ebd4a7eb42df714cd2d890`. Đối chiếu schema với `0.161.0` cho thấy `AskForApproval`, `SandboxMode`, `SandboxPolicy`, `thread/start`, `thread/resume`, `turn/interrupt` và `thread/compact/start` có các định nghĩa đã kiểm giống nhau. `TurnStartParams` thêm `parentTurnId` và `rootTurnId`. Chưa xác minh toàn bộ vòng đời phiên, event và các yêu cầu phê duyệt với bản này, nên bridge giữ `0.177.3` ngoài danh sách hỗ trợ trực tiếp và dùng bản fallback cho ca này.
+
 ## Đối chiếu schema 0.161.0 và 0.174.0
 
 Khảo sát offline hai bộ schema đã sinh sẵn (`schema-0.161.0` và

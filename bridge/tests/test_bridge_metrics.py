@@ -60,7 +60,7 @@ class BridgeMetricsTest(unittest.TestCase):
         wait_for(lambda: "status=401 code=unauthorized" in self.logs(), description="HTTP request metric")
         text = self.logs()
         self.assertRegex(text, r"http.request method=POST route=/sessions/:id/prompt status=503 code=claude_missing duration_ms=\d+\.\d+")
-        self.assertRegex(text, r"http.internal_error type=ValueError at=rc_bridge.py:dispatch:\d+")
+        self.assertRegex(text, r"http.internal_error type=ValueError at=rc_bridge\.py:dispatch_authorized:\d+")
         self.assertRegex(text, r"http.request method=GET route=/session-links status=500 code=internal_error duration_ms=\d+\.\d+")
         self.assertRegex(text, r"http.request method=GET route=/session-links status=200 code=- duration_ms=1\d{3}\.\d+")
         self.assertIn("method=POST route=/accounts/:id/logout status=401 code=unauthorized", text)

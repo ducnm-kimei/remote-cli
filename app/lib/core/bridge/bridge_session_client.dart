@@ -36,9 +36,11 @@ class BridgeSessionClient extends OpencodeClient
   final RcBridgeClient bridge;
   final AgentBackendId backend;
   final BackendCapabilities _capabilities;
-  bool _codexUnsupported = false;
+  int? _codexUnsupportedAt;
   BackendCapabilities get capabilities =>
-      _codexUnsupported ? const BackendCapabilities() : _capabilities;
+      _codexUnsupportedAt == bridge.codexVerification
+      ? const BackendCapabilities()
+      : _capabilities;
   final List<BridgeAccount> _initialAccounts;
   List<BridgeAccount> get accounts =>
       bridge.accountSnapshot ?? _initialAccounts;
@@ -496,7 +498,7 @@ class BridgeSessionClient extends OpencodeClient
         );
       } on RcBridgeException catch (error) {
         if (error.code == 'codex_protocol_unsupported') {
-          _codexUnsupported = true;
+          _codexUnsupportedAt = bridge.codexVerification;
         }
         rethrow;
       }
@@ -639,7 +641,7 @@ class BridgeSessionClient extends OpencodeClient
     } on RcBridgeException catch (error) {
       if (backend == AgentBackendId.codex &&
           error.code == 'codex_protocol_unsupported') {
-        _codexUnsupported = true;
+        _codexUnsupportedAt = bridge.codexVerification;
         throw BridgePromptException(
           error.status ?? 502,
           'Giao thức Codex chưa được hỗ trợ',
@@ -898,7 +900,7 @@ class BridgeSessionClient extends OpencodeClient
       case 'session.error':
         if (backend == AgentBackendId.codex &&
             data['code'] == 'codex_protocol_unsupported') {
-          _codexUnsupported = true;
+          _codexUnsupportedAt = bridge.codexVerification;
         }
         if (data['code'] == 'usage_limit') {
           // Quota has its own destination card and durable handoff notice. Keep

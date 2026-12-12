@@ -89,11 +89,30 @@ class _BridgeDiscovery {
   Future<BridgeInfo>? inFlight;
   String? round;
   Duration deadline = Duration.zero;
+  Duration? codexRecoveryDeadline;
   bool published = false;
 
   Duration now(BridgeInfoPolling polling) =>
       polling.now?.call() ?? clock.elapsed;
   Duration remaining(BridgeInfoPolling polling) => deadline - now(polling);
+  Duration refreshBudget(
+    BridgeInfoPolling polling, {
+    required bool discoverCodex,
+  }) {
+    final existing = remaining(polling);
+    if (!discoverCodex) return existing;
+    final codex = info.backends.where((row) => row.id == 'codex').firstOrNull;
+    if (codex?.recoveryStatus == 'installing') {
+      codexRecoveryDeadline ??= now(polling) + const Duration(minutes: 5);
+    } else if (codex != null && !codex.discoveryPending) {
+      codexRecoveryDeadline = null;
+    }
+    final recovery = codexRecoveryDeadline;
+    if (recovery == null) return existing;
+    final remainingRecovery = recovery - now(polling);
+    return existing > remainingRecovery ? existing : remainingRecovery;
+  }
+
   void begin(
     Set<AgentBackendId> needed,
     Set<AgentBackendId> expected,
@@ -207,6 +226,10 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   if (discovery == null) return null;
   final polling = ref.read(bridgeInfoPollingProvider);
   discovery.begin(needed, expected, polling);
+  Duration refreshBudget() => discovery.refreshBudget(
+    polling,
+    discoverCodex: needed.contains(AgentBackendId.codex),
+  );
   bool missingExpected() => expected.any(
     (id) => !discovery.info.backends.any(
       (backend) => backend.id == id.name && backend.installed,
@@ -227,9 +250,12 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   // discovery. Subsequent refreshes share both the deadline and request.
   if (pending().isNotEmpty &&
       (discovery.published || missingExpected()) &&
-      discovery.remaining(polling) > Duration.zero) {
+      refreshBudget() > Duration.zero) {
     try {
-      await discovery.refresh(discovery.remaining(polling));
+      final budget = refreshBudget();
+      await discovery.refresh(
+        budget < connection.client.timeout ? budget : connection.client.timeout,
+      );
     } catch (_) {
       // An HTTP error also consumes this round's original budget.
     }
@@ -255,7 +281,7 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   }
   if (!ref.mounted) return null;
   final unresolved = pending();
-  final remaining = discovery.remaining(polling);
+  final remaining = refreshBudget();
   if (unresolved.isNotEmpty && remaining > Duration.zero) {
     // Publish ready adapters immediately. Refresh pending capability discovery
     // without replacing the transport or blocking Claude on another CLI.
