@@ -17,7 +17,7 @@ Khi điện thoại kết nối SSH và phát hiện Codex trên server có giao
 ## Phạm vi (file/thư mục được phép sửa)
 
 - `bridge/rc_bridge.py`, `bridge/tests/`, `docs/multi-cli/CODEX.md`.
-- `app/lib/core/agents/`, `app/lib/core/bridge/`, `app/lib/core/connection/`, `app/lib/features/servers/` và test tương ứng trong `app/test/`.
+- `app/lib/core/agents/`, `app/lib/core/bridge/`, `app/lib/core/connection/`, `app/lib/features/servers/`, `app/lib/features/lanes/bridge_connection_provider.dart` và test tương ứng trong `app/test/`.
 
 ## Yêu cầu chi tiết
 
@@ -29,7 +29,8 @@ Khi điện thoại kết nối SSH và phát hiện Codex trên server có giao
 
 ## Tiêu chí nghiệm thu (kiểm tra được)
 
-- Khi bridge trên server cũ hơn và asset mới hỗ trợ CLI đang cài, app tự triển khai bridge đúng một lần và Codex hoạt động sau khi kiểm tra lại. Khi có lượt đang chạy, cập nhật được hoãn đến lúc an toàn.
+- Khi bridge trên server cũ hơn và asset mới hỗ trợ CLI đang cài, app tự triển khai bridge đúng một lần nếu bridge đang chạy có giao diện giữ chỗ cập nhật. Khi có lượt đang chạy, cập nhật được hoãn đến lúc an toàn. Với bridge cũ thiếu giao diện này, mục Quản lý CLI cho phép người dùng chủ động xác nhận cập nhật sau khi các lượt kết thúc.
+- Sau khi cập nhật, app cũ vẫn kết nối được khi tải asset cũ. Asset cũ không ghi đè tiến trình bridge đang phục vụ. Một lượt cài Codex hoàn tất sau 35 giây vẫn tự làm mới màn chọn CLI trên kết nối hiện hành.
 - Khi CLI hệ thống có hash ngoài danh sách và asset hiện tại chưa hỗ trợ, app tự cài bản Codex ghim riêng cho bridge. Codex hệ thống, phiên đang chạy ngoài app và cấu hình mặc định giữ nguyên. Hai thiết bị kết nối cùng lúc chỉ tạo một lần cài.
 - Khi schema lạ trả `initialize` hợp lệ nhưng chưa được kiểm chứng, bridge vẫn chặn điều khiển bằng binary đó. Có kết quả kiểm tra và quyết định hỗ trợ rõ ràng cho `0.177.3`.
 - Mất mạng khi tải, checksum sai, bridge mới không khởi động, binary fallback không qua probe và lỗi RPC tạm thời đều có test. Không để lại bản cài dở được chọn, không lặp cài sau mỗi lần reconnect và không làm mất quyền điều khiển backend khác.

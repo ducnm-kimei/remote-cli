@@ -23,6 +23,8 @@ class RcBridgeClient {
     void Function(String)? diagnostics,
     this.upgradeNotice,
     this.upgradePending,
+    this.legacyUpgradeRequired,
+    this.migrateLegacyBridge,
   }) : _authorization = 'Basic ${base64Encode(utf8.encode('rc:$password'))}',
        _log =
            diagnostics ??
@@ -43,6 +45,8 @@ class RcBridgeClient {
   final Duration timeout;
   final String? Function()? upgradeNotice;
   final bool Function()? upgradePending;
+  final bool Function()? legacyUpgradeRequired;
+  final Future<void> Function()? migrateLegacyBridge;
   final String _authorization;
   final TunnelHttpScope _scope;
   final void Function(String) _log;
@@ -205,6 +209,8 @@ class RcBridgeClient {
       info = _codexInfo(json, {
         'controlReason': notice,
         if (upgradePending?.call() == true) 'discoveryPending': true,
+        if (legacyUpgradeRequired?.call() == true)
+          'recoveryStatus': 'legacy_bridge',
       });
     }
     final schema = codex?.schemaSha256;

@@ -46,6 +46,7 @@ except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependen
     ZoneInfo = None
 
 VERSION = "1.4.0"
+MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
     SCRIPT_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -12232,6 +12233,7 @@ class Bridge:
                            "unverified" if "loggedIn" in agy_auth else "checking" if check_auth else "not_checked")
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       "scriptSha256": SCRIPT_SHA256,
+                      "managedBridge": MANAGED_BRIDGE,
                       "guardedUpgrade": True,
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
@@ -12252,7 +12254,8 @@ class Bridge:
                 result["backends"].append(dict(
                     codex_row,
                     discoveryPending=codex is None or codex_row.get("recoveryStatus") == "installing" or
-                    self.codex_probes.pending(check_auth, self.codex_binary)))
+                    (not codex_row.get("capabilities", {}).get("prompt") and
+                     self.codex_probes.pending(check_auth, self.codex_binary))))
             backend["capabilities"]["diskCleanup"] = True
             if not check_auth:
                 # SSH login flows perform their own background check. Health
@@ -16029,6 +16032,16 @@ class Handler(BaseHTTPRequestHandler):
                     result = dict(result, backends=[dict(backend, accounts=[row for row in backend["accounts"]
                         if query.get("includeHidden") == ["1"] or not row["hidden"]])
                         if backend["id"] == "claude" else backend for backend in result["backends"]])
+                    if MANAGED_BRIDGE and query == {"auth": ["false"]}:
+                        # Older bootstrap checks the file it uploaded on every connect.
+                        # Its disposable copy lives beside the actual running script.
+                        try:
+                            with Path(__file__).with_name("rc_bridge.py").open("rb") as legacy:
+                                source = legacy.read(4 * 1024 * 1024 + 1)
+                            if len(source) <= 4 * 1024 * 1024:
+                                result["scriptSha256"] = hashlib.sha256(source).hexdigest()
+                        except OSError:
+                            pass
                 elif path == ["session-links"]:
                     result = bridge.relation_snapshot()
                 elif path == ["accounts"]:
@@ -16257,7 +16270,7 @@ def is_bridge_command(command, script, port):
 
 
 LISTENER_STOP_GRACE = 15  # seconds; Bridge.close() can take several seconds per active runtime
-BRIDGE_OWNED_CHILD = re.compile(r"rc_bridge\.py --mcp-stdio|(^|/)claude( |$)")
+BRIDGE_OWNED_CHILD = re.compile(r"rc_bridge(?:_managed)?\.py --mcp-stdio|(^|/)claude( |$)")
 
 
 def descendant_pids(roots):

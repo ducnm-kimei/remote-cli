@@ -113,31 +113,65 @@ class _CodexRecoveryStatus extends ConsumerWidget {
     final reason = codex.controlReason;
     if (reason == null || !codex.installed) return const SizedBox.shrink();
     final schema = codex.schemaSha256;
+    final migrate = status == 'legacy_bridge';
     final canRetry =
         schema != null &&
         (status == 'install_failed' || status == 'fallback_probe_failed');
     return ListTile(
       title: Text(codex.version == null ? 'Codex' : 'Codex ${codex.version}'),
       subtitle: Text(reason),
-      trailing: canRetry
+      trailing: canRetry || migrate
           ? TextButton(
               onPressed: () async {
                 try {
+                  if (migrate) {
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        title: const Text('Khởi động lại bridge?'),
+                        content: const Text(
+                          'Bridge cũ có thể cắt lượt đang chạy. Hãy xác nhận sau khi các lượt trên server đã kết thúc.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, false),
+                            child: const Text('Huỷ'),
+                          ),
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: const Text('Cập nhật bridge'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed != true || !context.mounted) return;
+                  }
                   final connection = await ref.read(
                     bridgeTransportProvider(serverId).future,
                   );
-                  await connection?.client.retryCodexRecovery(schema);
-                  if (context.mounted) ref.invalidate(provider);
+                  if (migrate) {
+                    await connection?.client.migrateLegacyBridge?.call();
+                    if (context.mounted) {
+                      ref.invalidate(bridgeTransportProvider(serverId));
+                    }
+                  } else {
+                    await connection?.client.retryCodexRecovery(schema!);
+                    if (context.mounted) ref.invalidate(provider);
+                  }
                 } on Exception {
                   if (!context.mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Chưa thử lại được cài Codex.'),
+                    SnackBar(
+                      content: Text(
+                        migrate
+                            ? 'Chưa cập nhật được bridge.'
+                            : 'Chưa thử lại được cài Codex.',
+                      ),
                     ),
                   );
                 }
               },
-              child: const Text('Thử lại'),
+              child: Text(migrate ? 'Cập nhật bridge' : 'Thử lại'),
             )
           : null,
     );

@@ -124,3 +124,22 @@ class CodexCompatibilityRecoveryTest(unittest.TestCase):
         self.assertEqual(self.request("POST", "/upgrade/prepare", {})[0], 200)
         self.assertEqual(self.request("POST", "/codex/recovery", self.recovery_body)[0], 503)
         self.assertEqual(self.request("GET", "/info?auth=false")[0], 200)
+
+    def test_legacy_bootstrap_sees_its_copy_without_changing_managed_identity(self):
+        legacy = self.work / "rc_bridge.py"
+        managed = self.work / "rc_bridge_managed.py"
+        managed.write_bytes(b"managed bridge fixture")
+        actual = hashlib.sha256(managed.read_bytes()).hexdigest()
+        with mock.patch.object(rc, "MANAGED_BRIDGE", True), mock.patch.object(
+                rc, "__file__", str(managed)), mock.patch.object(rc, "SCRIPT_SHA256", actual):
+            for version in (b"legacy fixture 1.3.0", b"legacy fixture 1.2.0"):
+                legacy.write_bytes(version)
+                old = self.request("GET", "/info?auth=false")[1]
+                new = self.request("GET", "/info?auth=false&bootstrap=managed")[1]
+                self.assertEqual(old["scriptSha256"], hashlib.sha256(version).hexdigest())
+                self.assertEqual(new["scriptSha256"], actual)
+                self.assertTrue(new["managedBridge"])
+                self.assertEqual(old["pid"], new["pid"])
+        command = "python3 " + str(managed) + " --port 4097"
+        self.assertFalse(rc.is_bridge_command(command, legacy, 4097))
+        self.assertTrue(rc.is_bridge_command(command, managed, 4097))

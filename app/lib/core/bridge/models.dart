@@ -191,6 +191,7 @@ class BridgeInfo {
   BridgeInfo.fromJson(Map<String, dynamic> json)
     : version = json['version'] as String,
       pid = json['pid'] as int,
+      managedBridge = json['managedBridge'] == true,
       scriptSha256 = json['scriptSha256'] is String
           ? json['scriptSha256'] as String
           : null,
@@ -201,6 +202,7 @@ class BridgeInfo {
 
   final String version;
   final int pid;
+  final bool managedBridge;
   final String? scriptSha256;
   final int? autoArchiveMinutes;
   final List<BridgeBackendInfo> backends;

@@ -83,7 +83,7 @@ không fallback sang exec hay TUI. Không gửi prompt khi chưa xác minh.
 
 ## Tự khôi phục khi schema thay đổi
 
-App cập nhật bridge qua SSH bằng asset đi kèm khi asset có phiên bản mới hơn. Tăng `VERSION` của bridge khi phát hành mã cần triển khai. Luồng cập nhật xác minh tiến trình đang chạy và hash sau khởi động, giữ bản cũ để phục hồi nếu bản mới lỗi. Bridge từ `1.4.0` giữ chỗ cập nhật khi hết lượt đang chạy. Với bridge cũ chưa có giao diện giữ chỗ, app hoãn cập nhật nếu tiến trình bridge còn tiến trình con.
+App cập nhật bridge qua SSH bằng asset đi kèm khi asset có phiên bản mới hơn. Tăng `VERSION` của bridge khi phát hành mã cần triển khai. Luồng cập nhật xác minh tiến trình đang chạy và hash sau khởi động, giữ bản cũ để phục hồi nếu bản mới lỗi. Bridge từ `1.4.0` giữ chỗ cập nhật khi hết lượt đang chạy. Với bridge cũ chưa có giao diện giữ chỗ, người dùng xác nhận cập nhật trong mục quản lý CLI sau khi các lượt đã kết thúc. Tiến trình mới chạy từ `rc_bridge_managed.py`. App cũ tiếp tục dùng kết nối với bridge này và kiểm tra bản sao `rc_bridge.py` mà nó tải lên.
 
 `/info?includeCodex=1` trả phiên bản, hash schema và `compatibilityReason`. App yêu cầu `POST /codex/recovery` khi nhận `unknown_schema`. Lỗi sinh schema, `initialize`, xác thực và RPC giữ nguyên luồng chẩn đoán tương ứng. Bridge xử lý một lần cài đồng thời, ghi nhớ lần thất bại để tránh tải lại mỗi lần kết nối, và cho phép thử lại trong mục quản lý CLI.
 

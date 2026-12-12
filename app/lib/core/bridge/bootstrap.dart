@@ -69,6 +69,7 @@ class RcBridgeBootstrap {
   String? _session;
   bool? _keychain;
   bool _upgradeDeferred = false;
+  bool _legacyUpgrade = false;
   String? _upgradeNotice;
 
   // On a Mac without Command Line Tools, running the /usr/bin/python3 stub
@@ -81,38 +82,59 @@ python3 --version
 ''');
   static String get uploadCommand =>
       _login('python3 -c ${_quote(uploadScript)}');
+  static String get uploadManagedCommand =>
+      _login('python3 -c ${_quote(uploadScript)} managed');
+  static const _listenerScript = r'''
+rc_dir="$HOME/.local/share/remote-cli/bridge"
+rc_script="$rc_dir/rc_bridge.py"
+if [ -f "$rc_dir/rc_bridge_managed.py" ] &&
+    python3 "$rc_dir/rc_bridge_managed.py" --check-listener --port 4097; then
+  rc_script="$rc_dir/rc_bridge_managed.py"
+fi
+''';
   static String get checkListenerCommand => _login(
-    'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --check-listener --port 4097',
+    _listenerScript + r'python3 "$rc_script" --check-listener --port 4097',
   );
-  static String get stopListenerCommand => _login(r'''
+  static String get stopListenerCommand => _login(
+    r'''
 set -eu
-python3 "$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --stop-listener --port 4097
+''' +
+        _listenerScript +
+        r'''
+python3 "$rc_script" --stop-listener --port 4097
 if [ "$(uname -s)" = Darwin ]; then
   rc_service="gui/$(id -u)/dev.remotecli.bridge"
   if launchctl print "$rc_service" >/dev/null 2>&1; then
     launchctl bootout "$rc_service" >/dev/null 2>&1 || exit 1
   fi
 fi
-''');
+''',
+  );
   // The bridge keeps salted hashes of every device password; registering never
   // restarts it. The password travels over stdin only.
-  static String get registerPasswordCommand => _login(
-    'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" --register-password',
-  );
+  static String get registerPasswordCommand =>
+      _login(bridgeHelper + r'python3 "$rc_script" --register-password');
+  static const bridgeHelper = r'''
+rc_dir="$HOME/.local/share/remote-cli/bridge"
+rc_script="$rc_dir/rc_bridge_managed.py"
+if [ ! -f "$rc_script" ]; then rc_script="$rc_dir/rc_bridge.py"; fi
+''';
   static String get platformCommand => _login('uname -s');
   static String get healthCommand => _login(
-    "curl -sS --connect-timeout 2 --max-time 3 --config - -w '\\n%{http_code}' 'http://127.0.0.1:4097/info?auth=false'",
+    "curl -sS --connect-timeout 2 --max-time 3 --config - -w '\\n%{http_code}' 'http://127.0.0.1:4097/info?auth=false&bootstrap=managed'",
   );
   static String get guardedUpgradeCommand => _login(
-    'python3 -c ${_quote(guardedUpgradeScript)} ${_quote(stopListenerCommand)} ${_quote(startCommand)}',
+    'python3 -c ${_quote(guardedUpgradeScript)} ${_quote(stopListenerCommand)} ${_quote(startManagedCommand)} ${_quote(startCommand)}',
   );
 
-  static String get startCommand => _login('''
+  static String get startCommand => _launcher(managed: false);
+  static String get startManagedCommand => _launcher(managed: true);
+  static String _launcher({required bool managed}) => _login('''
 set -eu
 if [ "\$(uname -s)" = Darwin ]; then
-  python3 -c ${_quote(launchAgentScript)}
+  python3 -c ${_quote(launchAgentScript)} ${managed ? 'managed' : ''}
 else
-  python3 -c ${_quote(linuxLauncherScript)}
+  python3 -c ${_quote(linuxLauncherScript)} ${managed ? 'managed' : ''}
 fi
 ''');
 
@@ -125,7 +147,8 @@ password = sys.stdin.buffer.readline(4098)
 if not password.endswith(b'\n') or not 1 < len(password) <= 4097:
     sys.exit(1)
 home = pathlib.Path.home()
-script = str(home / '.local/share/remote-cli/bridge/rc_bridge.py')
+filename = 'rc_bridge_managed.py' if sys.argv[1:] == ['managed'] else 'rc_bridge.py'
+script = str(home / '.local/share/remote-cli/bridge' / filename)
 log = home / '.local/state/remote-cli/bridge.log'
 try:
     log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -147,7 +170,8 @@ password = sys.stdin.buffer.readline(4098)
 if not password.endswith(b'\n') or not 1 < len(password) <= 4097:
     sys.exit(1)
 home = pathlib.Path.home()
-script = str(home / '.local/share/remote-cli/bridge/rc_bridge.py')
+filename = 'rc_bridge_managed.py' if sys.argv[1:] == ['managed'] else 'rc_bridge.py'
+script = str(home / '.local/share/remote-cli/bridge' / filename)
 label = 'dev.remotecli.bridge'
 domain = 'gui/' + str(os.getuid())
 service = domain + '/' + label
@@ -251,7 +275,8 @@ if not started:
   static const uploadScript = r'''
 import fcntl, hashlib, os, pathlib, sys, tempfile
 source = sys.stdin.buffer.read()
-target = pathlib.Path.home() / '.local/share/remote-cli/bridge/rc_bridge.py'
+filename = 'rc_bridge_managed.py' if sys.argv[1:] == ['managed'] else 'rc_bridge.py'
+target = pathlib.Path.home() / '.local/share/remote-cli/bridge' / filename
 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 guard = target.with_name('upgrade.lock').open('a')
 try:
@@ -284,7 +309,8 @@ signal.signal(signal.SIGHUP, signal.SIG_IGN)
 data = json.load(sys.stdin)
 source = data['source'].encode()
 password = data['password']
-target = pathlib.Path.home() / '.local/share/remote-cli/bridge/rc_bridge.py'
+target = pathlib.Path.home() / '.local/share/remote-cli/bridge/rc_bridge_managed.py'
+health_path = '/info?auth=false&bootstrap=managed'
 digest = hashlib.sha256(source).hexdigest()
 opener = build_opener(ProxyHandler({}))
 
@@ -298,7 +324,7 @@ def health(checksum, seconds):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
-            if request('/info?auth=false').get('scriptSha256') == checksum:
+            if request(health_path).get('scriptSha256') == checksum:
                 return True
         except (OSError, ValueError):
             pass
@@ -324,22 +350,28 @@ def run(command, input_text=''):
         return False
 
 def guarded_upgrade():
-    current = request('/info?auth=false')
-    if current.get('scriptSha256') == digest:
+    current = request(health_path)
+    managed = current.get('managedBridge') is True
+    manual = data.get('migrateLegacy') is True
+    if managed and current.get('scriptSha256') == digest:
         return 'updated'
     def version(value):
         return tuple(int(part) for part in value.split('.'))
     match = re.search(rb'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', source, re.M)
-    if not match or version(match[1].decode()) <= version(current['version']):
+    if not match or version(match[1].decode()) < version(current['version']):
         return 'unchanged'
-    previous = target.read_bytes()
+    if not current.get('guardedUpgrade') and not manual:
+        return 'legacy'
+    active_path = target if managed else target.with_name('rc_bridge.py')
+    previous = active_path.read_bytes()
+    inactive = target.read_bytes() if not managed and target.exists() else None
     previous_hash = hashlib.sha256(previous).hexdigest()
     if previous_hash != current.get('scriptSha256'):
         return 'unsafe'
     rejected = target.with_name('upgrade-rejected')
     if rejected.exists() and rejected.read_text().strip() == digest:
         return 'rolled_back'
-    if not run([sys.executable, str(target), '--check-listener', '--port', '4097']):
+    if not run([sys.executable, str(active_path), '--check-listener', '--port', '4097']):
         return 'unsafe'
     compile(source, str(target), 'exec')
     if current.get('guardedUpgrade'):
@@ -350,15 +382,10 @@ def guarded_upgrade():
             if error.code == 409:
                 return 'busy'
             raise
-    else:
-        # Legacy bridge exposes no drain API. Defer while it owns any child.
-        listing = subprocess.check_output(['ps', '-A', '-o', 'pid=,ppid='], text=True, timeout=5)
-        if any(len(parts) == 2 and parts[1] == str(current['pid'])
-               for parts in (line.split() for line in listing.splitlines())):
-            return 'busy'
-    stop, start = (['/bin/sh', '-c', command] for command in sys.argv[1:3])
+    stop, start, start_legacy = (['/bin/sh', '-c', command] for command in sys.argv[1:4])
+    restore = start if managed else start_legacy
     if not run(stop):
-        if not health(previous_hash, 3) and not (run(start, password + '\n') and health(previous_hash, 14)):
+        if not health(previous_hash, 3) and not (run(restore, password + '\n') and health(previous_hash, 14)):
             return 'rollback_failed'
         return 'unsafe'
     try:
@@ -368,8 +395,13 @@ def guarded_upgrade():
     except OSError:
         pass
     run(stop)
-    replace(previous, target)
-    if run(start, password + '\n') and health(previous_hash, 14):
+    if not managed:
+        if inactive is not None:
+            replace(inactive, target)
+        elif target.exists():
+            target.unlink()
+    replace(previous, active_path)
+    if run(restore, password + '\n') and health(previous_hash, 14):
         replace(digest.encode(), rejected)
         return 'rolled_back'
     return 'rollback_failed'
@@ -492,7 +524,7 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
       r'^VERSION = "(\d+\.\d+\.\d+)"$',
       multiLine: true,
     ).firstMatch(script)?.group(1);
-    if (!forceRestart && bundledVersion != null) {
+    if (bundledVersion != null && !forceRestart) {
       _password = await _bind(_ensurePassword());
       var running = await _health();
       if (running.$2 == 401) running = await _registerAndRetry();
@@ -510,7 +542,11 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
         return _upgradeIfNewer(existing, bundledVersion, script);
       }
     }
-    final uploaded = await _stdin(uploadCommand, script);
+    final managed = bundledVersion != null;
+    final uploaded = await _stdin(
+      managed ? uploadManagedCommand : uploadCommand,
+      script,
+    );
     if (uploaded.exitCode == 75 && uploaded.stdout.trim() == 'busy') {
       _password ??= await _bind(_ensurePassword());
       var running = await _waitForListener();
@@ -550,6 +586,9 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
       }
     }
     final initial = health;
+    if (managed && !forceRestart && initial.$1 != null) {
+      return _upgradeIfNewer(initial.$1!, bundledVersion, script);
+    }
     if (initial.$1 != null &&
         compareSemver(initial.$1!.version, '1.3.0') >= 0 &&
         !forceRestart &&
@@ -568,7 +607,10 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
     if (initial.$1 != null || forceRestart) {
       await restartSafely();
     }
-    final started = await _stdin(startCommand, '$_password\n');
+    final started = await _stdin(
+      managed ? startManagedCommand : startCommand,
+      '$_password\n',
+    );
     if (started.exitCode != 0) {
       throw const RcBridgeException(
         'start_failed',
@@ -638,34 +680,65 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
   Future<BridgeInfo> _upgradeIfNewer(
     BridgeInfo existing,
     String bundledVersion,
-    String script,
-  ) async {
+    String script, {
+    bool migrateLegacy = false,
+  }) async {
     _upgradeDeferred = false;
     _upgradeNotice = null;
-    if (compareSemver(bundledVersion, existing.version) <= 0) return existing;
+    _legacyUpgrade = false;
+    final comparison = compareSemver(bundledVersion, existing.version);
+    if (comparison < 0 || (comparison == 0 && existing.managedBridge)) {
+      return existing;
+    }
     final upgrade = await _bind(
       executor.execStreaming(
         guardedUpgradeCommand,
         stdin: utf8.encode(
-          jsonEncode({'password': _password, 'source': script}),
+          jsonEncode({
+            'password': _password,
+            'source': script,
+            if (migrateLegacy) 'migrateLegacy': true,
+          }),
         ),
         onOutput: (_) {},
         timeout: const Duration(seconds: 135),
       ),
     );
     final status = upgrade.stdout.trim();
-    if (status == 'updated') return (await _health()).$1 ?? existing;
+    if (status == 'updated' || status == 'unchanged') {
+      return (await _health()).$1 ?? existing;
+    }
     _upgradeDeferred = status == 'busy';
+    _legacyUpgrade =
+        status == 'legacy' || (migrateLegacy && status != 'updated');
     _upgradeNotice = switch (status) {
       'busy' => 'Bridge sẽ cập nhật khi các lượt đang chạy kết thúc.',
+      'legacy' => 'Bridge cũ cần khởi động lại thủ công. Hãy kết thúc các lượt đang chạy trước khi cập nhật.',
       'rolled_back' => 'Bridge mới không khởi động được. Đã phục hồi bản cũ.',
       'rollback_failed' => 'Không khởi động được bridge sau khi cập nhật.',
       _ => 'Chưa xác minh được điều kiện cập nhật bridge trên server.',
     };
-    if (status == 'rollback_failed') {
+    if (status == 'rollback_failed' || migrateLegacy) {
       throw RcBridgeException('upgrade_failed', _upgradeNotice!);
     }
     return existing;
+  }
+
+  Future<void> _migrateLegacyBridge() async {
+    if (!_legacyUpgrade) return;
+    final current = (await _health()).$1;
+    if (current == null) {
+      throw const RcBridgeException(
+        'upgrade_failed',
+        'Không xác thực được bridge đang chạy để cập nhật.',
+      );
+    }
+    final script = await loadScript();
+    final version = RegExp(
+      r'^VERSION = "(\d+\.\d+\.\d+)"$',
+      multiLine: true,
+    ).firstMatch(script)!.group(1)!;
+    await _upgradeIfNewer(current, version, script, migrateLegacy: true);
   }
 
   Future<RcBridgeConnection> connect({PortForwarder? forwarder}) async {
@@ -683,6 +756,8 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
         password: _password!,
         upgradeNotice: () => _upgradeNotice,
         upgradePending: () => _upgradeDeferred,
+        legacyUpgradeRequired: () => _legacyUpgrade,
+        migrateLegacyBridge: _migrateLegacyBridge,
       );
       final info = await _bind(client.info());
       var retrying = false;

@@ -53,7 +53,12 @@ void main() {
       }
       if (command == RcBridgeBootstrap.healthCommand) {
         return execOutput(
-          old ? healthy : healthy.replaceFirst('1.3.0', '1.4.0'),
+          old
+              ? healthy
+              : healthy.replaceFirst(
+                  '"version":"1.3.0"',
+                  '"version":"1.4.0","managedBridge":true',
+                ),
         );
       }
       if (command == RcBridgeBootstrap.guardedUpgradeCommand) {
@@ -74,6 +79,56 @@ void main() {
     expect((await bootstrap.ensureServer()).version, '1.4.0');
     expect(executor.commands, isNot(contains(RcBridgeBootstrap.uploadCommand)));
   });
+
+  test(
+    'guarded upgrade leaves uncoordinated legacy listener running',
+    () async {
+      final home = await Directory.systemTemp.createTemp('rc-legacy-upgrade-');
+      addTearDown(() => home.delete(recursive: true));
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var requests = 0;
+      server.listen((request) async {
+        requests++;
+        expect(request.method, 'GET');
+        expect(request.uri.queryParameters['bootstrap'], 'managed');
+        request.response.write('{"version":"1.3.0","pid":42}');
+        await request.response.close();
+      });
+      final bridgeDir = Directory(
+        '${home.path}/.local/share/remote-cli/bridge',
+      );
+      await bridgeDir.create(recursive: true);
+      final legacy = File('${bridgeDir.path}/rc_bridge.py');
+      await legacy.writeAsString('legacy');
+      final guard = RcBridgeBootstrap.guardedUpgradeScript.replaceAll(
+        '127.0.0.1:4097',
+        '127.0.0.1:${server.port}',
+      );
+      const unexpected = 'touch unexpected.stop';
+      final process = await Process.start(
+        'python3',
+        ['-c', guard, unexpected, unexpected, unexpected],
+        workingDirectory: home.path,
+        environment: {'HOME': home.path},
+      );
+      final output = process.stdout.transform(utf8.decoder).join();
+      final error = process.stderr.transform(utf8.decoder).join();
+      process.stdin.write(
+        jsonEncode({'password': 'fixture', 'source': 'VERSION = "1.4.0"\n'}),
+      );
+      await process.stdin.close();
+      expect(await process.exitCode, 0, reason: await error);
+      expect((await output).trim(), 'legacy');
+      expect(requests, 1);
+      expect(await legacy.readAsString(), 'legacy');
+      expect(await File('${home.path}/unexpected.stop').exists(), isFalse);
+      expect(
+        await File('${bridgeDir.path}/rc_bridge_managed.py').exists(),
+        isFalse,
+      );
+    },
+  );
 
   test(
     'rolled back bridge remains usable without the legacy upload path',
