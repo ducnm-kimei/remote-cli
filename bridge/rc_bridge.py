@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -3885,7 +3885,7 @@ def process_environments(processes, skip=()):
     return found
 
 
-def process_open_files(pid):
+def process_open_files(pid, writable=False):
     """Open file paths of one process; failures are simply unknown."""
     found = []
     try:
@@ -3893,36 +3893,51 @@ def process_open_files(pid):
             for name in os.listdir("/proc/" + str(pid) + "/fd"):
                 try:
                     target = os.readlink("/proc/" + str(pid) + "/fd/" + name)
-                except OSError:
+                    if writable:
+                        info = Path(f"/proc/{pid}/fdinfo/{name}").read_text()
+                        flags = re.search(r"^flags:\s*([0-7]+)$", info, re.MULTILINE)
+                        if not flags or (int(flags[1], 8) & os.O_ACCMODE) == os.O_RDONLY:
+                            continue
+                except (OSError, UnicodeError):
                     continue
                 if target.startswith("/"):
                     found.append(target)
             return found
-        result = subprocess.run(["lsof", "-p", str(pid), "-Fn"], capture_output=True,
+        result = subprocess.run(["lsof", "-p", str(pid), "-Ffan" if writable else "-Fn"], capture_output=True,
                                 text=True, timeout=1)
         if result.returncode == 0:
-            found = [line[1:] for line in result.stdout.splitlines()
-                     if line.startswith("n/")]
+            access = None
+            for line in result.stdout.splitlines():
+                if line.startswith("f"):
+                    access = None
+                elif line.startswith("a"):
+                    access = line[1:]
+                elif line.startswith("n/") and (not writable or access in ("u", "w")):
+                    found.append(line[1:])
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
         return []
     return found
 
 
+def codex_open_threads(paths):
+    return {match.group(1) for path in paths
+            for match in [re.fullmatch(r"rollout-.*(" + UUID_PATTERN + r")\.jsonl", os.path.basename(path))]
+            if match}
+
+
 def native_from_open_files(backend, paths):
     """The child session a CLI process is writing, when exactly one is open."""
+    if backend == "codex":
+        candidates = codex_open_threads(paths)
+        return candidates.pop() if len(candidates) == 1 else None
+    if backend != "antigravity":
+        return None
     candidates = set()
     for path in paths:
-        name = os.path.basename(path)
-        if backend == "codex":
-            match = re.fullmatch(r"rollout-.*(" + UUID_PATTERN + r")\.jsonl", name)
-        elif backend == "antigravity":
-            lowered = path.lower()
-            match = None
-            if "antigravity" in lowered or "conversation" in lowered:
-                candidate = re.search("(" + UUID_PATTERN + ")", name)
-                match = candidate
-        else:
-            match = None
+        lowered = path.lower()
+        if "antigravity" not in lowered and "conversation" not in lowered:
+            continue
+        match = re.search("(" + UUID_PATTERN + ")", os.path.basename(path))
         if match:
             candidates.add(match.group(1))
     return candidates.pop() if len(candidates) == 1 else None
@@ -5350,7 +5365,8 @@ class AntigravityAdapter:
         with self.profile_state_lock:
             self.prompt_capabilities = {key: prompt[key] for key in ("image", "audio", "embeddedContext")
                                         if isinstance(prompt, dict) and isinstance(prompt.get(key), bool)}
-            capabilities = dict(self.capabilities, imageInput=self.prompt_capabilities.get("image") is True)
+            capabilities = dict(self.capabilities, imageInput=self.prompt_capabilities.get("image") is True,
+                                bgAttach=self.settings and isinstance(caps, dict) and caps.get("loadSession") is True)
             if capabilities["imageInput"]:
                 capabilities.pop("imageInputReason", None)
             else:
@@ -5455,7 +5471,7 @@ class AntigravityAdapter:
                 if revision != self.initialize_revision:
                     # A newer live initialize must win over this older discovery.
                     candidate.prompt_capabilities = dict(self.prompt_capabilities)
-                    for key in ("imageInput", "imageInputReason"):
+                    for key in ("imageInput", "imageInputReason", "bgAttach"):
                         candidate.capabilities.pop(key, None)
                         if key in self.capabilities:
                             candidate.capabilities[key] = self.capabilities[key]
@@ -5468,7 +5484,8 @@ class AntigravityAdapter:
 
     def _profile(self):
         self.profile_at = time.monotonic()
-        self.capabilities.update(imageInput=False, imageInputReason="Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
+        self.capabilities.update(imageInput=False, bgAttach=False,
+                                 imageInputReason="Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
         self.prompt_capabilities = {}
         if not self.binary and not self.disabled:
             self.binary = find_agy()
@@ -6064,6 +6081,7 @@ class CodexAdapter:
         self.recovery_key = None
         self.loaded, self.leases, self.response_versions = {}, {}, {}
         self.drafts = set()
+        self.attached = {}
         self.model_options, self.models_at = [], 0
         self.codex_home = None
         self.protocol = CODEX_PROTOCOL
@@ -6089,6 +6107,7 @@ class CodexAdapter:
             self.rpc = None
             self.loaded.clear()
             self.drafts.clear()
+            self.attached.clear()
             for lease in self.leases.values():
                 lease.close()
             self.leases.clear()
@@ -6235,7 +6254,7 @@ class CodexAdapter:
                      "models", "rename", "delete", "archive", "complete", "compact", "forceArchive",
                      "permissionAutomation")},
                     protocol=self.protocol, permissionMode="interactive", imageInput=image_input,
-                    sessionTree=True,
+                    sessionTree=True, bgAttach=True,
                     **({} if image_input else {"imageInputReason": "Model Codex hiện có chỉ nhận văn bản."})))
         except ApiError:
             profile.update(compatibility="unsupported_protocol", controlReason=codex_protocol_error().message)
@@ -6422,7 +6441,7 @@ class CodexAdapter:
     def decorate(self, value, processes=None):
         sid = value["id"]
         # Process ownership is independent of turn activity, including an idle TUI.
-        live, _ = self.external(value["nativeId"], value.get("directory"), processes)
+        live, _, _ = self.external(value["nativeId"], value.get("directory"), processes)
         if live:
             value.update(liveOnTerminal=True, liveKind="interactive", status="active", state="running")
         return self.bridge.apply_flags(value, restore=False)
@@ -6466,29 +6485,38 @@ class CodexAdapter:
         processes = process_snapshot() if processes is None else processes
         roots = [self.rpc.process.pid] if self.rpc else []
         excluded = excluded_processes(processes, roots)
+        available = getattr(processes, "available", True)
+        owned = self.rpc is not None and not self.rpc.closed.is_set() and "cdx:" + native in self.loaded
+        ambiguous = False
         for pid, row in processes.items():
-            if pid in excluded or row.get("backend") != "codex" or row.get("server"):
-                continue  # The daemon/listener owns no thread.
+            if pid in excluded or row.get("backend") != "codex":
+                continue
             owner = row.get("nativeId")
             if owner == native:
-                return True, getattr(processes, "available", True)
+                return True, False, available
             if owner is not None:
                 continue
-            # An unidentified writer only blocks threads in its own working directory.
-            # Cache the probe on the snapshot: one lsof per process, not per thread.
+            if "rollouts" not in row:
+                row["rollouts"] = codex_open_threads(process_open_files(pid, writable=True))
+            if native in row["rollouts"]:
+                return True, False, available
+            if row.get("server") or row["rollouts"] or owned:
+                continue
+            # A working-directory match alone cannot identify any particular thread.
             cwd = row["cwd"] if "cwd" in row else row.setdefault("cwd", process_cwd(pid))
-            # lsof resolves symlinks while the thread cwd may not; compare real paths.
             if (cwd is None or directory is None or
                     os.path.realpath(cwd) == os.path.realpath(directory)):
-                return True, getattr(processes, "available", True)
-        return False, getattr(processes, "available", True)
+                ambiguous = True
+        return False, ambiguous, available
 
     def require_write(self, value):
-        live, available = self.external(value["nativeId"], value.get("directory"))
+        live, ambiguous, available = self.external(value["nativeId"], value.get("directory"))
         if not available:
             raise ApiError(503, "process_probe_unavailable", "Chưa xác minh được tiến trình Codex.")
         if live or value.get("liveOnTerminal") or value.get("liveKind"):
             raise ApiError(409, "terminal_busy", "Phiên Codex đang do terminal điều khiển — chỉ xem. Hãy đóng phiên terminal để tiếp tục.")
+        if ambiguous:
+            raise ApiError(409, "terminal_owner_unknown", "Có Codex đang chạy cùng thư mục nhưng chưa xác minh được phiên terminal đang giữ.")
 
     def lock_session(self, sid):
         path = self.bridge.state / (sid.replace(":", "-") + ".lock")
@@ -6505,12 +6533,16 @@ class CodexAdapter:
         self.require_write(value)
         sid = value["id"]
         if sid in self.loaded:
-            if sid in self.drafts:
+            if sid in self.drafts or sid in self.attached:
                 params = self.workspace_params(value["directory"])
-                if params["sandbox"] == "read-only" and self.loaded[sid][1]["type"] != "readOnly":
+                loaded = self.loaded.get(sid)
+                if loaded is None:
+                    self.require_write(value)
+                elif params["sandbox"] == "read-only" and loaded[1]["type"] != "readOnly":
                     raise ApiError(403, "codex_workspace_policy",
                         "Quyền ghi của Codex đã thay đổi. Hãy tạo phiên mới để áp dụng chính sách hiện tại.")
-            return
+            if sid in self.loaded:
+                return
         lease = self.lock_session(sid)
         try:
             params = self.workspace_params(value["directory"])
@@ -6610,8 +6642,12 @@ class CodexAdapter:
         if result.get("status") not in ("notLoaded", "notSubscribed", "unsubscribed"):
             self.unsupported = True
             raise codex_protocol_error()
+        self.forget_loaded(sid)
+
+    def forget_loaded(self, sid):
         self.loaded.pop(sid, None)
         self.drafts.discard(sid)
+        self.attached.pop(sid, None)
         lease = self.leases.pop(sid, None)
         if lease:
             lease.close()
@@ -6721,8 +6757,8 @@ class CodexAdapter:
                     runtime.status != "busy" or params.get("turnId") != runtime.turn_id or runtime.sid not in self.loaded):
                 self.rpc.write({"id": frame["id"], "result": denied})
                 return
-            live, available = self.external(native, getattr(runtime, "directory", None))
-            if live or not available:
+            live, ambiguous, available = self.external(native, getattr(runtime, "directory", None))
+            if live or ambiguous or not available:
                 self.rpc.write({"id": frame["id"], "result": denied})
                 return
             if not isinstance(params.get("itemId"), str) or not params["itemId"]:
@@ -6828,10 +6864,7 @@ class CodexAdapter:
             raise codex_protocol_error()
         if archived:
             self.bridge.runtimes.pop(sid, None)
-            self.loaded.pop(sid, None)
-            lease = self.leases.pop(sid, None)
-            if lease:
-                lease.close()
+            self.forget_loaded(sid)
 
     def force_archive(self, sid):
         """Close one Codex turn regardless of protection, then archive its thread."""
@@ -6847,10 +6880,7 @@ class CodexAdapter:
             runtime.turn_done.wait(8)
         self.call("thread/archive", {"threadId": value["nativeId"]})
         self.bridge.runtimes.pop(sid, None)
-        self.loaded.pop(sid, None)
-        lease = self.leases.pop(sid, None)
-        if lease:
-            lease.close()
+        self.forget_loaded(sid)
 
     def delete(self, sid, body):
         if body.get("confirmed") is not True:
@@ -6869,6 +6899,7 @@ class CodexAdapter:
             self.bridge.db.execute("DELETE FROM " + table + " WHERE " + column + "=?", (sid,))
         self.bridge.db.commit()
         self.bridge.runtimes.pop(sid, None)
+        self.forget_loaded(sid)
         self.response_versions.pop(value["nativeId"], None)
         self.bridge.bus.emit("session.deleted", sid, {"id": sid}, "codex")
         return {"ok": True}
@@ -6889,8 +6920,8 @@ class CodexAdapter:
                     continue
                 with self.checked():
                     current = self.session(sid)
-                    live, available = self.external(current["nativeId"], current.get("directory"))
-                    if (not available or live or self.bridge.archive_protected(current) or
+                    live, ambiguous, available = self.external(current["nativeId"], current.get("directory"))
+                    if (not available or live or ambiguous or self.bridge.archive_protected(current) or
                             self.bridge.activity_time(current, flag) > cutoff):
                         continue
                     if not self.bridge.auto_archive_dry_run:
@@ -7066,7 +7097,13 @@ class CodexTurn:
         self.successful_completion = bool(final and status == "completed")
         self.bridge.save_turn_state(self.sid, self.state, self.status)
         protocol_failed = False
-        if self.adapter.rpc and not self.adapter.rpc.closed.is_set() and not self.adapter.unsupported:
+        if "id" in turn and (self.sid in self.adapter.attached or
+                             status == "completed" and self.sid in self.adapter.drafts):
+            # The bridge already owns this new thread. Keep it for the next turn.
+            self.adapter.attached[self.sid] = time.monotonic()
+            self.adapter.drafts.discard(self.sid)
+        if (self.sid not in self.adapter.attached and self.adapter.rpc and not self.adapter.rpc.closed.is_set()
+                and not self.adapter.unsupported):
             try:
                 self.adapter.release(self.sid)
             except ApiError:
@@ -14620,12 +14657,64 @@ class Bridge:
         return self.apply_flags(session)
 
     def attach_session(self, sid):
-        """Attach one live background session because the user asked from the app."""
-        return self.bg_attachments.attach(self.session(sid, check_recovery=False))
+        """Attach only the exact session requested by the app."""
+        session = self.session(sid, check_recovery=False)
+        if session["backend"] == "claude":
+            return self.bg_attachments.attach(session)
+        with self.lock:
+            session = self._session(session["id"], check_recovery=False)
+            sid, backend = session["id"], session["backend"]
+            if backend == "codex":
+                with self.codex.checked():
+                    self.codex.load(session)
+                    already = sid in self.codex.attached
+                    self.codex.attached[sid] = time.monotonic()
+                    return {"attached": True, "status": "already" if already else "started"}
+            if backend != "antigravity" or not self.agy.capabilities.get("bgAttach"):
+                raise ApiError(409, "attach_unsupported", "CLI này chưa hỗ trợ gắn điều khiển qua bridge hiện tại.")
+            runtime = self.runtimes.get(sid)
+            if runtime and runtime.stopping:
+                raise ApiError(409, "session_busy", "Phiên đang tháo điều khiển. Hãy chờ rồi thử lại.")
+            if runtime and runtime.process and runtime.process.poll() is None:
+                return {"attached": True, "status": "already"}
+            self.check_external_prompt(session, {})
+            if not self.agy.conversation(sid):
+                raise ApiError(409, "agy_context_unavailable", "Chưa có conversation ID để gắn điều khiển Antigravity.")
+            self.agy.prepare(session)
+            runtime = AntigravityACPProcess(self, session, session.get("model"))
+            runtime.attached_by_request = True
+            self.runtimes[sid] = runtime
+            return {"attached": True, "status": "started"}
 
     def detach_session(self, sid):
-        """Stop only the bridge-owned attach for one session; never the daemon."""
-        return self.bg_attachments.detach(self.session(sid, check_recovery=False))
+        """Release only an attachment created by this bridge."""
+        session = self.session(sid, check_recovery=False)
+        if session["backend"] == "claude":
+            return self.bg_attachments.detach(session)
+        with self.lock:
+            sid, backend = session["id"], session["backend"]
+            runtime = self.runtimes.get(sid)
+            if (backend == "codex" and sid not in self.codex.attached or
+                    backend == "antigravity" and not getattr(runtime, "attached_by_request", False) or
+                    backend not in ("codex", "antigravity")):
+                return {"detached": False, "status": "not_found"}
+            if runtime and (runtime.status == "busy" or runtime.stopping):
+                raise ApiError(409, "session_busy", "Phiên đang chạy. Hãy chờ lượt kết thúc trước khi tháo điều khiển.")
+            if backend == "codex":
+                if sid in self.codex.drafts:
+                    self.codex.attached.pop(sid, None)
+                else:
+                    with self.codex.checked():
+                        self.codex.release(sid)
+                return {"detached": True, "status": "stopped"}
+            runtime.stopping = True
+        try:
+            runtime.stop()
+        finally:
+            with self.lock:
+                if self.runtimes.get(sid) is runtime:
+                    self.runtimes.pop(sid)
+        return {"detached": True, "status": "stopped"}
 
     def archive(self, sid, body):
         ack = self.suppressed_ack(sid)
@@ -16123,6 +16212,20 @@ class Bridge:
                             self._resolve(pending, "reject")
                         except ApiError:
                             self._resolve(pending, "reject", cancelled=True)
+                for sid, attached_at in list(self.codex.attached.items()):
+                    rpc = self.codex.rpc
+                    runtime = self.runtimes.get(sid)
+                    if (not rpc or rpc.closed.is_set() or self.codex.unsupported or
+                            time.monotonic() - attached_at < self.idle_seconds or
+                            runtime and (runtime.stopping or not runtime.turn_done.is_set())):
+                        continue
+                    if sid in self.codex.drafts:
+                        self.codex.attached.pop(sid, None)
+                    else:
+                        try:
+                            self.codex.release(sid)
+                        except ApiError:
+                            pass
                 for sid, runtime in list(self.runtimes.items()):
                     if runtime.backend == "codex":
                         continue

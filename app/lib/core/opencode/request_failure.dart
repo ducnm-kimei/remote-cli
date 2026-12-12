@@ -39,6 +39,8 @@ class OpencodeRequestFailure implements Exception {
         'codex_protocol_unsupported',
       RcBridgeException(code: 'session_not_found') => 'session_not_found',
       RcBridgeException(code: 'invalid_directory') => 'invalid_directory',
+      RcBridgeException(code: 'terminal_owner_unknown') =>
+        'terminal_owner_unknown',
       RcBridgeException(status: final int _) => 'http',
       TimeoutException() => 'timeout',
       SocketException() => 'socket',
@@ -64,6 +66,8 @@ class OpencodeRequestFailure implements Exception {
     'codex_protocol_unsupported' => 'Giao thức Codex chưa được hỗ trợ',
     'session_not_found' => 'Không tìm thấy phiên trên server',
     'invalid_directory' => 'Thư mục đã chọn không tồn tại trên server',
+    'terminal_owner_unknown' =>
+      'Chưa xác minh được terminal đang giữ phiên Codex nào',
     _ => 'lỗi không xác định',
   };
 

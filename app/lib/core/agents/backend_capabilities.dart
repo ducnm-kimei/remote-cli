@@ -41,7 +41,7 @@ class BackendCapabilities {
        archive = true,
        forceArchive = true,
        terminalQueue = false,
-       bgAttach = false,
+       bgAttach = true,
        sessionTree = false,
        permissionAutomation = false,
        imageInputReason = null;
@@ -76,6 +76,7 @@ class BackendCapabilities {
         compactReason: values?['compact'] == true
             ? null
             : 'Chưa xác minh được nén context qua giao thức Codex trên server.',
+        bgAttach: values?['bgAttach'] == true,
         sessionTree: values?['sessionTree'] == true,
         permissionAutomation: values?['permissionAutomation'] == true,
       );

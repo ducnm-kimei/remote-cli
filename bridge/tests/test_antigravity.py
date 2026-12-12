@@ -101,7 +101,7 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(agy["capabilities"], {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                                                "stream": True, "resume": True, "permissions": True,
                                                "history": True, "permissionMode": "interactive", "imageInput": True,
-                                               "archive": True, "complete": True, "forceArchive": True,
+                                               "archive": True, "complete": True, "forceArchive": True, "bgAttach": True,
                                                "sessionTree": True, "permissionAutomation": True,
                                                "compact": False,
                                                "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json."})
@@ -463,6 +463,14 @@ class AntigravityTest(unittest.TestCase):
                                      row.get("result", {}).get("outcome", {}).get("outcome") == "cancelled",
                                      description="history replay permission to be cancelled")
         self.assertEqual(decision["result"]["outcome"]["outcome"], "cancelled")
+        attach = "/sessions/" + sid + "/attach"
+        self.assertEqual(self.request("POST", attach), (200, {"attached": True, "status": "started"}))
+        self.assertEqual(self.request("POST", attach), (200, {"attached": True, "status": "already"}))
+        attached_runtime = self.bridge.runtimes[sid]
+        self.assertEqual(attached_runtime.native, native_id)
+        self.assertIsNone(self.bridge.runtimes.get("agy:" + second))
+        self.assertEqual(self.request("DELETE", attach), (200, {"detached": True, "status": "stopped"}))
+        self.assertIsNotNone(attached_runtime.process.poll())
         self.prompt(sid)
         self.idle(sid)
         requests = self.wait_rows("agy-acp-requests.jsonl", lambda rows: any(
