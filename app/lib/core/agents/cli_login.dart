@@ -422,7 +422,7 @@ class CliLoginService {
 
   Future<void> _upload() async {
     final result = await ssh.execStreaming(
-      RcBridgeBootstrap.uploadCommand,
+      RcBridgeBootstrap.uploadAuthCommand,
       stdin: utf8.encode(await loadScript()),
       timeout: const Duration(seconds: 20),
       onOutput: (_) {},
@@ -446,9 +446,8 @@ class CliLoginService {
       return OpencodeBootstrap.loginShellCommand(invocation);
     }
     return OpencodeBootstrap.loginShellCommand(
-      '${RcBridgeBootstrap.bridgeHelper}'
       '${action == 'login' ? 'stty -echo; exec ' : ''}'
-      'python3 "\$rc_script" '
+      'python3 "${RcBridgeBootstrap.authHelperPath}" '
       '--auth-action $action --auth-backend ${id.name} '
       '--auth-binary ${shellQuote(binary)}'
       '${configDir == null ? '' : ' --auth-config-dir ${shellQuote(configDir!)}'}',

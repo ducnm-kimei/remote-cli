@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend.dart';
 import 'package:remote_cli/core/agents/cli_login.dart';
+import 'package:remote_cli/core/bridge/bootstrap.dart';
 import 'package:remote_cli/core/ssh/ssh_connector.dart';
 
 import '../../support/fake_ssh.dart';
@@ -112,6 +113,33 @@ void main() {
     );
     addTearDown(() => flow.dispose());
   });
+
+  test(
+    'login checks and PTY use the separately uploaded auth helper',
+    () async {
+      await flow.check();
+      await flow.start();
+      expect(
+        ssh.commands.where(
+          (command) => command == RcBridgeBootstrap.uploadAuthCommand,
+        ),
+        hasLength(1),
+      );
+      expect(ssh.commands, isNot(contains(RcBridgeBootstrap.uploadCommand)));
+      expect(
+        ssh.commands,
+        isNot(contains(RcBridgeBootstrap.uploadManagedCommand)),
+      );
+      final actions = ssh.commands.where(
+        (command) => command.contains('--auth-action'),
+      );
+      expect(actions, hasLength(2));
+      expect(
+        actions.every((command) => command.contains('rc_bridge_auth.py')),
+        isTrue,
+      );
+    },
+  );
 
   test(
     'three verdicts only ask for login after an explicit loggedOut',

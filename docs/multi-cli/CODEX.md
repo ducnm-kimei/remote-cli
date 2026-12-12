@@ -85,6 +85,12 @@ không fallback sang exec hay TUI. Không gửi prompt khi chưa xác minh.
 
 App cập nhật bridge qua SSH bằng asset đi kèm khi asset có phiên bản mới hơn. Tăng `VERSION` của bridge khi phát hành mã cần triển khai. Luồng cập nhật xác minh tiến trình đang chạy và hash sau khởi động, giữ bản cũ để phục hồi nếu bản mới lỗi. Bridge từ `1.4.0` giữ chỗ cập nhật khi hết lượt đang chạy. Với bridge cũ chưa có giao diện giữ chỗ, người dùng xác nhận cập nhật trong mục quản lý CLI sau khi các lượt đã kết thúc. Tiến trình mới chạy từ `rc_bridge_managed.py`. App cũ tiếp tục dùng kết nối với bridge này và kiểm tra bản sao `rc_bridge.py` mà nó tải lên.
 
+Helper đăng nhập dùng riêng `rc_bridge_auth.py`. Khi file launcher đã bị thay đổi,
+luồng cập nhật chỉ sử dụng `rc_bridge_rollback.py` nếu SHA-256 khớp với hash của
+tiến trình đang chạy. Có thể đặt bản phát hành cũ đã xác minh vào file khôi phục
+mà không đụng tiến trình hiện tại. Nếu không có bản khớp, app báo rõ tình trạng
+và bridge đang chạy tiếp tục phục vụ.
+
 `/info?includeCodex=1` trả phiên bản, hash schema và `compatibilityReason`. App yêu cầu `POST /codex/recovery` khi nhận `unknown_schema`. Lỗi sinh schema, `initialize`, xác thực và RPC giữ nguyên luồng chẩn đoán tương ứng. Bridge xử lý một lần cài đồng thời, ghi nhớ lần thất bại để tránh tải lại mỗi lần kết nối, và cho phép thử lại trong mục quản lý CLI.
 
 Bản Codex `0.161.0` được cài riêng trong thư mục trạng thái Remote CLI. Gói phát hành chính thức được kiểm SHA-256 trước khi giải nén. Bridge chạy thử schema, `initialize`, `model/list` và `thread/list` trước khi đưa gói vào sử dụng. Codex fallback dùng SQLite riêng, giữ cấu hình tài khoản và thư mục phiên theo `CODEX_HOME`. Khả năng mở lại phiên được tạo bằng CLI mới hơn phụ thuộc vào định dạng dữ liệu và model mà bản cũ đọc được. Khi mở một tiến trình Codex RPC mới, bridge luôn thử schema của Codex hệ thống trước. [Gói phát hành Codex 0.161.0](https://github.com/openai/codex/releases/expanded_assets/rust-v0.161.0)
@@ -107,7 +113,7 @@ trường tuỳ chọn trừ khi ghi rõ.
 | `thread/name/set`, `thread/archive`, `thread/unarchive`, `thread/delete`, `thread/unsubscribe` | Cùng params/response | Không đổi | Giữ nguyên |
 | `thread/turns/list`, `thread/compact/start` | Cùng params/response | Không đổi | Giữ nguyên |
 | `thread/items/list` | Cursor/limit/sort | Thêm `deferOutput` tuỳ chọn; item có thêm `startedAtMs`/`completedAtMs` tuỳ chọn | Bỏ qua trường mới |
-| `turn/start` | `TurnStartParams` | Thêm `parentTurnId`, `rootTurnId` tuỳ chọn; `approvalPolicy`/`approvalsReviewer`/`sandboxPolicy` không đổi | Không gửi trường mới; giữ `untrusted`/`user`/`readOnly`+`networkAccess:false` |
+| `turn/start` | `TurnStartParams` | Thêm `parentTurnId`, `rootTurnId` tuỳ chọn; `approvalPolicy`/`approvalsReviewer`/`sandboxPolicy` không đổi | Giữ `untrusted`/`user` và dùng sandbox đã xác minh khi mở phiên |
 | `turn/interrupt` | Cùng params/response | Không đổi | Giữ nguyên |
 | Notification `turn/started`, `turn/completed` | `Turn` | Thêm `rootTurnId` tuỳ chọn; trạng thái/`completedAt` không đổi | Bỏ qua trường mới |
 | Notification `item/started`, `item/completed` | `ThreadItem` | Thêm thời điểm item; `ItemCompletedNotification` thêm `contentTokenCount`; `AgentMessage` thêm `delivery`, `memoryCitation`, `moderation`, `questions` tuỳ chọn | Bỏ qua trường mới |
@@ -195,11 +201,21 @@ thật trong khảo sát này. Kiểm tra đầy đủ do script điều phối 
   probe process lỗi cũng chặn. Lease flock trong state giữ
   một writer bridge cho mỗi thread qua nhiều bridge process. Chỉ đóng terminal
   rồi mới tiếp tục trên app; bridge không kill tiến trình terminal.
-- Dùng approvalPolicy untrusted, approvalsReviewer user, sandbox read-only, networkAccess false và
-  kiểm tra policy hiệu lực ở start/resume. Trong 098 mọi approval bị từ chối;
-  099 chuyển sang duyệt từng yêu cầu trên app như phần sau. Request lạ trả lỗi,
+- Bridge đọc cấu hình và yêu cầu quản trị của Codex cho workspace. Theo mặc định,
+  phiên có quyền ghi trong thư mục làm việc, với mạng và các thư mục tạm nằm
+  ngoài phạm vi ghi mặc định. Cấu hình chỉ đọc được giữ khi server áp dụng nó.
+  Bridge kiểm tra cwd và quyền hiệu lực ở start/resume rồi dùng cùng chính sách
+  cho lượt, với `untrusted` và người duyệt `user`. Yêu cầu quyền bổ sung và
+  thao tác vượt workspace đã nhận diện cần duyệt trên app.
+  Request lạ trả lỗi,
   ngắt transport và tắt điều khiển Codex. Frame/enum điều khiển không nhận ra
   cũng tắt Codex với thông báo “Giao thức Codex chưa được hỗ trợ”.
+
+Hai schema 0.161.0 và 0.174.0 có cùng định dạng `workspaceWrite`. Một phép thử
+riêng với gói macOS 0.161.0 đã ghi được file trong workspace tạm và bị từ chối
+khi ghi ra thư mục ngang cấp, không sử dụng tài khoản hay gọi model.
+[Schema 0.161.0](https://raw.githubusercontent.com/openai/codex/rust-v0.161.0/codex-rs/app-server-protocol/schema/typescript/v2/SandboxPolicy.ts)
+[Schema 0.174.0](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/typescript/v2/SandboxPolicy.ts)
 
 Fixture `bridge/tests/fake_codex.py` chỉ ghi state/audit tổng hợp trong thư mục
 tạm của worktree. `test_codex_sessions.py` kiểm tra native pagination, lịch sử,

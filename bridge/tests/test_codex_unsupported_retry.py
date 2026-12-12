@@ -61,7 +61,7 @@ class CodexUnsupportedRetryTest(unittest.TestCase):
         # Notifications are not under test here; the real handlers need a full bridge.
         self.adapter.notification = lambda method, params: None
         self.adapter.request = lambda row: None
-        self.adapter.failed = lambda: None
+        self.adapter.failed = lambda rpc: None
         profile = {"installed": True, "version": rc.CODEX_MIN_VERSION, "binary": str(self.binary)}
         self.patches = [
             mock.patch.object(rc, "codex_profile", lambda *a, **k: dict(profile)),

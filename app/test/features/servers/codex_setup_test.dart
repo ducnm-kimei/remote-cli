@@ -3,7 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend.dart';
 import 'package:remote_cli/core/agents/cli_login.dart';
-import 'package:remote_cli/core/agents/codex_backend.dart';
+import 'package:remote_cli/core/agents/codex_backend.dart'
+    show codexDeviceLoginUrl;
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/cli_login_steps.dart';
@@ -86,7 +87,7 @@ void main() {
 
   for (final settings in [false, true]) {
     testWidgets(
-      'Codex logo and setup limitation appear in CLI selection; settings=$settings',
+      'Codex appears without a fixed sandbox message; settings=$settings',
       (tester) async {
         final manager = FakeConnectionManager({
           'server': const ServerConnection(
@@ -123,7 +124,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('select-cli-codex')), findsOneWidget);
         expect(find.byKey(const ValueKey('cli-logo-codex')), findsOneWidget);
-        expect(find.textContaining(codexSetupOnly), findsOneWidget);
+        expect(find.textContaining('Codex dùng sandbox chỉ đọc'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

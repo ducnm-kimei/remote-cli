@@ -88,6 +88,10 @@ python3 --version
       _login('python3 -c ${_quote(uploadScript)}');
   static String get uploadManagedCommand =>
       _login('python3 -c ${_quote(uploadScript)} managed');
+  static String get uploadAuthCommand =>
+      _login('python3 -c ${_quote(uploadScript)} auth');
+  static const authHelperPath =
+      r'$HOME/.local/share/remote-cli/bridge/rc_bridge_auth.py';
   static const _listenerScript = r'''
 rc_dir="$HOME/.local/share/remote-cli/bridge"
 rc_script="$rc_dir/rc_bridge.py"
@@ -279,10 +283,11 @@ if not started:
   static const uploadScript = r'''
 import fcntl, hashlib, os, pathlib, sys, tempfile
 source = sys.stdin.buffer.read()
-filename = 'rc_bridge_managed.py' if sys.argv[1:] == ['managed'] else 'rc_bridge.py'
+files = {'managed': 'rc_bridge_managed.py', 'auth': 'rc_bridge_auth.py'}
+filename = files[sys.argv[1]] if len(sys.argv) > 1 else 'rc_bridge.py'
 target = pathlib.Path.home() / '.local/share/remote-cli/bridge' / filename
 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-guard = target.with_name('upgrade.lock').open('a')
+guard = target.with_name('auth.lock' if filename == files['auth'] else 'upgrade.lock').open('a')
 try:
     fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
@@ -367,17 +372,26 @@ def guarded_upgrade():
     if not current.get('guardedUpgrade') and not manual:
         return 'legacy'
     active_path = target if managed else target.with_name('rc_bridge.py')
-    previous = active_path.read_bytes()
+    rollback = target.with_name('rc_bridge_rollback.py')
+    previous_hash = current.get('scriptSha256')
+    existing = active_path.read_bytes() if active_path.is_file() else None
+    previous = existing
+    backup = rollback.read_bytes() if rollback.is_file() else None
     inactive = target.read_bytes() if not managed and target.exists() else None
-    previous_hash = hashlib.sha256(previous).hexdigest()
-    if previous_hash != current.get('scriptSha256'):
-        return 'unsafe'
+    if previous is None or hashlib.sha256(previous).hexdigest() != previous_hash:
+        previous = backup
+        if previous is None or hashlib.sha256(previous).hexdigest() != previous_hash:
+            return 'rollback_missing'
     rejected = target.with_name('upgrade-rejected')
     if rejected.exists() and rejected.read_text().strip() == digest:
         return 'rolled_back'
+    compile(source, str(target), 'exec')
+    if existing != previous:
+        replace(previous, active_path)
     if not run([sys.executable, str(active_path), '--check-listener', '--port', '4097']):
         return 'unsafe'
-    compile(source, str(target), 'exec')
+    if previous != backup:
+        replace(previous, rollback)
     if current.get('guardedUpgrade'):
         try:
             if not request('/upgrade/prepare', 'POST').get('ready'):
@@ -751,12 +765,18 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
     _upgradeNotice = switch (status) {
       'busy' => 'Bridge sẽ cập nhật khi các lượt đang chạy kết thúc.',
       'legacy' => 'Bridge cũ cần khởi động lại thủ công. Hãy kết thúc các lượt đang chạy trước khi cập nhật.',
+      'rollback_missing' => 'File bridge trên server đã bị thay đổi. Cần bản khôi phục rc_bridge_rollback.py khớp với bridge đang chạy. Bridge hiện tại vẫn hoạt động.',
       'rolled_back' => 'Bridge mới không khởi động được. Đã phục hồi bản cũ.',
       'rollback_failed' => 'Không khởi động được bridge sau khi cập nhật.',
       _ => 'Chưa xác minh được điều kiện cập nhật bridge trên server.',
     };
     if (status == 'rollback_failed' || migrateLegacy) {
-      throw RcBridgeException('upgrade_failed', _upgradeNotice!);
+      throw RcBridgeException(
+        status == 'rollback_missing'
+            ? 'bridge_rollback_missing'
+            : 'upgrade_failed',
+        _upgradeNotice!,
+      );
     }
     return existing;
   }

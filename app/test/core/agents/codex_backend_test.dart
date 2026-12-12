@@ -83,7 +83,7 @@ void main() {
     expect(detected.availability, AgentAvailability.installed);
     expect(detected.ready, isFalse);
     expect(backend.supportsControl, isFalse);
-    expect(detected.detail, codexSetupOnly);
+    expect(detected.detail, isNull);
     expect(
       ssh.observed,
       contains("'/remote/home with spaces/.local/bin/codex' --version"),
