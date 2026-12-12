@@ -244,7 +244,15 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Chọn CLI'), findsOneWidget);
-      expect(find.text('Chưa cài'), findsOneWidget);
+      for (final backend in ['claude', 'codex']) {
+        expect(
+          find.descendant(
+            of: find.byKey(ValueKey('select-cli-$backend')),
+            matching: find.text('Chưa cài'),
+          ),
+          findsOneWidget,
+        );
+      }
       expect(find.textContaining('1.19.6'), findsOneWidget);
       expect(find.byType(CliLogo), findsNWidgets(4));
       await loadLogos(tester);

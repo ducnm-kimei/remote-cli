@@ -93,6 +93,13 @@ OpencodeProject projectForSession(
       );
 }
 
+bool _withinNativeWorkspace(String directory, String? parentDirectory) {
+  if (directory.isEmpty) return true;
+  if (parentDirectory == null || parentDirectory.isEmpty) return false;
+  final root = parentDirectory.replaceFirst(RegExp(r'/+$'), '');
+  return directory == root || directory.startsWith('$root/');
+}
+
 bool _nativeWorker(OpencodeSession session, String? parentDirectory) =>
     session.backend == AgentBackendId.opencode &&
     session.parentId != null &&
@@ -103,7 +110,7 @@ bool _nativeWorker(OpencodeSession session, String? parentDirectory) =>
         (session.source.parentSessionId == null &&
             session.source.treeParentId == null &&
             !session.source.treeParentVerified)) &&
-    (session.directory.isEmpty || session.directory == parentDirectory);
+    _withinNativeWorkspace(session.directory, parentDirectory);
 
 LaneState laneSnapshot({
   required List<OpencodeProject> projects,

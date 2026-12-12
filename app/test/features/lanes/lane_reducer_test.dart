@@ -96,7 +96,13 @@ void main() {
         const OpencodeSession(
           id: 'ses_worker',
           projectId: 'p',
-          directory: '/workspace/backend',
+          directory: '/workspace/backend/nested',
+          parentId: 'ses_1',
+        ),
+        const OpencodeSession(
+          id: 'ses_sibling_task',
+          projectId: 'p',
+          directory: '/workspace/backend-s15-22',
           parentId: 'ses_1',
         ),
         nativeChild,
@@ -107,7 +113,11 @@ void main() {
       previous: LaneState(),
     );
 
-    expect(state.lanes.keys, containsAll(['ses_1', 'ses_task']));
+    expect(
+      state.lanes.keys,
+      containsAll(['ses_1', 'ses_task', 'ses_sibling_task']),
+    );
+    expect(state.lanes['ses_sibling_task']?.parentSessionId, 'ses_1');
     expect(state.lanes['ses_task']?.parentSessionId, 'codex:abc');
     expect(state.childSessionIds, {'ses_worker'});
     state = apply(

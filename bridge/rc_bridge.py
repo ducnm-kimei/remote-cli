@@ -13535,11 +13535,14 @@ class Bridge:
             return False
         opener_directory = self._opener_directory(opener, known)
         directory = row.get("directory")
-        if row.get("backend") in ("opencode", "antigravity") and not (opener_directory and directory):
+        backend = row.get("backend")
+        if not (opener_directory and directory):
             # Preserve native workers when there is no competing task directory.
-            return True
-        return bool(opener_directory and directory and
-                    os.path.realpath(opener_directory) == os.path.realpath(directory))
+            return backend in ("opencode", "antigravity")
+        workspace, child = os.path.realpath(opener_directory), os.path.realpath(directory)
+        if backend == "opencode" and opener.startswith("opencode:"):
+            return os.path.commonpath([workspace, child]) == workspace
+        return workspace == child
 
     def worker_row(self, row):
         """True when one session is certainly a headless worker opened by another session.
