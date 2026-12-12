@@ -28,6 +28,7 @@ mode = mode_path.read_text() if mode_path.exists() else ""
 threads = json.loads(store.read_text()) if store.exists() else {}
 initialized, sequence = False, 0
 active = {}
+unmaterialized = set()
 
 
 def save():
@@ -85,6 +86,9 @@ for line in sys.stdin:
         thread = {"id": native, "cwd": params["cwd"], "createdAt": at, "updatedAt": at,
                   "status": {"type": "idle"}, "preview": "", "name": None, "turns": [],
                   "source": "appServer", "model": params.get("model", "fixture-model"), "archived": False}
+        if mode == "lazy-rollout":
+            thread["path"] = str(root / f"rollout-{native}.jsonl")
+            unmaterialized.add(native)
         threads[native] = thread
         save()
         value = safe(thread, params)
@@ -107,7 +111,12 @@ for line in sys.stdin:
         # Force multiple native pages regardless of requested limit.
         reply(rid, data=values[offset:offset + 2], nextCursor=str(offset + 2) if len(values) > offset + 2 else None)
     elif method in ("thread/read", "thread/resume"):
-        thread = threads[params["threadId"]]
+        native = params["threadId"]
+        if native not in threads or method == "thread/resume" and native in unmaterialized:
+            message = f"thread not loaded: {native}" if method == "thread/read" else f"no rollout found for thread id {native}"
+            send({"id": rid, "error": {"code": -32600, "message": message}})
+            continue
+        thread = threads[native]
         reply(rid, **safe(dict(thread, turns=[]), params))
     elif method == "thread/unsubscribe":
         reply(rid, status="unsubscribed")
@@ -133,7 +142,12 @@ for line in sys.stdin:
         save()
         reply(rid)
     elif method == "thread/turns/list":
-        turns = list(reversed(threads[params["threadId"]]["turns"]))
+        native = params["threadId"]
+        if native in unmaterialized:
+            send({"id": rid, "error": {"code": -32600,
+                "message": f"thread {native} is not materialized yet; thread/turns/list is unavailable before first user message"}})
+            continue
+        turns = list(reversed(threads[native]["turns"]))
         offset = int(params.get("cursor") or 0)
         reply(rid, data=turns[offset:offset + 2], nextCursor=str(offset + 2) if len(turns) > offset + 2 else None)
     elif method == "thread/items/list":
@@ -164,6 +178,9 @@ for line in sys.stdin:
         notify("turn/completed", threadId=native, turn=turn)
     elif method == "turn/start":
         native = params["threadId"]
+        if native in unmaterialized:
+            Path(threads[native]["path"]).touch()
+            unmaterialized.remove(native)
         thread = threads[native]
         turn_id = str(uuid.uuid4())
         text = next((part["text"] for part in params["input"] if part["type"] == "text"), "")
