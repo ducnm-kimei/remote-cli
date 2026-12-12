@@ -36,9 +36,15 @@ WorkerTask task({
   Map<String, int>? progress,
   String? sessionId,
   Map<String, int>? workers,
+  String backend = 'claude',
 }) {
   final message = BridgeMessage.fromJson(
-    card(progress: progress, sessionId: sessionId, workers: workers),
+    card(
+      backend: backend,
+      progress: progress,
+      sessionId: sessionId,
+      workers: workers,
+    ),
   );
   final part = ChatPart({
     'id': 'worker',
@@ -195,6 +201,37 @@ void main() {
     await tester.pumpWidget(list(task(progress: {'done': 2, 'total': 4})));
     await tester.pump();
     expect(controller.offset, 300);
+  });
+
+  testWidgets('opencode and Antigravity cards use their own logo', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      host(WorkerTaskCard(task: task(backend: 'opencode'))),
+    );
+    expect(find.byKey(const ValueKey('cli-logo-opencode')), findsOneWidget);
+    expect(find.byKey(const ValueKey('worker-task-bar')), findsNothing);
+
+    await tester.pumpWidget(
+      host(
+        WorkerTaskCard(
+          task: task(backend: 'antigravity', progress: {'done': 2, 'total': 5}),
+        ),
+      ),
+    );
+    expect(find.byKey(const ValueKey('cli-logo-antigravity')), findsOneWidget);
+    expect(find.byKey(const ValueKey('worker-task-bar')), findsOneWidget);
+    expect(find.text('2/5 · 40%'), findsOneWidget);
+  });
+
+  testWidgets('an unknown backend shows a generic logo without crashing', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      host(WorkerTaskCard(task: task(backend: 'future-cli'))),
+    );
+    expect(find.byKey(const ValueKey('cli-logo-unknown')), findsOneWidget);
+    expect(find.byKey(const ValueKey('worker-task-card')), findsOneWidget);
   });
 
   test('old bridge messages are unaffected and legacy apps skip the card', () {

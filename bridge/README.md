@@ -298,6 +298,30 @@ in-memory cache. Repeated scans reuse the cached worker and a short-lived
 transcript-miss cache, so unchanged processes do not re-enumerate transcripts or
 re-run `lsof` for a cwd.
 
+## Other CLIs in progress cards (task 161)
+
+The same card path now covers the other CLIs the bridge already knows:
+
+- **OpenCode.** A session whose own storage file has a `parentID` is a worker of
+  that parent (`backend: "opencode"`, edge `opencode:<parent>` →
+  `opencode:<child>`). The session file is the source of the relation; a
+  process-tree edge alone is not enough. `progress` comes from
+  `storage/todo/<sessionID>.json` (newest list; `completed` / total), so a child
+  without a todo list has `progress: null`. A pinned/app-created/renamed session
+  stays visible. An unregistered `opencode run` process beside exactly one live
+  task session is handled by the same fail-open process rule as `claude -p`:
+  headless, in a task directory, no ledger parent, not user-owned; the card is
+  `backend: "opencode"` with no `sessionId`/`progress` and the task folder's
+  basename is the only path logged. The backend comes from the executable name and
+  flags, never from the prompt text (a prompt may mention "claude").
+- **Antigravity.** The inspected `agy` data (ACP `session/list` plus transcripts)
+  exposes session metadata and history but no trustworthy parent→child relation, so
+  nothing is hidden or guessed. If such a relation becomes available it can reuse
+  the same card path with `backend: "antigravity"` and `progress: null` unless the
+  CLI reports steps.
+- Unknown backends render with a generic logo in the app and are ignored by older
+  clients; no extra fields are required.
+
 ## Cross-CLI parents (task 143)
 
 `derived-from` only describes Claude transcripts. For a direct child CLI process

@@ -110,6 +110,89 @@ class ProcessWorkerCardsTest(unittest.TestCase):
             self.assertIn(key, card)
         self.assertNotIn(str(self.work), json.dumps(card))
 
+    def test_opencode_run_beside_one_task_session_becomes_an_opencode_card(self):
+        self.transcript(self.parent_native)
+        self.registry(self.parent_pid, self.parent_native, directory=self.task)
+        rows = rc.ProcessSnapshot()
+        rows[self.parent_pid] = {"ppid": 1, "started": self.started,
+                                 "backend": "claude", "headless": False}
+        rows[self.child_pid] = {"ppid": 1, "started": self.started,
+                                "backend": "opencode", "headless": True}
+        with mock.patch.object(rc, "process_snapshot", return_value=rows), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.task)):
+            self.bridge.refresh_snapshot(force=True)
+        self.assertIn(self.parent_sid, self.sessions())
+        (card,) = self.cards(self.parent_sid)
+        self.assertEqual(card["backend"], "opencode")
+        self.assertEqual(card["status"], "running")
+        self.assertIsNone(card["progress"])
+        entry = next(value for value in self.bridge.process_workers.values()
+                     if value.get("backend") == "opencode")
+        self.assertEqual(entry["parent"], self.parent_sid)
+
+    def test_opencode_prompt_mentioning_claude_does_not_change_its_backend(self):
+        identity = rc.process_identity(
+            'opencode run --dir /tmp/task --format json --auto -m model '
+            '"You are the IMPLEMENTER and claude is the coordinator"')
+        self.assertEqual(identity.get("backend"), "opencode")
+        self.assertTrue(identity.get("headless"))
+
+    def test_opencode_exit_code_zero_finishes_the_card(self):
+        self.transcript(self.parent_native)
+        self.registry(self.parent_pid, self.parent_native, directory=self.task)
+        rows = rc.ProcessSnapshot()
+        rows[self.parent_pid] = {"ppid": 1, "started": self.started,
+                                 "backend": "claude", "headless": False}
+        rows[self.child_pid] = {"ppid": 1, "started": self.started,
+                                "backend": "opencode", "headless": True}
+        with mock.patch.object(rc, "process_snapshot", return_value=rows), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.task)):
+            self.bridge.refresh_snapshot(force=True)
+        (first,) = self.cards(self.parent_sid)
+        sid = next(key for key, value in self.bridge.process_workers.items()
+                   if value.get("backend") == "opencode")
+
+        class Finished:
+            pid = 999999
+
+            @staticmethod
+            def poll():
+                return 0
+
+        self.bridge.runtimes[sid] = type("Runtime", (), {"process": Finished()})()
+        done = rc.ProcessSnapshot()
+        done[self.parent_pid] = rows[self.parent_pid]
+        with mock.patch.object(rc, "process_snapshot", return_value=done), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.task)):
+            self.bridge.refresh_snapshot(force=True)
+        self.bridge.runtimes.pop(sid, None)
+        (second,) = self.cards(self.parent_sid)
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(second["status"], "finished")
+
+    def test_opencode_session_of_the_process_is_hidden_from_the_list(self):
+        self.transcript(self.parent_native)
+        self.registry(self.parent_pid, self.parent_native, directory=self.task)
+        sid = "ses_" + uuid.uuid4().hex[:12]
+        storage = self.home / ".local/share/opencode/storage/session/p"
+        storage.mkdir(parents=True, exist_ok=True)
+        (storage / (sid + ".json")).write_text(json.dumps({
+            "id": sid, "directory": str(self.task),
+            "time": {"created": self.started * 1000, "updated": self.started * 1000}}))
+        rows = rc.ProcessSnapshot()
+        rows[self.parent_pid] = {"ppid": 1, "started": self.started,
+                                 "backend": "claude", "headless": False}
+        rows[self.child_pid] = {"ppid": 1, "started": self.started,
+                                "backend": "opencode", "headless": True, "nativeId": sid}
+        with mock.patch.object(rc, "process_snapshot", return_value=rows), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.task)):
+            self.bridge.refresh_snapshot(force=True)
+        self.assertIn(self.parent_sid, self.sessions())
+        listed, _ = self.bridge.session_page("opencode")
+        self.assertNotIn(sid, {row["id"] for row in listed})
+        (card,) = self.cards(self.parent_sid)
+        self.assertEqual(card["backend"], "opencode")
+
     def test_process_exit_without_exit_code_stops_the_card_in_place(self):
         self.fixture()
         (first,) = self.cards(self.parent_sid)

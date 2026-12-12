@@ -8446,6 +8446,8 @@ class LiveSessionWatcher:
         created_ms = int(created * 1000) if created else fallback * 1000
         updated_ms = int((updated or info.st_mtime) * 1000)
         title = row.get("title")
+        parent = row.get("parentID")
+        parent = parent if isinstance(parent, str) and re.fullmatch(r"ses_[\w-]+", parent) else None
         value = {"id": sid, "backend": "opencode",
                  "title": title if isinstance(title, str) and title.strip() else "OpenCode",
                  "titleAuto": True, "directory": directory,
@@ -8455,6 +8457,19 @@ class LiveSessionWatcher:
                  "origin": "terminal", "liveOnTerminal": False,
                  "autoArchiveEligible": self.bridge.automated_session({"id": sid}),
                  "time": {"created": created_ms, "updated": updated_ms}}
+        if parent:
+            value["parentSessionId"] = parent
+            # A child session opened by another OpenCode session is its worker.
+            native_parents = getattr(self.bridge, "opencode_native_parents", None)
+            if native_parents is None:
+                self.bridge.opencode_native_parents = native_parents = {}
+            if len(native_parents) >= 2048:
+                native_parents.clear()
+            native_parents[sid] = parent
+            try:
+                self.bridge.session_links.add("opencode:" + parent, "opencode:" + sid)
+            except Exception:
+                pass
         self._emit("opencode", sid, self.bridge.apply_lane_title(value),
                    (info.st_mtime_ns, info.st_size))
 
@@ -9369,6 +9384,8 @@ class Bridge:
     def accounts_changed(self):
         self.info_cache = None
         self.account_probes.invalidate()
+        # Account visibility changes the session list: do not reuse a cached page.
+        self.bus.bump()
         self.bus.emit("accounts.updated", "", {}, "claude")
 
     def add_account(self, body):
@@ -9937,6 +9954,17 @@ class Bridge:
             row = self.db.execute("SELECT kind FROM session_provenance WHERE id=?", (sid,)).fetchone()
         return bool(row and row[0] == "oneshot" and session.get("origin") not in ("app", "desktop") and
                     not session.get("interactiveSession"))
+
+    @staticmethod
+    def _session_backend(sid):
+        """The CLI a session id belongs to, from its id shape alone."""
+        if isinstance(sid, str) and sid.startswith("cdx:"):
+            return "codex"
+        if isinstance(sid, str) and sid.startswith("ses_"):
+            return "opencode"
+        if isinstance(sid, str) and sid.startswith("agy:"):
+            return "antigravity"
+        return "claude"
 
     def relation_key(self, backend, id):
         key = session_ref({"backend": backend, "id": id})
@@ -12897,9 +12925,10 @@ class Bridge:
         entry = getattr(self, "process_workers", {}).get(sid)
         if not entry:
             return None
-        key = self.relation_key("claude", sid)
+        backend = entry.get("backend") or "claude"
+        key = entry.get("relationKey") or self.relation_key(backend, sid)
         started = entry.get("startedAt") or now()
-        return {"id": "worker:" + key, "type": "workerTask", "role": "system", "backend": "claude",
+        return {"id": "worker:" + key, "type": "workerTask", "role": "system", "backend": backend,
                 "status": entry.get("status") or ("running" if entry.get("live") else "finished"),
                 "progress": None, "title": WORKER_TITLE, "startedAt": started,
                 "updatedAt": entry.get("updatedAt") or started, "createdAt": started,
@@ -12935,8 +12964,13 @@ class Bridge:
                     started.append((sid, entry))
                 start = entry.get("started")
                 stamp = timestamp(start) if isinstance(start, (int, float)) else moment
+                backend = entry.get("backend") or "claude"
                 cache[sid] = {"parent": entry["parent"], "pid": entry["pid"], "started": start,
                               "directory": entry["directory"], "live": True, "status": "running",
+                              "backend": backend,
+                              "parentKey": entry.get("parentKey") or
+                              self.relation_key(self._session_backend(entry["parent"]), entry["parent"]),
+                              "relationKey": self.relation_key(backend, sid),
                               "startedAt": old.get("startedAt") if old else stamp, "updatedAt": moment}
             for sid, old in previous.items():
                 if sid in confirmed or not old.get("live"):
@@ -12966,27 +13000,33 @@ class Bridge:
                     if not cache[sid].get("live"):
                         cache.pop(sid, None)
         for sid, entry in started:
-            self.log.info("sessions.process_worker status=started pid=%d backend=claude dir=%s",
-                          entry["pid"], os.path.basename(os.path.normpath(entry["directory"])))
+            self.log.info("sessions.process_worker status=started pid=%d backend=%s dir=%s",
+                          entry["pid"], entry.get("backend") or "claude",
+                          os.path.basename(os.path.normpath(entry["directory"])))
             # The card is published by the background pass (158): watch the opener now.
-            self._watch_worker_parent(self.relation_key("claude", entry["parent"]))
+            parent_key = entry.get("parentKey") or self.relation_key(
+                self._session_backend(entry["parent"]), entry["parent"])
+            self._watch_worker_parent(parent_key)
         for sid in finished:
-            self.log.info("sessions.process_worker status=%s backend=claude",
-                          cache.get(sid, {}).get("status", "stopped"))
+            self.log.info("sessions.process_worker status=%s backend=%s",
+                          cache.get(sid, {}).get("status", "stopped"),
+                          cache.get(sid, {}).get("backend", "claude"))
         if started or finished:
             self.request_worker_publish()
         for sid in removed:
             try:
-                self.bus.emit("session.updated", sid, {"id": sid, "backend": "claude", "worker": False},
-                              "claude")
+                backend = self._session_backend(sid)
+                self.bus.emit("session.updated", sid, {"id": sid, "backend": backend, "worker": False},
+                              backend)
             except Exception:
                 pass
 
     def _refresh_process_workers(self, processes, process_sessions=None, registry_pids=None,
                                  registry_dirs=None):
-        """A headless `claude -p` process beside exactly one live task session is a worker.
+        """A headless CLI process beside exactly one live task session is a worker.
 
-        Every condition must hold; anything uncertain leaves the session visible.
+        Claude `-p` and OpenCode `run` both count; every condition must hold and
+        anything uncertain leaves the session visible (fail-open, task 157/160).
         """
         policy = getattr(self, "attach_policy", None)
         if policy is None or not getattr(processes, "available", True):
@@ -13000,52 +13040,83 @@ class Bridge:
             registry_dirs = registry_dirs if registry_dirs is not None else found_dirs
         interactive, headless = {}, {}
         ambiguous_parent = False
+
+        def stored_directory(sid):
+            with self.lock:
+                try:
+                    row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                except Exception:
+                    return None
+            if not row:
+                return None
+            try:
+                directory = json.loads(row[0]).get("directory")
+            except (TypeError, ValueError):
+                return None
+            return directory if isinstance(directory, str) and directory else None
+
         for pid, row in processes.items():
-            if row.get("backend") != "claude":
+            backend = row.get("backend")
+            if backend not in ("claude", "opencode"):
                 continue
             sid = registry_pids.get(pid)
+            record = process_sessions.get(pid)
+            key = record[1] if isinstance(record, (tuple, list)) and len(record) == 2 else None
+            if not sid and isinstance(key, str) and key.startswith(backend + ":"):
+                sid = key.split(":", 1)[1]
             if not sid:
-                record = process_sessions.get(pid)
-                key = record[1] if isinstance(record, (tuple, list)) and len(record) == 2 else None
-                if isinstance(key, str) and key.startswith("claude:"):
-                    sid = key.split(":", 1)[1]
-            if not sid:
-                continue
-            directory = registry_dirs.get(sid)
+                sid = row.get("nativeId")
             if row.get("headless"):
+                directory = registry_dirs.get(sid) if sid else None
+                if not directory and backend != "claude":
+                    directory = stored_directory(sid) if sid else None
                 if not directory:
                     directory = self._process_cwd_cached(pid, row.get("started"))
-                headless[sid] = (pid, row.get("started"), directory)
-            elif directory:
-                interactive[sid] = (pid, directory)
-            else:
-                # An interactive session whose cwd is unknown could be a second
-                # parent of any task folder: keep every headless process visible.
-                ambiguous_parent = True
+                if not sid:
+                    if backend != "opencode":
+                        continue  # Claude phases are only workers with a known session.
+                    # An unregistered one-shot: the pid+start pair is its identity.
+                    sid = "run-%d-%d" % (pid, int(row.get("started") or 0))
+                    directory = self._process_cwd_cached(pid, row.get("started"))
+                headless[sid] = (pid, row.get("started"), directory, backend, sid)
+            elif sid:
+                directory = registry_dirs.get(sid) if backend == "claude" else (
+                    stored_directory(sid) or registry_dirs.get(sid))
+                if directory:
+                    interactive[(backend, sid)] = (pid, directory)
+                else:
+                    # An interactive session whose cwd is unknown could be a second
+                    # parent of any task folder: keep every headless process visible.
+                    ambiguous_parent = True
         cache = getattr(self, "process_cwd_cache", None)
         if cache:
             live = {(pid, row.get("started")) for pid, row in processes.items()}
             for key in [key for key in cache if key not in live]:
                 cache.pop(key, None)
         parents = {}
-        for sid, (pid, directory) in interactive.items():
+        for (backend, sid), (pid, directory) in interactive.items():
             if not policy.is_task(directory):
                 continue
             try:
-                if self.session_links.pinned(self.relation_key("claude", sid)):
+                if self.session_links.pinned(self.relation_key(backend, sid)):
                     continue
             except Exception:
                 continue
-            parents.setdefault(os.path.realpath(directory), []).append(sid)
+            parents.setdefault(os.path.realpath(directory), []).append((backend, sid))
         workers = getattr(self, "process_workers", {})
         confirmed = {}
-        for sid, (pid, start, directory) in headless.items():
+        for sid, (pid, start, directory, backend, token) in headless.items():
             if ambiguous_parent:
                 # A second interactive parent without a directory cannot be ruled out.
                 continue
-            if sid in interactive or not directory or not policy.is_task(directory):
+            if directory is None:
+                # An unregistered Claude process needs a directory to be its own worker.
                 continue
-            key = self.relation_key("claude", sid)
+            if backend == "claude" and (backend, sid) in interactive:
+                continue
+            if not directory or not policy.is_task(directory):
+                continue
+            key = self.relation_key(backend, sid)
             try:
                 if self.session_links.pinned(key) or self.session_links.parent(key):
                     continue
@@ -13054,23 +13125,35 @@ class Bridge:
             cached = workers.get(sid)
             unchanged = bool(cached and cached.get("live") and cached.get("pid") == pid and
                              cached.get("started") == start and cached.get("directory") == directory)
-            if not unchanged and (self._stored_user_owned(sid) or
-                                  self._session_transcript(sid) is not None):
-                continue
-            candidates = [parent for parent in parents.get(os.path.realpath(directory), ())
-                          if parent != sid]
+            if not unchanged:
+                if self._stored_user_owned(sid):
+                    continue
+                # A Claude one-shot has no transcript; OpenCode run always writes one,
+                # so only Claude uses the transcript as user-owned evidence.
+                if backend == "claude" and self._session_transcript(sid) is not None:
+                    continue
+            candidates = [item for item in parents.get(os.path.realpath(directory), ())
+                          if not (item[0] == backend and item[1] == sid)]
             if len(candidates) != 1:
                 continue
-            confirmed[sid] = {"parent": candidates[0], "pid": pid, "started": start,
-                              "directory": directory}
+            parent_backend, parent_sid = candidates[0]
+            confirmed[sid] = {"parent": parent_sid, "pid": pid, "started": start,
+                              "directory": directory, "backend": backend,
+                              "parentKey": self.relation_key(parent_backend, parent_sid)}
         self._update_process_workers(confirmed, processes)
 
     @staticmethod
     def _worker_candidate(row):
         """Cheap row-only evidence: headless, not user-owned, not renamed."""
-        return (row.get("backend") in ("claude", "codex") and row.get("autoArchiveEligible") is True and
-                row.get("origin") not in ("app", "desktop") and not row.get("interactiveSession") and
-                not row.get("titleCustom") and not row.get("titleChosen"))
+        backend = row.get("backend")
+        if backend not in ("claude", "codex"):
+            # OpenCode/Antigravity only hide with a CLI-recorded parentID (tracked
+            # by the caller) or a process-worker cache entry.
+            return False
+        evidence = row.get("autoArchiveEligible") is True
+        return bool(evidence and row.get("origin") not in ("app", "desktop") and
+                    not row.get("interactiveSession") and not row.get("titleCustom") and
+                    not row.get("titleChosen"))
 
     @staticmethod
     def _opener_key(row):
@@ -13079,8 +13162,12 @@ class Bridge:
             return None
         if parent.startswith("cdx:"):
             return "codex:" + parent[4:]
-        if parent.split(":", 1)[0] in ("claude", "codex", "antigravity", "opencode"):
+        if parent.startswith(("claude:", "codex:", "antigravity:", "opencode:")):
             return parent
+        if parent.startswith("ses_"):
+            return "opencode:" + parent
+        if parent.startswith("agy:"):
+            return "antigravity:" + parent
         return "claude:" + parent
 
     def _opener_directory(self, opener, known=None):
@@ -13099,6 +13186,9 @@ class Bridge:
         for another project/task directory is a task of its own and stays listed."""
         if not opener or pinned:
             return False
+        if row.get("backend") in ("opencode", "antigravity"):
+            # parentID is explicit evidence from the CLI, not a directory guess.
+            return True
         opener_directory = self._opener_directory(opener, known)
         directory = row.get("directory")
         return bool(opener_directory and directory and
@@ -13127,11 +13217,18 @@ class Bridge:
 
     def _hide_workers(self, rows):
         with self.lock:
-            process_parents = {sid: "claude:" + entry["parent"]
+            process_parents = {sid: entry.get("parentKey") or
+                               self.relation_key(self._session_backend(entry.get("parent")),
+                                                 entry.get("parent"))
                                for sid, entry in getattr(self, "process_workers", {}).items()
                                if entry.get("live") and isinstance(entry.get("parent"), str)}
         candidates = [row for row in rows
-                      if self._worker_candidate(row) or row["id"] in process_parents]
+                      if self._worker_candidate(row) or row["id"] in process_parents or
+                      (row["backend"] == "opencode" and
+                       row["id"] in getattr(self, "opencode_native_parents", {}) and
+                       row.get("origin") not in ("app", "desktop") and
+                       not row.get("interactiveSession") and
+                       not row.get("titleCustom") and not row.get("titleChosen"))]
         if not candidates:
             return rows
         keys = {row["id"]: self.relation_key(row["backend"], row["id"]) for row in candidates}
@@ -13139,7 +13236,8 @@ class Bridge:
         openers = {row["id"]: process_parents.get(row["id"]) or self._opener_key(row)
                    for row in candidates}
         missing = [keys[row["id"]] for row in candidates
-                   if row["backend"] == "codex" and not openers[row["id"]]]
+                   if row["backend"] in ("codex", "opencode", "antigravity") and
+                   not openers[row["id"]]]
         if missing:
             found = self.session_links.parents(missing)
             openers = {sid: opener or found.get(keys[sid]) for sid, opener in openers.items()}
@@ -13325,12 +13423,153 @@ class Bridge:
                 not session.get("interactiveSession"))
         return session, path
 
+    def _opencode_storage(self):
+        base = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
+        return base / "opencode" / "storage"
+
+    def _opencode_session_path(self, sid):
+        """Locate one OpenCode session file without rescanning every project each pass."""
+        if not isinstance(sid, str) or not re.fullmatch(r"ses_[\w-]+", sid):
+            return None
+        cache = getattr(self, "opencode_session_paths", None)
+        if cache is None:
+            self.opencode_session_paths = cache = {}
+        cached = cache.get(sid)
+        if cached is not None:
+            try:
+                if cached.is_file() and not cached.is_symlink():
+                    return cached
+            except OSError:
+                pass
+            cache.pop(sid, None)
+        misses = getattr(self, "opencode_path_misses", None)
+        if misses is None:
+            self.opencode_path_misses = misses = {}
+        missed_at = misses.get(sid)
+        if missed_at is not None and time.monotonic() - missed_at < 10:
+            return None
+        try:
+            with os.scandir(self._opencode_storage() / "session") as projects:
+                for project in projects:
+                    if not project.is_dir(follow_symlinks=False):
+                        continue
+                    candidate = Path(project.path) / (sid + ".json")
+                    try:
+                        if candidate.is_file() and not candidate.is_symlink():
+                            if len(cache) >= 2048:
+                                cache.clear()
+                            cache[sid] = candidate
+                            misses.pop(sid, None)
+                            return candidate
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        misses[sid] = time.monotonic()
+        if len(misses) > 1024:
+            cutoff = time.monotonic() - 10
+            for key in [key for key, at in misses.items() if at < cutoff]:
+                misses.pop(key, None)
+        return None
+
+    def _opencode_session_record(self, sid):
+        """Copy an OpenCode session's stored metadata; never keep step text."""
+        with self.lock:
+            try:
+                found = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            except Exception:
+                found = None
+        stored = {}
+        if found:
+            try:
+                value = json.loads(found[0])
+                stored = value if isinstance(value, dict) else {}
+            except (TypeError, ValueError):
+                stored = {}
+        path = self._opencode_session_path(sid)
+        record = {}
+        if path is not None:
+            try:
+                if path.stat().st_size <= 2 * 1024 * 1024:
+                    with path.open("r", encoding="utf-8") as stream:
+                        value = json.load(stream)
+                    if isinstance(value, dict):
+                        record = value
+            except (OSError, ValueError, UnicodeError):
+                record = {}
+        result = dict(record)
+        for key in ("directory", "parentID", "parentSessionId", "origin", "interactiveSession",
+                    "titleCustom", "titleChosen"):
+            if stored.get(key) is not None:
+                result.setdefault(key, stored[key])
+        if isinstance(stored.get("directory"), str) and stored["directory"]:
+            result["directory"] = stored["directory"]
+        return result
+
+    def _opencode_todo_progress(self, sid):
+        """Newest OpenCode todo list: {done,total} or None. Text is never retained."""
+        if not isinstance(sid, str) or not re.fullmatch(r"ses_[\w-]+", sid):
+            return None
+        path = self._opencode_storage() / "todo" / (sid + ".json")
+        try:
+            info = path.stat()
+            if info.st_size > 1024 * 1024 or path.is_symlink():
+                return None
+            with path.open("r", encoding="utf-8") as stream:
+                value = json.load(stream)
+        except (OSError, ValueError, UnicodeError):
+            return None
+        if isinstance(value, dict):
+            for key in ("todos", "items", "plan"):
+                if isinstance(value.get(key), list):
+                    return plan_progress(value[key])
+            return None
+        return plan_progress(value)
+
+    def _opencode_worker_card(self, child, sid, record, pinned):
+        if pinned:
+            return None
+        with self.lock:
+            live = dict(self.process_live.get(sid) or {})
+        row = dict(record)
+        if live:
+            row.update(live)
+        if self._stored_user_owned(sid):
+            return None
+        state = row.get("state")
+        status = row.get("status")
+        if state == "waiting" or status == "waiting":
+            state_name = "waiting"
+        elif state in ("running", "active") or status in ("active", "busy", "running"):
+            state_name = "running"
+        elif state == "stopped":
+            state_name = "stopped"
+        elif state == "failed" or row.get("error"):
+            state_name = "failed"
+        else:
+            state_name = "finished"
+        times = row.get("time") if isinstance(row.get("time"), dict) else {}
+        created = _epoch_seconds(times.get("created")) or _epoch_seconds(row.get("created"))
+        updated = _epoch_seconds(times.get("updated")) or _epoch_seconds(row.get("updated")) or created
+        moment = self.scanned_at or now()
+        created_at = timestamp(created) if created else moment
+        updated_at = timestamp(updated) if updated else created_at
+        return {"id": "worker:" + child, "type": "workerTask", "role": "system", "backend": "opencode",
+                "status": state_name, "progress": self._opencode_todo_progress(sid),
+                "title": WORKER_TITLE, "startedAt": created_at, "updatedAt": updated_at,
+                "createdAt": created_at, "parts": [], "sessionId": sid}
+
     def _worker_card(self, child, meta=None):
         ref = ref_json(child)
-        if ref["backend"] not in ("claude", "codex"):
+        if ref["backend"] not in ("claude", "codex", "opencode", "antigravity"):
             return None
         paths, pinned = meta if meta is not None else self.session_links.worker_meta([child])
         if child in pinned:
+            return None
+        if ref["backend"] == "opencode":
+            return self._opencode_worker_card(child, ref["id"], self._opencode_session_record(ref["id"]),
+                                              child in pinned)
+        if ref["backend"] == "antigravity":
             return None
         native_path = paths.get(child)
         if native_path:
@@ -13390,7 +13629,7 @@ class Bridge:
         ``limit`` cards are kept; older ones fold into one "+K tiến trình khác" card.
         ``state["partial"]`` reports a deadline stop so the caller keeps the old cache.
         """
-        backend = "codex" if sid.startswith("cdx:") else "claude"
+        backend = self._session_backend(sid)
         root = self.relation_key(backend, sid)
         seen = {root}
         frontier = [root]
@@ -13420,7 +13659,7 @@ class Bridge:
                     continue
                 found.append(card)
                 if card["sessionId"] and depth < WORKER_DEPTH_LIMIT:
-                    child_backend = "codex" if card["sessionId"].startswith("cdx:") else "claude"
+                    child_backend = self._session_backend(card["sessionId"])
                     child_key = self.relation_key(child_backend, card["sessionId"])
                     if child_key not in seen:
                         next_frontier.append(child_key)
@@ -13433,8 +13672,9 @@ class Bridge:
         for child, entry in list(workers.items()):
             if entry.get("parent") != sid:
                 continue
+            entry_backend = entry.get("backend") or "claude"
             try:
-                pinned = self.session_links.pinned(self.relation_key("claude", child))
+                pinned = self.session_links.pinned(self.relation_key(entry_backend, child))
             except Exception:
                 pinned = False
             if pinned:
@@ -13495,7 +13735,7 @@ class Bridge:
                     seen.clear()
                 seen[card["id"]] = shape
                 # Events are routed per backend client: use the opener's backend.
-                self.bus.emit("worker.updated", sid, card, "codex" if sid.startswith("cdx:") else "claude")
+                self.bus.emit("worker.updated", sid, card, self._session_backend(sid))
         self.worker_cursor = 0 if len(parents) >= len(watched) else (start + len(parents)) % len(watched)
         if self.worker_cursor:
             # The cycle is not complete yet: continue at once. Once it is complete,
@@ -13614,8 +13854,10 @@ class Bridge:
                 ids = {sid for sid, value in self.process_live.items() if value["backend"] == "opencode"}
                 ids.update(sid for sid, in self.db.execute("SELECT id FROM session_provenance WHERE kind='oneshot'")
                            if sid.startswith("ses_"))
-                return [self._session(sid, check_recovery=False) for sid in sorted(ids)
-                        if sid not in self.background_suppressed], None
+                rows = [self._session(sid, check_recovery=False) for sid in sorted(ids)
+                        if sid not in self.background_suppressed]
+                rows = self.hide_workers(rows)
+                return [row for row in rows if row["id"] not in self.background_suppressed], None
             sessions, more = {}, False
             app_ids = {self.session_id(row[0]) for row in self.db.execute(
                 "SELECT id FROM sessions UNION SELECT session FROM prompts")}
@@ -13893,11 +14135,20 @@ class Bridge:
             value["backgroundWork"] = self.background_work_value(sid)
             value.setdefault("title", "OpenCode")
             saved = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            parent_key = self.session_links.parent(self.relation_key("opencode", sid))
+            if parent_key:
+                value.setdefault("parentSessionId", parent_key.split(":", 1)[1])
             if saved:
                 row = json.loads(saved[0])
                 value["directory"] = value.get("directory") or row.get("directory") or ""
                 if value.get("title") == "OpenCode" and row.get("title"):
                     value["title"] = row["title"]
+                if row.get("origin") in ("app", "desktop"):
+                    value["origin"] = row["origin"]
+                if row.get("interactiveSession"):
+                    value["interactiveSession"] = True
+                if row.get("parentSessionId"):
+                    value["parentSessionId"] = row["parentSessionId"]
                 for key in ("titleAuto", "titleChosen", "titleCustom"):
                     if row.get(key):
                         value[key] = row[key]
@@ -14769,7 +15020,7 @@ class Bridge:
     def messages(self, sid, limit, before):
         rows = self._messages(sid, limit, before)
         sid = self.session_id(sid)
-        backend = "codex" if sid.startswith("cdx:") else "claude"
+        backend = self._session_backend(sid)
         # Cards are an overlay computed by the background publisher: never on this thread.
         self._watch_worker_parent(self.relation_key(backend, sid))
         cache = getattr(self, "worker_cards_cache", {})
