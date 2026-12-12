@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.1"
+VERSION = "1.5.3"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -3264,6 +3264,8 @@ WORKER_TITLE = "Tiến trình viết code"
 # Task 158: bound one background pass to N watched parents and M cards per parent,
 # so a real HP ledger (10k nodes, 500 native children) cannot stall the bridge.
 WORKER_PARENT_LIMIT = 20
+WORKER_WATCH_TTL = 600
+DEFAULT_CLI_STUCK_SECONDS = 1800
 WORKER_CARD_LIMIT = 50
 WORKER_DEPTH_LIMIT = 4
 
@@ -6409,7 +6411,7 @@ class CodexAdapter:
                     return
         self.response_versions[native] = (version, time.monotonic())
 
-    def session(self, sid):
+    def session(self, sid, processes=None):
         result = self.call("thread/read", {"threadId": sid[4:], "includeTurns": False})
         value = self.normalize(result.get("thread"))
         if value["id"] != sid:
@@ -6417,7 +6419,7 @@ class CodexAdapter:
         self.response_metadata(value)
         self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
         self.bridge.db.commit()
-        return self.decorate(value)
+        return self.decorate(value, processes)
 
     def decorate(self, value, processes=None):
         sid = value["id"]
@@ -6908,6 +6910,7 @@ class CodexAdapter:
             if self.unsupported or self.rpc and self.rpc.closed.is_set():
                 return
             if runtime and runtime.status == "busy":
+                runtime.last_used = time.monotonic()
                 runtime.consume(method, params)
 
     def failed(self, rpc):
@@ -6968,6 +6971,7 @@ class CodexTurn:
         self.compacting, self.compaction_confirmed = False, False
 
     def emit(self, method, data):
+        self.last_used = time.monotonic()
         self.bridge.bus.emit(method, self.sid, data, "codex")
 
     def send(self, pid, text, model=None, images=()):
@@ -8293,6 +8297,9 @@ class LiveSessionWatcher:
     """Cheap per-backend directory/stat watcher that emits session events."""
 
     INTERVAL = 1.5
+    IDLE_INTERVAL = 10
+    IDLE_MAX_INTERVAL = 30
+    FILE_BUDGET = 256
     MAX_FILES = 4096
     MAX_DIRS = 1024
 
@@ -8303,6 +8310,7 @@ class LiveSessionWatcher:
         self.known = {}
         self.probed_at = {}
         self.hints = {}
+        self.wake = threading.Event()
         self.supersede_at = time.monotonic()
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self._run, daemon=True, name="live-watch")
@@ -8331,6 +8339,7 @@ class LiveSessionWatcher:
         self.thread.start()
 
     def close(self):
+        self.wake.set()
         self.thread.join(timeout=3)
 
     def add_hint(self, hint):
@@ -8341,13 +8350,27 @@ class LiveSessionWatcher:
             return
         key = self._key(str(hint.get("backend", "")), sid)
         self.hints[key] = (time.monotonic() + 2.0, dict(hint))
+        self.wake.set()
 
     def _run(self):
-        while not self.bridge.closed.wait(self.interval):
+        delay = self.interval
+        while not self.bridge.closed.is_set():
+            self.wake.wait(delay)
+            self.wake.clear()
+            if self.bridge.closed.is_set():
+                break
+            started = time.monotonic()
             try:
-                self._tick()
+                changed = self._tick()
+                if changed or self.interval != self.INTERVAL:
+                    delay = self.interval
+                else:
+                    delay = min(self.IDLE_MAX_INTERVAL, max(self.IDLE_INTERVAL, delay * 2))
             except Exception:
                 pass
+            elapsed = time.monotonic() - started
+            if elapsed >= 0.1:
+                self.bridge.log.info("bridge.live_watch duration_ms=%.1f delay_seconds=%.1f", elapsed * 1000, delay)
         self.thread_done = True
 
     @staticmethod
@@ -8397,6 +8420,7 @@ class LiveSessionWatcher:
         return specs
 
     def _tick(self):
+        changed = bool(self.hints)
         specs = self._specs()
         for spec in specs:
             entry = self.state.setdefault(spec["kind"], {"dirs": {}, "files": {}, "primed": False})
@@ -8408,12 +8432,17 @@ class LiveSessionWatcher:
                 self._antigravity(baseline=True)
             for path, info in changes:
                 self._handle(spec, path, info)
+                changed = True
         current = {spec["kind"]: spec for spec in specs}
         for kind, entry in list(self.state.items()):
             spec = current.get(kind)
             if spec is None:
                 continue
-            for name, fingerprint in list(entry["files"].items()):
+            files = list(entry["files"].items())
+            cursor = entry.get("cursor", 0) % max(1, len(files))
+            batch = (files[cursor:cursor + self.FILE_BUDGET] + files[:cursor])[:min(self.FILE_BUDGET, len(files))]
+            entry["cursor"] = cursor + len(batch)
+            for name, fingerprint in batch:
                 try:
                     info = os.stat(name)
                 except OSError:
@@ -8422,8 +8451,10 @@ class LiveSessionWatcher:
                 if (info.st_mtime_ns, info.st_size) != fingerprint:
                     entry["files"][name] = (info.st_mtime_ns, info.st_size)
                     self._handle(spec, Path(name), info)
+                    changed = True
         self._process_hints()
         self._supersede()
+        return changed
 
     def _supersede(self):
         moment = time.monotonic()
@@ -8459,18 +8490,27 @@ class LiveSessionWatcher:
             children = []
             for row in rows:
                 try:
+                    if depth > 0 and row.is_dir(follow_symlinks=False):
+                        children.append(row.name)
+                        continue
+                    if not spec["match"](row.name):
+                        continue
                     child = row.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if stat.S_ISDIR(child.st_mode):
-                    children.append(row.name)
-                elif stat.S_ISREG(child.st_mode) and spec["match"](row.name):
-                    if len(entry["files"]) >= self.MAX_FILES:
-                        continue
+                if stat.S_ISREG(child.st_mode):
                     full = Path(path) / row.name
                     fingerprint = (child.st_mtime_ns, child.st_size)
-                    old = entry["files"].get(str(full))
-                    entry["files"][str(full)] = fingerprint
+                    name = str(full)
+                    old = entry["files"].get(name)
+                    if old is None and len(entry["files"]) >= self.MAX_FILES:
+                        if baseline or child.st_mtime < time.time() - 120:
+                            continue
+                        oldest = next(iter(entry["files"]))
+                        if child.st_mtime_ns <= entry["files"][oldest][0]:
+                            continue
+                        entry["files"].pop(oldest)
+                    entry["files"][name] = fingerprint
                     if baseline:
                         sid = self._sid_for(spec, full)
                         if sid:
@@ -9137,11 +9177,16 @@ class Bridge:
         self.worker_cards_seen = {}
         self.worker_cards_cache = {}
         self.worker_watch = {}
+        self.worker_lock = threading.RLock()
+        self.worker_fingerprints = {}
+        self.worker_requested = set()
         self.worker_wake = threading.Event()
         self.worker_cursor = 0
         self.page_flights = {}
         self.page_flights_lock = threading.Lock()
         self.page_cache_seconds = 2.0
+        self.detail_cache = {}
+        self.detail_seen = {}
         self.worker_hidden_seen = set()
         self.process_workers = {}
         self.process_cwd_cache = {}
@@ -9152,6 +9197,22 @@ class Bridge:
         self.last_live, self.missing_since = {}, {}
         self.single_at = {}
         self.scan_interval = 300
+        try:
+            self.cli_stuck_seconds = max(1, int(os.environ.get("RC_CLI_STUCK_SECONDS", DEFAULT_CLI_STUCK_SECONDS)))
+        except ValueError:
+            self.cli_stuck_seconds = DEFAULT_CLI_STUCK_SECONDS
+        self.last_completion_poll = 0
+        self.watchdog_stopped = 0
+        self.watchdog_path = self.state / "cli-watchdog.json"
+        self.watchdog_children = {}
+        self._recover_watchdog_children()
+        self.scan_wake = threading.Event()
+        self.archive_input = None
+        self.archive_batches = None
+        self.archive_resume = None
+        self.archive_seen = {}
+        self.archive_pass_ms = 0
+        self.worker_pass_ms = 0
         self.disk_previews = {}
         self.disk_cache = {}
         self.project_roots_cache = {}
@@ -9827,11 +9888,95 @@ class Bridge:
         return self.terminal_ids
 
     def _scan_tick(self):
-        while not self.closed.wait(self.scan_interval):
+        next_scan = time.monotonic() + self.scan_interval
+        while not self.closed.is_set():
+            delay = max(0, next_scan - time.monotonic())
+            if self.archive_batches is not None or self.archive_input is not None:
+                delay = min(delay, 2)
+            self.scan_wake.wait(delay)
+            self.scan_wake.clear()
+            if self.closed.is_set():
+                break
             try:
-                self.refresh_snapshot(refresh=True)
+                if time.monotonic() >= next_scan:
+                    self.refresh_snapshot(refresh=True)
+                    next_scan = time.monotonic() + self.scan_interval
+                self._archive_tick()
             except Exception:
-                pass  # Keep the previous snapshot; never log CLI output/argv.
+                next_scan = max(next_scan, time.monotonic() + 2)
+
+    def _archive_tick(self):
+        with self.lock:
+            if self.archive_batches is None and self.archive_input is not None:
+                self.archive_batches = self._iter_archive_batches(self.archive_input)
+                self.archive_input = None
+            batches = self.archive_batches
+        if batches is None:
+            return
+        started = time.monotonic()
+        try:
+            if self.archive_resume is None:
+                entries, stored, agy, flags = next(batches)
+                self.archive_resume = (entries, (stored, agy, flags), {"processed": set()})
+            entries, batch, progress = self.archive_resume
+            self.auto_archive(entries, batch=batch, deadline=started + 2, progress=progress)
+            if progress.get("done"):
+                self.archive_resume = None
+        except StopIteration:
+            self.archive_batches = None
+        finally:
+            self.archive_pass_ms = round((time.monotonic() - started) * 1000, 1)
+
+    def _iter_archive_batches(self, indexes):
+        # Capture metadata once; each later pass touches only a short slice.
+        with self.lock:
+            self.check_open()
+            stored_rows = list(self.db.execute("SELECT id,value FROM sessions"))
+            flag_rows = self._archive_flags()
+        stored = {sid: json.loads(raw) for sid, raw in stored_rows}
+        agy = self.agy.sessions(discover=False)
+        aliases = {}
+        for sid, value in stored.items():
+            if value.get("backend") == "claude":
+                native = value.get("nativeId", sid.split(":")[-1])
+                aid = value.get("account", self.default_account)
+                aliases[native if self.legacy_projects else aid + ":" + native] = sid
+        records = {}
+        for aid, entries in indexes.items():
+            for entry in entries:
+                native = Path(entry[1]).stem
+                key = native if self.legacy_projects else aid + ":" + native
+                records[aliases.get(key, key)] = (aid, entry)
+        keys = dict.fromkeys((*records, *agy, *stored))
+        self.archive_seen = {sid: fingerprint for sid, fingerprint in self.archive_seen.items() if sid in keys}
+        batch_keys = []
+        for sid in keys:
+            if sid not in records and sid not in agy and stored[sid].get("backend") not in ("claude", "antigravity"):
+                continue
+            row = stored.get(sid) or agy.get(sid) or {}
+            native = records.get(sid)
+            flag = flag_rows.get(sid, {})
+            fingerprint = (row.get("updatedAt"), row.get("state"),
+                           (native[1][2].st_mtime_ns, native[1][2].st_size) if native else None,
+                           flag.get("archived"), flag.get("viewedAt"), flag.get("restoreHold"))
+            if (flag.get("archived") and sid not in self.process_live and
+                    self.archive_seen.get(sid) == fingerprint):
+                continue
+            self.archive_seen[sid] = fingerprint
+            batch_keys.append(sid)
+            if len(batch_keys) >= 12:
+                yield self._archive_slice(batch_keys, records, stored, agy, flag_rows)
+                batch_keys = []
+        if batch_keys:
+            yield self._archive_slice(batch_keys, records, stored, agy, flag_rows)
+
+    def _archive_slice(self, keys, records, stored, agy, flags):
+        indexes = collections.defaultdict(list)
+        for sid in keys:
+            if sid in records:
+                aid, entry = records[sid]
+                indexes[aid].append(entry)
+        return indexes, *({sid: rows[sid] for sid in keys if sid in rows} for rows in (stored, agy, flags))
 
     def refresh_snapshot(self, refresh=False, force=False):
         """Coalesce cold/manual/timer scans. Slow OS/CLI probes never hold Bridge.lock."""
@@ -9946,7 +10091,10 @@ class Bridge:
                         log_internal_error(self.log, "sessions.bg_attach_sync_error", error)
             mark("attach_ms")
             # Reuse the same metadata/process snapshot; never open transcripts here.
-            self.auto_archive(indexes, apply=refresh)
+            if refresh and self.auto_archive_minutes:
+                with self.lock:
+                    self.archive_input = indexes
+                self.scan_wake.set()
             mark("archive_ms")
         finally:
             duration_ms = (time.monotonic() - started) * 1000
@@ -11280,16 +11428,30 @@ class Bridge:
             self.session_links.native_degraded = False
         return added
 
-    def auto_archive(self, indexes, apply=True):
+    def _archive_flags(self):
+        return {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt",
+                                  "archiveActivity", "archiveReason", "forceClosedAt"), row[1:]))
+                for row in self.db.execute(
+                    "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity,"
+                    "archive_reason,force_closed_at FROM session_flags")}
+
+    def auto_archive(self, indexes, apply=True, batch=None, deadline=None, progress=None):
         """Metadata only; a bounded batch, with short per-session transactions.
 
         Cold lists establish the snapshot without archiving before Chat can send
         its first heartbeat. Manual refresh and the existing five-minute tick apply it.
         """
-        with self.lock:
-            self.check_open()
-            stored = {sid: json.loads(raw) for sid, raw in self.db.execute("SELECT id,value FROM sessions")}
+        if not apply:
+            return 0
+        started = time.monotonic()
+        if batch is None:
+            with self.lock:
+                self.check_open()
+                stored = {sid: json.loads(raw) for sid, raw in self.db.execute("SELECT id,value FROM sessions")}
+                flags = self._archive_flags()
             agy = self.agy.sessions(discover=False)
+        else:
+            stored, agy, flags = batch
         aliases = {}
         for sid, value in stored.items():
             if value.get("backend") == "claude":
@@ -11334,15 +11496,6 @@ class Bridge:
                 sources[sid]["updatedAt"] = latest_timestamp(value["updatedAt"], source["updatedAt"])
                 if source.get("status") in ("active", "busy") or source.get("state") in ("running", "waiting"):
                     sources[sid].update(status=source["status"], state=source["state"])
-        with self.lock:
-            self.check_open()
-            flags = {row[0]: dict(zip(("archived", "archivedBy", "activityAt", "restoreHold", "viewedAt",
-                                       "archiveActivity", "archiveReason", "forceClosedAt"), row[1:]))
-                     for row in self.db.execute(
-                         "SELECT id,archived,archived_by,activity_at,restore_hold,viewed_at,archive_activity,"
-                         "archive_reason,force_closed_at FROM session_flags")}
-        if not apply:
-            return 0
         held = dict.fromkeys(("recent", "viewed", "restore_hold", "running", "relation", "held",
                               "process_probe", "error", "child_running", "child_unknown",
                               "child_unarchived", "quiet_window", "project_unreadable", "live_process",
@@ -11368,9 +11521,15 @@ class Bridge:
         parents = self.session_links.parents(
             self.relation_key(source["backend"], sid) for sid, source in candidates)
         changed, archived = 0, 0
+        processed = progress["processed"] if progress is not None else set()
+        attempted = False
         for sid, source in candidates:
-            if changed >= 200 or self.closed.is_set():
+            if sid in processed:
+                continue
+            if changed >= 200 or self.closed.is_set() or (attempted and deadline is not None and time.monotonic() >= deadline):
                 break
+            attempted = True
+            processed.add(sid)
             try:
                 # Catch a resume/write since the OS snapshot without reparsing JSONL.
                 source = dict(source)
@@ -11464,8 +11623,13 @@ class Bridge:
             except Exception:
                 held["error"] += 1
                 continue  # One damaged/disappearing session must not stop the batch.
-        self.log.info("sessions.auto_archive count=%d dry_run=%s archived=%d %s", changed, self.auto_archive_dry_run,
-                      archived, " ".join("%s=%d" % item for item in held.items()))
+        elapsed = (time.monotonic() - started) * 1000
+        if progress is not None:
+            progress["done"] = all(sid in processed for sid, _ in candidates)
+        if changed or elapsed >= 100 or held["live_process"] or held["running"] or batch is None:
+            self.log.info("sessions.auto_archive count=%d dry_run=%s archived=%d %s duration_ms=%.1f",
+                          changed, self.auto_archive_dry_run, archived,
+                          " ".join("%s=%d" % item for item in held.items()), elapsed)
         return changed
 
     @staticmethod
@@ -12022,7 +12186,8 @@ class Bridge:
                 continue
             self.bus.emit("session.updated", sid, value, value["backend"])
         # Cards are read from transcripts and the relation ledger: never on a request thread.
-        self.request_worker_publish()
+        if pending:
+            self.request_worker_publish()
 
     def request_worker_publish(self):
         wake = getattr(self, "worker_wake", None)
@@ -12037,12 +12202,16 @@ class Bridge:
                 return
             time.sleep(0.3)  # let a burst of wake-ups collapse into one pass
             self.worker_wake.clear()
+            started = time.monotonic()
             try:
                 self.publish_workers(budget=0.5)
             except Exception as error:
                 log_internal_error(self.log, "sessions.worker_card_error", error)
-            if getattr(self, "worker_cursor", 0):
-                self.worker_wake.set()  # a pass that ran out of budget continues at once
+            finally:
+                self.worker_pass_ms = round((time.monotonic() - started) * 1000, 1)
+                if self.worker_pass_ms >= 100:
+                    self.log.info("bridge.worker_publish duration_ms=%.1f watched=%d",
+                                  self.worker_pass_ms, len(self.worker_watch))
 
     def _stop_background_children(self, sid):
         with self.lock:
@@ -12603,7 +12772,10 @@ class Bridge:
             self.check_open()
             self.binary = profile.get("binary", self.binary)
             diagnostics = {"claudeProcStartMismatches": sum(
-                signals.proc_start_mismatches for signals in self.claude_signals.values())}
+                signals.proc_start_mismatches for signals in self.claude_signals.values()),
+                "resources": {"threads": threading.active_count(), "cpuSeconds": round(time.process_time(), 2),
+                              "archiveMs": self.archive_pass_ms, "workerMs": self.worker_pass_ms,
+                              "workerParents": len(self.worker_watch), "watchdogStopped": self.watchdog_stopped}}
             backend = {"id": "claude", "installed": self.binary is not None,
                        "discoveryPending": discovery_pending,
                        "capabilities": {"sessions": True, "prompt": True, "interrupt": True, "models": True,
@@ -13670,13 +13842,36 @@ class Bridge:
             return
         sid = opener.split(":", 1)[1]
         sid = "cdx:" + sid if opener.startswith("codex:") else sid
-        if sid not in watch and len(watch) >= 64:
-            evicted = next(iter(watch))
-            watch.pop(evicted)
-            cache = getattr(self, "worker_cards_cache", None)
-            if cache is not None:
-                cache.pop(evicted, None)
-        watch[sid] = time.monotonic()
+        with getattr(self, "worker_lock", nullcontext()):
+            moment = time.monotonic()
+            self._prune_worker_watch(moment)
+            active = self._active_worker_parents()
+            if sid not in watch and len(watch) >= WORKER_PARENT_LIMIT:
+                evictable = [key for key in watch if key not in active]
+                if not evictable:
+                    return
+                oldest = min(evictable, key=watch.__getitem__)
+                watch.pop(oldest)
+                getattr(self, "worker_cards_cache", {}).pop(oldest, None)
+                getattr(self, "worker_fingerprints", {}).pop(oldest, None)
+                getattr(self, "worker_requested", set()).discard(oldest)
+            watch[sid] = moment
+
+    def _prune_worker_watch(self, moment):
+        watch = self.worker_watch
+        active = self._active_worker_parents()
+        for sid, touched in list(watch.items()):
+            if sid not in active and moment - touched >= WORKER_WATCH_TTL:
+                watch.pop(sid, None)
+                getattr(self, "worker_cards_cache", {}).pop(sid, None)
+                getattr(self, "worker_fingerprints", {}).pop(sid, None)
+                getattr(self, "worker_requested", set()).discard(sid)
+
+    def _active_worker_parents(self):
+        parents = set(getattr(self, "background_work", {}))
+        parents.update(row.get("parent") for row in list(getattr(self, "process_workers", {}).values())
+                       if row.get("live"))
+        return parents
 
     def _codex_rollout(self, native):
         try:
@@ -14097,13 +14292,29 @@ class Bridge:
         Only this background pass computes cards; request threads read the cache.
         A pass stops at ``budget`` and resumes at the next watched parent.
         """
-        watched = list(getattr(self, "worker_watch", None) or ())
+        with getattr(self, "worker_lock", nullcontext()):
+            if getattr(self, "worker_watch", None):
+                self._prune_worker_watch(time.monotonic())
+            watched = list(getattr(self, "worker_watch", None) or ())
         cache = getattr(self, "worker_cards_cache", None)
         if not watched or cache is None:
             return
         seen = getattr(self, "worker_cards_seen", None)
+        fingerprints = getattr(self, "worker_fingerprints", {})
+        link_files = (self.session_links.database, Path(str(self.session_links.database) + "-wal"))
+        link_stamp = []
+        for path in link_files:
+            try:
+                stat_info = path.stat()
+                link_stamp.append((stat_info.st_mtime_ns, stat_info.st_size))
+            except OSError:
+                link_stamp.append(None)
+        worker_parents = self._active_worker_parents()
+        stamp = (*link_stamp, self.bus.generation)
         start = getattr(self, "worker_cursor", 0) % len(watched)
         ordered = watched[start:] + watched[:start]
+        requested = getattr(self, "worker_requested", set())
+        ordered.sort(key=lambda sid: sid not in requested)
         parents = ordered[:WORKER_PARENT_LIMIT]
         deadline = None if budget is None else time.monotonic() + budget
         for index, sid in enumerate(parents):
@@ -14111,16 +14322,27 @@ class Bridge:
                 self.worker_cursor = (start + index) % len(watched)
                 return
             state = {}
+            idle = sid not in worker_parents
+            previous_stamp, checked_at = fingerprints.get(sid, (None, 0))
+            if (idle and cache.get(sid) == [] and previous_stamp == stamp and sid not in requested
+                    and time.monotonic() - checked_at < 30):
+                continue
             try:
                 cards = self.worker_cards(sid, deadline=deadline, state=state)
             except Exception as error:
                 log_internal_error(self.log, "sessions.worker_card_error", error)
                 continue
             if state.get("partial"):
-                # Keep the previous complete cache and resume at this parent next pass.
-                self.worker_cursor = (start + index) % len(watched)
+                # Keep the previous complete cache and give the next parent a turn.
+                requested.discard(sid)
+                self.worker_cursor = (start + index + 1) % len(watched)
                 return
-            cache[sid] = cards
+            with getattr(self, "worker_lock", nullcontext()):
+                if sid not in self.worker_watch:
+                    continue
+                cache[sid] = cards
+                fingerprints[sid] = (stamp, time.monotonic())
+                requested.discard(sid)
             for card in cards:
                 if seen is None:
                     break
@@ -14133,10 +14355,6 @@ class Bridge:
                 # Events are routed per backend client: use the opener's backend.
                 self.bus.emit("worker.updated", sid, card, self._session_backend(sid))
         self.worker_cursor = 0 if len(parents) >= len(watched) else (start + len(parents)) % len(watched)
-        if self.worker_cursor:
-            # The cycle is not complete yet: continue at once. Once it is complete,
-            # the 5 s tick decides, so 21+ parents cannot spin the background thread.
-            self.request_worker_publish()
 
     def list_window(self, rows, limit=50):
         """The same account window serves main/archive/search, with live extras."""
@@ -14512,13 +14730,38 @@ class Bridge:
         with self.lock:
             return self._session(sid, check_recovery)
 
-    def _session(self, sid, check_recovery=True):
+    def session_detail(self, sid, refresh=False):
+        sid = self.session_id(sid)
+        if refresh or self.scan_at is None:
+            self.refresh_snapshot(refresh=refresh)
+            if refresh:
+                self.inspect_session(sid, force=True)
+        moment = time.monotonic()
+        with self.lock:
+            self.check_open()
+            if not sid.startswith("ses_") and moment - self.detail_seen.get(sid, -100) >= 30:
+                self.view_session(sid, strict=False)
+                if len(self.detail_seen) >= 512:
+                    self.detail_seen.pop(next(iter(self.detail_seen)))
+                self.detail_seen[sid] = moment
+            cached = self.detail_cache.get(sid)
+            generation = self.bus.generation
+            if not refresh and cached and cached[0] == generation and moment - cached[1] < 2:
+                return cached[2]
+            value = self._session(sid, detail=True)
+            if len(self.detail_cache) >= 256:
+                self.detail_cache.pop(next(iter(self.detail_cache)))
+            self.detail_cache[sid] = (generation, time.monotonic(), value)
+            return value
+
+    def _session(self, sid, check_recovery=True, detail=False):
         self.check_open()
         if sid in self.background_suppressed:
             raise ApiError(404, "session_not_found", "Không tìm thấy session.")
         if sid.startswith("cdx:"):
             with self.codex.checked():
-                value = self.apply_lane_title(self.describe_session_tree(self.codex.session(sid)))
+                processes = self.processes if detail else None
+                value = self.apply_lane_title(self.describe_session_tree(self.codex.session(sid, processes=processes)))
                 value["backgroundWork"] = self.background_work_value(sid)
                 return value
         if sid.split(":")[-1] in self.helper_ids:
@@ -15424,10 +15667,18 @@ class Bridge:
         sid = self.session_id(sid)
         backend = self._session_backend(sid)
         # Cards are an overlay computed by the background publisher: never on this thread.
+        with self.worker_lock:
+            previous_touch = self.worker_watch.get(sid)
         self._watch_worker_parent(self.relation_key(backend, sid))
         cache = getattr(self, "worker_cards_cache", {})
+        opened_with_workers = (before is None and self.background_work.get(sid) and
+                               (previous_touch is None or time.monotonic() - previous_touch >= 5))
+        if sid not in cache or opened_with_workers:
+            with self.worker_lock:
+                if sid in self.worker_watch and sid not in self.worker_requested:
+                    self.worker_requested.add(sid)
+                    self.request_worker_publish()
         if sid not in cache:
-            self.request_worker_publish()
             return rows
         cards = cache[sid]
         if not cards:
@@ -16104,11 +16355,105 @@ class Bridge:
                 self._resolve(pending, "reject", "Hết thời gian chờ duyệt quyền (30 phút).")
             return pending["decision"]
 
+    def _recover_watchdog_children(self):
+        try:
+            record = json.loads(self.watchdog_path.read_text())
+            owner = record["bridgePid"]
+            if type(owner) is not int or owner <= 1 or not isinstance(record["children"], dict):
+                return
+            try:
+                os.kill(owner, 0)
+                return  # Never take children away from a living daemon.
+            except ProcessLookupError:
+                pass
+            rows = process_snapshot()
+            if not getattr(rows, "available", True):
+                return
+            for key, started in record["children"].items():
+                pid = int(key)
+                row = rows.get(pid, {})
+                if (pid > 1 and row.get("ppid") == 1 and row.get("backend") in ("claude", "antigravity")
+                        and isinstance(started, (int, float)) and row.get("started") == started
+                        and process_started(pid) == started):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        continue
+                    self.watchdog_stopped += 1
+                    self.log.info("bridge.cli_watchdog backend=%s status=orphan_stopped", row["backend"])
+            self.watchdog_path.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+
+    def _remember_watchdog_children(self):
+        with self.lock:
+            children = {runtime.process.pid for runtime in self.runtimes.values()
+                        if runtime.backend in ("claude", "antigravity") and runtime.process is not None
+                        and type(runtime.process.pid) is int and runtime.process.poll() is None}
+        previous = self.watchdog_children
+        if children == set(previous):
+            return
+        current = {pid: previous[pid] for pid in children if pid in previous}
+        for pid in children.difference(previous):
+            started = process_started(pid)
+            if started is not None:
+                current[pid] = started
+        if current != previous:
+            try:
+                private_file(self.watchdog_path, encode({"bridgePid": os.getpid(), "children": current}))
+                self.watchdog_children = current
+            except OSError:
+                pass
+
+    def _stop_stuck_turns(self):
+        with self.lock:
+            awaiting = {item["request"]["sessionId"] for item in self.pending.values()}
+            cutoff = time.monotonic() - self.cli_stuck_seconds
+            stuck = [runtime for sid, runtime in self.runtimes.items()
+                     if sid not in awaiting and runtime.status == "busy" and not runtime.stopping
+                     and runtime.last_used <= cutoff]
+            for runtime in stuck:
+                runtime.stopping = True
+        for runtime in stuck:
+            try:
+                if runtime.backend == "codex":
+                    with self.lock:
+                        if self.runtimes.get(runtime.sid) is not runtime or runtime.status != "busy":
+                            continue
+                        self.codex.call("turn/interrupt", {"threadId": runtime.native, "turnId": runtime.turn_id})
+                    if not runtime.turn_done.wait(8):
+                        raise ApiError(503, "interrupt_failed", "Chưa xác nhận được lượt Codex đã dừng.")
+                else:
+                    runtime.stop(interrupt=True)
+                    with self.lock:
+                        if self.runtimes.get(runtime.sid) is runtime and runtime.status == "busy":
+                            runtime.finish(interrupted=True)
+                self.watchdog_stopped += 1
+                self.bus.emit("session.error", runtime.sid, {
+                    "code": "cli_stuck", "message": "Bridge đã dừng lượt vì CLI quá lâu không phản hồi."}, runtime.backend)
+                self.log.info("bridge.cli_watchdog backend=%s status=stopped", runtime.backend)
+            except (ApiError, OSError, ValueError):
+                with self.lock:
+                    if self.runtimes.get(runtime.sid) is runtime:
+                        runtime.stopping = False
+                        runtime.last_used = time.monotonic()
+                self.log.info("bridge.cli_watchdog backend=%s status=failed", runtime.backend)
+
     def _reap(self):
         codex_archive_at = 0
         while not self.closed.wait(min(2, max(0.05, self.idle_seconds / 2))):
             try:
-                self.poll_completed_sessions()
+                self._remember_watchdog_children()
+                self._stop_stuck_turns()
+            except (ApiError, OSError, ValueError):
+                pass
+            current = time.monotonic()
+            active = any(runtime.status == "busy" for runtime in list(self.runtimes.values()))
+            poll_interval = 5 if active else 60
+            try:
+                if current - self.last_completion_poll >= poll_interval:
+                    self.last_completion_poll = current
+                    self.poll_completed_sessions()
             except (ApiError, OSError, ValueError):
                 pass
             try:
@@ -16200,6 +16545,7 @@ class Bridge:
             except OSError:
                 pass
         self.live_watcher.close()
+        self.scan_wake.set()
         self.worker_wake.set()
         self.reaper.join(timeout=3)
         self.scanner.join(timeout=3)
@@ -16283,6 +16629,7 @@ class ClaudeProcess:
         self.error_reader.start()
 
     def emit(self, kind, data):
+        self.last_used = time.monotonic()
         self.bridge.bus.emit(kind, self.sid, data, self.backend)
 
     def send(self, text, native_id, images=()):
@@ -16573,6 +16920,7 @@ class ClaudeProcess:
                         self.turn_done.set()
                     if not self.stopping and not self.bridge.closed.is_set() and isinstance(row, dict):
                         try:
+                            self.last_used = time.monotonic()
                             self.consume(row)
                         except (ValueError, KeyError, TypeError, AttributeError):
                             self.fail(self.backend + "_invalid_output", "CLI trả dữ liệu không hợp lệ.")
@@ -16716,6 +17064,7 @@ class AntigravityACPProcess(ClaudeProcess):
                 return
             if not isinstance(params, dict) or params.get("sessionId") != self.native:
                 return
+            self.last_used = time.monotonic()
             change = params.get("update", {})
             kind = change.get("sessionUpdate")
             if kind in ("agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"):
@@ -16996,7 +17345,26 @@ class BridgeHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, port, bridge):
         self.bridge = bridge
+        self.connections = threading.BoundedSemaphore(32)
+        self.streams = threading.BoundedSemaphore(12)
         super().__init__(("127.0.0.1", port), Handler)
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(30)
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
 
     def handle_error(self, request, client_address):
         self.bridge.log.info("http.connection_error")
@@ -17262,12 +17630,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":
                     result = bridge.terminal_queue.list(path[1])
                 elif len(path) == 2 and path[0] == "sessions":
-                    if not path[1].startswith("ses_"):
-                        bridge.view_session(path[1], strict=False)
-                    bridge.refresh_snapshot()
-                    bridge.inspect_session(path[1])
-                    with bridge.lock:
-                        result = bridge.session(path[1])
+                    result = bridge.session_detail(path[1], refresh=query.get("refresh") == ["1"])
                 elif path == ["permissions"]:
                     result = bridge.permissions()
                 elif path == ["models"] and query.get("backend") == ["codex"]:
@@ -17365,6 +17728,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def events(self):
         bridge = self.server.bridge
+        if not self.server.streams.acquire(blocking=False):
+            self.close_connection = True
+            self.respond(503, {"error": {"code": "streams_busy", "message": "Bridge đang phục vụ quá nhiều kết nối sự kiện."}})
+            return
         channel = bridge.bus.subscribe()
         try:
             self.send_response(200)
@@ -17375,11 +17742,16 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(5)
             self.wfile.write(b": hb\n\n")
             self.wfile.flush()
+            expires = time.monotonic() + 900
             while not bridge.closed.is_set():
+                remaining = expires - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    event = channel.get(timeout=bridge.heartbeat_seconds)
+                    event = channel.get(timeout=min(bridge.heartbeat_seconds, remaining))
                     if event is None:
                         break
+                    expires = time.monotonic() + 900
                     payload = ("data: " + encode(event) + "\n\n").encode()
                 except queue.Empty:
                     payload = b": hb\n\n"
@@ -17389,6 +17761,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             bridge.bus.unsubscribe(channel)
+            self.server.streams.release()
             self.close_connection = True
 
 

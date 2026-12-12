@@ -10,6 +10,7 @@ class BridgeHealthMonitor {
     this.interval = const Duration(seconds: 15),
     this.threshold = 3,
     this.timerFactory,
+    this.shouldProbe,
   });
 
   final Future<bool> Function() probe;
@@ -17,17 +18,21 @@ class BridgeHealthMonitor {
   final Duration interval;
   final int threshold;
   final Timer Function(Duration, void Function())? timerFactory;
+  final bool Function()? shouldProbe;
 
   Timer? _timer;
   int _failures = 0;
   bool _reported = false;
+  bool _checking = false;
 
   void start() {
     if (_timer != null) return;
     final create =
         timerFactory ??
         (duration, callback) => Timer.periodic(duration, (_) => callback());
-    _timer = create(interval, () => unawaited(check()));
+    _timer = create(interval, () {
+      if (shouldProbe?.call() != false) unawaited(check());
+    });
   }
 
   void stop() {
@@ -36,11 +41,15 @@ class BridgeHealthMonitor {
   }
 
   Future<bool> check() async {
+    if (_checking) return false;
+    _checking = true;
     bool healthy;
     try {
       healthy = await probe();
     } catch (_) {
       healthy = false;
+    } finally {
+      _checking = false;
     }
     if (healthy) {
       _failures = 0;

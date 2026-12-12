@@ -686,7 +686,7 @@ void main() {
 
   for (final headless in [false, true]) {
     testWidgets(
-      'live chat headless=$headless polls only its history every 4s and stops after exit/navigation',
+      'live chat headless=$headless polls history every 45 seconds and stops after navigation',
       (tester) async {
         final bridge = _MetadataBridge()
           ..live = !headless
@@ -735,7 +735,7 @@ void main() {
             ],
           }),
         );
-        await tester.pump(const Duration(seconds: 4));
+        await tester.pump(const Duration(seconds: 45));
         await tester.pump();
         expect(bridge.reads, reads + 1);
         expect(
@@ -747,7 +747,7 @@ void main() {
         bridge.kind = null;
         bridge.status = 'idle';
         bridge.state = 'finished';
-        await tester.pump(const Duration(seconds: 4));
+        await tester.pump(const Duration(seconds: 45));
         await tester.pump();
         expect(
           find.byKey(const ValueKey('terminal-live-banner')),
@@ -882,7 +882,7 @@ void main() {
     );
 
     testWidgets(
-      'queue polls every 3 seconds while live and stops after leaving the screen',
+      'idle queue polls every 30 seconds and stops after leaving the screen',
       (tester) async {
         final bridge = _MetadataBridge()
           ..queueCapability = true
@@ -922,13 +922,13 @@ void main() {
         final before = bridge.queueReads;
         expect(find.byKey(const ValueKey('queue-send')), findsNothing);
 
-        await tester.pump(const Duration(seconds: 3));
+        await tester.pump(const Duration(seconds: 30));
         await tester.pump(const Duration(milliseconds: 100));
         expect(bridge.queueReads, greaterThan(before));
         expect(find.byKey(const ValueKey('queue-send')), findsNothing);
 
         bridge.injectable = true;
-        await tester.pump(const Duration(seconds: 3));
+        await tester.pump(const Duration(seconds: 30));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('queue-send')), findsOneWidget);
 

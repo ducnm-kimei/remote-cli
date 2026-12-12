@@ -53,7 +53,12 @@ class _SessionPollingState extends State<SessionPolling>
   @override
   void didUpdateWidget(SessionPolling oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.interval != widget.interval) {
+      _timer?.cancel();
+      _timer = null;
+    }
     _sync();
+    if (oldWidget.interval != widget.interval) _schedule();
   }
 
   @override
