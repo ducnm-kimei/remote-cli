@@ -33,7 +33,7 @@ for line in sys.stdin:
 
 
 class _Stub(SimpleNamespace):
-    def failed(self):
+    def failed(self, rpc):
         pass
 
     def request(self, row):
@@ -87,7 +87,7 @@ class CodexAppServerLaunchTest(unittest.TestCase):
         try:
             self.assertFalse(any("approval_policy" in part for part in seen["argv"]), seen["argv"])
             self.assertIn('approvals_reviewer="user"', seen["argv"])
-            self.assertIn('sandbox_mode="read-only"', seen["argv"])
+            self.assertFalse(any("sandbox_mode" in part for part in seen["argv"]))
         finally:
             rpc.close()
 

@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_logo.dart';
 import '../../core/agents/cli_auth_controller.dart';
-import '../../core/agents/codex_backend.dart';
 import '../../core/connection/connection_manager.dart';
 import 'server_repository.dart';
 
@@ -142,11 +141,6 @@ class _CliSelectionState extends ConsumerState<CliSelection> {
 
 String cliStatusLabel(AgentBackendId id, AgentBackendState? state) {
   if (state == null) return 'Đang phát hiện…';
-  if (id == AgentBackendId.codex) {
-    return state.error == null
-        ? '${state.label}\n$codexSetupOnly'
-        : state.label;
-  }
   if (state.availability == AgentAvailability.installed &&
       id != AgentBackendId.opencode) {
     return 'Đã cài${state.version == null ? '' : '\nPhiên bản ${state.version}'}';

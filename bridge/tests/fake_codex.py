@@ -46,9 +46,15 @@ def reply(rid, **result):
     send({"id": rid, "result": result})
 
 
-def safe(thread):
+def safe(thread, params):
+    sandbox = {"type": "readOnly", "networkAccess": False}
+    if params.get("sandbox") == "workspace-write" or mode == "read-only-promoted":
+        config = params["config"]["sandbox_workspace_write"]
+        sandbox = {"type": "workspaceWrite", "networkAccess": config["network_access"],
+                   "writableRoots": config["writable_roots"], "excludeSlashTmp": config["exclude_slash_tmp"],
+                   "excludeTmpdirEnvVar": config["exclude_tmpdir_env_var"]}
     return {"thread": thread, "approvalPolicy": "untrusted", "approvalsReviewer": "user",
-            "sandbox": {"type": "readOnly", "networkAccess": False}}
+            "sandbox": sandbox}
 
 
 for line in sys.stdin:
@@ -65,6 +71,14 @@ for line in sys.stdin:
         initialized = True
     elif method and not initialized:
         send({"id": rid, "error": {"code": -32600, "message": "Initialize first"}})
+    elif method == "config/read":
+        assert Path(params["cwd"]).is_absolute() and params["includeLayers"] is False
+        reply(rid, config={"sandbox_mode": "read-only" if mode in ("read-only", "read-only-promoted") else None},
+              origins={}, layers=None)
+    elif method == "configRequirements/read":
+        assert params is None
+        allowed = {"managed-read-only": ["read-only"], "managed-no-workspace": ["danger-full-access"]}.get(mode)
+        reply(rid, requirements={"allowedSandboxModes": allowed} if allowed else None)
     elif method == "thread/start":
         native = str(uuid.uuid4())
         at = int(time.time())
@@ -73,7 +87,7 @@ for line in sys.stdin:
                   "source": "appServer", "model": params.get("model", "fixture-model"), "archived": False}
         threads[native] = thread
         save()
-        value = safe(thread)
+        value = safe(thread, params)
         if mode == "unsafe":
             value["sandbox"] = {"type": "dangerFullAccess"}
         if mode == "reviewer":
@@ -94,7 +108,7 @@ for line in sys.stdin:
         reply(rid, data=values[offset:offset + 2], nextCursor=str(offset + 2) if len(values) > offset + 2 else None)
     elif method in ("thread/read", "thread/resume"):
         thread = threads[params["threadId"]]
-        reply(rid, **safe(dict(thread, turns=[])))
+        reply(rid, **safe(dict(thread, turns=[]), params))
     elif method == "thread/unsubscribe":
         reply(rid, status="unsubscribed")
     elif method == "model/list":
@@ -166,8 +180,10 @@ for line in sys.stdin:
         if text == "malformed":
             send(["invalid frame"])
             continue
-        if text in ("approval", "unsafe-approval", "stdin-approval", "file-approval", "permissions", "unknown-request"):
+        if text in ("approval", "unsafe-approval", "stdin-approval", "file-approval", "outside-file",
+                    "permissions", "unknown-request"):
             request_method = {"file-approval": "item/fileChange/requestApproval",
+                              "outside-file": "item/fileChange/requestApproval",
                               "permissions": "item/permissions/requestApproval", "unknown-request": "item/future/requestApproval"}.get(
                                   text, "item/commandExecution/requestApproval")
             details = {"kind": "writeStdin" if text == "stdin-approval" else "command", "environmentId": None,
@@ -177,14 +193,24 @@ for line in sys.stdin:
                 details["proposedExecpolicyAmendment"] = ["git", "status"]
             if text == "permissions":
                 details["permissions"] = {"network": {"enabled": True}, "fileSystem": None}
-            if text == "file-approval":
+            if text in ("file-approval", "outside-file"):
+                target = Path(thread["cwd"]) if text == "file-approval" else Path(thread["cwd"]).parent
                 item = {"type": "fileChange", "id": "approval-item", "status": "inProgress",
-                        "changes": [{"path": str(root / "fixture.dart"), "kind": {"type": "update"}, "diff": "fixture change"}]}
+                        "changes": [{"path": str(target / "fixture.dart"), "kind": {"type": "update"},
+                                     "diff": "fixture change"}]}
                 turn["items"].append(item)
                 notify("item/started", threadId=native, turnId=turn_id, item=item)
             send({"id": "server-approval", "method": request_method,
                   "params": {"threadId": native, "turnId": turn_id, "itemId": "approval-item", **details}})
             continue
+        if text == "write-workspace":
+            assert params["cwd"] == str(Path(thread["cwd"]).resolve())
+            if params["sandboxPolicy"]["type"] == "readOnly":
+                turn.update(status="failed", error={"message": "private fixture detail", "codexErrorInfo": "sandboxError"})
+                save()
+                notify("turn/completed", threadId=native, turn=turn)
+                continue
+            (Path(params["cwd"]) / "codex-workspace-fixture").write_text("written by fixture")
         tool = {"type": "commandExecution", "id": "tool-" + turn_id, "command": "fixture-read", "cwd": thread["cwd"],
                 "commandActions": [], "status": "inProgress", "aggregatedOutput": ""}
         turn["items"].append(tool)

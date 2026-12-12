@@ -647,6 +647,10 @@ class BridgeSessionClient extends OpencodeClient
           'Giao thức Codex chưa được hỗ trợ',
         );
       }
+      if (backend == AgentBackendId.codex &&
+          error.code == 'codex_workspace_policy') {
+        throw BridgePromptException(error.status ?? 403, error.message);
+      }
       if (const {
         'terminal_busy',
         'session_stopping',

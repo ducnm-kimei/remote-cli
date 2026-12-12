@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -2777,6 +2777,12 @@ def redact_diagnostic(text):
 
 def codex_protocol_error():
     return ApiError(502, "codex_protocol_unsupported", "Giao thức Codex chưa được hỗ trợ")
+
+
+def codex_workspace_contains(directory, path):
+    workspace = os.path.realpath(directory)
+    resolved = os.path.realpath(os.path.join(workspace, path))
+    return os.path.commonpath([workspace, resolved]) == workspace
 
 
 def codex_schema(binary, environment, state):
@@ -5882,7 +5888,7 @@ class CodexRPC:
         self.closed = threading.Event()
         # Codex 0.161 rejects the global approval_policy key and exits before answering initialize.
         # The policy is sent per request (approvalPolicy="untrusted" on thread/start and turn/start).
-        argv = [binary, "-c", 'approvals_reviewer="user"', "-c", 'sandbox_mode="read-only"']
+        argv = [binary, "-c", 'approvals_reviewer="user"']
         if sqlite_home:
             argv += ["-c", "sqlite_home=" + json.dumps(str(sqlite_home), ensure_ascii=False)]
         self.process = subprocess.Popen(argv + ["app-server", "--listen", "stdio://"],
@@ -6007,7 +6013,7 @@ class CodexRPC:
             update = self.updates.get()
             if update is None:
                 if not self.probing and not self.adapter.bridge.closed.is_set():
-                    self.adapter.failed()
+                    self.adapter.failed(self)
                 return
             if self.probing:
                 if update[0] == "request":
@@ -6049,7 +6055,7 @@ class CodexAdapter:
         self.recovery_lock = threading.Lock()
         self.recovery_status = None
         self.recovery_key = None
-        self.loaded, self.leases, self.response_versions = set(), {}, {}
+        self.loaded, self.leases, self.response_versions = {}, {}, {}
         self.model_options, self.models_at = [], 0
         self.codex_home = None
         self.protocol = CODEX_PROTOCOL
@@ -6070,6 +6076,10 @@ class CodexAdapter:
             if self.rpc is not None and not self.rpc.closed.is_set():
                 return self.rpc
             self.rpc = None
+            self.loaded.clear()
+            for lease in self.leases.values():
+                lease.close()
+            self.leases.clear()
             self.model_options, self.models_at = [], 0
             profile = codex_profile(self.probe_binary or self.bridge.codex_binary, check_auth=False)
             if not profile.get("installed"):
@@ -6479,32 +6489,71 @@ class CodexAdapter:
             lease.close()
             raise ApiError(409, "terminal_busy", "Phiên Codex đang được bridge khác điều khiển — chỉ xem.") from None
         try:
-            reply = self.call("thread/resume", {"threadId": value["nativeId"], "excludeTurns": True,
-                "approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandbox": "read-only"})
-            self.verify_safe(reply, value["nativeId"])
-            self.require_write(self.normalize(reply["thread"]))
-            self.loaded.add(sid)
+            params = self.workspace_params(value["directory"])
+            reply = self.call("thread/resume", dict(params, threadId=value["nativeId"], excludeTurns=True))
+            current, policy = self.verify_safe(reply, params, value["nativeId"])
+            self.require_write(current)
+            self.loaded[sid] = (os.path.realpath(params["cwd"]), policy)
             self.leases[sid] = lease
         except BaseException:
             lease.close()
             raise
 
-    def verify_safe(self, reply, native=None):
+    def workspace_params(self, directory):
+        reply = self.call("config/read", {"cwd": directory, "includeLayers": False})
+        config = reply.get("config")
+        requirement_reply = self.call("configRequirements/read", None)
+        requirements = requirement_reply.get("requirements")
+        if (not isinstance(config, dict) or "requirements" not in requirement_reply or
+                requirements is not None and not isinstance(requirements, dict)):
+            raise codex_protocol_error()
+        allowed = requirements.get("allowedSandboxModes") if requirements is not None else None
+        if allowed is not None and (not isinstance(allowed, list) or
+                any(not isinstance(mode, str) for mode in allowed)):
+            raise codex_protocol_error()
+        sandbox = config.get("sandbox_mode")
+        if sandbox not in (None, "read-only", "workspace-write", "danger-full-access"):
+            raise codex_protocol_error()
+        profile = config.get("default_permissions")
+        managed_profile = (requirements or {}).get("defaultPermissions")
+        mode = ("read-only" if sandbox == "read-only" or
+                any(name not in (None, ":workspace") for name in (profile, managed_profile)) else "workspace-write")
+        if allowed is not None and mode not in allowed:
+            if "read-only" not in allowed:
+                raise ApiError(403, "codex_workspace_policy",
+                    "Chính sách Codex trên server không cho phép mở phiên với quyền giới hạn trong thư mục làm việc.")
+            mode = "read-only"
+        return {"cwd": directory, "approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandbox": mode,
+                "config": {"sandbox_workspace_write": {"writable_roots": [], "network_access": False,
+                                                      "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True}}}
+
+    def verify_safe(self, reply, params, native=None):
+        directory = params["cwd"]
         value = self.normalize(reply.get("thread"))
         policy = reply.get("sandbox", {})
-        if (reply.get("approvalPolicy") != "untrusted" or reply.get("approvalsReviewer") != "user" or policy.get("type") != "readOnly" or
-                policy.get("networkAccess") is not False or native and value["nativeId"] != native):
-            self.unsupported = True
+        if (reply.get("approvalPolicy") != "untrusted" or reply.get("approvalsReviewer") != "user" or
+                not isinstance(policy, dict) or policy.get("networkAccess") is not False or
+                os.path.realpath(value["directory"]) != os.path.realpath(directory) or
+                native and value["nativeId"] != native):
             raise codex_protocol_error()
-        return value
+        if policy.get("type") == "readOnly":
+            return value, {"type": "readOnly", "networkAccess": False}
+        roots = policy.get("writableRoots")
+        if (params["sandbox"] != "workspace-write" or policy.get("type") != "workspaceWrite" or
+                policy.get("excludeTmpdirEnvVar") is not True or
+                policy.get("excludeSlashTmp") is not True or not isinstance(roots, list) or
+                any(not isinstance(root, str) or not os.path.isabs(root) or
+                    not codex_workspace_contains(directory, root) for root in roots)):
+            raise codex_protocol_error()
+        return value, {"type": "workspaceWrite", "writableRoots": [os.path.realpath(root) for root in roots],
+                       "networkAccess": False,
+                       "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
 
     def create(self, body, create_key):
-        reply = self.call("thread/start", {"cwd": body["directory"], "approvalPolicy": "untrusted",
-            "approvalsReviewer": "user", "sandbox": "read-only", "ephemeral": False,
-            **({"model": body["model"]} if body.get("model") else {})})
-        value = self.verify_safe(reply)
-        if value["directory"] != body["directory"]:
-            raise codex_protocol_error()
+        params = self.workspace_params(body["directory"])
+        reply = self.call("thread/start", dict(params,
+            ephemeral=False, **({"model": body["model"]} if body.get("model") else {})))
+        value, _ = self.verify_safe(reply, params)
         if body.get("title"):
             self.call("thread/name/set", {"threadId": value["nativeId"], "name": body["title"]})
         value.update(origin="app", title=body.get("title", "Codex"))
@@ -6521,7 +6570,7 @@ class CodexAdapter:
         if result.get("status") not in ("notLoaded", "notSubscribed", "unsubscribed"):
             self.unsupported = True
             raise codex_protocol_error()
-        self.loaded.discard(sid)
+        self.loaded.pop(sid, None)
         lease = self.leases.pop(sid, None)
         if lease:
             lease.close()
@@ -6642,9 +6691,12 @@ class CodexAdapter:
             manual = True
             if method == supported[0]:
                 tool = "bash"
+                cwd = params.get("cwd")
                 manual = (not isinstance(params.get("command"), str) or not params["command"].strip() or
                     params.get("kind", "command") != "command" or params.get("environmentId") is not None or
-                    params.get("networkApprovalContext") is not None)
+                    params.get("networkApprovalContext") is not None or
+                    not isinstance(cwd, str) or not os.path.isabs(cwd) or
+                    not codex_workspace_contains(runtime.directory, cwd))
             elif method == supported[1]:
                 tool = "edit"
                 owner = runtime.items.get(params["itemId"])
@@ -6655,7 +6707,8 @@ class CodexAdapter:
                         isinstance(change.get("diff"), str) for change in changes):
                     tool_input["paths"] = [change["path"] for change in changes]
                     tool_input["path"] = ", ".join(tool_input["paths"])
-                    manual = bool(params.get("grantRoot"))
+                    manual = bool(params.get("grantRoot")) or any(
+                        not codex_workspace_contains(runtime.directory, path) for path in tool_input["paths"])
             else:
                 tool = "Quyền bổ sung Codex"
                 profile = params.get("permissions")
@@ -6732,7 +6785,7 @@ class CodexAdapter:
             raise codex_protocol_error()
         if archived:
             self.bridge.runtimes.pop(sid, None)
-            self.loaded.discard(sid)
+            self.loaded.pop(sid, None)
             lease = self.leases.pop(sid, None)
             if lease:
                 lease.close()
@@ -6751,7 +6804,7 @@ class CodexAdapter:
             runtime.turn_done.wait(8)
         self.call("thread/archive", {"threadId": value["nativeId"]})
         self.bridge.runtimes.pop(sid, None)
-        self.loaded.discard(sid)
+        self.loaded.pop(sid, None)
         lease = self.leases.pop(sid, None)
         if lease:
             lease.close()
@@ -6814,9 +6867,16 @@ class CodexAdapter:
             if runtime and runtime.status == "busy":
                 runtime.consume(method, params)
 
-    def failed(self):
+    def failed(self, rpc):
         with self.bridge.lock:
-            self.unsupported = True
+            with self.setup_lock:
+                if self.rpc is not rpc:
+                    return
+                self.unsupported = True
+                self.loaded.clear()
+                for lease in self.leases.values():
+                    lease.close()
+                self.leases.clear()
             if self.bridge.closed.is_set():
                 return
             for runtime in self.bridge.runtimes.values():
@@ -6855,6 +6915,7 @@ class CodexTurn:
     def __init__(self, adapter, value):
         self.adapter, self.bridge, self.sid = adapter, adapter.bridge, value["id"]
         self.native, self.directory = value["nativeId"], value.get("directory")
+        self.workspace, self.sandbox = adapter.loaded.get(self.sid, (None, None))
         self.status, self.state, self.stopping = "idle", "idle", False
         self.last_used = time.monotonic()
         self.turn_done = threading.Event()
@@ -6867,13 +6928,15 @@ class CodexTurn:
         self.bridge.bus.emit(method, self.sid, data, "codex")
 
     def send(self, pid, text, model=None, images=()):
+        if self.sandbox is None or os.path.realpath(self.directory) != self.workspace:
+            raise codex_protocol_error()
         self.status, self.state, self.stopping = "busy", "running", False
         self.turn_done.clear()
         self.items, self.started = {}, now()
         self.emit("session.status", {"status": "busy", "state": "running"})
-        result = self.adapter.call("turn/start", {"threadId": self.native, "clientUserMessageId": pid,
+        result = self.adapter.call("turn/start", {"threadId": self.native, "clientUserMessageId": pid, "cwd": self.workspace,
             "input": [{"type": "text", "text": text, "text_elements": []}] if text else [], "approvalPolicy": "untrusted",
-            "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
+            "approvalsReviewer": "user", "sandboxPolicy": self.sandbox,
             **({"model": model} if model else {})}, images=images)
         turn = result.get("turn", {})
         if not isinstance(turn.get("id"), str) or turn.get("status") != "inProgress":
@@ -6934,6 +6997,12 @@ class CodexTurn:
             if turn["status"] not in ("completed", "interrupted", "failed"):
                 raise codex_protocol_error()
             self.finish(turn["status"], turn)
+            error = turn.get("error")
+            if turn["status"] == "failed" and isinstance(error, dict) and error.get("codexErrorInfo") == "sandboxError":
+                message = ("Chính sách Codex trên server đang giới hạn quyền ghi trong thư mục làm việc."
+                           if self.sandbox and self.sandbox["type"] == "readOnly" else
+                           "Codex bị giới hạn quyền khi thực hiện thao tác. Hãy kiểm tra quyền của thư mục làm việc.")
+                self.emit("session.error", {"code": "codex_workspace_policy", "message": message})
 
     def finish(self, status, turn=None):
         self.bridge.reject_permissions(self.sid, "Lượt Codex đã kết thúc.", cancelled=True)
@@ -15736,7 +15805,8 @@ class Bridge:
 
     def automation_allows(self, sid, backend, tool, tool_input):
         values = tool_input if isinstance(tool_input, dict) else {}
-        if permission_is_question(tool, values) or permission_is_denied(values):
+        if (permission_is_question(tool, values) or permission_is_denied(values) or
+                backend == "codex" and values.get("requiresManualApproval") is True):
             return False
         key = self.automation_key(backend, sid)
         access, merge, _access_source, _merge_source = self._automation_values(key)

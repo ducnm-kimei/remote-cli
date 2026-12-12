@@ -159,6 +159,11 @@ class _CodexRecoveryStatus extends ConsumerWidget {
                     await connection?.client.retryCodexRecovery(schema!);
                     if (context.mounted) ref.invalidate(provider);
                   }
+                } on RcBridgeException catch (error) {
+                  if (!context.mounted) return;
+                  ref.invalidate(provider);
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(error.message)));
                 } on Exception {
                   if (!context.mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(

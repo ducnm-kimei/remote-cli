@@ -159,6 +159,79 @@ void main() {
     },
   );
 
+  test(
+    'an overwritten legacy launcher can migrate only with its exact rollback',
+    () async {
+      final home = await Directory('test/core/bridge').createTemp('migration-');
+      addTearDown(() => home.delete(recursive: true));
+      final bridgeDir = Directory(
+        '${home.path}/.local/share/remote-cli/bridge',
+      );
+      await bridgeDir.create(recursive: true);
+      final legacy = File('${bridgeDir.path}/rc_bridge.py');
+      final managed = File('${bridgeDir.path}/rc_bridge_managed.py');
+      final rollback = File('${bridgeDir.path}/rc_bridge_rollback.py');
+      final stopped = File('${home.path}/stopped');
+      const runningSource = 'VERSION = "1.3.0"\n';
+      const uploadedSource = 'VERSION = "1.5.0"\n';
+      const runningSha =
+          '6164c269e42ff8bcfcc207f8edc5c0bf2400d3464ffa2d356eff2278f8340b46';
+      const uploadedSha =
+          'c82959531fc3f88a7dbd07c705038bdd0669e5063d4eb8de256a1b955ca86f4e';
+      await legacy.writeAsString(uploadedSource);
+      final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => http.close(force: true));
+      http.listen((request) async {
+        final runningManaged = await managed.exists();
+        request.response.write(
+          jsonEncode({
+            'version': runningManaged ? '1.5.0' : '1.3.0',
+            'scriptSha256': runningManaged ? uploadedSha : runningSha,
+            'managedBridge': runningManaged,
+          }),
+        );
+        await request.response.close();
+      });
+      final guard = RcBridgeBootstrap.guardedUpgradeScript.replaceAll(
+        '127.0.0.1:4097',
+        '127.0.0.1:${http.port}',
+      );
+      Future<String> migrate() async {
+        final process = await Process.start(
+          'python3',
+          ['-c', guard, 'touch stopped', 'true', 'true'],
+          workingDirectory: home.absolute.path,
+          environment: {'HOME': home.absolute.path},
+        );
+        final output = process.stdout.transform(utf8.decoder).join();
+        final error = process.stderr.transform(utf8.decoder).join();
+        process.stdin.write(
+          jsonEncode({
+            'password': 'fixture',
+            'source': uploadedSource,
+            'migrateLegacy': true,
+          }),
+        );
+        await process.stdin.close();
+        expect(await process.exitCode, 0, reason: await error);
+        return (await output).trim();
+      }
+
+      expect(await migrate(), 'rollback_missing');
+      await rollback.writeAsString(uploadedSource);
+      expect(await migrate(), 'rollback_missing');
+      expect(await stopped.exists(), isFalse);
+      expect(await managed.exists(), isFalse);
+      expect(await legacy.readAsString(), uploadedSource);
+      await rollback.writeAsString(runningSource);
+      expect(await migrate(), 'updated');
+      expect(await stopped.exists(), isTrue);
+      expect(await managed.readAsString(), uploadedSource);
+      expect(await legacy.readAsString(), runningSource);
+      expect(await rollback.readAsString(), runningSource);
+    },
+  );
+
   test('discovery requests recovery only for an unknown schema', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
@@ -662,10 +735,10 @@ void main() {
   test('checksum uploader only writes on difference and atomically replaces private file', () async {
     final temp = await Directory('test/core/bridge').createTemp('upload-');
     try {
-      Future<String> upload(String source) async {
+      Future<String> upload(String source, [String? purpose]) async {
         final process = await Process.start(
           'python3',
-          ['-c', RcBridgeBootstrap.uploadScript],
+          ['-c', RcBridgeBootstrap.uploadScript, ?purpose],
           environment: {'HOME': temp.absolute.path},
         );
         process.stdin.add(utf8.encode(source));
@@ -689,6 +762,16 @@ void main() {
       expect(await upload('second'), matches(r'^changed [0-9a-f]{64}$'));
       expect(await target.readAsString(), 'second');
       expect((await target.stat()).mode & 0x1ff, 0x180);
+      expect(await upload('managed bridge', 'managed'), startsWith('changed '));
+      final managed = File('${target.parent.path}/rc_bridge_managed.py');
+      final rollback = File('${target.parent.path}/rc_bridge_rollback.py');
+      await rollback.writeAsString('verified old bridge');
+      expect(await upload('login helper', 'auth'), startsWith('changed '));
+      final auth = File('${target.parent.path}/rc_bridge_auth.py');
+      expect(await auth.readAsString(), 'login helper');
+      expect(await target.readAsString(), 'second');
+      expect(await managed.readAsString(), 'managed bridge');
+      expect(await rollback.readAsString(), 'verified old bridge');
     } finally {
       await temp.delete(recursive: true);
     }
