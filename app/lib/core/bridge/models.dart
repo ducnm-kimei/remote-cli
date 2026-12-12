@@ -76,6 +76,10 @@ class BridgeBackendInfo {
       authReason = json['authReason'] as String?,
       binary = json['binary'] as String?,
       controlReason = json['controlReason'] as String?,
+      compatibilityReason = json['compatibilityReason'] as String?,
+      schemaSha256 = json['schemaSha256'] as String?,
+      recoveryStatus = json['recoveryStatus'] as String?,
+      systemVersion = json['systemVersion'] as String?,
       accounts = json['accounts'] == null
           ? const []
           : bridgeList(json['accounts'], BridgeAccount.fromJson),
@@ -91,6 +95,10 @@ class BridgeBackendInfo {
   final String? authReason;
   final String? binary;
   final String? controlReason;
+  final String? compatibilityReason;
+  final String? schemaSha256;
+  final String? recoveryStatus;
+  final String? systemVersion;
   final List<BridgeAccount> accounts;
   // Absence preserves the app's legacy Claude defaults; an empty map disables all.
   final BridgeCapabilities? capabilities;

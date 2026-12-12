@@ -44,6 +44,115 @@ void main() {
       '{"version":"1.3.0","pid":42,"scriptSha256":"$sha",'
       '"backends":[{"id":"claude","installed":true}]}\n200';
 
+  test('newer bridge upgrade defers and keeps the running bridge', () async {
+    const script = 'VERSION = "1.4.0"\n';
+    var old = true;
+    final executor = FakeExecutor((command) {
+      if (command == RcBridgeBootstrap.pythonCommand) {
+        return execOutput('Python 3.9.0');
+      }
+      if (command == RcBridgeBootstrap.healthCommand) {
+        return execOutput(
+          old ? healthy : healthy.replaceFirst('1.3.0', '1.4.0'),
+        );
+      }
+      if (command == RcBridgeBootstrap.guardedUpgradeCommand) {
+        if (old) {
+          old = false;
+          return execOutput('busy');
+        }
+      }
+      fail('Unexpected SSH command');
+    });
+    final bootstrap = RcBridgeBootstrap(
+      executor,
+      secureStore: MemorySecrets(),
+      serverId: 'fixture',
+      loadScript: () async => script,
+    );
+    expect((await bootstrap.ensureServer()).version, '1.3.0');
+    expect((await bootstrap.ensureServer()).version, '1.4.0');
+    expect(executor.commands, isNot(contains(RcBridgeBootstrap.uploadCommand)));
+  });
+
+  test(
+    'rolled back bridge remains usable without the legacy upload path',
+    () async {
+      final executor = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.9.0');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(healthy);
+        }
+        if (command == RcBridgeBootstrap.guardedUpgradeCommand) {
+          return execOutput('rolled_back');
+        }
+        fail('Unexpected SSH command');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        executor,
+        secureStore: MemorySecrets(),
+        serverId: 'fixture',
+        loadScript: () async => 'VERSION = "1.4.0"\n',
+      );
+      expect((await bootstrap.ensureServer()).version, '1.3.0');
+      expect(
+        executor.commands,
+        isNot(contains(RcBridgeBootstrap.uploadCommand)),
+      );
+    },
+  );
+
+  test('discovery requests recovery only for an unknown schema', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final client = RcBridgeClient(
+      baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+      password: 'fixture',
+    );
+    addTearDown(client.close);
+    var reason = 'schema_generation_failed';
+    var posts = 0;
+    server.listen((request) async {
+      request.response.headers.contentType = ContentType.json;
+      if (request.method == 'POST') {
+        posts++;
+        final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+        expect(request.uri.path, '/codex/recovery');
+        expect(body['schemaSha256'], sha);
+        request.response.write(jsonEncode({'status': 'installing'}));
+      } else {
+        request.response.write(
+          jsonEncode({
+            'version': '1.4.0',
+            'pid': 42,
+            'backends': [
+              {
+                'id': 'codex',
+                'installed': true,
+                'compatibilityReason': reason,
+                'schemaSha256': sha,
+                if (reason == 'ready') 'capabilities': {'prompt': true},
+              },
+            ],
+          }),
+        );
+      }
+      await request.response.close();
+    });
+    await client.info();
+    expect(posts, 0);
+    reason = 'unknown_schema';
+    final starting = (await client.info()).backends.single;
+    expect(starting.discoveryPending, isTrue);
+    expect(starting.recoveryStatus, 'installing');
+    await client.info();
+    expect(posts, 1);
+    reason = 'ready';
+    expect((await client.info()).backends.single.capabilities!.prompt, isTrue);
+  });
+
   test(
     'bundle asset is byte-identical to the canonical server script',
     () async {

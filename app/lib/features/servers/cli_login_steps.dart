@@ -57,7 +57,89 @@ class CliLoginSteps extends ConsumerWidget {
                     ?.binary !=
                 null)
           ClaudeAccountsLogin(serverId: serverId, accounts: accounts),
+        if ((backendId == null || backendId == AgentBackendId.codex) &&
+            ref
+                    .watch(connectionManagerProvider)[serverId]
+                    ?.enabledBackends
+                    .contains(AgentBackendId.codex) ==
+                true)
+          _CodexRecoveryStatus(serverId),
       ],
+    );
+  }
+}
+
+final _codexRecoveryProvider = StreamProvider.autoDispose
+    .family<BridgeBackendInfo?, String>((ref, serverId) async* {
+      final connection = await ref.watch(
+        bridgeTransportProvider(serverId).future,
+      );
+      if (connection == null || !ref.mounted) return;
+      while (ref.mounted) {
+        final info = await connection.client.info();
+        final codex = info.backends
+            .where((row) => row.id == 'codex')
+            .firstOrNull;
+        yield codex;
+        if (codex?.discoveryPending != true) return;
+        await Future<void>.delayed(const Duration(seconds: 3));
+      }
+    }, retry: (count, error) => null);
+
+class _CodexRecoveryStatus extends ConsumerWidget {
+  const _CodexRecoveryStatus(this.serverId);
+
+  final String serverId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final provider = _codexRecoveryProvider(serverId);
+    ref.listen(provider, (previous, next) {
+      if (previous?.value?.discoveryPending == true &&
+          next.asData?.value?.discoveryPending == false) {
+        ref.read(retryBridgeDiscoveryProvider(serverId))();
+      }
+    });
+    final codex = ref.watch(provider).asData?.value;
+    if (codex == null) return const SizedBox.shrink();
+    final status = codex.recoveryStatus;
+    final systemVersion = codex.systemVersion;
+    if (systemVersion != null && codex.capabilities?.prompt == true) {
+      return ListTile(
+        title: Text('Remote CLI đang dùng Codex ${codex.version}'),
+        subtitle: Text('Codex $systemVersion vẫn được dùng trên server.'),
+      );
+    }
+    final reason = codex.controlReason;
+    if (reason == null || !codex.installed) return const SizedBox.shrink();
+    final schema = codex.schemaSha256;
+    final canRetry =
+        schema != null &&
+        (status == 'install_failed' || status == 'fallback_probe_failed');
+    return ListTile(
+      title: Text(codex.version == null ? 'Codex' : 'Codex ${codex.version}'),
+      subtitle: Text(reason),
+      trailing: canRetry
+          ? TextButton(
+              onPressed: () async {
+                try {
+                  final connection = await ref.read(
+                    bridgeTransportProvider(serverId).future,
+                  );
+                  await connection?.client.retryCodexRecovery(schema);
+                  if (context.mounted) ref.invalidate(provider);
+                } on Exception {
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Chưa thử lại được cài Codex.'),
+                    ),
+                  );
+                }
+              },
+              child: const Text('Thử lại'),
+            )
+          : null,
     );
   }
 }

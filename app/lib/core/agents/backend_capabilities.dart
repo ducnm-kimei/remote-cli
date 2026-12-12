@@ -51,7 +51,10 @@ class BackendCapabilities {
     Map<String, dynamic>? values,
   ) {
     if (backend == AgentBackendId.codex) {
-      if (values?['protocol'] != 'app-server-v2-0.161.0') {
+      if (!const {
+        'app-server-v2-0.161.0',
+        'app-server-v2-0.174.0',
+      }.contains(values?['protocol'])) {
         return const BackendCapabilities();
       }
       return BackendCapabilities(
