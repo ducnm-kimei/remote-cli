@@ -64,6 +64,7 @@ class BridgeSessionClient extends OpencodeClient
   bool get hasMore => false;
 
   void beginRefresh({bool preservePages = false}) {
+    bridge.expirePageCache();
     _snapshot = null;
     _permissionsSnapshot = null;
   }

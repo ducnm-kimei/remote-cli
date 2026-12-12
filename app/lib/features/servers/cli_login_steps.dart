@@ -14,6 +14,7 @@ import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
 import '../lanes/bridge_connection_provider.dart';
 import '../lanes/claude_accounts.dart';
+import '../lanes/bridge_keychain_warning.dart';
 import 'claude_account_card.dart';
 
 typedef CliBrowserOpener = Future<void> Function(BuildContext context, Uri uri);
@@ -421,6 +422,17 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
                     },
                     child: const Text('Thử lại'),
                   ),
+                  if (info.error is BridgeAccountLoadException &&
+                      (info.error as BridgeAccountLoadException).authRejected)
+                    TextButton(
+                      onPressed: () async {
+                        await ref.read(restartBridgeProvider)(serverId);
+                        if (mounted) {
+                          ref.invalidate(claudeAccountInfoProvider(serverId));
+                        }
+                      },
+                      child: const Text('Khởi động lại bridge'),
+                    ),
                 ],
               ),
             ),

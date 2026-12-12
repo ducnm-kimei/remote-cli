@@ -25,6 +25,8 @@ class RcBridgeClient {
     this.upgradePending,
     this.legacyUpgradeRequired,
     this.migrateLegacyBridge,
+    this.onUnauthorized,
+    this.onAuthRejected,
   }) : _authorization = 'Basic ${base64Encode(utf8.encode('rc:$password'))}',
        _log =
            diagnostics ??
@@ -47,6 +49,10 @@ class RcBridgeClient {
   final bool Function()? upgradePending;
   final bool Function()? legacyUpgradeRequired;
   final Future<void> Function()? migrateLegacyBridge;
+  // Registered once per server by the bootstrap: re-register the device password
+  // over SSH, then retry the original request exactly once.
+  final Future<bool> Function()? onUnauthorized;
+  final void Function()? onAuthRejected;
   final String _authorization;
   final TunnelHttpScope _scope;
   final void Function(String) _log;
@@ -59,6 +65,16 @@ class RcBridgeClient {
   String? _codexRecoveryRequested;
   int codexVerification = 0;
   List<BridgeAccount>? accountSnapshot;
+  final _pageFlights = <String, Future<BridgeSessionPage>>{};
+  final _pageCache = <String, (DateTime, BridgeSessionPage)>{};
+  // Bumped by every write: a page read that started before it must not be cached or shared.
+  int _pageEpoch = 0;
+  final _pageQueue = <Completer<void>>[];
+  int _activePages = 0;
+  Future<bool>? _reauth;
+  DateTime? _authBlockedUntil;
+  static const _pageCacheWindow = Duration(milliseconds: 300);
+  static const _maxParallelPages = 2;
 
   Future<void> scanSessions() =>
       _scanning ??= sessionPage(refresh: true)
@@ -72,7 +88,7 @@ class RcBridgeClient {
   Future<void> Function()? beforeReconnect;
   void retryEventsNow() => _events.retryNow();
 
-  Future<void> probeHealth() async {
+  Future<bool> probeHealth() async {
     try {
       await _request(
         'GET',
@@ -81,10 +97,14 @@ class RcBridgeClient {
         requestTimeout: const Duration(seconds: 3),
         reportTransport: false,
       );
-    } on RcBridgeException {
-      // An HTTP error is still proof that this tunnel answered.
-    } on FormatException {
-      // A malformed backend response cannot prove SSH loss either.
+      return true;
+    } on TimeoutException {
+      // Only a /info timeout counts as "bridge unresponsive".
+      return false;
+    } catch (_) {
+      // HTTP errors, malformed bodies and SSH/tunnel drops mean the tunnel never
+      // answered /info: reconnect handles them, they are not a hung bridge.
+      return true;
     }
   }
 
@@ -357,33 +377,121 @@ class RcBridgeClient {
     String? account,
     bool archived = false,
     bool refresh = false,
+  }) {
+    final key = [
+      backend ?? '',
+      '${limit ?? 50}',
+      before ?? '',
+      directory ?? '',
+      account ?? '',
+      '$archived',
+      '$refresh',
+    ].join('|');
+    final now = DateTime.now();
+    final cached = _pageCache[key];
+    if (!refresh &&
+        cached != null &&
+        now.difference(cached.$1) < _pageCacheWindow) {
+      return Future.value(cached.$2);
+    }
+    final pending = _pageFlights[key];
+    if (pending != null) return pending;
+    late final Future<BridgeSessionPage> future;
+    future =
+        _runSessionPage(
+          key: key,
+          backend: backend,
+          limit: limit,
+          before: before,
+          directory: directory,
+          account: account,
+          archived: archived,
+          refresh: refresh,
+        ).whenComplete(() {
+          if (identical(_pageFlights[key], future)) _pageFlights.remove(key);
+        });
+    _pageFlights[key] = future;
+    return future;
+  }
+
+  /// A new refresh cycle must read fresh data: drop finished results but keep reads
+  /// already in flight, so overlapping callers of one cycle still share a request.
+  void expirePageCache() => _pageCache.clear();
+
+  /// A write (archive, pin, rename, create...) makes every shared page stale.
+  void _invalidatePages() {
+    _pageEpoch++;
+    _pageCache.clear();
+    _pageFlights.clear();
+  }
+
+  Future<void> _acquirePage() async {
+    if (_activePages < _maxParallelPages) {
+      _activePages++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _pageQueue.add(waiter);
+    await waiter.future;
+  }
+
+  void _releasePage() {
+    if (_pageQueue.isNotEmpty) {
+      _pageQueue.removeAt(0).complete();
+    } else {
+      _activePages--;
+    }
+  }
+
+  Future<BridgeSessionPage> _runSessionPage({
+    required String key,
+    String? backend,
+    int? limit,
+    String? before,
+    String? directory,
+    String? account,
+    required bool archived,
+    required bool refresh,
   }) async {
-    String? cursor;
-    final result = await request(
-      'GET',
-      '/sessions',
-      query: {
-        'backend': ?backend,
-        'limit': '${limit ?? 50}',
-        'before': ?before,
-        'directory': ?directory,
-        'account': ?account,
-        if (backend != 'opencode') 'order': 'assistant_response',
-        if (archived) 'archived': '1',
-        if (refresh) 'refresh': '1',
-      },
-      onResponse: (headers) {
-        cursor = headers.value('x-rc-next-cursor');
-        scannedAt =
-            DateTime.tryParse(headers.value('x-rc-scanned-at') ?? '') ??
-            scannedAt;
-      },
-    );
-    return BridgeSessionPage(
-      bridgeList(result, BridgeSession.fromJson),
-      cursor,
-      scannedAt: scannedAt,
-    );
+    await _acquirePage();
+    final epoch = _pageEpoch;
+    try {
+      String? cursor;
+      final result = await request(
+        'GET',
+        '/sessions',
+        query: {
+          'backend': ?backend,
+          'limit': '${limit ?? 50}',
+          'before': ?before,
+          'directory': ?directory,
+          'account': ?account,
+          if (backend != 'opencode') 'order': 'assistant_response',
+          if (archived) 'archived': '1',
+          if (refresh) 'refresh': '1',
+        },
+        onResponse: (headers) {
+          cursor = headers.value('x-rc-next-cursor');
+          scannedAt =
+              DateTime.tryParse(headers.value('x-rc-scanned-at') ?? '') ??
+              scannedAt;
+        },
+      );
+      final page = BridgeSessionPage(
+        bridgeList(result, BridgeSession.fromJson),
+        cursor,
+        scannedAt: scannedAt,
+      );
+      if (epoch == _pageEpoch) _pageCache[key] = (DateTime.now(), page);
+      if (_pageCache.length > 64) {
+        _pageCache.removeWhere(
+          (_, value) => DateTime.now().difference(value.$1) > _pageCacheWindow,
+        );
+      }
+      return page;
+    } finally {
+      _releasePage();
+    }
   }
 
   Future<BridgeSession> createSession({
@@ -739,7 +847,10 @@ class RcBridgeClient {
     void Function(HttpHeaders)? onResponse,
     Duration? requestTimeout,
     bool reportTransport = true,
+    bool retried = false,
   }) async {
+    final writes = method != 'GET';
+    if (writes) _invalidatePages();
     final operation = _scope.open();
     try {
       final result = await operation
@@ -785,8 +896,49 @@ class RcBridgeClient {
           }())
           .timeout(requestTimeout ?? timeout);
       return result;
+    } on RcBridgeException catch (error) {
+      if (error.status == 401 && !retried && onUnauthorized != null) {
+        final accepted = await _authorize();
+        if (accepted) {
+          return _request(
+            method,
+            path,
+            query: query,
+            body: body,
+            onResponse: onResponse,
+            requestTimeout: requestTimeout,
+            reportTransport: reportTransport,
+            retried: true,
+          );
+        }
+        onAuthRejected?.call();
+        throw const RcBridgeException(
+          'bridge_auth_rejected',
+          'Bridge không chấp nhận mật khẩu của thiết bị này',
+          status: 401,
+        );
+      }
+      rethrow;
     } finally {
       operation.close();
+      if (writes) _invalidatePages();
+    }
+  }
+
+  Future<bool> _authorize() async {
+    final blocked = _authBlockedUntil;
+    if (blocked != null && DateTime.now().isBefore(blocked)) return false;
+    var accepted = false;
+    try {
+      accepted = await (_reauth ??= onUnauthorized!().whenComplete(() {
+        _reauth = null;
+      }));
+      return accepted;
+    } finally {
+      // A failed re-registration must also start the 60 s backoff.
+      _authBlockedUntil = accepted
+          ? null
+          : DateTime.now().add(const Duration(seconds: 60));
     }
   }
 

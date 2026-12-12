@@ -1206,4 +1206,60 @@ print(json.dumps(config))
       await server.close(force: true);
     }
   });
+
+  test('every bootstrap code maps to an explicit open stage', () {
+    expect(RcBridgeBootstrap.stageFor('python_missing'), BridgeOpenStage.ssh);
+    expect(
+      RcBridgeBootstrap.stageFor('upload_failed'),
+      BridgeOpenStage.bootstrap,
+    );
+    expect(
+      RcBridgeBootstrap.stageFor('register_failed'),
+      BridgeOpenStage.register,
+    );
+    expect(
+      RcBridgeBootstrap.stageFor('unauthorized'),
+      BridgeOpenStage.register,
+    );
+    expect(RcBridgeBootstrap.stageFor('port_occupied'), BridgeOpenStage.tunnel);
+    expect(RcBridgeBootstrap.stageFor('start_failed'), BridgeOpenStage.tunnel);
+    expect(RcBridgeBootstrap.stageFor('health_timeout'), BridgeOpenStage.info);
+  });
+
+  test(
+    'connect surfaces the bootstrap stage without leaking the password',
+    () async {
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.12.1');
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('', exitCode: 1);
+        }
+        return execOutput('');
+      });
+      final bootstrap = RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'a',
+        loadScript: () async => 'script',
+      );
+      await expectLater(
+        bootstrap.connect(forwarder: FakeBridgeForwarder(1)),
+        throwsA(
+          isA<BridgeOpenException>()
+              .having(
+                (error) => error.stage,
+                'stage',
+                BridgeOpenStage.bootstrap,
+              )
+              .having(
+                (error) => error.message,
+                'message',
+                isNot(contains('script')),
+              ),
+        ),
+      );
+    },
+  );
 }

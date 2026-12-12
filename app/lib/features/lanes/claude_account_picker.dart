@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart' show TextButton;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/bridge/models.dart';
@@ -40,6 +41,7 @@ class ClaudeAccountPicker extends StatelessWidget {
     required this.selectedId,
     required this.onSelected,
     required this.onRetry,
+    this.onRestart,
     this.enabled = true,
   });
 
@@ -47,6 +49,7 @@ class ClaudeAccountPicker extends StatelessWidget {
   final String? selectedId;
   final ValueChanged<String> onSelected;
   final VoidCallback onRetry;
+  final VoidCallback? onRestart;
   final bool enabled;
 
   @override
@@ -67,11 +70,23 @@ class ClaudeAccountPicker extends StatelessWidget {
           )
         else if (accounts.hasError)
           Padding(
-            padding: EdgeInsets.all(16),
-            child: Text(
-              accounts.error is BridgeAccountLoadException
-                  ? (accounts.error as BridgeAccountLoadException).message
-                  : 'Không tải được tài khoản Claude. Hãy thử lại.',
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  accounts.error is BridgeAccountLoadException
+                      ? (accounts.error as BridgeAccountLoadException).message
+                      : 'Không tải được tài khoản Claude. Hãy thử lại.',
+                ),
+                if (onRestart != null &&
+                    accounts.error is BridgeAccountLoadException &&
+                    (accounts.error as BridgeAccountLoadException).authRejected)
+                  TextButton(
+                    onPressed: onRestart,
+                    child: const Text('Khởi động lại bridge'),
+                  ),
+              ],
             ),
           )
         else ...[

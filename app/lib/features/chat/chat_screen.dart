@@ -908,6 +908,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   // The worker is not in the session list; open its chat from the card with
   // the opener's workspace (a worker always shares it).
   void _openWorker(WorkerTask task) {
+    final backend = task.backend ?? widget.lane.backend;
     final lane = Lane(
       id: task.sessionId!,
       title: task.title,
@@ -915,10 +916,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       projectId: widget.lane.projectId,
       projectRoot: widget.lane.projectRoot,
       updatedAt: DateTime.now(),
-      backend: task.backend,
-      accountId: task.backend == widget.lane.backend
-          ? widget.lane.accountId
-          : null,
+      backend: backend,
+      accountId: backend == widget.lane.backend ? widget.lane.accountId : null,
     );
     Navigator.of(context).push(
       CupertinoPageRoute<void>(
@@ -1507,6 +1506,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                     children: [
                       if (widget.lane.backend != AgentBackendId.opencode)
                         BridgeKeychainWarning(serverId: widget.serverId),
+                      if (widget.lane.backend != AgentBackendId.opencode)
+                        BridgeUnresponsiveWarning(serverId: widget.serverId),
                       if (transferring) const HandoffProgress(),
                       HandoffAccountIdentity(chatKey: _key),
                       HandoffChatPanel(chatKey: _key),
