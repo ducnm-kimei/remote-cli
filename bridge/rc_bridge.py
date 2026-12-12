@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -5938,6 +5938,13 @@ class CodexRPC:
         try:
             self.write({"id": rid, "method": method, "params": params}, images)
             frame = reply.get(timeout=timeout)
+            if isinstance(frame, dict) and method in ("thread/read", "thread/resume", "thread/turns/list", "thread/items/list"):
+                native = params.get("threadId")
+                error = frame.get("error")
+                if (isinstance(native, str) and re.fullmatch(UUID_PATTERN, native) and isinstance(error, dict)
+                        and error.get("code") == -32600 and error.get("message") in (
+                            f"thread not loaded: {native}", f"no rollout found for thread id {native}")):
+                    raise ApiError(404, "session_not_found", "Không tìm thấy phiên Codex.")
             if not isinstance(frame, dict) or "error" in frame or not isinstance(frame.get("result"), dict):
                 raise codex_protocol_error()
             return frame["result"]
@@ -6056,6 +6063,7 @@ class CodexAdapter:
         self.recovery_status = None
         self.recovery_key = None
         self.loaded, self.leases, self.response_versions = {}, {}, {}
+        self.drafts = set()
         self.model_options, self.models_at = [], 0
         self.codex_home = None
         self.protocol = CODEX_PROTOCOL
@@ -6067,7 +6075,10 @@ class CodexAdapter:
 
     @unsupported.setter
     def unsupported(self, value):
-        self._unsupported_until = time.monotonic() + CODEX_UNSUPPORTED_COOLDOWN if value else 0.0
+        if not value:
+            self._unsupported_until = 0.0
+        elif not self.unsupported:
+            self._unsupported_until = time.monotonic() + CODEX_UNSUPPORTED_COOLDOWN
 
     def connect(self):
         with self.setup_lock:
@@ -6077,6 +6088,7 @@ class CodexAdapter:
                 return self.rpc
             self.rpc = None
             self.loaded.clear()
+            self.drafts.clear()
             for lease in self.leases.values():
                 lease.close()
             self.leases.clear()
@@ -6368,6 +6380,8 @@ class CodexAdapter:
             and item.get("phase") in (None, "final_answer") and isinstance(item.get("text"), str) and item["text"].strip()), None)
 
     def response_metadata(self, value):
+        if value["id"] in self.drafts:
+            return
         native, version = value["nativeId"], value["updatedAt"]
         cached_version, cached_at = self.response_versions.get(native, (None, 0))
         if cached_version == version and (timestamp_seconds(version) < time.time() - 5 or time.monotonic() - cached_at < 2):
@@ -6476,11 +6490,7 @@ class CodexAdapter:
         if live or value.get("liveOnTerminal") or value.get("liveKind"):
             raise ApiError(409, "terminal_busy", "Phiên Codex đang do terminal điều khiển — chỉ xem. Hãy đóng phiên terminal để tiếp tục.")
 
-    def load(self, value):
-        self.require_write(value)
-        sid = value["id"]
-        if sid in self.loaded:
-            return
+    def lock_session(self, sid):
         path = self.bridge.state / (sid.replace(":", "-") + ".lock")
         lease = path.open("a")
         os.chmod(path, 0o600)
@@ -6489,6 +6499,19 @@ class CodexAdapter:
         except BlockingIOError:
             lease.close()
             raise ApiError(409, "terminal_busy", "Phiên Codex đang được bridge khác điều khiển — chỉ xem.") from None
+        return lease
+
+    def load(self, value):
+        self.require_write(value)
+        sid = value["id"]
+        if sid in self.loaded:
+            if sid in self.drafts:
+                params = self.workspace_params(value["directory"])
+                if params["sandbox"] == "read-only" and self.loaded[sid][1]["type"] != "readOnly":
+                    raise ApiError(403, "codex_workspace_policy",
+                        "Quyền ghi của Codex đã thay đổi. Hãy tạo phiên mới để áp dụng chính sách hiện tại.")
+            return
+        lease = self.lock_session(sid)
         try:
             params = self.workspace_params(value["directory"])
             reply = self.call("thread/resume", dict(params, threadId=value["nativeId"], excludeTurns=True))
@@ -6554,16 +6577,32 @@ class CodexAdapter:
         params = self.workspace_params(body["directory"])
         reply = self.call("thread/start", dict(params,
             ephemeral=False, **({"model": body["model"]} if body.get("model") else {})))
-        value, _ = self.verify_safe(reply, params)
+        value, policy = self.verify_safe(reply, params)
         if body.get("title"):
             self.call("thread/name/set", {"threadId": value["nativeId"], "name": body["title"]})
         value.update(origin="app", title=body.get("title", "Codex"))
-        self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (value["id"], encode(value)))
-        if create_key:
-            self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, value["id"]))
-        self.bridge.db.commit()
-        self.bridge.bus.emit("session.created", value["id"], value, "codex")
-        self.release(value["id"])
+        sid = value["id"]
+        rollout = reply["thread"].get("path")
+        draft = isinstance(rollout, str) and os.path.isabs(rollout) and not os.path.isfile(rollout)
+        lease = self.lock_session(sid) if draft else None
+        try:
+            self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (sid, encode(value)))
+            if create_key:
+                self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, sid))
+            self.bridge.db.commit()
+        except BaseException:
+            self.bridge.db.rollback()
+            if lease:
+                lease.close()
+            raise
+        # Codex only writes the rollout after the first user message.
+        if lease:
+            self.loaded[sid] = (os.path.realpath(params["cwd"]), policy)
+            self.leases[sid] = lease
+            self.drafts.add(sid)
+        self.bridge.bus.emit("session.created", sid, value, "codex")
+        if not draft:
+            self.release(sid)
         return value
 
     def release(self, sid):
@@ -6572,6 +6611,7 @@ class CodexAdapter:
             self.unsupported = True
             raise codex_protocol_error()
         self.loaded.pop(sid, None)
+        self.drafts.discard(sid)
         lease = self.leases.pop(sid, None)
         if lease:
             lease.close()
@@ -6614,6 +6654,8 @@ class CodexAdapter:
         return result
 
     def messages(self, value, limit, before):
+        if value["id"] in self.drafts:
+            return self.overlay(value["id"], [], limit, before)
         turns = {turn["id"]: turn for turn in self.turns(value["nativeId"])}
         local_cutoff = None
         if before:
@@ -7042,7 +7084,11 @@ class CodexTurn:
             self.compacting = False
         if (not self.adapter.unsupported and not protocol_failed and self.adapter.rpc and
                 not self.adapter.rpc.closed.is_set()):
-            self.emit("session.updated", self.adapter.session(self.sid))
+            try:
+                self.emit("session.updated", self.adapter.session(self.sid))
+            except ApiError as error:
+                if error.code != "session_not_found":
+                    raise
         if protocol_failed:
             self.emit("session.error", {"code": "codex_protocol_unsupported", "message": codex_protocol_error().message})
 

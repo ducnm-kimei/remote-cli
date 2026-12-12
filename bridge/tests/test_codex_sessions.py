@@ -168,6 +168,22 @@ class CodexSessionsTest(unittest.TestCase):
             self.assertEqual(frame["params"]["cwd"], str(self.work))
             self.assertEqual(frame["params"]["sandbox"], "workspace-write")
 
+    def test_missing_thread_does_not_block_a_new_session_before_its_first_turn(self):
+        (self.state / "codex-mode.txt").write_text("lazy-rollout")
+        missing = "cdx:" + str(uuid.uuid4())
+        status, error = self.request("GET", "/sessions/" + missing + "/messages")
+        self.assertEqual(status, 404)
+        self.assertEqual(error["error"]["code"], "session_not_found")
+        self.assertFalse(self.bridge.codex.unsupported)
+
+        sid = self.create()
+        self.assertEqual(self.request("GET", "/sessions/" + sid)[0], 200)
+        self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages"), (200, []))
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.done(sid)
+        self.assertFalse(any(row.get("method") == "thread/resume" for row in self.audit()))
+        self.assertTrue(self.request("GET", "/sessions/" + sid + "/messages")[1])
+
     def test_read_only_server_allows_chat_and_explains_a_blocked_write(self):
         (self.state / "codex-mode.txt").write_text("read-only")
         sid = self.create()
