@@ -2184,7 +2184,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   item.state == TerminalQueueItemState.unknown,
             ));
     return SessionPolling(
-      interval: const Duration(seconds: 3),
+      interval: queueItems.any((item) => item.state.pending)
+          ? const Duration(seconds: 3)
+          : const Duration(seconds: 30),
       enabled: queuePolling,
       onPoll: () async {
         await ref
@@ -2194,7 +2196,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             ref.read(terminalQueueControllerProvider(_queueKey)).error == null;
       },
       child: SessionPolling(
-        interval: const Duration(seconds: 4),
+        interval: const Duration(seconds: 45),
         enabled: state.liveOnTerminal || state.liveKind == 'headless',
         onPoll: () async {
           await _controller.refresh(silent: true);

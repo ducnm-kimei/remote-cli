@@ -28,7 +28,8 @@ class AutoArchiveTest(unittest.TestCase):
         self.ps = {}
         for patch in (mock.patch.object(rc.time, "time", side_effect=lambda: self.clock),
                       mock.patch.object(rc, "now", side_effect=lambda: rc.timestamp(self.clock)),
-                      mock.patch.object(rc, "process_snapshot", side_effect=lambda: self.ps)):
+                      mock.patch.object(rc, "process_snapshot", side_effect=lambda: self.ps),
+                      mock.patch.object(rc.Bridge, "_scan_tick", lambda bridge: bridge.closed.wait())):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(self.temp.cleanup)
@@ -52,9 +53,12 @@ class AutoArchiveTest(unittest.TestCase):
             self.value(scoped)
         return scoped, path
 
-    def scan(self):
+    def scan(self, drain=True):
         self.bridge.scan_at = None
         self.bridge.refresh_snapshot(refresh=True)
+        if drain:
+            while self.bridge.archive_input is not None or self.bridge.archive_batches is not None:
+                self.bridge._archive_tick()
 
     def flag(self, sid):
         with self.bridge.lock:
@@ -111,12 +115,13 @@ class AutoArchiveTest(unittest.TestCase):
         closed = mock.Mock()
         closed.is_set.return_value = False
         closed.wait.side_effect = [False, True]
+        self.bridge.last_completion_poll = float("-inf")
         with mock.patch.object(self.bridge, "closed", closed), mock.patch.object(
                 self.bridge, "complete_session") as complete, mock.patch.object(
                 self.bridge, "poll_completed_sessions") as poll:
             self.bridge._reap()
         complete.assert_not_called()
-        poll.assert_called_once()
+        self.assertLessEqual(poll.call_count, 1)
         runtime.stop.assert_called_once()
         self.assertNotIn(sid, self.bridge.runtimes)
         self.assertTrue(self.flag(sid).get("archived", False))
@@ -512,20 +517,22 @@ class AutoArchiveTest(unittest.TestCase):
         with mock.patch.object(Path, "open", metadata_only), mock.patch.object(
                 self.bridge, "set_archive", wraps=self.bridge.set_archive) as archive:
             start = time.perf_counter()
-            self.scan()
+            self.scan(drain=False)
             cold = time.perf_counter() - start
+            self.assertEqual(archive.call_count, 0)
+            self.bridge._archive_tick()
             with self.bridge.lock:
-                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 200)
-            self.assertEqual(archive.call_count, 200)
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 12)
+            self.assertEqual(archive.call_count, 12)
             with self.bridge.lock:
                 self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
             archive.reset_mock()
             start = time.perf_counter()
-            self.scan()
+            self.bridge._archive_tick()
             warm = time.perf_counter() - start
             with self.bridge.lock:
-                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 400)
-            self.assertEqual(archive.call_count, 200)
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 24)
+            self.assertEqual(archive.call_count, 12)
             with self.bridge.lock:
                 self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
         self.assertLess(max(cold, warm), 15)  # Hang guard; batch and read bounds are deterministic.

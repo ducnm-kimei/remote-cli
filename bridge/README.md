@@ -84,6 +84,48 @@ measurements, so write completion does not measure delivery to the phone. Routes
 use literal templates such as `/sessions/:id/messages`; IDs, query strings,
 credentials and content are excluded. SSE is excluded from slow request logs.
 
+## Idle bridge resource budgets (task 163)
+
+Session detail reads reuse a two-second snapshot. Session events invalidate that
+snapshot. `GET /sessions/:id?refresh=1` requests a fresh process inspection. Send
+and control operations continue to verify process ownership before acting.
+
+The archive scanner works through small background batches and resumes at the
+next candidate when a batch reaches its time budget. The worker publisher watches
+up to 20 parents, expires inactive watches after ten minutes, and keeps parents
+with hidden workers in the watched set. The file watcher increases its interval
+from 1.5 seconds to as much as 30 seconds when idle.
+HTTP has a limit of 32 concurrent connections and SSE a limit of 12 streams.
+An idle SSE stream recycles after 15 minutes without an event.
+
+`RC_CLI_STUCK_SECONDS` sets the watchdog timeout in seconds and defaults to 1,800.
+The watchdog stops stalled bridge-managed turns and checks persisted process
+identity before stopping a child orphaned by an earlier bridge process. Turns
+with a pending tool approval are skipped.
+
+`/info` returns aggregate counts in `diagnostics.resources`, including current
+thread count, process CPU seconds, the latest archive and worker pass durations,
+watched parent count, and watchdog stops. These metrics exclude session IDs,
+paths, prompt text, and credentials.
+
+Isolated macOS measurements with 1,200 synthetic sessions used the same local
+HTTP workload before and after the change. Bridge and client ran in the same
+benchmark process. The active-turn runs used a fixture CLI with no model calls.
+
+| Scenario | CPU | Session detail p95 | `/info` p95 | Process snapshots |
+| --- | ---: | ---: | ---: | ---: |
+| Before, 30 seconds | 30.55% | 205.46 ms | 6.32 ms | 85 |
+| After, 30 seconds | 0.95% | 4.38 ms | 2.68 ms | 0 |
+| After, idle for five minutes | 0.97% | 4.75 ms | 4.19 ms | 5 |
+| After, one active turn, 20 seconds | 2.59% | 4.22 ms | 1.15 ms | 3 |
+| After, four active turns, 20 seconds | 3.02% | 9.28 ms | 8.65 ms | 3 |
+
+The cold list of 10,000 synthetic sessions took 705 ms. In the 1,200-session
+comparison, the refresh request fell from 1,159 ms to 235 ms. The measured
+background archive slice took 77 ms. The five-minute sample stayed between
+12 and 14 threads. Production deployments can differ with
+account count, transcript layout, and CLI process activity.
+
 ## Background attach policy (task 134)
 
 A background session (`claude --bg`) gets a detached `rcc claude attach` only

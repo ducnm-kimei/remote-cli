@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
@@ -163,6 +164,7 @@ class LanesController extends Notifier<LaneState> {
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
   final _restoringPinned = <String>{};
   final _completionChecks = <String, String>{};
+  final _completionBlocked = <String, (AgentSessionState?, DateTime?)>{};
   final _archiveSupport = <OpencodeClient, Future<bool>>{};
   bool _completionScheduled = false;
   bool _completing = false;
@@ -371,6 +373,10 @@ class LanesController extends Notifier<LaneState> {
             true) {
       return false;
     }
+    if (_completionBlocked[lane.id] ==
+        (lane.sessionState, lane.lastActivityAt)) {
+      return false;
+    }
     return canAutoCompleteSession(
       lane,
       preferences.flags((serverId: serverId, sessionId: lane.key)),
@@ -409,6 +415,18 @@ class LanesController extends Notifier<LaneState> {
         final previousCheck = _completionChecks[lane.id];
         try {
           await _completeSession(lane, generation, version);
+        } on RcBridgeException catch (error) {
+          if (_current(generation) &&
+              const {
+                'session_busy',
+                'session_children_open',
+                'terminal_busy',
+              }.contains(error.code)) {
+            _completionBlocked[lane.id] = (
+              lane.sessionState,
+              lane.lastActivityAt,
+            );
+          }
         } catch (_) {
           // A fresh event/snapshot retries. Never spin on an unavailable CLI.
         } finally {
@@ -668,6 +686,7 @@ class LanesController extends Notifier<LaneState> {
     _buffer = null;
     _refreshAgain = false;
     _completionChecks.clear();
+    _completionBlocked.clear();
     _archiveSupport.clear();
     state = state.copyWith(
       isLoading: false,
@@ -759,6 +778,11 @@ class LanesController extends Notifier<LaneState> {
       _bridgeHealth?.stop();
       _bridgeHealth = BridgeHealthMonitor(
         probe: bridge.probeHealth,
+        interval: const Duration(minutes: 1),
+        shouldProbe: () {
+          final lifecycle = WidgetsBinding.instance.lifecycleState;
+          return lifecycle == null || lifecycle == AppLifecycleState.resumed;
+        },
         // Same factory as the stale-lane monitor: tests swap it for a dormant timer.
         timerFactory: ref.read(staleLaneTimerFactoryProvider),
         onUnresponsive: (unresponsive) {
@@ -1138,7 +1162,28 @@ class LanesController extends Notifier<LaneState> {
     event = _protectHandoffArchive(event);
     _buffer?.add(event);
     final before = state;
-    state = apply(state, event);
+    final next = apply(state, event);
+    final changedId = event.sessionID;
+    final previous = before.lanes[changedId];
+    final updatedLane = next.lanes[changedId];
+    if (_completionBlocked.isNotEmpty &&
+        previous != null &&
+        (previous.status != updatedLane?.status ||
+            previous.archivedAt != updatedLane?.archivedAt ||
+            previous.sessionState != updatedLane?.sessionState)) {
+      final ready = _completionBlocked.keys
+          .where(
+            (id) =>
+                id == previous.id ||
+                belongsToSession(id, previous.id, before.sessionParents),
+          )
+          .toList();
+      for (final id in ready) {
+        _completionBlocked.remove(id);
+        _completionChecks.remove(id);
+      }
+    }
+    state = next;
     final updated = state.lanes[event.sessionID];
     final client = _client;
     if ((event.type == 'session.created' || event.type == 'session.updated') &&

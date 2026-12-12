@@ -188,13 +188,14 @@ class WorkerCardsTest(unittest.TestCase):
             thread.join(5)
             self.bridge.worker_cards = original
 
-    def test_budget_limited_pass_asks_for_another_one(self):
-        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(4)})
+    def test_budget_limited_pass_saves_cursor_without_waking_again(self):
+        self.bridge.worker_watch.update({"p%d" % index: time.monotonic() for index in range(4)})
         original = self.bridge.worker_cards
         self.bridge.worker_cards = lambda sid, *a, **k: (time.sleep(0.06), [])[1]
         self.bridge.worker_wake.clear()
         self.bridge.publish_workers(budget=0.1)
         self.assertNotEqual(0, self.bridge.worker_cursor)
+        self.assertFalse(self.bridge.worker_wake.is_set())
         self.bridge.publish_workers(budget=5)
         self.assertEqual(0, self.bridge.worker_cursor)
         self.bridge.worker_cards = original
@@ -338,7 +339,7 @@ class WorkerCardsTest(unittest.TestCase):
         self.assertTrue(threads and len(set(threads)) == 1 and threads[0] != threading.current_thread().name)
 
     def test_publish_pass_with_a_budget_resumes_where_it_stopped(self):
-        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(6)})
+        self.bridge.worker_watch.update({"p%d" % index: time.monotonic() for index in range(6)})
         seen = []
         original = self.bridge.worker_cards
 
@@ -417,7 +418,7 @@ class WorkerCardsTest(unittest.TestCase):
 
     def test_full_cycle_with_more_than_twenty_parents_stops_requesting(self):
         # M1 (review vòng 3): 21+ watched parents used to wake the publisher forever.
-        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(30)})
+        self.bridge.worker_watch.update({"p%d" % index: time.monotonic() for index in range(30)})
         requests = []
         original_cards, original_request = (
             self.bridge.worker_cards, self.bridge.request_worker_publish)
@@ -429,15 +430,14 @@ class WorkerCardsTest(unittest.TestCase):
                 if self.bridge.worker_cursor == 0:
                     break
             self.assertEqual(0, self.bridge.worker_cursor)
-            self.assertEqual(2, len(requests),
-                             "only the unfinished passes may ask for another one")
+            self.assertEqual([], requests)
         finally:
             self.bridge.worker_cards = original_cards
             self.bridge.request_worker_publish = original_request
             self.bridge.worker_watch.clear()
 
     def test_partial_deadline_keeps_the_previous_cache(self):
-        self.bridge.worker_watch["p0"] = 0
+        self.bridge.worker_watch["p0"] = time.monotonic()
         self.bridge.worker_cards_cache["p0"] = ["old"]
         original = self.bridge.worker_cards
 
@@ -455,12 +455,13 @@ class WorkerCardsTest(unittest.TestCase):
             self.bridge.worker_cards_cache.pop("p0", None)
 
     def test_evicting_a_watched_parent_drops_its_card_cache(self):
-        self.bridge.worker_watch.update({"p%d" % index: 0 for index in range(64)})
+        self.bridge.worker_watch.update({"p%d" % index: time.monotonic() for index in range(rc.WORKER_PARENT_LIMIT)})
         evicted = next(iter(self.bridge.worker_watch))
         self.bridge.worker_cards_cache[evicted] = ["old"]
         self.bridge._watch_worker_parent("claude:new")
         self.assertNotIn(evicted, self.bridge.worker_watch)
         self.assertNotIn(evicted, self.bridge.worker_cards_cache)
+        self.assertLessEqual(len(self.bridge.worker_watch), rc.WORKER_PARENT_LIMIT)
         self.bridge.worker_watch.clear()
 
     def test_log_never_contains_todo_text(self):
