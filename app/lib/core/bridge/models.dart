@@ -323,6 +323,11 @@ class BridgeSession {
           : const {},
       handoffPacketId = json['handoffPacketId'] as String?,
       warning = json['warning'] as String?,
+      warnings = json['warnings'] is List
+          ? List.unmodifiable(
+              (json['warnings'] as List).whereType<Map>().map(bridgeObject),
+            )
+          : const <Map<String, dynamic>>[],
       errors = json['errors'] is List
           ? List.unmodifiable(
               (json['errors'] as List).whereType<Map>().map(
@@ -364,9 +369,30 @@ class BridgeSession {
   final Map<String, dynamic> error, permissions;
   final String? handoffPacketId;
   final String? warning;
-  final List<Map<String, dynamic>> errors;
+  final List<Map<String, dynamic>> errors, warnings;
 
   bool get hasErrors => errors.isNotEmpty;
+
+  String? get archiveWarningMessage {
+    if (warning == null) return null;
+    if (warnings.isNotEmpty) {
+      return warnings
+          .map(
+            (issue) =>
+                '${issue['backend'] ?? backend} · ${issue['id'] ?? id}: '
+                '${issue['message'] ?? 'Đã lưu trữ; chưa xác nhận được tiến trình đã dừng.'}',
+          )
+          .join('\n');
+    }
+    return '$backend · $id: Đã lưu trữ; chưa xác nhận được tiến trình đã dừng. Hãy kiểm tra terminal.';
+  }
+
+  String get archiveFailureMessage => [
+    sessionChildrenOpenMessage,
+    for (final failure in errors)
+      '${failure['backend'] ?? 'CLI'} · ${failure['id'] ?? id}: '
+          '${failure['message'] ?? 'Không đóng được phiên (${failure['code'] ?? 'child_close_failed'}).'}',
+  ].join('\n');
 
   bool get terminalBusy =>
       backend == 'codex' && (liveOnTerminal == true || liveKind != null) ||

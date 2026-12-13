@@ -2092,11 +2092,22 @@ class LanesController extends Notifier<LaneState> {
     }
   }
 
-  void updateBridgeSession(OpencodeSession session) {
+  void updateBridgeSession(OpencodeSession session, {bool? archived}) {
     _onEvent(
       OpencodeEvent(
         type: 'session.updated',
-        properties: {'info': session.toJson()},
+        properties: {
+          'info': {
+            ...session.toJson(),
+            if (archived != null)
+              'time': {
+                ...jsonObject(session.toJson()['time']),
+                'archived': archived
+                    ? session.archivedAt?.millisecondsSinceEpoch ?? 0
+                    : 0,
+              },
+          },
+        },
         directory: session.directory,
       ),
     );
@@ -2150,13 +2161,19 @@ class LanesController extends Notifier<LaneState> {
     final client = _client;
     final generation = _generation;
     if (client == null) throw StateError('Máy chưa sẵn sàng.');
-    final session = await client.updateSession(
-      lane.id,
-      directory: lane.directory,
-      title: title,
-      archivedAt: archivedAt,
-      restore: restore,
-    );
+    late final OpencodeSession session;
+    try {
+      session = await client.updateSession(
+        lane.id,
+        directory: lane.directory,
+        title: title,
+        archivedAt: archivedAt,
+        restore: restore,
+      );
+    } on BridgeArchiveException catch (error) {
+      if (_current(generation)) updateBridgeSession(error.session);
+      rethrow;
+    }
     if (!_current(generation)) return;
     if (restore) _handoffArchives.remove(lane.id);
     _onEvent(

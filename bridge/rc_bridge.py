@@ -6541,12 +6541,13 @@ class CodexAdapter:
                     return
         self.response_versions[native] = (version, time.monotonic())
 
-    def session(self, sid, processes=None):
+    def session(self, sid, processes=None, include_history=True):
         result = self.call("thread/read", {"threadId": sid[4:], "includeTurns": False})
         value = self.normalize(result.get("thread"))
         if value["id"] != sid:
             raise codex_protocol_error()
-        self.response_metadata(value)
+        if include_history:
+            self.response_metadata(value)
         self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
         self.bridge.db.commit()
         return self.decorate(value, processes)
@@ -6968,7 +6969,7 @@ class CodexAdapter:
         return value
 
     def archive_native(self, sid, archived):
-        value = self.session(sid)
+        value = self.session(sid, include_history=False)
         self.require_write(value)
         if self.bridge.own_archive_protected(value):
             raise ApiError(409, "session_busy", "Phiên Codex đang chạy hoặc chờ quyền; không thể lưu trữ.")
@@ -6981,7 +6982,7 @@ class CodexAdapter:
 
     def force_archive(self, sid):
         """Close one Codex turn regardless of protection, then archive its thread."""
-        value = self.session(sid)
+        value = self.session(sid, include_history=False)
         runtime = self.bridge.runtimes.get(sid)
         if runtime is not None and runtime.status == "busy":
             runtime.stopping = True
@@ -15240,29 +15241,32 @@ class Bridge:
             return self.complete_session(sid, body.get("expectedUpdatedAt"))
         self.inspect_session(sid, force=True)
         with self.lock:
-            session = self.session(sid, check_recovery=False)
+            automatic = body.get("reason") in ("bulk", "handoff")
+            session = (self._force_session(sid, True)[0] if body["archived"] and not automatic
+                       else self.session(sid, check_recovery=False))
             if body["archived"] and self.own_archive_protected(session):
                 raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ; không thể lưu trữ.")
-            automatic = body.get("reason") in ("bulk", "handoff")
         if body["archived"] and not automatic:
-            # A user close cascades through the recorded forest, children first.
-            self._stop_background_children(session["id"])
-            errors = self._force_close_descendants(session)
-            if errors:
-                return dict(session, archived=bool(self.flag(session["id"]).get("archived")),
-                            errors=errors)
+            # Only a recorded tree has the app's close-tree confirmation. A leaf
+            # keeps the ordinary archive behavior, including idle terminal CLIs.
+            key = self.relation_key(session["backend"], session["id"])
+            if self.session_links.descendants(key):
+                return self.force_archive(sid, allow_missing=True)
         # Relation scans and SQLite reads never hold the bridge lock.
         if automatic and body["archived"] and self.relation_protected(session, takeover):
             raise ApiError(409, "session_children_open", "Phiên còn phiên con hoặc chưa im đủ 5 phút.")
         with self.lock:
-            session = self.session(sid, check_recovery=False)
+            manual_archive = body["archived"] and not automatic
+            session, missing = (self._force_session(sid, True) if manual_archive
+                                else (self.session(sid, check_recovery=False), False))
             if body["archived"] and self.own_archive_protected(session):
                 raise ApiError(409, "session_busy", "Phiên đang chạy hoặc chờ; không thể lưu trữ.")
             existing = self.flag(session["id"])
             if body["archived"] and existing.get("archived") and existing.get("archivedBy") == "manual":
-                return session  # Keep a manual archive created during the relation scan.
+                return self.apply_flags(session, restore=False)  # Keep a concurrent manual archive.
             self.set_archive(session["id"], body["archived"], self.activity_time(session, existing),
-                             manual=not automatic, reason=body.get("reason") if automatic else None)
+                             manual=not automatic, reason=body.get("reason") if automatic else None,
+                             native=not missing)
             if not body["archived"] and not automatic:
                 self.remember_session_provenance(session["id"], False)
                 session["autoArchiveEligible"] = False
@@ -15341,63 +15345,90 @@ class Bridge:
             self.bus.emit("session.updated", sid, current, current["backend"])
             return current
 
-    def _force_close_descendants(self, session, strict=True):
-        """Close every recorded descendant bottom-up."""
+    def _archive_project_directory(self, directory):
+        if not directory:
+            return None
+        path = os.path.realpath(directory)
+        with self.lock:
+            row = self.db.execute("SELECT root FROM project_roots WHERE directory=?", (directory,)).fetchone()
+        if row and row[0]:
+            path = os.path.realpath(row[0])
+        # Task worktrees still belong to their containing project.
+        return path.split(os.sep + ".worktrees" + os.sep, 1)[0]
+
+    def _force_close_descendants(self, session):
+        """Close the durable forest bottom-up, independently of visible app pages.
+
+        A missing native session can still be archived in the bridge ledger.
+        Keep actual failures separate from process warnings on archived sessions.
+        """
         key = self.relation_key(session["backend"], session["id"])
         try:
             pairs = self.session_links.descendants(key)
         except Exception as error:
             log_internal_error(self.log, "sessions.tree_descendants_error", error)
-            return [{"code": "relation_unknown", "message": "Không đọc được quan hệ phiên."}]
-        parent_of = {child: parent for child, parent in pairs}
-        blocked, errors = set(), []
-        processes = process_snapshot() if pairs and not strict else None
-
-        def block(child):
-            while child:
-                blocked.add(child)
-                child = parent_of.get(child)
-
+            return [{"backend": session["backend"], "id": session["id"],
+                     "code": "relation_unknown", "message": "Không đọc được quan hệ phiên."}]
+        issues = []
+        parent_of = dict(pairs)
+        project = self._archive_project_directory(session.get("directory"))
+        outside = set()
+        # Preflight every branch before closing anything bottom-up. A recorded
+        # cross-project child must not grant access to its own descendants.
         for child, _parent in pairs:
-            if child in blocked:
-                continue
+            directory = self._stored_directory(child)
+            if not directory and child.startswith("codex:"):
+                sid = self._key_session_id(child)
+                with self.lock:
+                    row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                directory = json.loads(row[0]).get("directory") if row else None
+            child_project = self._archive_project_directory(directory)
+            if project and child_project and child_project != project and not child_project.startswith(project + os.sep):
+                outside.add(child)
+        processes = process_snapshot() if pairs else None
+        for child, _parent in pairs:
             ref = ref_json(child)
-            sid = ref["id"]
-            if ref["backend"] == "codex" and not sid.startswith("cdx:"):
-                sid = "cdx:" + sid
-            # Claude's own subagents run inside the parent process; their ids are
-            # not sessions, so there is nothing separate to close and no error.
+            sid = self._key_session_id(child)
+            ancestor, visited = child, set()
+            while ancestor and ancestor not in visited and ancestor not in outside:
+                visited.add(ancestor)
+                ancestor = parent_of.get(ancestor)
+            if ancestor in outside:
+                issues.append({"backend": ref["backend"], "id": sid,
+                               "code": "child_outside_project",
+                               "message": "Phiên thuộc dự án khác; đã giữ nguyên."})
+                continue
+            # Native Claude subagents share the owning session's lifecycle.
             if ref["backend"] == "claude" and re.search(r":agent-[\w-]+$", sid):
                 continue
             try:
-                if (strict and ref["backend"] == "claude" and
-                        re.fullmatch(UUID_PATTERN, sid.rsplit(":", 1)[-1]) and
-                        self._transcriptless_child_closed(child) is True):
-                    continue
                 sid = self.session_id(sid)
                 if self._session_backend(sid) != ref["backend"]:
                     raise ApiError(409, "invalid_relationship", "ID phiên con không khớp CLI.")
                 with self.lock:
                     if self.flag(sid).get("archived") and sid not in self.process_live and sid not in self.runtimes:
                         continue
-                closed = self.force_archive(sid, cascade=False, allow_missing=not strict,
-                                            processes=processes)
+                closed = self.force_archive(sid, cascade=False, allow_missing=True, processes=processes)
                 if not self.flag(sid).get("archived"):
                     raise ApiError(409, "child_close_failed", "Không đóng được phiên con.")
-                if not strict and closed.get("warning"):
-                    errors.append({"code": closed["warning"]})
+                if closed.get("warning"):
+                    issues.extend(closed.get("warnings") or [
+                        {"backend": ref["backend"], "id": sid, "archived": True,
+                         "code": closed["warning"],
+                         "message": "Đã lưu trữ; chưa xác nhận được tiến trình đã dừng."}])
             except Exception as error:
-                if strict:
-                    block(child)
-                else:
-                    log_internal_error(self.log, "sessions.force_archive_child_error", error)
-                errors.append({"backend": ref["backend"], "id": ref["id"],
+                log_internal_error(self.log, "sessions.force_archive_child_error", error)
+                issues.append({"backend": ref["backend"], "id": sid,
                                "code": getattr(error, "code", "child_close_failed"),
                                "message": getattr(error, "message", "Không đóng được phiên con.")})
-        return errors
+        return issues
 
     def _force_session(self, sid, allow_missing):
         try:
+            if sid.startswith("cdx:"):
+                # Closing needs identity/status, not a compatible history parser.
+                with self.codex.checked():
+                    return self.codex.session(sid, include_history=False), False
             return self.session(sid, check_recovery=False), False
         except ApiError as error:
             if error.status != 404 or error.code != "session_not_found":
@@ -15463,7 +15494,8 @@ class Bridge:
         sid = session["id"]
         # Closing a parent also stops its unreadable background children.
         self._stop_background_children(sid)
-        child_warnings = self._force_close_descendants(session, strict=False) if cascade else []
+        child_warnings = self._force_close_descendants(session) if cascade else []
+        native_warning = False
         if sid.startswith("cdx:"):
             with self.lock:
                 self.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
@@ -15517,13 +15549,27 @@ class Bridge:
             else:
                 warning = self._force_stop_external(session, processes=processes)
             if session["backend"] == "opencode":
-                warning |= not self._force_archive_opencode(session)
+                native_warning = not self._force_archive_opencode(session)
             current = self._force_mark_archive(sid, fallback=session if missing else None)
         result = dict(current)
+        if native_warning:
+            child_warnings.append({"backend": session["backend"], "id": sid, "archived": True,
+                                   "code": "native_archive_unconfirmed",
+                                   "message": "Đã lưu trữ trên bridge; chưa xác nhận được OpenCode đã dừng và lưu trữ."})
+        if warning:
+            child_warnings.append({"backend": session["backend"], "id": sid, "archived": True,
+                                   "code": "process_not_identified",
+                                   "message": "Đã lưu trữ; chưa xác nhận được tiến trình đã dừng. Hãy kiểm tra terminal."})
         if child_warnings:
-            result["warning"] = "tree_close_incomplete"
-        elif warning:
-            result["warning"] = "process_not_identified"
+            failures = [issue for issue in child_warnings if not issue.get("archived")]
+            if failures:
+                result["errors"] = failures
+            warnings = [issue for issue in child_warnings if issue.get("archived")]
+            if warnings:
+                result["warnings"] = warnings
+            result["warning"] = ("tree_close_incomplete" if failures or
+                                 any(issue["id"] != sid for issue in child_warnings) else
+                                 "native_archive_unconfirmed" if native_warning else "process_not_identified")
         self.log.info("sessions.force_archive backend=%s warning=%s",
                       current.get("backend", "-"), result.get("warning", "-"))
         return result

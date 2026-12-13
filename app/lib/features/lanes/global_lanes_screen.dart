@@ -1852,9 +1852,10 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       }
     }
     try {
-      await ref
+      final warning = await ref
           .read(sessionCleanupProvider)
           .setArchived(entry.key, entry.lane, archive);
+      if (mounted && warning != null) _message(warning);
     } catch (error) {
       if (!mounted) return;
       final canForce =
@@ -1872,6 +1873,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       _message(
         error is StateError
             ? error.message
+            : error is RcBridgeException
+            ? '${entry.lane.title}: ${error.message}'
             : 'Không lưu trữ được session. Hãy thử lại.',
       );
     }
@@ -1899,13 +1902,15 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       _message(switch (warning) {
         null => 'Đã đóng phiên. Lịch sử vẫn được giữ.',
         'tree_close_incomplete' => 'Đã lưu trữ phiên cha. Một số tiến trình trong cây chưa xác nhận đã dừng.',
-        _ => 'Đã lưu trữ phiên nhưng chưa xác định được tiến trình để dừng. Hãy kiểm tra terminal.',
+        String message => message,
       });
     } catch (error) {
       if (mounted) {
         _message(
           error is StateError
               ? error.message
+              : error is RcBridgeException
+              ? '${entry.lane.title}: ${error.message}'
               : 'Không đóng được phiên. Hãy thử lại.',
         );
       }

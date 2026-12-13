@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
 import 'package:remote_cli/core/agents/project_label.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/bridge/bridge_session_client.dart';
@@ -13,6 +14,7 @@ import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/core/storage/cleanup_settings.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/cleanup_screen.dart';
+import 'package:remote_cli/features/lanes/backend_lanes.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/session_cleanup.dart';
@@ -33,6 +35,10 @@ class _LoadedOutbox extends OutboxController {
 class _CleanupLanes extends FakeLanesController {
   _CleanupLanes(super.serverId, super.initial);
   final archives = <bool>[];
+  final bridgeUpdates = <OpencodeSession>[];
+  @override
+  void updateBridgeSession(OpencodeSession session, {bool? archived}) =>
+      bridgeUpdates.add(session);
   @override
   Future<void> archiveLane(Lane lane, {bool restore = false}) async {
     archives.add(!restore);
@@ -51,14 +57,18 @@ class _CleanupLanes extends FakeLanesController {
 }
 
 class _ArchiveWire extends RcBridgeClient {
-  _ArchiveWire()
+  _ArchiveWire({this.backend = AgentBackendId.claude})
     : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'fixture');
+  final AgentBackendId backend;
   bool archived = false;
+  bool? responseArchived;
+  String? warning;
+  final patches = <Map<String, dynamic>>[];
   List<Map<String, dynamic>> errors = [];
   final queries = <Map<String, String>>[];
   Map<String, dynamic> get row => {
-    'id': 'a:fixture',
-    'backend': 'claude',
+    'id': backend == AgentBackendId.opencode ? 'ses_fixture' : 'a:fixture',
+    'backend': backend.name,
     'title': 'Fixture',
     'directory': '/fixture',
     'createdAt': '2026-01-01T00:00:00Z',
@@ -68,6 +78,7 @@ class _ArchiveWire extends RcBridgeClient {
     'origin': 'terminal',
     'archived': archived,
     'errors': errors,
+    if (warning != null) 'warning': warning,
   };
   @override
   Future<Object?> request(
@@ -78,7 +89,8 @@ class _ArchiveWire extends RcBridgeClient {
     void Function(HttpHeaders)? onResponse,
   }) async {
     if (method == 'PATCH') {
-      archived = body!['archived'] as bool;
+      patches.add(Map.of(body!));
+      archived = responseArchived ?? body!['archived'] as bool;
       return row;
     }
     if (path == '/sessions') {
@@ -259,8 +271,14 @@ void main() {
           'capabilities': {'archive': true, 'sessions': true},
         }),
       );
+      expect((await client.sessions('')).single.archivedAt, isNull);
       wire.errors = [
-        {'backend': 'claude', 'id': 'child', 'code': 'child_close_failed'},
+        {
+          'backend': 'codex',
+          'id': 'child',
+          'code': 'codex_protocol_unsupported',
+          'message': 'Giao thức Codex chưa được hỗ trợ',
+        },
       ];
       await expectLater(
         client.updateSession(
@@ -272,10 +290,15 @@ void main() {
           isA<StateError>().having(
             (error) => error.message,
             'message',
-            contains('phiên con chưa đóng'),
+            allOf(
+              contains('child'),
+              contains('Codex'),
+              contains('chưa được hỗ trợ'),
+            ),
           ),
         ),
       );
+      expect((await client.sessions('')).single.archivedAt, isNotNull);
       wire.errors = [];
       final archived = await client.updateSession(
         'claude:a:fixture',
@@ -285,6 +308,117 @@ void main() {
       expect(archived.archivedAt, isNotNull);
     },
   );
+
+  for (final backend in AgentBackendId.values) {
+    test(
+      'manual tree archive uses shared bridge for ${backend.name}',
+      () async {
+        final wire = _ArchiveWire(backend: backend)..forceCloseTree = true;
+        addTearDown(wire.close);
+        final native = FakeLaneClient();
+        final adapter = BridgeSessionClient(
+          wire,
+          backend,
+          BridgeBackendInfo.fromJson({
+            'id': backend.name,
+            'installed': true,
+            'capabilities': {
+              'archive': true,
+              'sessions': true,
+              'forceArchive': true,
+            },
+          }),
+        );
+        final shared = MultiAgentClient(
+          opencode: native,
+          backends: {if (backend != AgentBackendId.opencode) backend: adapter},
+          bridge: wire,
+        );
+        final current = Lane(
+          id: backend == AgentBackendId.opencode
+              ? 'ses_fixture'
+              : '${backend.name}:a:fixture',
+          backend: backend,
+          title: 'Fixture',
+          directory: '/fixture',
+          projectId: 'p',
+          updatedAt: now,
+          sessionState: AgentSessionState.finished,
+        );
+        final controller = _CleanupLanes(
+          'mac',
+          LaneState(lanes: {current.key: current}),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            laneClientProvider('mac').overrideWithValue(shared),
+            allBackendLanesProvider('mac')
+                .overrideWithValue(LaneState(lanes: {current.key: current})),
+            lanesControllerProvider('mac').overrideWith(() => controller),
+          ],
+        );
+        addTearDown(container.dispose);
+        await container.read(sessionPreferencesProvider.future);
+        final service = container.read(sessionCleanupProvider);
+        final key = (serverId: 'mac', sessionId: current.key);
+        SessionFlags flags() =>
+            container.read(sessionPreferencesProvider).requireValue.flags(key);
+        expect(await service.setArchived(key, current, true), isNull);
+        expect(wire.patches, [
+          {'archived': true},
+        ]);
+        expect(controller.archives, isEmpty);
+        wire.warning = 'process_not_identified';
+        expect(
+          await service.setArchived(key, current, true),
+          contains('Đã lưu trữ'),
+        );
+        wire.errors = [
+          {
+            'backend': 'codex',
+            'id': 'child',
+            'code': 'codex_protocol_unsupported',
+            'message': 'Giao thức Codex chưa được hỗ trợ',
+          },
+        ];
+        await container
+            .read(sessionPreferencesProvider.notifier)
+            .setFlags(key, archived: true);
+        controller.bridgeUpdates.clear();
+        await expectLater(
+          service.setArchived(key, current, true),
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              allOf(contains('child'), contains('Codex')),
+            ),
+          ),
+        );
+        expect(controller.bridgeUpdates.single.archivedAt, isNotNull);
+        expect(flags().archived, isFalse);
+        for (final archived in [false, true]) {
+          wire.responseArchived = archived;
+          await container
+              .read(sessionPreferencesProvider.notifier)
+              .setFlags(key, archived: true);
+          controller.bridgeUpdates.clear();
+          await expectLater(
+            service.forceArchive(key, current),
+            throwsA(isA<StateError>()),
+          );
+          expect(wire.patches.last, {'archived': true, 'force': true});
+          expect(controller.archives, isEmpty);
+          expect(
+            controller.bridgeUpdates.single.archivedAt,
+            archived ? isNotNull : isNull,
+          );
+          expect(flags().archived, isFalse);
+        }
+      },
+    );
+  }
 
   test('grouping settings persist per server', () async {
     final store = FakeSecureStore();
