@@ -514,6 +514,18 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       _client is BridgeSessionClient &&
           (_client as BridgeSessionClient).capabilities.permissionAutomation;
 
+  String? get _bridgeUpgradeNotice {
+    final source = ref.read(laneClientProvider(key.serverId));
+    return source is MultiAgentClient
+        ? source.bridge.upgradeNotice?.call()
+        : _automationClient?.bridge.upgradeNotice?.call();
+  }
+
+  String get _unsupportedBridgeReason =>
+      'backend chưa hỗ trợ tự duyệt trên bridge; cần cập nhật bridge. '
+      '${_bridgeUpgradeNotice ?? 'Cờ chưa được đồng bộ xuống bridge.'} '
+      'Auto access tạm thời chưa hoạt động; bạn có thể duyệt tay';
+
   void _applyBridge(BridgeAutomationState value) {
     _ancestor?.close();
     _ancestor = null;
@@ -595,7 +607,11 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       }
     }
     if (!_bridgeSupported) {
-      if (state.bridgeManaged) state = state.copyWith(bridgeManaged: false);
+      state = state.copyWith(
+        bridgeManaged: false,
+        error: _unsupportedBridgeReason,
+      );
+      _process();
       return;
     }
     final client = _automationClient;
@@ -1003,7 +1019,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       return 'chưa đồng bộ được cờ với bridge; bạn có thể duyệt tay';
     }
     if (!_bridgeSupported) {
-      return 'backend chưa hỗ trợ tự duyệt trên bridge; bạn có thể duyệt tay';
+      return _unsupportedBridgeReason;
     }
     return 'bridge chưa cung cấp lý do; bạn có thể duyệt tay';
   }

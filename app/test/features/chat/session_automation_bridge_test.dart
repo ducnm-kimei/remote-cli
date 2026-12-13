@@ -34,7 +34,106 @@ class _DelayedDiscovery extends RcBridgeClient {
   }
 }
 
+class _UpgradingBridge extends RcBridgeClient {
+  _UpgradingBridge()
+    : super(
+        baseUrl: Uri.parse('http://127.0.0.1:1'),
+        password: 'fixture',
+        upgradeNotice: () => 'Bridge đang bận hoặc còn yêu cầu chờ duyệt.',
+      );
+  bool upgraded = false;
+  final writes = <String, Map<String, dynamic>>{};
+  final records = <String, Map<String, dynamic>>{};
+
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    if (path == '/info?auth=false') {
+      return {'version': '1.5.4', 'opencodePermissionAutomation': upgraded};
+    }
+    expect(upgraded, isTrue, reason: 'Old bridge must stay manual');
+    expect(path, endsWith('/automation'));
+    final record = records.putIfAbsent(
+      path,
+      () => {
+        'autoAccess': false,
+        'autoMerge': false,
+        'autoAccessSource': 'default',
+        'autoMergeSource': 'default',
+      },
+    );
+    if (body != null) {
+      writes[path] = body;
+      for (final flag in ['autoAccess', 'autoMerge']) {
+        if (body[flag] != null) {
+          record[flag] = body[flag];
+          record['${flag}Source'] = 'session';
+        }
+      }
+    }
+    return record;
+  }
+}
+
 void main() {
+  test('old 1.5.4 bridge reports deferred flags then rediscovers upgraded session ownership', () async {
+    final bridge = _UpgradingBridge();
+    addTearDown(bridge.close);
+    final native = FakeChatClient();
+    final client = MultiAgentClient(
+      opencode: native,
+      backends: {},
+      bridge: bridge,
+    );
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        laneClientProvider('server').overrideWithValue(client),
+      ],
+    );
+    addTearDown(container.dispose);
+    final automation = container.read(
+      sessionAutomationProvider(chatKey).notifier,
+    );
+    await automation.restored;
+    await automation.setAutoAccess(true);
+    await flushAutomation();
+    var state = container.read(sessionAutomationProvider(chatKey));
+    expect(state.bridgeManaged, isFalse);
+    expect(state.error, contains('còn yêu cầu chờ duyệt'));
+    expect(state.error, contains('tạm thời chưa hoạt động'));
+    expect(bridge.writes, isEmpty);
+    expect(native.replies, isEmpty);
+
+    bridge.upgraded = true;
+    // Reconnection/snapshot refresh rediscovers capability and reads this
+    // session's durable record before sending only its unconfirmed choice.
+    await automation.refreshFromBridge();
+    state = container.read(sessionAutomationProvider(chatKey));
+    expect(state.bridgeManaged, isTrue);
+    expect(state.error, isNull);
+    expect(state.policy.autoAccess, isTrue);
+    expect(state.policy.autoMerge, isFalse);
+    expect(bridge.writes.keys.single, contains('ses_chat'));
+    expect(bridge.writes.values.single['autoAccess'], isTrue);
+    expect(bridge.writes.values.single['autoMerge'], isNull);
+
+    final otherKey = (serverId: 'server', sessionId: 'ses_new');
+    final other = container.read(sessionAutomationProvider(otherKey).notifier);
+    await other.restored;
+    await other.refreshFromBridge();
+    final otherState = container.read(sessionAutomationProvider(otherKey));
+    expect(otherState.policy.autoAccess, isFalse);
+    expect(otherState.policy.autoMerge, isFalse);
+    expect(bridge.writes, hasLength(1));
+    expect(native.replies, isEmpty);
+  });
+
   test(
     'versioned native permission stays manual when the bridge asks',
     () async {

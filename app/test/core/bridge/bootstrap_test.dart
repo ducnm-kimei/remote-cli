@@ -44,6 +44,208 @@ void main() {
       '{"version":"1.3.0","pid":42,"scriptSha256":"$sha",'
       '"backends":[{"id":"claude","installed":true}]}\n200';
 
+  test(
+    'same-version managed bridge missing capabilities enters guarded upgrade',
+    () async {
+      var upgraded = false;
+      final executor = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.9.0');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            '${jsonEncode({
+              'version': '1.5.4',
+              'pid': upgraded ? 43 : 42,
+              'managedBridge': true,
+              'scriptSha256': upgraded ? 'b' * 64 : sha,
+              'backends': [
+                {
+                  'id': 'claude',
+                  'installed': true,
+                  'capabilities': {'forceArchive': upgraded},
+                },
+              ],
+            })}\n200',
+          );
+        }
+        if (command == RcBridgeBootstrap.guardedUpgradeCommand) {
+          upgraded = true;
+          return execOutput('updated');
+        }
+        fail('Unexpected SSH command');
+      });
+      final info = await RcBridgeBootstrap(
+        executor,
+        secureStore: MemorySecrets(),
+        serverId: 'same-version',
+        loadScript: () async => 'VERSION = "1.5.4"\n# updated source\n',
+      ).ensureServer();
+      expect(info.pid, 43);
+      expect(info.backends.single.capabilities!['forceArchive'], isTrue);
+      expect(
+        executor.commands,
+        containsAllInOrder([
+          RcBridgeBootstrap.healthCommand,
+          RcBridgeBootstrap.guardedUpgradeCommand,
+          RcBridgeBootstrap.healthCommand,
+        ]),
+      );
+      expect(
+        executor.commands,
+        isNot(contains(RcBridgeBootstrap.uploadManagedCommand)),
+      );
+    },
+  );
+
+  test(
+    'older bundle never invokes an upgrade for a newer managed bridge',
+    () async {
+      final executor = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('Python 3.9.0');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            healthy
+                .replaceFirst('1.3.0', '1.5.6')
+                .replaceFirst('"pid":42', '"pid":42,"managedBridge":true'),
+          );
+        }
+        fail('Unexpected SSH command');
+      });
+      final info = await RcBridgeBootstrap(
+        executor,
+        secureStore: MemorySecrets(),
+        serverId: 'newer',
+        loadScript: () async => 'VERSION = "1.5.5"\n',
+      ).ensureServer();
+      expect(info.version, '1.5.6');
+      expect(executor.commands, hasLength(2));
+    },
+  );
+
+  for (final scenario in [
+    'same',
+    'different',
+    'busy',
+    'missing',
+    'unknown',
+    'rollback',
+    'older',
+  ]) {
+    test('managed runtime SHA guarded upgrade: $scenario', () async {
+      final home = await Directory('test/core/bridge')
+          .createTemp('runtime-sha-');
+      addTearDown(() => home.delete(recursive: true));
+      final bridgeDir = Directory(
+        '${home.path}/.local/share/remote-cli/bridge',
+      );
+      await bridgeDir.create(recursive: true);
+      final managed = File('${bridgeDir.path}/rc_bridge_managed.py');
+      const previous = 'VERSION = "1.5.4"\n# old runtime; listener fixture\n';
+      final source = scenario == 'same'
+          ? previous
+          : 'VERSION = "${scenario == 'older' ? '1.5.3' : '1.5.4'}"\n# new runtime\n';
+      Future<String> digest(String value) async {
+        final result = await Process.run('python3', [
+          '-c',
+          'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())',
+          value,
+        ]);
+        expect(result.exitCode, 0);
+        return (result.stdout as String).trim();
+      }
+
+      final previousSha = await digest(previous);
+      final sourceSha = await digest(source);
+      await managed.writeAsString(previous);
+      // A legacy helper matching the bundle must never stand in for runtime SHA.
+      await File('${bridgeDir.path}/rc_bridge.py').writeAsString(source);
+      final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => http.close(force: true));
+      var prepared = 0;
+      http.listen((request) async {
+        expect(request.uri.path, anyOf('/info', '/upgrade/prepare'));
+        if (request.uri.path == '/upgrade/prepare') {
+          prepared++;
+          expect(request.method, 'POST');
+          request.response.statusCode = scenario == 'busy' ? 409 : 200;
+          request.response.write(jsonEncode({'ready': scenario != 'busy'}));
+        } else {
+          expect(request.uri.queryParameters, {
+            'auth': 'false',
+            'bootstrap': 'managed',
+          });
+          final installed = await managed.readAsString() == source;
+          request.response.write(
+            jsonEncode({
+              'version': '1.5.4',
+              'managedBridge': true,
+              'guardedUpgrade': true,
+              if (scenario != 'missing')
+                'scriptSha256': scenario == 'unknown'
+                    ? 'unknown'
+                    : installed
+                    ? sourceSha
+                    : previousSha,
+            }),
+          );
+        }
+        await request.response.close();
+      });
+      final guard = RcBridgeBootstrap.guardedUpgradeScript.replaceAll(
+        '127.0.0.1:4097',
+        '127.0.0.1:${http.port}',
+      );
+      final process = await Process.start(
+        'python3',
+        [
+          '-c',
+          guard,
+          'touch stopped',
+          scenario == 'rollback'
+              ? 'if [ ! -f started ]; then touch started; exit 1; fi'
+              : 'true',
+          'true',
+        ],
+        workingDirectory: home.absolute.path,
+        environment: {'HOME': home.absolute.path},
+      );
+      final output = process.stdout.transform(utf8.decoder).join();
+      final errors = process.stderr.transform(utf8.decoder).join();
+      process.stdin.write(
+        jsonEncode({'source': source, 'password': 'fixture'}),
+      );
+      await process.stdin.close();
+      expect(await process.exitCode, 0, reason: await errors);
+      expect((await output).trim(), switch (scenario) {
+        'busy' => 'busy',
+        'missing' || 'unknown' => 'runtime_sha_unknown',
+        'rollback' => 'rolled_back',
+        'older' => 'unchanged',
+        _ => 'updated',
+      });
+      final shouldStop = scenario == 'different' || scenario == 'rollback';
+      expect(await File('${home.path}/stopped').exists(), shouldStop);
+      expect(prepared, shouldStop || scenario == 'busy' ? 1 : 0);
+      expect(
+        await managed.readAsString(),
+        scenario == 'different' ? source : previous,
+      );
+      final backup = File('${bridgeDir.path}/rc_bridge_rollback.py');
+      if (shouldStop || scenario == 'busy') {
+        expect(await backup.readAsString(), previous);
+      } else {
+        expect(await backup.exists(), isFalse);
+      }
+      expect(
+        await File('${bridgeDir.path}/rc_bridge.py').readAsString(),
+        source,
+      );
+    });
+  }
+
   test('newer bridge upgrade defers and keeps the running bridge', () async {
     const script = 'VERSION = "1.4.0"\n';
     var old = true;
@@ -66,6 +268,7 @@ void main() {
           old = false;
           return execOutput('busy');
         }
+        return execOutput('updated');
       }
       fail('Unexpected SSH command');
     });
@@ -83,7 +286,9 @@ void main() {
   test(
     'guarded upgrade leaves uncoordinated legacy listener running',
     () async {
-      final home = await Directory.systemTemp.createTemp('rc-legacy-upgrade-');
+      final home = (await Directory(
+        'test/core/bridge',
+      ).createTemp('rc-legacy-upgrade-')).absolute;
       addTearDown(() => home.delete(recursive: true));
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
