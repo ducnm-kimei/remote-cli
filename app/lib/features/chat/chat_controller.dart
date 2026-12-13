@@ -1430,6 +1430,7 @@ class ChatController extends Notifier<ChatState> {
     final data = ref.read(handoffRepositoryProvider).asData?.value;
     if (state.busy ||
         state.requests.isNotEmpty ||
+        ref.read(sessionAutomationProvider(key)).pending.isNotEmpty ||
         !state.canReply ||
         _sends.isNotEmpty ||
         handoff?.transferring == true ||

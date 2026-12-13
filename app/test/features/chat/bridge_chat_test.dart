@@ -62,7 +62,7 @@ void main() {
 
   setUp(() async {
     now = DateTime.now().toUtc();
-    fake = FakeBridge();
+    fake = FakeBridge(permissionAutomation: true);
     await fake.start();
     final bridge = BridgeSessionClient(
       fake.client,
@@ -343,45 +343,59 @@ void main() {
     await until(() => !chat.read().busy);
   });
 
-  test('automatic bridge permission replies once with the local wire ID and ignores replay after resolution', () async {
-    final automation = container.read(sessionAutomationProvider(key).notifier);
-    await automation.setAutoAccess(true);
-    await fake.ask();
-    await until(
-      () =>
-          fake.decisions.isNotEmpty &&
-          chat.read().requests.isEmpty &&
-          container
-                  .read(sessionAutomationProvider(key))
-                  .attempts['claude:permission-1']
-                  ?.status ==
-              AutoPermissionStatus.approved,
-    );
-    await automation.settled('claude:permission-1');
-    expect(fake.decisions, ['once']);
-    expect(fake.requests, contains('POST /permissions/permission-1/reply'));
-    expect(chat.read().requests, isEmpty);
-    expect(chat.read().progressEntries, isEmpty);
-    expect(chat.read().progressAnchors, isEmpty);
-    await fake.emit('permission.requested', {
-      'id': 'permission-1',
-      'backend': 'claude',
-      'sessionId': FakeBridge.sessionId,
-      'tool': 'Read',
-      'input': {'file_path': '${FakeBridge.directory}/sample.txt'},
-      'createdAt': DateTime.now().toUtc().toIso8601String(),
-    });
-    await until(
-      () => !container.read(lanesControllerProvider('server')).isLoading,
-    );
-    await container.read(lanesControllerProvider('server').notifier).refresh();
-    expect(fake.decisions, ['once']);
-    expect(chat.read().requests, isEmpty);
-  });
+  test(
+    'bridge owns automatic permission replies and app never posts a duplicate',
+    () async {
+      final automation = container.read(
+        sessionAutomationProvider(key).notifier,
+      );
+      await automation.setAutoAccess(true);
+      await fake.ask();
+      await until(
+        () =>
+            fake.decisions.isNotEmpty &&
+            chat.read().requests.isEmpty &&
+            container
+                    .read(sessionAutomationProvider(key))
+                    .attempts['claude:permission-1']
+                    ?.status ==
+                AutoPermissionStatus.approved,
+      );
+      await automation.settled('claude:permission-1');
+      expect(fake.decisions, ['once']);
+      expect(fake.automationWrites.last['autoAccess'], isTrue);
+      expect(
+        fake.requests,
+        contains('POST /sessions/${Uri.encodeComponent(id)}/automation'),
+      );
+      expect(
+        fake.requests.where((path) => path.startsWith('POST /permissions/')),
+        isEmpty,
+      );
+      expect(chat.read().requests, isEmpty);
+      expect(chat.read().progressEntries, isEmpty);
+      expect(chat.read().progressAnchors, isEmpty);
+      await fake.emit('permission.requested', {
+        'id': 'permission-1',
+        'backend': 'claude',
+        'sessionId': FakeBridge.sessionId,
+        'tool': 'Read',
+        'input': {'file_path': '${FakeBridge.directory}/sample.txt'},
+        'createdAt': DateTime.now().toUtc().toIso8601String(),
+      });
+      await until(
+        () => !container.read(lanesControllerProvider('server')).isLoading,
+      );
+      await container
+          .read(lanesControllerProvider('server').notifier)
+          .refresh();
+      expect(fake.decisions, ['once']);
+      expect(chat.read().requests, isEmpty);
+    },
+  );
 
-  test('Auto access waits through SSE loss and approves only the fresh pending snapshot once', () async {
+  test('bridge approves during SSE loss and reconnect reconciles only the fresh snapshot without app replies', () async {
     final automation = container.read(sessionAutomationProvider(key).notifier);
-    await automation.setAutoAccess(true);
     container.read(automationForegroundProvider.notifier).set(false);
     await fake.emit('session.status', {'status': 'busy'});
     await fake.ask();
@@ -400,6 +414,9 @@ void main() {
     expect(chat.read().canReply, isFalse);
 
     fake.pending.removeWhere((row) => row['id'] == 'expired-during-gap');
+    // Bridge automation continues without the app's SSE or foreground state.
+    await automation.setAutoAccess(true);
+    expect(fake.decisions, ['once']);
     fake.permissionGate = Completer<void>();
     final reads = fake.requests
         .where((path) => path == 'GET /permissions')
@@ -413,7 +430,7 @@ void main() {
     );
     await container.pump();
     await automation.settled('claude:permission-1');
-    expect(fake.decisions, isEmpty);
+    expect(fake.decisions, ['once']);
     expect(chat.read().canReply, isFalse);
 
     fake.permissionGate!.complete();
@@ -421,12 +438,7 @@ void main() {
       () =>
           fake.decisions.length == 1 &&
           chat.read().canReply &&
-          chat.read().requests.isEmpty &&
-          container
-                  .read(sessionAutomationProvider(key))
-                  .attempts['claude:permission-1']
-                  ?.status ==
-              AutoPermissionStatus.approved,
+          chat.read().requests.isEmpty,
     );
     await automation.settled('claude:permission-1');
     expect(fake.decisions, ['once']);
@@ -434,18 +446,11 @@ void main() {
     expect(chat.read().progressAnchors, isEmpty);
     expect(
       fake.requests.where((path) => path.startsWith('POST /permissions/')),
-      ['POST /permissions/permission-1/reply'],
+      isEmpty,
     );
-    expect(container.read(sessionAutomationProvider(key)).attempts.keys, [
-      'claude:permission-1',
-    ]);
+    expect(container.read(sessionAutomationProvider(key)).attempts, isEmpty);
 
-    await fake.emit('permission.requested', {
-      'id': 'permission-1',
-      'backend': 'claude',
-      'sessionId': FakeBridge.sessionId,
-      'tool': 'Read',
-    });
+    await fake.ask(); // Server ledger suppresses an already handled request.
     await container.read(lanesControllerProvider('server').notifier).refresh();
     await container.read(chatControllerProvider(key).notifier).reload();
     expect(fake.decisions, ['once']);
@@ -488,12 +493,7 @@ void main() {
     fake.eventsGate!.complete();
     await until(() => chat.read().canReply && chat.read().busy);
     expect(progress.read(), 0);
-    await fake.emit('permission.requested', {
-      'id': 'permission-1',
-      'backend': 'claude',
-      'sessionId': FakeBridge.sessionId,
-      'tool': 'Read',
-    });
+    await fake.ask();
     await automation.settled('claude:permission-1');
     expect(progress.read(), 0);
     await fake.ask(id: 'after-reconnect');
@@ -508,48 +508,50 @@ void main() {
     expect(fake.decisions, ['once', 'once']);
   });
 
-  test('Auto access removes a 404 request and never retries its replay after reconnect', () async {
-    final automation = container.read(sessionAutomationProvider(key).notifier);
-    await automation.setAutoAccess(true);
-    fake.replyStatus = 404;
-    await fake.ask();
-    await until(
-      () => container
-          .read(sessionAutomationProvider(key))
-          .resolved
-          .contains('claude:permission-1'),
-    );
-    await automation.settled('claude:permission-1');
-    expect(fake.decisions, ['once']);
-    expect(chat.read().requests, isEmpty);
-    expect(chat.read().replying, isEmpty);
-    expect(chat.read().progressEntries, isEmpty);
+  test(
+    'bridge resolves an expired request without app retries after reconnect',
+    () async {
+      final automation = container.read(
+        sessionAutomationProvider(key).notifier,
+      );
+      await automation.setAutoAccess(true);
+      fake.replyStatus = 404;
+      await fake.ask();
+      await until(
+        () => container
+            .read(sessionAutomationProvider(key))
+            .resolved
+            .contains('claude:permission-1'),
+      );
+      await automation.settled('claude:permission-1');
+      expect(fake.decisions, ['once']);
+      expect(chat.read().requests, isEmpty);
+      expect(chat.read().replying, isEmpty);
+      expect(chat.read().progressEntries, isEmpty);
 
-    fake.eventsGate = Completer<void>();
-    await fake.dropEvents();
-    await until(() => chat.read().synchronizing && chat.read().error != null);
-    fake.eventsGate!.complete();
-    await until(() => chat.read().canReply);
-    await fake.emit('permission.requested', {
-      'id': 'permission-1',
-      'backend': 'claude',
-      'sessionId': FakeBridge.sessionId,
-      'tool': 'Read',
-    });
-    await automation.setAutoAccess(false);
-    await automation.setAutoAccess(true);
-    await container.read(lanesControllerProvider('server').notifier).refresh();
-    await container.read(chatControllerProvider(key).notifier).reload();
-    await automation.settled('claude:permission-1');
-    expect(fake.decisions, ['once']);
-    expect(
-      fake.requests.where((path) => path.startsWith('POST /permissions/')),
-      ['POST /permissions/permission-1/reply'],
-    );
-    expect(chat.read().requests, isEmpty);
-    expect(chat.read().progressEntries, isEmpty);
-    expect(container.read(sessionAutomationProvider(key)).error, isNull);
-  });
+      fake.eventsGate = Completer<void>();
+      await fake.dropEvents();
+      await until(() => chat.read().synchronizing && chat.read().error != null);
+      fake.eventsGate!.complete();
+      await until(() => chat.read().canReply);
+      await fake.ask(); // The bridge does not republish a completed native ID.
+      await automation.setAutoAccess(false);
+      await automation.setAutoAccess(true);
+      await container
+          .read(lanesControllerProvider('server').notifier)
+          .refresh();
+      await container.read(chatControllerProvider(key).notifier).reload();
+      await automation.settled('claude:permission-1');
+      expect(fake.decisions, ['once']);
+      expect(
+        fake.requests.where((path) => path.startsWith('POST /permissions/')),
+        isEmpty,
+      );
+      expect(chat.read().requests, isEmpty);
+      expect(chat.read().progressEntries, isEmpty);
+      expect(container.read(sessionAutomationProvider(key)).error, isNull);
+    },
+  );
 
   test('once/always/reject replies use bridge IDs; stop interrupts; notifications deduplicate', () async {
     final notices = <NotificationIntent>[];
@@ -753,11 +755,10 @@ void main() {
     await until(() => chat.read().requests.isEmpty);
     expect(
       fake.requests.where((path) => path.startsWith('POST /permissions/')),
-      [
-        'POST /permissions/permission-1/reply',
-        'POST /permissions/still-pending/reply',
-      ],
+      ['POST /permissions/permission-1/reply'],
     );
+    expect(fake.decisions, ['once', 'once']);
+    expect(fake.automated, {'still-pending'});
   });
 
   test(

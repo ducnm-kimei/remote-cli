@@ -462,6 +462,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       state = state.copyWith(saving: false);
       _process();
     } catch (_) {
+      if (!ref.mounted) return;
       if (_bridgeSupported && !_unconfirmedAccess && !_unconfirmedMerge) {
         // A device cache failure cannot roll back a durable server decision.
         if (ref.mounted) {
@@ -632,6 +633,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
           }
         }
       }
+      if (!ref.mounted) return;
       _bridgeSyncFailed = false;
       _applyBridge(record);
       _process();
@@ -649,6 +651,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     required bool mergeChanged,
   }) async {
     if (!_bridgeSupported) await _syncBridgeAutomation();
+    if (!ref.mounted) return;
     final client = _automationClient;
     if (client == null || !_bridgeSupported) return;
     final accessValue = accessChanged || _unconfirmedAccess
@@ -680,6 +683,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
           // A stale flag only causes one harmless resend after restart.
         }
       }
+      if (!ref.mounted) return;
       _bridgeSyncFailed = false;
       _applyBridge(record);
     } catch (_) {
@@ -697,6 +701,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
     await restored;
     if (!ref.mounted) return;
     if (!_bridgeSupported) await _syncBridgeAutomation();
+    if (!ref.mounted) return;
     final bridge = _automationClient?.bridge;
     if (!ref.mounted || bridge == null) return;
     try {

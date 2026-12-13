@@ -9,6 +9,7 @@ import 'package:remote_cli/core/opencode/opencode_diagnostics.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
@@ -125,6 +126,9 @@ void main() {
     lanes.emitEvent(chatEvent('permission.asked', {'id': 'per_new'}));
     gate.complete();
     await refresh.timeout(const Duration(seconds: 3));
+    await container
+        .read(sessionAutomationProvider(chatKey).notifier)
+        .settled('per_new');
     expect(state().requests.single.id, 'per_new');
   });
 

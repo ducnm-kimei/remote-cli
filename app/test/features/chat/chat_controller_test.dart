@@ -7,6 +7,7 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/handoff/handoff_controller.dart';
 import 'package:remote_cli/features/handoff/handoff_policy.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
@@ -126,6 +127,12 @@ void main() {
         'patterns': ['pwd'],
       }),
     );
+    // Native requests are hidden while the bridge evaluates them, but must
+    // already block compaction during that asynchronous window.
+    await expectLater(controller().compact(), throwsStateError);
+    await container
+        .read(sessionAutomationProvider(chatKey).notifier)
+        .settled('per_1');
     expect(state().requests, hasLength(1));
     await expectLater(controller().compact(), throwsStateError);
     expect(client.compactions, 0);

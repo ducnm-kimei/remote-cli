@@ -114,7 +114,7 @@ class SessionTreeTest(archive_tests.AutoArchiveTest):
         self.assertTrue((closed / middle).exists())
         self.assertTrue((closed / leaf).exists())
 
-    def test_one_failed_child_keeps_parent_but_other_children_close(self):
+    def test_one_failed_child_is_reported_but_parent_and_other_children_close(self):
         root, child, ghost = (str(uuid.uuid4()) for _ in range(3))
         root_id, child_id = self.bridge.default_account + ":" + root, self.bridge.default_account + ":" + child
         self.transcript_with(root)
@@ -122,11 +122,19 @@ class SessionTreeTest(archive_tests.AutoArchiveTest):
         self.bridge.session_links.add("claude:" + root_id, "claude:" + child_id)
         self.bridge.session_links.add("claude:" + root_id, "claude:" + self.bridge.default_account + ":" + ghost)
         self.scan()
-        result = self.bridge.archive(root_id, {"archived": True})
-        self.assertFalse(self.flag(root_id).get("archived", False))
+        ghost_id = self.bridge.default_account + ":" + ghost
+        original = self.bridge._force_session
+        def fail_child(sid, allow_missing):
+            if sid == ghost_id:
+                raise rc.ApiError(503, "child_close_failed", "Không đóng được phiên con.")
+            return original(sid, allow_missing)
+        with mock.patch.object(self.bridge, "_force_session", side_effect=fail_child):
+            result = self.bridge.archive(root_id, {"archived": True})
+        self.assertTrue(self.flag(root_id)["archived"])
         self.assertTrue(self.flag(child_id)["archived"])
-        self.assertEqual(len(result["errors"]), 1)
-        self.assertTrue(result["errors"][0]["id"].endswith(ghost))
+        self.assertFalse(self.flag(ghost_id).get("archived", False))
+        self.assertEqual(result["errors"], [{"backend": "claude", "id": ghost_id,
+            "code": "child_close_failed", "message": "Không đóng được phiên con."}])
 
     def lineage_tree(self):
         old, new, old_child, new_child = (str(uuid.uuid4()) for _ in range(4))

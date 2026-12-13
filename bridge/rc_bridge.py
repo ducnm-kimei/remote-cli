@@ -9248,7 +9248,7 @@ class OpenCodePermissions:
                 elif kind in ("session.created", "session.updated"):
                     properties = payload.get("properties", {})
                     self.bridge.remember_opencode_session(properties.get("info", {}))
-                elif kind == "permission.asked":
+                elif kind in ("permission.asked", "permission.v2.asked"):
                     row = payload.get("properties")
                     directory = event.get("directory", "")
                     if isinstance(row, dict):

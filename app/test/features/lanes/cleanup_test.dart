@@ -326,6 +326,8 @@ void main() {
               'archive': true,
               'sessions': true,
               'forceArchive': true,
+              if (backend == AgentBackendId.codex)
+                'protocol': 'app-server-v2-0.174.0',
             },
           }),
         );

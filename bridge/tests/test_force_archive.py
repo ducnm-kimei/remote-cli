@@ -26,6 +26,11 @@ class ForceArchiveTest(unittest.TestCase):
         patch = mock.patch.object(rc, "process_snapshot", side_effect=lambda: self.processes)
         patch.start()
         self.addCleanup(patch.stop)
+        # The new 167 worker must not discover a developer's native daemon from
+        # these archive fixtures. Its HTTP/SSE contract has dedicated tests.
+        patch = mock.patch.object(rc.OpenCodePermissions, "run", lambda worker: worker.bridge.closed.wait())
+        patch.start()
+        self.addCleanup(patch.stop)
         self.addCleanup(self.temp.cleanup)
         # These unit tests exercise archive logic, not the permission socket API.
         # A local stand-in also lets them run in a sandbox without bind access.

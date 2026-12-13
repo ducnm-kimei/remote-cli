@@ -265,6 +265,28 @@ class ServerAutomationTest(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertTrue(all(result["handled"] for result in results))
 
+    def test_opencode_permission_v2_event_uses_same_session_scoped_reservation(self):
+        self.flags("ses_test")
+        listener = rc.OpenCodePermissions(self.bridge)
+        row = {"id": "req_v2", "sessionID": "ses_test", "permission": "bash",
+               "metadata": {"command": "cat file"}}
+        def frame(kind, value):
+            return ("data: " + json.dumps({"directory": "/worktree", "payload": {
+                "type": kind, "properties": value}}) + "\n\n").encode()
+        with patch.object(rc, "urlopen", return_value=io.BytesIO(b'{}')) as post:
+            listener.consume(io.BytesIO(frame("permission.v2.asked", row) +
+                                        frame("permission.asked", row)))
+            self.assertEqual(post.call_count, 1)
+            self.assertTrue(post.call_args.args[0].full_url.endswith(
+                "/permission/req_v2/reply?directory=%2Fworktree"))
+            self.assertEqual(json.loads(post.call_args.args[0].data), {"reply": "once"})
+            # The alias must not grant flags to a different session, or bypass
+            # the manual credential boundary on the enabled session.
+            listener.consume(io.BytesIO(frame("permission.v2.asked", dict(row, sessionID="ses_other"))))
+            listener.consume(io.BytesIO(frame("permission.v2.asked", dict(row, id="secret",
+                metadata={"command": "read -s password"}))))
+            self.assertEqual(post.call_count, 1)
+
     def test_opencode_reconnect_server_connected_sweeps_pending_in_known_directory(self):
         self.flags("ses_test")
         self.bridge.remember_opencode_session({"id": "ses_test", "directory": "/project"})

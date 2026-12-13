@@ -267,6 +267,9 @@ class BridgeSessionClient extends OpencodeClient
     }
     final archived = await bridge.archiveSession(local(id), !restore);
     final session = normalizeSession(archived);
+    // Partial success still changes the server tree. Invalidate both caches
+    // before reporting errors so the next list reflects the actual archive.
+    bridge.expirePageCache();
     _snapshot = null;
     if (archived.hasErrors) {
       throw BridgeArchiveException(session, archived.archiveFailureMessage);

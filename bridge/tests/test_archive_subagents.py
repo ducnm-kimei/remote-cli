@@ -50,22 +50,31 @@ class ArchiveSubagentTest(archive_tests.AutoArchiveTest):
         self.assertTrue(self.flag(child_id)["archived"])
         self.assertTrue(self.flag(root_id)["archived"])
 
-    def test_failed_child_blocks_parent_but_reports_stored_archive(self):
+    def test_failed_child_reports_partial_success_and_stored_archive(self):
         root = str(uuid.uuid4())
         ghost = str(uuid.uuid4())
         root_id = self.node(root)
         self.bridge.session_links.add("claude:" + root_id,
                                       "claude:" + self.bridge.default_account + ":" + ghost)
-        first = self.bridge.archive(root_id, {"archived": True})
-        self.assertFalse(first["archived"])
-        self.assertTrue(first["errors"])
-        self.assertFalse(self.flag(root_id).get("archived", False))
+        child_id = self.bridge.default_account + ":" + ghost
+        original = self.bridge._force_session
 
-        self.bridge._force_mark_archive(root_id)
-        second = self.bridge.archive(root_id, {"archived": True})
-        self.assertTrue(second["archived"])
-        self.assertTrue(second["errors"])
-        self.assertTrue(self.flag(root_id)["archived"])
+        def fail_child(sid, allow_missing):
+            if sid == child_id:
+                raise archive_tests.rc.ApiError(503, "child_close_failed", "Không đóng được phiên con.")
+            return original(sid, allow_missing)
+
+        # Missing transcripts are supported by 166; simulate an actual close
+        # failure instead. The parent still closes, and each failed child keeps
+        # its exact identity/error without claiming it was archived.
+        with archive_tests.mock.patch.object(self.bridge, "_force_session", side_effect=fail_child):
+            for _ in range(2):
+                result = self.bridge.archive(root_id, {"archived": True})
+                self.assertTrue(result["archived"])
+                self.assertEqual(result["errors"], [{"backend": "claude", "id": child_id,
+                    "code": "child_close_failed", "message": "Không đóng được phiên con."}])
+                self.assertTrue(self.flag(root_id)["archived"])
+                self.assertFalse(self.flag(child_id).get("archived", False))
 
     def test_transcriptless_dead_child_allows_automatic_and_manual_parent_archive(self):
         auto_parent, _ = self.transcript(age=3600)

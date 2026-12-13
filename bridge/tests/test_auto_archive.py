@@ -28,8 +28,9 @@ class AutoArchiveTest(unittest.TestCase):
         self.ps = {}
         for patch in (mock.patch.object(rc.time, "time", side_effect=lambda: self.clock),
                       mock.patch.object(rc, "now", side_effect=lambda: rc.timestamp(self.clock)),
-                      mock.patch.object(rc, "process_snapshot", side_effect=lambda: self.ps),
-                      mock.patch.object(rc.Bridge, "_scan_tick", lambda bridge: bridge.closed.wait())):
+                       mock.patch.object(rc, "process_snapshot", side_effect=lambda: self.ps),
+                      mock.patch.object(rc.OpenCodePermissions, "run", lambda worker: worker.bridge.closed.wait()),
+                       mock.patch.object(rc.Bridge, "_scan_tick", lambda bridge: bridge.closed.wait())):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(self.temp.cleanup)

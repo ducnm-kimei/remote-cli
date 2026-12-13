@@ -59,6 +59,7 @@ class OpencodeEvent {
       );
       properties = jsonObject(sync['data']);
     }
+    if (type == 'permission.v2.asked') type = 'permission.asked';
     // Native abort is an end-of-turn acknowledgement. Publishing it as a
     // model error would fail the next outbox item already waiting for stop.
     if (type == 'session.error' &&

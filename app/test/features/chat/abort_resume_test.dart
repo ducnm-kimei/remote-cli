@@ -259,6 +259,23 @@ class _WidgetClient extends FakeChatClient {
   }
 }
 
+class _LegacyWidgetBridge extends RcBridgeClient {
+  _LegacyWidgetBridge()
+    : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'fixture');
+
+  @override
+  Stream<BridgeEvent> get events => const Stream.empty();
+
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    void Function(HttpHeaders)? onResponse,
+  }) async => <String, dynamic>{}; // No automation capability on this fixture.
+}
+
 void main() {
   setUp(() => HttpOverrides.global = null);
   test('only native cancellation errors become a stopped turn', () {
@@ -475,10 +492,7 @@ void main() {
         ..statuses[chatKey.sessionId] = const OpencodeSessionStatus(
           type: 'busy',
         );
-      final bridge = RcBridgeClient(
-        baseUrl: Uri.parse('http://127.0.0.1:1'),
-        password: 'fixture',
-      );
+      final bridge = _LegacyWidgetBridge();
       final client = guardSessionTransport(
         MultiAgentClient(opencode: native, backends: {}, bridge: bridge),
         (_, _) async {},
@@ -498,8 +512,15 @@ void main() {
           progressPromptProvider.overrideWith((ref) async => 'fixture'),
         ],
       );
-      addTearDown(() async {
+      var disposed = false;
+      void disposeContainer() {
+        if (disposed) return;
+        disposed = true;
         container.dispose();
+      }
+
+      addTearDown(() async {
+        disposeContainer();
         native.close();
         client.close();
         await bridge.close();
@@ -576,7 +597,8 @@ void main() {
       expect(native.replies, isEmpty);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
-      container.dispose();
+      disposeContainer();
+      await tester.pump();
     },
   );
 }
