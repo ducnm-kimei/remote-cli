@@ -94,25 +94,28 @@ void main() {
     state();
   });
 
-  test('partial archive applies parent state before reporting child failure', () async {
-    final partial = _PartialArchiveClient()
-      ..projectList = [project]
-      ..sessionLists = client.sessionLists;
-    manager.clients['server'] = partial;
-    ready();
-    await flushAsync();
-    await expectLater(
-      controller().archiveLane(state().lanes['ses_1']!),
-      throwsA(
-        isA<BridgeArchiveException>().having(
-          (error) => error.message,
-          'message',
-          contains('Codex child'),
+  test(
+    'partial archive applies parent state before reporting child failure',
+    () async {
+      final partial = _PartialArchiveClient()
+        ..projectList = [project]
+        ..sessionLists = client.sessionLists;
+      manager.clients['server'] = partial;
+      ready();
+      await flushAsync();
+      await expectLater(
+        controller().archiveLane(state().lanes['ses_1']!),
+        throwsA(
+          isA<BridgeArchiveException>().having(
+            (error) => error.message,
+            'message',
+            contains('Codex child'),
+          ),
         ),
-      ),
-    );
-    expect(state().lanes['ses_1']!.archivedAt, isNotNull);
-  });
+      );
+      expect(state().lanes['ses_1']!.archivedAt, isNotNull);
+    },
+  );
 
   test('explicit bridge archive flag clears an old OpenCode archive', () async {
     ready();

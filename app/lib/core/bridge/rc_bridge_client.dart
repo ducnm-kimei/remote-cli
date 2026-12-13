@@ -857,10 +857,7 @@ class RcBridgeClient {
       await request(
         'POST',
         '${_sessionPath(sessionId)}/automation',
-        body: {
-          if (autoAccess != null) 'autoAccess': autoAccess,
-          if (autoMerge != null) 'autoMerge': autoMerge,
-        },
+        body: {'autoAccess': ?autoAccess, 'autoMerge': ?autoMerge},
       ),
     ),
   );

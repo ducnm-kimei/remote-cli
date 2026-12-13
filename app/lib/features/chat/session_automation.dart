@@ -991,8 +991,9 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
   String _blockReason(PendingAutoPermission pending) {
     final reason = pending.request.metadata['automationReason'];
     if (reason is String && reason.isNotEmpty) return reason;
-    if (_remoteReasons[pending.request.id] case final String reason)
+    if (_remoteReasons[pending.request.id] case final String reason) {
       return reason;
+    }
     if (_bridgeSyncFailed) {
       return 'chưa đồng bộ được cờ với bridge; bạn có thể duyệt tay';
     }
@@ -1128,8 +1129,9 @@ class SessionAutomationHub {
           }
           if (event.backend != 'opencode' ||
               event.type != 'permission.automated' ||
-              event.sessionId.isEmpty)
+              event.sessionId.isEmpty) {
             return;
+          }
           final key = (serverId: serverId, sessionId: event.sessionId);
           _keys.add(key);
           ref

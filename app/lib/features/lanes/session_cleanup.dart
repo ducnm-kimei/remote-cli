@@ -192,7 +192,9 @@ class SessionCleanupService {
           await ref
               .read(sessionPreferencesProvider.notifier)
               .setFlags(key, archived: false);
-          if (session.hasErrors) throw StateError(session.archiveFailureMessage);
+          if (session.hasErrors) {
+            throw StateError(session.archiveFailureMessage);
+          }
           return null;
         }
       }

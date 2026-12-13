@@ -136,7 +136,9 @@ void main() {
       UncontrolledProviderScope(
         container: container,
         child: SheetTestApp(
-          home: GlobalLanesScreen(initialServerId: allServers ? null : 'server'),
+          home: GlobalLanesScreen(
+            initialServerId: allServers ? null : 'server',
+          ),
         ),
       ),
     );
@@ -383,13 +385,14 @@ void main() {
       expect(find.text('Task 167'), findsOneWidget);
       final parentX = tester.getTopLeft(find.text('Điều phối')).dx;
       for (final id in ['166', '167']) {
-        expect(tester.getTopLeft(find.text('Task $id')).dx, greaterThan(parentX));
+        expect(
+          tester.getTopLeft(find.text('Task $id')).dx,
+          greaterThan(parentX),
+        );
       }
       expect(find.text('└'), findsNWidgets(2));
       await tester.tap(
-        find.byKey(
-          const ValueKey('session-toggle-server/claude:orchestrator'),
-        ),
+        find.byKey(const ValueKey('session-toggle-server/claude:orchestrator')),
       );
       await tester.pumpAndSettle();
       expect(find.text('Task 166'), findsNothing);

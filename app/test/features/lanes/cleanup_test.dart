@@ -90,7 +90,7 @@ class _ArchiveWire extends RcBridgeClient {
   }) async {
     if (method == 'PATCH') {
       patches.add(Map.of(body!));
-      archived = responseArchived ?? body!['archived'] as bool;
+      archived = responseArchived ?? body['archived'] as bool;
       return row;
     }
     if (path == '/sessions') {

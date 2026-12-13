@@ -167,8 +167,9 @@ class _PermissionAutomationWire extends RcBridgeClient {
     Future<void>? cancelWhen,
     void Function(HttpHeaders)? onResponse,
   }) async {
-    if (path == '/info?auth=false')
+    if (path == '/info?auth=false') {
       return {'opencodePermissionAutomation': true};
+    }
     if (path == '/automation/evaluate') {
       evaluations++;
       return verdict.future;
