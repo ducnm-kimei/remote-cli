@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -47,6 +48,26 @@ class _GoldenBridgeWire extends RcBridgeClient {
     : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'fixture');
   @override
   Stream<BridgeEvent> get events => const Stream.empty();
+
+  final evaluations = <Map<String, dynamic>>[];
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    expect(method, 'POST');
+    expect(path, '/automation/evaluate');
+    evaluations.add(body!);
+    return {
+      'handled': false,
+      'reason': 'Auto access và Auto merge đang tắt cho session này',
+    };
+  }
 }
 
 class _FixtureClient extends BridgeSessionClient {
@@ -267,6 +288,13 @@ void main() {
       expect(find.byType(ActivityBlockView), findsAtLeastNWidgets(1));
       expect(find.byType(ActivityStep), findsNothing);
       expect(find.byType(PermissionCard), findsOneWidget);
+      expect((client.bridge as _GoldenBridgeWire).evaluations, [
+        {
+          'session': {'backend': 'claude', 'id': FakeBridge.sessionId},
+          'tool': 'Read',
+          'input': <String, dynamic>{},
+        },
+      ]);
       expect(
         find.text(
           'Chưa tự duyệt: Auto access và Auto merge đang tắt cho session này',
