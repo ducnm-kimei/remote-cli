@@ -81,6 +81,80 @@ class _UpgradingBridge extends RcBridgeClient {
 }
 
 void main() {
+  for (final backend in automationBackends) {
+    test(
+      'unsupported $backend default off has no global error but explains manual requests',
+      () async {
+        final h = AutomationHarness();
+        addTearDown(h.dispose);
+        final automation = h.automation(backend);
+        await automation.restored;
+        await automation.refreshFromBridge();
+        final request = h.request(backend, 'manual-default');
+        automation.observe(request, '/project');
+        await automation.settled(request.id);
+
+        final state = h.container.read(
+          sessionAutomationProvider(AutomationHarness.key(backend)),
+        );
+        expect(state.enabled, isFalse);
+        expect(state.saving, isFalse);
+        expect(state.bridgeManaged, isFalse);
+        expect(state.error, isNull);
+        expect(state.visibleRequests.single.id, request.id);
+        expect(state.reasons[request.id], contains('cần cập nhật bridge'));
+        expect(automation.beginManual(request.id), isTrue);
+        expect(h.replies(backend), isEmpty);
+      },
+    );
+  }
+
+  for (final record in [
+    const SessionPolicyRecord(
+      policy: SessionPermissionPolicy(autoAccess: true),
+    ),
+    const SessionPolicyRecord(policy: SessionPermissionPolicy(autoMerge: true)),
+    const SessionPolicyRecord(unconfirmedAccess: true),
+    const SessionPolicyRecord(unconfirmedMerge: true),
+  ]) {
+    test('unsupported bridge retains upgrade notice for saved intent '
+        '${record.policy.autoAccess}/${record.policy.autoMerge}/'
+        '${record.unconfirmedAccess}/${record.unconfirmedMerge}', () async {
+      const backend = AgentBackendId.claude;
+      final storage = FakeSecureStore();
+      await SessionPolicyStore(storage)
+          .write(sessionPolicyKey(AutomationHarness.key(backend)), record);
+      final h = AutomationHarness(storage: storage);
+      addTearDown(h.dispose);
+      final automation = h.automation(backend);
+      await automation.restored;
+      await automation.refreshFromBridge();
+      final state = h.container.read(
+        sessionAutomationProvider(AutomationHarness.key(backend)),
+      );
+      expect(state.error, contains('cần cập nhật bridge'));
+      expect(state.error, contains('Cờ chưa được đồng bộ xuống bridge'));
+      expect(state.bridgeManaged, isFalse);
+      expect(h.claude.automationWrites, isEmpty);
+      expect(h.replies(backend), isEmpty);
+    });
+  }
+
+  test('unsupported default off preserves a real cache read error', () async {
+    const backend = AgentBackendId.claude;
+    final h = AutomationHarness(storage: FakeSecureStore()..failReads = true);
+    addTearDown(h.dispose);
+    final automation = h.automation(backend);
+    await automation.restored;
+    await automation.refreshFromBridge();
+    expect(
+      h.container
+          .read(sessionAutomationProvider(AutomationHarness.key(backend)))
+          .error,
+      contains('Không đọc được chế độ tự duyệt'),
+    );
+  });
+
   test('old 1.5.4 bridge reports deferred flags then rediscovers upgraded session ownership', () async {
     final bridge = _UpgradingBridge();
     addTearDown(bridge.close);
@@ -101,6 +175,8 @@ void main() {
       sessionAutomationProvider(chatKey).notifier,
     );
     await automation.restored;
+    await automation.refreshFromBridge();
+    expect(container.read(sessionAutomationProvider(chatKey)).error, isNull);
     await automation.setAutoAccess(true);
     await flushAutomation();
     var state = container.read(sessionAutomationProvider(chatKey));

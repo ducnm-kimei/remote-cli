@@ -607,9 +607,17 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       }
     }
     if (!_bridgeSupported) {
+      // Missing automation is only a global error when a policy is enabled or
+      // a device choice still needs acknowledgement. Manual cards keep their
+      // unsupported reason even when both switches are off by default.
+      final needsAutomation =
+          state.enabled ||
+          state.saving ||
+          _unconfirmedAccess ||
+          _unconfirmedMerge;
       state = state.copyWith(
         bridgeManaged: false,
-        error: _unsupportedBridgeReason,
+        error: needsAutomation ? _unsupportedBridgeReason : null,
       );
       _process();
       return;
