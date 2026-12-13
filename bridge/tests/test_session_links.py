@@ -227,6 +227,36 @@ class BridgeTreeTest(unittest.TestCase):
     flag = archive_tests.AutoArchiveTest.flag
     value = archive_tests.AutoArchiveTest.value
 
+    def test_spawned_codex_child_of_managed_runtime_keeps_link_and_environment_cache(self):
+        self.bridge.auto_archive_minutes = 0
+        parent, _ = self.transcript(age=0)
+        native = "22222222-2222-2222-2222-222222222222"
+        child = "cdx:" + native
+        with self.bridge.lock, self.bridge.db:
+            self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (child, rc.encode({
+                "id": child, "backend": "codex", "directory": str(self.work)})))
+        runtime = mock.Mock()
+        runtime.process.pid = 100
+        runtime.process.poll.return_value = None
+        self.bridge.runtimes[parent] = runtime
+        self.ps = {
+            100: {"ppid": 1, "started": self.clock, "backend": "claude",
+                  "nativeId": parent.split(":")[-1], "headless": True},
+            200: {"ppid": 100, "started": self.clock, "backend": "codex",
+                  "nativeId": native, "headless": True},
+        }
+        environment = {"CLAUDE_CODE_SESSION_ID": parent.split(":")[-1]}
+        try:
+            with mock.patch.object(rc, "read_process_environment", return_value=environment) as read:
+                self.scan()
+                self.scan()
+            read.assert_called_once_with(200)
+            self.assertEqual(self.bridge.session_links.parent("codex:" + native), "claude:" + parent)
+            self.assertIn(child, self.bridge.process_live)
+            self.assertEqual(self.bridge.process_environment_cache[200][1], environment)
+        finally:
+            self.bridge.runtimes.pop(parent, None)
+
     def request(self, method, path, body):
         if not hasattr(self, "server"):
             self.server = rc.BridgeHTTPServer(0, self.bridge)

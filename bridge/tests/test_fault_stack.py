@@ -23,12 +23,12 @@ class FaultHandlerTest(unittest.TestCase):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
-            environment = dict(os.environ, HOME=str(home))
+            environment = dict(os.environ, HOME=".")
             process = subprocess.Popen(
                 [sys.executable, str(ROOT / "bridge/rc_bridge.py"), "--port", str(port),
                  "--auto-archive-minutes", "0"],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=environment, text=True,
+                env=environment, cwd=home, text=True,
             )
             try:
                 process.stdin.write("fixture-password\n")

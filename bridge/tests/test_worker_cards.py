@@ -485,13 +485,13 @@ class OpenCodeWorkerCardsTest(unittest.TestCase):
     """161: an OpenCode child session (parentID) is a card in its opener's chat."""
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="opencode-workers-")
+        self.temp = tempfile.TemporaryDirectory(prefix="ow-")
         self.work = Path(self.temp.name)
         self.home = self.work / "home"
         self.storage = self.home / ".local/share/opencode/storage"
         (self.storage / "session" / "p").mkdir(parents=True)
         (self.storage / "todo").mkdir(parents=True)
-        self.bridge = rc.Bridge("pw", state=self.work / "state", binary=False, agy_binary=False,
+        self.bridge = rc.Bridge("pw", state=self.work / "s", binary=False, agy_binary=False,
                                 home=self.home, heartbeat_seconds=0.05)
         self.directory = self.work / "proj-S15-09"
         self.directory.mkdir()

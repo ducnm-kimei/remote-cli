@@ -61,6 +61,33 @@ class CodexSessionsTest(unittest.TestCase):
         path.write_text(json.dumps(threads))
         return "cdx:" + native
 
+    def test_relation_reads_native_metadata_without_history_or_local_cache_assumptions(self):
+        idle = self.native_thread()
+        active = self.native_thread()
+        fixture_path = self.state / "codex-fixture.json"
+        threads = json.loads(fixture_path.read_text())
+        threads[active[4:]]["status"] = {"type": "active", "activeFlags": []}
+        fixture_path.write_text(json.dumps(threads))
+        with self.bridge.lock, self.bridge.db:
+            self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (active, json.dumps({
+                "id": active, "nativeId": active[4:], "backend": "codex", "state": "finished", "status": "idle"})))
+            self.bridge.db.execute("INSERT INTO session_flags(id,archived) VALUES (?,1)", (active,))
+        with mock.patch.object(self.bridge, "inspect_session", side_effect=AssertionError("inspect")), \
+                mock.patch.object(rc, "process_snapshot", side_effect=AssertionError("ps")) as ps:
+            self.assertIs(self.bridge.relation_closed(self.bridge.relation_key("codex", idle), seen=True), False)
+            self.assertIs(self.bridge.relation_closed(self.bridge.relation_key("codex", active), seen=True), False)
+            missing = self.bridge.relation_key("codex", "cdx:" + str(uuid.uuid4()))
+            self.assertIs(self.bridge.relation_closed(missing, seen=True), True)
+            self.assertIsNone(self.bridge.relation_closed(missing, seen=False))
+            ps.assert_not_called()
+        reads = [row for row in self.audit() if row.get("method") == "thread/read"]
+        self.assertEqual(len(reads), 4)
+        self.assertTrue(all(row["params"]["includeTurns"] is False for row in reads))
+        self.assertFalse(any(row.get("method") in ("thread/resume", "thread/turns/list", "thread/items/list", "turn/start")
+                             for row in self.audit()))
+        with self.bridge.lock:
+            self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (idle,)).fetchone())
+
     def prompt(self, sid, text="answer", pid=None, **extra):
         return self.request("POST", "/sessions/" + sid + "/prompt", {"id": pid or str(uuid.uuid4()), "text": text, **extra})
 
