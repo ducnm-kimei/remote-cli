@@ -31,6 +31,11 @@ class ForceArchiveTest(unittest.TestCase):
         patch = mock.patch.object(rc.OpenCodePermissions, "run", lambda worker: worker.bridge.closed.wait())
         patch.start()
         self.addCleanup(patch.stop)
+        # Native API calls in this fixture must never reach a real daemon.
+        patch = mock.patch.object(rc, "urlopen", side_effect=rc.HTTPError(
+            "http://fixture", 404, "Fixture native session missing", {}, None))
+        patch.start()
+        self.addCleanup(patch.stop)
         self.addCleanup(self.temp.cleanup)
         # These unit tests exercise archive logic, not the permission socket API.
         # A local stand-in also lets them run in a sandbox without bind access.
@@ -510,6 +515,102 @@ class ForceArchiveTest(unittest.TestCase):
                 interrupt = calls[-3]
                 self.assertEqual(interrupt.get_method(), "POST")
                 self.assertIn("/interrupt?" if v2 else "/abort?", interrupt.full_url)
+
+    def opencode_api(self, ids, v2):
+        rows = {sid: {"id": sid, "directory": str(self.work), "archived": False,
+                      "time": {"archived": 0}} for sid in ids}
+        mutations = []
+
+        def request(req, timeout):
+            url = rc.urlsplit(req if isinstance(req, str) else req.full_url)
+            method = "GET" if isinstance(req, str) else req.get_method()
+            if v2 and not url.path.startswith("/api/"):
+                raise rc.HTTPError(url.geturl(), 404, "Fixture v2 only", {}, None)
+            prefix = "/api/session/" if v2 else "/session/"
+            self.assertTrue(url.path.startswith(prefix), url.path)
+            sid, *action = url.path[len(prefix):].split("/")
+            self.assertIn(sid, rows)
+            location = "location[directory]" if v2 else "directory"
+            self.assertEqual(rc.parse_qs(url.query).get(location), [str(self.work)])
+            if method == "PATCH":
+                body = json.loads(req.data)
+                if v2:
+                    self.assertEqual(body, {"archived": True})
+                    rows[sid]["archived"] = True
+                else:
+                    self.assertEqual(set(body), {"time"})
+                    self.assertGreater(body["time"]["archived"], 0)
+                    rows[sid]["time"] = body["time"]
+                mutations.append((method, sid))
+            elif method == "POST":
+                self.assertEqual(action, ["interrupt" if v2 else "abort"])
+                mutations.append((method, sid))
+            else:
+                self.assertEqual(method, "GET")
+                self.assertEqual(action, [])
+            return io.BytesIO(json.dumps({"data": rows[sid]} if v2 else rows[sid]).encode())
+
+        return request, rows, mutations
+
+    def test_manual_opencode_leaf_archives_native_once_and_survives_refresh(self):
+        for v2 in (False, True):
+            with self.subTest(v2=v2):
+                sid, _ = self.session(backend="opencode")
+                request, rows, mutations = self.opencode_api([sid], v2)
+                with mock.patch.object(rc, "urlopen", side_effect=request):
+                    result = self.bridge.archive(sid, {"archived": True})
+                    self.assertTrue(result["archived"])
+                    self.assertNotIn("warning", result)
+                    self.assertEqual(mutations, [("PATCH", sid)])
+                    self.assertTrue(rows[sid]["archived"] if v2 else rows[sid]["time"]["archived"])
+                    prefix = "/api" if v2 else ""
+                    location = "location[directory]" if v2 else "directory"
+                    url = "http://fixture" + prefix + "/session/" + sid + "?" + rc.urlencode({
+                        location: str(self.work)})
+                    with rc.urlopen(url, timeout=2) as response:
+                        native = json.load(response)
+                    native = native.get("data", native)
+                    self.assertTrue(native["archived"] if v2 else native["time"]["archived"])
+                    self.bridge.remember_opencode_session(native)
+                    self.bridge.refresh_snapshot(force=True)
+                    self.assertTrue(self.flag(sid)["archived"])
+                    self.assertTrue(self.bridge.archive(sid, {"archived": True})["archived"])
+                    self.assertEqual(mutations, [("PATCH", sid)])
+                    self.assertEqual(self.flag(sid)["archivedBy"], "manual")
+                    self.assertIsNone(self.flag(sid).get("forceClosedAt"))
+                    restored = self.bridge.archive(sid, {"archived": False})
+                    self.assertFalse(restored["archived"])
+                    self.assertIsNotNone(self.flag(sid)["restoreHold"])
+                    self.assertEqual(mutations, [("PATCH", sid)])
+
+    def test_manual_opencode_tree_archives_native_nodes_once_without_touching_unrelated(self):
+        for v2 in (False, True):
+            with self.subTest(v2=v2):
+                parent, child, outside = [self.session(backend="opencode")[0] for _ in range(3)]
+                self.bridge.session_links.add("opencode:" + parent, "opencode:" + child)
+                request, rows, mutations = self.opencode_api([parent, child, outside], v2)
+                with mock.patch.object(rc, "urlopen", side_effect=request):
+                    result = self.bridge.archive(parent, {"archived": True})
+                self.assertTrue(result["archived"])
+                self.assertNotIn("warning", result)
+                self.assertEqual(mutations, [("POST", child), ("PATCH", child),
+                                             ("POST", parent), ("PATCH", parent)])
+                for sid in (parent, child):
+                    self.assertTrue(self.flag(sid)["archived"])
+                    self.assertIsNotNone(self.flag(sid)["forceClosedAt"])
+                self.assertFalse(self.flag(outside).get("archived"))
+                self.assertFalse(rows[outside]["archived"])
+                self.assertEqual(rows[outside]["time"]["archived"], 0)
+
+    def test_manual_opencode_leaf_native_unavailable_preserves_local_fallback_and_restore(self):
+        sid, _ = self.session(backend="opencode")
+        result = self.bridge.archive(sid, {"archived": True})
+        self.assertTrue(result["archived"])
+        self.assertEqual(result["warning"], "native_archive_unconfirmed")
+        self.assertEqual(result["warnings"][0]["id"], sid)
+        self.assertEqual(self.flag(sid)["archivedBy"], "manual")
+        self.assertIsNone(self.flag(sid).get("forceClosedAt"))
+        self.assertFalse(self.bridge.archive(sid, {"archived": False})["archived"])
 
 
 if __name__ == "__main__":

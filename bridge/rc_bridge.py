@@ -15693,6 +15693,11 @@ class Bridge:
             existing = self.flag(session["id"])
             if body["archived"] and existing.get("archived") and existing.get("archivedBy") == "manual":
                 return self.apply_flags(session, restore=False)  # Keep a concurrent manual archive.
+            native_warning = False
+            if manual_archive and not missing and session["backend"] == "opencode":
+                # The app delegates ordinary archive to the bridge too. Archive
+                # native state once, without interrupting an idle leaf's CLI.
+                native_warning = not self._archive_opencode(session)
             self.set_archive(session["id"], body["archived"], self.activity_time(session, existing),
                              manual=not automatic, reason=body.get("reason") if automatic else None,
                              native=not missing)
@@ -15701,6 +15706,11 @@ class Bridge:
                 session["autoArchiveEligible"] = False
             self.apply_flags(session, restore=False)
             self.bus.emit("session.updated", session["id"], session, session["backend"])
+            if native_warning:
+                return dict(session, warning="native_archive_unconfirmed", warnings=[{
+                    "backend": session["backend"], "id": session["id"], "archived": True,
+                    "code": "native_archive_unconfirmed",
+                    "message": "Đã lưu trữ trên bridge; chưa xác nhận được OpenCode đã lưu trữ."}])
             return session
 
     def _claude_registry_processes(self, session, processes, excluded):
@@ -15874,10 +15884,14 @@ class Bridge:
 
     def _force_archive_opencode(self, session):
         """Interrupt and archive one verified OpenCode session through its local server."""
+        return self._archive_opencode(session, interrupt=True)
+
+    def _archive_opencode(self, session, interrupt=False):
+        """Archive one verified native session; only force close interrupts it."""
         base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
         sid = session["id"]
         directory = session.get("directory")
-        for prefix, interrupt in (("", "abort"), ("/api", "interrupt")):
+        for prefix, interrupt_method in (("", "abort"), ("/api", "interrupt")):
             api = base + prefix + "/session/" + sid
             location = "location[directory]" if prefix else "directory"
             query = "?" + urlencode({location: directory}) if directory else ""
@@ -15896,11 +15910,12 @@ class Bridge:
             directory = row.get("directory") or directory
             query = "?" + urlencode({location: directory}) if directory else ""
             stopped = True
-            try:
-                with urlopen(Request(api + "/" + interrupt + query, method="POST"), timeout=3):
-                    pass
-            except OSError:
-                stopped = False
+            if interrupt:
+                try:
+                    with urlopen(Request(api + "/" + interrupt_method + query, method="POST"), timeout=3):
+                        pass
+                except OSError:
+                    stopped = False
             body = {"archived": True} if prefix else {"time": {"archived": int(time.time() * 1000)}}
             try:
                 request = Request(api + query, encode(body).encode(), {"Content-Type": "application/json"},
