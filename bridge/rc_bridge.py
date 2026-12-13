@@ -6604,7 +6604,19 @@ class CodexAdapter:
             cursor = following
         raise codex_protocol_error()
 
+    @contextmanager
+    def _database(self):
+        # Entries such as force-close also run outside the facade lock. Own the
+        # complete SQL/cursor/commit scope here; never rely on checked() for it.
+        with self.bridge.lock:
+            self.bridge.check_open()
+            yield
+
     def normalize(self, thread):
+        with self._database():
+            return self._normalize(thread)
+
+    def _normalize(self, thread):
         if (not isinstance(thread, dict) or not isinstance(thread.get("id"), str) or
                 not re.fullmatch(UUID_PATTERN, thread["id"]) or not isinstance(thread.get("cwd"), str) or
                 not os.path.isabs(thread["cwd"]) or any(type(thread.get(key)) is not int for key in ("createdAt", "updatedAt"))):
@@ -6704,14 +6716,17 @@ class CodexAdapter:
         self.response_versions[native] = (version, time.monotonic())
 
     def session(self, sid, processes=None, include_history=True):
+        with self.bridge.lock:
+            self.bridge.check_open()
         result = self.call("thread/read", {"threadId": sid[4:], "includeTurns": False})
         value = self.normalize(result.get("thread"))
         if value["id"] != sid:
             raise codex_protocol_error()
         if include_history:
             self.response_metadata(value)
-        self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
-        self.bridge.db.commit()
+        with self._database():
+            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
+            self.bridge.db.commit()
         return self.decorate(value, processes)
 
     def decorate(self, value, processes=None):
@@ -6720,9 +6735,12 @@ class CodexAdapter:
         live, _, _ = self.external(value["nativeId"], value.get("directory"), processes)
         if live:
             value.update(liveOnTerminal=True, liveKind="interactive", status="active", state="running")
-        return self.bridge.apply_flags(value, restore=False)
+        with self._database():
+            return self.bridge.apply_flags(value, restore=False)
 
     def session_page(self, limit, before, directory, archived):
+        with self.bridge.lock:
+            self.bridge.check_open()
         if before:
             try:
                 position = json.loads(base64.urlsafe_b64decode(before).decode())
@@ -6744,16 +6762,20 @@ class CodexAdapter:
             for page in self.pages("thread/list", dict(params, archived=bucket)):
                 for thread in page:
                     value = self.normalize(thread)
-                    flag = self.bridge.flag(value["id"])
-                    if bool(flag.get("archived")) != bucket:
-                        self.bridge.set_archive(value["id"], bucket,
-                            self.bridge.activity_time(value, flag), native=False)
+                    with self._database():
+                        flag = self.bridge.flag(value["id"])
+                        if bool(flag.get("archived")) != bucket:
+                            self.bridge.set_archive(value["id"], bucket,
+                                self.bridge.activity_time(value, flag), native=False)
                     rows[value["id"]] = self.decorate(value, processes)
-        selected = self.bridge.list_window(rows.values(), limit)
+        with self._database():
+            selected = self.bridge.list_window(rows.values(), limit)
         for value in selected:
             self.response_metadata(value)
-            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
-        self.bridge.db.commit()
+        with self._database():
+            for value in selected:
+                self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
+            self.bridge.db.commit()
         return [value for value in selected if (not directory or value["directory"] == directory) and
                 (archived is None or value["archived"] == archived)], None
 
@@ -6894,12 +6916,16 @@ class CodexAdapter:
         draft = isinstance(rollout, str) and os.path.isabs(rollout) and not os.path.isfile(rollout)
         lease = self.lock_session(sid) if draft else None
         try:
-            self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (sid, encode(value)))
-            if create_key:
-                self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, sid))
-            self.bridge.db.commit()
+            with self._database():
+                try:
+                    self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (sid, encode(value)))
+                    if create_key:
+                        self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, sid))
+                    self.bridge.db.commit()
+                except BaseException:
+                    self.bridge.db.rollback()
+                    raise
         except BaseException:
-            self.bridge.db.rollback()
             if lease:
                 lease.close()
             raise
@@ -6971,7 +6997,8 @@ class CodexAdapter:
         turns = {turn["id"]: turn for turn in self.turns(value["nativeId"])}
         local_cutoff = None
         if before:
-            cursor = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (value["id"], before)).fetchone()
+            with self._database():
+                cursor = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (value["id"], before)).fetchone()
             cursor = json.loads(cursor[0]) if cursor else None
             if cursor and cursor["role"] == "system":
                 local_cutoff = cursor["createdAt"]
@@ -6999,15 +7026,16 @@ class CodexAdapter:
         return self.overlay(value["id"], list(reversed(result)), limit, before)
 
     def overlay(self, sid, native, limit, before):
-        stored = [json.loads(row[0]) for row in self.bridge.db.execute(
-            "SELECT value FROM messages WHERE session=? ORDER BY rowid DESC LIMIT ?", (sid, limit * 2))]
-        cutoff = None
-        if before:
-            row = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (sid, before)).fetchone()
-            cutoff = json.loads(row[0])["createdAt"] if row else None
-            if cutoff is None:
-                # Native cursor timestamps are stable even when item timestamps are absent.
-                cutoff = native[-1]["createdAt"] if native else None
+        with self._database():
+            stored = [json.loads(row[0]) for row in self.bridge.db.execute(
+                "SELECT value FROM messages WHERE session=? ORDER BY rowid DESC LIMIT ?", (sid, limit * 2))]
+            cutoff = None
+            if before:
+                row = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (sid, before)).fetchone()
+                cutoff = json.loads(row[0])["createdAt"] if row else None
+                if cutoff is None:
+                    # Native cursor timestamps are stable even when item timestamps are absent.
+                    cutoff = native[-1]["createdAt"] if native else None
         merged = {message["id"]: message for message in native}
         for message in reversed(stored):
             if native and message["id"] not in merged and message["role"] != "system" and message["createdAt"] < native[0]["createdAt"]:
@@ -7161,18 +7189,23 @@ class CodexAdapter:
     def force_archive(self, sid):
         """Close one Codex turn regardless of protection, then archive its thread."""
         value = self.session(sid, include_history=False)
-        runtime = self.bridge.runtimes.get(sid)
-        if runtime is not None and runtime.status == "busy":
-            runtime.stopping = True
-            self.bridge.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
+        with self._database():
+            runtime = self.bridge.runtimes.get(sid)
+            busy = runtime is not None and runtime.status == "busy"
+            if busy:
+                runtime.stopping = True
+                turn_id = runtime.turn_id
+                self.bridge.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
+        if busy:
             try:
-                self.call("turn/interrupt", {"threadId": value["nativeId"], "turnId": runtime.turn_id})
+                self.call("turn/interrupt", {"threadId": value["nativeId"], "turnId": turn_id})
             except ApiError:
                 pass
             runtime.turn_done.wait(8)
         self.call("thread/archive", {"threadId": value["nativeId"]})
-        self.bridge.runtimes.pop(sid, None)
-        self.forget_loaded(sid)
+        with self._database():
+            self.bridge.runtimes.pop(sid, None)
+            self.forget_loaded(sid)
 
     def delete(self, sid, body):
         if body.get("confirmed") is not True:
@@ -7184,12 +7217,14 @@ class CodexAdapter:
         # Native deletion requires an archived thread. Both actions belong to the
         # explicit permanent-delete confirmation; no filesystem deletion fallback.
         if not value.get("archived"):
-            self.bridge.set_archive(sid, True, self.bridge.activity_time(value, self.bridge.flag(sid)), manual=True)
+            with self._database():
+                self.bridge.set_archive(sid, True, self.bridge.activity_time(value, self.bridge.flag(sid)), manual=True)
         self.call("thread/delete", {"threadId": value["nativeId"]})
-        for table, column in (("sessions", "id"), ("messages", "session"), ("prompts", "session"),
-                              ("session_flags", "id"), ("session_creates", "session")):
-            self.bridge.db.execute("DELETE FROM " + table + " WHERE " + column + "=?", (sid,))
-        self.bridge.db.commit()
+        with self._database():
+            for table, column in (("sessions", "id"), ("messages", "session"), ("prompts", "session"),
+                                  ("session_flags", "id"), ("session_creates", "session")):
+                self.bridge.db.execute("DELETE FROM " + table + " WHERE " + column + "=?", (sid,))
+            self.bridge.db.commit()
         self.bridge.runtimes.pop(sid, None)
         self.forget_loaded(sid)
         self.response_versions.pop(value["nativeId"], None)
@@ -7201,7 +7236,7 @@ class CodexAdapter:
             return 0
         cutoff = time.time() - self.bridge.auto_archive_minutes * 60
         changed = 0
-        with self.bridge.lock:
+        with self._database():
             stored = list(self.bridge.db.execute("SELECT id,value FROM sessions WHERE id LIKE 'cdx:%'"))
             for sid, raw in stored:
                 flag, value = self.bridge.flag(sid), json.loads(raw)
@@ -8781,8 +8816,7 @@ class LiveSessionWatcher:
         codex_root = Path(codex_home) if codex_home else home / ".codex"
         specs.append({"kind": "codex", "root": codex_root / "sessions", "depth": 3,
                       "match": self._codex_match, "backend": "codex", "account": None})
-        data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
-        specs.append({"kind": "opencode", "root": data / "opencode" / "storage" / "session", "depth": 2,
+        specs.append({"kind": "opencode", "root": self.bridge._opencode_storage() / "session", "depth": 2,
                       "match": self._opencode_match, "backend": "opencode", "account": None})
         agy = os.environ.get("RC_AGY_HOME")
         roots = [Path(agy)] if agy else [home / name for name in
@@ -9596,6 +9630,10 @@ class Bridge:
                 "SELECT id,force_closed_at FROM session_flags WHERE archived=1 AND force_closed_at IS NOT NULL")}
         self.legacy_projects = projects is not None
         self.home = Path(home or Path.home())
+        # An explicit HOME is an isolated profile. Only the default daemon
+        # profile inherits ambient XDG; bind the choice for this bridge lifetime.
+        self.data_home = (Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local/share"))
+                          if home is None else self.home / ".local/share")
         self.attach_policy = load_attach_policy(self.home, self.log)
         self.account_registry = AccountRegistry(self.state, self.home)
         self.login_session = login_session_info(self.home)
@@ -12745,8 +12783,7 @@ class Bridge:
 
     def _opencode_session_exists(self, sid):
         try:
-            data = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
-            root = data / "opencode" / "storage" / "session"
+            root = self._opencode_storage() / "session"
             if not root.is_dir():
                 return False
             for project in root.iterdir():
@@ -12910,8 +12947,27 @@ class Bridge:
         """Runtime ownership excludes the root, not the sessions it launches."""
         roots = set(registry) & set(excluded)
         descendants = excluded_processes(processes, roots) - roots
+        owned_descendants = set()
+        for pid in descendants:
+            row = processes.get(pid, {})
+            native = row.get("nativeId")
+            if not native:
+                continue
+            ancestor, seen = row.get("ppid"), {pid}
+            while ancestor and ancestor not in seen:
+                seen.add(ancestor)
+                parent = processes.get(ancestor, {})
+                if ancestor in roots:
+                    owner = parent.get("nativeId") or str(registry[ancestor]).split(":")[-1]
+                    backend = parent.get("backend") or self.automation_backend(registry[ancestor])
+                    if row.get("backend") == backend and native.split(":")[-1] == owner.split(":")[-1]:
+                        # An inherited same-session CLI below the owned pipe is
+                        # still ours; a distinct child session remains visible.
+                        owned_descendants.add(pid)
+                    break
+                ancestor = parent.get("ppid")
         helpers = {process.pid for process in getattr(self, "helper_processes", ())}
-        return (set(excluded) - descendants) | excluded_processes(processes, helpers)
+        return (set(excluded) - descendants) | owned_descendants | excluded_processes(processes, helpers)
 
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None,
                          environments=None, background=()):
@@ -14793,7 +14849,7 @@ class Bridge:
         return session, path
 
     def _opencode_storage(self):
-        base = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
+        base = getattr(self, "data_home", self.home / ".local/share")
         return base / "opencode" / "storage"
 
     def _opencode_session_path(self, sid):

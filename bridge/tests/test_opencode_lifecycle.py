@@ -326,6 +326,104 @@ class OpenCodeLifecycleTest(unittest.TestCase):
         self.assertNotIn("Exception in thread", result.stderr)
 
 
+class NativeDiscoveryHomeTest(unittest.TestCase):
+    """Ambient HOME/XDG data is synthetic, distinct from each Bridge.home."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="native-home-", dir=ROOT / "bridge")
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        self.home = self.work / "own-home"
+        self.ambient = self.work / "ambient-home"
+        self.data = self.work / "ambient-data"
+        for path in (self.home, self.ambient, self.data):
+            path.mkdir()
+        self.seed(self.data, "ses_foreign", parent="ses_foreign_parent")
+        self.seed(self.home / ".local/share", "ses_local")
+        for context in (patch.dict(os.environ, {"HOME": str(self.ambient),
+                         "XDG_DATA_HOME": str(self.data), "RC_OPENCODE_URL": "http://127.0.0.1:0"}),
+                        patch.object(rc, "urlopen", side_effect=self.upstream),
+                        patch.object(rc, "process_snapshot", return_value={})):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def seed(self, data, sid, parent=None):
+        path = data / "opencode/storage/session/project" / (sid + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        row = {"id": sid, "directory": str(self.work / sid)}
+        if parent:
+            row["parentID"] = parent
+        path.write_text(json.dumps(row))
+
+    @staticmethod
+    def upstream(request, timeout):
+        response = io.BytesIO(b'[]' if isinstance(request, str) else b'')
+        response.headers = {}
+        return response
+
+    def open(self, home):
+        bridge = rc.Bridge("fixture", state=self.work / "state", home=home, alias_output="",
+                           binary=False, agy_binary=False, codex_binary=False, auto_archive_minutes=0)
+        self.addCleanup(bridge.close)
+        return bridge
+
+    def test_explicit_home_discovery_does_not_import_ambient_xdg(self):
+        bridge = self.open(self.home)
+        bridge.sweep_opencode_automation()
+        self.assertTrue(bridge._opencode_session_exists("ses_local"))
+        self.assertFalse(bridge._opencode_session_exists("ses_foreign"))
+        self.assertEqual([spec["root"] for spec in bridge.live_watcher._specs() if spec["kind"] == "opencode"],
+                         [self.home / ".local/share/opencode/storage/session"])
+        with bridge.lock:
+            self.assertEqual(list(bridge.db.execute(
+                "SELECT session FROM opencode_automation_context ORDER BY session")), [("ses_local",)])
+
+    def test_default_home_keeps_xdg_and_captures_it_for_the_bridge_lifetime(self):
+        bridge = self.open(None)
+        expected = self.data / "opencode/storage"
+        self.assertEqual(bridge._opencode_storage(), expected)
+        with patch.dict(os.environ, {"XDG_DATA_HOME": str(self.work / "later-data")}):
+            self.assertEqual(bridge._opencode_storage(), expected)
+            self.assertEqual([spec["root"] for spec in bridge.live_watcher._specs() if spec["kind"] == "opencode"],
+                             [expected / "session"])
+
+    def test_unknown_404_policy_is_not_a_background_metadata_write(self):
+        import test_hidden_sessions as hidden
+        case = hidden.HiddenSessionTest("test_unknown_id_still_returns_404")
+        original_request = case.request
+        first = True
+
+        def request(*args, **kwargs):
+            nonlocal first
+            if first:
+                first = False
+                # Inject the exact worker sweep between the DB snapshot and
+                # first HTTP operation, using only synthetic ambient metadata.
+                case.bridge.opencode_permissions.consume(io.BytesIO(CONNECTED))
+            return original_request(*args, **kwargs)
+
+        case.request = request
+        result = unittest.TestResult()
+        case.run(result)
+        self.assertFalse(result.errors, "\n".join(trace for _, trace in result.errors))
+        self.assertFalse(result.failures, "\n".join(trace for _, trace in result.failures))
+
+    def test_subagent_ownership_is_not_polluted_by_ambient_opencode_edges(self):
+        import test_multi_account as accounts
+        case = accounts.MultiAccountTest(
+            "test_native_subagent_scan_keeps_account_and_project_ownership_without_inference")
+        original_open = case.open_bridge
+
+        def open_bridge():
+            original_open()
+            case.bridge.opencode_permissions.consume(io.BytesIO(CONNECTED))
+
+        case.open_bridge = open_bridge
+        result = unittest.TestResult()
+        case.run(result)
+        self.assertFalse(result.errors, "\n".join(trace for _, trace in result.errors))
+        self.assertFalse(result.failures, "\n".join(trace for _, trace in result.failures))
+
+
 if __name__ == "__main__":
     if "--stress-child" in sys.argv:
         names = [name for name in unittest.defaultTestLoader.getTestCaseNames(OpenCodeLifecycleTest)

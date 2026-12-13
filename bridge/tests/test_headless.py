@@ -166,7 +166,7 @@ class HeadlessTest(unittest.TestCase):
         value = self.value(session["id"])
         self.assertEqual((value["state"], value["origin"]), ("running", "app"))
         self.assertNotIn("liveKind", value)
-        with self.assertRaises(rc.ApiError) as error:
+        with self.bridge.lock, self.assertRaises(rc.ApiError) as error:
             self.bridge._prompt(value, {}, "p", "fixture", None, [])
         self.assertEqual(error.exception.code, "session_busy")
 
@@ -176,7 +176,8 @@ class HeadlessTest(unittest.TestCase):
         value = self.value(session["id"])
         self.assertEqual((value["state"], value["origin"]), ("idle", "app"))
         self.assertNotIn("liveKind", value)
-        with mock.patch.object(self.bridge, "inspect_session"), mock.patch.object(self.bridge, "native_session", return_value=None):
+        with mock.patch.object(self.bridge, "inspect_session"), mock.patch.object(
+                self.bridge, "native_session", return_value=None), self.bridge.lock:
             # Stop at backend setup after the ownership guard; no CLI is started.
             runtime.auth_signature = self.bridge.account_credentials(self.bridge.default_account).signature("claude")
             runtime.model = None
@@ -189,14 +190,15 @@ class HeadlessTest(unittest.TestCase):
         self.scan({**self.process(session["nativeId"], 200), **self.process(session["nativeId"], 300)})
         value = self.value(session["id"])
         self.assertEqual((value["state"], value["liveKind"], value["origin"]), ("running", "headless", "app"))
-        with self.assertRaises(rc.ApiError) as error:
+        with self.bridge.lock, self.assertRaises(rc.ApiError) as error:
             self.bridge._prompt(value, {}, "p", "fixture", None, [])
         self.assertEqual(error.exception.code, "session_active")
         self.assertIn("workflow", error.exception.message)
         runtime.auth_signature = self.bridge.account_credentials(self.bridge.default_account).signature("claude")
         runtime.model = None
         runtime.process.poll.return_value = None
-        self.assertTrue(self.bridge._prompt(value, {"confirmActive": True}, "p", "fixture", None, [])["accepted"])
+        with self.bridge.lock:
+            self.assertTrue(self.bridge._prompt(value, {"confirmActive": True}, "p", "fixture", None, [])["accepted"])
 
     def test_restarted_bridge_treats_orphan_as_headless_without_signals(self):
         sid, _ = self.session_fixture()

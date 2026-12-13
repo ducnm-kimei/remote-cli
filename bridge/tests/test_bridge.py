@@ -99,6 +99,14 @@ def wait_frames(channel, predicate, timeout=20, *, description=None):
     return frames
 
 
+def isolate_bridge_home(test, home):
+    """All fixture discovery sources stay in its worktree-owned profile."""
+    environment = mock.patch.dict(os.environ, {"HOME": str(home),
+        "XDG_DATA_HOME": str(home / ".local/share"), "RC_OPENCODE_URL": "http://127.0.0.1:0"})
+    environment.start()
+    test.addCleanup(environment.stop)
+
+
 def lock_database(test):
     # Audit the actual connection used by HTTP and every background worker.
     # Retain failures swallowed by periodic loops and audit retired instances too.
@@ -119,13 +127,14 @@ class BridgeTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="t-", dir=str(ROOT / "bridge"))
         self.work = Path(self.temp.name)
         self.state = self.work / "s"
+        isolate_bridge_home(self, self.work / "home")
         fake = self.work / "claude"
         fake.write_text((ROOT / "bridge/tests/fake_claude.py").read_text().replace(
             "#!/usr/bin/env python3", "#!" + sys.executable, 1))
         fake.chmod(0o700)
         self.password = secrets.token_urlsafe(32)
         self.bridge = rc.Bridge(self.password, state=self.state, projects=self.work / "projects", binary=str(fake),
-                                heartbeat_seconds=0.05, agy_binary=False)
+                                heartbeat_seconds=0.05, agy_binary=False, home=self.work / "home")
         lock_database(self)
         self.server = rc.BridgeHTTPServer(0, self.bridge)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
