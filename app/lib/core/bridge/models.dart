@@ -493,6 +493,7 @@ class BridgePermission {
       sessionId = _permissionString(json, 'sessionId'),
       tool = _permissionString(json, 'tool'),
       input = json['input'] == null ? {} : bridgeObject(json['input']),
+      automationReason = json['automationReason'] as String?,
       toolUseId = switch (json['toolUseId'] ?? json['tool_use_id']) {
         final String value => value,
         _ => null,
@@ -510,6 +511,7 @@ class BridgePermission {
   final String tool;
   final Map<String, dynamic> input;
   final String? toolUseId;
+  final String? automationReason;
   final DateTime createdAt;
 }
 

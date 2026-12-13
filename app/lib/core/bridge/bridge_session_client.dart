@@ -813,18 +813,22 @@ class BridgeSessionClient extends OpencodeClient
       ])
         if (request.input[key] is String) request.input[key] as String,
     ],
-    'metadata': request.input,
+    'metadata': {
+      ...request.input,
+      if (request.automationReason != null)
+        'automationReason': request.automationReason,
+    },
   };
 
   Future<BridgeAutomationState> automationState(String sessionId) =>
-      bridge.sessionAutomation(local(sessionId));
+      bridge.sessionAutomation(scoped(local(sessionId)));
 
   Future<BridgeAutomationState> setAutomation(
     String sessionId, {
     required bool? autoAccess,
     required bool? autoMerge,
   }) => bridge.setSessionAutomation(
-    local(sessionId),
+    scoped(local(sessionId)),
     autoAccess: autoAccess,
     autoMerge: autoMerge,
   );
@@ -1023,10 +1027,15 @@ class BridgeSessionClient extends OpencodeClient
             );
           }
         }
+      case 'permission.automated':
       case 'permission.resolved':
         yield normalized('permission.replied', {
           'requestID': scoped(data['id'] as String),
           'reply': data['decision'],
+          if (event.type == 'permission.automated') ...{
+            'automatic': true,
+            'label': data['label'],
+          },
         });
     }
   }

@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
+import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
 import 'package:remote_cli/core/background/background_keeper.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/notify/local_notifier.dart';
@@ -144,6 +147,37 @@ class TestNotifyClient extends FakeLaneClient {
   }) async {
     replies.add('$requestId:${reply.name}:$directory');
     if (failReply) throw StateError('Reply failed');
+  }
+}
+
+class _PermissionAutomationWire extends RcBridgeClient {
+  _PermissionAutomationWire()
+    : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: '');
+  final verdict = Completer<Map<String, dynamic>>();
+  int evaluations = 0;
+  @override
+  Stream<BridgeEvent> get events => const Stream.empty();
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    if (path == '/info?auth=false')
+      return {'opencodePermissionAutomation': true};
+    if (path == '/automation/evaluate') {
+      evaluations++;
+      return verdict.future;
+    }
+    return {
+      'autoAccess': true,
+      'autoMerge': false,
+      'autoAccessSource': 'session',
+    };
   }
 }
 
@@ -596,62 +630,63 @@ void main() {
     },
   );
 
-  test('successful automatic permission reply suppresses waiting notification and clears badge', () async {
-    await coordinator.start();
-    ready('a');
-    await flush();
-    const key = (serverId: 'a', sessionId: 'lane');
-    await container
-        .read(sessionAutomationProvider(key).notifier)
-        .setAutoAccess(true);
-    streams[11001]!.emit(
-      const OpencodeEvent(
-        type: 'permission.asked',
-        directory: '/project',
-        properties: {
-          'id': 'automatic',
-          'sessionID': 'lane',
-          'permission': 'read',
-        },
-      ),
-    );
-    await flush();
-    expect((manager.clients['a'] as TestNotifyClient).replies, [
-      'automatic:once:/project',
-    ]);
-    expect(container.read(notificationBannerProvider), isNull);
-    expect(gateway.shown, isEmpty);
-    expect(
-      container
-          .read(lanesControllerProvider('a'))
-          .lanes['lane']!
-          .pendingPermission,
-      0,
-    );
-    streams[11001]!.emit(
-      const OpencodeEvent(
-        type: 'permission.asked',
-        directory: '/project',
-        properties: {
-          'id': 'automatic',
-          'sessionID': 'lane',
-          'permission': 'read',
-        },
-      ),
-    );
-    await flush();
-    expect((manager.clients['a'] as TestNotifyClient).replies, hasLength(1));
-    expect(
-      container
-          .read(lanesControllerProvider('a'))
-          .lanes['lane']!
-          .pendingPermission,
-      0,
-    );
-  });
+  test(
+    'legacy bridge keeps native permission manual without device auto approval',
+    () async {
+      await coordinator.start();
+      ready('a');
+      await flush();
+      const key = (serverId: 'a', sessionId: 'lane');
+      await container
+          .read(sessionAutomationProvider(key).notifier)
+          .setAutoAccess(true);
+      streams[11001]!.emit(
+        const OpencodeEvent(
+          type: 'permission.asked',
+          directory: '/project',
+          properties: {
+            'id': 'automatic',
+            'sessionID': 'lane',
+            'permission': 'read',
+          },
+        ),
+      );
+      await flush();
+      expect((manager.clients['a'] as TestNotifyClient).replies, isEmpty);
+      expect(container.read(notificationBannerProvider), isNotNull);
+      expect(gateway.shown, isEmpty);
+      expect(
+        container
+            .read(lanesControllerProvider('a'))
+            .lanes['lane']!
+            .pendingPermission,
+        1,
+      );
+      streams[11001]!.emit(
+        const OpencodeEvent(
+          type: 'permission.asked',
+          directory: '/project',
+          properties: {
+            'id': 'automatic',
+            'sessionID': 'lane',
+            'permission': 'read',
+          },
+        ),
+      );
+      await flush();
+      expect((manager.clients['a'] as TestNotifyClient).replies, isEmpty);
+      expect(
+        container
+            .read(lanesControllerProvider('a'))
+            .lanes['lane']!
+            .pendingPermission,
+        1,
+      );
+    },
+  );
 
   test(
-    'failed automatic reply still delivers a waiting notification',
+    'legacy permissions keep a waiting notification with Auto access enabled',
     () async {
       await coordinator.start();
       ready('a');
@@ -684,7 +719,7 @@ void main() {
     },
   );
 
-  test('enabling Auto access dismisses the waiting banner and cancels its system notification', () async {
+  test('legacy bridge cannot dismiss a pending permission by toggling a device flag', () async {
     await coordinator.start();
     ready('a');
     await flush();
@@ -711,9 +746,62 @@ void main() {
         )
         .setAutoAccess(true);
     await flush();
-    expect(container.read(notificationBannerProvider), isNull);
-    expect(gateway.cancelled.single.requestId, 'already-waiting');
+    expect(
+      container.read(notificationBannerProvider)?.requestId,
+      'already-waiting',
+    );
+    expect(gateway.cancelled, isEmpty);
   });
+  for (final handled in [true, false]) {
+    test(
+      'native permission arriving before bridge verdict handled=$handled waits before notifying',
+      () async {
+        final native = manager.clients['a'] as TestNotifyClient;
+        final bridge = _PermissionAutomationWire();
+        addTearDown(bridge.close);
+        manager.clients['a'] = MultiAgentClient(
+          opencode: native,
+          backends: {},
+          bridge: bridge,
+        );
+        await coordinator.start();
+        ready('a');
+        await flush();
+        const key = (serverId: 'a', sessionId: 'lane');
+        await container
+            .read(sessionAutomationProvider(key).notifier)
+            .refreshFromBridge();
+        streams[11001]!.emit(
+          const OpencodeEvent(
+            type: 'permission.asked',
+            directory: '/project',
+            properties: {
+              'id': 'native-race',
+              'sessionID': 'lane',
+              'permission': 'read',
+            },
+          ),
+        );
+        await flush();
+        expect(gateway.shown, isEmpty);
+        expect(container.read(notificationBannerProvider), isNull);
+        expect(bridge.evaluations, 1);
+        bridge.verdict.complete({
+          'handled': handled,
+          'decision': handled ? 'once' : 'ask',
+          'reason': handled ? null : 'lệnh merge — Auto merge đang tắt',
+        });
+        await flush();
+        expect(native.replies, isEmpty);
+        expect(
+          container.read(notificationBannerProvider),
+          handled ? isNull : isNotNull,
+        );
+        if (handled) expect(gateway.shown, isEmpty);
+      },
+    );
+  }
+
   OpencodeEvent permission() => const OpencodeEvent(
     type: 'permission.asked',
     directory: '/project',

@@ -246,7 +246,7 @@ xác thực/lịch sử thật để xác minh các tính năng này.
 | --- | --- |
 | Duyệt hoặc từ chối | Request command/file trả `accept` hoặc `decline` vào đúng JSON-RPC request ID; không dùng itemId/approvalId thay ID callback |
 | Quyền bổ sung | Hiển thị profile được yêu cầu; đồng ý trả đúng profile, bỏ các giá trị null, `scope:turn`; từ chối trả profile rỗng |
-| Tự duyệt | Dùng `permission_automation_policy.dart`, Auto access và Auto merge mặc định tắt, chỉ chạy khi app đang mở theo chính sách hiện có |
+| Tự duyệt | Bridge tự duyệt theo cờ bền vững của từng session (mặc định tắt, có kế thừa từ cha). App chỉ đặt cờ và hiển thị lý do do bridge trả về; xem [task 167](167-server-permission-automation.md) |
 | Model | `model/list` có cursor, chỉ model không hidden; gửi ID `model` vào `thread/start`/`turn/start`, không hardcode danh sách model Claude |
 | Ảnh | `inputModalities` của catalog quyết định capability; model chỉ nhận text tắt nút ảnh kèm lý do; `turn/start.input` dùng `image.url` data URL từ snapshot ảnh đã kiểm tra |
 | Đổi tên | `thread/name/set` với native threadId; tên được CLI lưu, không có alias thay thế trong app |

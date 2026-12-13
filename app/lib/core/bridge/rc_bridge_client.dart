@@ -801,6 +801,46 @@ class RcBridgeClient {
         developer.log('Skipped invalid permission record', name: 'rc-bridge'),
   );
 
+  Future<Map<String, dynamic>> processOpenCodePermission({
+    required String sessionId,
+    required String requestId,
+    required String directory,
+    required String tool,
+    required Map<String, dynamic> input,
+  }) async => bridgeObject(
+    await request(
+      'POST',
+      '/automation/evaluate',
+      body: {
+        'session': {'backend': 'opencode', 'id': sessionId},
+        'requestID': requestId,
+        'directory': directory,
+        'tool': tool,
+        'input': input,
+      },
+    ),
+  );
+
+  Future<String?> permissionAutomationReason({
+    required String backend,
+    required String sessionId,
+    required String tool,
+    required Map<String, dynamic> input,
+  }) async {
+    final result = bridgeObject(
+      await request(
+        'POST',
+        '/automation/evaluate',
+        body: {
+          'session': {'backend': backend, 'id': sessionId},
+          'tool': tool,
+          'input': input,
+        },
+      ),
+    );
+    return result['reason'] as String?;
+  }
+
   Future<BridgeAutomationState> sessionAutomation(String sessionId) async =>
       BridgeAutomationState.fromJson(
         bridgeObject(
@@ -817,7 +857,10 @@ class RcBridgeClient {
       await request(
         'POST',
         '${_sessionPath(sessionId)}/automation',
-        body: {'autoAccess': autoAccess, 'autoMerge': autoMerge},
+        body: {
+          if (autoAccess != null) 'autoAccess': autoAccess,
+          if (autoMerge != null) 'autoMerge': autoMerge,
+        },
       ),
     ),
   );

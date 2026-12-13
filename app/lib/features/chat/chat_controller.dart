@@ -470,6 +470,9 @@ class ChatController extends Notifier<ChatState> {
           jsonString(event.properties['requestID']) ??
               jsonString(event.properties['id']) ??
               '',
+          automaticLabel: event.properties['automatic'] == true
+              ? event.properties['label'] as String? ?? 'công cụ'
+              : null,
         );
       }
       final automation = ref.read(sessionAutomationProvider(key));

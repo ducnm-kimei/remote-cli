@@ -21,7 +21,7 @@ def load_cases():
 
 
 class MergeParityTest(unittest.TestCase):
-    def test_shared_cases_match_the_app_policy(self):
+    def test_shared_shell_contract_cases(self):
         cases = load_cases()
         for row in cases["commands"]:
             self.assertEqual(rc.merge_command_label(row["command"]), row["label"], row["command"])
@@ -134,14 +134,14 @@ class AutomationTest(unittest.TestCase):
             self.assertTrue(requested, command)
             self.assertEqual(self.bridge.permissions(), [])
 
-    def test_auto_access_accepts_hard_commands_but_not_questions_or_deny(self):
+    def test_auto_access_keeps_unsafe_credentials_questions_and_deny_manual(self):
         sid = "claude:" + str(uuid.uuid4())
         self.runtime(sid)
         self.flags(sid, True, True)
-        for command in ('eval "$X"', "read -s pw", "while true; do ls"):
+        for command in ('eval "$X"', "read -s pw"):
             result, requested = self.approve_command(sid, command)
-            self.assertEqual(result["behavior"], "allow", command)
-            self.assertFalse(requested, command)
+            self.assertEqual(result["behavior"], "deny", command)
+            self.assertTrue(requested, command)
         for tool, value in (("AskUserQuestion", {}),
                             ("Bash", {"command": "npm test", "effect": "deny"})):
             events = self.bridge.bus.subscribe()
