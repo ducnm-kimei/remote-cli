@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/bridge/bridge_session_client.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
@@ -11,6 +13,28 @@ import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
+
+class _PartialArchiveClient extends FakeLaneClient {
+  @override
+  Future<OpencodeSession> updateSession(
+    String id, {
+    required String directory,
+    String? title,
+    DateTime? archivedAt,
+    bool restore = false,
+  }) async {
+    throw BridgeArchiveException(
+      OpencodeSession(
+        id: id,
+        directory: directory,
+        title: 'Original',
+        archivedAt: archivedAt,
+      ),
+      'Codex child: Giao thức Codex chưa được hỗ trợ',
+    );
+  }
+}
 
 Future<void> flushAsync() async {
   for (var i = 0; i < 5; i++) {
@@ -58,6 +82,7 @@ void main() {
     container = ProviderContainer(
       overrides: [
         connectionManagerProvider.overrideWith(() => manager),
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
         sseClientFactoryProvider.overrideWithValue((uri) {
           final stream = FakeSseClient(uri);
           streams.add(stream);
@@ -67,6 +92,45 @@ void main() {
     );
     addTearDown(container.dispose);
     state();
+  });
+
+  test('partial archive applies parent state before reporting child failure', () async {
+    final partial = _PartialArchiveClient()
+      ..projectList = [project]
+      ..sessionLists = client.sessionLists;
+    manager.clients['server'] = partial;
+    ready();
+    await flushAsync();
+    await expectLater(
+      controller().archiveLane(state().lanes['ses_1']!),
+      throwsA(
+        isA<BridgeArchiveException>().having(
+          (error) => error.message,
+          'message',
+          contains('Codex child'),
+        ),
+      ),
+    );
+    expect(state().lanes['ses_1']!.archivedAt, isNotNull);
+  });
+
+  test('explicit bridge archive flag clears an old OpenCode archive', () async {
+    ready();
+    await flushAsync();
+    controller().updateBridgeSession(
+      OpencodeSession(
+        id: 'ses_1',
+        directory: '/other-worktree',
+        archivedAt: DateTime.utc(2026),
+      ),
+      archived: true,
+    );
+    expect(state().lanes['ses_1']!.archivedAt, isNotNull);
+    controller().updateBridgeSession(
+      const OpencodeSession(id: 'ses_1', directory: '/other-worktree'),
+      archived: false,
+    );
+    expect(state().lanes['ses_1']!.archivedAt, isNull);
   });
 
   test(

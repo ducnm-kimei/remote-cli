@@ -19,6 +19,11 @@ class BridgePromptException extends OpencodeHttpException {
   final String userMessage;
 }
 
+class BridgeArchiveException extends StateError {
+  BridgeArchiveException(this.session, String message) : super(message);
+  final OpencodeSession session;
+}
+
 // Adapter to the app's normalized session/message contract. Wire IDs stay local
 // to the daemon; all app identities include the backend, including permission IDs.
 class BridgeSessionClient extends OpencodeClient
@@ -261,9 +266,11 @@ class BridgeSessionClient extends OpencodeClient
       throw StateError('Bridge chưa hỗ trợ thao tác này.');
     }
     final archived = await bridge.archiveSession(local(id), !restore);
-    if (archived.hasErrors) throw StateError(sessionChildrenOpenMessage);
     final session = normalizeSession(archived);
     _snapshot = null;
+    if (archived.hasErrors) {
+      throw BridgeArchiveException(session, archived.archiveFailureMessage);
+    }
     return session;
   }
 

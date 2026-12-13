@@ -1,6 +1,7 @@
 """122: manual force archive stops only the exact session process, then archives."""
 import contextlib
 import io
+import itertools
 import json
 import subprocess
 import sys
@@ -26,6 +27,14 @@ class ForceArchiveTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.addCleanup(self.temp.cleanup)
+        # These unit tests exercise archive logic, not the permission socket API.
+        # A local stand-in also lets them run in a sandbox without bind access.
+        def permission_server(path, bridge):
+            Path(path).touch(mode=0o600)
+            return mock.Mock()
+        patch = mock.patch.object(rc, "PermissionServer", side_effect=permission_server)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
                                 alias_output="", binary=False, agy_binary=False)
         self.addCleanup(self.bridge.close)
@@ -268,7 +277,8 @@ class ForceArchiveTest(unittest.TestCase):
         with mock.patch.object(self.bridge.codex, "session", side_effect=rc.codex_protocol_error()):
             result = self.bridge.archive(parent, {"archived": True, "force": True})
         self.assertTrue(result["archived"])
-        self.assertNotIn("errors", result)
+        self.assertEqual(result["errors"][0]["id"], grandchild)
+        self.assertEqual(result["errors"][0]["code"], "codex_protocol_unsupported")
         self.assertEqual(result["warning"], "tree_close_incomplete")
         self.assertTrue(self.flag(child)["archived"])
         self.assertFalse(self.flag(grandchild).get("archived"))
@@ -283,6 +293,188 @@ class ForceArchiveTest(unittest.TestCase):
         self.assertTrue(result["archived"])
         self.assertEqual(result["id"], sid)
         self.assertFalse(result["liveOnTerminal"])
+
+    def test_manual_leaf_preserves_idle_terminal_and_runtime_for_each_backend(self):
+        for backend in ("claude", "opencode", "codex", "antigravity"):
+            with self.subTest(backend=backend):
+                sid, native = self.session(backend=backend)
+                child = self.spawn()
+                runtime = mock.Mock(status="idle", stopping=False, process=None,
+                                    turn_done=None, last_used=time.monotonic(), backend=backend)
+                self.bridge.runtimes[sid] = runtime
+                self.addCleanup(self.bridge.runtimes.pop, sid, None)
+                row = json.loads(self.bridge.db.execute(
+                    "SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+                with mock.patch.object(self.bridge.codex, "session", return_value=row), \
+                        mock.patch.object(self.bridge.codex, "call", return_value={}), \
+                        mock.patch.object(self.bridge, "_force_stop_external") as stop, \
+                        mock.patch.object(self.bridge, "_stop_background_children") as background:
+                    result = self.bridge.archive(sid, {"archived": True})
+                self.assertTrue(result["archived"])
+                self.assertNotIn("errors", result)
+                self.assertIsNone(child.poll())
+                runtime.stop.assert_not_called()
+                stop.assert_not_called()
+                background.assert_not_called()
+                self.assertIsNone(self.flag(sid).get("forceClosedAt"))
+
+    def test_manual_missing_leaf_is_archived_without_force_for_each_backend(self):
+        for backend in ("claude", "opencode", "codex", "antigravity"):
+            with self.subTest(backend=backend):
+                sid, _ = self.session(backend=backend)
+                self.bridge.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+                self.bridge.db.commit()
+                missing = rc.ApiError(404, "session_not_found", "Không tìm thấy phiên.")
+                with mock.patch.object(self.bridge.codex, "session", side_effect=missing), \
+                        mock.patch.object(self.bridge, "_force_stop_external") as stop:
+                    result = self.bridge.archive(sid, {"archived": True})
+                self.assertTrue(result["archived"])
+                self.assertNotIn("errors", result)
+                stop.assert_not_called()
+                self.assertIsNone(self.flag(sid).get("forceClosedAt"))
+                with mock.patch.object(self.bridge.codex, "session", side_effect=missing):
+                    repeated = self.bridge.archive(sid, {"archived": True})
+                self.assertTrue(repeated["archived"])
+
+    def test_manual_archive_legacy_missing_children(self):
+        # Real shape: two idle Claude roots retain 7 / 33 missing AGY edges.
+        # IDs and titles are synthetic; no transcript content is retained.
+        for count in (7, 33):
+            with self.subTest(count=count):
+                parent, _ = self.session()
+                children = ["agy:" + str(uuid.uuid4()) for _ in range(count)]
+                self.bridge.session_links.add_many(
+                    (self.bridge.relation_key("claude", parent),
+                     self.bridge.relation_key("antigravity", child)) for child in children)
+                result = self.bridge.archive(parent, {"archived": True})
+                self.assertTrue(result["archived"], result.get("errors"))
+                self.assertNotIn("errors", result)
+                for child in children:
+                    self.assertTrue(self.flag(child)["archived"])
+
+    def test_manual_tree_backend_matrix_including_terminal_and_waiting(self):
+        backends = ("claude", "opencode", "codex", "antigravity")
+        for kinds in itertools.product(backends, repeat=3):
+            with self.subTest(backends=kinds):
+                nodes = [self.session(backend=kind)[0] for kind in kinds]
+                outside, _ = self.session()
+                values = {}
+                for index, (kind, sid) in enumerate(zip(kinds, nodes)):
+                    value = json.loads(self.bridge.db.execute(
+                        "SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+                    value["origin"] = "terminal"
+                    if index:
+                        value.update(state="waiting" if index == 2 else "running",
+                                     status="active", liveOnTerminal=True)
+                    values[sid] = value
+                    self.bridge.db.execute("UPDATE sessions SET value=? WHERE id=?", (rc.encode(value), sid))
+                self.bridge.db.commit()
+                for index in (0, 1):
+                    self.bridge.session_links.add(self.bridge.relation_key(kinds[index], nodes[index]),
+                                                  self.bridge.relation_key(kinds[index + 1], nodes[index + 1]))
+                ready = threading.Event()
+                self.bridge.pending["matrix"] = {"request": {"id": "matrix", "sessionId": nodes[2],
+                    "backend": kinds[2], "tool": "Bash", "input": {}}, "ready": ready}
+                def codex_session(sid, **kwargs):
+                    return self.bridge.apply_flags(dict(values[sid]), restore=False)
+                with mock.patch.object(self.bridge.codex, "session", side_effect=codex_session), \
+                        mock.patch.object(self.bridge.codex, "force_archive"), \
+                        mock.patch.object(self.bridge, "_force_archive_opencode", return_value=True), \
+                        mock.patch.object(self.bridge, "_force_stop_external", return_value=False), \
+                        mock.patch.object(self.bridge, "_force_mark_archive", wraps=self.bridge._force_mark_archive) as mark:
+                    result = self.bridge.archive(nodes[0], {"archived": True})
+                self.assertTrue(result["archived"], result.get("errors"))
+                self.assertNotIn("errors", result)
+                self.assertNotIn("warning", result)
+                self.assertEqual([call.args[0] for call in mark.call_args_list], list(reversed(nodes)))
+                self.assertTrue(ready.is_set())
+                for sid in nodes:
+                    self.assertTrue(self.flag(sid)["archived"])
+                self.assertFalse(self.flag(outside).get("archived"))
+
+    def test_manual_missing_descendant_for_each_backend(self):
+        for backend in ("claude", "opencode", "codex", "antigravity"):
+            with self.subTest(backend=backend):
+                parent, _ = self.session()
+                child, _ = self.session(backend=backend)
+                self.bridge.db.execute("DELETE FROM sessions WHERE id=?", (child,))
+                self.bridge.db.commit()
+                self.bridge.session_links.add(self.bridge.relation_key("claude", parent),
+                                              self.bridge.relation_key(backend, child))
+                missing = rc.ApiError(404, "session_not_found", "Không tìm thấy phiên.")
+                with mock.patch.object(self.bridge.codex, "session", side_effect=missing), \
+                        mock.patch.object(self.bridge, "_force_archive_opencode", return_value=True):
+                    result = self.bridge.archive(parent, {"archived": True})
+                self.assertTrue(result["archived"], result.get("errors"))
+                self.assertNotIn("errors", result)
+                self.assertTrue(self.flag(child)["archived"])
+
+    def test_cross_project_branch_and_unrelated_session_are_untouched(self):
+        parent, _ = self.session()
+        child, _ = self.session(backend="antigravity")
+        grandchild, _ = self.session(backend="claude")
+        unrelated, _ = self.session(backend="opencode")
+        value = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (child,)).fetchone()[0])
+        value["directory"] = "/fixture/project-b"
+        # A sibling project rather than a directory within the parent's project.
+        parent_value = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (parent,)).fetchone()[0])
+        parent_value["directory"] = "/fixture/project-a"
+        for sid, row in ((parent, parent_value), (child, value)):
+            self.bridge.db.execute("UPDATE sessions SET value=? WHERE id=?", (rc.encode(row), sid))
+        self.bridge.db.commit()
+        self.bridge.session_links.add(self.bridge.relation_key("claude", parent),
+                                      self.bridge.relation_key("antigravity", child))
+        self.bridge.session_links.add(self.bridge.relation_key("antigravity", child),
+                                      self.bridge.relation_key("claude", grandchild))
+        result = self.bridge.archive(parent, {"archived": True})
+        self.assertTrue(result["archived"])
+        self.assertEqual({row["id"] for row in result["errors"]}, {child, grandchild})
+        self.assertTrue(all(row["code"] == "child_outside_project" for row in result["errors"]))
+        for sid in (child, grandchild, unrelated):
+            self.assertFalse(self.flag(sid).get("archived"))
+
+    def test_child_process_warning_keeps_archived_success_and_identity(self):
+        parent, _ = self.session()
+        child, _ = self.session(backend="antigravity")
+        self.bridge.session_links.add(self.bridge.relation_key("claude", parent),
+                                      self.bridge.relation_key("antigravity", child))
+        with mock.patch.object(self.bridge, "_force_stop_external", side_effect=lambda row, **kwargs: row["id"] == child):
+            result = self.bridge.archive(parent, {"archived": True})
+        self.assertTrue(result["archived"])
+        self.assertTrue(self.flag(child)["archived"])
+        self.assertNotIn("errors", result)
+        self.assertEqual(result["warnings"][0]["id"], child)
+        self.assertEqual(result["warnings"][0]["code"], "process_not_identified")
+
+    def test_archive_codex_does_not_require_conversation_history(self):
+        sid, native = self.session(backend="codex")
+        thread = {"id": native, "cwd": str(self.work), "createdAt": 1797000000,
+                  "updatedAt": 1797000100, "status": {"type": "idle"}, "source": "vscode"}
+        def call(method, params):
+            if method == "thread/read":
+                return {"thread": thread}
+            if method == "thread/archive":
+                return {}
+            raise rc.codex_protocol_error()
+        with mock.patch.object(self.bridge.codex, "call", side_effect=call) as rpc:
+            result = self.bridge.archive(sid, {"archived": True})
+        self.assertTrue(result["archived"])
+        self.assertTrue(self.flag(sid)["archived"])
+        self.assertEqual({call.args[0] for call in rpc.call_args_list}, {"thread/read", "thread/archive"})
+
+    def test_force_child_failure_has_exact_identity_and_reason(self):
+        parent, _ = self.session()
+        child, _ = self.session(backend="codex")
+        self.bridge.session_links.add(self.bridge.relation_key("claude", parent),
+                                      self.bridge.relation_key("codex", child))
+        with mock.patch.object(self.bridge.codex, "session", side_effect=rc.codex_protocol_error()):
+            result = self.bridge.archive(parent, {"archived": True, "force": True})
+        self.assertTrue(result["archived"])
+        self.assertEqual(result["errors"][0]["id"], child)
+        self.assertEqual(result["errors"][0]["backend"], "codex")
+        self.assertEqual(result["errors"][0]["code"], "codex_protocol_unsupported")
+        self.assertIn("Codex", result["errors"][0]["message"])
+        self.assertFalse(self.flag(child).get("archived"))
 
     def test_force_archives_native_opencode_v1_and_v2(self):
         sid = "ses_" + uuid.uuid4().hex
