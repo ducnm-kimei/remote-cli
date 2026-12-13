@@ -10617,9 +10617,13 @@ class Bridge:
                 self.scan_condition.notify_all()
 
     def flag(self, sid):
-        row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
-                              "archive_activity,restore_hold,archive_reason,force_closed_at"
-                              " FROM session_flags WHERE id=?", (sid,)).fetchone()
+        # Force-archive and relation callbacks also call this without an outer
+        # lock. Protect the complete cursor lifetime, not just native execute.
+        with self.lock:
+            self.check_open()
+            row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
+                                  "archive_activity,restore_hold,archive_reason,force_closed_at"
+                                  " FROM session_flags WHERE id=?", (sid,)).fetchone()
         return dict(zip(("archived", "archivedBy", "archivedAt", "restoredAt", "activityAt", "viewedAt",
                          "archiveActivity", "restoreHold", "archiveReason", "forceClosedAt"), row)) if row else {}
 
@@ -11100,10 +11104,12 @@ class Bridge:
 
     def _stored_directory(self, key):
         backend, sid = key.split(":", 1)
-        try:
-            row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
-        except sqlite3.Error:
-            row = None
+        with self.lock:
+            self.check_open()
+            try:
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            except sqlite3.Error:
+                row = None
         if row:
             try:
                 value = json.loads(row[0])
@@ -11116,20 +11122,23 @@ class Bridge:
             native = sid.split(":")[-1]
             files = self.file_accounts.get(account)
             if files is not None:
-                path = files.paths.get(native)
-                if path is None:
-                    name = self._indexed_names(files).get(native)
-                    path = Path(name) if name is not None else None
-                if path is None:
-                    found = files.find(native)
-                    return found[0].get("directory") if found else None
-                cached = files.cache.get(str(path))
-                if cached:
-                    return cached[1].get("directory")
-                try:
-                    return files.metadata(path, path.stat(), bounded=True).get("directory")
-                except (OSError, ValueError):
-                    return None
+                # ClaudeFiles shares this DB too: even a warm find() commits.
+                with self.lock:
+                    self.check_open()
+                    path = files.paths.get(native)
+                    if path is None:
+                        name = self._indexed_names(files).get(native)
+                        path = Path(name) if name is not None else None
+                    if path is None:
+                        found = files.find(native)
+                        return found[0].get("directory") if found else None
+                    cached = files.cache.get(str(path))
+                    if cached:
+                        return cached[1].get("directory")
+                    try:
+                        return files.metadata(path, path.stat(), bounded=True).get("directory")
+                    except (OSError, ValueError):
+                        return None
         return None
 
     def _leader_rooted(self, key, directory, directories=None, check_lineage=True):
@@ -11440,6 +11449,7 @@ class Bridge:
         """
         sid = self.session_id(sid)
         with self.lock:
+            self.check_open()
             row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
             flag = self.flag(sid)
             runtime = self.runtimes.get(sid)
@@ -11473,7 +11483,9 @@ class Bridge:
         account = (value or {}).get("account", sid.split(":")[0] if ":" in sid else self.default_account)
         files = self.file_accounts.get(account)
         if files is not None and (value or {}).get("backend", "claude") == "claude":
-            native = files.find((value or {}).get("nativeId", sid.split(":")[-1]))
+            with self.lock:
+                self.check_open()
+                native = files.find((value or {}).get("nativeId", sid.split(":")[-1]))
             if native:
                 fresh = self.scoped_session(native[0], account)
                 if value is None:
