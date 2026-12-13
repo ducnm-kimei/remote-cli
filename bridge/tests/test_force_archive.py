@@ -332,6 +332,7 @@ class ForceArchiveTest(unittest.TestCase):
         for backend in ("claude", "opencode", "codex", "antigravity"):
             with self.subTest(backend=backend):
                 sid, _ = self.session(backend=backend)
+                self.bridge.session_links.observe(self.bridge.relation_key(backend, sid), False)
                 self.bridge.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
                 self.bridge.db.commit()
                 missing = rc.ApiError(404, "session_not_found", "Không tìm thấy phiên.")
