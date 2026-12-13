@@ -93,6 +93,7 @@ void main() {
     WidgetTester tester, {
     required List<Lane> lanes,
     bool sessionTree = false,
+    bool allServers = false,
     Map<String, String> displayParents = const {},
     Size size = const Size(430, 1400),
   }) async {
@@ -134,8 +135,8 @@ void main() {
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: const SheetTestApp(
-          home: GlobalLanesScreen(initialServerId: 'server'),
+        child: SheetTestApp(
+          home: GlobalLanesScreen(initialServerId: allServers ? null : 'server'),
         ),
       ),
     );
@@ -354,6 +355,48 @@ void main() {
     await tester.pumpAndSettle();
     expect(row('old-child'), findsOneWidget);
   });
+
+  for (final allServers in [false, true]) {
+    testWidgets('two Codex exec children nest in scope all=$allServers', (
+      tester,
+    ) async {
+      final parent = lane('orchestrator', title: 'Điều phối');
+      Lane child(String id) => Lane(
+        id: 'cdx:$id',
+        backend: AgentBackendId.codex,
+        title: 'Task $id',
+        directory: '/fixture/.worktrees/$id',
+        projectId: 'p',
+        updatedAt: now,
+        status: LaneStatus.busy,
+        sessionState: AgentSessionState.running,
+        origin: SessionOrigin.workflow,
+        parentSessionId: 'claude:orchestrator',
+        treeParentId: 'claude:orchestrator',
+      );
+      await setup(
+        tester,
+        allServers: allServers,
+        lanes: [child('166'), child('167'), parent],
+      );
+      expect(find.text('Task 166'), findsOneWidget);
+      expect(find.text('Task 167'), findsOneWidget);
+      final parentX = tester.getTopLeft(find.text('Điều phối')).dx;
+      for (final id in ['166', '167']) {
+        expect(tester.getTopLeft(find.text('Task $id')).dx, greaterThan(parentX));
+      }
+      expect(find.text('└'), findsNWidgets(2));
+      await tester.tap(
+        find.byKey(
+          const ValueKey('session-toggle-server/claude:orchestrator'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Task 166'), findsNothing);
+      expect(find.text('Task 167'), findsNothing);
+      expect(find.textContaining('2 phiên con'), findsOneWidget);
+    });
+  }
 
   testWidgets('golden: three-level session tree', (tester) async {
     await setup(

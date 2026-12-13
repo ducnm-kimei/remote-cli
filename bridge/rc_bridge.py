@@ -1798,14 +1798,30 @@ class SessionLinks:
 
 
 def opener_environment(environment):
-    # shell.env stamps the active CLI, overriding inherited Claude/OpenCode IDs.
+    # Native stamps are installed by the active CLI. With multiple inherited
+    # stamps, use the nearest process ancestor just like the bridge scanner.
     backend = environment.get("RC_OWNER_BACKEND")
-    if environment.get("CLAUDE_CODE_SESSION_ID"):
-        aid = environment.get("RC_CLAUDE_ACCOUNT")
-        sid = environment["CLAUDE_CODE_SESSION_ID"]
-        value = "claude:" + (aid + ":" if aid else "") + sid
+    native = [(kind, environment[name]) for kind, name in CLI_OPENER_VARIABLES.items()
+              if kind != "opencode" and environment.get(name)]
+    if len(native) > 1:
+        processes = process_snapshot()
+        nearest, _ = nearest_cli_backend(processes, os.getpid())
+        selected = environment.get(CLI_OPENER_VARIABLES.get(nearest, ""))
+        opener = (nearest, selected) if nearest != "opencode" and selected else environment_opener(
+            processes, os.getpid(), environment)
+        if not opener or opener[0] == "opencode_pid":
+            return None
     else:
-        value = environment.get("RC_OPENER")
+        opener = native[0] if native else None
+    if opener:
+        kind, sid = opener
+        if kind == "claude" and ":" not in sid:
+            account = environment.get("RC_CLAUDE_ACCOUNT")
+            sid = (account + ":" if account else "") + sid
+        elif kind == "antigravity" and not sid.startswith("agy:"):
+            sid = "agy:" + sid
+        return session_ref(kind + ":" + sid)
+    value = environment.get("RC_OPENER")
     if not value and environment.get("RC_OWNER_RECORD"):
         path = Path(environment["RC_OWNER_RECORD"])
         root = Path(environment.get("RC_LINK_STATE", "")) / "links"
@@ -1832,14 +1848,17 @@ def tracking_environment(environment, backend, sid, state, account=None):
     env = dict(environment, RC_OWNER_BACKEND=backend, RC_OPENER=backend + ":" + sid,
                RC_LINK_STATE=str(state))
     env.pop("RC_OWNER_RECORD", None)
-    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    for variable in CLI_OPENER_VARIABLES.values():
+        env.pop(variable, None)
+    if not sid:
+        env.pop("RC_OPENER", None)  # A shared app-server has no single owning thread.
     if backend != "claude":
         env.pop("RC_CLAUDE_ACCOUNT", None)
     elif account:
         env["RC_CLAUDE_ACCOUNT"] = account
     directory = Path(state) / "link-bin"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name in ("claude", "opencode", "agy"):
+    for name in ("claude", "opencode", "agy", "codex"):
         wrapper = directory / name
         text = "#!/usr/bin/env bash\nset -euo pipefail\nexec " + shlex.quote(sys.executable) + " " + shlex.quote(
             str(Path(__file__).resolve())) + " --track-cli " + name + ' -- "$@"\n'
@@ -1899,7 +1918,7 @@ def rcc_launcher(path):
 
 def track_cli(name, args):
     """Transparent headless launch capture; no shell/config edits or title matching."""
-    backend = {"claude": "claude", "opencode": "opencode", "agy": "antigravity"}[name]
+    backend = {"claude": "claude", "opencode": "opencode", "agy": "antigravity", "codex": "codex"}[name]
     state = Path(os.environ.get("RC_LINK_STATE", str(Path.home() / ".local/state/remote-cli")))
     excluded = str(state / "link-bin")
     path = os.pathsep.join(part for part in os.environ.get("PATH", "").split(os.pathsep) if part != excluded)
@@ -1911,6 +1930,10 @@ def track_cli(name, args):
     resume_flags = ("--resume", "-r", "--continue", "-c") if name != "opencode" else ("--session", "-s", "--continue", "-c")
     resumed = any(word.split("=", 1)[0] in resume_flags for word in args if word.startswith("-"))
     headless = "run" in args[:1] if name == "opencode" else any(word in ("-p", "--print") for word in args)
+    if name == "codex":
+        command_args = codex_command_args(args)
+        headless = command_args[:1] == ["exec"]
+        resumed = process_identity(shlex.join([name] + args)).get("resumed", False)
     if name == "claude" and "--bg" in args:
         # `claude --bg` returns at once; attach the daemon-owned child separately.
         # This is a new daemon-owned session, not the process rcc already wraps.
@@ -1921,7 +1944,7 @@ def track_cli(name, args):
         environment.pop(RCC_INNER, None)
         environment.pop(RCC_LINK, None)
         os.execve(binary, [binary] + args, environment)
-    if not headless and os.isatty(0) and os.isatty(1):
+    if name != "codex" and not headless and os.isatty(0) and os.isatty(1):
         launcher = rcc_launcher(path)
         if launcher:
             # Same invocation as the user's shell alias: rcc <backend> <args>.
@@ -1941,7 +1964,7 @@ def track_cli(name, args):
                 environment.pop(RCC_LINK, None)
             os.execve(launcher, [launcher, name] + args, environment)
     if resumed:
-        native = None
+        native = process_identity(shlex.join([name] + args)).get("nativeId") if name == "codex" else None
         for index, word in enumerate(args):
             option, _, inline = word.partition("=")
             if option in resume_flags:
@@ -1984,7 +2007,8 @@ def track_cli(name, args):
         if native is None:
             native = str(uuid.uuid4())
             args = ["--session-id", native] + args
-    original_json = any(word.split("=", 1)[0] in ("--format", "--output-format") for word in args)
+    options = args[:args.index("--")] if "--" in args else args
+    original_json = any(word.split("=", 1)[0] in ("--format", "--output-format", "--json") for word in options)
     if name == "opencode" and not original_json:
         args = args[:1] + ["--format", "json"] + args[1:]
     if name == "agy" and not original_json:
@@ -2024,7 +2048,12 @@ def track_cli(name, args):
         env["RC_OWNER_RECORD"] = str(record_path)
     if backend == "claude":
         env["RC_OWNER_BACKEND"] = "claude"
-    process = subprocess.Popen([binary] + args, env=env, stdout=subprocess.PIPE)
+    codex_plain = name == "codex" and not original_json
+    # Plain exec owns stdout (only the final answer). Observe its stderr header
+    # without changing arguments, progress, errors, or output bytes.
+    process = subprocess.Popen([binary] + args, env=env,
+                               stdout=None if codex_plain else subprocess.PIPE,
+                               stderr=subprocess.PIPE if codex_plain else None)
     def forward(signum, frame):
         if process.poll() is None:
             process.send_signal(signum)
@@ -2032,15 +2061,34 @@ def track_cli(name, args):
     signal.signal(signal.SIGINT, forward)
     if child:
         ledger.add(parent, child, process.pid, process_started(process.pid))
+    stream = process.stderr if codex_plain else process.stdout
     try:
+        if codex_plain:
+            pending = b""
+            for chunk in iter(lambda: stream.read1(65536), b""):
+                sys.stderr.buffer.write(chunk)
+                sys.stderr.buffer.flush()
+                pending += chunk
+                lines = pending.split(b"\n")
+                pending = lines.pop()[-16384:]
+                for line in lines:
+                    header = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", line).decode("utf-8", "replace")
+                    match = re.fullmatch(r"session id:\s*(" + UUID_PATTERN + r")\s*", header)
+                    if not child and match:
+                        child = link(match.group(1))
+                        ledger.add(parent, child, process.pid, process_started(process.pid))
+            return process.wait()
         for line in iter(process.stdout.readline, b""):
             value = None
             try:
                 value = json.loads(line)
                 sid = (value.get("sessionID") or value.get("session_id") or value.get("sessionId") or
-                       value.get("conversation_id") or value.get("conversationId"))
+                       value.get("conversation_id") or value.get("conversationId") or
+                       (value.get("thread_id") if name == "codex" and value.get("type") == "thread.started" else None))
                 if not sid and isinstance(value.get("result"), dict):
                     sid = value["result"].get("conversation_id")
+                if name == "codex" and (not isinstance(sid, str) or not re.fullmatch(UUID_PATTERN, sid)):
+                    sid = None
                 if not child and sid:
                     child = link(sid)
                     ledger.add(parent, child, process.pid, process_started(process.pid))
@@ -2058,7 +2106,7 @@ def track_cli(name, args):
             sys.stdout.flush()
         return process.wait()
     finally:
-        process.stdout.close()
+        stream.close()
         # The edge/lease deliberately survives wrapper exit and bridge restart.
 
 
@@ -3692,6 +3740,19 @@ SUPERSEDE_BATCH = 25
 SUPERSEDE_TICK_SECONDS = 10
 
 
+def codex_command_args(args):
+    """Subcommand suffix after Codex global options, without inspecting prompts."""
+    valued = {"-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd",
+              "-s", "--sandbox", "-a", "--ask-for-approval", "--enable", "--disable", "-i", "--image",
+              "--output-schema", "-o", "--output-last-message", "--color", "--local-provider"}
+    while args and args[0].startswith("-") and args[0] not in ("--version", "--help"):
+        if args[0] == "--":
+            return []
+        option, separator, _ = args[0].partition("=")
+        args = args[2:] if option in valued and not separator else args[1:]
+    return args
+
+
 def process_identity(command):
     """Project argv immediately to identifiers. Never retain prompt/other arguments."""
     try:
@@ -3714,17 +3775,19 @@ def process_identity(command):
     if backend is None:
         return {}
     if backend == "codex":
-        args = words[1:]
+        args = codex_command_args(words[1:])
         # Only positional IDs after the resume subcommand identify a native thread.
         # All other Codex writers remain ambiguous and conservatively block sends.
         if args and args[0] in ("login", "logout", "--version", "--help", "completion"):
             return {}
         # The daemon and stdio listener own no thread; they are not session writers.
         server = bool(args) and args[0] == "app-server"
-        offset = 1 if args[:1] == ["resume"] else 2 if args[:2] == ["exec", "resume"] else None
-        native = args[offset] if offset is not None and len(args) > offset and re.fullmatch(UUID_PATTERN, args[offset]) else None
+        command = codex_command_args(args[1:]) if args[:1] == ["exec"] else args
+        resumed = command[:1] == ["resume"]
+        identifiers = codex_command_args(command[1:]) if resumed else []
+        native = identifiers[0] if identifiers and re.fullmatch(UUID_PATTERN, identifiers[0]) else None
         return {"backend": "codex", "nativeId": native, "headless": bool(args and args[0] in ("exec", "app-server")),
-                "server": server}
+                "server": server, "resumed": resumed}
     headless = False
     sid = None
     found = set()
@@ -3790,7 +3853,8 @@ def process_snapshot():
                     try:
                         words = shlex.split(match[4])
                         flags = ("--session", "-s", "--continue", "-c") if identity["backend"] == "opencode" else ("--resume", "-r", "--continue", "-c")
-                        identity["resumed"] = any(word.split("=", 1)[0] in flags for word in words[1:])
+                        identity["resumed"] = (any(word.split("=", 1)[0] in flags for word in words[1:]) or
+                                               bool(identity.get("resumed")))
                     except ValueError:
                         identity["resumed"] = True
         rows.available = bool(rows)
@@ -3801,10 +3865,10 @@ def process_snapshot():
         return rows  # Never log exceptions/output: ps may contain private prompts.
 
 
-def process_cwd(pid):
+def process_cwd(pid, timeout=1):
     try:
         result = subprocess.run(["lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fn"],
-                                capture_output=True, text=True, timeout=1)
+                                capture_output=True, text=True, timeout=timeout)
         paths = [line[1:] for line in result.stdout.splitlines() if line.startswith("n/")]
         return paths[0] if result.returncode == 0 and len(paths) == 1 else None
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
@@ -3825,6 +3889,8 @@ OPENCODE_PLUGIN_SOURCE = OPENCODE_PLUGIN_MARKER + (
     'export const RemoteCliLinks = async () => ({"shell.env": async (input, output) => {\n'
     '  output.env.RC_OPENER = "opencode:" + input.sessionID;\n'
     '  output.env.RC_OWNER_BACKEND = "opencode";\n'
+    '  for (const key of ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",\n'
+    '    "ANTIGRAVITY_CONVERSATION_ID", "OPENCODE_PID"]) output.env[key] = "";\n'
     "}});\n")
 
 
@@ -3863,9 +3929,13 @@ def read_process_environment(pid):
         return {}
 
 
-def process_environments(processes, skip=()):
+def process_environments(processes, skip=(), cache=None):
     """Allowlisted environment of every CLI process, selected once per scan."""
     found = {}
+    if cache is not None:
+        for pid in list(cache):
+            if pid not in processes:
+                cache.pop(pid, None)
     for pid, row in processes.items():
         if pid in skip or row.get("backend") not in CLI_OPENER_VARIABLES:
             continue
@@ -3877,6 +3947,10 @@ def process_environments(processes, skip=()):
         if not values:
             values = {key: row[key] for key in CLI_ENVIRONMENT_KEYS
                       if isinstance(row.get(key), str) and row[key]}
+        identity = (row.get("started"), row.get("backend"), row.get("nativeId"))
+        cached = cache.get(pid) if cache is not None else None
+        if not values and cached and cached[0] == identity:
+            values = cached[1]
         if not values:
             try:
                 values = read_process_environment(pid)
@@ -3884,6 +3958,10 @@ def process_environments(processes, skip=()):
                 values = {}
         if values:
             found[pid] = values
+            if cache is not None:
+                cache[pid] = (identity, values)
+        elif cache is not None:
+            cache.pop(pid, None)
     return found
 
 
@@ -3962,44 +4040,67 @@ def nearest_cli_backend(processes, pid):
     return None, False
 
 
-def _variable_backend(name):
-    for backend, variable in CLI_OPENER_VARIABLES.items():
-        if variable == name:
-            return backend
-    return "opencode" if name == "RC_OPENER" else None
-
-
-def _opencode_opener(environment):
-    opener = environment.get("RC_OPENER")
-    if isinstance(opener, str) and opener.startswith("opencode:") and len(opener) > 9:
-        return "opencode", opener.split(":", 1)[1]
-    pid = environment.get("OPENCODE_PID")
-    if isinstance(pid, str) and pid.isdigit():
-        return "opencode_pid", pid
-    return None
-
-
 def environment_opener(processes, pid, environment):
-    """Parent (backend, raw id) from a direct child's allowlisted environment.
-
-    A variable inherited from a farther CLI never beats the nearest CLI in the
-    process tree. A broken tree with more than one candidate variable is unknown,
-    so nothing is guessed from directories or timestamps.
-    """
+    """Resolve agreeing identifiers; the nearest CLI wins inherited variables."""
     if not environment:
         return None
     nearest, _ = nearest_cli_backend(processes, pid)
-    if nearest is None:
-        variables = [name for name in CLI_ENVIRONMENT_KEYS if environment.get(name)]
-        if len(variables) != 1:
+    candidates = []
+    for backend, variable in CLI_OPENER_VARIABLES.items():
+        value = environment.get(variable)
+        if not isinstance(value, str) or not value:
+            continue
+        if backend == "opencode":
+            if not value.isdigit():
+                continue
+            owner = processes.get(int(value), {})
+            native = owner.get("nativeId") if owner.get("backend") == "opencode" else None
+            ancestor, seen = processes.get(pid, {}).get("ppid"), {pid}
+            while ancestor and ancestor not in seen and ancestor != int(value):
+                seen.add(ancestor)
+                ancestor = processes.get(ancestor, {}).get("ppid")
+            agrees = native and environment.get("RC_OPENER") == "opencode:" + native
+            if ancestor != int(value) and not agrees:
+                continue  # A stale PID invalidates only the OpenCode candidate.
+            candidates.append(("opencode", native) if native and agrees else ("opencode_pid", value))
+        else:
+            candidates.append((backend, value))
+    raw = environment.get("RC_OPENER")
+    if isinstance(raw, str) and ":" in raw:
+        backend, value = raw.split(":", 1)
+        if backend in CLI_OPENER_VARIABLES and value:
+            # Keep the account-qualified Claude key as the stronger identity.
+            candidates.insert(0, (backend, value))
+        else:
             return None
-        nearest = _variable_backend(variables[0])
-        if nearest is None:
-            return None
-    if nearest == "opencode":
-        return _opencode_opener(environment)
-    value = environment.get(CLI_OPENER_VARIABLES[nearest])
-    return (nearest, value) if isinstance(value, str) and value else None
+    if nearest:
+        candidates = [item for item in candidates
+                      if item[0] == nearest or nearest == "opencode" and item[0] == "opencode_pid"]
+    if not candidates:
+        return None
+
+    def identity(item):
+        backend, value = item
+        if backend == "claude":
+            value = value.rsplit(":", 1)[-1]
+        elif backend == "codex":
+            value = value.removeprefix("cdx:")
+        elif backend == "antigravity":
+            value = value.removeprefix("agy:")
+        return backend, value
+
+    if nearest and nearest != "opencode":
+        native = environment.get(CLI_OPENER_VARIABLES[nearest])
+        if native:
+            # The nearest CLI sets its own native stamp, whereas RC_OPENER may
+            # belong to an outer CLI or use the bridge's alias for this session.
+            candidates = [item for item in candidates if identity(item) == identity((nearest, native))]
+
+    # Distinct account-qualified keys must not collapse just because their UUIDs match.
+    scoped = {value for backend, value in candidates if backend == "claude" and ":" in value}
+    if len(scoped) > 1 or len({identity(item) for item in candidates}) != 1:
+        return None
+    return candidates[0]
 
 
 def install_opencode_plugin(home):
@@ -5917,6 +6018,9 @@ class CodexRPC:
         argv = [binary, "-c", 'approvals_reviewer="user"']
         if sqlite_home:
             argv += ["-c", "sqlite_home=" + json.dumps(str(sqlite_home), ensure_ascii=False)]
+        environment = tracking_environment(environment, "codex", "", adapter.bridge.state)
+        for key in ("RC_OWNER_BACKEND", "RC_LINK_STATE", "RC_LINK_BIN", "PATH"):
+            argv += ["-c", "shell_environment_policy.set." + key + "=" + json.dumps(environment[key])]
         self.process = subprocess.Popen(argv + ["app-server", "--listen", "stdio://"],
             cwd=str(adapter.bridge.state), env=environment, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -9228,6 +9332,7 @@ class Bridge:
         self.session_counts = {}
         self.processes, self.process_live = {}, {}
         self.process_sessions = {}
+        self.process_environment_cache = {}
         self.background_work = {}
         self.background_suppressed = set()
         self.worker_cards_seen = {}
@@ -10069,7 +10174,7 @@ class Bridge:
             with self.lock:
                 self.check_open()
                 roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
-                         if runtime.process is not None}
+                         if runtime.process is not None and runtime.process.poll() is None}
                 links = dict((native, sid) for sid, native in self.db.execute(
                     "SELECT session,conversation FROM agy_sessions"))
                 helper_pids = {process.pid for process in self.helper_processes}
@@ -10115,7 +10220,9 @@ class Bridge:
             mark("index_ms")
             new_relations = self.discover_native_children(indexes)
             mark("children_ms")
-            environments = process_environments(processes, background_pids | set(excluded))
+            link_excluded = self._link_process_exclusions(processes, excluded, registry)
+            environments = process_environments(processes, background_pids | link_excluded,
+                                                self.process_environment_cache)
             live = self._process_signals(processes, excluded, indexes, registry, links,
                                          environments=environments, background=background_pids)
             mark("signals_ms")
@@ -12312,10 +12419,21 @@ class Bridge:
             ancestor = processes.get(ancestor, {}).get("ppid")
         return False
 
+    def _link_process_exclusions(self, processes, excluded, registry):
+        """Runtime ownership excludes the root, not the sessions it launches."""
+        roots = set(registry) & set(excluded)
+        descendants = excluded_processes(processes, roots) - roots
+        helpers = {process.pid for process in getattr(self, "helper_processes", ())}
+        return (set(excluded) - descendants) | excluded_processes(processes, helpers)
+
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None,
                          environments=None, background=()):
         with self.lock:
             self.check_open()
+        excluded = self._link_process_exclusions(processes, excluded, registry)
+        if environments is None:
+            cache = getattr(self, "process_environment_cache", None)
+            environments = process_environments(processes, set(background) | excluded, cache)
         matches, pids = {}, dict(registry)
         exact = set(registry) | {pid for pid, row in processes.items() if row.get("nativeId")}
         unidentified = {pid: process_cwd(pid) for pid, row in processes.items() if pid not in excluded
@@ -12326,24 +12444,90 @@ class Bridge:
                 by_native.setdefault(Path(entry[1]).stem, []).append((aid, entry))
         with self.lock:
             self.check_open()
-            known = {}
+            known, codex_candidates, codex_known = {}, [], set()
+            stored_keys = {}
+            prior_process_sessions = dict(self.process_sessions)
             for sid, raw in self.db.execute("SELECT id,value FROM sessions"):
                 value = json.loads(raw)
+                if value.get("backend") in CLI_OPENER_VARIABLES:
+                    stored_keys[self.relation_key(value["backend"], sid)] = value
                 if value.get("backend") == "claude":
                     known.setdefault(value.get("nativeId", sid.split(":")[-1]), []).append(sid)
+                elif value.get("backend") == "codex":
+                    codex_known.add(sid[4:] if sid.startswith("cdx:") else sid)
+                    created = timestamp_seconds(value.get("createdAt"))
+                    if (created and value.get("createdAtTrusted") and value.get("directory")
+                            and sid.startswith("cdx:")):
+                        codex_candidates.append((sid[4:], value["directory"], created))
+
+        # Wrappers already record exact PID/start leases for every CLI. Reuse
+        # those identities when argv has no id and the CLI closes its files.
+        unknown = {pid for pid, row in processes.items() if pid not in excluded
+                   and row.get("backend") in CLI_OPENER_VARIABLES
+                   and not row.get("nativeId") and not row.get("server")}
+        lease_candidates = {}
+        unknown_backends = {processes[pid]["backend"] for pid in unknown}
+        keys = [key for key, value in stored_keys.items() if value["backend"] in unknown_backends]
+        if keys:
+            with self.session_links.connect() as db:
+                for offset in range(0, len(keys), 800):
+                    batch = keys[offset:offset + 800]
+                    for key, pid, started in db.execute(
+                            "SELECT id,pid,started FROM leases WHERE id IN (" +
+                            ",".join("?" for _ in batch) + ")", batch):
+                        if (pid in unknown and started is not None and
+                                started == processes[pid].get("started") and
+                                key.split(":", 1)[0] == processes[pid]["backend"]):
+                            lease_candidates.setdefault(pid, set()).add(key)
+        leased = {pid: next(iter(candidates)) for pid, candidates in lease_candidates.items()
+                  if len(candidates) == 1}
+        exact.update(leased)
+
+        codex_cwds = {}
+        identity_deadline = time.monotonic() + 0.1
+
+        def codex_cwd(pid):
+            if pid not in codex_cwds:
+                remaining = identity_deadline - time.monotonic()
+                codex_cwds[pid] = processes[pid].get("cwd") or (
+                    process_cwd(pid, timeout=min(0.05, remaining)) if remaining > 0 else None)
+            return codex_cwds[pid]
 
         def resolve(pid, row):
             native, backend = row.get("nativeId"), row["backend"]
+            if not native and pid in leased:
+                owner = stored_keys[leased[pid]]
+                native = owner.get("nativeId") or self._key_session_id(leased[pid]).split(":")[-1]
             headless = bool(row.get("headless"))
-            opened_native = None
-            if not native and backend in ("codex", "antigravity") and _alive(pid):
+            opened_native, ambiguous_files = None, False
+            if not native and backend in ("codex", "antigravity") and not row.get("server") and _alive(pid):
                 # The child CLI writes exactly one rollout/conversation file while
                 # it runs; an ambiguous set is unknown rather than guessed.
                 try:
-                    opened_native = native_from_open_files(backend, process_open_files(pid))
+                    paths = process_open_files(pid)
+                    ambiguous_files = backend == "codex" and len(codex_open_threads(paths)) > 1
+                    opened_native = native_from_open_files(backend, paths)
                 except Exception:
                     opened_native = None
                 native = opened_native
+                prior = prior_process_sessions.get(pid)
+                if (not native and not ambiguous_files and backend == "codex" and headless and
+                        prior and prior[0] == row.get("started") and prior[1].startswith("codex:")):
+                    native = prior[1].split(":", 1)[1]
+                if (not native and not ambiguous_files and backend == "codex" and headless and
+                        not row.get("server") and not row.get("resumed")):
+                    recent = [(candidate, directory) for candidate, directory, created in codex_candidates
+                              if 0 <= created - row["started"] <= 5]
+                    cwd = codex_cwd(pid) if recent else None
+                    candidates = {candidate for candidate, directory in recent
+                                  if cwd and os.path.realpath(cwd) == os.path.realpath(directory)}
+                    writers = [other for other, process in processes.items()
+                               if other not in excluded and process.get("backend") == "codex"
+                               and not process.get("server")
+                               and (not codex_cwd(other) or not cwd or
+                                    os.path.realpath(codex_cwd(other)) == os.path.realpath(cwd))] if candidates else []
+                    if len(candidates) == 1 and len(writers) == 1:
+                        native = candidates.pop()
             sid, candidates = None, []
             if backend == "claude":
                 candidates = by_native.get(native, []) if native else []
@@ -12380,14 +12564,14 @@ class Bridge:
                 if backend == "claude":
                     readable = bool(candidates) or bool(native and by_native.get(native))
                 elif backend == "codex":
-                    readable = opened_native is not None or self._native_rollout_exists(native)
+                    readable = native in codex_known or opened_native is not None or self._native_rollout_exists(native)
                 elif backend == "opencode":
                     # An OpenCode process that reports a session id is already a
                     # known session (task 143 records pid -> sessionID while live);
                     # the shared-server file is only a fallback signal.
                     readable = bool(native) or self._opencode_session_exists(sid)
                 elif backend == "antigravity":
-                    readable = self._antigravity_session_exists(native)
+                    readable = self.relation_key(backend, sid) in stored_keys or self._antigravity_session_exists(native)
             return {"sid": sid, "native": native, "backend": backend,
                     "headless": headless, "readable": readable}
 
@@ -12486,14 +12670,22 @@ class Bridge:
                     parent_backend = ("antigravity" if parent.startswith("agy:") else
                                       "codex" if parent.startswith("cdx:") else
                                       "opencode" if parent.startswith("ses_") else "claude")
+                    parent_key = self.relation_key(parent_backend, parent)
+                    child_key = self.relation_key(matches[sid]["backend"], sid)
+                    if not self._process_link_project_matches(parent_key, child_key):
+                        break
                     matches[sid]["parentSessionId"] = (parent if parent_backend == matches[sid]["backend"]
-                                                         else parent_backend + ":" + parent)
+                                                         else parent_key)
                     if pid in exact and ancestor in exact and not processes.get(pid, {}).get("resumed"):
                         try:
-                            self.session_links.add(self.relation_key(parent_backend, parent),
-                                self.relation_key(matches[sid]["backend"], sid))
+                            parent_key = self.relation_key(parent_backend, parent)
+                            child_key = self.relation_key(matches[sid]["backend"], sid)
+                            if self._process_link_project_matches(parent_key, child_key):
+                                self.session_links.add(parent_key, child_key)
                         except ValueError:
                             pass  # Resume/conflicting evidence cannot rewrite the opener.
+                    break
+                if processes.get(ancestor, {}).get("backend") in CLI_OPENER_VARIABLES:
                     break
                 ancestor = processes.get(ancestor, {}).get("ppid")
         try:
@@ -12501,6 +12693,18 @@ class Bridge:
         except Exception as error:
             # A failed environment read or probe must never drop the session list.
             log_internal_error(self.log, "sessions.environment_link_error", error)
+        # Publish only the immutable opener accepted by the ledger. A process
+        # resume or a wrapper conflict must not leak a different display parent.
+        keys = {sid: self.relation_key(row["backend"], sid) for sid, row in matches.items()}
+        parents = self.session_links.parents(keys.values())
+        for sid, record in matches.items():
+            parent_key = parents.get(keys[sid])
+            if parent_key:
+                parent_backend = parent_key.split(":", 1)[0]
+                record["parentSessionId"] = (self._key_session_id(parent_key)
+                    if parent_backend == record["backend"] else parent_key)
+            else:
+                record.pop("parentSessionId", None)
         return matches
 
     def _environment_key(self, backend, value):
@@ -12509,17 +12713,24 @@ class Bridge:
             return None
         try:
             if backend == "claude":
+                if ":" in value:
+                    # RC_OPENER already includes the account; reject foreign scopes.
+                    account, native = value.split(":", 1)
+                    if account not in self.accounts or not re.fullmatch(UUID_PATTERN, native):
+                        return None
+                    return self.relation_key("claude", value)
                 # The transcript index is empty on the first scan after a restart and lags
                 # behind a session that has just been written: probe the disk before giving up.
                 return self._claude_key_for_native(value) or self._claude_key_for_native_direct(value)
             if backend == "codex":
-                return self.relation_key("codex", value[4:] if value.startswith("cdx:") else value)
+                native = value.removeprefix("cdx:")
+                return self.relation_key("codex", native) if re.fullmatch(UUID_PATTERN, native) else None
             if backend == "opencode":
-                return self.relation_key("opencode", value.split(":", 1)[1]
-                                         if value.startswith("opencode:") else value)
+                native = value.removeprefix("opencode:")
+                return self.relation_key("opencode", native) if re.fullmatch(r"ses_[A-Za-z0-9_-]+", native) else None
             if backend == "antigravity":
-                value = value.split(":", 1)[1] if value.startswith("antigravity:") else value
-                return self.relation_key("antigravity", value if value.startswith("agy:") else "agy:" + value)
+                native = value.removeprefix("antigravity:").removeprefix("agy:")
+                return self.relation_key("antigravity", "agy:" + native) if re.fullmatch(UUID_PATTERN, native) else None
         except (ValueError, TypeError):
             return None
         return None
@@ -12533,12 +12744,30 @@ class Bridge:
             return "agy:" + value
         return value
 
+    def _process_link_project_matches(self, parent, child):
+        """Reject contradictory project metadata; never probe git on the scan path."""
+        with self.lock:
+            directories = []
+            for key in (parent, child):
+                sid = self._key_session_id(key)
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                directories.append(json.loads(row[0]).get("directory") if row else None)
+            if not all(directories):
+                return True  # An explicit CLI identifier remains evidence before metadata arrives.
+            if os.path.realpath(directories[0]) == os.path.realpath(directories[1]):
+                return True
+            roots = []
+            for directory in directories:
+                row = self.db.execute("SELECT root FROM project_roots WHERE directory=?", (directory,)).fetchone()
+                roots.append(row[0] if row else directory)
+            return os.path.realpath(roots[0]) == os.path.realpath(roots[1])
+
     def _sync_environment_links(self, processes, pids, matches, environments, background):
         """Add process-environment edges only when both sessions are known."""
         if not environments:
             return
         for pid, sid in pids.items():
-            if pid in background or sid not in matches:
+            if pid in background or sid not in matches or processes.get(pid, {}).get("resumed"):
                 continue
             opener = environment_opener(processes, pid, environments.get(pid))
             if not opener:
@@ -12554,7 +12783,7 @@ class Bridge:
             if not parent_key:
                 continue
             child_key = self.relation_key(matches[sid]["backend"], sid)
-            if parent_key == child_key:
+            if parent_key == child_key or not self._process_link_project_matches(parent_key, child_key):
                 continue
             try:
                 self.session_links.add(parent_key, child_key)
@@ -12564,7 +12793,7 @@ class Bridge:
                 parent_backend, parent_id = parent_key.split(":", 1)
                 display = self._key_session_id(parent_key)
                 matches[sid]["parentSessionId"] = (display if parent_backend == matches[sid]["backend"]
-                                                    else parent_backend + ":" + display)
+                                                    else parent_key)
 
     def inspect_session(self, sid, force=False):
         """Refresh just the visible/sending session, independently of list scans."""
@@ -12576,7 +12805,7 @@ class Bridge:
         with self.lock:
             self.check_open()
             roots = {runtime.process.pid: key for key, runtime in self.runtimes.items()
-                     if runtime.process is not None}
+                     if runtime.process is not None and runtime.process.poll() is None}
             links = dict((native, key) for key, native in self.db.execute("SELECT session,conversation FROM agy_sessions"))
             indexes = {aid: list(files.index or []) for aid, files in self.file_accounts.items()}
             aid = sid.split(":")[0] if ":" in sid else self.default_account
@@ -12607,7 +12836,9 @@ class Bridge:
             background_pids = {pid for pid, key in signals.pids.items()
                                if live.get(key, {}).get("liveKind") in BACKGROUND_KINDS}
             self.discover_session_children(sid)
-        environments = process_environments(processes, background_pids | set(excluded))
+        link_excluded = self._link_process_exclusions(processes, excluded, registry)
+        environments = process_environments(processes, background_pids | link_excluded,
+                                                self.process_environment_cache)
         live_processes = self._process_signals(processes, excluded, indexes, registry, links, target=sid,
                                                environments=environments, background=background_pids)
         with self.lock:
@@ -13139,7 +13370,7 @@ class Bridge:
         return {"ok": True}
 
     def update_claude_signals(self, account=None):
-        excluded = {runtime.process.pid for runtime in self.runtimes.values() if runtime.process is not None}
+        excluded = {runtime.process.pid for runtime in self.runtimes.values() if runtime.process is not None and runtime.process.poll() is None}
         for aid, signals in self.claude_signals.items():
             if account is None or aid == account:
                 self.signal_snapshots[aid] = signals.snapshot(excluded)
@@ -15437,7 +15668,7 @@ class Bridge:
                 return
             ids = list(self.completion_watch)[:32]
             roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
-                     if runtime.process is not None}
+                     if runtime.process is not None and runtime.process.poll() is None}
             indexes = {aid: list(files.index or []) for aid, files in self.file_accounts.items()}
             links = dict((native, sid) for sid, native in self.db.execute("SELECT session,conversation FROM agy_sessions"))
         observed_at = time.monotonic()

@@ -60,6 +60,27 @@ class EnvironmentRuleTest(unittest.TestCase):
         self.assertEqual(rc.environment_opener(processes, 200, {"CLAUDE_CODE_SESSION_ID": "a"}),
                          ("claude", "a"))
 
+    def test_nearest_nested_claude_native_stamp_beats_inherited_wrapper(self):
+        processes = {100: {"ppid": 1, "backend": "claude"},
+                     200: {"ppid": 100, "backend": "claude"},
+                     300: {"ppid": 200, "backend": "codex"}}
+        environment = {"RC_OPENER": "claude:acc:A", "CLAUDE_CODE_SESSION_ID": "B"}
+        self.assertEqual(rc.environment_opener(processes, 300, environment), ("claude", "B"))
+
+    def test_intact_claude_native_stamp_resolves_bridge_alias(self):
+        processes = {100: {"ppid": 1, "backend": "claude"},
+                     200: {"ppid": 100, "backend": "codex"}}
+        environment = {"RC_OPENER": "claude:acc:bridge-id", "CLAUDE_CODE_SESSION_ID": "native"}
+        self.assertEqual(rc.environment_opener(processes, 200, environment), ("claude", "native"))
+        # Without the ancestor evidence, different identifiers remain ambiguous.
+        self.assertIsNone(rc.environment_opener({200: {"ppid": 1}}, 200, environment))
+
+    def test_stale_opencode_pid_does_not_discard_nearest_claude(self):
+        processes = {100: {"ppid": 1, "backend": "claude"},
+                     200: {"ppid": 100, "backend": "codex"}}
+        environment = {"OPENCODE_PID": "999", "CLAUDE_CODE_SESSION_ID": "B"}
+        self.assertEqual(rc.environment_opener(processes, 200, environment), ("claude", "B"))
+
     def test_projection_keeps_only_allowlisted_variables(self):
         text = ("PATH=/bin FOO=secret CLAUDE_CODE_SESSION_ID=abc SESSION_SECRET=zzz "
                 "OPENCODE_PID=7 RC_OPENER=opencode:ses_x")
