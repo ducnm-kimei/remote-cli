@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart' show MaterialApp;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -27,6 +29,38 @@ import 'codex_sessions_test.dart' show CodexWire;
 
 const _key = (serverId: 'server', sessionId: 'codex:cdx:native');
 
+class _ParityWire extends CodexWire {
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    if (path == '/automation/evaluate') {
+      calls.add((method, path, body));
+      expect(method, 'POST');
+      expect(body!['session'], {'backend': 'codex', 'id': 'cdx:native'});
+      expect(body.keys.toSet(), {'session', 'tool', 'input'});
+      return {
+        'handled': false,
+        'reason': 'Codex fixture requires manual approval',
+      };
+    }
+    return super.request(
+      method,
+      path,
+      query: query,
+      body: body,
+      requestTimeout: requestTimeout,
+      onResponse: onResponse,
+    );
+  }
+}
+
 void main() {
   late CodexWire wire;
   late BridgeSessionClient client;
@@ -34,6 +68,15 @@ void main() {
   late FakeLanesController lanes;
   late SessionAutomationController automation;
   var sequence = 0;
+
+  void expectNoAutomaticReply() {
+    // Evaluation only explains bridge policy; every other POST (including any
+    // permission reply endpoint) is forbidden until the explicit manual action.
+    expect(
+      wire.calls.where((call) => call.$1 == 'POST').map((call) => call.$2),
+      everyElement('/automation/evaluate'),
+    );
+  }
 
   List<OpencodeEvent> events(String type, Map<String, dynamic> data) => client
       .normalizeEvent(
@@ -66,7 +109,7 @@ void main() {
   }
 
   setUp(() async {
-    wire = CodexWire();
+    wire = _ParityWire();
     client = BridgeSessionClient(
       wire,
       AgentBackendId.codex,
@@ -141,8 +184,16 @@ void main() {
     );
     for (final reply in [PermissionReply.once, PermissionReply.reject]) {
       final request = ask(reply.name, {'command': 'git status'});
-      await container.pump();
-      expect(wire.calls.where((call) => call.$1 == 'POST'), isEmpty);
+      await automation.settled(request.id);
+      expectNoAutomaticReply();
+      expect(
+        container
+            .read(sessionAutomationProvider(_key))
+            .visibleRequests
+            .single
+            .id,
+        request.id,
+      );
       expect(
         (await client.permissionRequests(directory: '/fixture')).single.id,
         request.id,
@@ -173,11 +224,17 @@ void main() {
           for (final request in [read, ship]) {
             await automation.settled(request.id);
           }
+          expectNoAutomaticReply();
           expect(
-            wire.calls
-                .where((call) => call.$1 == 'POST')
-                .map((call) => call.$2),
-            isEmpty,
+            wire.calls.where((call) => call.$2 == '/automation/evaluate'),
+            hasLength(2),
+          );
+          expect(
+            container
+                .read(sessionAutomationProvider(_key))
+                .visibleRequests
+                .map((request) => request.id),
+            unorderedEquals([read.id, ship.id]),
           );
           for (final request in [read, ship]) {
             lanes.emitEvent(
@@ -191,7 +248,11 @@ void main() {
             );
             await automation.settled(request.id);
           }
-          expect(wire.calls.where((call) => call.$1 == 'POST').length, 0);
+          expectNoAutomaticReply();
+          expect(
+            container.read(sessionAutomationProvider(_key)).visibleRequests,
+            hasLength(2),
+          );
         },
       );
     }
@@ -221,7 +282,11 @@ void main() {
         final request = ask('manual-${entry.$1}', entry.$2);
         await automation.settled(request.id);
       }
-      expect(wire.calls.where((call) => call.$1 == 'POST'), isEmpty);
+      expectNoAutomaticReply();
+      expect(
+        wire.calls.where((call) => call.$2 == '/automation/evaluate'),
+        hasLength(4),
+      );
       expect(
         container.read(sessionAutomationProvider(_key)).visibleRequests,
         hasLength(4),
@@ -237,12 +302,21 @@ void main() {
     connection('backend.disconnected');
     final expired = ask('expired', {'command': 'git status'});
     await automation.settled(expired.id);
-    expect(wire.calls.where((call) => call.$1 == 'POST'), isEmpty);
+    expectNoAutomaticReply();
+    expect(container.read(sessionAutomationProvider(_key)).connected, isFalse);
+    expect(
+      container.read(sessionAutomationProvider(_key)).synchronizing,
+      isTrue,
+    );
     connection('backend.connected');
     wire.pending.clear();
     final fresh = ask('fresh', {'command': 'git status'});
     await automation.settled(fresh.id);
-    expect(wire.calls.where((call) => call.$1 == 'POST'), isEmpty);
+    expectNoAutomaticReply();
+    expect(
+      container.read(sessionAutomationProvider(_key)).synchronizing,
+      isTrue,
+    );
     final snapshot = apply(
       container.read(lanesControllerProvider('server')),
       OpencodeEvent(
@@ -260,11 +334,37 @@ void main() {
     connection('backend.synchronized');
     await container.pump();
     await automation.settled(fresh.id);
-    expect(
-      wire.calls.where((call) => call.$1 == 'POST').map((call) => call.$2),
-      isEmpty,
-    );
+    expectNoAutomaticReply();
+    final synchronized = container.read(sessionAutomationProvider(_key));
+    expect(synchronized.connected, isTrue);
+    expect(synchronized.synchronizing, isFalse);
+    expect(synchronized.pending.keys, [fresh.id]);
+    expect(synchronized.visibleRequests.single.id, fresh.id);
   });
+
+  test(
+    'Codex ignores permission IDs from another backend or session',
+    () async {
+      for (final request in [
+        PermissionRequest(
+          id: 'claude:foreign',
+          sessionId: _key.sessionId,
+          permission: 'Read',
+        ),
+        PermissionRequest(
+          id: 'codex:foreign',
+          sessionId: 'codex:other',
+          permission: 'Read',
+        ),
+      ]) {
+        automation.observe(request, '/fixture');
+        await automation.settled(request.id);
+      }
+      expect(wire.calls, isEmpty);
+      expect(container.read(sessionAutomationProvider(_key)).pending, isEmpty);
+      expectNoAutomaticReply();
+    },
+  );
 
   test('normalized Codex permission and completion events produce notifications for its own lane', () {
     var state = container.read(lanesControllerProvider('server'));
