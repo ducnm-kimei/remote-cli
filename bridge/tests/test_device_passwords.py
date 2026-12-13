@@ -28,7 +28,9 @@ def free_port():
 class DevicePasswordsTest(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="dp"))
-        self.env = {"HOME": str(self.home), "TMPDIR": str(self.home), "SHELL": "/bin/sh",
+        # Relative HOME keeps Unix sockets below Darwin's path limit when the
+        # entire fixture lives inside a deeply nested worktree.
+        self.env = {"HOME": ".", "TMPDIR": str(self.home), "SHELL": "/bin/sh",
                     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
         self.processes = []
         self.addCleanup(shutil.rmtree, str(self.home), True)
@@ -72,7 +74,7 @@ class DevicePasswordsTest(unittest.TestCase):
 
     def register(self, password):
         return subprocess.run([sys.executable, str(SCRIPT), "--register-password"],
-                              input=(password + "\n").encode(), env=self.env,
+                              input=(password + "\n").encode(), env=self.env, cwd=str(self.home),
                               capture_output=True, timeout=60)
 
     @property
@@ -101,7 +103,7 @@ class DevicePasswordsTest(unittest.TestCase):
     def test_concurrent_registration_keeps_both(self):
         processes = [subprocess.Popen([sys.executable, str(SCRIPT), "--register-password"],
                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                      env=self.env) for _ in range(2)]
+                                      env=self.env, cwd=str(self.home)) for _ in range(2)]
         for process, password in zip(processes, ("X" * 40, "Y" * 40)):
             process.stdin.write((password + "\n").encode())
             process.stdin.close()

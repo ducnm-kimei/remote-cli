@@ -86,6 +86,66 @@ credentials and content are excluded. SSE is excluded from slow request logs.
 
 ## Idle bridge resource budgets (task 163)
 
+### Process probes and relationship traversal (task 169)
+
+Builds before commit `80448f4` poll completed sessions unconditionally every two
+seconds. **Upgrade those bridges**: restarting an old build does not fix that
+polling loop. Current builds poll at most once per minute while idle (five seconds
+with a managed busy turn), and skip process discovery when no sessions are watched.
+For meaningful idle measurements, first view several sessions so `completion_watch`
+is populated; an empty watch set immediately after restart is not equivalent.
+
+Relationship checks use stored/native metadata and the tick's existing process
+and signal observations, rather than calling the full `session()`/`inspect_session()`
+path for every child. Lease/launch checks share that process snapshot as well.
+The transcriptless-child fallback can rescan metadata, but does not run process,
+environment or open-file discovery, nor mark old process signals as fresh.
+Supersede retains its fail-closed requirement for process signals newer than 15s.
+It reuses unchanged stored JSON by database generation and row fingerprint, decodes
+changed rows outside `Bridge.lock`, and performs relation-ledger reads/writes outside
+that lock. No rcc status sockets are queried without registered rcc terminals.
+
+Cached lease/launch birth-time mismatches are treated as unknown, not evidence that
+the lease ended: a PID may have been reused after the snapshot and before the new
+lease was recorded. Old/unavailable signal snapshots also cannot disprove a lease;
+PID existence checks conservatively retain live/unobservable owners without a new
+`ps` per node. A direct uncached lstart retains the original PID-reuse semantics.
+Newer completion metadata clears absent transient wait/error/todo fields while
+pending requests and live runtimes still block closure. Codex relation checks use
+native `thread/read` metadata (`includeTurns=false`) outside `Bridge.lock`: local
+cache absence is not native 404, and a cached archive cannot hide native activity.
+Missing native archive evidence stays unknown. Antigravity uses its existing native
+metadata/status snapshots; a local miss stays unknown. See
+`tests/task_169_review_report.md` for the targeted review regressions and results.
+
+All process-snapshot callers share a five-second TTL and coalesce simultaneous
+collectors. Unrelated commands are not shell-parsed. Cached snapshots still drop
+departed PIDs using existence checks. Open-file/cwd probes are limited to selected
+PIDs and cached by PID, process birth time and access mode for five seconds.
+
+An SSE listener alone no longer prevents watcher backoff: unchanged full ticks
+space out to 10–30 seconds, and idle supersede ticks to at least 60 seconds.
+Lightweight directory/file fingerprint checks and Claude registry checks continue
+between full ticks so filesystem changes wake processing promptly. Every full tick
+logs `bridge.live_watch duration_ms=... delay_seconds=...` for percentile measurement.
+A reaper round longer than one second logs one `bridge.reap` line with total time
+and `watchdog_ms`, `completion_ms`, `automation_ms`, `runtimes_ms`, `relations_ms`,
+`stop_ms` and `codex_archive_ms`; it contains no session IDs, paths or chat content.
+
+Controlled, content-free fixture measurements can be reproduced inside this checkout:
+
+```sh
+TMPDIR="$PWD/bridge" python3 bridge/tests/idle_probe_benchmark.py --sessions 20
+TMPDIR="$PWD/bridge" python3 bridge/tests/idle_probe_benchmark.py --sessions 20 --idle-seconds 300
+TMPDIR="$PWD/bridge" python3 -m unittest discover -s bridge/tests -p 'test_idle_process_budget.py'
+```
+
+The idle fixture subscribes a synthetic listener, watches stored sessions, runs real
+background timers, counts collector subprocesses and signals only its own process
+for stack dumps. Host CLI environment/open-file/worker discovery is disabled. This
+is a controlled regression measurement, **not** real-app Mac/Linux acceptance.
+See `tests/task_169_report.md` for measured results and pending real-host criteria.
+
 Session detail reads reuse a two-second snapshot. Session events invalidate that
 snapshot. `GET /sessions/:id?refresh=1` requests a fresh process inspection. Send
 and control operations continue to verify process ownership before acting.
