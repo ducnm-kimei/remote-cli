@@ -37,6 +37,7 @@ import time
 import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPException
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -9375,15 +9376,53 @@ class OpenCodePermissions:
     """OpenCode 1.x global SSE envelope: {directory, payload:{type,properties}}."""
     def __init__(self, bridge):
         self.bridge = bridge
+        self.stopped = threading.Event()
+        self.transport_lock = threading.Lock()
+        self.sockets = set()
         self.thread = threading.Thread(target=self.run, name="opencode-permissions", daemon=True)
 
     def start(self):
         self.thread.start()
 
+    @staticmethod
+    def cancel_socket(connection):
+        # HTTPResponse.close() can wait on the buffered reader's lock. Shutdown
+        # the socket instead; its owner unwinds and closes the response itself.
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    @contextmanager
+    def request(self, request, sse=False):
+        if self.stopped.is_set() or self.bridge.closed.is_set():
+            raise URLError("Bridge closing")
+        # Connection/header acquisition is bounded separately from SSE idle
+        # reads. A response arriving after stop must never enter the consumer.
+        with urlopen(request, timeout=2) as response:
+            connection = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+            with self.transport_lock:
+                stopped = self.stopped.is_set() or self.bridge.closed.is_set()
+                if connection is not None and not stopped:
+                    if sse:
+                        connection.settimeout(35)
+                    self.sockets.add(connection)
+            try:
+                if stopped:
+                    if connection is not None:
+                        self.cancel_socket(connection)
+                    raise URLError("Bridge closing")
+                yield response
+            finally:
+                with self.transport_lock:
+                    self.sockets.discard(connection)
+
     def consume(self, stream):
+        if self.stopped.is_set() or self.bridge.closed.is_set():
+            return
         data = []
         for line in stream:
-            if self.bridge.closed.is_set():
+            if self.stopped.is_set() or self.bridge.closed.is_set():
                 return
             if len(line) > MAX_RECORD:
                 raise ValueError("Oversized OpenCode event")
@@ -9410,21 +9449,29 @@ class OpenCodePermissions:
                     self.bridge.process_opencode_permission(row, directory)
 
     def run(self):
-        while not self.bridge.closed.is_set():
+        while not self.stopped.is_set() and not self.bridge.closed.is_set():
             try:
                 base = self.bridge.opencode_base()
                 if base:
-                    with urlopen(Request(base + "/global/event", headers={"Accept": "text/event-stream"}),
-                                 timeout=35) as stream:
+                    with self.request(Request(base + "/global/event", headers={"Accept": "text/event-stream"}),
+                                      sse=True) as stream:
                         self.consume(stream)
-            except (OSError, ValueError, TypeError, AttributeError, URLError):
+            except (OSError, ValueError, TypeError, AttributeError, URLError, HTTPException):
                 pass  # No event bodies or server credentials in logs.
-            self.bridge.closed.wait(1)
+            if not self.bridge.closed.is_set():
+                self.stopped.wait(1)
 
     def close(self):
-        # The daemon can be blocked in a bounded native read; consume checks
-        # closed before touching SQLite after the read wakes up.
-        self.thread.join(timeout=1)
+        with self.transport_lock:
+            self.stopped.set()
+            connections = list(self.sockets)
+        for connection in connections:
+            self.cancel_socket(connection)
+        # No Bridge.lock while joining. Even if connection/header acquisition
+        # outlasts this join, every subsequent native DB section checks closed
+        # under the same lock as DB close; a timed join is not a lifecycle fence.
+        if self.thread.ident is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=1)
 
 
 class Bridge:
@@ -14785,6 +14832,8 @@ class Bridge:
     def _opencode_session_record(self, sid):
         """Copy an OpenCode session's stored metadata; never keep step text."""
         with self.lock:
+            if self.closed.is_set():
+                return {}
             try:
                 found = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
             except Exception:
@@ -17080,6 +17129,8 @@ class Bridge:
         while current and current not in seen:
             seen.add(current)
             with self.lock:
+                if self.closed.is_set():
+                    return False, False, None, None
                 row = self.db.execute(
                     "SELECT auto_access,auto_merge FROM session_automation WHERE id=?",
                     (current,)).fetchone()
@@ -17191,6 +17242,16 @@ class Bridge:
         base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
         return base if urlsplit(base).hostname in ("127.0.0.1", "localhost", "::1") else None
 
+    @contextmanager
+    def _opencode_request(self, request):
+        worker = getattr(self, "opencode_permissions", None)
+        if self.closed.is_set():
+            raise URLError("Bridge closing")
+        with (worker.request(request) if worker else urlopen(request, timeout=2)) as response:
+            if self.closed.is_set():
+                raise URLError("Bridge closing")
+            yield response
+
     def process_opencode_permission(self, row, directory="", version=1):
         """SSE, reconnect sweep and app arrivals share the same once reservation."""
         manual = lambda reason: {"decision": "ask", "handled": False, "reason": reason}
@@ -17212,8 +17273,17 @@ class Bridge:
             patterns = row.get("resources", row.get("patterns", []))
             if isinstance(patterns, list) and len(patterns) == 1 and isinstance(patterns[0], str):
                 values["command"] = patterns[0]
-        # Keep the lock through the bounded POST. A racing app evaluation waits
-        # for the real result rather than exposing a card or claiming success.
+        # Serialize replies independently of Bridge.lock. A racing app arrival
+        # still waits for the real result, while shutdown can cancel native I/O.
+        with self.lock:
+            if not hasattr(self, "opencode_reply_lock"):
+                self.opencode_reply_lock = threading.Lock()
+            reply_lock = self.opencode_reply_lock
+        with reply_lock:
+            return self._process_opencode_permission(sid, rid, tool, values, directory, version)
+
+    def _process_opencode_permission(self, sid, rid, tool, values, directory, version):
+        manual = lambda reason: {"decision": "ask", "handled": False, "reason": reason}
         with self.lock:
             if self.closed.is_set():
                 return manual("bridge đang đóng; hãy duyệt tay")
@@ -17223,6 +17293,8 @@ class Bridge:
             reason = self.automation_reason(sid, "opencode", tool, values)
             if reason:
                 return manual(reason)
+            if time.monotonic() < getattr(self, "upgrade_until", 0):
+                return manual("bridge đang cập nhật; hãy duyệt tay")
             base = self.opencode_base()
             if not base:
                 return manual("không kết nối được OpenCode; hãy duyệt tay")
@@ -17230,21 +17302,31 @@ class Bridge:
             self.db.commit()
             if cursor.rowcount != 1:
                 return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+            # Native SSE/reaper arrivals bypass the HTTP mutation counter. Keep
+            # guarded upgrade busy while Bridge.lock is released for the POST.
+            self.mutations_in_flight = getattr(self, "mutations_in_flight", 0) + 1
+        try:
             path = ("/session/" + sid + "/permission/" + rid + "/reply" if version == 2 else
                     "/permission/" + rid + "/reply")
             query = "?" + urlencode({"directory": directory}) if directory else ""
             body = {"decision" if version == 2 else "reply": "once"}
             try:
-                with urlopen(Request(base + path + query, data=encode(body).encode(),
-                                     headers={"Content-Type": "application/json"}), timeout=2) as response:
+                with self._opencode_request(Request(base + path + query, data=encode(body).encode(),
+                                                   headers={"Content-Type": "application/json"})) as response:
                     response.read()
-            except (OSError, ValueError, URLError):
+            except (OSError, ValueError, URLError, HTTPException):
                 return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
-            self.db.execute("INSERT OR IGNORE INTO opencode_automation_completed VALUES (?,?)", (sid, rid))
-            self.db.commit()
-            self.record_automatic_permission({"id": rid, "sessionId": sid, "backend": "opencode",
-                                              "tool": tool, "input": values})
-            return {"decision": "once", "handled": True, "reason": None}
+            with self.lock:
+                if self.closed.is_set():
+                    return manual("bridge đang đóng; hãy duyệt tay")
+                self.db.execute("INSERT OR IGNORE INTO opencode_automation_completed VALUES (?,?)", (sid, rid))
+                self.db.commit()
+                self.record_automatic_permission({"id": rid, "sessionId": sid, "backend": "opencode",
+                                                  "tool": tool, "input": values})
+                return {"decision": "once", "handled": True, "reason": None}
+        finally:
+            with self.lock:
+                self.mutations_in_flight -= 1
 
     def remember_opencode_session(self, row):
         if not isinstance(row, dict):
@@ -17258,38 +17340,46 @@ class Bridge:
                 return
             self.db.execute("INSERT OR REPLACE INTO opencode_automation_context VALUES (?,?)", (sid, directory))
             self.db.commit()
-        if isinstance(parent, str) and parent.startswith("ses_"):
-            self.session_links.add("opencode:" + parent, "opencode:" + sid)
+            if isinstance(parent, str) and parent.startswith("ses_"):
+                self.session_links.add("opencode:" + parent, "opencode:" + sid)
 
     def opencode_automation_directories(self):
         # Global discovery includes children in worktrees and terminal sessions
         # with no explicit flag. Persist SSE context for older native servers.
         base = self.opencode_base()
         cursor, seen = None, set()
-        while base:
+        while base and not self.closed.is_set():
             try:
                 query = {"limit": "200", "archived": "true"}
                 if cursor:
                     query["cursor"] = cursor
-                with urlopen(base + "/experimental/session?" + urlencode(query), timeout=2) as response:
+                with self._opencode_request(base + "/experimental/session?" + urlencode(query)) as response:
                     rows = json.load(response)
                     cursor = response.headers.get("x-next-cursor")
                 rows = rows.get("data", []) if isinstance(rows, dict) else rows
                 if not isinstance(rows, list):
                     break
                 for row in rows:
+                    if self.closed.is_set():
+                        return set()
                     self.remember_opencode_session(row)
                 if not cursor or cursor in seen:
                     break
                 seen.add(cursor)
-            except (OSError, ValueError, AttributeError, URLError):
+            except (OSError, ValueError, AttributeError, URLError, HTTPException):
                 break
+        if self.closed.is_set():
+            return set()
         for path in self._opencode_storage().glob("session/*/ses_*.json"):
+            if self.closed.is_set():
+                return set()
             try:
                 self.remember_opencode_session(json.loads(path.read_text()))
             except (OSError, ValueError):
                 continue
         with self.lock:
+            if self.closed.is_set():
+                return set()
             contexts = list(self.db.execute("SELECT session,directory FROM opencode_automation_context"))
             keys = [row[0] for row in self.db.execute(
                 "SELECT id FROM session_automation WHERE id LIKE 'opencode:%'")]
@@ -17299,18 +17389,20 @@ class Bridge:
             row = self._opencode_session_record(key.split(":", 1)[1])
             if isinstance(row.get("directory"), str) and any(self._automation_values(key)[:2]):
                 directories.add(row["directory"])
-        return {"", *directories}
+        return set() if self.closed.is_set() else {"", *directories}
 
     def sweep_opencode_automation(self):
         base = self.opencode_base()
-        if not base:
+        if not base or self.closed.is_set():
             return 0
         approved = 0
         for directory in self.opencode_automation_directories():
             query = "?" + urlencode({"directory": directory}) if directory else ""
             for version, path in ((1, "/permission"), (2, "/permission/request")):
+                if self.closed.is_set():
+                    return approved
                 try:
-                    with urlopen(base + path + query, timeout=2) as response:
+                    with self._opencode_request(base + path + query) as response:
                         rows = json.load(response)
                     rows = rows.get("data", []) if isinstance(rows, dict) else rows
                     if not isinstance(rows, list):
@@ -17322,18 +17414,22 @@ class Bridge:
                         if not isinstance(sid, str) or not isinstance(rid, str):
                             continue
                         with self.lock:
+                            if self.closed.is_set():
+                                return approved
                             before = self.db.execute(
                                 "SELECT 1 FROM opencode_automation_sent WHERE session=? AND request=?",
                                 (sid, rid)).fetchone()
                         result = self.process_opencode_permission(row, directory, version)
                         approved += int(not before and result.get("handled") is True)
                     break
-                except (OSError, ValueError, TypeError, URLError):
+                except (OSError, ValueError, TypeError, URLError, HTTPException):
                     continue
         return approved
 
     def sweep_automation(self):
         with self.lock:
+            if self.closed.is_set():
+                return 0
             pending_requests = list(self.pending.values())
         approved = 0
         for pending in pending_requests:
@@ -17343,6 +17439,8 @@ class Bridge:
                 self.explain_permission(request)
                 continue
             with self.lock:
+                if self.closed.is_set():
+                    return approved
                 if self.pending.get(request["id"]) is not pending:
                     continue
                 try:
@@ -17673,6 +17771,7 @@ class Bridge:
             runtimes = list(self.runtimes.values())
             self.runtimes.clear()
             helpers = list(self.helper_processes)
+        self.opencode_permissions.close()
         for process in helpers:
             kill_helper(process)
         # Give Claude a bounded opportunity to consume deny and flush tool_result.
@@ -17683,7 +17782,6 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
-        self.opencode_permissions.close()
         self.agy.close()
         self.codex.close()
         self.account_probes.close()
