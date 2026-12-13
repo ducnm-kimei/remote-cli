@@ -15458,16 +15458,16 @@ class Bridge:
         moment = time.monotonic()
         with self.lock:
             self.check_open()
-            if not sid.startswith("ses_") and moment - self.detail_seen.get(sid, -100) >= 30:
-                self.view_session(sid, strict=False)
-                if len(self.detail_seen) >= 512:
-                    self.detail_seen.pop(next(iter(self.detail_seen)))
-                self.detail_seen[sid] = moment
             cached = self.detail_cache.get(sid)
             generation = self.bus.generation
             if not refresh and cached and cached[0] == generation and moment - cached[1] < 2:
                 return cached[2]
             value = self._session(sid, detail=True)
+            if not sid.startswith("ses_") and moment - self.detail_seen.get(sid, -100) >= 30:
+                self.view_session(sid, strict=False)
+                if len(self.detail_seen) >= 512:
+                    self.detail_seen.pop(next(iter(self.detail_seen)))
+                self.detail_seen[sid] = moment
             if len(self.detail_cache) >= 256:
                 self.detail_cache.pop(next(iter(self.detail_cache)))
             self.detail_cache[sid] = (generation, time.monotonic(), value)
@@ -15879,6 +15879,16 @@ class Bridge:
                     return json.loads(stored[0]), True
             if not allow_missing:
                 raise
+            # Missing transcripts are valid only for an already observed session
+            # or a member of a recorded tree. An arbitrary ID is still a 404.
+            key = self.relation_key(backend, sid)
+            with self.session_links.lock, self.session_links.connect() as db:
+                known = db.execute(
+                    "SELECT 1 FROM nodes WHERE id=? AND seen=1 UNION ALL "
+                    "SELECT 1 FROM edges WHERE opened=? OR opener=? LIMIT 1",
+                    (key, key, key)).fetchone()
+            if not known:
+                raise
             return {"id": sid, "backend": backend, "title": "", "directory": "",
                     "createdAt": now(), "updatedAt": now()}, True
 
@@ -15966,7 +15976,9 @@ class Bridge:
             # May run `claude agents --json`; never under Bridge.lock.
             background = claude and self.bg_attachments.is_background(account, native, session)
             try:
-                for row in self.terminal_queue.rows(sid):
+                with self.lock:
+                    queued = self.terminal_queue.rows(sid)
+                for row in queued:
                     if row["state"] == "queued":
                         try:
                             self.terminal_queue.cancel(sid, row["id"])
@@ -17323,7 +17335,7 @@ class Bridge:
     def sweep_automation(self):
         with self.lock:
             pending_requests = list(self.pending.values())
-        approved = self.sweep_opencode_automation() if hasattr(self, "opencode_permissions") else 0
+        approved = 0
         for pending in pending_requests:
             request = pending["request"]
             if not self.automation_allows(request["sessionId"], request["backend"],
@@ -17339,6 +17351,10 @@ class Bridge:
                 except (ApiError, OSError, ValueError):
                     continue
                 approved += 1
+        # Local waiters have their own deadlines. Do not leave them blocked on
+        # unrelated native HTTP discovery before applying inherited flags.
+        if hasattr(self, "opencode_permissions"):
+            approved += self.sweep_opencode_automation()
         if approved:
             self.log.info("permissions.automation approved=%d", approved)
         return approved
@@ -18764,8 +18780,8 @@ class Handler(BaseHTTPRequestHandler):
                         bridge.suppressed_ack(path[1])
                         result = []
                     else:
-                        bridge.view_session(path[1], strict=False)
                         result = bridge.messages(path[1], limit, query.get("before", [None])[0])
+                        bridge.view_session(path[1], strict=False)
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "automation":
                     result = bridge.automation_state(path[1])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
