@@ -336,9 +336,8 @@ def ref_json(key):
     return {"backend": backend, "id": sid}
 
 
-# Shared merge analysis with app/lib/features/chat/permission_automation_policy.dart.
-# It is a bounded reader, never a shell interpreter: it only needs to tell an
-# executable merge from text that merely mentions "merge".
+# The sole permission classifier for all CLI transports and app explanations.
+# This bounded reader never executes shell input. The app uses /automation/evaluate.
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _SHELL_WRAPPERS = {"env", "sudo", "command", "exec", "builtin", "!", "time", "nohup",
                     "timeout", "nice", "stdbuf", "setsid", "xargs"}
@@ -728,7 +727,8 @@ class _ShellParser:
             command.children.extend(self._list(stops={"do"}, nesting=nesting + 1))
             self._expect("do")
             command.children.extend(self._list(stops={"done"}, nesting=nesting + 1))
-            self._expect("done")
+            if not self.ended:
+                self._expect("done")
         elif self._at("for"):
             self.index += 3
             self._space()
@@ -832,7 +832,10 @@ class _ShellParser:
                 self._space()
                 if self.ended or self.char == self._end or self.char in "\n;|&()":
                     break
-                if self.char in "<>":
+                if self.source.startswith(("<(", ">("), self.index):
+                    command.substitutions.append(self._substitution())
+                    command.words.append(_ShellWord("$()", True))
+                elif self.char in "<>":
                     self._redirect(command)
                 else:
                     command.words.append(self._word(command))
@@ -922,6 +925,9 @@ class _ShellParser:
         while not self.ended and self.char in " \t":
             self.index += 1
         start = self.index
+        if self.source.startswith(("<(", ">("), self.index):
+            command.substitutions.append(self._substitution())
+            return
         target = self._word(command)
         if is_input:
             command.terminal_input = (target.text == "/dev/tty" or
@@ -1050,6 +1056,36 @@ def permission_is_denied(tool_input):
                 source.get(key) == "deny" for key in ("effect", "decision")):
             return True
     return False
+
+
+def permission_manual_reason(tool, values):
+    """The server is authoritative; clients display this explanation verbatim."""
+    if permission_is_question(tool, values):
+        return "cần bạn trả lời câu hỏi"
+    if permission_is_denied(values):
+        return "yêu cầu có quyết định từ chối (deny)"
+    if values.get("requiresManualApproval") is True:
+        return "không phân tích được lệnh một cách an toàn"
+    for source in (values, values.get("input")):
+        if isinstance(source, dict):
+            if source.get("requiresSecret") is True or source.get("requiresLogin") is True:
+                return "yêu cầu nhập mật khẩu/đăng nhập"
+            actions = {"login", "log_in", "signin", "sign_in", "authenticate", "oauth",
+                       "enter_password", "input_password", "request_secret", "getpass", "passwd"}
+            action = re.split(r"__|[./:]", str(tool).lower())[-1]
+            if (action in actions or any(str(source.get(field, "")).lower() in actions
+                                         for field in ("type", "kind", "action"))):
+                return "yêu cầu nhập mật khẩu/đăng nhập"
+    commands = _request_commands(tool, values)
+    if str(tool).lower() in ("bash", "shell", "execute", "run_command") and not commands:
+        return "không phân tích được lệnh một cách an toàn"
+    for command in commands:
+        reason = _analyze_shell(command).reason
+        if reason:
+            return ("yêu cầu nhập mật khẩu/đăng nhập" if reason == "credentials" else
+                    "lệnh có cú pháp shell phức tạp chưa phân tích được an toàn" if reason == "shellSyntax" else
+                    "không phân tích được lệnh một cách an toàn")
+    return None
 
 
 class SessionLinks:
@@ -3821,11 +3857,14 @@ CLI_OPENER_VARIABLES = {
 }
 CLI_ENVIRONMENT_KEYS = frozenset(CLI_OPENER_VARIABLES.values()) | {"RC_OPENER"}
 OPENCODE_PLUGIN_MARKER = "// remote-cli: session parent link (managed file)\n"
-OPENCODE_PLUGIN_SOURCE = OPENCODE_PLUGIN_MARKER + (
-    'export const RemoteCliLinks = async () => ({"shell.env": async (input, output) => {\n'
-    '  output.env.RC_OPENER = "opencode:" + input.sessionID;\n'
-    '  output.env.RC_OWNER_BACKEND = "opencode";\n'
-    "}});\n")
+OPENCODE_PLUGIN_SOURCE = OPENCODE_PLUGIN_MARKER + r"""
+export const RemoteCliLinks = async () => ({
+  "shell.env": async (input, output) => {
+    output.env.RC_OPENER = "opencode:" + input.sessionID;
+    output.env.RC_OWNER_BACKEND = "opencode";
+  }
+});
+"""
 
 
 def _selected_environment(text):
@@ -4009,6 +4048,10 @@ def install_opencode_plugin(home):
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / "remote-cli-links.js"
+        # Remove the obsolete managed credential file during upgrade, too.
+        obsolete = directory / "remote-cli-automation.json"
+        if obsolete.exists():
+            obsolete.unlink()
         if path.exists():
             try:
                 if not path.read_text(errors="replace").startswith(OPENCODE_PLUGIN_MARKER):
@@ -4028,6 +4071,9 @@ def remove_opencode_plugin(path):
     try:
         if Path(path).read_text(errors="replace").startswith(OPENCODE_PLUGIN_MARKER):
             Path(path).unlink()
+            credentials = Path(path).with_name("remote-cli-automation.json")
+            if credentials.exists():
+                credentials.unlink()
     except OSError:
         pass
 
@@ -6766,6 +6812,12 @@ class CodexAdapter:
                     runtime.status != "busy" or params.get("turnId") != runtime.turn_id or runtime.sid not in self.loaded):
                 self.rpc.write({"id": frame["id"], "result": denied})
                 return
+            if getattr(runtime, "automation_turn", None) != runtime.turn_id:
+                runtime.automation_turn = runtime.turn_id
+                runtime.automation_replies = set()
+            answered = runtime.automation_replies
+            if answered is not None and frame["id"] in answered:
+                return
             live, ambiguous, available = self.external(native, getattr(runtime, "directory", None))
             if live or ambiguous or not available:
                 self.rpc.write({"id": frame["id"], "result": denied})
@@ -6802,7 +6854,7 @@ class CodexAdapter:
                 profile = params.get("permissions")
                 if not isinstance(profile, dict) or any(key not in ("network", "fileSystem") for key in profile):
                     raise codex_protocol_error()
-            # Auto access/merge stay app policies. Unparsed operations always ask.
+            # The bridge owns automation; unparsed operations always ask.
             tool_input.update(requiresManualApproval=manual, supportedReplies=["once", "reject"],
                 approvalScopeReason="Codex duyệt từng yêu cầu; dùng Tự duyệt để áp dụng chính sách của phiên.")
             request = {"id": str(uuid.uuid4()), "backend": "codex", "sessionId": runtime.sid,
@@ -6814,9 +6866,13 @@ class CodexAdapter:
                                               if value is not None}, "scope": "turn"}
                 else:
                     result = {"decision": "accept"}
-                self.bridge.log.info("permissions.automation approved=1")
                 self.rpc.write({"id": frame["id"], "result": result})
+                if answered is None:
+                    runtime.automation_replies = answered = set()
+                answered.add(frame["id"])
+                self.bridge.record_automatic_permission(request)
                 return
+            self.bridge.explain_permission(request)
             self.bridge.pending[request["id"]] = {"request": request, "ready": threading.Event(),
                 "codexId": frame["id"], "codexMethod": method, "codexParams": params,
                 "deadline": time.monotonic() + self.bridge.permission_seconds}
@@ -6838,6 +6894,12 @@ class CodexAdapter:
         if self.rpc and not self.rpc.closed.is_set():
             try:
                 self.rpc.write({"id": pending["codexId"], "result": result})
+                runtime = self.bridge.runtimes.get(pending["request"]["sessionId"])
+                if runtime:
+                    if getattr(runtime, "automation_turn", None) != runtime.turn_id:
+                        runtime.automation_turn = runtime.turn_id
+                        runtime.automation_replies = set()
+                    runtime.automation_replies.add(pending["codexId"])
             except (OSError, ValueError):
                 self.rpc.invalidate()
                 if not cancelled:
@@ -9050,6 +9112,62 @@ class BridgeConnection(sqlite3.Connection):
             self._noted(script)
 
 
+class OpenCodePermissions:
+    """OpenCode 1.x global SSE envelope: {directory, payload:{type,properties}}."""
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.thread = threading.Thread(target=self.run, name="opencode-permissions", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def consume(self, stream):
+        data = []
+        for line in stream:
+            if self.bridge.closed.is_set():
+                return
+            if len(line) > MAX_RECORD:
+                raise ValueError("Oversized OpenCode event")
+            line = line.decode("utf-8").rstrip("\r\n")
+            if line.startswith("data:"):
+                data.append(line[5:].lstrip())
+                if sum(map(len, data)) > MAX_RECORD:
+                    raise ValueError("Oversized OpenCode event")
+            elif not line and data:
+                event = json.loads("\n".join(data))
+                data = []
+                payload = event.get("payload", event)
+                kind = payload.get("type")
+                if kind == "server.connected":
+                    self.bridge.sweep_opencode_automation()
+                elif kind in ("session.created", "session.updated"):
+                    properties = payload.get("properties", {})
+                    self.bridge.remember_opencode_session(properties.get("info", {}))
+                elif kind == "permission.asked":
+                    row = payload.get("properties")
+                    directory = event.get("directory", "")
+                    if isinstance(row, dict):
+                        self.bridge.remember_opencode_session({"id": row.get("sessionID"), "directory": directory})
+                    self.bridge.process_opencode_permission(row, directory)
+
+    def run(self):
+        while not self.bridge.closed.is_set():
+            try:
+                base = self.bridge.opencode_base()
+                if base:
+                    with urlopen(Request(base + "/global/event", headers={"Accept": "text/event-stream"}),
+                                 timeout=35) as stream:
+                        self.consume(stream)
+            except (OSError, ValueError, TypeError, AttributeError, URLError):
+                pass  # No event bodies or server credentials in logs.
+            self.bridge.closed.wait(1)
+
+    def close(self):
+        # The daemon can be blocked in a bounded native read; consume checks
+        # closed before touching SQLite after the read wakes up.
+        self.thread.join(timeout=1)
+
+
 class Bridge:
     # Defaults keep instances built via object.__new__ (test fixtures) safe before
     # a scan replaces them. Immutable/never-mutated-in-place so they cannot leak.
@@ -9129,6 +9247,12 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS session_automation (
                     id TEXT PRIMARY KEY, auto_access INTEGER, auto_merge INTEGER);
+                CREATE TABLE IF NOT EXISTS opencode_automation_sent (
+                    session TEXT, request TEXT, PRIMARY KEY(session,request));
+                CREATE TABLE IF NOT EXISTS opencode_automation_completed (
+                    session TEXT, request TEXT, PRIMARY KEY(session,request));
+                CREATE TABLE IF NOT EXISTS opencode_automation_context (
+                    session TEXT PRIMARY KEY, directory TEXT);
                 CREATE TABLE IF NOT EXISTS session_provenance (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS account_limits (account TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS resume_jobs (session TEXT PRIMARY KEY, at REAL NOT NULL,
@@ -9307,6 +9431,8 @@ class Bridge:
         self.resume_timer.start()
         self.worker_publisher = threading.Thread(target=self._worker_publisher, daemon=True)
         self.worker_publisher.start()
+        self.opencode_permissions = OpenCodePermissions(self)
+        self.opencode_permissions.start()
         self.log.info("bridge.started version=%s", VERSION)
 
     def account_credentials(self, account):
@@ -12868,6 +12994,7 @@ class Bridge:
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       "scriptSha256": SCRIPT_SHA256,
                       "managedBridge": MANAGED_BRIDGE,
+                      "opencodePermissionAutomation": hasattr(self, "opencode_permissions"),
                       "displaySessionTree": True,
                       "forceCloseTree": True,
                       "guardedUpgrade": True,
@@ -16326,6 +16453,8 @@ class Bridge:
             return "codex"
         if head in ("antigravity", "agy"):
             return "antigravity"
+        if head == "opencode" or sid.startswith("ses_"):
+            return "opencode"
         return "claude"
 
     def automation_key(self, backend, sid):
@@ -16335,7 +16464,7 @@ class Bridge:
         if backend == "codex":
             return "codex:" + (raw[4:] if raw.startswith("cdx:") else raw)
         if backend == "antigravity":
-            return "antigravity:" + raw
+            return self.relation_key("antigravity", raw if raw.startswith("agy:") else "agy:" + raw)
         return self.relation_key(backend, raw)
 
     def _automation_values(self, key):
@@ -16372,16 +16501,52 @@ class Bridge:
                 "autoAccessInheritedFrom": access_source if access_source and access_source != key else None,
                 "autoMergeInheritedFrom": merge_source if merge_source and merge_source != key else None}
 
-    def automation_allows(self, sid, backend, tool, tool_input):
+    def automation_reason(self, sid, backend, tool, tool_input):
         values = tool_input if isinstance(tool_input, dict) else {}
-        if (permission_is_question(tool, values) or permission_is_denied(values) or
-                backend == "codex" and values.get("requiresManualApproval") is True):
-            return False
+        reason = permission_manual_reason(tool, values)
+        if reason:
+            return reason
+        replies = values.get("supportedReplies")
+        if isinstance(replies, list) and "once" not in replies:
+            return "CLI không cung cấp lựa chọn duyệt một lần"
         key = self.automation_key(backend, sid)
         access, merge, _access_source, _merge_source = self._automation_values(key)
         if permission_merge_label(tool, values) is not None:
-            return merge and (access or permission_only_merge(tool, values))
-        return access
+            if not merge:
+                return "lệnh merge — Auto merge đang tắt"
+            if not access and not permission_only_merge(tool, values):
+                return "lệnh có cả truy cập và merge — Auto access đang tắt"
+            return None
+        return None if access else "yêu cầu truy cập — Auto access đang tắt cho session này"
+
+    def automation_allows(self, sid, backend, tool, tool_input):
+        return self.automation_reason(sid, backend, tool, tool_input) is None
+
+    def explain_permission(self, request):
+        request["automationReason"] = self.automation_reason(
+            request["sessionId"], request["backend"], request["tool"], request["input"])
+        return request
+
+    def record_automatic_permission(self, request):
+        tool = request["tool"]
+        label = permission_merge_label(tool, request["input"])
+        if label is None:
+            label = tool if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,47}", tool) else "công cụ"
+        self.bus.emit("permission.automated", request["sessionId"],
+                      {"id": request["id"], "decision": "once", "label": label}, request["backend"])
+
+    def evaluate_automation(self, body):
+        key = session_ref(body.get("session"))
+        backend = key.split(":", 1)[0]
+        tool, values = body.get("tool"), body.get("input")
+        if not isinstance(tool, str) or not isinstance(values, dict):
+            raise ApiError(400, "invalid_request", "Yêu cầu quyền không hợp lệ.")
+        reason = self.automation_reason(key, backend, tool, values)
+        if backend == "opencode" and "requestID" in body:
+            row = {"id": body["requestID"], "sessionID": key.split(":", 1)[1],
+                   "permission": tool, "metadata": values}
+            return self.process_opencode_permission(row, body.get("directory", ""))
+        return {"decision": "once" if reason is None else "ask", "reason": reason}
 
     def set_automation(self, sid, body):
         if not isinstance(body, dict):
@@ -16412,22 +16577,171 @@ class Bridge:
             self.db.commit()
         self.sweep_automation()
         self.log.info("permissions.automation flags=%d", len(updates))
-        return self.automation_state(sid)
+        state = self.automation_state(sid)
+        self.bus.emit("automation.updated", sid, state, backend)
+        return state
+
+    def opencode_base(self):
+        base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
+        return base if urlsplit(base).hostname in ("127.0.0.1", "localhost", "::1") else None
+
+    def process_opencode_permission(self, row, directory="", version=1):
+        """SSE, reconnect sweep and app arrivals share the same once reservation."""
+        manual = lambda reason: {"decision": "ask", "handled": False, "reason": reason}
+        if not isinstance(row, dict) or not isinstance(directory, str):
+            return manual("yêu cầu quyền không hợp lệ")
+        sid, rid = row.get("sessionID"), row.get("id")
+        if (not isinstance(sid, str) or not re.fullmatch(r"ses_[\w-]+", sid) or
+                not isinstance(rid, str) or not re.fullmatch(r"[\w:-]{1,200}", rid)):
+            return manual("yêu cầu quyền không hợp lệ")
+        tool = row.get("action", row.get("permission", row.get("type", "")))
+        values = row.get("metadata", {})
+        if not isinstance(tool, str) or not isinstance(values, dict):
+            return manual("yêu cầu quyền không hợp lệ")
+        values = dict(values)
+        for field in ("effect", "decision", "requiresLogin", "requiresSecret"):
+            if field in row:
+                values[field] = row[field]
+        if tool.lower() in ("bash", "shell", "execute", "run_command") and not _request_commands(tool, values):
+            patterns = row.get("resources", row.get("patterns", []))
+            if isinstance(patterns, list) and len(patterns) == 1 and isinstance(patterns[0], str):
+                values["command"] = patterns[0]
+        # Keep the lock through the bounded POST. A racing app evaluation waits
+        # for the real result rather than exposing a card or claiming success.
+        with self.lock:
+            if self.closed.is_set():
+                return manual("bridge đang đóng; hãy duyệt tay")
+            if self.db.execute("SELECT 1 FROM opencode_automation_completed WHERE session=? AND request=?",
+                               (sid, rid)).fetchone():
+                return {"decision": "once", "handled": True, "reason": None}
+            reason = self.automation_reason(sid, "opencode", tool, values)
+            if reason:
+                return manual(reason)
+            base = self.opencode_base()
+            if not base:
+                return manual("không kết nối được OpenCode; hãy duyệt tay")
+            cursor = self.db.execute("INSERT OR IGNORE INTO opencode_automation_sent VALUES (?,?)", (sid, rid))
+            self.db.commit()
+            if cursor.rowcount != 1:
+                return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+            path = ("/session/" + sid + "/permission/" + rid + "/reply" if version == 2 else
+                    "/permission/" + rid + "/reply")
+            query = "?" + urlencode({"directory": directory}) if directory else ""
+            body = {"decision" if version == 2 else "reply": "once"}
+            try:
+                with urlopen(Request(base + path + query, data=encode(body).encode(),
+                                     headers={"Content-Type": "application/json"}), timeout=2) as response:
+                    response.read()
+            except (OSError, ValueError, URLError):
+                return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+            self.db.execute("INSERT OR IGNORE INTO opencode_automation_completed VALUES (?,?)", (sid, rid))
+            self.db.commit()
+            self.record_automatic_permission({"id": rid, "sessionId": sid, "backend": "opencode",
+                                              "tool": tool, "input": values})
+            return {"decision": "once", "handled": True, "reason": None}
+
+    def remember_opencode_session(self, row):
+        if not isinstance(row, dict):
+            return
+        sid, directory, parent = row.get("id"), row.get("directory"), row.get("parentID")
+        if (not isinstance(sid, str) or not sid.startswith("ses_") or
+                not isinstance(directory, str) or not directory):
+            return
+        with self.lock:
+            if self.closed.is_set():
+                return
+            self.db.execute("INSERT OR REPLACE INTO opencode_automation_context VALUES (?,?)", (sid, directory))
+            self.db.commit()
+        if isinstance(parent, str) and parent.startswith("ses_"):
+            self.session_links.add("opencode:" + parent, "opencode:" + sid)
+
+    def opencode_automation_directories(self):
+        # Global discovery includes children in worktrees and terminal sessions
+        # with no explicit flag. Persist SSE context for older native servers.
+        base = self.opencode_base()
+        cursor, seen = None, set()
+        while base:
+            try:
+                query = {"limit": "200", "archived": "true"}
+                if cursor:
+                    query["cursor"] = cursor
+                with urlopen(base + "/experimental/session?" + urlencode(query), timeout=2) as response:
+                    rows = json.load(response)
+                    cursor = response.headers.get("x-next-cursor")
+                rows = rows.get("data", []) if isinstance(rows, dict) else rows
+                if not isinstance(rows, list):
+                    break
+                for row in rows:
+                    self.remember_opencode_session(row)
+                if not cursor or cursor in seen:
+                    break
+                seen.add(cursor)
+            except (OSError, ValueError, AttributeError, URLError):
+                break
+        for path in self._opencode_storage().glob("session/*/ses_*.json"):
+            try:
+                self.remember_opencode_session(json.loads(path.read_text()))
+            except (OSError, ValueError):
+                continue
+        with self.lock:
+            contexts = list(self.db.execute("SELECT session,directory FROM opencode_automation_context"))
+            keys = [row[0] for row in self.db.execute(
+                "SELECT id FROM session_automation WHERE id LIKE 'opencode:%'")]
+        directories = {directory for sid, directory in contexts
+                       if any(self._automation_values("opencode:" + sid)[:2])}
+        for key in keys:
+            row = self._opencode_session_record(key.split(":", 1)[1])
+            if isinstance(row.get("directory"), str) and any(self._automation_values(key)[:2]):
+                directories.add(row["directory"])
+        return {"", *directories}
+
+    def sweep_opencode_automation(self):
+        base = self.opencode_base()
+        if not base:
+            return 0
+        approved = 0
+        for directory in self.opencode_automation_directories():
+            query = "?" + urlencode({"directory": directory}) if directory else ""
+            for version, path in ((1, "/permission"), (2, "/permission/request")):
+                try:
+                    with urlopen(base + path + query, timeout=2) as response:
+                        rows = json.load(response)
+                    rows = rows.get("data", []) if isinstance(rows, dict) else rows
+                    if not isinstance(rows, list):
+                        continue
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        sid, rid = row.get("sessionID"), row.get("id")
+                        if not isinstance(sid, str) or not isinstance(rid, str):
+                            continue
+                        with self.lock:
+                            before = self.db.execute(
+                                "SELECT 1 FROM opencode_automation_sent WHERE session=? AND request=?",
+                                (sid, rid)).fetchone()
+                        result = self.process_opencode_permission(row, directory, version)
+                        approved += int(not before and result.get("handled") is True)
+                    break
+                except (OSError, ValueError, TypeError, URLError):
+                    continue
+        return approved
 
     def sweep_automation(self):
         with self.lock:
             pending_requests = list(self.pending.values())
-        approved = 0
+        approved = self.sweep_opencode_automation() if hasattr(self, "opencode_permissions") else 0
         for pending in pending_requests:
             request = pending["request"]
             if not self.automation_allows(request["sessionId"], request["backend"],
                                           request["tool"], request.get("input") or {}):
+                self.explain_permission(request)
                 continue
             with self.lock:
                 if self.pending.get(request["id"]) is not pending:
                     continue
                 try:
                     self._resolve(pending, "once", require_write=False)
+                    self.record_automatic_permission(request)
                 except (ApiError, OSError, ValueError):
                     continue
                 approved += 1
@@ -16437,7 +16751,7 @@ class Bridge:
 
     def permissions(self):
         with self.lock:
-            return [value["request"] for value in self.pending.values()]
+            return [self.explain_permission(value["request"]) for value in self.pending.values()]
 
     def reply(self, request_id, body):
         decision = body.get("decision")
@@ -16501,8 +16815,11 @@ class Bridge:
                 request["toolUseId"] = call["toolCallId"]
             if (self.automation_allows(runtime.sid, "antigravity", request["tool"], request["input"]) and
                     "once" in mapping):
-                self.log.info("permissions.automation approved=1")
+                self.record_automatic_permission(request)
                 return {"outcome": {"outcome": "selected", "optionId": mapping["once"]}}
+            if "once" not in mapping:
+                request["input"]["supportedReplies"] = list(mapping)
+            self.explain_permission(request)
             pending = {"request": request, "ready": threading.Event(), "options": mapping}
             self.pending[request["id"]] = pending
             self.bus.emit("permission.requested", runtime.sid, request, "antigravity")
@@ -16532,12 +16849,14 @@ class Bridge:
             if rule in self.always:
                 return {"behavior": "allow", "updatedInput": tool_input}
             if self.automation_allows(sid, "claude", tool, tool_input):
-                self.log.info("permissions.automation approved=1")
+                self.record_automatic_permission({"id": str(uuid.uuid4()), "sessionId": sid,
+                                                  "backend": "claude", "tool": tool, "input": tool_input})
                 return {"behavior": "allow", "updatedInput": tool_input}
             request = {"id": str(uuid.uuid4()), "backend": "claude", "sessionId": sid,
                        "tool": tool, "input": tool_input, "createdAt": now()}
             if isinstance(arguments.get("tool_use_id"), str):
                 request["toolUseId"] = arguments["tool_use_id"]
+            self.explain_permission(request)
             pending = {"request": request, "ready": threading.Event(), "rule": rule}
             self.pending[request["id"]] = pending
             self.bus.emit("permission.requested", sid, request)
@@ -16734,6 +17053,7 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
+        self.opencode_permissions.close()
         self.agy.close()
         self.codex.close()
         self.account_probes.close()
@@ -17769,6 +18089,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(path) >= 2 and path[0] == "sessions" and not bridge.legacy_projects and re.fullmatch(
                     r"[0-9a-fA-F-]{36}", path[1]):
                 path[1] = bridge.default_account + ":" + path[1]
+            if self.command == "POST" and path == ["automation", "evaluate"]:
+                self.respond(200, bridge.evaluate_automation(self.body()))
+                return
             if self.command == "GET":
                 if path == ["events"]:
                     self.events()
@@ -18258,7 +18581,8 @@ def main():
                     auto_archive_dry_run=args.auto_archive_dry_run)
     fault_stream = install_fault_handler(bridge.state, bridge.log)
     start_hang_watchdog(bridge, fault_stream, bridge.log)
-    bridge.opencode_plugin_path = install_opencode_plugin(bridge.home)
+    bridge.opencode_plugin_path = install_opencode_plugin(
+        bridge.home)
     server = None
     try:
         server = BridgeHTTPServer(args.port, bridge)

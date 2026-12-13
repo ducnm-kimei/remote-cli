@@ -14,7 +14,6 @@ import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_controls.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
-import 'package:remote_cli/features/chat/permission_automation_policy.dart';
 import 'package:remote_cli/features/chat/request_cards.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/lanes/lane_reducer.dart';
@@ -165,7 +164,7 @@ void main() {
   for (final access in [false, true]) {
     for (final merge in [false, true]) {
       test(
-        'Codex auto access=$access merge=$merge uses the shared policy once',
+        'Codex auto access=$access merge=$merge never replies from the app',
         () async {
           await automation.setAutoAccess(access);
           await automation.setAutoMerge(merge);
@@ -178,10 +177,7 @@ void main() {
             wire.calls
                 .where((call) => call.$1 == 'POST')
                 .map((call) => call.$2),
-            unorderedEquals([
-              if (access) '/permissions/read/reply',
-              if (merge) '/permissions/merge/reply',
-            ]),
+            isEmpty,
           );
           for (final request in [read, ship]) {
             lanes.emitEvent(
@@ -195,17 +191,14 @@ void main() {
             );
             await automation.settled(request.id);
           }
-          expect(
-            wire.calls.where((call) => call.$1 == 'POST').length,
-            (access ? 1 : 0) + (merge ? 1 : 0),
-          );
+          expect(wire.calls.where((call) => call.$1 == 'POST').length, 0);
         },
       );
     }
   }
 
   test(
-    'Auto access approves unparsed operations instead of leaving cards',
+    'unparsed Codex operations remain available for manual approval',
     () async {
       await automation.setAutoAccess(true);
       await automation.setAutoMerge(true);
@@ -226,13 +219,12 @@ void main() {
       ];
       for (final entry in inputs.indexed) {
         final request = ask('manual-${entry.$1}', entry.$2);
-        expect(permissionKind(request), AutomatedPermissionKind.manual);
         await automation.settled(request.id);
       }
-      expect(wire.calls.where((call) => call.$1 == 'POST'), hasLength(4));
+      expect(wire.calls.where((call) => call.$1 == 'POST'), isEmpty);
       expect(
         container.read(sessionAutomationProvider(_key)).visibleRequests,
-        isEmpty,
+        hasLength(4),
       );
     },
   );
@@ -270,7 +262,7 @@ void main() {
     await automation.settled(fresh.id);
     expect(
       wire.calls.where((call) => call.$1 == 'POST').map((call) => call.$2),
-      ['/permissions/fresh/reply'],
+      isEmpty,
     );
   });
 

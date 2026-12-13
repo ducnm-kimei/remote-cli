@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
@@ -35,8 +36,63 @@ Future<void> flushAutomation() async {
 class _AutomationBridgeWire extends RcBridgeClient {
   _AutomationBridgeWire()
     : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: '');
+  bool opencodeAutomation = false;
+  bool autoAccess = false;
+  bool autoMerge = false;
+  Completer<Map<String, dynamic>>? permissionGate;
+  final processedPermissions = <String>[];
   @override
   Stream<BridgeEvent> get events => const Stream.empty();
+
+  @override
+  Future<Map<String, dynamic>> processOpenCodePermission({
+    required String sessionId,
+    required String requestId,
+    required String directory,
+    required String tool,
+    required Map<String, dynamic> input,
+  }) async {
+    processedPermissions.add(requestId);
+    return await permissionGate?.future ??
+        {
+          'handled': false,
+          'reason': 'yêu cầu truy cập — Auto access đang tắt cho session này',
+        };
+  }
+
+  @override
+  Future<String?> permissionAutomationReason({
+    required String backend,
+    required String sessionId,
+    required String tool,
+    required Map<String, dynamic> input,
+  }) async => null;
+
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    if (path == '/info?auth=false') {
+      return {'opencodePermissionAutomation': opencodeAutomation};
+    }
+    if (path.endsWith('/automation')) {
+      autoAccess = body?['autoAccess'] as bool? ?? autoAccess;
+      autoMerge = body?['autoMerge'] as bool? ?? autoMerge;
+      return {
+        'autoAccess': autoAccess,
+        'autoMerge': autoMerge,
+        'autoAccessSource': 'session',
+        'autoMergeSource': 'session',
+      };
+    }
+    return {};
+  }
 }
 
 class AutomationBridgeClient extends BridgeSessionClient {
@@ -189,6 +245,7 @@ class AutomationHarness {
     FakeSecureStore? storage,
     void Function(OpencodeDiagnostic)? diagnostics,
     bool bridgeAutomation = false,
+    bool openCodeBridge = false,
     bool clientAvailable = true,
   }) : storage = storage ?? FakeSecureStore() {
     claude = AutomationBridgeClient(
@@ -199,6 +256,8 @@ class AutomationHarness {
       AgentBackendId.antigravity,
       automation: bridgeAutomation,
     );
+    (claude.bridge as _AutomationBridgeWire).opencodeAutomation =
+        openCodeBridge;
     lanes = FakeLanesController(
       'server',
       LaneState(
@@ -235,6 +294,15 @@ class AutomationHarness {
   late final MultiAgentClient client;
   late final FakeLanesController lanes;
   late final ProviderContainer container;
+
+  Completer<Map<String, dynamic>> delayOpenCodePermission() {
+    final gate = Completer<Map<String, dynamic>>();
+    (claude.bridge as _AutomationBridgeWire).permissionGate = gate;
+    return gate;
+  }
+
+  List<String> get processedOpenCodePermissions =>
+      (claude.bridge as _AutomationBridgeWire).processedPermissions;
 
   void setClientAvailable(bool value) {
     container.read(clientAvailabilityProvider.notifier).set(value);

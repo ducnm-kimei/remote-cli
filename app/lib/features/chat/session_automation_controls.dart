@@ -78,7 +78,7 @@ class SessionAutomationControls extends ConsumerWidget {
                 ? state.activity
                 : state.bridgeManaged
                 ? 'Bridge đang tắt tự duyệt'
-                : 'Chỉ tự duyệt khi app đang mở',
+                : 'Tự duyệt cần bridge hỗ trợ',
             style: TextStyle(
               fontSize: 12,
               color: IosColors.resolve(IosColors.secondaryLabel, context),
@@ -86,7 +86,7 @@ class SessionAutomationControls extends ConsumerWidget {
           ),
           if (supported && !state.bridgeManaged && state.enabled)
             Text(
-              'Chỉ tự duyệt khi app đang mở (bridge cũ hoặc backend không qua bridge)',
+              'Bridge chưa hỗ trợ tự duyệt; bạn vẫn có thể duyệt tay',
               style: TextStyle(
                 fontSize: 12,
                 color: IosColors.resolve(IosColors.secondaryLabel, context),

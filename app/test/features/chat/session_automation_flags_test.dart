@@ -34,22 +34,70 @@ void main() {
     expect(h.replies(backend), isEmpty);
   });
 
-  test('a saved explicit mode is pushed when the session connects', () async {
-    final storage = FakeSecureStore();
-    await SessionPolicyStore(storage).write(
-      sessionPolicyKey(key),
-      const SessionPolicyRecord(
-        policy: SessionPermissionPolicy(autoAccess: true),
-      ),
-    );
-    final h = AutomationHarness(storage: storage, bridgeAutomation: true);
+  test(
+    'the bridge is authoritative over an acknowledged local cache',
+    () async {
+      final storage = FakeSecureStore();
+      await SessionPolicyStore(storage).write(
+        sessionPolicyKey(key),
+        const SessionPolicyRecord(
+          policy: SessionPermissionPolicy(autoAccess: true),
+        ),
+      );
+      final h = AutomationHarness(storage: storage, bridgeAutomation: true);
+      addTearDown(h.dispose);
+      await h.open(backend);
+      await flushAutomation();
+      expect(h.claude.automationWrites, isEmpty);
+      expect(
+        h.container.read(sessionAutomationProvider(key)).policy.autoAccess,
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'an unreadable device cache cannot block authoritative server flags',
+    () async {
+      final storage = FakeSecureStore()..failReads = true;
+      final h = AutomationHarness(storage: storage, bridgeAutomation: true);
+      addTearDown(h.dispose);
+      await h.automation(backend).restored;
+      await h.automation(backend).setAutoAccess(true);
+      await flushAutomation();
+      expect(h.claude.automationWrites.last['autoAccess'], isTrue);
+      expect(
+        h.container.read(sessionAutomationProvider(key)).bridgeManaged,
+        isTrue,
+      );
+      expect(
+        h.container.read(sessionAutomationProvider(key)).policy.autoAccess,
+        isTrue,
+      );
+    },
+  );
+
+  test('changing access preserves the bridge explicit merge flag', () async {
+    final h = AutomationHarness(bridgeAutomation: true);
     addTearDown(h.dispose);
+    h.claude.automation = BridgeAutomationState.fromJson({
+      'autoAccess': false,
+      'autoMerge': true,
+      'autoAccessSource': 'session',
+      'autoMergeSource': 'session',
+    });
     await h.open(backend);
+    await flushAutomation();
+    await h.automation(backend).setAutoAccess(true);
     await flushAutomation();
     expect(h.claude.automationWrites.last, {
       'autoAccess': true,
-      'autoMerge': false,
+      'autoMerge': null,
     });
+    expect(
+      h.container.read(sessionAutomationProvider(key)).policy.autoMerge,
+      isTrue,
+    );
   });
 
   test(
@@ -194,7 +242,7 @@ void main() {
   );
 
   test(
-    'a failed bridge send is reported and falls back while the app is open',
+    'a failed bridge send stays manual without a second approval owner',
     () async {
       final h = AutomationHarness(bridgeAutomation: true);
       addTearDown(h.dispose);
@@ -209,7 +257,11 @@ void main() {
 
       h.ask(h.request(backend, 'fallback'));
       await flushAutomation();
-      expect(h.replies(backend), hasLength(1));
+      expect(h.replies(backend), isEmpty);
+      expect(
+        h.container.read(sessionAutomationProvider(key)).visibleRequests,
+        hasLength(1),
+      );
     },
   );
 }
