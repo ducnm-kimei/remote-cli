@@ -1,6 +1,7 @@
 import 'dart:collection';
 
 import '../agents/session_classification.dart';
+import '../opencode/semver.dart';
 export '../agents/session_classification.dart';
 
 Map<String, dynamic> bridgeObject(Object? value) {
@@ -221,6 +222,36 @@ class BridgeAccountLoadException implements Exception {
   String toString() => message;
 }
 
+/// The bridge's periodic `opencode: {installed, running, state}` report.
+class BridgeOpencodeStatus {
+  const BridgeOpencodeStatus({
+    this.installed,
+    this.running,
+    this.state = OpencodeUpdateState.unknown,
+  });
+
+  factory BridgeOpencodeStatus.fromJson(Map<String, dynamic> json) =>
+      BridgeOpencodeStatus(
+        installed: json['installed'] as String?,
+        running: json['running'] as String?,
+        state: switch (json['state']) {
+          'current' => OpencodeUpdateState.current,
+          'stale' => OpencodeUpdateState.stale,
+          _ => OpencodeUpdateState.unknown,
+        },
+      );
+
+  final String? installed;
+  final String? running;
+  final OpencodeUpdateState state;
+
+  OpencodeUpdateStatus get update => OpencodeUpdateStatus(
+    installed: installed,
+    running: running,
+    state: state,
+  );
+}
+
 class BridgeInfo {
   BridgeInfo.fromJson(Map<String, dynamic> json)
     : version = json['version'] as String,
@@ -232,6 +263,9 @@ class BridgeInfo {
       autoArchiveMinutes = json['autoArchiveMinutes'] is int
           ? json['autoArchiveMinutes'] as int
           : null,
+      opencode = json['opencode'] is Map<String, dynamic>
+          ? BridgeOpencodeStatus.fromJson(bridgeObject(json['opencode']))
+          : null,
       backends = bridgeList(json['backends'], BridgeBackendInfo.fromJson);
 
   final String version;
@@ -239,6 +273,7 @@ class BridgeInfo {
   final bool managedBridge;
   final String? scriptSha256;
   final int? autoArchiveMinutes;
+  final BridgeOpencodeStatus? opencode;
   final List<BridgeBackendInfo> backends;
 }
 

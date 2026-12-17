@@ -65,6 +65,7 @@ class ServerConnection {
     this.slowNetwork = false,
     this.lostPaths = const {},
     this.reconnectEvents = const [],
+    this.opencodeUpdate,
   });
 
   final ConnectionStatus status;
@@ -87,6 +88,9 @@ class ServerConnection {
   final bool slowNetwork;
   final Set<SshPathKind> lostPaths;
   final List<SshPathEvent> reconnectEvents;
+
+  /// Installed versus running opencode, as last observed over SSH.
+  final OpencodeUpdateStatus? opencodeUpdate;
 
   Set<AgentBackendId> get readyBackends => status != ConnectionStatus.ready
       ? const {}
@@ -115,6 +119,7 @@ class ServerConnection {
     nextRetryAt: nextRetryAt,
     lastError: lastError,
     restartStatus: restartStatus,
+    opencodeUpdate: opencodeUpdate,
     backends: Map.unmodifiable(attempt.backends),
     cliSetup: attempt.cliSetup,
     enabledBackends: Set.unmodifiable(attempt.enabledBackends),
@@ -234,7 +239,13 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     );
   }
 
-  Future<void> restartOpencode(String serverId) async {
+  Future<void> restartOpencode(String serverId) =>
+      _reconnectOpencode(serverId, forceRestart: true);
+
+  Future<void> _reconnectOpencode(
+    String serverId, {
+    required bool forceRestart,
+  }) async {
     if (state[serverId]?.isBusy == true ||
         state[serverId]?.operationBusy == true) {
       return;
@@ -247,7 +258,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       serverId,
       _ConnectionAttempt()
         ..cleanup = cleanup
-        ..forceRestart = true,
+        ..forceRestart = forceRestart,
       reconnecting: false,
     );
   }
@@ -694,6 +705,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             protocol: current?.protocol ?? OpencodeProtocol.v1,
             localPort: attempt.opencode?.localPort,
             operationLog: current?.operationLog ?? '',
+            opencodeUpdate: current?.opencodeUpdate,
           ),
         );
       }
@@ -843,6 +855,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           final safe = _appendOperationLog(serverId, attempt, chunk);
           if (safe.isNotEmpty) onOutput?.call(safe);
         },
+        ensureV2Password: () => ref
+            .read(serverRepositoryProvider.notifier)
+            .ensureOpencodePassword(serverId),
       );
       final tail = _finishOperationLog(serverId, attempt);
       if (tail.isNotEmpty) onOutput?.call(tail);
@@ -903,6 +918,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           operationBusy: current?.operationBusy ?? false,
           operationLog: current?.operationLog ?? '',
           restartStatus: current?.restartStatus ?? OpencodeRestartStatus.none,
+          opencodeUpdate: current?.opencodeUpdate,
         ),
       );
     }
@@ -971,12 +987,57 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         restartStatus: attempt.recovery.used
             ? OpencodeRestartStatus.succeeded
             : OpencodeRestartStatus.none,
+        opencodeUpdate: opened.update,
       ),
     );
     attempt.recovery = OpencodeRecoveryBudget();
     attempt.forceRestart = false;
+    _scheduleStaleCheck(serverId, attempt);
     unawaited(_rememberConnected(serverId));
     attempt.routes?.startBulk();
+  }
+
+  /// A server kept on an old opencode because it was busy is restarted at the
+  /// next check that finds it idle.
+  void _scheduleStaleCheck(String serverId, _ConnectionAttempt attempt) {
+    attempt.staleTimer?.cancel();
+    attempt.staleTimer = null;
+    if (state[serverId]?.opencodeUpdate?.upgrade != true) return;
+    attempt.staleTimer = Timer(const Duration(minutes: 1), () async {
+      if (!_isCurrent(serverId, attempt)) return;
+      if (attempt.running || state[serverId]?.operationBusy == true) {
+        _scheduleStaleCheck(serverId, attempt);
+        return;
+      }
+      if (state[serverId]?.status != ConnectionStatus.ready) return;
+      final opened = attempt.opencode;
+      final ssh = attempt.ssh;
+      if (opened == null || ssh == null) return;
+      try {
+        final idle =
+            await OpencodeBootstrap(
+              ssh,
+              cancellation: attempt.cancellation,
+            ).serverIsIdle(
+              protocol: opened.protocol,
+              password: opened.serverPassword,
+            );
+        if (!_isCurrent(serverId, attempt)) return;
+        if (idle &&
+            !attempt.running &&
+            state[serverId]?.operationBusy != true &&
+            state[serverId]?.status == ConnectionStatus.ready) {
+          // The reconnect probes versions and activity again before stopping.
+          await _reconnectOpencode(serverId, forceRestart: false);
+          return;
+        }
+      } on ConnectionCancelled {
+        return;
+      } catch (_) {
+        // Stay on the running server; the next check reads it again.
+      }
+      _scheduleStaleCheck(serverId, attempt);
+    });
   }
 
   void _beginOperation(String id, _ConnectionAttempt attempt) {
@@ -995,6 +1056,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationBusy: true,
         operationLog: '',
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
   }
@@ -1021,6 +1083,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationBusy: true,
         operationLog: log.text,
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
     return log.text.startsWith(current.operationLog)
@@ -1067,6 +1130,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationLog: current.operationLog,
         operationError: displayFailure.message,
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
   }
@@ -1527,6 +1591,7 @@ class _ConnectionAttempt {
   final healthProbes = <String, Future<void> Function()>{};
   Future<void>? cleanup;
   ServerSecret? secret;
+  Timer? staleTimer;
   ConnectionStep? activeStep;
   Stopwatch? stepWatch;
   OpencodeRecoveryBudget recovery = OpencodeRecoveryBudget();
@@ -1539,6 +1604,8 @@ class _ConnectionAttempt {
   Future<void> _close() async {
     retryTimer?.cancel();
     retryTimer = null;
+    staleTimer?.cancel();
+    staleTimer = null;
     cancellation.cancel();
     final answer = hostKeyAnswer;
     if (answer != null && !answer.isCompleted) answer.complete(false);

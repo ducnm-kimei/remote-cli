@@ -11,7 +11,94 @@ import '../util/redact.dart';
 const opencodeRemotePort = 4096;
 const opencodeInstallTimeout = Duration(minutes: 5);
 
+/// Password of the opencode v2 server, relative to the remote home directory.
+/// Service definitions read it at start; it never enters a plist, a unit, a
+/// command line or a log.
+const opencodePasswordFile = '.local/state/remote-cli/opencode.password';
+const opencodeServiceLabel = 'dev.remotecli.opencode';
+
 enum BootstrapStage { locatingOpencode, startingServer, openingTunnel }
+
+enum OpencodeServiceKind { none, launchd, systemd }
+
+/// The service manager keeping `opencode serve` alive, when there is one.
+class OpencodeService {
+  const OpencodeService(this.kind, {this.unit, this.path, this.home = ''});
+
+  final OpencodeServiceKind kind;
+
+  /// systemd unit including its `.service` suffix.
+  final String? unit;
+
+  /// On-disk LaunchAgent plist or systemd unit.
+  final String? path;
+  final String home;
+
+  bool get managed => kind != OpencodeServiceKind.none;
+
+  /// Parses `serviceInspectCommand` output: home, kind, unit, file.
+  factory OpencodeService.parse(String output) {
+    final lines = output.trim().split('\n');
+    String line(int index) => index < lines.length ? lines[index].trim() : '';
+    final path = line(3);
+    if (path.isEmpty || path == '-') {
+      return const OpencodeService(OpencodeServiceKind.none);
+    }
+    return switch (line(1)) {
+      'launchd' => OpencodeService(
+        OpencodeServiceKind.launchd,
+        path: path,
+        home: line(0),
+      ),
+      'systemd' => OpencodeService(
+        OpencodeServiceKind.systemd,
+        unit: line(2),
+        path: path,
+        home: line(0),
+      ),
+      _ => const OpencodeService(OpencodeServiceKind.none),
+    };
+  }
+}
+
+class OpencodeRestart {
+  const OpencodeRestart({required this.detail, required this.serviceManaged});
+
+  final String detail;
+  final bool serviceManaged;
+}
+
+/// One health request against the server on port 4096.
+class _Probe {
+  const _Probe({
+    this.ok = false,
+    this.detail,
+    this.timedOut = false,
+    this.status,
+    this.html = false,
+    this.refused = false,
+    this.version,
+  });
+
+  final bool ok;
+  final String? detail;
+  final bool timedOut;
+  final int? status;
+  final bool html;
+  final bool refused;
+  final String? version;
+}
+
+enum _ServerKind { v1, v2, v2Auth, none, html, unresponsive, unavailable }
+
+class _Running {
+  const _Running(this.kind, {this.protocol, this.version, this.detail});
+
+  final _ServerKind kind;
+  final OpencodeProtocol? protocol;
+  final String? version;
+  final String? detail;
+}
 
 class OpencodeRecoveryBudget {
   bool used = false;
@@ -49,11 +136,20 @@ class OpencodeBootstrap {
   final DateTime Function() _now;
   final Future<void> Function(Duration) _delay;
 
+  /// Version of the CLI on disk. It only decides restarts and start commands.
   OpencodeVersion? detectedVersion;
-  String? serverPassword;
 
+  /// Version reported by the server on port 4096, when it answers.
+  String? runningVersion;
+  String? binaryPath;
+  String? serverPassword;
+  OpencodeUpdateStatus update = OpencodeUpdateStatus.unknown;
+  OpencodeProtocol? _runningProtocol;
+
+  /// Protocol of the server the app will talk to: the running server's when
+  /// it answers, otherwise the installed binary's.
   OpencodeProtocol get protocol =>
-      detectedVersion?.protocol ?? OpencodeProtocol.v1;
+      _runningProtocol ?? detectedVersion?.protocol ?? OpencodeProtocol.v1;
 
   static const loginLookup = r"$SHELL -lc 'command -v opencode'";
   static const interactiveLookup =
@@ -68,13 +164,32 @@ if [ -n "$rc_npm_prefix" ] && [ -f "$rc_npm_prefix/bin/opencode" ] && [ -x "$rc_
 ''';
 
   static String get probeCommand => '/bin/sh -c ${shellQuote(_probeScript)}';
-  static String get healthCommand =>
+
+  static String _curl(String path, {bool auth = false, bool headers = false}) =>
       "curl -sS --connect-timeout 2 -m 2 -w '\\n%{http_code}\\n%{content_type}' "
-      'http://127.0.0.1:$opencodeRemotePort/global/health';
-  static String get v2HealthCommand =>
-      "curl -sS --connect-timeout 2 -m 2 -w '\\n%{http_code}\\n%{content_type}' "
-      '--config - http://127.0.0.1:$opencodeRemotePort/api/info';
+      '${auth ? '--config - ' : ''}'
+      '${headers ? '--dump-header - ' : ''}'
+      '${shellQuote('http://127.0.0.1:$opencodeRemotePort$path')}';
+  static String get healthCommand => _curl('/global/health');
+  static String get v2HealthCommand => _curl('/api/info', auth: true);
+  static const readPasswordCommand =
+      'cat "\$HOME/$opencodePasswordFile" 2>/dev/null';
   static const logCommand = 'tail -n 20 ~/.local/state/remote-cli/opencode.log';
+
+  // Sessions, pending permissions and questions of the running server, read
+  // with that server's own protocol before any restart.
+  static String get v1SessionStatusCommand => _curl('/session/status');
+  static String get v1PermissionCommand => _curl('/permission');
+  static String get v1QuestionCommand => _curl('/question');
+  static String v1GlobalSessionsCommand({String? cursor}) => _curl(
+    '/experimental/session?${Uri(queryParameters: {'limit': '200', 'archived': 'true', 'cursor': ?cursor}).query}',
+    headers: true,
+  );
+  static String get v2ActiveSessionsCommand =>
+      _curl('/api/session/active', auth: true);
+  static String get v2PermissionRequestsCommand =>
+      _curl('/api/permission/request', auth: true);
+  static String get v2FormsCommand => _curl('/api/form', auth: true);
 
   static String loginShellCommand(String script) =>
       r'${SHELL:-/bin/sh} -lc ' + shellQuote(script);
@@ -104,11 +219,64 @@ if [ -n "$rc_npm_prefix" ] && [ -f "$rc_npm_prefix/bin/opencode" ] && [ -x "$rc_
   static String upgradeCommand(String binary) =>
       loginShellCommand('${shellQuote(binary)} upgrade');
 
-  static String get restartCommand => loginShellCommand(restartScript);
+  /// Which manager owns `opencode serve`: home, kind, unit and service file.
+  static const serviceInspectScript = r'''
+set -eu
+printf '%s\n' "$HOME"
+rc_label=dev.remotecli.opencode
+if command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)/$rc_label" >/dev/null 2>&1; then
+  printf 'launchd\n-\n%s\n' "$HOME/Library/LaunchAgents/$rc_label.plist"
+  exit 0
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  for rc_unit in remotecli-opencode.service opencode-remote.service; do
+    rc_file="$HOME/.config/systemd/user/$rc_unit"
+    if [ -f "$rc_file" ] || [ "$(systemctl --user show "$rc_unit" -p LoadState --value 2>/dev/null || true)" = loaded ]; then
+      printf 'systemd\n%s\n%s\n' "$rc_unit" "$rc_file"
+      exit 0
+    fi
+  done
+fi
+printf 'none\n-\n-\n'
+''';
+  static String get serviceInspectCommand =>
+      '/bin/sh -c ${shellQuote(serviceInspectScript)}';
 
+  /// Restarts through the service manager or stops a verified unmanaged
+  /// listener. Arguments: none|launchd|systemd, unit, reload|-. When run
+  /// without arguments, it detects a manager by the verified listener PID.
   static const restartScript = r'''
 set -eu
-# Validate every listener before touching a process or a service manager.
+rc_kind=${1:-auto}
+rc_unit=${2:-}
+rc_reload=${3:-}
+case "$rc_kind" in
+  launchd)
+    rc_domain="gui/$(id -u)"
+    rc_job="$rc_domain/dev.remotecli.opencode"
+    if [ "$rc_reload" = reload ]; then
+      launchctl bootout "$rc_job"
+      rc_wait=50
+      while launchctl print "$rc_job" >/dev/null 2>&1; do
+        if [ "$rc_wait" -eq 0 ]; then
+          printf 'LaunchAgent opencode chưa dừng sau 5 giây.\n' >&2
+          exit 74
+        fi
+        sleep 0.1
+        rc_wait=$((rc_wait - 1))
+      done
+      launchctl bootstrap "$rc_domain" "$HOME/Library/LaunchAgents/dev.remotecli.opencode.plist"
+    else
+      launchctl kickstart -k "$rc_job"
+    fi
+    exit 0
+    ;;
+  systemd)
+    [ "$rc_reload" != reload ] || systemctl --user daemon-reload
+    systemctl --user restart "$rc_unit"
+    exit 0
+    ;;
+esac
 rc_pids=''
 if command -v lsof >/dev/null 2>&1; then
   rc_pids=$(lsof -nP -tiTCP:4096 -sTCP:LISTEN 2>/dev/null || true)
@@ -145,29 +313,28 @@ rc_is_opencode() (
   done
   exit 1
 )
+# Validate every listener before touching a process or a service manager.
 for rc_pid in $rc_pids; do
   rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
-  printf 'PID=%s command=%s\n' "$rc_pid" "$rc_command"
   if ! rc_is_opencode "$rc_command"; then
     printf 'Không dừng tiến trình lạ đang nghe cổng 4096.\n' >&2
     exit 73
   fi
+  printf 'PID=%s\n' "$rc_pid"
 done
-[ -n "$rc_pids" ] || exit 0
-rc_label=dev.remotecli.opencode
-rc_domain="gui/$(id -u)/$rc_label"
-if command -v launchctl >/dev/null 2>&1 && launchctl print "$rc_domain" >/dev/null 2>&1; then
-  rc_service_pid=$(launchctl print "$rc_domain" | sed -n 's/^[[:space:]]*pid = \([0-9]*\).*/\1/p')
-  for rc_pid in $rc_pids; do
-    if [ "$rc_service_pid" = "$rc_pid" ]; then launchctl kickstart -k "$rc_domain"; exit $?; fi
-  done
-fi
-if command -v systemctl >/dev/null 2>&1; then
-  for rc_service in remotecli-opencode opencode-remote.service; do
-    rc_service_pid=$(systemctl --user show "$rc_service" -p MainPID --value 2>/dev/null || true)
-    for rc_pid in $rc_pids; do
-      if [ "$rc_service_pid" = "$rc_pid" ]; then systemctl --user restart "$rc_service"; exit $?; fi
-    done
+if [ "$rc_kind" = auto ] && [ -n "$rc_pids" ]; then
+  rc_job="gui/$(id -u)/dev.remotecli.opencode"
+  rc_managed_pid=$(launchctl print "$rc_job" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\).*/\1/p')
+  if [ "$rc_pids" = "$rc_managed_pid" ]; then
+    launchctl kickstart -k "$rc_job"
+    exit 0
+  fi
+  for rc_unit in remotecli-opencode.service opencode-remote.service; do
+    rc_managed_pid=$(systemctl --user show "$rc_unit" -p MainPID --value 2>/dev/null || true)
+    if [ "$rc_pids" = "$rc_managed_pid" ]; then
+      systemctl --user restart "$rc_unit"
+      exit 0
+    fi
   done
 fi
 rc_wait_for_exit() {
@@ -181,7 +348,7 @@ rc_wait_for_exit() {
   ! kill -0 "$rc_wait_pid" 2>/dev/null
 }
 for rc_pid in $rc_pids; do
-  # Recheck after consulting the service managers before signalling a PID.
+  # Recheck the command before signalling a PID.
   rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
   if [ -n "$rc_command" ] && rc_is_opencode "$rc_command"; then
     kill "$rc_pid" 2>/dev/null || true
@@ -190,7 +357,7 @@ for rc_pid in $rc_pids; do
     rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
     if ! kill -0 "$rc_pid" 2>/dev/null; then continue; fi
     if ! rc_is_opencode "$rc_command"; then
-      printf 'Không gửi SIGKILL cho tiến trình lạ hoặc chưa xác minh được: PID=%s command=%s\n' "$rc_pid" "$rc_command" >&2
+      printf 'Không gửi SIGKILL cho tiến trình lạ hoặc chưa xác minh được: PID=%s\n' "$rc_pid" >&2
       exit 73
     fi
     kill -9 "$rc_pid" 2>/dev/null || true
@@ -201,6 +368,175 @@ for rc_pid in $rc_pids; do
   fi
 done
 ''';
+
+  static String get restartCommand =>
+      serviceRestartCommand(const OpencodeService(OpencodeServiceKind.none));
+
+  static String serviceRestartCommand(
+    OpencodeService service, {
+    bool reload = false,
+  }) =>
+      '/bin/sh -c ${shellQuote(restartScript)} -- ${service.kind.name} '
+      '${shellQuote(service.unit ?? '-')} ${reload ? 'reload' : '-'}';
+
+  /// Replaces the password file atomically; the secret arrives on stdin.
+  static const writePasswordScript = r'''
+set -eu
+umask 077
+rc_dir="$HOME/.local/state/remote-cli"
+mkdir -p "$rc_dir"
+rc_tmp=$(mktemp "$rc_dir/.opencode.password.XXXXXX")
+trap 'rm -f "$rc_tmp"' EXIT
+cat > "$rc_tmp"
+chmod 600 "$rc_tmp"
+mv -f "$rc_tmp" "$rc_dir/opencode.password"
+''';
+
+  static String get writePasswordCommand =>
+      '/bin/sh -c ${shellQuote(writePasswordScript)}';
+
+  /// Writes a service file from stdin. Arguments: path, plist|- .
+  static const serviceFileWriteScript = r'''
+set -eu
+rc_target=$1
+mkdir -p "$(dirname "$rc_target")"
+rc_tmp=$(mktemp "$rc_target.remote-cli.XXXXXX")
+trap 'rm -f "$rc_tmp"' EXIT
+cat > "$rc_tmp"
+if [ "$2" = plist ]; then
+  plutil -lint -- "$rc_tmp" >/dev/null
+fi
+chmod 644 "$rc_tmp"
+mv -f "$rc_tmp" "$rc_target"
+''';
+
+  static String serviceFileWriteCommand(String path, {bool plist = false}) =>
+      '/bin/sh -c ${shellQuote(serviceFileWriteScript)} -- '
+      '${shellQuote(path)} ${plist ? 'plist' : '-'}';
+
+  /// Shell command a v2 service runs: the password is read from its private
+  /// file at start, never embedded in the plist or unit.
+  static String serviceWrapper(String binary) =>
+      'IFS= read -r OPENCODE_SERVER_PASSWORD < "\$HOME/$opencodePasswordFile" '
+      '|| exit 1; export OPENCODE_SERVER_PASSWORD; '
+      'exec ${shellQuote(binary)} serve --hostname 127.0.0.1 --port '
+      '$opencodeRemotePort';
+
+  static String servicePath(String binary) =>
+      '${binary.substring(0, binary.lastIndexOf('/'))}:'
+      '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
+
+  static String _xml(String value) => value
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&apos;');
+
+  static String launchAgentPlist(
+    String binary, {
+    required String home,
+    required bool password,
+  }) {
+    final program = password
+        ? '<string>/bin/sh</string>\n    <string>-c</string>\n'
+              '    <string>${_xml(serviceWrapper(binary))}</string>'
+        : [
+                binary,
+                'serve',
+                '--hostname',
+                '127.0.0.1',
+                '--port',
+                '$opencodeRemotePort',
+              ]
+              .map((argument) => '<string>${_xml(argument)}</string>')
+              .join('\n    ');
+    final log = '$home/Library/Logs/remotecli-opencode.log';
+    return '''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$opencodeServiceLabel</string>
+  <key>ProgramArguments</key>
+  <array>
+    $program
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${_xml(home)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${_xml(servicePath(binary))}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+  <key>StandardOutPath</key>
+  <string>${_xml(log)}</string>
+  <key>StandardErrorPath</key>
+  <string>${_xml(log)}</string>
+</dict>
+</plist>
+''';
+  }
+
+  static String _systemd(String value) => value
+      .replaceAll(r'\', r'\\')
+      .replaceAll('"', r'\"')
+      .replaceAll('%', '%%')
+      .replaceAll(r'$', r'$$');
+
+  static String systemdUnit(String binary, {required bool password}) {
+    final start = password
+        ? '/bin/sh -c "${_systemd(serviceWrapper(binary))}"'
+        : '"${_systemd(binary)}" serve --hostname 127.0.0.1 --port '
+              '$opencodeRemotePort';
+    return '''[Unit]
+Description=OpenCode server for remote-cli (loopback only)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment="PATH=${_systemd(servicePath(binary))}"
+ExecStart=$start
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=remotecli-opencode
+
+[Install]
+WantedBy=default.target
+''';
+  }
+
+  /// A service file is current when it runs this binary and its password
+  /// handling matches the target protocol.
+  static bool serviceFileMatches(
+    String content, {
+    required String binary,
+    required bool password,
+  }) =>
+      content.contains(binary) &&
+      content.contains('opencode.password') == password;
+
+  static ConnectionFailure protocolMismatchFailure({
+    String? installedVersion,
+  }) => ConnectionFailure(
+    ConnectionErrorCode.opencodeProtocolMismatch,
+    newerSemver(installedVersion, maxTestedOpencode)
+        ? 'opencode $installedVersion mới hơn bản app đã kiểm '
+              '(≤ $maxTestedOpencode), hãy cập nhật app.'
+        : 'Phiên bản opencode không khớp giao thức. Hãy khởi động lại '
+              'opencode; nếu vẫn lỗi, hãy cập nhật app.',
+    step: ConnectionStep.health,
+    detail: 'HTTP 200 trả về HTML thay vì JSON.',
+  );
 
   Future<String> install({required void Function(String) onOutput}) async {
     final tool = await executor.exec(
@@ -249,7 +585,10 @@ done
     }
   }
 
-  Future<void> upgrade({required void Function(String) onOutput}) async {
+  Future<void> upgrade({
+    required void Function(String) onOutput,
+    Future<String> Function()? ensureV2Password,
+  }) async {
     final binary = await locateBinary();
     final upgraded = await executor.execStreaming(
       upgradeCommand(binary),
@@ -263,32 +602,70 @@ done
         details: _lastLines('${upgraded.stdout}${upgraded.stderr}', 20),
       );
     }
-    final restarted = await executor.execStreaming(
-      restartCommand,
-      timeout: const Duration(seconds: 30),
+    final protocol = (await detectVersion(binary)).protocol;
+    final password = protocol == OpencodeProtocol.v2
+        ? await ensureV2Password?.call()
+        : null;
+    await restartServer(
       onOutput: onOutput,
+      binary: binary,
+      protocol: protocol,
+      password: password,
     );
-    if (restarted.exitCode != 0) {
-      throw ConnectionFailure(
-        ConnectionErrorCode.opencodeUpgradeFailed,
-        'Đã cập nhật binary nhưng không khởi động lại được server opencode.',
-        details: _lastLines('${restarted.stdout}${restarted.stderr}', 20),
-      );
-    }
   }
 
-  Future<String> restartServer({
+  /// Stops the server on port 4096 and lets its service manager, if any,
+  /// start it again. Without a manager the caller starts the server itself.
+  Future<OpencodeRestart> restartServer({
     void Function(String)? onOutput,
     OpencodeProtocol protocol = OpencodeProtocol.v1,
+    String? password,
+    String? binary,
+    bool stopUnmanaged = true,
   }) async {
-    final command = protocol == OpencodeProtocol.v2
-        ? v2StopCommand
-        : restartCommand;
-    final result = await executor.execStreaming(
-      command,
-      timeout: const Duration(seconds: 30),
-      onOutput: onOutput ?? (_) {},
+    var service = const OpencodeService(OpencodeServiceKind.none);
+    try {
+      final inspected = await _bind(
+        executor.exec(
+          serviceInspectCommand,
+          timeout: const Duration(seconds: 5),
+        ),
+      );
+      service = OpencodeService.parse(inspected.stdout);
+    } on ConnectionCancelled {
+      rethrow;
+    } catch (_) {
+      // Without a readable answer nothing is assumed about a service manager.
+    }
+    var reload = false;
+    if (!service.managed && !stopUnmanaged) {
+      return const OpencodeRestart(detail: '', serviceManaged: false);
+    }
+    if (service.managed) {
+      if (protocol == OpencodeProtocol.v2 && password != null) {
+        await _writePassword(password);
+      }
+      if (binary != null &&
+          (protocol == OpencodeProtocol.v1 || password != null)) {
+        reload = await _ensureServiceFile(
+          service,
+          binary: binary,
+          password: protocol == OpencodeProtocol.v2,
+        );
+      }
+    }
+    final result = await _bind(
+      executor.execStreaming(
+        serviceRestartCommand(service, reload: reload),
+        timeout: const Duration(seconds: 30),
+        onOutput: (_) {},
+      ),
     );
+    final detail = _safeDetail(
+      '${result.stdout}${result.stderr.isEmpty ? '' : '\nstderr: ${result.stderr}'}',
+      password,
+    );
+    if (detail.isNotEmpty) onOutput?.call('$detail\n');
     if (result.exitCode != 0) {
       throw ConnectionFailure(
         result.exitCode == 73
@@ -298,13 +675,90 @@ done
             ? 'Không dừng tiến trình lạ hoặc chưa xác minh được trên cổng 4096.'
             : 'Không khởi động lại được server opencode.',
         step: ConnectionStep.health,
-        details: _safeDetail('${result.stdout}\nstderr: ${result.stderr}'),
+        detail: detail,
       );
     }
-    return _safeDetail(result.stdout);
+    return OpencodeRestart(detail: detail, serviceManaged: service.managed);
   }
 
-  Future<String> ensureServer({
+  Future<void> _writePassword(String password) async {
+    final written = await _bind(
+      executor.execStreaming(
+        writePasswordCommand,
+        stdin: utf8.encode('$password\n'),
+        onOutput: (_) {},
+      ),
+    );
+    if (written.exitCode != 0) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.serverStartFailed,
+        'Không lưu được mật khẩu opencode.',
+        step: ConnectionStep.health,
+        detail: _safeDetail(written.stderr, password),
+      );
+    }
+  }
+
+  /// Rewrites the plist/unit when it does not run [binary] the target way.
+  Future<bool> _ensureServiceFile(
+    OpencodeService service, {
+    required String binary,
+    required bool password,
+  }) async {
+    final path = service.path;
+    if (path == null) return false;
+    final plist = service.kind == OpencodeServiceKind.launchd;
+    final current = await _bind(
+      executor.exec('cat ${shellQuote(path)} 2>/dev/null || true'),
+    );
+    if (serviceFileMatches(
+      current.stdout,
+      binary: binary,
+      password: password,
+    )) {
+      return false;
+    }
+    final content = plist
+        ? launchAgentPlist(binary, home: service.home, password: password)
+        : systemdUnit(binary, password: password);
+    final written = await _bind(
+      executor.execStreaming(
+        serviceFileWriteCommand(path, plist: plist),
+        stdin: utf8.encode(content),
+        onOutput: (_) {},
+      ),
+    );
+    if (written.exitCode != 0) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.serverStartFailed,
+        'Không cập nhật được cấu hình dịch vụ opencode.',
+        step: ConnectionStep.health,
+        detail: _safeDetail('${written.stdout}\n${written.stderr}'),
+      );
+    }
+    return true;
+  }
+
+  /// Reads the installed CLI and the running server without changing either,
+  /// so reconnects pick the protocol of whichever server is up.
+  Future<String?> inspect({
+    String? knownBinary,
+    OpencodeVersion? knownVersion,
+    String? knownPassword,
+    Future<String> Function()? ensureV2Password,
+  }) async {
+    final running = await _probeRunning(
+      knownPassword: knownPassword,
+      ensureV2Password: ensureV2Password,
+    );
+    final binary = await _inspectInstalled(knownBinary, knownVersion, running);
+    if (running?.protocol case final protocol?) {
+      _acceptRunning(protocol, running!.version);
+    }
+    return binary;
+  }
+
+  Future<String?> ensureServer({
     void Function(BootstrapStage)? onStage,
     String? knownBinary,
     OpencodeVersion? knownVersion,
@@ -317,48 +771,130 @@ done
   }) async {
     cancellation?.check();
     onStage?.call(BootstrapStage.locatingOpencode);
-    final binary = knownBinary ?? await locateBinary();
-    cancellation?.check();
-    final version = knownVersion ?? await detectVersion(binary);
-    detectedVersion = version;
-    final password = version.protocol == OpencodeProtocol.v2
-        ? knownPassword ??
-              await ensureV2Password?.call() ??
-              generateServerPassword()
-        : null;
-    serverPassword = password;
+    serverPassword ??= knownPassword;
     final budget = recovery ?? OpencodeRecoveryBudget();
-    final initial = forceRestart
+    final running = forceRestart
         ? null
-        : await _healthCheck(protocol: version.protocol, password: password);
+        : await _probeRunning(
+            knownPassword: knownPassword,
+            ensureV2Password: ensureV2Password,
+          );
+    final binary = await _inspectInstalled(knownBinary, knownVersion, running);
+    final installed = detectedVersion;
     cancellation?.check();
-    var healthDetail = initial?.$2;
-    var healthTimedOut = initial?.$3 ?? false;
-    if (initial?.$5 == true) {
-      throw const ConnectionFailure(
-        ConnectionErrorCode.opencodeProtocolMismatch,
-        'Phiên bản opencode không khớp giao thức.',
-        step: ConnectionStep.health,
-        detail: 'HTTP 200 trả về HTML thay vì JSON.',
-      );
-    }
-    if (!forceRestart && healthDetail == null) return binary;
-    var restarting = forceRestart || initial?.$3 == true;
-    if (version.protocol == OpencodeProtocol.v2 && initial?.$4 == 401) {
-      final verified = await executor.exec(v2ListenerCheckCommand);
-      cancellation?.check();
-      if (verified.exitCode != 0) {
-        throw const ConnectionFailure(
-          ConnectionErrorCode.opencodeV2PasswordMismatch,
-          'Cổng 4096 có opencode v2 với mật khẩu khác.',
-          step: ConnectionStep.health,
-          detail: 'Không khởi động lại vì tiến trình trên cổng 4096 chưa được xác minh là opencode serve.',
+    final healthDetail = running?.detail ?? '';
+    Future<void> launch({required bool stopFirst, required bool timedOut}) =>
+        _launchInstalled(
+          binary: binary!,
+          installed: installed!,
+          budget: budget,
+          onStage: onStage,
+          onRestart: onRestart,
+          allowRestart: allowRestart,
+          ensureV2Password: ensureV2Password,
+          stopFirst: stopFirst,
+          healthDetail: healthDetail,
+          healthTimedOut: timedOut,
         );
-      }
-      restarting = true;
+    switch (running?.kind) {
+      case _ServerKind.v1:
+      case _ServerKind.v2:
+        _acceptRunning(running!.protocol!, running.version);
+        if (update.upgrade && allowRestart) {
+          // The running server is older than the installed CLI. Restart it
+          // only when nothing on it waits for work or for the user.
+          final idle = await serverIsIdle(
+            protocol: running.protocol!,
+            password: serverPassword,
+          );
+          cancellation?.check();
+          if (idle) await launch(stopFirst: true, timedOut: false);
+        }
+      case _ServerKind.html:
+        throw protocolMismatchFailure(installedVersion: installed?.value);
+      case _ServerKind.v2Auth:
+        if (installed!.protocol == OpencodeProtocol.v1) {
+          throw ConnectionFailure(
+            ConnectionErrorCode.opencodeV2PasswordMismatch,
+            'Cổng 4096 có opencode v2 với mật khẩu khác.',
+            step: ConnectionStep.health,
+            detail:
+                'File chạy trên server là opencode ${installed.value}; không '
+                'tự khởi động lại vì sẽ hạ cấp server đang chạy.',
+          );
+        }
+        final verified = await _bind(executor.exec(v2ListenerCheckCommand));
+        cancellation?.check();
+        if (verified.exitCode != 0) {
+          throw const ConnectionFailure(
+            ConnectionErrorCode.opencodeV2PasswordMismatch,
+            'Cổng 4096 có opencode v2 với mật khẩu khác.',
+            step: ConnectionStep.health,
+            detail:
+                'Không khởi động lại vì tiến trình trên cổng 4096 chưa được '
+                'xác minh là opencode serve.',
+          );
+        }
+        await launch(stopFirst: true, timedOut: false);
+      case _ServerKind.unresponsive:
+        await launch(stopFirst: true, timedOut: true);
+      case _ServerKind.none:
+      case _ServerKind.unavailable:
+      case null:
+        await launch(stopFirst: forceRestart, timedOut: false);
     }
+    return binary;
+  }
+
+  Future<String?> _inspectInstalled(
+    String? knownBinary,
+    OpencodeVersion? knownVersion,
+    _Running? running,
+  ) async {
+    detectedVersion = null;
+    binaryPath = null;
+    try {
+      final binary = await _locate(knownBinary);
+      detectedVersion = knownVersion ?? await detectVersion(binary);
+    } on ConnectionCancelled {
+      rethrow;
+    } catch (_) {
+      if (running?.protocol == null) rethrow;
+    }
+    return binaryPath;
+  }
+
+  Future<void> _launchInstalled({
+    required String binary,
+    required OpencodeVersion installed,
+    required OpencodeRecoveryBudget budget,
+    required bool allowRestart,
+    required bool stopFirst,
+    required String healthDetail,
+    required bool healthTimedOut,
+    Future<String> Function()? ensureV2Password,
+    void Function(BootstrapStage)? onStage,
+    void Function()? onRestart,
+  }) async {
+    final password = installed.protocol == OpencodeProtocol.v2
+        ? serverPassword ??=
+              await ensureV2Password?.call() ??
+              OpencodeBootstrap.generateServerPassword()
+        : null;
+    final restarting = stopFirst;
+    var serviceManaged = false;
     var restartDetail = '';
+    var detail = healthDetail;
     DateTime? recoveryDeadline;
+    final previousVersion = runningVersion;
+    bool ready(_Probe health) =>
+        health.ok &&
+        !(update.upgrade &&
+            compareOpencodeVersions(
+                  installed: previousVersion,
+                  running: health.version,
+                ) ==
+                OpencodeUpdateState.current);
     if (restarting && !allowRestart) {
       throw const ConnectionFailure(
         ConnectionErrorCode.opencodeUnresponsive,
@@ -373,7 +909,8 @@ done
           'opencode trên server không phản hồi',
           step: ConnectionStep.health,
           detail: _safeDetail(
-            'Đã thử khởi động lại tự động một lần.\n${budget.diagnostics}\n$healthDetail',
+            'Đã thử khởi động lại tự động một lần.\n${budget.diagnostics}\n$detail',
+            password,
           ),
         );
       }
@@ -381,7 +918,15 @@ done
       final watch = Stopwatch()..start();
       developer.log('event=start step=restartOpencode', name: 'rc.connect');
       try {
-        restartDetail = await _bind(restartServer(protocol: version.protocol));
+        final restart = await _bind(
+          restartServer(
+            protocol: installed.protocol,
+            password: password,
+            binary: binary,
+          ),
+        );
+        restartDetail = restart.detail;
+        serviceManaged = restart.serviceManaged;
         budget.diagnostics = restartDetail;
         developer.log(
           'event=ok step=restartOpencode elapsedMs=${watch.elapsedMilliseconds}',
@@ -401,24 +946,27 @@ done
             'opencode trên server không phản hồi',
             step: ConnectionStep.health,
             detail: _safeDetail(
-              'Thời gian chờ health: 2000ms\n$healthDetail\n${error.detail}',
+              'Thời gian chờ health: 2000ms\n$detail\n${error.detail}',
+              password,
             ),
           );
         }
         rethrow;
       }
-      if (version.protocol == OpencodeProtocol.v1) {
+      if (installed.protocol == OpencodeProtocol.v1) {
         final restartGrace = _now().add(const Duration(seconds: 2));
         while (_now().isBefore(restartGrace) &&
             _now().isBefore(recoveryDeadline)) {
           final remaining = restartGrace.difference(_now());
-          final health = await _healthCheck(
-            protocol: version.protocol,
-            password: password,
+          final health = await _probe(
+            protocol: installed.protocol,
             timeout: _min(remaining, const Duration(seconds: 2)),
           );
-          healthDetail = health.$2;
-          if (health.$1) return binary;
+          detail = health.detail ?? detail;
+          if (ready(health)) {
+            _acceptRunning(installed.protocol, health.version);
+            return;
+          }
           final wait = restartGrace.difference(_now());
           if (wait <= Duration.zero) break;
           await _delay(_min(pollInterval, wait));
@@ -428,36 +976,50 @@ done
 
     onStage?.call(BootstrapStage.startingServer);
     cancellation?.check();
-    final started = version.protocol == OpencodeProtocol.v2
-        ? await _bind(
-            executor.execStreaming(
-              startCommand(binary, protocol: version.protocol),
-              stdin: utf8.encode('$password\n'),
-              onOutput: (_) {},
-            ),
-          )
-        : await _bind(executor.exec(startCommand(binary)));
+    if (!restarting) {
+      final start = await restartServer(
+        protocol: installed.protocol,
+        password: password,
+        binary: binary,
+        stopUnmanaged: false,
+      );
+      serviceManaged = start.serviceManaged;
+      restartDetail = start.detail;
+    }
+    var started = const ExecResult(stdout: '', stderr: '', exitCode: 0);
+    if (!serviceManaged) {
+      // A service manager starts its own server; the app never competes for
+      // the port with KeepAlive or Restart.
+      if (password != null) await _writePassword(password);
+      started = installed.protocol == OpencodeProtocol.v2
+          ? await _bind(
+              executor.execStreaming(
+                startCommand(binary, protocol: installed.protocol),
+                stdin: utf8.encode('$password\n'),
+                onOutput: (_) {},
+              ),
+            )
+          : await _bind(executor.exec(startCommand(binary)));
+    }
     if (started.exitCode == 0) {
       final deadline = recoveryDeadline ?? _now().add(startTimeout);
       while (_now().isBefore(deadline)) {
         final remaining = deadline.difference(_now());
-        final health = await _healthCheck(
-          protocol: version.protocol,
+        final health = await _probe(
+          protocol: installed.protocol,
           password: password,
           timeout: _min(remaining, const Duration(seconds: 3)),
         );
-        if (health.$5) {
-          throw const ConnectionFailure(
-            ConnectionErrorCode.opencodeProtocolMismatch,
-            'Phiên bản opencode không khớp giao thức.',
-            step: ConnectionStep.health,
-            detail: 'HTTP 200 trả về HTML thay vì JSON.',
-          );
+        if (health.html) {
+          throw protocolMismatchFailure(installedVersion: installed.value);
         }
-        healthDetail = health.$2;
-        healthTimedOut = health.$3;
-        if (healthDetail == null) {
-          return binary;
+        detail =
+            health.detail ??
+            'Server vẫn báo phiên bản ${health.version ?? 'không xác định'}.';
+        healthTimedOut = health.timedOut;
+        if (ready(health)) {
+          _acceptRunning(installed.protocol, health.version);
+          return;
         }
         final wait = deadline.difference(_now());
         if (wait <= Duration.zero) break;
@@ -468,15 +1030,16 @@ done
         !restarting &&
         healthTimedOut &&
         started.exitCode == 0) {
-      return ensureServer(
+      await ensureServer(
         knownBinary: binary,
-        knownVersion: version,
+        knownVersion: installed,
         knownPassword: password,
         onStage: onStage,
         recovery: budget,
         forceRestart: true,
         onRestart: onRestart,
       );
+      return;
     }
     String? logTail;
     try {
@@ -514,7 +1077,7 @@ done
       'opencode trên server không phản hồi',
       step: ConnectionStep.health,
       detail: _safeDetail(
-        'Thời gian chờ: ${(restarting ? recoveryTimeout : startTimeout).inSeconds}s\n$restartDetail\n$commandDetail\n$healthDetail\n$logTail',
+        'Thời gian chờ: ${(restarting ? recoveryTimeout : startTimeout).inSeconds}s\n$restartDetail\n$commandDetail\n$detail\n$logTail',
         password,
       ),
     );
@@ -613,9 +1176,167 @@ done
     return version;
   }
 
+  /// Whether the running server has no busy session, pending permission or
+  /// pending question. Anything unreadable counts as busy.
+  Future<bool> serverIsIdle({
+    required OpencodeProtocol protocol,
+    String? password,
+  }) async {
+    try {
+      if (protocol == OpencodeProtocol.v2) {
+        final active = await _readJson(
+          v2ActiveSessionsCommand,
+          password: password,
+        );
+        return !_v2Busy(active) &&
+            !_hasRows(
+              await _readJson(v2PermissionRequestsCommand, password: password),
+            ) &&
+            !_hasRows(await _readJson(v2FormsCommand, password: password));
+      }
+      final watch = Stopwatch()..start();
+      bool expired() => watch.elapsed >= const Duration(seconds: 12);
+      if (!await _v1IdleInDirectory()) return false;
+      // v1's activity endpoints are directory-scoped. Sessions in other
+      // projects or worktrees can still be using the same listening process.
+      final checked = <String>{};
+      final cursors = <String>{};
+      String? cursor;
+      do {
+        if (expired()) return false;
+        final rows = await _readJson(
+          v1GlobalSessionsCommand(cursor: cursor),
+          onHeaders: (headers) => cursor = _sessionCursor(headers),
+        );
+        if (rows is! List) return false;
+        for (final row in rows) {
+          final directory = row is Map ? row['directory'] : null;
+          if (directory is! String || directory.isEmpty) return false;
+          if (checked.add(directory) &&
+              (expired() || !await _v1IdleInDirectory(directory))) {
+            return false;
+          }
+        }
+        if (cursor != null && !cursors.add(cursor!)) return false;
+      } while (cursor != null);
+      return true;
+    } on ConnectionCancelled {
+      rethrow;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static String generateServerPassword() => base64UrlEncode(
     List<int>.generate(32, (_) => Random.secure().nextInt(256)),
   ).replaceAll('=', '');
+
+  Future<bool> _v1IdleInDirectory([String? directory]) async {
+    final query = directory == null
+        ? ''
+        : '?directory=${Uri.encodeQueryComponent(directory)}';
+    return !_v1Busy(await _readJson(_curl('/session/status$query'))) &&
+        !_hasRows(await _readJson(_curl('/permission$query'))) &&
+        !_hasRows(await _readJson(_curl('/question$query')));
+  }
+
+  static String? _sessionCursor(String headers) {
+    final next = RegExp(
+      r'^x-next-cursor:[ \t]*([^\r\n]+)',
+      multiLine: true,
+      caseSensitive: false,
+    ).firstMatch(headers);
+    if (next != null) return next.group(1)!.trim();
+    final link = RegExp(r'<([^>]+)>;\s*rel="?next"?').firstMatch(headers);
+    return link == null
+        ? null
+        : Uri.tryParse(link.group(1)!)?.queryParameters['cursor'];
+  }
+
+  Future<String> _locate(String? knownBinary) async {
+    binaryPath = knownBinary ?? await locateBinary();
+    return binaryPath!;
+  }
+
+  void _acceptRunning(OpencodeProtocol protocol, String? version) {
+    _runningProtocol = protocol;
+    runningVersion = version;
+    update = OpencodeUpdateStatus.compare(
+      installed: detectedVersion?.value,
+      running: version,
+    );
+  }
+
+  /// Probes the server on port 4096 with each protocol until one answers.
+  Future<_Running?> _probeRunning({
+    String? knownPassword,
+    Future<String> Function()? ensureV2Password,
+  }) async {
+    final v1 = await _probe();
+    if (v1.ok) {
+      return _Running(
+        _ServerKind.v1,
+        protocol: OpencodeProtocol.v1,
+        version: v1.version,
+      );
+    }
+    if (v1.refused) return _Running(_ServerKind.none, detail: v1.detail);
+    var password = serverPassword ?? knownPassword;
+    var v2 = await _probe(protocol: OpencodeProtocol.v2, password: password);
+    if (v2.status == 401) {
+      final servicePassword = await _readServicePassword();
+      if (servicePassword != null && servicePassword != password) {
+        password = servicePassword;
+        v2 = await _probe(protocol: OpencodeProtocol.v2, password: password);
+      } else if (password == null && ensureV2Password != null) {
+        password = await ensureV2Password();
+        v2 = await _probe(protocol: OpencodeProtocol.v2, password: password);
+      }
+    }
+    if (v2.ok) {
+      serverPassword = password;
+      return _Running(
+        _ServerKind.v2,
+        protocol: OpencodeProtocol.v2,
+        version: v2.version,
+      );
+    }
+    if (v2.status == 401) {
+      serverPassword = password;
+      return const _Running(_ServerKind.v2Auth);
+    }
+    if (v1.timedOut || v2.timedOut) {
+      return _Running(
+        _ServerKind.unresponsive,
+        detail: '${v1.detail}\n${v2.detail}',
+      );
+    }
+    if (v2.html || v1.html && v2.status == 404) {
+      return _Running(_ServerKind.html, detail: v2.detail);
+    }
+    return _Running(
+      _ServerKind.unavailable,
+      detail: '${v1.detail}\n${v2.detail}',
+    );
+  }
+
+  Future<String?> _readServicePassword() async {
+    try {
+      final result = await _bind(
+        executor.exec(readPasswordCommand, timeout: const Duration(seconds: 3)),
+      );
+      final password = result.stdout.trim();
+      if (result.exitCode == 0 &&
+          RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(password)) {
+        return password;
+      }
+    } on ConnectionCancelled {
+      rethrow;
+    } catch (_) {
+      // A service installed without the app may not have a password file.
+    }
+    return null;
+  }
 
   Future<bool> _isExecutable(String path) async =>
       (await _bind(
@@ -625,14 +1346,17 @@ done
       )).exitCode ==
       0;
 
-  Future<(bool, String?, bool, int?, bool)> _healthCheck({
+  Future<_Probe> _probe({
     OpencodeProtocol protocol = OpencodeProtocol.v1,
     String? password,
     Duration timeout = const Duration(seconds: 3),
   }) async {
     if (timeout <= Duration.zero) {
-      return (false, 'Health probe timed out.', true, null, false);
+      return const _Probe(detail: 'Health probe timed out.', timedOut: true);
     }
+    final path = protocol == OpencodeProtocol.v2
+        ? '/api/info'
+        : '/global/health';
     try {
       cancellation?.check();
       final result = await _bind(() async {
@@ -650,86 +1374,144 @@ done
         return operation.timeout(timeout);
       }());
       if (result.exitCode != 0) {
-        return (
-          false,
-          'GET ${protocol == OpencodeProtocol.v2 ? '/api/info' : '/global/health'}: exit code ${result.exitCode}'
+        return _Probe(
+          detail:
+              'GET $path: exit code ${result.exitCode}'
               '${result.stderr.trim().isEmpty ? '' : '\nstderr: ${_lastLines(result.stderr, 5)}'}',
-          result.exitCode == 28,
-          null,
-          false,
+          timedOut: result.exitCode == 28,
+          refused: result.exitCode == 7,
         );
       }
-      final lines = result.stdout.split('\n');
-      while (lines.isNotEmpty && lines.last.isEmpty) {
-        lines.removeLast();
-      }
-      final statusIndex = lines.lastIndexWhere(
-        (line) => RegExp(r'^\d{3}$').hasMatch(line.trim()),
-      );
-      final status = statusIndex < 0
-          ? null
-          : int.tryParse(lines[statusIndex].trim());
-      if (status != 200) {
-        return (
-          false,
-          'GET ${protocol == OpencodeProtocol.v2 ? '/api/info' : '/global/health'}: HTTP status ${status ?? 'unknown'}',
-          false,
-          status,
-          false,
+      final response = _splitResponse(result.stdout);
+      if (response.status != 200) {
+        return _Probe(
+          detail: 'GET $path: HTTP status ${response.status ?? 'unknown'}',
+          status: response.status,
         );
       }
-      final contentType = statusIndex + 1 < lines.length
-          ? lines[statusIndex + 1].toLowerCase()
-          : '';
-      final body = lines.take(statusIndex).join('\n');
-      if (contentType.contains('text/html') ||
-          body.trimLeft().startsWith('<')) {
-        return (
-          false,
-          'HTTP 200 trả về HTML thay vì JSON.',
-          false,
-          status,
-          true,
+      if (response.contentType.contains('text/html') ||
+          response.body.trimLeft().startsWith('<')) {
+        return _Probe(
+          detail: 'HTTP 200 trả về HTML thay vì JSON.',
+          status: response.status,
+          html: true,
         );
       }
-      final json = jsonDecode(body);
+      final json = jsonDecode(response.body);
       if (protocol == OpencodeProtocol.v2) {
         if (json is Map && json['version'] is String) {
-          return (true, null, false, status, false);
+          return _Probe(ok: true, status: 200, version: json['version']);
         }
-        return (
-          false,
-          'GET /api/info: JSON thiếu version.',
-          false,
-          status,
-          false,
+        return _Probe(
+          detail: 'GET /api/info: JSON thiếu version.',
+          status: 200,
         );
       }
       if (json is Map && json['healthy'] == true) {
-        return (true, null, false, status, false);
+        return _Probe(
+          ok: true,
+          status: 200,
+          version: json['version'] is String ? json['version'] : null,
+        );
       }
-      return (
-        false,
-        'GET /global/health: HTTP 200, healthy=false.',
-        false,
-        status,
-        false,
+      return _Probe(
+        detail: 'GET /global/health: HTTP 200, healthy=false.',
+        status: 200,
       );
     } on ConnectionCancelled {
       rethrow;
     } on TimeoutException catch (error) {
-      return (
-        false,
-        'Thời gian chờ health: ${timeout.inMilliseconds}ms\n${error.runtimeType}: $error',
-        true,
-        null,
-        false,
+      return _Probe(
+        detail:
+            'Thời gian chờ health: ${timeout.inMilliseconds}ms\n${error.runtimeType}: $error',
+        timedOut: true,
       );
     } on FormatException catch (error) {
-      return (false, '${error.runtimeType}: $error', false, null, false);
+      return _Probe(detail: '${error.runtimeType}: $error');
     } catch (error) {
-      return (false, '${error.runtimeType}: $error', false, null, false);
+      return _Probe(detail: '${error.runtimeType}: $error');
     }
+  }
+
+  Future<Object?> _readJson(
+    String command, {
+    String? password,
+    void Function(String)? onHeaders,
+  }) async {
+    const timeout = Duration(seconds: 5);
+    final result = await _bind(() async {
+      final operation = command.contains('--config -')
+          ? executor.execStreaming(
+              command,
+              timeout: timeout,
+              stdin: utf8.encode('user = "opencode:${password ?? ''}"\n'),
+              onOutput: (_) {},
+            )
+          : executor.exec(command, timeout: timeout);
+      return operation.timeout(timeout);
+    }());
+    final response = _splitResponse(result.stdout);
+    if (result.exitCode != 0 || response.status != 200) {
+      throw ConnectionFailure(
+        ConnectionErrorCode.opencodeUnhealthy,
+        'opencode không phản hồi.',
+        step: ConnectionStep.health,
+        detail:
+            'HTTP ${response.status ?? 'unknown'}, exit code ${result.exitCode}',
+      );
+    }
+    var body = response.body;
+    if (onHeaders != null) {
+      final separator = RegExp(r'\r?\n\r?\n').firstMatch(body);
+      if (separator == null) {
+        throw const FormatException('Missing HTTP headers');
+      }
+      onHeaders(body.substring(0, separator.start));
+      body = body.substring(separator.end);
+    }
+    return jsonDecode(body);
+  }
+
+  static bool _v1Busy(Object? json) {
+    if (json is! Map) {
+      throw const FormatException('Phản hồi trạng thái session không hợp lệ.');
+    }
+    return json.values.any((value) => value is! Map || value['type'] != 'idle');
+  }
+
+  static bool _v2Busy(Object? json) {
+    final data = json is Map ? json['data'] : null;
+    if (data is! Map) {
+      throw const FormatException('Phản hồi session đang chạy không hợp lệ.');
+    }
+    return data.values.any((value) => value is! Map || value['type'] != 'idle');
+  }
+
+  static bool _hasRows(Object? json) {
+    final rows = json is Map ? json['data'] : json;
+    if (rows is! List) {
+      throw const FormatException('Phản hồi quyền/câu hỏi không hợp lệ.');
+    }
+    return rows.isNotEmpty;
+  }
+
+  static ({String body, int? status, String contentType}) _splitResponse(
+    String output,
+  ) {
+    final lines = output.split('\n');
+    while (lines.isNotEmpty && lines.last.isEmpty) {
+      lines.removeLast();
+    }
+    final statusIndex = lines.lastIndexWhere(
+      (line) => RegExp(r'^\d{3}$').hasMatch(line.trim()),
+    );
+    return (
+      body: statusIndex < 0 ? '' : lines.take(statusIndex).join('\n'),
+      status: statusIndex < 0 ? null : int.tryParse(lines[statusIndex].trim()),
+      contentType: statusIndex + 1 < lines.length
+          ? lines[statusIndex + 1].toLowerCase()
+          : '',
+    );
   }
 
   static String _commandDiagnostic(String label, ExecResult result) =>
@@ -772,9 +1554,6 @@ done
   static String get v2ListenerCheckCommand =>
       '/bin/sh -c ${shellQuote(_v2ListenerScript)} -- check';
 
-  static String get v2StopCommand =>
-      '/bin/sh -c ${shellQuote(_v2ListenerScript)} -- stop';
-
   static const _v2ListenerScript = r'''
 set -eu
 rc_pids=''
@@ -809,30 +1588,10 @@ rc_is_opencode_serve_4096() (
   done
   exit 1
 )
-if [ -z "$rc_pids" ]; then
-  [ "${1:-check}" = stop ] && exit 0
-  exit 73
-fi
+[ -n "$rc_pids" ] || exit 73
 for rc_pid in $rc_pids; do
   rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
   rc_is_opencode_serve_4096 "$rc_command" || exit 73
-done
-[ "${1:-check}" = stop ] || exit 0
-for rc_pid in $rc_pids; do
-  rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
-  if [ -n "$rc_command" ] && rc_is_opencode_serve_4096 "$rc_command"; then
-    kill "$rc_pid" 2>/dev/null || true
-    rc_wait=30
-    while kill -0 "$rc_pid" 2>/dev/null && [ "$rc_wait" -gt 0 ]; do
-      sleep 0.1
-      rc_wait=$((rc_wait - 1))
-    done
-    if kill -0 "$rc_pid" 2>/dev/null; then
-      rc_command=$(ps -p "$rc_pid" -ww -o command= 2>/dev/null || true)
-      rc_is_opencode_serve_4096 "$rc_command" || exit 73
-      kill -9 "$rc_pid" 2>/dev/null || true
-    fi
-  fi
 done
 ''';
 

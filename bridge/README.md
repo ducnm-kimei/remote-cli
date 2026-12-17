@@ -163,6 +163,14 @@ The watchdog stops stalled bridge-managed turns and checks persisted process
 identity before stopping a child orphaned by an earlier bridge process. Turns
 with a pending tool approval are skipped.
 
+`/info` reports OpenCode as `opencode: {installed, running, state}`. The bridge
+checks `opencode --version` and the health endpoints at `RC_OPENCODE_URL`
+(default `http://127.0.0.1:4096`) at most once per five minutes. Missing or
+unreadable versions are `null` and yield `unknown`; otherwise the state is
+`current` or `stale`. For authenticated v2, the bridge can read the app-managed
+password file at `~/.local/state/remote-cli/opencode.password`. The bridge
+reports the difference without restarting OpenCode.
+
 `/info` returns aggregate counts in `diagnostics.resources`, including current
 thread count, process CPU seconds, the latest archive and worker pass durations,
 watched parent count, and watchdog stops. These metrics exclude session IDs,

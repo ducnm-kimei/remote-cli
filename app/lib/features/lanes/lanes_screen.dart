@@ -22,6 +22,7 @@ import 'lanes_controller.dart';
 import 'stale_lane_monitor.dart';
 import 'cleanup_screen.dart';
 import 'bridge_keychain_warning.dart';
+import 'opencode_update_banner.dart';
 import '../../core/agents/project_label.dart';
 import 'backend_lanes.dart';
 import 'session_preferences.dart';
@@ -184,6 +185,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
           children: [
             if (!chatOnly) BridgeKeychainWarning(serverId: widget.serverId),
             if (!chatOnly) BridgeUnresponsiveWarning(serverId: widget.serverId),
+            if (!chatOnly) OpencodeUpdateBanner(serverId: widget.serverId),
             if (!chatOnly)
               FreeModelBanner(
                 key: ValueKey('models-${widget.serverId}'),

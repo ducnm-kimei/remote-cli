@@ -38,7 +38,7 @@ import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 from urllib.error import HTTPError, URLError
 
 try:
@@ -5314,6 +5314,96 @@ def find_cli(name, locations):
     return None
 
 
+_OPENCODE_VERSION = r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?"
+_OPENCODE_VERSION_OUTPUT = re.compile(r"(?<![0-9A-Za-z])" + _OPENCODE_VERSION + r"(?![0-9A-Za-z])")
+
+
+def opencode_version_key(value):
+    match = re.fullmatch(_OPENCODE_VERSION, value.strip()) if isinstance(value, str) else None
+    if match is None:
+        return None
+    prerelease = tuple(int(part) if part.isascii() and part.isdigit() else part
+                       for part in match[4].split(".")) if match[4] else ()
+    return (*map(int, match.groups()[:3]), prerelease)
+
+
+class _NoOpencodeRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class OpencodeVersionCache:
+    def __init__(self, home, clock=time.monotonic):
+        self.home = home
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.next_check = float("-inf")
+        self.report = {"installed": None, "running": None, "state": "unknown"}
+
+    def installed_version(self):
+        nvm = self.home / ".nvm/versions/node"
+        def node_version(path):
+            match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", path.parent.parent.name)
+            return tuple(map(int, match.groups())) if match else ()
+
+        try:
+            binary = find_cli("opencode", [self.home / ".opencode/bin/opencode",
+                              *sorted(nvm.glob("v*/bin/opencode"), key=node_version, reverse=True),
+                              Path("/opt/homebrew/bin/opencode"), Path("/usr/local/bin/opencode"),
+                              self.home / ".local/bin/opencode", self.home / ".bun/bin/opencode"])
+            if binary:
+                result = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                                        env=cli_environment(os.environ, binary), timeout=2)
+                match = _OPENCODE_VERSION_OUTPUT.search(result.stdout) if result.returncode == 0 else None
+                if match:
+                    version = match[0]
+                    return version[1:] if version.startswith("v") else version
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def running_version(self, base):
+        if not base or urlsplit(base).scheme not in ("http", "https"):
+            return None
+        opener = build_opener(ProxyHandler({}), _NoOpencodeRedirect())
+        for path in ("/global/health", "/api/info"):
+            try:
+                request = Request(base + path)
+                if path == "/api/info":
+                    password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+                    if not password:
+                        try:
+                            password = (self.home / ".local/state/remote-cli/opencode.password").read_text().rstrip("\n")
+                        except (OSError, UnicodeError):
+                            pass
+                    if password:
+                        token = base64.b64encode(("opencode:" + password).encode()).decode("ascii")
+                        request.add_header("Authorization", "Basic " + token)
+                with opener.open(request, timeout=1) as response:
+                    data = json.loads(response.read(65536))
+                if isinstance(data, dict) and (path == "/api/info" or data.get("healthy") is True):
+                    version = data.get("version")
+                    if opencode_version_key(version) is not None:
+                        return version
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def read(self, base):
+        if self.clock() >= self.next_check and self.lock.acquire(blocking=False):
+            try:
+                if self.clock() >= self.next_check:
+                    self.next_check = self.clock() + 300
+                    installed = self.installed_version()
+                    running = self.running_version(base)
+                    left, right = opencode_version_key(installed), opencode_version_key(running)
+                    state = "unknown" if left is None or right is None else "current" if left == right else "stale"
+                    self.report = {"installed": installed, "running": running, "state": state}
+            finally:
+                self.lock.release()
+        return dict(self.report)
+
+
 class EventBus:
     def __init__(self):
         self.lock = threading.Lock()
@@ -9552,6 +9642,7 @@ class Bridge:
         # profile inherits ambient XDG; bind the choice for this bridge lifetime.
         self.data_home = (Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local/share"))
                           if home is None else self.home / ".local/share")
+        self.opencode_versions = OpencodeVersionCache(self.home)
         self.attach_policy = load_attach_policy(self.home, self.log)
         self.account_registry = AccountRegistry(self.state, self.home)
         self.login_session = login_session_info(self.home)
@@ -13505,6 +13596,11 @@ class Bridge:
         agy_pending = agy_discovery is None or self.backend_probes.pending("profile", None)
         agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
         codex = self.codex_probes.read(check_auth, self.codex_binary, deadline) if include_codex else None
+        try:
+            opencode_base = self.opencode_base()
+        except ValueError:
+            opencode_base = None
+        opencode = self.opencode_versions.read(opencode_base)
         with self.lock:
             self.check_open()
             self.binary = profile.get("binary", self.binary)
@@ -13548,6 +13644,7 @@ class Bridge:
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       "scriptSha256": SCRIPT_SHA256,
                       "managedBridge": MANAGED_BRIDGE,
+                      "opencode": opencode,
                       "opencodePermissionAutomation": hasattr(self, "opencode_permissions"),
                       "displaySessionTree": True,
                       "forceCloseTree": True,

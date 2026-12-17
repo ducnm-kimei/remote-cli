@@ -8,6 +8,7 @@ import '../../core/bridge/bootstrap.dart';
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
+import '../../core/opencode/semver.dart';
 import '../../core/ssh/ssh_connector.dart';
 import '../../core/storage/secure_store.dart';
 import 'claude_accounts.dart';
@@ -183,6 +184,38 @@ final bridgeTransportProvider =
       }
       return connection;
     }, retry: (count, error) => null);
+
+final bridgeOpencodeUpdateProvider = StreamProvider.autoDispose
+    .family<OpencodeUpdateStatus?, String>((ref, serverId) {
+      final connection = ref
+          .watch(bridgeTransportProvider(serverId))
+          .asData
+          ?.value;
+      if (connection == null) return Stream.value(null);
+      final initial = connection.info.opencode;
+      if (initial == null) return Stream.value(null);
+
+      final updates = StreamController<OpencodeUpdateStatus?>();
+      updates.add(initial.update);
+      var refreshing = false;
+      final timer = Timer.periodic(const Duration(minutes: 5), (_) async {
+        if (refreshing) return;
+        refreshing = true;
+        try {
+          final info = await connection.client.info();
+          if (ref.mounted) updates.add(info.opencode?.update);
+        } catch (_) {
+          // Keep the last report until the bridge responds again.
+        } finally {
+          refreshing = false;
+        }
+      });
+      ref.onDispose(() {
+        timer.cancel();
+        unawaited(updates.close());
+      });
+      return updates.stream;
+    });
 
 final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   ref,

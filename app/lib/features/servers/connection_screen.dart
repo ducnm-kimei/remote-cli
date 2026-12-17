@@ -13,6 +13,7 @@ import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/bridge/rcc_installer.dart';
 import '../lanes/bridge_connection_provider.dart';
+import '../lanes/opencode_update_banner.dart';
 import 'cli_login_steps.dart';
 import 'cli_selection.dart';
 import 'server_repository.dart';
@@ -161,6 +162,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     ],
                   ),
                 SlowNetworkNotice(connection: connection),
+                OpencodeUpdateBanner(serverId: widget.serverId),
                 if (rcc != null && connection.status == ConnectionStatus.ready)
                   _RccAliasRow(serverId: widget.serverId, rcc: rcc),
                 for (final step in _steps.entries.where(
@@ -279,7 +281,42 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                   ),
                   const SizedBox(height: 12),
                 ],
-                if (connection.error case final error?) ...[
+                if (connection.error?.code ==
+                    ConnectionErrorCode.opencodeProtocolMismatch) ...[
+                  Card(
+                    key: const ValueKey('protocol-mismatch-notice'),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            connection.error!.message,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(connection.error!.detail ?? ''),
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            key: const ValueKey('restart-opencode-mismatch'),
+                            onPressed: connection.isBusy
+                                ? null
+                                : () => ref
+                                      .read(connectionManagerProvider.notifier)
+                                      .restartOpencode(widget.serverId),
+                            icon: const Icon(Icons.restart_alt),
+                            label: const Text('Khởi động lại opencode'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                if (connection.error case final error?
+                    when error.code !=
+                        ConnectionErrorCode.opencodeProtocolMismatch) ...[
                   Text(
                     error.message,
                     style: TextStyle(

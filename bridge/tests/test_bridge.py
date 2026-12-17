@@ -1,6 +1,7 @@
 import base64
 import faulthandler
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import hashlib
 import json
@@ -211,6 +212,71 @@ class BridgeTest(unittest.TestCase):
             "archive": True, "complete": True, "forceArchive": True, "diskCleanup": True,
             "compact": True, "terminalQueue": True, "bgAttach": True, "sessionTree": True,
             "permissionAutomation": True})
+
+    def test_info_reports_opencode_versions_and_throttles_checks(self):
+        installed = self.work / "installed"
+        installed.write_text("v2.5.1+local\n")
+        calls = self.work / "calls"
+        binary = self.work / "opencode"
+        binary.write_text('#!/bin/sh\n[ "$1" = --version ] || exit 1\n'
+                          'printf "call\\n" >> "$RC_TEST_VERSION_CALLS"\ncat "$RC_TEST_VERSION_FILE"\n')
+        binary.chmod(0o700)
+        password = secrets.token_urlsafe(32)
+        auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+        password_file = self.work / ".local/state/remote-cli/opencode.password"
+        password_file.parent.mkdir(parents=True)
+        password_file.touch(mode=0o600)
+        password_file.write_text(password + "\n")
+        running = "2.5.1"
+
+        class Health(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/info" and self.headers.get("Authorization") == auth:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"version": running}).encode())
+                elif self.path == "/global/health" and running.startswith("1."):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"version": running, "healthy": True}).encode())
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Health)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        clock = 0
+        self.bridge.opencode_versions = rc.OpencodeVersionCache(self.work, clock=lambda: clock)
+        with mock.patch.dict(os.environ, {
+            "RC_OPENCODE_URL": "http://127.0.0.1:%d" % upstream.server_port,
+            "OPENCODE_SERVER_PASSWORD": "",
+            "RC_TEST_VERSION_FILE": str(installed), "RC_TEST_VERSION_CALLS": str(calls),
+            "PATH": str(self.work) + os.pathsep + os.environ["PATH"],
+        }):
+            def report():
+                status, body = self.request("GET", "/info?auth=false")
+                self.assertEqual(status, 200)
+                return body["opencode"]
+
+            try:
+                current = {"installed": "2.5.1+local", "running": "2.5.1", "state": "current"}
+                self.assertEqual(report(), current)
+                clock, running = 299, "1.19.6"
+                self.assertEqual(report(), current)
+                self.assertEqual(calls.read_text().splitlines(), ["call"])
+                clock = 300
+                self.assertEqual(report(), {**current, "running": "1.19.6", "state": "stale"})
+                self.assertEqual(calls.read_text().splitlines(), ["call", "call"])
+            finally:
+                upstream.shutdown()
+                upstream.server_close()
+                thread.join(timeout=3)
+            clock = 600
+            self.assertEqual(report(), {**current, "running": None, "state": "unknown"})
         self.assertEqual(self.request("GET", "/missing")[0], 404)
         self.assertEqual(self.request("POST", "/sessions", {"backend": "other"})[0], 400)
         self.assertEqual(self.request("POST", "/sessions", {"backend": "claude", "directory": "relative"})[0], 400)
