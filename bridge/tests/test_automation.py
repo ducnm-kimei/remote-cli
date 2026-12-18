@@ -191,6 +191,9 @@ class AutomationTest(unittest.TestCase):
         self.assertFalse(self.request("GET", "/sessions/" + sibling + "/automation")[1]["autoAccess"])
 
     def test_relation_recorded_after_a_pending_request_rechecks_it(self):
+        # Leave enough time for the polling assertion below to observe the
+        # pending request before the relation is added and swept.
+        self.bridge.permission_seconds = 2
         parent = "claude:late-parent"
         child = "claude:late-child"
         self.runtime(child)
