@@ -8780,8 +8780,7 @@ class LiveSessionWatcher:
         codex_root = Path(codex_home) if codex_home else home / ".codex"
         specs.append({"kind": "codex", "root": codex_root / "sessions", "depth": 3,
                       "match": self._codex_match, "backend": "codex", "account": None})
-        data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
-        specs.append({"kind": "opencode", "root": data / "opencode" / "storage" / "session", "depth": 2,
+        specs.append({"kind": "opencode", "root": self.bridge._opencode_storage() / "session", "depth": 2,
                       "match": self._opencode_match, "backend": "opencode", "account": None})
         agy = os.environ.get("RC_AGY_HOME")
         roots = [Path(agy)] if agy else [home / name for name in
@@ -9549,6 +9548,10 @@ class Bridge:
                 "SELECT id,force_closed_at FROM session_flags WHERE archived=1 AND force_closed_at IS NOT NULL")}
         self.legacy_projects = projects is not None
         self.home = Path(home or Path.home())
+        # An explicit HOME is an isolated profile. Only the default daemon
+        # profile inherits ambient XDG; bind the choice for this bridge lifetime.
+        self.data_home = (Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local/share"))
+                          if home is None else self.home / ".local/share")
         self.attach_policy = load_attach_policy(self.home, self.log)
         self.account_registry = AccountRegistry(self.state, self.home)
         self.login_session = login_session_info(self.home)
@@ -12686,8 +12689,7 @@ class Bridge:
 
     def _opencode_session_exists(self, sid):
         try:
-            data = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
-            root = data / "opencode" / "storage" / "session"
+            root = self._opencode_storage() / "session"
             if not root.is_dir():
                 return False
             for project in root.iterdir():
@@ -14753,7 +14755,7 @@ class Bridge:
         return session, path
 
     def _opencode_storage(self):
-        base = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
+        base = getattr(self, "data_home", self.home / ".local/share")
         return base / "opencode" / "storage"
 
     def _opencode_session_path(self, sid):
@@ -15898,15 +15900,30 @@ class Bridge:
                     return json.loads(stored[0]), True
             if not allow_missing:
                 raise
-            # Missing transcripts are valid only for an already observed session
-            # or a member of a recorded tree. An arbitrary ID is still a 404.
+            # Missing metadata/transcripts are valid for an archived/observed
+            # session, a member of a recorded tree, or an explicitly scoped ID
+            # whose backend shape identifies it. A bare unknown ID stays a 404.
+            scoped = self.session_id(sid)
             key = self.relation_key(backend, sid)
+            with self.lock:
+                stored = self.db.execute(
+                    "SELECT 1 FROM session_flags WHERE id=? LIMIT 1", (scoped,)).fetchone()
             with self.session_links.lock, self.session_links.connect() as db:
-                known = db.execute(
-                    "SELECT 1 FROM nodes WHERE id=? AND seen=1 UNION ALL "
+                tracked = stored or db.execute(
+                    "SELECT 1 FROM nodes WHERE id=? UNION ALL "
                     "SELECT 1 FROM edges WHERE opened=? OR opener=? LIMIT 1",
                     (key, key, key)).fetchone()
-            if not known:
+            shaped = False
+            if backend == "codex":
+                shaped = bool(re.fullmatch(r"cdx:" + UUID_PATTERN, sid))
+            elif backend == "antigravity":
+                shaped = bool(re.fullmatch(r"agy:" + UUID_PATTERN, sid))
+            elif backend == "opencode":
+                shaped = bool(re.fullmatch(r"ses_[\w-]+", sid))
+            elif ":" in sid:
+                account = sid.split(":", 1)[0]
+                shaped = account in self.accounts
+            if not (tracked or shaped):
                 raise
             return {"id": sid, "backend": backend, "title": "", "directory": "",
                     "createdAt": now(), "updatedAt": now()}, True
