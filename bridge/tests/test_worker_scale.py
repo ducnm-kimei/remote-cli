@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import threading
 import time
 import unittest
 import uuid
@@ -49,14 +50,19 @@ class WorkerScaleTest(unittest.TestCase):
     def test_one_pass_is_bounded_and_uses_batched_connections(self):
         original = self.bridge.session_links.connect
         connections = [0]
+        foreground = threading.get_ident()
 
         @contextmanager
         def tracked():
-            connections[0] += 1
+            # Native permission discovery and the card publisher also read this
+            # ledger. Measure the real pass on this thread, not unrelated work.
+            if threading.get_ident() == foreground:
+                connections[0] += 1
             with original() as db:
                 yield db
 
         self.bridge.session_links.connect = tracked
+        self.addCleanup(setattr, self.bridge.session_links, "connect", original)
         started = time.monotonic()
         self.bridge.publish_workers(budget=5)
         elapsed = time.monotonic() - started

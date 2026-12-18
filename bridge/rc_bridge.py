@@ -12851,8 +12851,27 @@ class Bridge:
         """Runtime ownership excludes the root, not the sessions it launches."""
         roots = set(registry) & set(excluded)
         descendants = excluded_processes(processes, roots) - roots
+        owned_descendants = set()
+        for pid in descendants:
+            row = processes.get(pid, {})
+            native = row.get("nativeId")
+            if not native:
+                continue
+            ancestor, seen = row.get("ppid"), {pid}
+            while ancestor and ancestor not in seen:
+                seen.add(ancestor)
+                parent = processes.get(ancestor, {})
+                if ancestor in roots:
+                    owner = parent.get("nativeId") or str(registry[ancestor]).split(":")[-1]
+                    backend = parent.get("backend") or self.automation_backend(registry[ancestor])
+                    if row.get("backend") == backend and native.split(":")[-1] == owner.split(":")[-1]:
+                        # An inherited same-session CLI below the owned pipe is
+                        # still ours; a distinct child session remains visible.
+                        owned_descendants.add(pid)
+                    break
+                ancestor = parent.get("ppid")
         helpers = {process.pid for process in getattr(self, "helper_processes", ())}
-        return (set(excluded) - descendants) | excluded_processes(processes, helpers)
+        return (set(excluded) - descendants) | owned_descendants | excluded_processes(processes, helpers)
 
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None,
                          environments=None, background=()):
@@ -15878,6 +15897,16 @@ class Bridge:
                 if stored:
                     return json.loads(stored[0]), True
             if not allow_missing:
+                raise
+            # Missing transcripts are valid only for an already observed session
+            # or a member of a recorded tree. An arbitrary ID is still a 404.
+            key = self.relation_key(backend, sid)
+            with self.session_links.lock, self.session_links.connect() as db:
+                known = db.execute(
+                    "SELECT 1 FROM nodes WHERE id=? AND seen=1 UNION ALL "
+                    "SELECT 1 FROM edges WHERE opened=? OR opener=? LIMIT 1",
+                    (key, key, key)).fetchone()
+            if not known:
                 raise
             return {"id": sid, "backend": backend, "title": "", "directory": "",
                     "createdAt": now(), "updatedAt": now()}, True
