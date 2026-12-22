@@ -1731,27 +1731,40 @@ class LanesController extends Notifier<LaneState> {
         return order != 0 ? order : b.id.compareTo(a.id);
       });
     var displayParents = state.displayParents;
+    var sessionTreeStale = state.sessionTreeStale;
     if (client is MultiAgentClient && client.bridge.displaySessionTree) {
+      final rows = <String, Map<String, dynamic>>{};
+      final versions = <String>[];
+      for (final session in recent.take(1024)) {
+        final key = relationId(session.backend.name, session.id);
+        final explicit =
+            session.parentSessionId != null ||
+            session.parentId != null ||
+            session is AccountSession && session.source.parentSessionId != null;
+        rows[key] = {
+          ...relationRef(key),
+          'directory': session.directory,
+          'title': session.title,
+          'explicitParent': explicit,
+        };
+        versions.add(
+          '$key|${session.updatedAt?.millisecondsSinceEpoch}|$explicit',
+        );
+      }
+      versions.sort();
       try {
-        final rows = await client.bridge.sessionDisplayParents([
-          for (final session in recent.take(1024))
-            {
-              ...relationRef(relationId(session.backend.name, session.id)),
-              'directory': session.directory,
-              'title': session.title,
-              'explicitParent':
-                  session.parentSessionId != null ||
-                  session.parentId != null ||
-                  session is AccountSession &&
-                      session.source.parentSessionId != null,
-            },
-        ]);
+        final edges = await client.bridge.syncSessionTree(
+          rows,
+          versions.join('\n'),
+        );
         displayParents = {
-          for (final row in rows)
+          for (final row in edges)
             _displayReference(row['child']): _displayReference(row['parent']),
         };
+        sessionTreeStale = false;
       } catch (_) {
-        // Keep last known display edges on transport failure.
+        // The client has logged it; keep the last edges and say they are old.
+        sessionTreeStale = true;
       }
     }
     final byRelation = {
@@ -1896,6 +1909,7 @@ class LanesController extends Notifier<LaneState> {
     );
     snapshot = snapshot.copyWith(
       displayParents: displayParents,
+      sessionTreeStale: sessionTreeStale,
       lanes: {
         for (final lane in snapshot.lanes.values)
           lane.id: lane.copyWith(

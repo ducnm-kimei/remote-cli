@@ -11295,6 +11295,89 @@ def _read_disk_usage():
     return disks
 
 
+class LockMeter:
+    """Bridge.lock plus the time one background tick spent waiting for and holding it.
+
+    One meter belongs to one tick on one thread. Re-entrant holds inside an outer
+    hold are not counted twice, so `held_ms` is the time light HTTP routes were
+    excluded from the lock. It never guards anything itself.
+    """
+    __slots__ = ("lock", "depth", "wait_ms", "held_ms", "max_held_ms")
+
+    def __init__(self, lock):
+        self.lock, self.depth = lock, 0
+        self.wait_ms = self.held_ms = self.max_held_ms = 0.0
+
+    @contextmanager
+    def hold(self):
+        started = time.monotonic()
+        with self.lock:
+            now = time.monotonic()
+            self.wait_ms += (now - started) * 1000
+            if self.depth:
+                yield
+                return
+            self.depth += 1
+            try:
+                yield
+            finally:
+                self.depth -= 1
+                held = (time.monotonic() - now) * 1000
+                self.held_ms += held
+                self.max_held_ms = max(self.max_held_ms, held)
+
+
+class PendingPermissions(dict):
+    """Pending permission cards. Light readers take no lock at all.
+
+    Writers normally hold Bridge.lock, but the CLI reader thread's turn end
+    (``reject_permissions``) cannot: a lock holder may be waiting for that process.
+    So every mutation from any thread also takes this tiny writer lock and then
+    republishes ``snapshot``, an immutable tuple of the current entries. Readers
+    only read that tuple, never the dict. Lock order is Bridge.lock -> writer lock;
+    the writer lock never wraps anything but one dict mutation.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._writers = threading.Lock()
+        self.snapshot = ()
+
+    def _write(self, action):
+        with self._writers:
+            result = action()
+            self.snapshot = tuple(self.values())
+        return result
+
+    def __setitem__(self, key, value):
+        self._write(lambda: dict.__setitem__(self, key, value))
+
+    def __delitem__(self, key):
+        self._write(lambda: dict.__delitem__(self, key))
+
+    def pop(self, *args):
+        return self._write(lambda: dict.pop(self, *args))
+
+    def popitem(self):
+        return self._write(lambda: dict.popitem(self))
+
+    def update(self, *args, **kwargs):
+        self._write(lambda: dict.update(self, *args, **kwargs))
+
+    def setdefault(self, *args):
+        return self._write(lambda: dict.setdefault(self, *args))
+
+    def clear(self):
+        self._write(lambda: dict.clear(self))
+
+
+# Light reads wait at most this long for Bridge.lock when they already have a
+# published answer; a longer hold means a background tick is running.
+LIGHT_LOCK_WAIT = 0.2
+_TERMINAL_SYNC_LOCK = threading.Lock()
+_TREE_SYNC_LOCK = threading.Lock()  # Guard display-tree row caches; never taken with Bridge.lock.
+
+
 class Bridge:
     # Defaults keep instances built via object.__new__ (test fixtures) safe before
     # a scan replaces them. Immutable/never-mutated-in-place so they cannot leak.
@@ -11306,6 +11389,10 @@ class Bridge:
     _native_map_generation = 0
     _native_map_cache = None
     _cpu_sample = None
+    # Readers that never take Bridge.lock tolerate fixtures that skip __init__.
+    # The coalescing flag of the background terminal-question probe; the module
+    # lock below only guards this one boolean (never taken with Bridge.lock held).
+    terminal_sync_running = False
 
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -11565,8 +11652,11 @@ class Bridge:
         self.disk_cache = {}
         self.project_roots_cache = {}
         self.terminal_ids, self.terminal_at = set(), 0
-        self.pending = {}
+        self.pending = PendingPermissions()
         self.always = set()
+        # (session, request) -> {"done": Event, "result": dict|None} for an OpenCode
+        # auto-approval whose POST is in flight. Guarded by Bridge.lock.
+        self.opencode_inflight = {}
         self.idle_seconds, self.permission_seconds = idle_seconds, permission_seconds
         self.heartbeat_seconds = heartbeat_seconds
         self.clear_recovery_flags()
@@ -12607,6 +12697,7 @@ class Bridge:
             self.scan_thread_id = threading.get_ident()
             self._snapshot_scan_ok = False
         started, new_relations = time.monotonic(), 0
+        meter = LockMeter(self.lock)
         steps, step_at = {}, started
 
         def mark(name):
@@ -12619,7 +12710,7 @@ class Bridge:
             relation_only = getattr(self.relation_context, "reading", False)
             processes = self.processes if relation_only else process_snapshot()
             mark("procs_ms")
-            with self.lock:
+            with meter.hold():
                 self.check_open()
                 roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
                          if runtime.process is not None and runtime.process.poll() is None}
@@ -12685,7 +12776,7 @@ class Bridge:
                                                  registry_dirs=registry_dirs)
             except Exception as error:
                 log_internal_error(self.log, "sessions.process_worker_error", error)
-            with self.lock:
+            with meter.hold():
                 self.check_open()
                 if not relation_only and observed_at >= self.signals_at:
                     self.processes, self.process_live = processes, live
@@ -12710,14 +12801,15 @@ class Bridge:
             mark("attach_ms")
             # Reuse the same metadata/process snapshot; never open transcripts here.
             if refresh and self.auto_archive_minutes:
-                with self.lock:
+                with meter.hold():
                     self.archive_input = indexes
                 self.scan_wake.set()
             mark("archive_ms")
         finally:
             duration_ms = (time.monotonic() - started) * 1000
-            if duration_ms >= 1000 or new_relations:
-                self.log.info("sessions.refresh_snapshot duration_ms=%.1f new_relations=%d %s", duration_ms, new_relations,
+            if duration_ms >= 1000 or new_relations or meter.held_ms > 200:
+                self.log.info("sessions.refresh_snapshot duration_ms=%.1f lock_held_ms=%.1f lock_max_ms=%.1f "
+                              "new_relations=%d %s", duration_ms, meter.held_ms, meter.max_held_ms, new_relations,
                               " ".join("%s=%.0f" % (name, steps.get(name, 0)) for name in (
                                   "procs_ms", "index_ms", "children_ms", "signals_ms", "attach_ms", "archive_ms")))
             with self.scan_condition:
@@ -13960,20 +14052,60 @@ class Bridge:
                     "degraded": self.session_links.degraded or self.session_links.native_degraded or
                                 bool(self.session_links.native_unknown_projects)}
 
+    def _tree_sync_remember(self, etag, rows):
+        """Keep at most eight row sets (<= 1024 rows each) for this bridge process."""
+        with _TREE_SYNC_LOCK:
+            caches = self.__dict__.setdefault("tree_syncs", {})
+            order = self.__dict__.setdefault("tree_sync_order", [])
+            if etag not in caches:
+                order.append(etag)
+                if len(order) > 8:
+                    caches.pop(order.pop(0), None)
+            caches[etag] = rows
+
     def display_session_parents(self, body):
-        """Resolve app-visible rows without adding guessed edges to the ledger."""
-        sessions = body.get("sessions")
-        if not isinstance(sessions, list) or len(sessions) > 1024:
+        """Resolve app-visible rows without adding guessed edges to the ledger.
+
+        ``{"sessions": [rows]}`` is the full (legacy) request. With ``etag`` the
+        bridge reuses the row set it was sent last time, so the app sends only
+        changed rows (``sessions``), removed keys (``remove``) or nothing. Edges are
+        always resolved again (the relation ledger moves on its own); ``version``
+        is the digest of the edges the app holds and gets ``unchanged`` when they
+        still match. ``final: false`` stores a partial upload and returns its etag, so a large first sync goes in small
+        requests instead of one body that can time out or arrive truncated.
+        """
+        sessions = body.get("sessions", [] if "etag" in body else None)  # omitted: nothing changed
+        remove, requested = body.get("remove", []), body.get("etag")
+        if (not isinstance(sessions, list) or len(sessions) > 1024 or not isinstance(remove, list) or
+                len(remove) > 1024 or requested is not None and not isinstance(requested, str)):
             raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.")
-        rows = {}
+        with _TREE_SYNC_LOCK:
+            base = self.__dict__.get("tree_syncs", {}).get(requested)
+        if requested is not None and base is None:
+            return {"reset": True}  # Bridge restarted or the cache moved on: resend.
+        rows = {key: dict(row) for key, row in (base or {}).items()}
         try:
+            for key in remove:
+                rows.pop(session_ref(key), None)
+            fresh = {}
             for row in sessions:
                 key = session_ref(row)
-                if not isinstance(row.get("directory"), str) or len(row["directory"]) > 4096:
-                    raise ValueError("Invalid directory")
-                rows.setdefault(key, row)
+                directory, title = row.get("directory"), row.get("title")
+                if (not isinstance(directory, str) or len(directory) > 4096 or
+                        title is not None and (not isinstance(title, str) or len(title) > 8192)):
+                    raise ValueError("Invalid row")
+                fresh.setdefault(key, {"directory": directory, "title": title,
+                                       "explicitParent": row.get("explicitParent") is True})
+            rows.update(fresh)
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.") from None
+        if len(rows) > 1024:
+            raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.")
+        # The etag is the content of the row set, so identical rows always share it.
+        etag = hashlib.sha256(encode(sorted(rows.items())).encode()).hexdigest()[:32]
+        self._tree_sync_remember(etag, rows)
+        if body.get("final", True) is False:
+            return {"etag": etag, "partial": len(rows)}
 
         # The native app snapshot includes OpenCode leaders outside of the
         # bridge's process-only rows. Apply the same server sprint configuration
@@ -14008,8 +14140,13 @@ class Bridge:
                               identity.match(rows[candidate]["title"])]
             if len(candidates) == 1:
                 parents[key] = candidates[0]
-        return {"parents": [{"child": ref_json(key), "parent": ref_json(parent)}
-                            for key, parent in parents.items() if parent]}
+        edges = [{"child": ref_json(key), "parent": ref_json(parent)}
+                 for key, parent in parents.items() if parent]
+        edges.sort(key=lambda edge: (edge["child"]["backend"], edge["child"]["id"]))
+        version = hashlib.sha256(encode(edges).encode()).hexdigest()[:32]
+        if body.get("version") == version:
+            return {"parents": [], "etag": etag, "version": version, "unchanged": True}
+        return {"parents": edges, "etag": etag, "version": version}
 
     def discover_native_children(self, indexes):
         with self.session_links.native_scan_lock:
@@ -15943,11 +16080,27 @@ class Bridge:
             "collectedAt": int(self.clock() * 1000),
         }
 
+    def _light_lock(self, cached):
+        """Bridge.lock for a light route, waiting at most LIGHT_LOCK_WAIT.
+
+        Returns True once held (the caller releases it in ``finally``), or False
+        when a background tick still holds the lock and ``cached``, a previously
+        published answer, should be served instead. Without one the route still
+        blocks: a cold start has nothing stale to return.
+        """
+        return self.lock.acquire(timeout=LIGHT_LOCK_WAIT if cached is not None else -1)
+
     def info(self, check_auth=True, include_codex=False):
         deadline = time.monotonic() + 1 if check_auth else 0
-        with self.lock:
+        locked = self._light_lock(self.info_cache)
+        try:
+            if not locked:
+                return dict(self.info_cache, stale=True)
             self.check_open()
             refresh = self.info_cache is None
+        finally:
+            if locked:
+                self.lock.release()
         profile_signature = self.credentials.signature("claude")
         self.account_probes.start("profile", profile_signature, self.claude_profile)
         self.account_probes.start("compaction", profile_signature, self.claude_compaction_profile)
@@ -15976,7 +16129,10 @@ class Bridge:
         except ValueError:
             opencode_base = None
         opencode = self.opencode_versions.read(opencode_base)
-        with self.lock:
+        locked = self._light_lock(self.info_cache)
+        try:
+            if not locked:
+                return dict(self.info_cache, stale=True)
             self.check_open()
             self.binary = profile.get("binary", self.binary)
             diagnostics = {"claudeProcStartMismatches": sum(
@@ -16023,6 +16179,7 @@ class Bridge:
                       "opencodePermissionAutomation": hasattr(self, "opencode_permissions"),
                       "automationRules": True,
                       "displaySessionTree": True,
+                      "sessionTreeSync": True,
                       "forceCloseTree": True,
                       "guardedUpgrade": True,
                       **self.login_session,
@@ -16055,6 +16212,9 @@ class Bridge:
                 self.info_at = time.monotonic()
             self.info_cache = result
             return self.info_cache
+        finally:
+            if locked:
+                self.lock.release()
 
     def prepare_upgrade(self):
         with self.lock:
@@ -18853,13 +19013,18 @@ class Bridge:
                 if ready:
                     ready.set()
 
-    def poll_completed_sessions(self):
+    def poll_completed_sessions(self, meter=None):
         """Observe known sessions without rescanning projects or launching model turns.
 
         One process/registry snapshot serves the entire bounded batch. The native
-        metadata cache reads a transcript only when its size/mtime changed.
+        metadata cache reads a transcript only when its size/mtime changed. The
+        ``ps``/signal work runs off Bridge.lock; only the apply steps take it, each
+        measured by ``meter`` so a slow hold is attributed in ``bridge.reap``.
         """
-        with self.lock:
+        hold = (lambda: meter.hold()) if meter is not None else (lambda: self.lock)
+        held_before = meter.held_ms if meter is not None else 0.0
+        poll_started = time.monotonic()
+        with hold():
             self.check_open()
             if not self.completion_watch and not self.opencode_watch:
                 return
@@ -18882,7 +19047,7 @@ class Bridge:
         if any(sid.startswith("agy:") for sid in ids):
             self.agy.conversation_statuses()
         live = self._process_signals(processes, excluded, indexes, registry, links)
-        with self.lock:
+        with hold():
             if self.closed.is_set() or observed_at < self.signals_at:
                 return
             self.processes, self.process_live, self.signal_snapshots = processes, live, snapshots
@@ -18894,7 +19059,7 @@ class Bridge:
         self._publish_background()
         for sid in ids:
             try:
-                with self.lock:
+                with hold():
                     value = self.session(sid, check_recovery=False)
                     signature = tuple(value.get(key) for key in
                                       ("updatedAt", "state", "status", "archived", "liveOnTerminal", "waitingFor"))
@@ -18906,10 +19071,16 @@ class Bridge:
                 # Completion polling only publishes state and response updates.
             except ApiError as error:
                 if error.status == 404:
-                    with self.lock:
+                    with hold():
                         self.completion_watch.pop(sid, None)
             except (OSError, ValueError):
                 pass
+        if meter is not None and meter.held_ms - held_before >= 200:
+            # Which tick held Bridge.lock, for how long, and for how many sessions;
+            # ids and titles never enter logs.
+            self.log.info("sessions.completion_poll duration_ms=%.1f lock_held_ms=%.1f lock_max_ms=%.1f sessions=%d",
+                          (time.monotonic() - poll_started) * 1000, meter.held_ms - held_before,
+                          meter.max_held_ms, len(ids))
 
     def disk_page(self, hours=24, limit=100, before=None, account=None):
         if not isinstance(hours, (int, float)) or not 0 <= hours <= 876000:
@@ -20641,7 +20812,14 @@ class Bridge:
         return base if urlsplit(base).hostname in ("127.0.0.1", "localhost", "::1") else None
 
     def process_opencode_permission(self, row, directory="", version=1):
-        """SSE, reconnect sweep and app arrivals share the same once reservation."""
+        """SSE, reconnect sweep and app arrivals share the same once reservation.
+
+        The durable ``opencode_automation_sent`` row is that reservation. Only the
+        short SQLite transactions and the reservation take Bridge.lock; the bounded
+        POST to OpenCode runs without it, so a slow CLI cannot stall every light
+        HTTP read. A caller that finds the reservation taken waits off the lock for
+        the owner's real result rather than exposing a card or claiming success.
+        """
         manual = lambda reason: {"decision": "ask", "handled": False, "reason": reason}
         if not isinstance(row, dict) or not isinstance(directory, str):
             return manual("yêu cầu quyền không hợp lệ")
@@ -20661,13 +20839,12 @@ class Bridge:
             patterns = row.get("resources", row.get("patterns", []))
             if isinstance(patterns, list) and len(patterns) == 1 and isinstance(patterns[0], str):
                 values["command"] = patterns[0]
-        # Keep the lock through the bounded POST. A racing app evaluation waits
-        # for the real result rather than exposing a card or claiming success.
+        key = (sid, rid)
         with self.lock:
             if self.closed.is_set():
                 return manual("bridge đang đóng; hãy duyệt tay")
             if self.db.execute("SELECT 1 FROM opencode_automation_completed WHERE session=? AND request=?",
-                               (sid, rid)).fetchone():
+                               key).fetchone():
                 return {"decision": "once", "handled": True, "reason": None}
             reason = self.automation_reason(sid, "opencode", tool, values, directory=directory or None)
             if reason:
@@ -20675,10 +20852,21 @@ class Bridge:
             base = self.opencode_base()
             if not base:
                 return manual("không kết nối được OpenCode; hãy duyệt tay")
-            cursor = self.db.execute("INSERT OR IGNORE INTO opencode_automation_sent VALUES (?,?)", (sid, rid))
-            self.db.commit()
-            if cursor.rowcount != 1:
-                return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+            # Created here so fixtures built without __init__ stay usable.
+            inflight = self.__dict__.setdefault("opencode_inflight", {})
+            owner = inflight.get(key)
+            claim = None
+            if owner is None:
+                cursor = self.db.execute("INSERT OR IGNORE INTO opencode_automation_sent VALUES (?,?)", key)
+                self.db.commit()
+                if cursor.rowcount != 1:
+                    return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+                owner = claim = {"done": threading.Event(), "result": None}
+                inflight[key] = owner
+        if claim is None:
+            owner["done"].wait(3)
+            return owner["result"] or manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+        try:
             path = ("/session/" + sid + "/permission/" + rid + "/reply" if version == 2 else
                     "/permission/" + rid + "/reply")
             query = "?" + urlencode({"directory": directory}) if directory else ""
@@ -20688,12 +20876,22 @@ class Bridge:
                                      headers={"Content-Type": "application/json"}), timeout=2) as response:
                     response.read()
             except (OSError, ValueError, URLError):
-                return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
-            self.db.execute("INSERT OR IGNORE INTO opencode_automation_completed VALUES (?,?)", (sid, rid))
-            self.db.commit()
-            self.record_automatic_permission({"id": rid, "sessionId": sid, "backend": "opencode",
-                                              "tool": tool, "input": values})
-            return {"decision": "once", "handled": True, "reason": None}
+                owner["result"] = manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+            else:
+                with self.lock:
+                    if self.closed.is_set():
+                        owner["result"] = manual("bridge đang đóng; hãy duyệt tay")
+                    else:
+                        self.db.execute("INSERT OR IGNORE INTO opencode_automation_completed VALUES (?,?)", key)
+                        self.db.commit()
+                        self.record_automatic_permission({"id": rid, "sessionId": sid, "backend": "opencode",
+                                                          "tool": tool, "input": values})
+                        owner["result"] = {"decision": "once", "handled": True, "reason": None}
+            return owner["result"]
+        finally:
+            with self.lock:
+                self.__dict__.get("opencode_inflight", {}).pop(key, None)
+            owner["done"].set()
 
     def remember_opencode_session(self, row):
         if not isinstance(row, dict):
@@ -20892,13 +21090,48 @@ class Bridge:
             elif t_backend == "claude":
                 self.sync_terminal_question("claude", native)
 
-    def permissions(self):
+    def request_terminal_question_sync(self):
+        """Probe rcc terminals for question cards off the HTTP path, coalesced.
+
+        The probe opens a socket per attached terminal and then takes Bridge.lock
+        like every writer. A light GET /permissions must not pay for either, so at
+        most one sync runs in the background; cards still arrive through the
+        permission.requested / permission.resolved events it emits.
+        """
+        if self.closed.is_set():
+            return
+        with _TERMINAL_SYNC_LOCK:
+            if self.terminal_sync_running:
+                return
+            self.terminal_sync_running = True
+        threading.Thread(target=self._terminal_question_sync, daemon=True,
+                         name="terminal-question-sync").start()
+
+    def _terminal_question_sync(self):
         try:
             self.sync_active_terminal_questions()
-        except Exception:
-            pass
-        with self.lock:
-            return [self.explain_permission(value["request"]) for value in self.pending.values()]
+        except Exception as error:
+            log_internal_error(self.log, "terminal.question_sync_error", error)
+        finally:
+            with _TERMINAL_SYNC_LOCK:
+                self.terminal_sync_running = False
+
+    def permissions(self):
+        """Answer without Bridge.lock: a light read never queues behind a tick.
+
+        Readers take the immutable snapshot of ``pending`` instead of the lock.
+        ``explain_permission`` itself needs Bridge.lock (automation flags and rules
+        live in SQLite), so a card's reason is refreshed when the card is created,
+        by ``sweep_automation`` after every rule/flag change and by every reap tick,
+        never on this path.
+        """
+        self.request_terminal_question_sync()
+        return [value["request"] for value in self._pending_entries()]
+
+    def _pending_entries(self):
+        """Current cards without Bridge.lock (fixtures may keep a plain dict)."""
+        snapshot = getattr(self.pending, "snapshot", None)
+        return list(self.pending.values()) if snapshot is None else snapshot
 
     @staticmethod
     def _parse_markdown_meta(path, fallback_name):
@@ -21048,6 +21281,12 @@ class Bridge:
         return [items[k] for k in order]
 
     def reply(self, request_id, body):
+        """Resolve one card exactly once.
+
+        Bridge.lock serializes this with every other ``_resolve`` caller (reap
+        expiry, reject_permissions, automation sweep), so two replies for one id
+        cannot both find the entry: the second sees it popped and gets a 404.
+        """
         decision = body.get("decision")
         if decision not in ("once", "always", "reject") or ("message" in body and not isinstance(body["message"], str)):
             raise ApiError(400, "invalid_decision", "Quyết định quyền không hợp lệ.")
@@ -21124,7 +21363,9 @@ class Bridge:
         pending["ready"].set()
 
     def reject_permissions(self, sid, message, cancelled=False):
-        for pending in list(self.pending.values()):
+        # The CLI reader thread calls this at turn end without Bridge.lock (a holder
+        # may be waiting for that process), so `pending` serializes writers itself.
+        for pending in self._pending_entries():
             if pending["request"]["sessionId"] == sid:
                 self._resolve(pending, "reject", message, cancelled=cancelled)
 
@@ -21314,11 +21555,15 @@ class Bridge:
         while not self.closed.wait(min(2, max(0.05, self.idle_seconds / 2))):
             started = step_at = time.monotonic()
             steps = {}
+            # Bridge.lock time per step: shows which tick function keeps light reads out.
+            meter, lock_steps, held_at = LockMeter(self.lock), {}, [0.0]
 
             def mark(name):
                 nonlocal step_at
                 moment = time.monotonic()
                 steps[name] = (moment - step_at) * 1000
+                lock_steps[name] = meter.held_ms - held_at[0]
+                held_at[0] = meter.held_ms
                 step_at = moment
 
             try:
@@ -21333,7 +21578,7 @@ class Bridge:
             try:
                 if current - self.last_completion_poll >= poll_interval:
                     self.last_completion_poll = current
-                    self.poll_completed_sessions()
+                    self.poll_completed_sessions(meter)
             except (ApiError, OSError, ValueError):
                 pass
             mark("completion_ms")
@@ -21343,7 +21588,7 @@ class Bridge:
                 pass
             mark("automation_ms")
             expired, idle_candidates = [], []
-            with self.lock:
+            with meter.hold():
                 for pending in list(self.pending.values()):
                     if "codexId" in pending and time.monotonic() >= pending["deadline"]:
                         try:
@@ -21379,7 +21624,7 @@ class Bridge:
                 session = {"backend": "antigravity" if sid.startswith("agy:") else "claude", "id": sid}
                 if self.relation_protected(session):
                     continue
-                with self.lock:
+                with meter.hold():
                     if self.runtimes.get(sid) is not runtime:
                         continue
                     idle = min(self.idle_seconds, self.auto_archive_minutes * 60) if self.auto_archive_minutes else self.idle_seconds
@@ -21394,7 +21639,7 @@ class Bridge:
             mark("relations_ms")
             for runtime in expired:
                 runtime.stop()
-                with self.lock:
+                with meter.hold():
                     if (self.runtimes.get(runtime.sid) is runtime and
                             (runtime.process is None or runtime.process.poll() is not None)):
                         self.runtimes.pop(runtime.sid)
@@ -21407,9 +21652,14 @@ class Bridge:
                     pass
             mark("codex_archive_ms")
             elapsed = (time.monotonic() - started) * 1000
-            if elapsed > 1000:
-                self.log.info("bridge.reap duration_ms=%.1f %s", elapsed,
-                              " ".join("%s=%.1f" % item for item in steps.items()))
+            if elapsed > 1000 or meter.held_ms > 200:
+                # lock_held_ms: time this tick kept light HTTP routes out of Bridge.lock;
+                # <step>_lock_ms names the step that held it.
+                self.log.info("bridge.reap duration_ms=%.1f %s lock_held_ms=%.1f lock_wait_ms=%.1f lock_max_ms=%.1f %s", elapsed,
+                              " ".join("%s=%.1f" % item for item in steps.items()),
+                              meter.held_ms, meter.wait_ms, meter.max_held_ms,
+                              " ".join("%s_lock_ms=%.1f" % (name[:-3], value) for name, value in lock_steps.items()
+                                       if value >= 1))
 
     def close(self):
         with self.lock:

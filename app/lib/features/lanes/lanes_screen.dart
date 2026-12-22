@@ -246,6 +246,11 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                 icon: Icons.sync,
                 message: 'Đang kết nối lại luồng cập nhật…',
               ),
+            if (state.sessionTreeStale)
+              const _StatusBanner(
+                icon: Icons.account_tree_outlined,
+                message: 'Cây phiên có thể đã cũ (chưa đồng bộ được).',
+              ),
             if (state.error case final error?)
               _StatusBanner(
                 icon: Icons.error_outline,

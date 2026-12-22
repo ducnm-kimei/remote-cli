@@ -61,6 +61,9 @@ class RcBridgeClient {
   DateTime? scannedAt;
   bool processSignals = false;
   bool displaySessionTree = false;
+
+  /// The bridge keeps the last session-tree row set per `etag` ([syncSessionTree]).
+  bool sessionTreeSync = false;
   bool forceCloseTree = false;
   int? autoArchiveMinutes;
   Future<void>? _scanning;
@@ -226,6 +229,7 @@ class RcBridgeClient {
     );
     processSignals = json['processSignals'] == true;
     displaySessionTree = json['displaySessionTree'] == true;
+    sessionTreeSync = json['sessionTreeSync'] == true;
     forceCloseTree = json['forceCloseTree'] == true;
     var info = BridgeInfo.fromJson(json);
     final codex = info.backends.where((row) => row.id == 'codex').firstOrNull;
@@ -479,6 +483,8 @@ class RcBridgeClient {
 
   /// A write (archive, pin, rename, create...) makes every shared page stale.
   void _invalidatePages() {
+    // A read started before a reply or rule change must not answer later callers.
+    _permissionFlight = null;
     _pageEpoch++;
     _pageCache.clear();
     _pageFlights.clear();
@@ -671,17 +677,137 @@ class RcBridgeClient {
     ),
   );
 
-  Future<List<Map<String, dynamic>>> sessionDisplayParents(
-    List<Map<String, dynamic>> sessions,
+  /// Timeout of `POST /session-links/tree`: the first sync of a large server is
+  /// uploaded in small parts over a slow uplink, far beyond the shared 10 s.
+  static const sessionTreeTimeout = Duration(seconds: 45);
+
+  // One upload part stays well under 32 KB (the bridge reads a fixed byte count).
+  static const _sessionTreePartBytes = 24 * 1024;
+  String? _treeEtag;
+  String? _treeVersion;
+  List<Map<String, dynamic>> _treeParents = const [];
+  // The bridge can learn new links while the app's list stays the same, so an
+  // unchanged list is still confirmed (a tiny etag-only request) after this.
+  static const _treeMaxAge = Duration(seconds: 60);
+  DateTime _treeSyncedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  Map<String, Map<String, dynamic>> _treeRows = const {};
+  String? _treeFingerprint;
+  bool _treeStale = false;
+
+  /// True after a failed sync: the edges shown are the last confirmed ones.
+  bool get sessionTreeStale => _treeStale;
+
+  /// Resolves display parents for [rows] (relation key -> bridge row).
+  ///
+  /// [fingerprint] names the app's current session list (keys and updatedAt). An
+  /// unchanged list synced less than a minute ago sends nothing. Otherwise only
+  /// rows the bridge does not hold under its etag travel, and a full set goes in
+  /// parts below 32 KB. A bridge without [sessionTreeSync] gets the previous
+  /// single request.
+  ///
+  /// On failure the error is logged, [sessionTreeStale] is set and it is
+  /// rethrown: keeping the previous edges must never hide that the tree may be
+  /// out of date.
+  Future<List<Map<String, dynamic>>> syncSessionTree(
+    Map<String, Map<String, dynamic>> rows,
+    String fingerprint,
   ) async {
+    if (!_treeStale &&
+        fingerprint == _treeFingerprint &&
+        DateTime.now().difference(_treeSyncedAt) < _treeMaxAge) {
+      return _treeParents;
+    }
+    try {
+      final response = sessionTreeSync
+          ? await _syncTree(rows)
+          : await _treeRequest({'sessions': rows.values.toList()});
+      if (response['unchanged'] != true) {
+        _treeParents = bridgeList(response['parents'], (row) => row);
+      }
+      _treeEtag = response['etag'] as String?;
+      _treeVersion = response['version'] as String?;
+      _treeRows = Map.unmodifiable(rows);
+      _treeFingerprint = fingerprint;
+      _treeSyncedAt = DateTime.now();
+      _treeStale = false;
+      return _treeParents;
+    } catch (error) {
+      _treeStale = true;
+      _log(
+        'step=session_tree result=error error=${error.runtimeType}'
+        '${error is RcBridgeException ? ' code=${error.code}' : ''}',
+      );
+      rethrow;
+    }
+  }
+
+  Future<Map<String, dynamic>> _syncTree(
+    Map<String, Map<String, dynamic>> rows,
+  ) async {
+    final etag = _treeEtag;
+    if (etag == null) return _uploadTree(rows.values.toList());
+    final response = await _treeRequest({
+      'etag': etag,
+      'version': ?_treeVersion,
+      'sessions': [
+        for (final entry in rows.entries)
+          if (!_sameTreeRow(entry.value, _treeRows[entry.key])) entry.value,
+      ],
+      'remove': [
+        for (final key in _treeRows.keys)
+          if (!rows.containsKey(key)) key,
+      ],
+    });
+    // The bridge restarted or forgot this row set: send the whole set again.
+    return response['reset'] == true
+        ? _uploadTree(rows.values.toList())
+        : response;
+  }
+
+  static bool _sameTreeRow(Map<String, dynamic> a, Map<String, dynamic>? b) =>
+      b != null &&
+      a['directory'] == b['directory'] &&
+      a['title'] == b['title'] &&
+      a['explicitParent'] == b['explicitParent'];
+
+  /// The bridge stores every part but the last and resolves the set at the end.
+  Future<Map<String, dynamic>> _uploadTree(
+    List<Map<String, dynamic>> rows,
+  ) async {
+    final parts = <List<Map<String, dynamic>>>[[]];
+    var bytes = 0;
+    for (final row in rows) {
+      final size = utf8.encode(jsonEncode(row)).length + 1;
+      if (bytes + size > _sessionTreePartBytes && parts.last.isNotEmpty) {
+        parts.add([]);
+        bytes = 0;
+      }
+      parts.last.add(row);
+      bytes += size;
+    }
+    var response = <String, dynamic>{};
+    for (final (index, part) in parts.indexed) {
+      response = await _treeRequest({
+        if (index > 0) 'etag': response['etag'] as String,
+        'sessions': part,
+        if (index < parts.length - 1) 'final': false,
+      });
+    }
+    return response;
+  }
+
+  Future<Map<String, dynamic>> _treeRequest(Map<String, dynamic> body) async {
+    // A timeout aborts the connection in _request instead of leaving the
+    // bridge waiting for the rest of a body the app has stopped sending.
     final response = bridgeObject(
-      await request(
-        'POST',
-        '/session-links/tree',
-        body: {'sessions': sessions},
-      ),
+      await request('POST', '/session-links/tree', body: body),
     );
-    return bridgeList(response['parents'], (row) => row);
+    if (response['reset'] == true) return response;
+    final valid = response['parents'] is List || response['partial'] is int;
+    if (!valid || sessionTreeSync && response['etag'] is! String) {
+      throw const FormatException('Cây phiên rc-bridge không hợp lệ.');
+    }
+    return response;
   }
 
   Future<bool> isDirectSessionChild({
@@ -897,7 +1023,20 @@ class RcBridgeClient {
     }
   }
 
-  Future<List<BridgePermission>> permissions() async => bridgePermissions(
+  Future<List<BridgePermission>>? _permissionFlight;
+
+  /// Pending cards from every CLI. Callers that overlap share one request, so the
+  /// per-backend readers of one refresh do not each poll `/permissions`.
+  Future<List<BridgePermission>> permissions() {
+    if (_permissionFlight case final flight?) return flight;
+    late final Future<List<BridgePermission>> flight;
+    flight = _readPermissions().whenComplete(() {
+      if (identical(_permissionFlight, flight)) _permissionFlight = null;
+    });
+    return _permissionFlight = flight;
+  }
+
+  Future<List<BridgePermission>> _readPermissions() async => bridgePermissions(
     await request('GET', '/permissions'),
     onInvalid: () =>
         developer.log('Skipped invalid permission record', name: 'rc-bridge'),
@@ -1094,7 +1233,9 @@ class RcBridgeClient {
     query: query,
     body: body,
     onResponse: onResponse,
-    requestTimeout: path.startsWith('/permissions/') && path.endsWith('/reply')
+    requestTimeout: path == '/session-links/tree'
+        ? RcBridgeClient.sessionTreeTimeout
+        : path.startsWith('/permissions/') && path.endsWith('/reply')
         ? const Duration(seconds: 90)
         : path.endsWith('/handoff-packet')
         ? const Duration(seconds: 135)

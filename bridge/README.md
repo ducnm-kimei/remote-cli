@@ -131,6 +131,17 @@ logs `bridge.live_watch duration_ms=... delay_seconds=...` for percentile measur
 A reaper round longer than one second logs one `bridge.reap` line with total time
 and `watchdog_ms`, `completion_ms`, `automation_ms`, `runtimes_ms`, `relations_ms`,
 `stop_ms` and `codex_archive_ms`; it contains no session IDs, paths or chat content.
+It is also logged when the round holds `Bridge.lock` for more than 200 ms, with
+`lock_held_ms`, `lock_wait_ms`, `lock_max_ms` and `<step>_lock_ms`.
+
+`GET /permissions` never takes `Bridge.lock`; `GET /info` waits at most 200 ms for
+it and otherwise answers its last value with `stale: true`.
+
+`/info` advertises `sessionTreeSync`. `POST /session-links/tree` then accepts
+`{etag, version, sessions: [changed rows], remove: [keys]}`; `final: false` stores a
+partial upload. The response carries `etag` and `version`, `unchanged: true` when
+the edges still match `version`, or `reset: true` when the app must resend all rows.
+A request with only `sessions` keeps the previous behaviour.
 
 Controlled, content-free fixture measurements can be reproduced inside this checkout:
 
