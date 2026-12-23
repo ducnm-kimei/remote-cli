@@ -47,7 +47,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.8"
+VERSION = "1.5.9"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -5064,15 +5064,34 @@ def codex_command_args(args):
     return args
 
 
+def leading_words(command, limit=64):
+    """186: the words of a ps command line up to the first unparsable one.
+
+    ``ps`` joins argv without quoting, so a long prompt (an apostrophe, a quote)
+    makes ``shlex.split`` fail for the whole line and used to hide the process
+    entirely. The executable and its options come first and parse cleanly; the
+    prompt is the last argument, so stopping at the first bad word loses nothing.
+    """
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words = []
+    try:
+        for word in lexer:
+            words.append(word)
+            if len(words) >= limit:
+                break
+    except ValueError:
+        pass
+    return words
+
+
 def process_identity(command):
     """Project argv immediately to identifiers. Never retain prompt/other arguments.
 
     The only non-id value kept is an explicit `opencode run --title` (task 182).
     """
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return {}
+    words = leading_words(command)
     if not words:
         return {}
     binary = Path(words[0]).name
@@ -5328,13 +5347,11 @@ def _read_process_snapshot():
                                         **(process_identity(cmdline) if _cli_command_candidate(cmdline) else {})}
                 identity = rows[int(match[1])]
                 if identity.get("backend"):
-                    try:
-                        words = shlex.split(match[4])
-                        flags = ("--session", "-s", "--continue", "-c") if identity["backend"] == "opencode" else ("--resume", "-r", "--continue", "-c")
-                        identity["resumed"] = (any(word.split("=", 1)[0] in flags for word in words[1:]) or
-                                               bool(identity.get("resumed")))
-                    except ValueError:
-                        identity["resumed"] = True
+                    # 186: an unparsable prompt (ps drops quoting) is not evidence of resume.
+                    words = leading_words(match[4], limit=32)
+                    flags = ("--session", "-s", "--continue", "-c") if identity["backend"] == "opencode" else ("--resume", "-r", "--continue", "-c")
+                    identity["resumed"] = (any(word.split("=", 1)[0] in flags for word in words[1:]) or
+                                           bool(identity.get("resumed")))
         rows.available = bool(rows)
         return rows
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
@@ -16541,6 +16558,14 @@ class Bridge:
         if not keys:
             why[:] = ["no_valid_candidate" if inherited or strong else "no_inherited_ids", len(named)]
             return None, False
+        if strong is None and keys and (contested or len(keys) > 1):
+            # 186: two inherited ids (OpenCode's own plus a stray Claude one) are
+            # settled by the lane's directory: exactly one valid candidate that
+            # leads this sprint is the opener. A leader blocked in one long tool
+            # call has no recent messages, so activity cannot decide this.
+            narrowed = self._sprint_leading_keys(child_key, keys)
+            if len(narrowed) == 1:
+                return narrowed[0], False
         if len(keys) == 1 and not contested:
             return keys[0], False
         if not isinstance(started, (int, float)) or isinstance(started, bool):
@@ -16559,6 +16584,27 @@ class Bridge:
             why[:] = ["equal_activity", len(scored)]
             return None, True  # Equal evidence is still a guess.
         return scored[0][1], True
+
+    def _sprint_leading_keys(self, child_key, keys):
+        """186: the candidates among ``keys`` that lead the sprint owning the child's directory."""
+        try:
+            directory = self._relation_directory(child_key)
+            if not isinstance(directory, str):
+                return []
+            leaders = self._sprint_leader_candidates(directory)
+            if not leaders:
+                return []
+            result = []
+            for key in keys:
+                try:
+                    members = self.session_links.node_members(key) or [key]
+                except Exception:
+                    members = [key]
+                if key in leaders or any(item in leaders for item in members):
+                    result.append(key)
+            return result
+        except Exception:
+            return []
 
     def _opener_candidate_valid(self, key, child_key, require_exists=True):
         if not key or key == child_key:

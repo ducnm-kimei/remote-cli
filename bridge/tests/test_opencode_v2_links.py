@@ -127,15 +127,15 @@ class OpencodeV2LinksTest(unittest.TestCase):
         self.assertEqual(self.parent(self.lane_key), self.leader_key)
         self.assertEqual(rc.SessionLinks(self.work).inferred_kinds([self.lane_key]), {self.lane_key: 'sprint'})
 
-    def test_quiet_leader_gives_no_edge_and_a_reason_line_once(self):
+    def test_quiet_sprint_leader_is_still_the_opener(self):
+        # 186: a leader blocked in one long tool call has no recent messages; the
+        # lane's sprint directory (not activity) settles the stray inherited id.
         self.fixture(leader_activity=-3600)
         for _ in range(3):
             self.scan_with_env({'OPENCODE_SESSION_ID': self.leader, 'CLAUDE_CODE_SESSION_ID': str(uuid.uuid4())})
-        self.assertIsNone(self.parent(self.lane_key))
+        self.assertEqual(self.parent(self.lane_key), self.leader_key)
         lines = [call.args for call in self.bridge.log.info.call_args_list if call.args[0].startswith('sessions.link_skip')]
-        reasons = [(args[1], args[3]) for args in lines]
-        self.assertIn(('environment', 'no_activity_before_start'), reasons)
-        self.assertEqual(len(reasons), len(set(reasons)))
+        self.assertEqual(lines, [])
         self.assertNotIn('do the thing', repr(lines))
 
     def test_unknown_leader_is_reported_not_silent(self):
