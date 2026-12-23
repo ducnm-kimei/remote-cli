@@ -331,6 +331,32 @@ class SessionTreeGuard {
     final verifiedParents = <String, String>{};
     final branchNodes = {root};
     var fullSnapshot = false;
+    // Continuations (compact/fork/leader rollover): previous -> newer. Children
+    // recorded under an older generation belong to the newest one.
+    final nextOf = <String, String>{};
+    final previousOf = <String, String>{};
+
+    List<String> generations(String key) {
+      var newest = key;
+      final walked = <String>{};
+      while (nextOf[newest] != null && walked.add(newest)) {
+        newest = nextOf[newest]!;
+      }
+      final members = <String>[];
+      String? current = newest;
+      while (current != null && !members.contains(current)) {
+        members.add(current);
+        current = previousOf[current];
+      }
+      return members.contains(key) ? members : [key];
+    }
+
+    List<String> childrenOf(String key) {
+      final members = generations(key);
+      return parents.keys
+          .where((child) => members.contains(parents[child]))
+          .toList();
+    }
 
     void edge(String parent, String child, {bool verified = true}) {
       if (parents[child] != null && parents[child] != parent) {
@@ -360,6 +386,15 @@ class SessionTreeGuard {
         branchNodes.add(key);
       } else {
         fullSnapshot = true;
+      }
+      for (final value in snapshot['lineage'] as List? ?? const []) {
+        final row = jsonObject(value);
+        final previous = _relationKey(row['previous']);
+        final newer = _relationKey(row['newer']);
+        if (previous != newer) {
+          nextOf[previous] = newer;
+          previousOf[newer] = previous;
+        }
       }
       for (final value in snapshot['edges'] as List) {
         final row = jsonObject(value);
@@ -479,8 +514,7 @@ class SessionTreeGuard {
           throw const FormatException('Repeated cursor');
         }
       } while (cursor != null);
-      for (final child
-          in parents.keys.where((child) => parents[child] == key).toList()) {
+      for (final child in childrenOf(key)) {
         await visit(child);
       }
     }
@@ -489,9 +523,7 @@ class SessionTreeGuard {
     // Cross-CLI edges can lead back to a native grandchild.
     final descendants = <String>{};
     void collect(String key) {
-      for (final child in parents.keys.where(
-        (child) => parents[child] == key,
-      )) {
+      for (final child in childrenOf(key)) {
         if (!descendants.add(child)) {
           throw StateError('Cây phiên có chu trình.');
         }

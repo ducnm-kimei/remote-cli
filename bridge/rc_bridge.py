@@ -2035,6 +2035,7 @@ class SessionLinks:
                 CREATE TABLE IF NOT EXISTS lineage(id TEXT PRIMARY KEY, previous TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS lineage_previous ON lineage(previous);
                 CREATE TABLE IF NOT EXISTS inferred(id TEXT PRIMARY KEY, kind TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS lineage_inferred(id TEXT PRIMARY KEY, kind TEXT NOT NULL);
             """)
         os.chmod(self.database, 0o600)
 
@@ -2358,20 +2359,59 @@ class SessionLinks:
                 edges.append((child, parent))
         return sorted(nodes), edges
 
-    def add_lineage(self, previous, newer):
-        """Record fork/compact continuation; the oldest generation keeps its opener."""
+    def add_lineage(self, previous, newer, inferred=None):
+        """Record fork/compact continuation; the oldest generation keeps its opener.
+
+        ``inferred`` (188, e.g. "rollover") marks a continuation derived from
+        circumstantial evidence rather than a native record.
+        """
         previous, newer = session_ref(previous), session_ref(newer)
         with self.lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._add_lineage(db, previous, newer)
+            added = self._add_lineage(db, previous, newer)
+            if added and inferred is not None:
+                db.execute("INSERT OR REPLACE INTO lineage_inferred VALUES (?,?)", (newer, inferred))
+            return added
+
+    def lineage_inferred_kinds(self):
+        """newer generation -> inference source for derived lineage rows."""
+        with self.lock, self.connect() as db:
+            return dict(db.execute("SELECT id,kind FROM lineage_inferred"))
+
+    def drop_edge(self, opened, opener):
+        """Remove one exact edge (188: a stray inherited-id opener of a leader)."""
+        opened, opener = session_ref(opened), session_ref(opener)
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            removed = db.execute("DELETE FROM edges WHERE opened=? AND opener=?", (opened, opener)).rowcount
+            if removed:
+                db.execute("DELETE FROM inferred WHERE id=?", (opened,))
+            return bool(removed)
+
+    def rollover_openers(self, prefix="opencode:"):
+        """opener -> children for openers that have no successor generation yet."""
+        with self.lock, self.connect() as db:
+            rows = db.execute(
+                "SELECT opener,opened FROM edges WHERE opener LIKE ? AND opener NOT IN "
+                "(SELECT previous FROM lineage) ORDER BY rowid", (prefix + "%",)).fetchall()
+        result = {}
+        for opener, opened in rows:
+            result.setdefault(opener, []).append(opened)
+        return result
+
+    def lineage_state(self):
+        """(ids that are already a continuation, ids that already have one)."""
+        with self.lock, self.connect() as db:
+            rows = db.execute("SELECT id,previous FROM lineage").fetchall()
+        return {row[0] for row in rows}, {row[1] for row in rows}
 
     @staticmethod
     def _add_lineage(db, previous, newer):
         if previous == newer:
-            return
+            return False
         row = db.execute("SELECT previous FROM lineage WHERE id=?", (newer,)).fetchone()
         if row:
-            return
+            return False
         # An existing path newer -> ... -> previous would close a cycle.
         seen, current = set(), newer
         while current and current not in seen:
@@ -2382,8 +2422,9 @@ class SessionLinks:
                 break
             current = row[0]
             if current == previous:
-                return
+                return False
         db.execute("INSERT INTO lineage VALUES (?,?)", (newer, previous))
+        return True
 
     def add_lineages(self, pairs):
         normalized = [(session_ref(previous), session_ref(newer)) for previous, newer in pairs]
@@ -5415,6 +5456,8 @@ CLI_ENVIRONMENT_KEYS = (frozenset(CLI_OPENER_VARIABLES.values()) |
 OPENER_ACTIVITY_WINDOW = 300
 OPENER_ACTIVITY_SLACK = 5
 OPENER_NEGATIVE_RETRY = 30
+LEADER_ROLLOVER_INTERVAL = 10
+LEADER_ROLLOVER_CHILDREN = 16
 OPENCODE_PLUGIN_MARKER = "// remote-cli: session parent link (managed file)\n"
 OPENCODE_PLUGIN_SOURCE = OPENCODE_PLUGIN_MARKER + r"""
 export const RemoteCliLinks = async () => ({
@@ -14661,6 +14704,14 @@ class Bridge:
                 nodes, edges = self.session_links.branch_in(db, key)
                 result.update(nodes=[ref_json(node) for node in nodes], scoped=True)
             edges = list(edges)
+            # 188: continuations let the app see that children recorded under an
+            # older generation belong to the newest one (omitted while there are none).
+            members = None if key is None else set(nodes)
+            lineage = [(newer, previous) for newer, previous in db.execute("SELECT id,previous FROM lineage")
+                       if members is None or newer in members or previous in members]
+            if lineage:
+                result["lineage"] = [{"previous": ref_json(previous), "newer": ref_json(newer)}
+                                     for newer, previous in sorted(lineage)]
             inferred = dict(db.execute("SELECT id,kind FROM inferred"))
             result["edges"] = [dict({"opener": ref_json(parent), "opened": ref_json(child)},
                                     **({"inferred": inferred[child]} if child in inferred else {}))
@@ -16393,6 +16444,10 @@ class Bridge:
             self._sync_sprint_links(processes, pids, matches, background)
         except Exception as error:
             log_internal_error(self.log, "sessions.sprint_link_error", error)
+        try:
+            self._sync_leader_rollover()
+        except Exception as error:
+            log_internal_error(self.log, "sessions.lineage_rollover_error", error)
         if target is None and getattr(processes, "available", True):
             try:
                 self._sync_opencode_restores(processes, pids, matches, background)
@@ -16782,6 +16837,11 @@ class Bridge:
             if parent_key == child_key or not self._process_link_project_matches(parent_key, child_key):
                 self._note_link_skip("environment", child_key, "project_mismatch")
                 continue
+            if self._environment_leader_root(child_key, parent_key):
+                # 188: a sprint leader is always a root; an inherited id (often a
+                # stray CLAUDE_CODE_SESSION_ID) is no evidence of who opened it.
+                self._note_link_skip("environment", child_key, "leader_root")
+                continue
             try:
                 self.session_links.add(parent_key, child_key, *lease)
             except ValueError:
@@ -16794,6 +16854,15 @@ class Bridge:
                 display = self._key_session_id(parent_key)
                 matches[sid]["parentSessionId"] = (display if parent_backend == matches[sid]["backend"]
                                                     else parent_key)
+
+    def _environment_leader_root(self, child_key, parent_key):
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return False
+        directory = self._relation_directory(child_key)
+        if not isinstance(directory, str) or not policy.is_leader(directory):
+            return False
+        return not policy.is_leader(self._relation_directory(parent_key))
 
     # 183: sprint lanes started without any inherited opener id -------------
     def _opencode_rows(self, sql, parameters, deadline=0.25):
@@ -16950,6 +17019,157 @@ class Bridge:
             elif parent_key:
                 self._note_link_skip("sprint", child_key, "link_refused")
 
+    # 188: a sprint runner opens a fresh leader session when the old one runs out
+    # of context. Nothing native links the two, so derive the continuation. ----
+    def _opencode_created(self, native):
+        for table in ("session_v2", "session"):
+            rows = self._opencode_rows("SELECT time_created FROM " + table + " WHERE id=?", (native,))
+            if rows and isinstance(rows[0][0], (int, float)):
+                return rows[0][0] / 1000
+        return None
+
+    def _opencode_last_activity(self, native):
+        best = None
+        for table in ("session_message", "session_part", "message", "part"):
+            row = self._opencode_query("SELECT MAX(time_created) FROM " + table + " WHERE session_id=?", (native,))
+            if row and isinstance(row[0], (int, float)):
+                best = max(best or 0, row[0] / 1000)
+        return best
+
+    def _rollover_leader_directory(self, previous_key, task_directories):
+        """The leader directory of an opener, or None when it is not one single directory."""
+        policy = self.attach_policy
+        directory = self._relation_directory(previous_key)
+        if directory:
+            return os.path.normpath(directory) if policy.is_leader(directory) else None
+        # The old leader is gone from every store: its lanes must agree on one
+        # leader directory that still holds OpenCode sessions.
+        agreed = None
+        for task in task_directories:
+            normalized = os.path.normpath(task)
+            parent, name = os.path.dirname(normalized), os.path.basename(normalized)
+            found = set()
+            for index, char in enumerate(name):
+                if char != "-" or not index:
+                    continue
+                candidate = os.path.join(parent, name[:index])
+                if not self._sprint_matches(task, candidate):
+                    continue
+                for table in ("session_v2", "session"):
+                    rows = self._opencode_rows("SELECT 1 FROM " + table +
+                                               " WHERE directory=? COLLATE NOCASE LIMIT 1", (candidate,))
+                    if rows:
+                        found.add(candidate)
+                        break
+            agreed = found if agreed is None else agreed & found
+            if not agreed:
+                return None
+        return next(iter(agreed)) if agreed and len(agreed) == 1 else None
+
+    def _rollover_successors(self, previous_key, directory, linked, has_next):
+        """Sessions of the leader directory that started after the previous one."""
+        native = previous_key.split(":", 1)[1]
+        created = self._opencode_created(native)
+        title = None
+        for table in ("session_v2", "session"):
+            rows = self._opencode_rows("SELECT title FROM " + table + " WHERE id=?", (native,))
+            if rows:
+                title = rows[0][0] if isinstance(rows[0][0], str) and rows[0][0] else None
+                break
+        found = {}
+        for table in ("session_v2", "session"):
+            for sid, name, parent, moment in self._opencode_rows(
+                    "SELECT id,title,parent_id,time_created FROM " + table +
+                    " WHERE directory=? COLLATE NOCASE", (directory,)) or ():
+                if (not isinstance(sid, str) or not re.fullmatch(r"ses_[A-Za-z0-9_-]+", sid) or
+                        sid == native or parent):
+                    continue
+                key = "opencode:" + sid
+                if key in linked or key in has_next:
+                    continue
+                if created is not None:
+                    newer = isinstance(moment, (int, float)) and moment / 1000 > created
+                else:
+                    # OpenCode ids sort newest-first, so a later session has the smaller id.
+                    newer = len(sid) == len(native) and sid < native
+                if not newer:
+                    continue
+                if created is not None and title and isinstance(name, str) and name and name != title:
+                    continue
+                found[key] = moment
+        return found
+
+    def _sync_leader_rollover(self, force=False):
+        """Record previous -> newer for a sprint leader replaced by a fresh session."""
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or self.closed.is_set():
+            return 0
+        now = time.monotonic()
+        if not force and now - self.__dict__.get("leader_rollover_at", -1e9) < LEADER_ROLLOVER_INTERVAL:
+            return 0
+        self.leader_rollover_at = now
+        try:
+            openers = self.session_links.rollover_openers()
+            linked, has_next = self.session_links.lineage_state()
+        except Exception:
+            return 0
+        recorded = 0
+        for previous, children in openers.items():
+            tasks = []
+            for child in children[:LEADER_ROLLOVER_CHILDREN]:
+                directory = self._relation_directory(child)
+                if isinstance(directory, str) and policy.is_task(directory):
+                    tasks.append(directory)
+            if not tasks:
+                continue  # Not a sprint leader: nothing to say.
+            directory = self._rollover_leader_directory(previous, tasks)
+            if not directory:
+                self._note_link_skip("lineage", previous, "rollover_leader_directory_unknown", len(tasks))
+                continue
+            candidates = self._rollover_successors(previous, directory, linked, has_next)
+            if not candidates:
+                continue
+            if len(candidates) > 1:
+                self._note_link_skip("lineage", previous, "rollover_ambiguous", len(candidates))
+                continue
+            newer = next(iter(candidates))
+            if self.session_links.member_held(previous):
+                self._note_link_skip("lineage", previous, "rollover_previous_active", 1)
+                continue
+            last = self._opencode_last_activity(previous.split(":", 1)[1])
+            started = candidates[newer]
+            if last is not None and isinstance(started, (int, float)) and last > started / 1000:
+                self._note_link_skip("lineage", previous, "rollover_previous_active", 1)
+                continue
+            try:
+                added = self.session_links.add_lineage(previous, newer, inferred="rollover")
+            except (ValueError, TypeError):
+                added = False
+            if not added:
+                self._note_link_skip("lineage", previous, "rollover_refused", 1)
+                continue
+            recorded += 1
+            linked.add(newer)
+            has_next.add(previous)
+            self.log.info("sessions.lineage_link kind=rollover previous=%s newer=%s inferred=1", previous, newer)
+            self._drop_leader_stray_edge(newer, directory)
+        return recorded
+
+    def _drop_leader_stray_edge(self, key, directory):
+        """A leader is always a root: an inherited-id opener of it was never real."""
+        policy = self.attach_policy
+        if not policy.is_leader(directory):
+            return False
+        parent = self.session_links.parent(key)
+        if not parent:
+            return False
+        if policy.is_leader(self._relation_directory(parent)):
+            return False
+        if self.session_links.drop_edge(key, parent):
+            self.log.info("sessions.lineage_stray_edge_dropped opened=%s opener=%s", key, parent)
+            return True
+        return False
+
     def _link_sprint_lanes_of(self, leader_key, directory=None):
         """Before a check of a sprint leader, link its still-running unlinked lanes."""
         policy = getattr(self, "attach_policy", None)
@@ -16959,6 +17179,7 @@ class Bridge:
             directory = directory if policy.is_leader(directory) else self._relation_directory(leader_key)
             if not policy.is_leader(directory):
                 return
+            self._sync_leader_rollover()
             with self.lock:
                 recorded = dict(getattr(self, "process_sessions", None) or {})
             lanes = {pid: value for pid, value in recorded.items() if value[1] != leader_key}
