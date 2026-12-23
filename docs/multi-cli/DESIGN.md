@@ -980,13 +980,36 @@ Lệnh không tương tác (`-p`, subcommand, stdin không phải tty) chạy th
 
 | API | Việc |
 |---|---|
-| `GET /sessions/{id}/queue` | `{injectable, items}` |
-| `POST /sessions/{id}/queue` `{id, text, mode}` | `mode`: `idle` (mặc định) hoặc `now` |
+| `GET /sessions/{id}/queue` | `{injectable, deliverer, messageQueue, items}`; mỗi item có `deliverer`, `reason`, `imageCount` |
+| `POST /sessions/{id}/queue` `{id, text, mode, model?, attachments?}` | `mode`: `idle` (mặc định) hoặc `now`; gửi lại cùng `id` là idempotent |
 | `DELETE /sessions/{id}/queue/{itemId}` | huỷ tin chưa gửi |
 
 Trạng thái tin: `queued`, `sending`, `delivered`, `unknown` (không xác nhận được), `failed` (chữ có thể còn trong ô nhập). Tin `unknown`/`failed` không bao giờ tự gửi lại.
 
 **Giới hạn của `now`:** chỉ bấm Esc khi lượt đang chạy đã có câu trả lời hoặc lời gọi tool trong transcript. Đo với Claude 2.1.339: Esc trước thời điểm đó khiến Claude trả câu cũ về ô nhập và tin sau bị dính vào. Khi không dừng được, tin chờ đến lúc rảnh. Lượt chỉ sinh văn bản thường chỉ ghi transcript khi xong, nên cũng chờ.
+
+### Hàng đợi tin nhắn chung (task 173)
+
+Capability `messageQueue: true` (claude, codex, antigravity) báo mọi tin gửi vào phiên đang hoạt động có thể đi qua hàng đợi này: tin chờ tới khi giao được, không trả `session_busy`/`terminal_busy` chỉ vì phiên bận, và không cần "Gắn điều khiển". `terminalQueue` và các endpoint cũ giữ nguyên cho app cũ; field cũ không đổi nghĩa (`injectable` vẫn chỉ `true` khi có terminal rcc).
+
+Mỗi tin có `deliverer`, chọn lại mỗi lượt giao:
+
+| deliverer | Khi nào | Cách giao |
+|---|---|---|
+| `terminal` | Claude (và agy có tín hiệu idle) chạy qua rcc, có socket | Bơm vào pty như trên (chỉ khi idle, không có chữ gõ dở) |
+| `bg-attach` | Claude nền (`liveKind=bg`) chưa có socket | Bridge gọi `BackgroundAttachments.attach` đúng một lần cho phiên, chờ socket tối đa `attach_seconds` (30s); sau đó giao như `terminal`. Gắn lỗi → `failed` (`attach_*`); quá hạn → bridge `detach` tiến trình đã dựng và `failed` `attach_timeout`; không dựng lại cho tin đã hỏng |
+| `runtime` | Claude headless do bridge chạy, Codex, agy-ACP | Chờ runtime rảnh rồi gọi đường `prompt` của bridge (cùng id tin → idempotent). Lỗi "chưa lúc này" (`session_busy`, `terminal_busy`, `session_stopping`…) → tin quay lại `queued`; lỗi khác → `failed` kèm mã |
+| `none` | agy mở ở terminal không có tín hiệu idle | `failed` ngay, `error: agy_terminal_unsupported`; không gõ vào terminal |
+
+Claude ở terminal thường (không rcc) vẫn bị từ chối `409 terminal_unavailable` như trước.
+
+**`mode: now` theo backend:** claude terminal — Esc rồi gõ (như trên); claude headless và agy-ACP — `interrupt` runtime rồi `prompt`; Codex — `turn/steer` với `expectedTurnId` của lượt đang chạy (chèn vào lượt, không cần dừng); nếu steer lỗi hoặc không có lượt thì `interrupt` rồi `turn/start`. Bridge không bao giờ gửi `turn/start` khi runtime Codex còn busy: đo trên app-server 0.177.3, `turn/start` khi bận trả lại *cùng turnId* nên tin thứ hai không được xử lý riêng.
+
+**Bất biến:** FIFO, mỗi phiên một tin tại một thời điểm; `sending` chốt trước khi giao nên restart bridge đổi thành `unknown` và không giao trùng; `unknown`/`failed` không tự gửi lại; huỷ chỉ được khi chưa `sending`. Phiên bị xoá hoặc lưu trữ → các tin `queued` thành `failed` (`session_closed`/`session_archived`), không treo. Tối đa `LIMIT` (20) tin `queued` mỗi phiên.
+
+**Ảnh:** chỉ deliverer `runtime` nhận `attachments` (kiểm `imageInput` của backend ngay khi thêm; Codex kiểm theo model lúc giao). Các deliverer gõ vào terminal từ chối `400 image_input_unsupported` — không im lặng bỏ ảnh. Tin `now` có ảnh trên Codex không dùng steer mà interrupt + start.
+
+Không log nội dung tin. OpenCode không đi qua bridge queue: server tự xếp hàng `prompt_async` và app giữ hàng đợi (task 174).
 
 OpenCode không đi qua `rcc` hay hàng đợi này: app gửi và dừng bằng API của server chung.
 
