@@ -37,7 +37,7 @@ import time
 import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 from urllib.error import HTTPError, URLError
 
@@ -5261,7 +5261,19 @@ CLI_OPENER_VARIABLES = {
     "opencode": "OPENCODE_PID",
     "antigravity": "ANTIGRAVITY_CONVERSATION_ID",
 }
-CLI_ENVIRONMENT_KEYS = frozenset(CLI_OPENER_VARIABLES.values()) | {"RC_OPENER"}
+# 181: session ids a CLI tool shell exports to the commands it runs. A detached
+# child (nohup, ppid=1) still inherits them, but possibly from several CLIs.
+CLI_SESSION_VARIABLES = {
+    "opencode": "OPENCODE_SESSION_ID",
+    "claude": "CLAUDE_CODE_SESSION_ID",
+}
+CLI_ENVIRONMENT_KEYS = (frozenset(CLI_OPENER_VARIABLES.values()) |
+                        frozenset(CLI_SESSION_VARIABLES.values()) | {"RC_OPENER"})
+# A competing inherited id only names the opener when that session was active
+# shortly before the child started (closest activity wins).
+OPENER_ACTIVITY_WINDOW = 300
+OPENER_ACTIVITY_SLACK = 5
+OPENER_NEGATIVE_RETRY = 30
 OPENCODE_PLUGIN_MARKER = "// remote-cli: session parent link (managed file)\n"
 OPENCODE_PLUGIN_SOURCE = OPENCODE_PLUGIN_MARKER + r"""
 export const RemoteCliLinks = async () => ({
@@ -5305,9 +5317,9 @@ def read_process_environment(pid):
         result = subprocess.run(["ps", "-E", "-ww", "-p", str(pid), "-o", "command="],
                                 env=dict(os.environ, LC_ALL="C"), capture_output=True,
                                 text=True, timeout=1)
-        return _selected_environment(result.stdout) if result.returncode == 0 else {}
+        return _selected_environment(result.stdout) if result.returncode == 0 else None
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
-        return {}
+        return None  # Unknown, not empty: the caller retries on the next scan.
 
 
 def process_environments(processes, skip=(), cache=None):
@@ -5330,20 +5342,83 @@ def process_environments(processes, skip=(), cache=None):
                       if isinstance(row.get(key), str) and row[key]}
         identity = (row.get("started"), row.get("backend"), row.get("nativeId"))
         cached = cache.get(pid) if cache is not None else None
+        read = bool(values)
         if not values and cached and cached[0] == identity:
-            values = cached[1]
-        if not values:
+            values, read = cached[1], True
+        if not read:
             try:
                 values = read_process_environment(pid)
+                # An environment never changes for one process lifetime: an
+                # empty answer is remembered too (181), a failed read is not.
+                read = values is not None and row.get("started") is not None
             except Exception:
-                values = {}
+                values = None
+            values = values or {}
         if values:
             found[pid] = values
-            if cache is not None:
+        if cache is not None:
+            if read:
                 cache[pid] = (identity, values)
-        elif cache is not None:
-            cache.pop(pid, None)
+            else:
+                cache.pop(pid, None)
     return found
+
+
+def detached_opener_candidates(environment):
+    """181: (RC_OPENER pair or None, inherited (backend, id) pairs) of one child."""
+    strong, found = None, []
+    raw = environment.get("RC_OPENER") if isinstance(environment, dict) else None
+    if isinstance(raw, str) and raw:
+        backend, _, value = raw.partition(":")
+        strong = (backend, value) if backend in CLI_OPENER_VARIABLES and value else ("invalid", raw)
+    if not isinstance(environment, dict):
+        return strong, found
+    variables = list(CLI_SESSION_VARIABLES.items()) + [
+        (backend, name) for backend, name in CLI_OPENER_VARIABLES.items()
+        if backend not in CLI_SESSION_VARIABLES]
+    for backend, name in variables:
+        value = environment.get(name)
+        if isinstance(value, str) and value and (backend, value) not in found:
+            found.append((backend, value))
+    pid = environment.get(CLI_OPENER_VARIABLES["opencode"])
+    if isinstance(pid, str) and pid.isdigit():
+        found.append(("opencode_pid", pid))
+    return strong, found
+
+
+def jsonl_activity(path, low, high, limit=8 * 1024 * 1024):
+    """Latest top-level "timestamp" in [low, high] of a JSONL transcript.
+
+    Reads backwards from the end in chunks and stops at the first entry older
+    than ``low``; never more than ``limit`` bytes. Content is never retained.
+    """
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime < low:
+            return None
+        best, consumed, end, carry = None, 0, info.st_size, b""
+        with open(path, "rb") as stream:
+            while end > 0 and consumed < limit:
+                size = min(65536, end)
+                end -= size
+                consumed += size
+                stream.seek(end)
+                lines = (stream.read(size) + carry).split(b"\n")
+                carry = lines.pop(0) if end > 0 else b""
+                for line in reversed(lines):
+                    match = re.search(rb'"timestamp"\s*:\s*"([^"\\]{10,40})"', line)
+                    if not match:
+                        continue
+                    moment = timestamp_seconds(match.group(1).decode("ascii", "ignore"))
+                    if not moment:
+                        continue
+                    if moment < low:
+                        return best
+                    if moment <= high and (best is None or moment > best):
+                        best = moment
+        return best
+    except (OSError, ValueError):
+        return None
 
 
 def process_open_files(pid, writable=False):
@@ -12806,8 +12881,9 @@ class Bridge:
                 live = self.process_live
             else:
                 link_excluded = self._link_process_exclusions(processes, excluded, registry)
-                environments = process_environments(processes, background_pids | link_excluded,
-                                                    self.process_environment_cache)
+                environments = process_environments(
+                    processes, background_pids | link_excluded | self._linked_process_pids(processes),
+                    self.process_environment_cache)
                 live = self._process_signals(processes, excluded, indexes, registry, links,
                                              environments=environments, background=background_pids)
             mark("signals_ms")
@@ -15454,7 +15530,8 @@ class Bridge:
         excluded = self._link_process_exclusions(processes, excluded, registry)
         if environments is None:
             cache = getattr(self, "process_environment_cache", None)
-            environments = process_environments(processes, set(background) | excluded, cache)
+            environments = process_environments(
+                processes, set(background) | excluded | self._linked_process_pids(processes), cache)
         matches, pids = {}, dict(registry)
         exact = set(registry) | {pid for pid, row in processes.items() if row.get("nativeId")}
         unidentified = {pid: process_cwd(pid) for pid, row in processes.items() if pid not in excluded
@@ -15785,33 +15862,261 @@ class Bridge:
                 roots.append(row[0] if row else directory)
             return os.path.realpath(roots[0]) == os.path.realpath(roots[1])
 
+    def _linked_process_pids(self, processes):
+        """PIDs whose session (same process lifetime) already has an opener.
+
+        Their environment is never read again (181/116: no rescans per cycle).
+        """
+        with self.lock:
+            recorded = dict(getattr(self, "process_sessions", None) or {})
+        current = {pid: key for pid, (started, key) in recorded.items()
+                   if started is not None and processes.get(pid, {}).get("started") == started}
+        if not current:
+            return set()
+        try:
+            parents = self.session_links.parents(current.values())
+        except Exception:
+            return set()
+        return {pid for pid, key in current.items() if parents.get(session_ref(key))}
+
+    def _detached_environment_opener(self, processes, pid, environment, child_key):
+        """181: the opener of a detached child from its inherited session ids.
+
+        RC_OPENER wins when it names an existing, valid session. Otherwise one
+        valid candidate is accepted; several (or a contradicted RC_OPENER) need
+        independent evidence: activity just before the child started, closest
+        wins. Never guess by variable order; no evidence means no edge.
+        """
+        started = processes.get(pid, {}).get("started")
+        cache = getattr(self, "detached_opener_cache", None)
+        if cache is None:
+            self.detached_opener_cache = cache = {}
+        for item in list(cache):
+            if processes.get(item[0], {}).get("started") != item[1]:
+                cache.pop(item, None)
+        token = (pid, started, child_key)
+        cached = cache.get(token)
+        now = time.monotonic()
+        if cached and (cached[0] or now - cached[1] < OPENER_NEGATIVE_RETRY):
+            return cached[0]
+        try:
+            result, scored = self._resolve_detached_opener(processes, environment, child_key, started)
+        except Exception as error:
+            log_internal_error(self.log, "sessions.environment_opener_error", error)
+            result, scored = None, False
+        # Cheap validity answers follow metadata that may still arrive; only an
+        # activity comparison (transcript/database reads) is remembered.
+        if started is not None and (result or scored):
+            if len(cache) >= 1024:
+                cache.clear()
+            cache[token] = (result, now)
+        return result
+
+    def _resolve_detached_opener(self, processes, environment, child_key, started):
+        strong, inherited = detached_opener_candidates(environment)
+
+        def resolve(backend, value):
+            if backend == "opencode_pid":
+                recorded = self.process_sessions.get(int(value))
+                if recorded and recorded[0] == processes.get(int(value), {}).get("started"):
+                    return recorded[1]
+                return None
+            if backend not in CLI_OPENER_VARIABLES:
+                return None
+            return self._environment_key(backend, value)
+
+        keys, named = [], set()
+        for backend, value in inherited:
+            key = resolve(backend, value)
+            named.add(key or (backend, value))
+            if key and key not in keys and self._opener_candidate_valid(key, child_key):
+                keys.append(key)
+        # Several distinct inherited ids (even unusable ones) always need evidence.
+        contested = len(named) > 1
+        if strong is not None:
+            key = resolve(*strong)
+            if key and self._opener_candidate_valid(key, child_key):
+                return key, False
+            if key and not [other for other in keys if other != key] and \
+                    self._opener_candidate_valid(key, child_key, require_exists=False):
+                # An explicit, well-formed RC_OPENER may name a parent whose
+                # metadata has not been seen yet (child observed first).
+                return key, False
+            contested = True  # A named but unusable RC_OPENER contradicts a lone inherited id.
+        if not keys:
+            return None, False
+        if len(keys) == 1 and not contested:
+            return keys[0], False
+        if not isinstance(started, (int, float)) or isinstance(started, bool):
+            return None, False
+        scored = []
+        for key in keys:
+            moment = self._session_activity_before(key, started)
+            if moment is not None:
+                scored.append((moment, key))
+        if not scored:
+            return None, True
+        scored.sort(reverse=True)
+        if len(scored) > 1 and scored[0][0] == scored[1][0]:
+            return None, True  # Equal evidence is still a guess.
+        return scored[0][1], True
+
+    def _opener_candidate_valid(self, key, child_key, require_exists=True):
+        if not key or key == child_key:
+            return False
+        ancestor, seen = key, set()
+        while ancestor and len(seen) < 256:
+            if ancestor == child_key or ancestor in seen:
+                return False  # The edge would close a cycle.
+            seen.add(ancestor)
+            ancestor = self.session_links.parent(ancestor)
+        if not self._process_link_project_matches(key, child_key):
+            return False
+        return not require_exists or self._opener_candidate_exists(key)
+
+    def _opener_candidate_exists(self, key):
+        sid = self._key_session_id(key)
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
+                return True
+        backend, value = key.split(":", 1)
+        if backend == "opencode":
+            return self._opencode_db_session_exists(value) or self._opencode_session_exists(value)
+        if backend == "claude":
+            return self._claude_transcript_for_key(key) is not None
+        if backend == "codex":
+            return self._native_rollout_exists(value)
+        if backend == "antigravity":
+            return self._antigravity_session_exists(value.removeprefix("agy:"))
+        return False
+
+    def _claude_transcript_for_key(self, key):
+        value = key.split(":", 1)[1] if key.startswith("claude:") else None
+        if not value:
+            return None
+        aid, _, native = value.rpartition(":")
+        aid = aid or getattr(self, "default_account", None)
+        files = getattr(self, "file_accounts", {}).get(aid)
+        if files is None:
+            return None
+        path = files.paths.get(native)
+        if path is None:
+            name = self._indexed_names(files).get(native)
+            path = Path(name) if name is not None else None
+        if path is None:
+            try:
+                with os.scandir(files.projects) as projects:
+                    for project in projects:
+                        candidate = Path(project.path) / (native + ".jsonl")
+                        if project.is_dir(follow_symlinks=False) and candidate.is_file():
+                            path = candidate
+                            break
+            except OSError:
+                return None
+        return path
+
+    def _opencode_database(self):
+        base = getattr(self, "data_home", None) or (self.home / ".local/share")
+        return Path(base) / "opencode" / "opencode.db"
+
+    def _opencode_query(self, sql, parameters):
+        """Read-only query of OpenCode's own database; failures are unknown."""
+        path = self._opencode_database()
+        try:
+            if not path.is_file():
+                return None
+            db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=1)
+            try:
+                return db.execute(sql, parameters).fetchone()
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error):
+            return None
+
+    def _opencode_db_session_exists(self, sid):
+        if not re.fullmatch(r"ses_[\w-]+", sid or ""):
+            return False
+        return bool(self._opencode_query("SELECT 1 FROM session WHERE id=?", (sid,)))
+
+    def _session_activity_before(self, key, started):
+        """Latest message/tool activity of one session in the window before ``started``."""
+        low, high = started - OPENER_ACTIVITY_WINDOW, started + OPENER_ACTIVITY_SLACK
+        backend, value = key.split(":", 1)
+        best = None
+        if backend == "opencode":
+            for table in ("message", "part"):
+                row = self._opencode_query(
+                    "SELECT MAX(time_created) FROM " + table +
+                    " WHERE session_id=? AND time_created BETWEEN ? AND ?",
+                    (value, int(low * 1000), int(high * 1000)))
+                if row and isinstance(row[0], (int, float)):
+                    best = max(best or 0, row[0] / 1000)
+        elif backend == "claude":
+            path = self._claude_transcript_for_key(key)
+            best = jsonl_activity(path, low, high) if path is not None else None
+        if best is None:
+            with self.lock:
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?",
+                                      (self._key_session_id(key),)).fetchone()
+            try:
+                stored = json.loads(row[0]) if row else {}
+            except ValueError:
+                stored = {}
+            for field in ("updatedAt", "lastUserAt"):
+                moment = timestamp_seconds(stored.get(field))
+                if moment and low <= moment <= high:
+                    best = max(best or 0, moment)
+        return best
+
     def _sync_environment_links(self, processes, pids, matches, environments, background):
         """Add process-environment edges only when both sessions are known."""
         if not environments:
             return
+        keys = {pid: self.relation_key(matches[sid]["backend"], sid)
+                for pid, sid in pids.items() if sid in matches and environments.get(pid)}
+        try:
+            linked = self.session_links.parents(keys.values()) if keys else {}
+        except Exception:
+            linked = {}
         for pid, sid in pids.items():
             if pid in background or sid not in matches or processes.get(pid, {}).get("resumed"):
                 continue
-            opener = environment_opener(processes, pid, environments.get(pid))
-            if not opener:
+            environment = environments.get(pid)
+            if not environment:
                 continue
-            backend, value = opener
-            if backend == "opencode_pid":
-                recorded = self.process_sessions.get(int(value)) if value.isdigit() else None
-                if not recorded or recorded[0] != processes.get(int(value), {}).get("started"):
-                    continue
-                parent_key = recorded[1]
+            child_key = keys[pid]
+            if linked.get(child_key):
+                continue  # 086: one immutable opener; nothing left to discover.
+            nearest, _ = nearest_cli_backend(processes, pid)
+            lease = ()
+            if nearest is None:
+                # 181: detached child (nohup, ppid=1 or a broken chain).
+                parent_key = self._detached_environment_opener(processes, pid, environment, child_key)
+                started = processes.get(pid, {}).get("started")
+                if isinstance(started, (int, float)) and not isinstance(started, bool):
+                    lease = (pid, started)
             else:
-                parent_key = self._environment_key(backend, value)
+                opener = environment_opener(processes, pid, environment)
+                if not opener:
+                    continue
+                backend, value = opener
+                if backend == "opencode_pid":
+                    recorded = self.process_sessions.get(int(value)) if value.isdigit() else None
+                    if not recorded or recorded[0] != processes.get(int(value), {}).get("started"):
+                        continue
+                    parent_key = recorded[1]
+                else:
+                    parent_key = self._environment_key(backend, value)
             if not parent_key:
                 continue
-            child_key = self.relation_key(matches[sid]["backend"], sid)
             if parent_key == child_key or not self._process_link_project_matches(parent_key, child_key):
                 continue
             try:
-                self.session_links.add(parent_key, child_key)
+                self.session_links.add(parent_key, child_key, *lease)
             except ValueError:
                 continue  # An immutable existing opener is never rewritten.
+            if lease:
+                self.log.info("sessions.environment_link opener=%s opened=%s", parent_key, child_key)
             if not matches[sid].get("parentSessionId"):
                 parent_backend, parent_id = parent_key.split(":", 1)
                 display = self._key_session_id(parent_key)
@@ -15860,8 +16165,9 @@ class Bridge:
                                if live.get(key, {}).get("liveKind") in BACKGROUND_KINDS}
             self.discover_session_children(sid)
         link_excluded = self._link_process_exclusions(processes, excluded, registry)
-        environments = process_environments(processes, background_pids | link_excluded,
-                                                self.process_environment_cache)
+        environments = process_environments(
+            processes, background_pids | link_excluded | self._linked_process_pids(processes),
+            self.process_environment_cache)
         live_processes = self._process_signals(processes, excluded, indexes, registry, links, target=sid,
                                                environments=environments, background=background_pids)
         with self.lock:
