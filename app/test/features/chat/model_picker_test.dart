@@ -231,15 +231,26 @@ void main() {
     final groups = groupModelsByBase(models);
     expect(groups.length, 2);
     expect(groups[0].baseName, 'Gemini 4 Neon');
-    expect(
-      groups[0].levels.map((e) => e.level).toList(),
-      ['Low', 'Medium', 'High', 'XHigh'],
-    );
+    expect(groups[0].levels.map((e) => e.level).toList(), [
+      'Low',
+      'Medium',
+      'High',
+      'XHigh',
+    ]);
     expect(groups[1].baseName, 'Claude Opus 5.5');
-    expect(groups[1].pickVariant(preferredLevel: 'High').modelId, 'claude-opus-5-5-high');
-    expect(groups[1].pickVariant(preferredLevel: 'XHigh').modelId, 'claude-opus-5-5-high');
+    expect(
+      groups[1].pickVariant(preferredLevel: 'High').modelId,
+      'claude-opus-5-5-high',
+    );
+    expect(
+      groups[1].pickVariant(preferredLevel: 'XHigh').modelId,
+      'claude-opus-5-5-high',
+    );
     expect(findModelVariantGroup(models, models.last), isNull);
-    expect(findModelVariantGroup(models, models.first)?.levelOf(models.first), 'High');
+    expect(
+      findModelVariantGroup(models, models.first)?.levelOf(models.first),
+      'High',
+    );
   });
 
   testWidgets('showModelLevelPicker returns the selected effort variant', (
@@ -260,7 +271,7 @@ void main() {
     final group = groupModelsByBase(models).single;
     ChatModel? picked;
     await tester.pumpWidget(
-      CupertinoApp(
+      MaterialApp(
         home: Builder(
           builder: (context) => CupertinoButton(
             onPressed: () async {

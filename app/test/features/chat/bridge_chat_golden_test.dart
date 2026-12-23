@@ -97,6 +97,10 @@ class _FixtureClient extends BridgeSessionClient {
   final bool busy;
   int compactions = 0;
   @override
+  Future<List<QuestionRequest>> questionRequests({
+    required String directory,
+  }) async => [];
+  @override
   Future<ContextCompactionOutcome> compactSession(
     String sessionId, {
     required String directory,
@@ -288,6 +292,8 @@ void main() {
       expect(find.byType(ActivityBlockView), findsAtLeastNWidgets(1));
       expect(find.byType(ActivityStep), findsNothing);
       expect(find.byType(PermissionCard), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-reload')), findsNothing);
+      expect(find.textContaining('GET /question:'), findsNothing);
       expect((client.bridge as _GoldenBridgeWire).evaluations, [
         {
           'session': {'backend': 'claude', 'id': FakeBridge.sessionId},
