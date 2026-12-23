@@ -47,7 +47,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.6"
+VERSION = "1.5.7"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -16299,6 +16299,11 @@ class Bridge:
             self._sync_sprint_links(processes, pids, matches, background)
         except Exception as error:
             log_internal_error(self.log, "sessions.sprint_link_error", error)
+        if target is None and getattr(processes, "available", True):
+            try:
+                self._sync_opencode_restores(processes, pids, matches, background)
+            except Exception as error:
+                log_internal_error(self.log, "sessions.restore_error", error)
         # Publish only the immutable opener accepted by the ledger. A process
         # resume or a wrapper conflict must not leak a different display parent.
         keys = {sid: self.relation_key(row["backend"], sid) for sid, row in matches.items()}
@@ -16385,6 +16390,23 @@ class Bridge:
             return set()
         return {pid for pid, key in current.items() if parents.get(session_ref(key))}
 
+    def _note_link_skip(self, kind, child_key, reason, candidates=0):
+        """184: say once per (kind, session, reason) why no edge was written.
+
+        Ids and a reason only: never a title, path, prompt or environment value.
+        """
+        seen = self.__dict__.setdefault("link_skip_seen", set())
+        counts = self.__dict__.setdefault("link_skip_counts", {})
+        token = (kind, child_key, reason)
+        if token in seen:
+            return
+        if len(seen) >= 2048:
+            seen.clear()
+        seen.add(token)
+        total = counts[(kind, reason)] = counts.get((kind, reason), 0) + 1
+        self.log.info("sessions.link_skip kind=%s opened=%s reason=%s candidates=%d total=%d",
+                      kind, child_key, reason, candidates, total)
+
     def _detached_environment_opener(self, processes, pid, environment, child_key):
         """181: the opener of a detached child from its inherited session ids.
 
@@ -16405,8 +16427,12 @@ class Bridge:
         now = time.monotonic()
         if cached and (cached[0] or now - cached[1] < OPENER_NEGATIVE_RETRY):
             return cached[0]
+        why = []
         try:
-            result, scored = self._resolve_detached_opener(processes, environment, child_key, started)
+            result, scored = self._resolve_detached_opener(processes, environment, child_key, started, why)
+            if not result:
+                self._note_link_skip("environment", child_key, why[0] if why else "unresolved",
+                                     why[1] if len(why) > 1 else 0)
         except Exception as error:
             log_internal_error(self.log, "sessions.environment_opener_error", error)
             result, scored = None, False
@@ -16418,8 +16444,9 @@ class Bridge:
             cache[token] = (result, now)
         return result
 
-    def _resolve_detached_opener(self, processes, environment, child_key, started):
+    def _resolve_detached_opener(self, processes, environment, child_key, started, why=None):
         strong, inherited = detached_opener_candidates(environment)
+        why = [] if why is None else why
 
         def resolve(backend, value):
             if backend == "opencode_pid":
@@ -16450,10 +16477,12 @@ class Bridge:
                 return key, False
             contested = True  # A named but unusable RC_OPENER contradicts a lone inherited id.
         if not keys:
+            why[:] = ["no_valid_candidate" if inherited or strong else "no_inherited_ids", len(named)]
             return None, False
         if len(keys) == 1 and not contested:
             return keys[0], False
         if not isinstance(started, (int, float)) or isinstance(started, bool):
+            why[:] = ["no_start_time", len(keys)]
             return None, False
         scored = []
         for key in keys:
@@ -16461,9 +16490,11 @@ class Bridge:
             if moment is not None:
                 scored.append((moment, key))
         if not scored:
+            why[:] = ["no_activity_before_start", len(keys)]
             return None, True
         scored.sort(reverse=True)
         if len(scored) > 1 and scored[0][0] == scored[1][0]:
+            why[:] = ["equal_activity", len(scored)]
             return None, True  # Equal evidence is still a guess.
         return scored[0][1], True
 
@@ -16542,7 +16573,12 @@ class Bridge:
     def _opencode_db_session_exists(self, sid):
         if not re.fullmatch(r"ses_[\w-]+", sid or ""):
             return False
-        return bool(self._opencode_query("SELECT 1 FROM session WHERE id=?", (sid,)))
+        # 184: OpenCode 2.x keeps sessions in session_v2 only (no storage files,
+        # nothing in the legacy table), so both tables count as proof of existence.
+        for table in ("session", "session_v2"):
+            if self._opencode_query("SELECT 1 FROM " + table + " WHERE id=?", (sid,)):
+                return True
+        return False
 
     def _session_activity_before(self, key, started):
         """Latest message/tool activity of one session in the window before ``started``."""
@@ -16550,7 +16586,9 @@ class Bridge:
         backend, value = key.split(":", 1)
         best = None
         if backend == "opencode":
-            for table in ("message", "part"):
+            # 184: session_message/session_part are where OpenCode 2.x (and every
+            # `opencode run --standalone`) writes; message/part stay for 1.x.
+            for table in ("message", "part", "session_message", "session_part"):
                 row = self._opencode_query(
                     "SELECT MAX(time_created) FROM " + table +
                     " WHERE session_id=? AND time_created BETWEEN ? AND ?",
@@ -16586,6 +16624,9 @@ class Bridge:
             linked = {}
         for pid, sid in pids.items():
             if pid in background or sid not in matches or processes.get(pid, {}).get("resumed"):
+                if environments.get(pid) and sid in matches:
+                    self._note_link_skip("environment", self.relation_key(matches[sid]["backend"], sid),
+                                         "background" if pid in background else "resumed")
                 continue
             environment = environments.get(pid)
             if not environment:
@@ -16616,10 +16657,12 @@ class Bridge:
             if not parent_key:
                 continue
             if parent_key == child_key or not self._process_link_project_matches(parent_key, child_key):
+                self._note_link_skip("environment", child_key, "project_mismatch")
                 continue
             try:
                 self.session_links.add(parent_key, child_key, *lease)
             except ValueError:
+                self._note_link_skip("environment", child_key, "link_refused")
                 continue  # An immutable existing opener is never rewritten.
             if lease:
                 self.log.info("sessions.environment_link opener=%s opened=%s", parent_key, child_key)
@@ -16723,7 +16766,7 @@ class Bridge:
             return None
         directory = self._relation_directory(child_key, directory)
         if not isinstance(directory, str) or not policy.is_task(directory):
-            return None
+            return None  # Not a sprint lane at all: nothing to report.
         cache = self.__dict__.setdefault("sprint_opener_cache", {})
         token = (child_key, started)
         now = time.monotonic()
@@ -16731,7 +16774,8 @@ class Bridge:
         if cached and (cached[0] or now - cached[1] < OPENER_NEGATIVE_RETRY):
             return cached[0]
         scored = []
-        for key in self._sprint_leader_candidates(directory):
+        leaders = self._sprint_leader_candidates(directory)
+        for key in leaders:
             # The sprint match is the project evidence (worktrees differ by
             # design); a cycle is still rejected by the ledger on write.
             if key == child_key:
@@ -16742,6 +16786,10 @@ class Bridge:
         result = scored[0] if len(scored) == 1 else None
         if len(scored) > 1:
             self.log.info("sessions.sprint_link ambiguous opened=%s candidates=%d", child_key, len(scored))
+        elif not scored:
+            self._note_link_skip("sprint", child_key,
+                                 "no_leader_activity_before_start" if leaders else "no_leader_candidates",
+                                 len(leaders))
         if len(cache) >= 1024:
             cache.clear()
         cache[token] = (result, now)
@@ -16776,6 +16824,8 @@ class Bridge:
             parent_key = self._infer_sprint_opener(child_key, started, row.get("cwd"))
             if parent_key and self._add_sprint_link(parent_key, child_key, pid, started):
                 linked[child_key] = parent_key
+            elif parent_key:
+                self._note_link_skip("sprint", child_key, "link_refused")
 
     def _link_sprint_lanes_of(self, leader_key, directory=None):
         """Before a check of a sprint leader, link its still-running unlinked lanes."""
@@ -16804,6 +16854,92 @@ class Bridge:
                     self._add_sprint_link(parent_key, child_key, pid, started)
         except Exception as error:
             log_internal_error(self.log, "sessions.sprint_link_error", error)
+
+    # 184: a sprint leader archived while quiet, then resumed -----------------
+    OPENCODE_RESTORE_RETRY = 60
+    OPENCODE_RESTORE_SCAN = 30
+    OPENCODE_RESTORE_MARGIN = 2000  # ms: archiving itself touches time_updated
+
+    def _opencode_archived_rows(self, sids):
+        """{sid: (directory, time_archived ms)} of natively archived sessions among ``sids``."""
+        found = {}
+        marks = ",".join("?" for _ in sids)
+        for table in ("session_v2", "session"):
+            rows = self._opencode_rows("SELECT id,directory,time_archived FROM " + table +
+                                       " WHERE time_archived>0 AND id IN (" + marks + ")", tuple(sids))
+            for sid, directory, archived in rows or ():
+                if isinstance(sid, str) and isinstance(archived, (int, float)):
+                    found.setdefault(sid, (directory, archived))
+        return found
+
+    def _opencode_resumed_after_archive(self):
+        """Archived sessions with real messages written after the archive (recent only)."""
+        horizon = int((time.time() - 600) * 1000)
+        found = {}
+        for table in ("session_v2", "session"):
+            rows = self._opencode_rows(
+                "SELECT id,directory,time_archived FROM " + table +
+                " WHERE time_archived>0 AND time_updated>? AND time_updated>time_archived+?",
+                (horizon, self.OPENCODE_RESTORE_MARGIN), deadline=0.5)
+            for sid, directory, archived in rows or ():
+                if not (isinstance(sid, str) and isinstance(archived, (int, float))):
+                    continue
+                for source in ("session_message", "message"):
+                    seen = self._opencode_rows(
+                        "SELECT 1 FROM " + source + " WHERE session_id=? AND time_created>? LIMIT 1",
+                        (sid, archived + self.OPENCODE_RESTORE_MARGIN))
+                    if seen:
+                        found.setdefault(sid, (directory, archived))
+                        break
+        return found
+
+    def _sync_opencode_restores(self, processes, pids, matches, background):
+        """Un-archive an auto/native-archived OpenCode session that is live again.
+
+        A session the user archived by hand (``archived_by=manual``) or force
+        closed is never restored. Runs the HTTP call off the scan thread.
+        """
+        moment = time.monotonic()
+        attempts = self.__dict__.setdefault("opencode_restore_attempts", {})
+        live = {sid for pid, sid in pids.items()
+                if pid not in background and sid in matches and matches[sid].get("backend") == "opencode"
+                and re.fullmatch(r"ses_[A-Za-z0-9_-]+", sid)}
+        candidates = {}
+        if live:
+            candidates.update(self._opencode_archived_rows(sorted(live)))
+        if moment - self.__dict__.get("opencode_restore_scan_at", -1e9) >= self.OPENCODE_RESTORE_SCAN:
+            self.opencode_restore_scan_at = moment
+            for sid, row in self._opencode_resumed_after_archive().items():
+                candidates.setdefault(sid, row)
+        todo = []
+        for sid, (directory, _) in candidates.items():
+            if moment - attempts.get(sid, -1e9) < self.OPENCODE_RESTORE_RETRY:
+                continue
+            flag = self.flag(sid)
+            if flag.get("forceClosedAt") or (flag.get("archived") and flag.get("archivedBy") == "manual"):
+                self._note_link_skip("restore", "opencode:" + sid, "manual_archive")
+                continue
+            attempts[sid] = moment
+            todo.append({"id": sid, "directory": directory, "backend": "opencode"})
+        if len(attempts) > 1024:
+            attempts.clear()
+        if todo:
+            threading.Thread(target=self._restore_opencode_sessions, args=(todo,), daemon=True).start()
+
+    def _restore_opencode_sessions(self, sessions):
+        for session in sessions:
+            try:
+                ok = self._archive_opencode(session, restore=True)
+            except Exception as error:
+                log_internal_error(self.log, "sessions.restore_error", error)
+                continue
+            key = "opencode:" + session["id"]
+            if ok:
+                try:
+                    self.session_links.observe(key, False)
+                except Exception as error:
+                    log_internal_error(self.log, "sessions.restore_error", error)
+            self.log.info("sessions.archive_restore opened=%s ok=%s", key, bool(ok))
 
     def inspect_session(self, sid, force=False):
         """Refresh just the visible/sending session, independently of list scans."""
@@ -19795,8 +19931,11 @@ class Bridge:
         """Interrupt and archive one verified OpenCode session through its local server."""
         return self._archive_opencode(session, interrupt=True)
 
-    def _archive_opencode(self, session, interrupt=False):
-        """Archive one verified native session; only force close interrupts it."""
+    def _archive_opencode(self, session, interrupt=False, restore=False):
+        """Archive (or, with ``restore``, un-archive) one verified native session.
+
+        Only force close interrupts it; a restore never does.
+        """
         base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
         sid = session["id"]
         directory = session.get("directory")
@@ -19825,7 +19964,11 @@ class Bridge:
                         pass
                 except OSError:
                     stopped = False
-            body = {"archived": True} if prefix else {"time": {"archived": int(time.time() * 1000)}}
+            archived = not restore
+            if prefix:
+                body = {"archived": archived}
+            else:
+                body = {"time": {"archived": int(time.time() * 1000) if archived else 0}}
             try:
                 request = Request(api + query, encode(body).encode(), {"Content-Type": "application/json"},
                                   method="PATCH")
@@ -19834,8 +19977,8 @@ class Bridge:
                 with urlopen(api + query, timeout=2) as response:
                     row = json.load(response)
                 row = row.get("data", row)
-                return bool(stopped and row.get("id") == sid and
-                            (row.get("archived") or (row.get("time") or {}).get("archived")))
+                now_archived = bool(row.get("archived") or (row.get("time") or {}).get("archived"))
+                return bool(stopped and row.get("id") == sid and now_archived == archived)
             except (OSError, ValueError, AttributeError):
                 return False
         return False
