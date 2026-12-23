@@ -286,7 +286,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Đang chạy ở terminal'), findsOneWidget);
-      expect(find.text('Đang chạy ở terminal · Đang nghỉ'), findsOneWidget);
+      expect(find.text('Terminal · Đang nghỉ'), findsOneWidget);
       expect(find.text('Chờ bạn: Duyệt tác vụ'), findsOneWidget);
       expect(find.text('Đã hoàn tất'), findsOneWidget);
       expect(find.text('Đang nghỉ'), findsOneWidget);

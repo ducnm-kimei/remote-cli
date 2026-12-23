@@ -15,6 +15,10 @@ class LockedCursor:
     def __init__(self, cursor, check):
         self.cursor, self.check = cursor, check
 
+    @property
+    def rowcount(self):
+        return self.cursor.rowcount
+
     def fetchone(self):
         self.check()
         return self.cursor.fetchone()

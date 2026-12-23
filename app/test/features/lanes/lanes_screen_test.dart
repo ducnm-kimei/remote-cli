@@ -70,6 +70,10 @@ void main() {
               routes: [
                 GoRoute(path: '/', builder: (_, _) => const SizedBox.shrink()),
                 GoRoute(
+                  path: '/chat',
+                  builder: (_, _) => const SizedBox.shrink(),
+                ),
+                GoRoute(
                   path: '/servers/:id',
                   builder: (_, state) =>
                       LanesScreen(serverId: state.pathParameters['id']!),
@@ -542,7 +546,14 @@ void main() {
     expect(find.byKey(const ValueKey('lane-list')), findsNothing);
     await tester.tap(find.byTooltip('Về danh sách lane'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('lane-list')), findsOneWidget);
+    final uri = container
+        .read(routerProvider)
+        .routeInformationProvider
+        .value
+        .uri;
+    expect(uri.path, '/chat');
+    expect(uri.queryParameters['serverId'], server.id);
+    expect(find.byType(ChatScreen), findsNothing);
   });
 
   testWidgets(

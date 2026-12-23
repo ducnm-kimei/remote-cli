@@ -33,6 +33,8 @@ void main() {
     );
   });
   test('compares numeric semver components instead of strings', () {
+    expect(compareSemver('1.5.9', '1.5.10'), lessThan(0));
+    expect(compareSemver('1.5.10', '1.5.9'), greaterThan(0));
     expect(compareSemver('1.9.0', '1.19.0'), lessThan(0));
     expect(compareSemver('1.20.0', '1.19.0'), greaterThan(0));
     expect(compareSemver('1.19.0', '1.19.0'), 0);

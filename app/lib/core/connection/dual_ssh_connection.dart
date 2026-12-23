@@ -23,6 +23,7 @@ bool urgentHttpRequest(String method, String target) {
     '/permission/request',
     '/question',
     '/form',
+    '/bypass-permissions',
     '/session/status',
     '/session/active',
   }.contains(path)) {

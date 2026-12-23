@@ -510,18 +510,24 @@ def guarded_upgrade():
     current = request(health_path)
     managed = current.get('managedBridge') is True
     manual = data.get('migrateLegacy') is True
-    if managed and current.get('scriptSha256') == digest:
-        return 'updated'
     def version(value):
         return tuple(int(part) for part in value.split('.'))
     match = re.search(rb'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', source, re.M)
     if not match or version(match[1].decode()) < version(current['version']):
         return 'unchanged'
+    if not managed and not current.get('guardedUpgrade') and not manual:
+        return 'legacy'
+    # This endpoint returns the startup digest, never the disposable legacy
+    # helper's compatibility hash. Unknown identity cannot prove a rollback.
+    previous_hash = current.get('scriptSha256')
+    if not isinstance(previous_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', previous_hash):
+        return 'runtime_sha_unknown'
+    if managed and previous_hash == digest:
+        return 'updated'
     if not current.get('guardedUpgrade') and not manual:
         return 'legacy'
     active_path = target if managed else target.with_name('rc_bridge.py')
     rollback = target.with_name('rc_bridge_rollback.py')
-    previous_hash = current.get('scriptSha256')
     existing = active_path.read_bytes() if active_path.is_file() else None
     previous = existing
     backup = rollback.read_bytes() if rollback.is_file() else None
@@ -889,9 +895,12 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
     _upgradeNotice = null;
     _legacyUpgrade = false;
     final comparison = compareSemver(bundledVersion, existing.version);
-    if (comparison < 0 || (comparison == 0 && existing.managedBridge)) {
+    if (comparison < 0) {
       return existing;
     }
+    // Equal versions can contain different releases. The guarded helper hashes
+    // the bundle with Python and compares the verified /info bootstrap identity
+    // under the upgrade lock; equal bytes never prepare or stop the listener.
     final upgrade = await _bind(
       executor.execStreaming(
         guardedUpgradeCommand,
@@ -914,7 +923,8 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
     _legacyUpgrade =
         status == 'legacy' || (migrateLegacy && status != 'updated');
     _upgradeNotice = switch (status) {
-      'busy' => 'Bridge sẽ cập nhật khi các lượt đang chạy kết thúc.',
+      'busy' => 'Bridge đang bận hoặc còn yêu cầu chờ duyệt. Sẽ thử cập nhật lại khi an toàn; hãy duyệt tay các yêu cầu đang chờ.',
+      'runtime_sha_unknown' => 'Cần cập nhật bridge nhưng chưa xác minh được SHA của mã đang chạy. Không tự thay mã hoặc khôi phục; hãy kiểm tra bridge trước khi cập nhật thủ công.',
       'legacy' => 'Bridge cũ cần khởi động lại thủ công. Hãy kết thúc các lượt đang chạy trước khi cập nhật.',
       'rollback_missing' => 'File bridge trên server đã bị thay đổi. Cần bản khôi phục rc_bridge_rollback.py khớp với bridge đang chạy. Bridge hiện tại vẫn hoạt động.',
       'rolled_back' => 'Bridge mới không khởi động được. Đã phục hồi bản cũ.',

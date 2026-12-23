@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:remote_cli/core/bridge/bootstrap.dart';
+import 'package:remote_cli/features/lanes/bridge_connection_provider.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/agents/multi_agent_client.dart';
 import 'package:remote_cli/core/bridge/bridge_session_client.dart';
@@ -254,6 +256,7 @@ class AutomationHarness {
     bool bridgeAutomation = false,
     bool openCodeBridge = false,
     bool clientAvailable = true,
+    RcBridgeConnection? transport,
   }) : storage = storage ?? FakeSecureStore() {
     claude = AutomationBridgeClient(
       AgentBackendId.claude,
@@ -285,6 +288,9 @@ class AutomationHarness {
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(this.storage),
+        if (transport != null)
+          bridgeTransportProvider('server')
+              .overrideWith((ref) async => transport),
         laneClientProvider('server').overrideWith(
           (ref) => ref.watch(clientAvailabilityProvider) ? client : null,
         ),

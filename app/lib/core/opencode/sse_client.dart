@@ -78,6 +78,7 @@ class SseClient {
     try {
       while (!_closed) {
         TunnelHttpOperation? operation;
+        var streaming = false;
         try {
           operation = _scope.open(exclusive: 'sse');
           _operation = operation;
@@ -105,6 +106,7 @@ class SseClient {
           if (reconnecting) _emit(const OpencodeEvent(type: 'reconnected'));
           reconnecting = false;
           final v2 = OpencodeV2EventAdapter();
+          streaming = true;
           await for (final json in parseSse(response.timeout(idleTimeout))) {
             if (_closed) break;
             attempt = 0;
@@ -121,13 +123,16 @@ class SseClient {
             _notifyTransportFailure();
           }
         } on TimeoutException {
-          // A quiet SSE stream without heartbeats is not a broken SSH tunnel;
-          // SshKeepalive monitors tunnel health. Silently reopen the stream.
           operation?.close();
           if (_closed || _scope.closed || operation?.superseded == true) {
             break;
           }
-          continue;
+          // A quiet SSE stream without heartbeats is not a broken SSH tunnel;
+          // SshKeepalive monitors tunnel health. Silently reopen the stream.
+          // Managed clients, and requests that never got a response, must
+          // report the loss instead of looping unnoticed.
+          if (streaming && reconnectAutomatically) continue;
+          _notifyTransportFailure();
         } catch (_) {
           operation?.close();
           // The app delegates to ConnectionManager; standalone clients may retry.

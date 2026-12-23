@@ -11,10 +11,12 @@ import '../../ui/widgets/grouped_page.dart';
 import '../../ui/widgets/widgets.dart';
 import '../handoff/handoff_policy.dart';
 import '../handoff/handoff_repository.dart';
+import '../lanes/bridge_connection_provider.dart';
 import '../servers/provider_profile.dart';
 import '../servers/provider_repository.dart';
 import '../servers/server_repository.dart';
 import '../servers/server_cli_settings.dart';
+import '../servers/server_profile.dart';
 import 'app_settings.dart';
 import 'permission_rules_screen.dart';
 import 'settings_controller.dart';
@@ -27,8 +29,18 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String? _serverId;
+  String? _bypassServerId;
   bool _saving = false;
   bool _enablingNotifications = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // A chat below this screen may still hold an older answer.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) ref.invalidate(bypassPermissionsProvider);
+    });
+  }
 
   Future<void> _enableNotifications() async {
     setState(() => _enablingNotifications = true);
@@ -71,6 +83,105 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ],
     ),
   );
+
+  Future<void> _setBypass(String serverId, bool enabled) async {
+    if (enabled) {
+      final confirmed = await showCupertinoDialog<bool>(
+        context: context,
+        builder: (context) => CupertinoAlertDialog(
+          title: const Text('Bỏ qua quyền?'),
+          content: const Text(
+            'Agent sẽ chạy lệnh, sửa/xoá file, merge trên server mà không hỏi. Codex chạy không sandbox. Luật duyệt và Auto merge không còn tác dụng.',
+          ),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Huỷ'),
+            ),
+            CupertinoDialogAction(
+              key: const ValueKey('bypass-permissions-confirm'),
+              isDestructiveAction: true,
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Bật'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    if (!mounted) return;
+    final client = ref
+        .read(bridgeTransportProvider(serverId))
+        .asData
+        ?.value
+        ?.client;
+    if (client == null) throw StateError('Bridge disconnected');
+    try {
+      await client.setBypassPermissions(enabled);
+    } finally {
+      // Show what the bridge says now, including after a lost reply.
+      if (mounted) {
+        ref.invalidate(bypassPermissionsProvider(serverId));
+        await ref
+            .read(bypassPermissionsProvider(serverId).future)
+            .then<void>((_) {}, onError: (_) {});
+      }
+    }
+  }
+
+  Widget _bypassSection(List<ServerProfile> servers) {
+    final server =
+        servers.where((s) => s.id == _bypassServerId).firstOrNull ??
+        servers.first;
+    final connected =
+        ref.watch(bridgeTransportProvider(server.id)).asData?.value != null;
+    final state = ref.watch(bypassPermissionsProvider(server.id));
+    final value = connected ? state.value : null;
+    final String subtitle;
+    if (!connected || (state.hasError && value == null)) {
+      subtitle = 'Chưa kết nối';
+    } else if (value == null && !state.isLoading) {
+      subtitle = 'Cần cập nhật bridge';
+    } else {
+      subtitle =
+          'Claude, OpenCode, Antigravity, Codex và phiên con không hỏi xin quyền';
+    }
+    return GroupedSection(
+      title: 'Quyền của agent',
+      children: [
+        _value('bypass-server', 'Server', server.name, () async {
+          final id = await showCupertinoModalPopup<String>(
+            context: context,
+            builder: (context) => CupertinoActionSheet(
+              title: const Text('Server'),
+              actions: [
+                for (final server in servers)
+                  CupertinoActionSheetAction(
+                    onPressed: () => Navigator.pop(context, server.id),
+                    child: Text(server.name),
+                  ),
+              ],
+              cancelButton: CupertinoActionSheetAction(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Huỷ'),
+              ),
+            ),
+          );
+          if (!mounted || id == null) return;
+          ref.invalidate(bypassPermissionsProvider(id));
+          setState(() => _bypassServerId = id);
+        }),
+        _switch(
+          'bypass-permissions',
+          'Bỏ qua quyền',
+          value == true,
+          (enabled) => _setBypass(server.id, enabled),
+          subtitle: subtitle,
+          enabled: value != null,
+        ),
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) => GroupedPage(
@@ -122,8 +233,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       GroupedRow(
         key: ValueKey(key),
         title: Text(title),
-        trailing: Text(
+        detail: Text(
           value,
+          textAlign: TextAlign.end,
           style: TextStyle(
             fontSize: 17,
             color: IosColors.resolve(IosColors.secondaryLabel, context),
@@ -198,6 +310,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
           ],
         ),
+      if (servers.isNotEmpty) _bypassSection(servers),
       GroupedSection(
         title: 'Chạy nền',
         footer: const Text('App không lưu và không gửi vị trí của bạn đi đâu.'),

@@ -54,7 +54,9 @@ def safe(thread, params):
         sandbox = {"type": "workspaceWrite", "networkAccess": config["network_access"],
                    "writableRoots": config["writable_roots"], "excludeSlashTmp": config["exclude_slash_tmp"],
                    "excludeTmpdirEnvVar": config["exclude_tmpdir_env_var"]}
-    return {"thread": thread, "approvalPolicy": "untrusted", "approvalsReviewer": "user",
+    if params.get("sandbox") == "danger-full-access":
+        sandbox = {"type": "dangerFullAccess"}
+    return {"thread": thread, "approvalPolicy": params.get("approvalPolicy", "untrusted"), "approvalsReviewer": "user",
             "sandbox": sandbox}
 
 
@@ -79,7 +81,10 @@ for line in sys.stdin:
     elif method == "configRequirements/read":
         assert params is None
         allowed = {"managed-read-only": ["read-only"], "managed-no-workspace": ["danger-full-access"]}.get(mode)
-        reply(rid, requirements={"allowedSandboxModes": allowed} if allowed else None)
+        requirements = {"allowedSandboxModes": allowed} if allowed else None
+        if mode == "managed-no-never":
+            requirements = {"allowedApprovalPolicies": ["untrusted"]}
+        reply(rid, requirements=requirements)
     elif method == "thread/start":
         native = str(uuid.uuid4())
         at = int(time.time())

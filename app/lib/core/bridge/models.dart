@@ -62,6 +62,7 @@ class BridgeCapabilities extends UnmodifiableMapView<String, dynamic> {
   bool get history => this['history'] == true;
   bool get imageInput => this['imageInput'] == true;
   bool get terminalQueue => this['terminalQueue'] == true;
+  bool get messageQueue => this['messageQueue'] == true;
   bool get bgAttach => this['bgAttach'] == true;
   bool get permissionAutomation => this['permissionAutomation'] == true;
   bool get automationRules => this['automationRules'] == true;
@@ -481,6 +482,9 @@ class BridgeInfo {
       pid = json['pid'] as int,
       managedBridge = json['managedBridge'] == true,
       automationRules = json['automationRules'] == true,
+      bypassPermissions = json['bypassPermissions'] is bool
+          ? json['bypassPermissions'] as bool
+          : null,
       scriptSha256 = json['scriptSha256'] is String
           ? json['scriptSha256'] as String
           : null,
@@ -496,6 +500,9 @@ class BridgeInfo {
   final int pid;
   final bool managedBridge;
   final bool automationRules;
+
+  /// Null when the bridge is too old to support bypassing permissions.
+  final bool? bypassPermissions;
   final String? scriptSha256;
   final int? autoArchiveMinutes;
   final BridgeOpencodeStatus? opencode;
@@ -598,9 +605,7 @@ class BridgeRulePreviewResult {
         decision: (json['decision'] as String?) ?? 'ask',
         reason: json['reason'] as String?,
         matchedRule: json['matchedRule'] is Map<String, dynamic>
-            ? BridgeAutomationRule.fromJson(
-                bridgeObject(json['matchedRule']),
-              )
+            ? BridgeAutomationRule.fromJson(bridgeObject(json['matchedRule']))
             : null,
       );
 
@@ -966,6 +971,8 @@ class TerminalQueueItem {
     this.mode = TerminalQueueMode.idle,
     this.reason,
     required this.createdAt,
+    this.deliverer,
+    this.attachments = const [],
   });
 
   factory TerminalQueueItem.fromJson(Map<String, dynamic> json) =>
@@ -983,6 +990,13 @@ class TerminalQueueItem {
         createdAt:
             DateTime.tryParse(json['createdAt'] as String? ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        deliverer: json['deliverer'] is String
+            ? json['deliverer'] as String
+            : null,
+        attachments: [
+          for (final row in (json['attachments'] as List? ?? const []))
+            if (row is Map) Map<String, dynamic>.from(row),
+        ],
       );
 
   final String id;
@@ -994,6 +1008,13 @@ class TerminalQueueItem {
   /// Why the bridge still has not typed this message, when it knows.
   final String? reason;
   final DateTime createdAt;
+
+  /// How the bridge delivers this item (`terminal`, `runtime`, `none`, …).
+  final String? deliverer;
+
+  /// Images of an app-local item, as `ChatImageAttachment` JSON. Never sent to
+  /// the bridge queue.
+  final List<Map<String, dynamic>> attachments;
 
   TerminalQueueItem copyWith({
     TerminalQueueItemState? state,
@@ -1010,6 +1031,8 @@ class TerminalQueueItem {
     mode: mode ?? this.mode,
     reason: clearReason ? null : reason ?? this.reason,
     createdAt: createdAt,
+    deliverer: deliverer,
+    attachments: attachments,
   );
 
   Map<String, dynamic> toJson() => {
@@ -1020,6 +1043,8 @@ class TerminalQueueItem {
     'mode': mode.name,
     'reason': ?reason,
     'createdAt': createdAt.toUtc().toIso8601String(),
+    'deliverer': ?deliverer,
+    if (attachments.isNotEmpty) 'attachments': attachments,
   };
 }
 
@@ -1114,7 +1139,10 @@ class SystemCpuStats {
       percent: (json['percent'] as num?)?.toDouble(),
       cores: (json['cores'] as num?)?.toInt() ?? 1,
       loadAvg: rawLoad is List
-          ? [for (final value in rawLoad) if (value is num) value.toDouble()]
+          ? [
+              for (final value in rawLoad)
+                if (value is num) value.toDouble(),
+            ]
           : const [],
       temperatureC: (json['temperatureC'] as num?)?.toDouble(),
     );
@@ -1238,13 +1266,22 @@ class SystemStats {
       cpu: SystemCpuStats.fromJson(bridgeObject(json['cpu'])),
       memory: SystemMemoryStats.fromJson(bridgeObject(json['memory'])),
       disks: rawDisks is List
-          ? [for (final row in rawDisks) SystemDiskStats.fromJson(bridgeObject(row))]
+          ? [
+              for (final row in rawDisks)
+                SystemDiskStats.fromJson(bridgeObject(row)),
+            ]
           : const [],
       topCpu: rawTopCpu is List
-          ? [for (final row in rawTopCpu) SystemProcessStat.fromJson(bridgeObject(row))]
+          ? [
+              for (final row in rawTopCpu)
+                SystemProcessStat.fromJson(bridgeObject(row)),
+            ]
           : const [],
       topMemory: rawTopMem is List
-          ? [for (final row in rawTopMem) SystemProcessStat.fromJson(bridgeObject(row))]
+          ? [
+              for (final row in rawTopMem)
+                SystemProcessStat.fromJson(bridgeObject(row)),
+            ]
           : const [],
       collectedAt: collectedMs != null
           ? DateTime.fromMillisecondsSinceEpoch(collectedMs)

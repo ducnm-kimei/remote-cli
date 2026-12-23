@@ -776,49 +776,50 @@ void main() {
       },
     );
 
-    testWidgets('bg attach button sits at the right edge of the model row', (
-      tester,
-    ) async {
-      final bridge = _MetadataBridge()
-        ..kind = 'bg'
-        ..bgAttachCapability = true
-        ..queueCapability = true;
-      final client = _client(bridge);
-      final lane = _lane(client, bridge);
-      final container = ProviderContainer(
-        overrides: [
-          secureStoreProvider.overrideWithValue(FakeSecureStore()),
-          progressPromptProvider.overrideWith((ref) async => null),
-          laneClientProvider('server').overrideWithValue(client),
-          lanesControllerProvider('server').overrideWith(
-            () => FakeLanesController(
-              'server',
-              LaneState(lanes: {lane.id: lane}),
+    testWidgets(
+      'a background session no longer offers a manual attach control',
+      (tester) async {
+        final bridge = _MetadataBridge()
+          ..kind = 'bg'
+          ..bgAttachCapability = true
+          ..queueCapability = true;
+        final client = _client(bridge);
+        final lane = _lane(client, bridge);
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            progressPromptProvider.overrideWith((ref) async => null),
+            laneClientProvider('server').overrideWithValue(client),
+            lanesControllerProvider('server').overrideWith(
+              () => FakeLanesController(
+                'server',
+                LaneState(lanes: {lane.id: lane}),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        addTearDown(bridge.close);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: ChatScreen(serverId: 'server', lane: lane),
             ),
           ),
-        ],
-      );
-      addTearDown(container.dispose);
-      addTearDown(bridge.close);
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: MaterialApp(
-            theme: IosTheme.material(Brightness.light),
-            home: ChatScreen(serverId: 'server', lane: lane),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
 
-      final button = find.byKey(const ValueKey('bg-attach-button'));
-      final screen = tester.getSize(find.byType(ChatScreen));
-      expect(find.byTooltip('Chọn model'), findsOneWidget);
-      expect(tester.getTopRight(button).dx, screen.width - 8);
-      await tester.pumpWidget(const SizedBox());
-      container.dispose();
-      await tester.pump();
-    });
+        expect(find.byKey(const ValueKey('bg-attach-button')), findsNothing);
+        expect(find.text('Gắn điều khiển'), findsNothing);
+        expect(find.text('Gắn'), findsNothing);
+        expect(find.byTooltip('Chọn model'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+        container.dispose();
+        await tester.pump();
+      },
+    );
 
     testWidgets(
       'only an injectable rcc session switches the composer to the queue',
@@ -864,7 +865,7 @@ void main() {
           findsOneWidget,
         );
         expect(find.byKey(const ValueKey('rcc-queue-hint')), findsNothing);
-        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+        expect(find.text('rcc'), findsNothing);
         expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
 
         bridge.injectable = true;
@@ -873,10 +874,12 @@ void main() {
             .refresh();
         await tester.pumpAndSettle();
 
-        expect(find.textContaining('Phiên mở qua rcc'), findsOneWidget);
-        expect(find.byKey(const ValueKey('queue-mode')), findsOneWidget);
-        expect(find.byKey(const ValueKey('queue-send')), findsOneWidget);
-        expect(find.byKey(const ValueKey('chat-send')), findsNothing);
+        expect(find.text('rcc'), findsOneWidget);
+        // The old "Gửi khi rảnh / Dừng và gửi ngay" picker is gone.
+        expect(find.byKey(const ValueKey('queue-mode')), findsNothing);
+        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+        expect(find.text('Gửi khi rảnh'), findsNothing);
+        expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
         await tester.pumpWidget(const SizedBox());
         container.dispose();
         await tester.pump();
@@ -922,17 +925,17 @@ void main() {
             .restored;
         await tester.pump();
         final before = bridge.queueReads;
-        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+        expect(find.text('rcc'), findsNothing);
 
         await tester.pump(const Duration(seconds: 30));
         await tester.pump(const Duration(milliseconds: 100));
         expect(bridge.queueReads, greaterThan(before));
-        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+        expect(find.text('rcc'), findsNothing);
 
         bridge.injectable = true;
         await tester.pump(const Duration(seconds: 30));
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('queue-send')), findsOneWidget);
+        expect(find.text('rcc'), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox());
         final stopped = bridge.queueReads;
@@ -1026,7 +1029,7 @@ void main() {
             .read(terminalQueueControllerProvider(key).notifier)
             .restored;
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('queue-send')), findsOneWidget);
+        expect(find.text('rcc'), findsOneWidget);
 
         bridge
           ..live = false
@@ -1040,7 +1043,7 @@ void main() {
           container.read(terminalQueueControllerProvider(key)).injectable,
           isTrue,
         );
-        expect(find.byKey(const ValueKey('queue-send')), findsNothing);
+        expect(find.text('rcc'), findsNothing);
         expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox());

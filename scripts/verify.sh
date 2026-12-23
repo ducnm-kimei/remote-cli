@@ -22,7 +22,9 @@ if [[ -f app/pubspec.yaml ]]; then
     && flutter test --no-pub) || fail=1
 fi
 
-python3 -m unittest discover bridge/tests || fail=1
+python_test_args=(discover bridge/tests)
+if [[ "${VERIFY_PYTHON_VERBOSE:-0}" == 1 ]]; then python_test_args+=(-v); fi
+python3 -m unittest "${python_test_args[@]}" || fail=1
 
 for p in $(git ls-files --cached --others --exclude-standard '*/package.json' 'package.json'); do
   d="$(dirname "$p")"

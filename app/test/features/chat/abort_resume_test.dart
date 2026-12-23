@@ -16,6 +16,7 @@ import 'package:remote_cli/core/storage/outbox_store.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
+import 'package:remote_cli/features/chat/terminal_queue_controller.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/handoff/handoff_controller.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
@@ -555,13 +556,17 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('chat-send-busy')));
       await tester.tap(find.byKey(const ValueKey('chat-send-busy')));
       await tester.pump();
-      final outbox = container.read(outboxControllerProvider('server'));
-      expect(outbox.items, hasLength(1));
-      final id = outbox.items.single.messageId;
+      // The session is mid-turn, so the message waits in the send queue (one
+      // bubble, nothing on the wire) instead of racing the pending abort.
+      final queueKey = (serverId: 'server', sessionId: chatKey.sessionId);
+      final queued = container
+          .read(terminalQueueControllerProvider(queueKey))
+          .items;
+      expect(queued, hasLength(1));
+      expect(container.read(outboxControllerProvider('server')).items, isEmpty);
       expect(native.prompts, isEmpty);
       expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
-      expect((await OutboxStore(storage).read('server')).single.messageId, id);
-      // Cancellation events belong to the old turn, not this waiting delivery.
+      // Cancellation events belong to the old turn, not this waiting message.
       for (var replay = 0; replay < 2; replay++) {
         lanes.emitEvent(
           chatEvent('session.error', {
@@ -571,16 +576,28 @@ void main() {
       }
       await tester.pump();
       expect(
-        container.read(outboxControllerProvider('server')).items.single.status,
-        OutboxStatus.sending,
+        container.read(terminalQueueControllerProvider(queueKey)).items,
+        hasLength(1),
       );
       native.stopGate!.complete();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(native.aborts, 1);
-      expect(native.prompts.single['messageID'], id);
+      native.statuses.clear();
+      lanes.emitEvent(
+        chatEvent('session.status', {
+          'status': {'type': 'idle'},
+        }),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(native.prompts.single['text'], 'Tiếp tục sau Abort');
       expect(native.prompts.single['sessionID'], chatKey.sessionId);
       expect(native.prompts.single['directory'], '/project');
+      expect(
+        container.read(terminalQueueControllerProvider(queueKey)).items,
+        isEmpty,
+      );
       expect(
         container.read(outboxControllerProvider('server')).items.single.status,
         OutboxStatus.accepted,
@@ -597,6 +614,8 @@ void main() {
       expect(native.replies, isEmpty);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
+      // Let the queue's delivery hold elapse so no timer outlives the test.
+      await tester.pump(const Duration(seconds: 3));
       disposeContainer();
       await tester.pump();
     },

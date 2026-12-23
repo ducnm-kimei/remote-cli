@@ -36,9 +36,13 @@ String composeTranscriptText({
   return joinTranscriptSegments(committed, partial);
 }
 
+final _endsOpen = RegExp(r'[\s(\[{"“‘]$');
+final _startsClosed = RegExp(r'^[\s.,;:!?…)\]}"”’]');
+
 /// Inserts [insertion] into [originalText] at the cursor/selection range
 /// `[selectionStart, selectionEnd]` and returns the updated text plus the
-/// new cursor offset positioned right after the inserted text.
+/// new cursor offset positioned right after the inserted text. A space is added
+/// on either side when the insertion would otherwise run into a word.
 TextInsertionResult insertTextAtCursor({
   required String originalText,
   required int selectionStart,
@@ -64,9 +68,21 @@ TextInsertionResult insertTextAtCursor({
     return TextInsertionResult(text: '$before$after', cursorOffset: start);
   }
 
-  final nextText = '$before$insertion$after';
+  final lead =
+      before.isEmpty ||
+          _endsOpen.hasMatch(before) ||
+          _startsClosed.hasMatch(insertion)
+      ? ''
+      : ' ';
+  final trail =
+      after.isEmpty ||
+          _endsOpen.hasMatch(insertion) ||
+          _startsClosed.hasMatch(after)
+      ? ''
+      : ' ';
+  final inserted = '$lead$insertion$trail';
   return TextInsertionResult(
-    text: nextText,
-    cursorOffset: before.length + insertion.length,
+    text: '$before$inserted$after',
+    cursorOffset: before.length + inserted.length,
   );
 }

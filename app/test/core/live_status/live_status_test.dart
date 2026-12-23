@@ -327,7 +327,7 @@ void main() {
       expect(channel.updatedPayloads.length, 1);
       expect(channel.updatedPayloads.first.$1, 'existing-1');
 
-      // 3. Becomes idle -> ends after idleEndDelay with "Đã xong" & 15 min dismissal.
+      // 3. Becomes idle -> ends after idleEndDelay with "Hoàn thành" & 2 min dismissal.
       const idleSummary = LiveStatusSummary(
         running: 0,
         waiting: 0,
@@ -339,8 +339,8 @@ void main() {
       await controller.onSummaryChanged(idleSummary);
       await Future<void>.delayed(const Duration(milliseconds: 90));
       expect(channel.endedPayloads.length, 1);
-      expect(channel.endedPayloads.first.$2['headline'], 'Đã xong');
-      expect(channel.endedPayloads.first.$2['dismissAfterSeconds'], 900);
+      expect(channel.endedPayloads.first.$2['headline'], 'Hoàn thành');
+      expect(channel.endedPayloads.first.$2['dismissAfterSeconds'], 120);
       expect(controller.activeActivityId, isNull);
     });
   });
