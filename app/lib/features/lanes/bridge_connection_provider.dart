@@ -185,6 +185,17 @@ final bridgeTransportProvider =
       return connection;
     }, retry: (count, error) => null);
 
+/// Server-wide permission bypass as reported by the bridge's `/info`; null when
+/// disconnected or unsupported. Never stored on the device.
+final bypassPermissionsProvider = FutureProvider.autoDispose
+    .family<bool?, String>((ref, serverId) async {
+      final connection = await ref.watch(
+        bridgeTransportProvider(serverId).future,
+      );
+      if (connection == null) return null;
+      return (await connection.client.info()).bypassPermissions;
+    }, retry: (count, error) => null);
+
 final bridgeOpencodeUpdateProvider = StreamProvider.autoDispose
     .family<OpencodeUpdateStatus?, String>((ref, serverId) {
       final connection = ref

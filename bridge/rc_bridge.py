@@ -2900,6 +2900,19 @@ def opener_environment(environment):
     return session_ref(value) if value else None
 
 
+def install_link_wrappers(state):
+    directory = Path(state) / "link-bin"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name in ("claude", "opencode", "agy", "codex"):
+        wrapper = directory / name
+        text = "#!/usr/bin/env bash\nset -euo pipefail\nexec " + shlex.quote(sys.executable) + " " + shlex.quote(
+            str(Path(__file__).resolve())) + " --track-cli " + name + ' -- "$@"\n'
+        if not wrapper.exists() or wrapper.read_text() != text:
+            private_file(wrapper, text)
+            wrapper.chmod(0o700)
+    return directory
+
+
 def tracking_environment(environment, backend, sid, state, account=None):
     env = dict(environment, RC_OWNER_BACKEND=backend, RC_OPENER=backend + ":" + sid,
                RC_LINK_STATE=str(state))
@@ -2912,15 +2925,7 @@ def tracking_environment(environment, backend, sid, state, account=None):
         env.pop("RC_CLAUDE_ACCOUNT", None)
     elif account:
         env["RC_CLAUDE_ACCOUNT"] = account
-    directory = Path(state) / "link-bin"
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name in ("claude", "opencode", "agy", "codex"):
-        wrapper = directory / name
-        text = "#!/usr/bin/env bash\nset -euo pipefail\nexec " + shlex.quote(sys.executable) + " " + shlex.quote(
-            str(Path(__file__).resolve())) + " --track-cli " + name + ' -- "$@"\n'
-        if not wrapper.exists() or wrapper.read_text() != text:
-            private_file(wrapper, text)
-            wrapper.chmod(0o700)
+    directory = install_link_wrappers(state)
     env["PATH"] = str(directory) + os.pathsep + env.get("PATH", "")
     env["RC_LINK_BIN"] = str(directory)
     return env
@@ -5459,16 +5464,27 @@ OPENER_NEGATIVE_RETRY = 30
 LEADER_ROLLOVER_INTERVAL = 10
 LEADER_ROLLOVER_CHILDREN = 16
 OPENCODE_PLUGIN_MARKER = "// remote-cli: session parent link (managed file)\n"
-OPENCODE_PLUGIN_SOURCE = OPENCODE_PLUGIN_MARKER + r"""
-export const RemoteCliLinks = async () => ({
-  "shell.env": async (input, output) => {
-    output.env.RC_OPENER = "opencode:" + input.sessionID;
-    output.env.RC_OWNER_BACKEND = "opencode";
-    for (const key of ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
-      "ANTIGRAVITY_CONVERSATION_ID", "OPENCODE_PID"]) output.env[key] = "";
-  }
-});
-"""
+
+
+def opencode_plugin_source(state):
+    state_path = Path(state)
+    directory = str(state_path / "link-bin")
+    return OPENCODE_PLUGIN_MARKER + (
+        "export const RemoteCliLinks = async () => ({\n"
+        '  "shell.env": async (input, output) => {\n'
+        '    output.env.RC_OPENER = "opencode:" + input.sessionID;\n'
+        '    output.env.RC_OWNER_BACKEND = "opencode";\n'
+        "    const directory = " + json.dumps(directory) + ";\n"
+        "    output.env.RC_LINK_STATE = " + json.dumps(str(state_path)) + ";\n"
+        "    output.env.RC_LINK_BIN = directory;\n"
+        '    const path = output.env.PATH || process.env.PATH || "";\n'
+        '    const parts = path ? path.split(":").filter((part) => part && part !== directory) : [];\n'
+        '    output.env.PATH = [directory, ...parts].join(":");\n'
+        '    for (const key of ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",\n'
+        '      "ANTIGRAVITY_CONVERSATION_ID", "OPENCODE_PID"]) output.env[key] = "";\n'
+        "  }\n"
+        "});\n"
+    )
 
 
 def _selected_environment(text):
@@ -5747,10 +5763,11 @@ def environment_opener(processes, pid, environment):
     return candidates[0]
 
 
-def install_opencode_plugin(home):
+def install_opencode_plugin(home, state=None):
     """Install a managed OpenCode plugin without touching user plugin files."""
     base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path(home) / ".config")) / "opencode"
     directory = base / "plugin"
+    state = Path(state) if state is not None else Path(home) / ".local/state/remote-cli"
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / "remote-cli-links.js"
@@ -5764,7 +5781,8 @@ def install_opencode_plugin(home):
                     return None  # A user file with the same name is left untouched.
             except OSError:
                 return None
-        private_file(path, OPENCODE_PLUGIN_SOURCE)
+        install_link_wrappers(state)
+        private_file(path, opencode_plugin_source(state))
         return path
     except OSError:
         return None
@@ -24866,7 +24884,7 @@ def main():
     fault_stream = install_fault_handler(bridge.state, bridge.log)
     start_hang_watchdog(bridge, fault_stream, bridge.log)
     bridge.opencode_plugin_path = install_opencode_plugin(
-        bridge.home)
+        bridge.home, bridge.state)
     server = None
     try:
         server = BridgeHTTPServer(args.port, bridge)

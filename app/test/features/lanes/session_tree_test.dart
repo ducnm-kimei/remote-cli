@@ -12,6 +12,7 @@ void main() {
     String? treeParentId,
     String? title,
     DateTime? updatedAt,
+    bool treeParentVerified = false,
   }) => Lane(
     id: backend == AgentBackendId.opencode || id.startsWith('${backend.name}:')
         ? id
@@ -23,6 +24,7 @@ void main() {
     updatedAt: updatedAt ?? now,
     parentSessionId: parentSessionId,
     treeParentId: treeParentId,
+    treeParentVerified: treeParentVerified,
   );
 
   SessionTree tree(List<Lane> lanes, {String? Function(Lane)? parentOf}) =>
@@ -185,6 +187,87 @@ void main() {
 
       final treeParentTree = tree([rooted, lane('legacy-parent')]);
       expect(treeParentTree['claude:rooted']!.isRoot, isTrue);
+    },
+  );
+
+  test('OpenCode child falls back to a present parent when tree parent is archived', () {
+    final active = lane(
+      'ses_parent',
+      backend: AgentBackendId.opencode,
+      title: 'cook2-S18',
+    );
+    final archived = lane(
+      'ses_old',
+      backend: AgentBackendId.opencode,
+      title: 'cook2-S18',
+    ).copyWith(archivedAt: now);
+    final child = lane(
+      'ses_child',
+      backend: AgentBackendId.opencode,
+      title: 'cook2-S18-22',
+      treeParentId: 'ses_old',
+      parentSessionId: 'ses_parent',
+      treeParentVerified: true,
+    );
+    final state = LaneState(
+      lanes: {
+        for (final row in [archived, active, child]) row.key: row,
+      },
+    );
+
+    final visible = visibleSessionTree(state, [
+      archived,
+      active,
+      child,
+    ], archived: (row) => row.archivedAt != null);
+
+    expect(visible.roots.single.lane.id, 'ses_parent');
+    expect(
+      visible['opencode:ses_parent']!.children.single.lane.id,
+      'ses_child',
+    );
+    expect(visible['opencode:ses_child']!.isOrphan, isFalse);
+    expect(
+      visibleSessionTree(
+        state,
+        [active, child],
+        archived: (row) => row.archivedAt != null,
+      )['opencode:ses_child']!.parent?.lane.id,
+      'ses_parent',
+    );
+  });
+
+  test(
+    'OpenCode child ignores an absent tree parent when parentSessionId exists',
+    () {
+      final active = lane(
+        'ses_parent',
+        backend: AgentBackendId.opencode,
+        title: 'cook2-S18',
+      );
+      final child = lane(
+        'ses_child',
+        backend: AgentBackendId.opencode,
+        title: 'cook2-S18-22',
+        treeParentId: 'opencode:ses_gone',
+        parentSessionId: 'ses_parent',
+        treeParentVerified: true,
+      );
+      final state = LaneState(
+        lanes: {
+          for (final row in [active, child]) row.key: row,
+        },
+      );
+      final result = visibleSessionTree(state, [
+        active,
+        child,
+      ], archived: (_) => false);
+
+      expect(result.roots.single.lane.id, 'ses_parent');
+      expect(
+        result['opencode:ses_parent']!.children.single.lane.id,
+        'ses_child',
+      );
     },
   );
 

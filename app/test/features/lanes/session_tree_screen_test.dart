@@ -261,6 +261,59 @@ void main() {
     expect(row('phase'), findsOneWidget);
   });
 
+  testWidgets(
+    'OpenCode child hangs under its available parent instead of becoming an orphan',
+    (tester) async {
+      final parent = Lane(
+        id: 'ses_parent',
+        backend: AgentBackendId.opencode,
+        title: 'cook2-S18',
+        directory: '/fixture/spamkt-cook2-s18',
+        projectId: 'spamkt',
+        updatedAt: now.subtract(const Duration(hours: 3)),
+      );
+      final archived = Lane(
+        id: 'ses_old',
+        backend: AgentBackendId.opencode,
+        title: 'cook2-S18',
+        directory: '/fixture/spamkt-cook2-s18',
+        projectId: 'spamkt',
+        updatedAt: now.subtract(const Duration(days: 1)),
+        archivedAt: now.subtract(const Duration(days: 1)),
+      );
+      final child = Lane(
+        id: 'ses_child',
+        backend: AgentBackendId.opencode,
+        title: 'cook2-S18-22',
+        directory: '/fixture/spamkt-cook2-s18-22',
+        projectId: 'spamkt',
+        updatedAt: now.subtract(const Duration(minutes: 1)),
+        treeParentId: 'ses_old',
+        parentSessionId: 'ses_parent',
+        treeParentVerified: true,
+      );
+      await setup(tester, lanes: [child, archived, parent]);
+
+      expect(
+        find.byKey(const ValueKey('session-row-server/ses_parent')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('session-row-server/ses_child')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('con của'), findsNothing);
+      expect(
+        tester.getTopLeft(find.text('cook2-S18')).dy,
+        lessThan(tester.getTopLeft(find.text('cook2-S18-22')).dy),
+      );
+      expect(
+        tester.getTopLeft(find.text('cook2-S18-22')).dx,
+        greaterThan(tester.getTopLeft(find.text('cook2-S18')).dx),
+      );
+    },
+  );
+
   testWidgets('missing parent keeps the child visible with a label', (
     tester,
   ) async {

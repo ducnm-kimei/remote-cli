@@ -482,6 +482,9 @@ class BridgeInfo {
       pid = json['pid'] as int,
       managedBridge = json['managedBridge'] == true,
       automationRules = json['automationRules'] == true,
+      bypassPermissions = json['bypassPermissions'] is bool
+          ? json['bypassPermissions'] as bool
+          : null,
       scriptSha256 = json['scriptSha256'] is String
           ? json['scriptSha256'] as String
           : null,
@@ -497,6 +500,9 @@ class BridgeInfo {
   final int pid;
   final bool managedBridge;
   final bool automationRules;
+
+  /// Null when the bridge is too old to support bypassing permissions.
+  final bool? bypassPermissions;
   final String? scriptSha256;
   final int? autoArchiveMinutes;
   final BridgeOpencodeStatus? opencode;
