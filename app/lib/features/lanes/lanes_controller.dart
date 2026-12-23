@@ -252,14 +252,7 @@ class LanesController extends Notifier<LaneState> {
       if (ref.mounted) {
         unawaited(_restorePinnedArchives());
         for (final lane in state.lanes.values) {
-          if (lane.backend == AgentBackendId.opencode &&
-              lane.archivedAt != null &&
-              lane.isRunning &&
-              ref.read(sessionPreferencesProvider).asData?.value.flags((
-                    serverId: serverId,
-                    sessionId: lane.key,
-                  )).autoArchived ==
-                  true) {
+          if (_shouldAutoRestore(lane)) {
             unawaited(_resumeCompletedSession(lane));
           }
         }
@@ -595,10 +588,14 @@ class LanesController extends Notifier<LaneState> {
       }
       return;
     }
-    await ref.read(sessionPreferencesProvider.notifier).setFlags((
-      serverId: serverId,
-      sessionId: lane.key,
-    ), autoArchived: true);
+    await ref
+        .read(sessionPreferencesProvider.notifier)
+        .setFlags(
+          (serverId: serverId, sessionId: lane.key),
+          autoArchived: true,
+          clearAutoRestore: true,
+          autoArchiveMark: archived.updatedAt,
+        );
     if (!_current(generation)) return;
     _onEvent(
       OpencodeEvent(
@@ -1290,26 +1287,101 @@ class LanesController extends Notifier<LaneState> {
     );
   }
 
+  static const maxAutoRestoreAttempts = 3;
+  static const autoRestoreBackoff = Duration(seconds: 30);
+  static const _archiveOwnUpdate = Duration(seconds: 5);
+
+  /// An OpenCode session the app archived on its own (never a manual archive,
+  /// which clears the flag) that is active again: busy, a server update newer
+  /// than the one recorded at archive time, or a working unarchived descendant.
+  bool _shouldAutoRestore(Lane lane) {
+    if (lane.backend != AgentBackendId.opencode || lane.archivedAt == null) {
+      return false;
+    }
+    final flags = ref.read(sessionPreferencesProvider).asData?.value.flags((
+      serverId: serverId,
+      sessionId: lane.key,
+    ));
+    if (flags == null ||
+        !flags.autoArchived ||
+        flags.archived ||
+        flags.autoRestoreAttempts >= maxAutoRestoreAttempts) {
+      return false;
+    }
+    final at = ref.read(staleLaneClockProvider)();
+    if (flags.autoRestoreAt != null &&
+        at.difference(flags.autoRestoreAt!) < autoRestoreBackoff) {
+      return false;
+    }
+    final mark = flags.autoArchiveMark;
+    return lane.isRunning ||
+        lane.status == LaneStatus.busy ||
+        (mark != null && lane.updatedAt.isAfter(mark.add(_archiveOwnUpdate))) ||
+        state.lanes.values.any(
+          (child) =>
+              child.archivedAt == null &&
+              (child.isRunning || child.isWaiting) &&
+              belongsToSession(lane.id, child.id, state.sessionParents),
+        );
+  }
+
   Future<void> _resumeCompletedSession(Lane lane) async {
     if (!_resumingCompleted.add(lane.id)) return;
     final generation = _generation;
     final selected = sessionClient(_client, lane.id);
+    final preferences = ref.read(sessionPreferencesProvider.notifier);
+    final key = (serverId: serverId, sessionId: lane.key);
+    var failed = false;
     try {
-      if (selected == null) return;
+      if (selected == null ||
+          (ref
+                      .read(sessionPreferencesProvider)
+                      .asData
+                      ?.value
+                      .flags(key)
+                      .autoRestoreAttempts ??
+                  0) >=
+              maxAutoRestoreAttempts) {
+        return;
+      }
+      failed = true;
       final restored = await selected.updateSession(
         lane.id,
         directory: lane.directory,
         restore: true,
       );
-      if (!_current(generation)) return;
-      await ref.read(sessionPreferencesProvider.notifier).setFlags((
-        serverId: serverId,
-        sessionId: lane.key,
-      ), autoArchived: false);
+      if (!_current(generation)) {
+        failed = false;
+        return;
+      }
+      // The server may still report the session archived; that is a failure.
+      if (restored.archivedAt != null) return;
+      failed = false;
+      await preferences.setFlags(
+        key,
+        autoArchived: false,
+        clearAutoRestore: true,
+      );
       if (_current(generation)) _completionUpdate(restored, restore: true);
     } catch (_) {
       // A new snapshot/reconnect can observe and restore the resumed session.
     } finally {
+      if (failed && ref.mounted) {
+        final old = ref
+            .read(sessionPreferencesProvider)
+            .asData
+            ?.value
+            .flags(key);
+        unawaited(
+          preferences
+              .setFlags(
+                key,
+                autoRestoreAttempts: (old?.autoRestoreAttempts ?? 0) + 1,
+                autoRestoreAt: ref.read(staleLaneClockProvider)(),
+              )
+              .catchError((Object _) {}),
+        );
+      }
       _resumingCompleted.remove(lane.id);
     }
   }

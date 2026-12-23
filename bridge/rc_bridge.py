@@ -47,7 +47,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.7"
+VERSION = "1.5.8"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -5182,6 +5182,64 @@ _process_snapshot_at = 0
 _process_files_lock = threading.Lock()
 _process_files_cache = {}
 _relation_process_context = threading.local()
+
+
+OWNER_REPORT_NAME = "OWNER-REPORT.md"
+OWNER_REPORT_TTL = 5.0
+_owner_report_lock = threading.Lock()
+_owner_report_dirs = {}    # relation key -> working directory last reported by the app/bridge
+_owner_report_cache = {}   # directory -> (monotonic time, present)
+
+
+def owner_report_remember(key, directory):
+    """Remember a session's directory so ancestors can be held for its report."""
+    if (isinstance(key, str) and isinstance(directory, str) and directory and
+            os.path.isabs(directory) and len(directory) <= 4096 and "\0" not in directory):
+        with _owner_report_lock:
+            if key not in _owner_report_dirs and len(_owner_report_dirs) >= 8192:
+                _owner_report_dirs.pop(next(iter(_owner_report_dirs)))
+            _owner_report_dirs[key] = directory
+
+
+def owner_report_present(directory):
+    """True when ``directory`` itself holds a regular OWNER-REPORT.md.
+
+    Existence only (lstat, never opened or read); a symlink is not followed and
+    does not count. Results are cached briefly so repeated checks stay cheap.
+    Callers run outside Bridge.lock (relation scans already must).
+    """
+    moment = time.monotonic()
+    with _owner_report_lock:
+        cached = _owner_report_cache.get(directory)
+        if cached and moment - cached[0] < OWNER_REPORT_TTL:
+            return cached[1]
+    try:
+        present = stat.S_ISREG(os.lstat(os.path.join(directory, OWNER_REPORT_NAME)).st_mode)
+    except (OSError, ValueError):
+        present = False
+    with _owner_report_lock:
+        if len(_owner_report_cache) >= 4096:
+            _owner_report_cache.clear()
+        _owner_report_cache[directory] = (moment, present)
+    return present
+
+
+def owner_report_hold(links, key, directory=None):
+    """Hold a session (and so every ancestor) while it or a descendant has an owner report."""
+    owner_report_remember(key, directory)
+    try:
+        keys = [key] + [child for child, _ in links.descendants(key)]
+    except Exception:
+        keys = [key]
+    with _owner_report_lock:
+        directories = [_owner_report_dirs.get(item) for item in keys]
+    return any(item and owner_report_present(item) for item in directories)
+
+
+def with_owner_report(links, result, key, directory=None):
+    if result.get("blocked") or not owner_report_hold(links, key, directory):
+        return result
+    return dict(result, blocked=True, readyAt=None, reason="owner_report")
 
 
 def relation_metadata_only(method):
@@ -14512,8 +14570,11 @@ class Bridge:
             self._link_sprint_lanes_of(key)
             if key.startswith("claude:"):
                 self.discover_session_children(key.split(":", 1)[1])
-            return self.session_links.check(key, lambda child, seen: supplied.get(child)
+            for value in body.get("directories", []):
+                owner_report_remember(self.relation_key(**value["session"]), value["directory"])
+            result = self.session_links.check(key, lambda child, seen: supplied.get(child)
                 if child in supplied else self.relation_closed(child, seen), takeover)
+            return with_owner_report(self.session_links, result, key)
         except (ValueError, KeyError, TypeError):
             raise ApiError(400, "invalid_relationship", "Quan hệ phiên không hợp lệ hoặc tạo chu trình.")
 
@@ -14553,7 +14614,8 @@ class Bridge:
         self._link_sprint_lanes_of(key, session.get("directory"))
         if session["backend"] == "claude":
             self.discover_session_children(session["id"])
-        return self.session_links.check(key, self.relation_closed, except_opened)
+        result = self.session_links.check(key, self.relation_closed, except_opened)
+        return with_owner_report(self.session_links, result, key, session.get("directory"))
 
     @relation_metadata_only
     def relation_hold_detail(self, session):

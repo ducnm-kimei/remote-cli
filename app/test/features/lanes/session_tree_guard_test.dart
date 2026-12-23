@@ -617,4 +617,132 @@ void main() {
       );
     },
   );
+
+  group('185 owner report / pending reply / deleted child', () {
+    SessionTreeGuard make(
+      List<String> store, {
+      Future<bool> Function(Lane)? holds,
+    }) => SessionTreeGuard(
+      read: () async => store.isEmpty ? null : store.last,
+      write: (value) async => store.add(value),
+      now: () => at,
+      holds: holds,
+    );
+
+    test('bridge check receives the directories of the branch', () async {
+      final bridge = BridgeWire()
+        ..blocked = false
+        ..edges.add({
+          'opener': relationRef('opencode:ses_root'),
+          'opened': relationRef('opencode:ses_child'),
+        });
+      addTearDown(bridge.close);
+      final native = Wire(OpencodeProtocol.v1)
+        ..add('ses_root')
+        ..add('ses_child', parent: 'ses_root');
+      final shared = MultiAgentClient(
+        opencode: native,
+        backends: {},
+        bridge: bridge,
+      );
+      expect(await make([]).allows(shared, lane('ses_root')), isTrue);
+      final directories = bridge.checked!['directories'] as List;
+      expect(
+        directories.map((row) => row['session']['id']),
+        containsAll(['ses_root', 'ses_child']),
+      );
+      expect(directories.every((row) => row['directory'] == '/p'), isTrue);
+    });
+
+    test('bridge owner_report block keeps the leader', () async {
+      final bridge = BridgeWire()..blocked = true;
+      addTearDown(bridge.close);
+      final shared = MultiAgentClient(
+        opencode: Wire(OpencodeProtocol.v1)..add('ses_root'),
+        backends: {},
+        bridge: bridge,
+      );
+      expect(await make([]).allows(shared, lane('ses_root')), isFalse);
+    });
+
+    test(
+      'a pending reply on the session or a child keeps the leader',
+      () async {
+        final native = Wire(OpencodeProtocol.v1)
+          ..add('ses_root')
+          ..add('ses_child', parent: 'ses_root');
+        native.rows['ses_child']!['time'] = {
+          ...native.rows['ses_child']!['time'] as Map<String, dynamic>,
+          'archived': 1,
+        };
+        final local = LaneState(
+          lanes: {'ses_root': lane('ses_root'), 'ses_child': lane('ses_child')},
+          displayParents: {'opencode:ses_child': 'opencode:ses_root'},
+        );
+        for (final holder in ['ses_root', 'ses_child']) {
+          final store = <String>[];
+          final guard = make(store, holds: (row) async => row.id == holder);
+          expect(
+            await guard.allows(native, lane('ses_root'), local: local),
+            isFalse,
+          );
+          // Held before any tree read: nothing was recorded.
+          expect(store, isEmpty);
+        }
+        final store = <String>[];
+        await make(
+          store,
+          holds: (row) async => false,
+        ).allows(native, lane('ses_root'), local: local);
+        expect(store, isNotEmpty);
+      },
+    );
+
+    test('a waiting child (question card) keeps the leader', () async {
+      final native = Wire(OpencodeProtocol.v1)..add('ses_root');
+      final local = LaneState(
+        lanes: {
+          'ses_root': lane('ses_root'),
+          'ses_child': lane('ses_child').copyWith(pendingQuestion: 1),
+        },
+        displayParents: {'opencode:ses_child': 'opencode:ses_root'},
+      );
+      expect(
+        await make([]).allows(native, lane('ses_root'), local: local),
+        isFalse,
+      );
+    });
+
+    test('a child deleted from the store counts as closed when the bridge saw the edge', () async {
+      final bridge = BridgeWire()
+        ..blocked = false
+        ..edges.add({
+          'opener': relationRef('opencode:ses_root'),
+          'opened': relationRef('opencode:ses_gone'),
+        });
+      addTearDown(bridge.close);
+      final shared = MultiAgentClient(
+        opencode: Wire(OpencodeProtocol.v1)..add('ses_root'),
+        backends: {},
+        bridge: bridge,
+      );
+      expect(await make([]).allows(shared, lane('ses_root')), isTrue);
+      final states = bridge.checked!['states'] as List;
+      expect(
+        states.any(
+          (row) => row['session']['id'] == 'ses_gone' && row['closed'] == true,
+        ),
+        isTrue,
+      );
+    });
+
+    test('an unknown 404 with no bridge edge still fails closed', () async {
+      final native = Wire(OpencodeProtocol.v1)..add('ses_root');
+      final local = LaneState(sessionParents: {'ses_gone': 'ses_root'});
+      await expectLater(
+        make([]).allows(native, lane('ses_root'), local: local),
+        throwsA(isA<OpencodeHttpException>()),
+      );
+    });
+  });
 }

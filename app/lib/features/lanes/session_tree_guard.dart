@@ -12,6 +12,7 @@ import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_v2_client.dart';
 import '../../core/opencode/onboarding_models.dart';
 import '../../core/opencode/semver.dart';
+import '../../core/storage/pending_reply_store.dart';
 import '../../core/storage/secure_store.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../router.dart';
@@ -68,9 +69,9 @@ final _sessionTreeParentSnapshotProvider =
       );
       if (bridge == null) return const {};
       final snapshot = await bridge.sessionLinks();
-      if (snapshot['degraded'] != false || snapshot['edges'] is! List) {
-        return const {};
-      }
+      // Display only: a degraded ledger still lists real edges (including
+      // inferred sprint edges), and hiding them would detach children.
+      if (snapshot['edges'] is! List) return const {};
       return {
         for (final value in snapshot['edges'] as List)
           _relationKey(jsonObject(value)['opened']): _relationKey(
@@ -110,6 +111,14 @@ final sessionTreeGuardProvider = Provider.family<SessionTreeGuard, String>((
     read: () => store.read('ui.session-tree.v1.$serverId'),
     write: (value) => store.write('ui.session-tree.v1.$serverId', value),
     now: ref.read(staleLaneClockProvider),
+    holds: (lane) async {
+      // A reply the user already chose but that has not reached the server.
+      final store = ref.read(pendingReplyStoreProvider);
+      for (final id in {lane.id, lane.key}) {
+        if ((await store.read(serverId, id)).isNotEmpty) return true;
+      }
+      return false;
+    },
     onParents: (parents) {
       if (ref.mounted) {
         ref
@@ -178,12 +187,16 @@ class SessionTreeGuard {
     required this.now,
     this.protections,
     this.onParents,
+    this.holds,
   });
   final Future<String?> Function() read;
   final Future<void> Function(String) write;
   final DateTime Function() now;
   final List<Map<String, dynamic>> Function()? protections;
   final void Function(Map<String, dynamic>)? onParents;
+
+  /// Local evidence that a session still waits for its owner (pending reply).
+  final Future<bool> Function(Lane lane)? holds;
   Future<void> syncProtections(OpencodeClient shared) async {
     final bridge = shared is MultiAgentClient
         ? shared.bridge
@@ -279,6 +292,28 @@ class SessionTreeGuard {
               (child.isRunning || child.isWaiting) &&
               laneRelationId(child) != takeover,
         )) {
+      return false;
+    }
+    if (local != null) {
+      // An unanswered question/permission card, or a stored reply that has not
+      // been delivered, keeps the session and (through the tree) its ancestors.
+      final branch = [
+        lane,
+        ...sessionDescendants(
+          local.lanes.values,
+          lane,
+          parentOf: (child) => displaySessionParent(local, child),
+        ),
+      ];
+      for (final row in branch) {
+        if (row.isWaiting ||
+            local.permissions.values.contains(row.id) ||
+            local.questions.values.contains(row.id) ||
+            (holds != null && await holds!(row))) {
+          return false;
+        }
+      }
+    } else if (holds != null && await holds!(lane)) {
       return false;
     }
     final raw = await read();
@@ -378,7 +413,13 @@ class SessionTreeGuard {
         );
         if (info['id'] != id) throw const FormatException('Missing session');
       } on OpencodeHttpException catch (error) {
-        if (error.statusCode != 404 || !directories.containsKey(key)) rethrow;
+        // A deleted child stays closed when the bridge ledger recorded the edge
+        // (it was seen opening) and no live lane row contradicts the 404.
+        final recorded =
+            directories.containsKey(key) ||
+            (verifiedParents.containsKey(key) &&
+                !(local?.lanes.containsKey(id) ?? false));
+        if (error.statusCode != 404 || !recorded) rethrow;
         closed[key] = true;
         states.add({'session': reference, 'closed': true});
         return;
@@ -522,6 +563,23 @@ class SessionTreeGuard {
             'edges': edges,
             'states': states,
             'protections': protectionRows,
+            'directories': [
+              for (final entry in directories.entries)
+                if (entry.value is String &&
+                    (entry.value as String).startsWith('/') &&
+                    (entry.key == root ||
+                        parents.containsKey(entry.key) ||
+                        descendants.contains(entry.key)))
+                  {'session': relationRef(entry.key), 'directory': entry.value},
+              for (final row in [lane, ...?local?.lanes.values])
+                if (row.directory.startsWith('/') &&
+                    (laneRelationId(row) == root ||
+                        descendants.contains(laneRelationId(row))))
+                  {
+                    'session': relationRef(laneRelationId(row)),
+                    'directory': row.directory,
+                  },
+            ],
             if (verifiedTakeover != null)
               'takeover': relationRef(verifiedTakeover),
           },

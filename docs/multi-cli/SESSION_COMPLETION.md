@@ -324,3 +324,11 @@ Không suy cạnh khi: không có leader hoạt động, nhiều leader ứng vi
 sprint/dự án, hoặc phiên không thuộc quy ước sprint. App không hỏi được bridge
 thì `session_tree_guard.dart` ném lỗi và không PATCH lưu trữ (đã có test).
 Lưu trữ thủ công không bị ảnh hưởng.
+
+## Task 185: leader, owner report and restore
+
+- Every automatic OpenCode archive (idle 085, completion 069) goes through `SessionTreeGuard.allows` right before the PATCH. It now also refuses when the session or any descendant has a question/permission card, or a stored reply in `PendingReplyStore` that was not delivered.
+- `POST /session-links/check` takes `directories` (session -> working directory). The bridge holds a session, and so every ancestor, with `reason: owner_report` when its own directory contains a regular file named `OWNER-REPORT.md` (existence only via `lstat`, never read, symlinks and other directories ignored, 5 s cache, outside `Bridge.lock`). Manual archive is not affected.
+- A child that the bridge ledger recorded but the OpenCode store no longer has (404) counts as closed unless a live lane row exists for it.
+- An OpenCode session archived by the app (flag `autoArchived`, never set by a manual archive) is un-archived when it is busy, has a server update newer than the one recorded at archive time, or has a working descendant. At most 3 failed tries (30 s apart), persisted with the flags, so it survives an app restart.
+- Display edges from the bridge ledger are used even when the ledger reports `degraded`, and inferred (sprint) edges are ordinary edges.
