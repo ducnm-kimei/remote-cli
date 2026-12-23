@@ -520,6 +520,15 @@ class WrapperTest(Harness):
                          "claude:" + account + ":" + parent)
         self.assertNotIn("PRIVATE PROMPT", "".join(self.lines(self.attach_record)))
 
+    def test_wrapped_claude_bg_links_opencode_parent(self):
+        parent = "opencode:ses_parent"
+        account = rc.account_id(self.config.resolve())
+        state = self.home / "state"
+        with mock.patch.dict(os.environ, {"FAKE_BG_ID": UUID}):
+            code = rc.track_background(["--bg", "prompt"], str(self.fake_claude), parent, str(state))
+        self.assertEqual(code, 0)
+        self.assertEqual(rc.SessionLinks(state).parent("claude:" + account + ":" + UUID), parent)
+
 
 class StopTest(Harness):
     def setUp(self):

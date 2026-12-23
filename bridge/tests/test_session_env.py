@@ -113,6 +113,18 @@ class OpencodePluginTest(unittest.TestCase):
         self.assertIn("RC_OPENER", path.read_text())
         self.assertEqual(user.read_text(), "export const User = 1;\n")
 
+    def test_plugin_prepends_link_bin_and_state_to_shell_environment(self):
+        state = self.home / "custom-state"
+        path = rc.install_opencode_plugin(self.home, state)
+        source = path.read_text()
+        self.assertIn(str(state / "link-bin"), source)
+        self.assertIn("output.env.PATH", source)
+        self.assertIn("RC_LINK_STATE", source)
+        for name in ("claude", "opencode", "agy", "codex"):
+            wrapper = state / "link-bin" / name
+            self.assertTrue(wrapper.exists(), name)
+            self.assertTrue(wrapper.stat().st_mode & 0o111, name)
+
     def test_never_overwrites_a_same_named_user_file(self):
         self.plugin_dir.mkdir(parents=True)
         path = self.plugin_dir / "remote-cli-links.js"

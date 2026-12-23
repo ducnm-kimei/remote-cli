@@ -450,8 +450,11 @@ stale variable inherited from a farther CLI never wins. A broken tree with more
 than one candidate variable, or only one of parent/child known, produces no edge.
 A Claude `--bg` session process is never inspected. The bridge installs a managed
 `<config>/opencode/plugin/remote-cli-links.js` (`shell.env` sets
-`RC_OPENER=opencode:<sessionID>`), never overwrites a user file, and removes only
-its own file.
+`RC_OPENER=opencode:<sessionID>`, `RC_LINK_STATE` and prepends the bridge
+`link-bin` directory to `PATH`), never overwrites a user file, and removes only
+its own file. OpenCode tool commands therefore go through the tracking wrappers,
+so `claude --bg` records its opener from the exact launch instead of reading the
+daemon's inherited environment.
 OpenCode `OPENCODE_PID` is resolved through the live `pid → session` map recorded
 during the scan, so full `opencode run` chains still link while the opener lives.
 Environment and file-probe errors never drop sessions from the list.
