@@ -456,6 +456,32 @@ OpenCode `OPENCODE_PID` is resolved through the live `pid → session` map recor
 during the scan, so full `opencode run` chains still link while the opener lives.
 Environment and file-probe errors never drop sessions from the list.
 
+### Detached children (task 181)
+
+A child started through `nohup`/a runner script (`ppid=1`, no CLI ancestor) is
+linked from its inherited ids: `RC_OPENER`, `OPENCODE_SESSION_ID` (exported by
+OpenCode's tool shell) and `CLAUDE_CODE_SESSION_ID` (plus the task-143 variables
+above). Only those allowlisted values are read; only session ids are logged.
+
+- **`RC_OPENER=<backend>:<id>` is the strongest evidence.** A dispatch script
+  that sets it (e.g. `RC_OPENER=opencode:ses_…` or
+  `RC_OPENER=claude:<account>:<uuid>`) wins whenever that id is well-formed,
+  is not the child itself and does not close a cycle. Scripts are encouraged to
+  set it; the bridge never requires other repositories to change.
+- Otherwise one valid inherited id (existing session, not the child, no cycle,
+  same project) is accepted. Several distinct ids — such as a correct
+  `OPENCODE_SESSION_ID` next to a stale `CLAUDE_CODE_SESSION_ID` inherited when
+  the runner started — are never chosen by variable order: only a candidate with
+  message/tool activity in the 5 minutes before the child's start qualifies, and
+  the closest activity wins (OpenCode: `opencode.db` message/part times, read
+  only; Claude: transcript timestamps; other CLIs: stored `updatedAt`). No
+  evidence or a tie writes no edge and the opener keeps `child_unknown`.
+- The edge (with the child's pid/start lease) is written on first sight to the
+  shared relation ledger, so it survives the child exiting and bridge restarts.
+  A child keeps its first opener; resumed processes are skipped.
+- Each process environment is read once per (pid, start) — empty answers are
+  remembered too — and never again once its session has an opener.
+
 ## Connection-screen login (task 029)
 
 The SSH-only `--auth-action status|login|save --auth-backend claude|antigravity
