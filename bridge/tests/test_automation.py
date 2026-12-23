@@ -6,6 +6,7 @@ import time
 import types
 import unittest
 import uuid
+from unittest import mock
 
 import test_bridge as bridge_tests
 
@@ -207,7 +208,16 @@ class AutomationTest(unittest.TestCase):
         thread.start()
         wait_for(self.bridge.permissions, description="pending child request")
         self.bridge.session_links.add(parent, child)
-        self.bridge.sweep_automation()
+        with self.bridge.lock:
+            pending = next(iter(self.bridge.pending.values()))
+
+        def native_sweep():
+            # Native HTTP discovery can outlast this local request's deadline.
+            self.assertTrue(pending["ready"].is_set(), "local request blocked by native discovery")
+            return 0
+
+        with mock.patch.object(self.bridge, "sweep_opencode_automation", side_effect=native_sweep):
+            self.bridge.sweep_automation()
         thread.join(timeout=5)
         self.assertFalse(thread.is_alive())
         self.assertEqual(result["behavior"], "allow")

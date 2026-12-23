@@ -37,6 +37,7 @@ import time
 import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPException
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 from urllib.error import HTTPError, URLError
@@ -8322,7 +8323,19 @@ class CodexAdapter:
             cursor = following
         raise codex_protocol_error()
 
+    @contextmanager
+    def _database(self):
+        # Entries such as force-close also run outside the facade lock. Own the
+        # complete SQL/cursor/commit scope here; never rely on checked() for it.
+        with self.bridge.lock:
+            self.bridge.check_open()
+            yield
+
     def normalize(self, thread):
+        with self._database():
+            return self._normalize(thread)
+
+    def _normalize(self, thread):
         if (not isinstance(thread, dict) or not isinstance(thread.get("id"), str) or
                 not re.fullmatch(UUID_PATTERN, thread["id"]) or not isinstance(thread.get("cwd"), str) or
                 not os.path.isabs(thread["cwd"]) or any(type(thread.get(key)) is not int for key in ("createdAt", "updatedAt"))):
@@ -8422,14 +8435,17 @@ class CodexAdapter:
         self.response_versions[native] = (version, time.monotonic())
 
     def session(self, sid, processes=None, include_history=True):
+        with self.bridge.lock:
+            self.bridge.check_open()
         result = self.call("thread/read", {"threadId": sid[4:], "includeTurns": False})
         value = self.normalize(result.get("thread"))
         if value["id"] != sid:
             raise codex_protocol_error()
         if include_history:
             self.response_metadata(value)
-        self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
-        self.bridge.db.commit()
+        with self._database():
+            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
+            self.bridge.db.commit()
         return self.decorate(value, processes)
 
     def decorate(self, value, processes=None):
@@ -8438,9 +8454,12 @@ class CodexAdapter:
         live, _, _ = self.external(value["nativeId"], value.get("directory"), processes)
         if live:
             value.update(liveOnTerminal=True, liveKind="interactive", status="active", state="running")
-        return self.bridge.apply_flags(value, restore=False)
+        with self._database():
+            return self.bridge.apply_flags(value, restore=False)
 
     def session_page(self, limit, before, directory, archived):
+        with self.bridge.lock:
+            self.bridge.check_open()
         if before:
             try:
                 position = json.loads(base64.urlsafe_b64decode(before).decode())
@@ -8462,16 +8481,20 @@ class CodexAdapter:
             for page in self.pages("thread/list", dict(params, archived=bucket)):
                 for thread in page:
                     value = self.normalize(thread)
-                    flag = self.bridge.flag(value["id"])
-                    if bool(flag.get("archived")) != bucket:
-                        self.bridge.set_archive(value["id"], bucket,
-                            self.bridge.activity_time(value, flag), native=False)
+                    with self._database():
+                        flag = self.bridge.flag(value["id"])
+                        if bool(flag.get("archived")) != bucket:
+                            self.bridge.set_archive(value["id"], bucket,
+                                self.bridge.activity_time(value, flag), native=False)
                     rows[value["id"]] = self.decorate(value, processes)
-        selected = self.bridge.list_window(rows.values(), limit)
+        with self._database():
+            selected = self.bridge.list_window(rows.values(), limit)
         for value in selected:
             self.response_metadata(value)
-            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
-        self.bridge.db.commit()
+        with self._database():
+            for value in selected:
+                self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
+            self.bridge.db.commit()
         return [value for value in selected if (not directory or value["directory"] == directory) and
                 (archived is None or value["archived"] == archived)], None
 
@@ -8612,12 +8635,16 @@ class CodexAdapter:
         draft = isinstance(rollout, str) and os.path.isabs(rollout) and not os.path.isfile(rollout)
         lease = self.lock_session(sid) if draft else None
         try:
-            self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (sid, encode(value)))
-            if create_key:
-                self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, sid))
-            self.bridge.db.commit()
+            with self._database():
+                try:
+                    self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (sid, encode(value)))
+                    if create_key:
+                        self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, sid))
+                    self.bridge.db.commit()
+                except BaseException:
+                    self.bridge.db.rollback()
+                    raise
         except BaseException:
-            self.bridge.db.rollback()
             if lease:
                 lease.close()
             raise
@@ -8689,7 +8716,8 @@ class CodexAdapter:
         turns = {turn["id"]: turn for turn in self.turns(value["nativeId"])}
         local_cutoff = None
         if before:
-            cursor = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (value["id"], before)).fetchone()
+            with self._database():
+                cursor = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (value["id"], before)).fetchone()
             cursor = json.loads(cursor[0]) if cursor else None
             if cursor and cursor["role"] == "system":
                 local_cutoff = cursor["createdAt"]
@@ -8717,15 +8745,16 @@ class CodexAdapter:
         return self.overlay(value["id"], list(reversed(result)), limit, before)
 
     def overlay(self, sid, native, limit, before):
-        stored = [json.loads(row[0]) for row in self.bridge.db.execute(
-            "SELECT value FROM messages WHERE session=? ORDER BY rowid DESC LIMIT ?", (sid, limit * 2))]
-        cutoff = None
-        if before:
-            row = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (sid, before)).fetchone()
-            cutoff = json.loads(row[0])["createdAt"] if row else None
-            if cutoff is None:
-                # Native cursor timestamps are stable even when item timestamps are absent.
-                cutoff = native[-1]["createdAt"] if native else None
+        with self._database():
+            stored = [json.loads(row[0]) for row in self.bridge.db.execute(
+                "SELECT value FROM messages WHERE session=? ORDER BY rowid DESC LIMIT ?", (sid, limit * 2))]
+            cutoff = None
+            if before:
+                row = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (sid, before)).fetchone()
+                cutoff = json.loads(row[0])["createdAt"] if row else None
+                if cutoff is None:
+                    # Native cursor timestamps are stable even when item timestamps are absent.
+                    cutoff = native[-1]["createdAt"] if native else None
         merged = {message["id"]: message for message in native}
         for message in reversed(stored):
             if native and message["id"] not in merged and message["role"] != "system" and message["createdAt"] < native[0]["createdAt"]:
@@ -8879,18 +8908,23 @@ class CodexAdapter:
     def force_archive(self, sid):
         """Close one Codex turn regardless of protection, then archive its thread."""
         value = self.session(sid, include_history=False)
-        runtime = self.bridge.runtimes.get(sid)
-        if runtime is not None and runtime.status == "busy":
-            runtime.stopping = True
-            self.bridge.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
+        with self._database():
+            runtime = self.bridge.runtimes.get(sid)
+            busy = runtime is not None and runtime.status == "busy"
+            if busy:
+                runtime.stopping = True
+                turn_id = runtime.turn_id
+                self.bridge.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
+        if busy:
             try:
-                self.call("turn/interrupt", {"threadId": value["nativeId"], "turnId": runtime.turn_id})
+                self.call("turn/interrupt", {"threadId": value["nativeId"], "turnId": turn_id})
             except ApiError:
                 pass
             runtime.turn_done.wait(8)
         self.call("thread/archive", {"threadId": value["nativeId"]})
-        self.bridge.runtimes.pop(sid, None)
-        self.forget_loaded(sid)
+        with self._database():
+            self.bridge.runtimes.pop(sid, None)
+            self.forget_loaded(sid)
 
     def delete(self, sid, body):
         if body.get("confirmed") is not True:
@@ -8902,12 +8936,14 @@ class CodexAdapter:
         # Native deletion requires an archived thread. Both actions belong to the
         # explicit permanent-delete confirmation; no filesystem deletion fallback.
         if not value.get("archived"):
-            self.bridge.set_archive(sid, True, self.bridge.activity_time(value, self.bridge.flag(sid)), manual=True)
+            with self._database():
+                self.bridge.set_archive(sid, True, self.bridge.activity_time(value, self.bridge.flag(sid)), manual=True)
         self.call("thread/delete", {"threadId": value["nativeId"]})
-        for table, column in (("sessions", "id"), ("messages", "session"), ("prompts", "session"),
-                              ("session_flags", "id"), ("session_creates", "session")):
-            self.bridge.db.execute("DELETE FROM " + table + " WHERE " + column + "=?", (sid,))
-        self.bridge.db.commit()
+        with self._database():
+            for table, column in (("sessions", "id"), ("messages", "session"), ("prompts", "session"),
+                                  ("session_flags", "id"), ("session_creates", "session")):
+                self.bridge.db.execute("DELETE FROM " + table + " WHERE " + column + "=?", (sid,))
+            self.bridge.db.commit()
         self.bridge.runtimes.pop(sid, None)
         self.forget_loaded(sid)
         self.response_versions.pop(value["nativeId"], None)
@@ -8919,7 +8955,7 @@ class CodexAdapter:
             return 0
         cutoff = time.time() - self.bridge.auto_archive_minutes * 60
         changed = 0
-        with self.bridge.lock:
+        with self._database():
             stored = list(self.bridge.db.execute("SELECT id,value FROM sessions WHERE id LIKE 'cdx:%'"))
             for sid, raw in stored:
                 flag, value = self.bridge.flag(sid), json.loads(raw)
@@ -11232,15 +11268,53 @@ class OpenCodePermissions:
     """OpenCode 1.x global SSE envelope: {directory, payload:{type,properties}}."""
     def __init__(self, bridge):
         self.bridge = bridge
+        self.stopped = threading.Event()
+        self.transport_lock = threading.Lock()
+        self.sockets = set()
         self.thread = threading.Thread(target=self.run, name="opencode-permissions", daemon=True)
 
     def start(self):
         self.thread.start()
 
+    @staticmethod
+    def cancel_socket(connection):
+        # HTTPResponse.close() can wait on the buffered reader's lock. Shutdown
+        # the socket instead; its owner unwinds and closes the response itself.
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    @contextmanager
+    def request(self, request, sse=False):
+        if self.stopped.is_set() or self.bridge.closed.is_set():
+            raise URLError("Bridge closing")
+        # Connection/header acquisition is bounded separately from SSE idle
+        # reads. A response arriving after stop must never enter the consumer.
+        with urlopen(request, timeout=2) as response:
+            connection = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+            with self.transport_lock:
+                stopped = self.stopped.is_set() or self.bridge.closed.is_set()
+                if connection is not None and not stopped:
+                    if sse:
+                        connection.settimeout(35)
+                    self.sockets.add(connection)
+            try:
+                if stopped:
+                    if connection is not None:
+                        self.cancel_socket(connection)
+                    raise URLError("Bridge closing")
+                yield response
+            finally:
+                with self.transport_lock:
+                    self.sockets.discard(connection)
+
     def consume(self, stream):
+        if self.stopped.is_set() or self.bridge.closed.is_set():
+            return
         data = []
         for line in stream:
-            if self.bridge.closed.is_set():
+            if self.stopped.is_set() or self.bridge.closed.is_set():
                 return
             if len(line) > MAX_RECORD:
                 raise ValueError("Oversized OpenCode event")
@@ -11267,21 +11341,29 @@ class OpenCodePermissions:
                     self.bridge.process_opencode_permission(row, directory)
 
     def run(self):
-        while not self.bridge.closed.is_set():
+        while not self.stopped.is_set() and not self.bridge.closed.is_set():
             try:
                 base = self.bridge.opencode_base()
                 if base:
-                    with urlopen(Request(base + "/global/event", headers={"Accept": "text/event-stream"}),
-                                 timeout=35) as stream:
+                    with self.request(Request(base + "/global/event", headers={"Accept": "text/event-stream"}),
+                                      sse=True) as stream:
                         self.consume(stream)
-            except (OSError, ValueError, TypeError, AttributeError, URLError):
+            except (OSError, ValueError, TypeError, AttributeError, URLError, HTTPException):
                 pass  # No event bodies or server credentials in logs.
-            self.bridge.closed.wait(1)
+            if not self.bridge.closed.is_set():
+                self.stopped.wait(1)
 
     def close(self):
-        # The daemon can be blocked in a bounded native read; consume checks
-        # closed before touching SQLite after the read wakes up.
-        self.thread.join(timeout=1)
+        with self.transport_lock:
+            self.stopped.set()
+            connections = list(self.sockets)
+        for connection in connections:
+            self.cancel_socket(connection)
+        # No Bridge.lock while joining. Even if connection/header acquisition
+        # outlasts this join, every subsequent native DB section checks closed
+        # under the same lock as DB close; a timed join is not a lifecycle fence.
+        if self.thread.ident is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=1)
 
 
 def _parse_proc_stat_cpu(text):
@@ -13000,9 +13082,13 @@ class Bridge:
                 self.scan_condition.notify_all()
 
     def flag(self, sid):
-        row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
-                              "archive_activity,restore_hold,archive_reason,force_closed_at"
-                              " FROM session_flags WHERE id=?", (sid,)).fetchone()
+        # Force-archive and relation callbacks also call this without an outer
+        # lock. Protect the complete cursor lifetime, not just native execute.
+        with self.lock:
+            self.check_open()
+            row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
+                                  "archive_activity,restore_hold,archive_reason,force_closed_at"
+                                  " FROM session_flags WHERE id=?", (sid,)).fetchone()
         return dict(zip(("archived", "archivedBy", "archivedAt", "restoredAt", "activityAt", "viewedAt",
                          "archiveActivity", "restoreHold", "archiveReason", "forceClosedAt"), row)) if row else {}
 
@@ -13483,10 +13569,12 @@ class Bridge:
 
     def _stored_directory(self, key):
         backend, sid = key.split(":", 1)
-        try:
-            row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
-        except sqlite3.Error:
-            row = None
+        with self.lock:
+            self.check_open()
+            try:
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            except sqlite3.Error:
+                row = None
         if row:
             try:
                 value = json.loads(row[0])
@@ -13499,20 +13587,23 @@ class Bridge:
             native = sid.split(":")[-1]
             files = self.file_accounts.get(account)
             if files is not None:
-                path = files.paths.get(native)
-                if path is None:
-                    name = self._indexed_names(files).get(native)
-                    path = Path(name) if name is not None else None
-                if path is None:
-                    found = files.find(native)
-                    return found[0].get("directory") if found else None
-                cached = files.cache.get(str(path))
-                if cached:
-                    return cached[1].get("directory")
-                try:
-                    return files.metadata(path, path.stat(), bounded=True).get("directory")
-                except (OSError, ValueError):
-                    return None
+                # ClaudeFiles shares this DB too: even a warm find() commits.
+                with self.lock:
+                    self.check_open()
+                    path = files.paths.get(native)
+                    if path is None:
+                        name = self._indexed_names(files).get(native)
+                        path = Path(name) if name is not None else None
+                    if path is None:
+                        found = files.find(native)
+                        return found[0].get("directory") if found else None
+                    cached = files.cache.get(str(path))
+                    if cached:
+                        return cached[1].get("directory")
+                    try:
+                        return files.metadata(path, path.stat(), bounded=True).get("directory")
+                    except (OSError, ValueError):
+                        return None
         return None
 
     def _leader_rooted(self, key, directory, directories=None, check_lineage=True):
@@ -13823,6 +13914,7 @@ class Bridge:
         """
         sid = self.session_id(sid)
         with self.lock:
+            self.check_open()
             row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
             flag = self.flag(sid)
             runtime = self.runtimes.get(sid)
@@ -13856,7 +13948,9 @@ class Bridge:
         account = (value or {}).get("account", sid.split(":")[0] if ":" in sid else self.default_account)
         files = self.file_accounts.get(account)
         if files is not None and (value or {}).get("backend", "claude") == "claude":
-            native = files.find((value or {}).get("nativeId", sid.split(":")[-1]))
+            with self.lock:
+                self.check_open()
+                native = files.find((value or {}).get("nativeId", sid.split(":")[-1]))
             if native:
                 fresh = self.scoped_session(native[0], account)
                 if value is None:
@@ -18321,6 +18415,8 @@ class Bridge:
     def _opencode_session_record(self, sid):
         """Copy an OpenCode session's stored metadata; never keep step text."""
         with self.lock:
+            if self.closed.is_set():
+                return {}
             try:
                 found = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
             except Exception:
@@ -18994,16 +19090,16 @@ class Bridge:
         moment = time.monotonic()
         with self.lock:
             self.check_open()
-            if not sid.startswith("ses_") and moment - self.detail_seen.get(sid, -100) >= 30:
-                self.view_session(sid, strict=False)
-                if len(self.detail_seen) >= 512:
-                    self.detail_seen.pop(next(iter(self.detail_seen)))
-                self.detail_seen[sid] = moment
             cached = self.detail_cache.get(sid)
             generation = self.bus.generation
             if not refresh and cached and cached[0] == generation and moment - cached[1] < 2:
                 return cached[2]
             value = self._session(sid, detail=True)
+            if not sid.startswith("ses_") and moment - self.detail_seen.get(sid, -100) >= 30:
+                self.view_session(sid, strict=False)
+                if len(self.detail_seen) >= 512:
+                    self.detail_seen.pop(next(iter(self.detail_seen)))
+                self.detail_seen[sid] = moment
             if len(self.detail_cache) >= 256:
                 self.detail_cache.pop(next(iter(self.detail_cache)))
             self.detail_cache[sid] = (generation, time.monotonic(), value)
@@ -19425,7 +19521,7 @@ class Bridge:
                     "SELECT 1 FROM session_flags WHERE id=? LIMIT 1", (scoped,)).fetchone()
             with self.session_links.lock, self.session_links.connect() as db:
                 tracked = stored or db.execute(
-                    "SELECT 1 FROM nodes WHERE id=? UNION ALL "
+                    "SELECT 1 FROM nodes WHERE id=? AND seen=1 UNION ALL "
                     "SELECT 1 FROM edges WHERE opened=? OR opener=? LIMIT 1",
                     (key, key, key)).fetchone()
             shaped = False
@@ -19527,7 +19623,9 @@ class Bridge:
             # May run `claude agents --json`; never under Bridge.lock.
             background = claude and self.bg_attachments.is_background(account, native, session)
             try:
-                for row in self.terminal_queue.rows(sid):
+                with self.lock:
+                    queued = self.terminal_queue.rows(sid)
+                for row in queued:
                     if row["state"] == "queued":
                         try:
                             self.terminal_queue.cancel(sid, row["id"])
@@ -20809,6 +20907,8 @@ class Bridge:
         while current and current not in seen:
             seen.add(current)
             with self.lock:
+                if self.closed.is_set():
+                    return False, False, None, None
                 row = self.db.execute(
                     "SELECT auto_access,auto_merge FROM session_automation WHERE id=?",
                     (current,)).fetchone()
@@ -21505,6 +21605,16 @@ class Bridge:
         base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
         return base if urlsplit(base).hostname in ("127.0.0.1", "localhost", "::1") else None
 
+    @contextmanager
+    def _opencode_request(self, request):
+        worker = getattr(self, "opencode_permissions", None)
+        if self.closed.is_set():
+            raise URLError("Bridge closing")
+        with (worker.request(request) if worker else urlopen(request, timeout=2)) as response:
+            if self.closed.is_set():
+                raise URLError("Bridge closing")
+            yield response
+
     def process_opencode_permission(self, row, directory="", version=1):
         """SSE, reconnect sweep and app arrivals share the same once reservation.
 
@@ -21543,6 +21653,8 @@ class Bridge:
             reason = self.automation_reason(sid, "opencode", tool, values, directory=directory or None)
             if reason:
                 return manual(reason)
+            if time.monotonic() < getattr(self, "upgrade_until", 0):
+                return manual("bridge đang cập nhật; hãy duyệt tay")
             base = self.opencode_base()
             if not base:
                 return manual("không kết nối được OpenCode; hãy duyệt tay")
@@ -21557,6 +21669,9 @@ class Bridge:
                     return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
                 owner = claim = {"done": threading.Event(), "result": None}
                 inflight[key] = owner
+                # Native SSE/reaper arrivals bypass the HTTP mutation counter. Keep
+                # guarded upgrade busy while Bridge.lock is released for the POST.
+                self.mutations_in_flight = getattr(self, "mutations_in_flight", 0) + 1
         if claim is None:
             owner["done"].wait(3)
             return owner["result"] or manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
@@ -21566,10 +21681,10 @@ class Bridge:
             query = "?" + urlencode({"directory": directory}) if directory else ""
             body = {"decision" if version == 2 else "reply": "once"}
             try:
-                with urlopen(Request(base + path + query, data=encode(body).encode(),
-                                     headers={"Content-Type": "application/json"}), timeout=2) as response:
+                with self._opencode_request(Request(base + path + query, data=encode(body).encode(),
+                                                   headers={"Content-Type": "application/json"})) as response:
                     response.read()
-            except (OSError, ValueError, URLError):
+            except (OSError, ValueError, URLError, HTTPException):
                 owner["result"] = manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
             else:
                 with self.lock:
@@ -21585,6 +21700,7 @@ class Bridge:
         finally:
             with self.lock:
                 self.__dict__.get("opencode_inflight", {}).pop(key, None)
+                self.mutations_in_flight -= 1
             owner["done"].set()
 
     def remember_opencode_session(self, row):
@@ -21599,38 +21715,46 @@ class Bridge:
                 return
             self.db.execute("INSERT OR REPLACE INTO opencode_automation_context VALUES (?,?)", (sid, directory))
             self.db.commit()
-        if isinstance(parent, str) and parent.startswith("ses_"):
-            self.session_links.add("opencode:" + parent, "opencode:" + sid)
+            if isinstance(parent, str) and parent.startswith("ses_"):
+                self.session_links.add("opencode:" + parent, "opencode:" + sid)
 
     def opencode_automation_directories(self):
         # Global discovery includes children in worktrees and terminal sessions
         # with no explicit flag. Persist SSE context for older native servers.
         base = self.opencode_base()
         cursor, seen = None, set()
-        while base:
+        while base and not self.closed.is_set():
             try:
                 query = {"limit": "200", "archived": "true"}
                 if cursor:
                     query["cursor"] = cursor
-                with urlopen(base + "/experimental/session?" + urlencode(query), timeout=2) as response:
+                with self._opencode_request(base + "/experimental/session?" + urlencode(query)) as response:
                     rows = json.load(response)
                     cursor = response.headers.get("x-next-cursor")
                 rows = rows.get("data", []) if isinstance(rows, dict) else rows
                 if not isinstance(rows, list):
                     break
                 for row in rows:
+                    if self.closed.is_set():
+                        return set()
                     self.remember_opencode_session(row)
                 if not cursor or cursor in seen:
                     break
                 seen.add(cursor)
-            except (OSError, ValueError, AttributeError, URLError):
+            except (OSError, ValueError, AttributeError, URLError, HTTPException):
                 break
+        if self.closed.is_set():
+            return set()
         for path in self._opencode_storage().glob("session/*/ses_*.json"):
+            if self.closed.is_set():
+                return set()
             try:
                 self.remember_opencode_session(json.loads(path.read_text()))
             except (OSError, ValueError):
                 continue
         with self.lock:
+            if self.closed.is_set():
+                return set()
             contexts = list(self.db.execute("SELECT session,directory FROM opencode_automation_context"))
             keys = [row[0] for row in self.db.execute(
                 "SELECT id FROM session_automation WHERE id LIKE 'opencode:%'")]
@@ -21640,18 +21764,20 @@ class Bridge:
             row = self._opencode_session_record(key.split(":", 1)[1])
             if isinstance(row.get("directory"), str) and any(self._automation_values(key)[:2]):
                 directories.add(row["directory"])
-        return {"", *directories}
+        return set() if self.closed.is_set() else {"", *directories}
 
     def sweep_opencode_automation(self):
         base = self.opencode_base()
-        if not base:
+        if not base or self.closed.is_set():
             return 0
         approved = 0
         for directory in self.opencode_automation_directories():
             query = "?" + urlencode({"directory": directory}) if directory else ""
             for version, path in ((1, "/permission"), (2, "/permission/request")):
+                if self.closed.is_set():
+                    return approved
                 try:
-                    with urlopen(base + path + query, timeout=2) as response:
+                    with self._opencode_request(base + path + query) as response:
                         rows = json.load(response)
                     rows = rows.get("data", []) if isinstance(rows, dict) else rows
                     if not isinstance(rows, list):
@@ -21663,20 +21789,24 @@ class Bridge:
                         if not isinstance(sid, str) or not isinstance(rid, str):
                             continue
                         with self.lock:
+                            if self.closed.is_set():
+                                return approved
                             before = self.db.execute(
                                 "SELECT 1 FROM opencode_automation_sent WHERE session=? AND request=?",
                                 (sid, rid)).fetchone()
                         result = self.process_opencode_permission(row, directory, version)
                         approved += int(not before and result.get("handled") is True)
                     break
-                except (OSError, ValueError, TypeError, URLError):
+                except (OSError, ValueError, TypeError, URLError, HTTPException):
                     continue
         return approved
 
     def sweep_automation(self):
         with self.lock:
+            if self.closed.is_set():
+                return 0
             pending_requests = list(self.pending.values())
-        approved = self.sweep_opencode_automation() if hasattr(self, "opencode_permissions") else 0
+        approved = 0
         for pending in pending_requests:
             request = pending["request"]
             if not self.automation_allows(request["sessionId"], request["backend"],
@@ -21684,6 +21814,8 @@ class Bridge:
                 self.explain_permission(request)
                 continue
             with self.lock:
+                if self.closed.is_set():
+                    return approved
                 if self.pending.get(request["id"]) is not pending:
                     continue
                 try:
@@ -21692,6 +21824,10 @@ class Bridge:
                 except (ApiError, OSError, ValueError):
                     continue
                 approved += 1
+        # Local waiters have their own deadlines. Do not leave them blocked on
+        # unrelated native HTTP discovery before applying inherited flags.
+        if hasattr(self, "opencode_permissions"):
+            approved += self.sweep_opencode_automation()
         if approved:
             self.log.info("permissions.automation approved=%d", approved)
         return approved
@@ -22366,6 +22502,7 @@ class Bridge:
             runtimes = list(self.runtimes.values())
             self.runtimes.clear()
             helpers = list(self.helper_processes)
+        self.opencode_permissions.close()
         for process in helpers:
             kill_helper(process)
         # Give Claude a bounded opportunity to consume deny and flush tool_result.
@@ -22376,7 +22513,6 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
-        self.opencode_permissions.close()
         self.agy.close()
         self.codex.close()
         self.account_probes.close()
@@ -23532,8 +23668,8 @@ class Handler(BaseHTTPRequestHandler):
                         bridge.suppressed_ack(path[1])
                         result = []
                     else:
-                        bridge.view_session(path[1], strict=False)
                         result = bridge.messages(path[1], limit, query.get("before", [None])[0])
+                        bridge.view_session(path[1], strict=False)
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "automation":
                     result = bridge.automation_state(path[1])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
