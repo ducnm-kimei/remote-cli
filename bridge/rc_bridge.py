@@ -2277,9 +2277,52 @@ class SessionLinks:
         return [row[0] for row in db.execute("SELECT opened FROM edges WHERE opener=?", (key,))]
 
     @staticmethod
+    def _child_generations_in(db, members, newest):
+        for member in members:
+            for child in SessionLinks._children_in(db, member):
+                yield child, newest(child)
+
+    @staticmethod
     def _opener_in(db, key):
         row = db.execute("SELECT opener FROM edges WHERE opened=?", (key,)).fetchone()
         return row[0] if row else None
+
+    def branch_in(self, db, key):
+        """Collect raw generations and edges using the ledger's indexed lookups."""
+        nodes = {key}
+        visited, pending = set(), [self._newest_in(db, key)]
+        while pending:
+            current = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            members = self._members_in(db, current)
+            nodes.update(members)
+            for raw, child in self._child_generations_in(db, members, lambda item: self._newest_in(db, item)):
+                nodes.add(raw)
+                pending.append(child)
+
+        # Follow raw openers of all root generations so conflicts and cycles
+        # remain visible. Do not descend into the ancestors' other branches.
+        ancestors = set()
+        pending = [key, *self._members_in(db, key)]
+        while pending:
+            current = pending.pop()
+            if current in ancestors:
+                continue
+            ancestors.add(current)
+            nodes.add(current)
+            opener = self._opener_in(db, current)
+            if opener:
+                pending.extend([opener, *self._members_in(db, opener)])
+
+        # Look up incoming edges by primary key, even for the ancestors.
+        edges = []
+        for child in sorted(nodes):
+            parent = self._opener_in(db, child)
+            if parent in nodes:
+                edges.append((child, parent))
+        return sorted(nodes), edges
 
     def add_lineage(self, previous, newer):
         """Record fork/compact continuation; the oldest generation keeps its opener."""
@@ -2573,10 +2616,8 @@ class SessionLinks:
                 return SessionLinks._newest_in(db, child) if lineage_present else child
 
             def children_of(parent):
-                found = []
-                for member in members_of(parent):
-                    found.extend(SessionLinks._children_in(db, member))
-                return list(dict.fromkeys(newest(child) for child in found))
+                return list(dict.fromkeys(
+                    child for _, child in self._child_generations_in(db, members_of(parent), newest)))
 
             def parent_of(child):
                 for member in members_of(child):
@@ -14044,13 +14085,20 @@ class Bridge:
             return ("relation", result.get("reason") or "child_unknown")
         return None
 
-    def relation_snapshot(self):
+    def relation_snapshot(self, key=None):
         self.session_links.import_files()
         with self.session_links.connect() as db:
-            return {"edges": [{"opener": ref_json(parent), "opened": ref_json(child)}
-                              for child, parent in db.execute("SELECT opened,opener FROM edges")],
-                    "degraded": self.session_links.degraded or self.session_links.native_degraded or
-                                bool(self.session_links.native_unknown_projects)}
+            result = {"degraded": self.session_links.degraded or self.session_links.native_degraded or
+                                  bool(self.session_links.native_unknown_projects)}
+            if key is None:
+                edges = db.execute("SELECT opened,opener FROM edges")
+            else:
+                db.execute("BEGIN")
+                nodes, edges = self.session_links.branch_in(db, key)
+                result.update(nodes=[ref_json(node) for node in nodes], scoped=True)
+            result["edges"] = [{"opener": ref_json(parent), "opened": ref_json(child)}
+                               for child, parent in edges]
+            return result
 
     def _tree_sync_remember(self, etag, rows):
         """Keep at most eight row sets (<= 1024 rows each) for this bridge process."""
@@ -22526,6 +22574,7 @@ def mcp_stdio(path, sid):
 class BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
     def __init__(self, port, bridge):
         self.bridge = bridge
@@ -22784,7 +22833,16 @@ class Handler(BaseHTTPRequestHandler):
                         except OSError:
                             pass
                 elif path == ["session-links"]:
-                    result = bridge.relation_snapshot()
+                    scope = parse_qs(url.query, keep_blank_values=True)
+                    key = None
+                    if url.query:
+                        try:
+                            if set(scope) != {"backend", "id"} or any(len(values) != 1 for values in scope.values()):
+                                raise ValueError()
+                            key = bridge.relation_key(scope["backend"][0], scope["id"][0])
+                        except ValueError:
+                            raise ApiError(400, "invalid_relationship", "Tham chiếu phiên không hợp lệ.") from None
+                    result = bridge.relation_snapshot(key)
                 elif path == ["accounts"]:
                     result = bridge.list_accounts(include_hidden=query.get("includeHidden") == ["1"],
                         refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])

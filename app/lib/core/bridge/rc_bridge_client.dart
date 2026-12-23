@@ -810,11 +810,23 @@ class RcBridgeClient {
     return response;
   }
 
+  Future<Map<String, dynamic>> sessionLinks({
+    Map<String, dynamic>? root,
+  }) async => bridgeObject(
+    await request(
+      'GET',
+      '/session-links',
+      query: root == null
+          ? const {}
+          : {'backend': root['backend'] as String, 'id': root['id'] as String},
+    ),
+  );
+
   Future<bool> isDirectSessionChild({
     required Map<String, dynamic> opener,
     required Map<String, dynamic> opened,
   }) async {
-    final snapshot = bridgeObject(await request('GET', '/session-links'));
+    final snapshot = await sessionLinks(root: opener);
     if (snapshot['degraded'] != false || snapshot['edges'] is! List) {
       throw const FormatException('Chưa xác minh được cây phiên.');
     }
