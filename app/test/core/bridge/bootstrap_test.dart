@@ -52,6 +52,9 @@ void main() {
         if (command == RcBridgeBootstrap.pythonCommand) {
           return execOutput('Python 3.9.0');
         }
+        if (command == RcBridgeBootstrap.launchAgentCheckCommand) {
+          return execOutput('');
+        }
         if (command == RcBridgeBootstrap.healthCommand) {
           return execOutput(
             '${jsonEncode({
@@ -105,6 +108,9 @@ void main() {
         if (command == RcBridgeBootstrap.pythonCommand) {
           return execOutput('Python 3.9.0');
         }
+        if (command == RcBridgeBootstrap.launchAgentCheckCommand) {
+          return execOutput('');
+        }
         if (command == RcBridgeBootstrap.healthCommand) {
           return execOutput(
             healthy
@@ -121,7 +127,7 @@ void main() {
         loadScript: () async => 'VERSION = "1.5.5"\n',
       ).ensureServer();
       expect(info.version, '1.5.6');
-      expect(executor.commands, hasLength(2));
+      expect(executor.commands, hasLength(3));
     },
   );
 
