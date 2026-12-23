@@ -201,7 +201,8 @@ class ForceArchiveTest(unittest.TestCase):
         self.bridge.force_archive(sid)
         self.assertTrue(ready.is_set())
         self.assertNotIn("r1", self.bridge.pending)
-        self.assertEqual(self.bridge.terminal_queue.rows(sid), [])
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.terminal_queue.rows(sid), [])
 
     def test_forced_session_is_not_live_from_stale_state_but_new_process_restores(self):
         sid, native = self.session(live=True)
@@ -247,8 +248,9 @@ class ForceArchiveTest(unittest.TestCase):
         for parent, child in zip(tree, tree[1:]):
             self.bridge.session_links.add(self.bridge.relation_key(*parent),
                                           self.bridge.relation_key(*child))
-        codex_row = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?",
-                                                      (codex,)).fetchone()[0])
+        with self.bridge.lock:
+            codex_row = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?",
+                                                          (codex,)).fetchone()[0])
         with mock.patch.object(self.bridge.codex, "session", return_value=codex_row), \
                 mock.patch.object(self.bridge.codex, "force_archive") as close_codex, \
                 mock.patch.object(self.bridge, "_force_archive_opencode", return_value=True) as close_opencode, \
@@ -274,7 +276,8 @@ class ForceArchiveTest(unittest.TestCase):
         self.assertNotIn("warning", result)
         for child in children:
             self.assertTrue(self.flag(child)["archived"])
-            self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (child,)).fetchone())
+            with self.bridge.lock:
+                self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (child,)).fetchone())
 
     def test_force_continues_up_tree_when_native_child_cannot_be_stopped(self):
         parent, _ = self.session()
@@ -313,8 +316,9 @@ class ForceArchiveTest(unittest.TestCase):
                                     turn_done=None, last_used=time.monotonic(), backend=backend)
                 self.bridge.runtimes[sid] = runtime
                 self.addCleanup(self.bridge.runtimes.pop, sid, None)
-                row = json.loads(self.bridge.db.execute(
-                    "SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+                with self.bridge.lock:
+                    row = json.loads(self.bridge.db.execute(
+                        "SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()[0])
                 with mock.patch.object(self.bridge.codex, "session", return_value=row), \
                         mock.patch.object(self.bridge.codex, "call", return_value={}), \
                         mock.patch.object(self.bridge, "_force_stop_external") as stop, \
@@ -332,8 +336,10 @@ class ForceArchiveTest(unittest.TestCase):
         for backend in ("claude", "opencode", "codex", "antigravity"):
             with self.subTest(backend=backend):
                 sid, _ = self.session(backend=backend)
-                self.bridge.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
-                self.bridge.db.commit()
+                self.bridge.session_links.observe(self.bridge.relation_key(backend, sid), False)
+                with self.bridge.lock:
+                    self.bridge.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+                    self.bridge.db.commit()
                 missing = rc.ApiError(404, "session_not_found", "Không tìm thấy phiên.")
                 with mock.patch.object(self.bridge.codex, "session", side_effect=missing), \
                         mock.patch.object(self.bridge, "_force_stop_external") as stop:
@@ -369,16 +375,17 @@ class ForceArchiveTest(unittest.TestCase):
                 nodes = [self.session(backend=kind)[0] for kind in kinds]
                 outside, _ = self.session()
                 values = {}
-                for index, (kind, sid) in enumerate(zip(kinds, nodes)):
-                    value = json.loads(self.bridge.db.execute(
-                        "SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()[0])
-                    value["origin"] = "terminal"
-                    if index:
-                        value.update(state="waiting" if index == 2 else "running",
-                                     status="active", liveOnTerminal=True)
-                    values[sid] = value
-                    self.bridge.db.execute("UPDATE sessions SET value=? WHERE id=?", (rc.encode(value), sid))
-                self.bridge.db.commit()
+                with self.bridge.lock:
+                    for index, (kind, sid) in enumerate(zip(kinds, nodes)):
+                        value = json.loads(self.bridge.db.execute(
+                            "SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+                        value["origin"] = "terminal"
+                        if index:
+                            value.update(state="waiting" if index == 2 else "running",
+                                         status="active", liveOnTerminal=True)
+                        values[sid] = value
+                        self.bridge.db.execute("UPDATE sessions SET value=? WHERE id=?", (rc.encode(value), sid))
+                    self.bridge.db.commit()
                 for index in (0, 1):
                     self.bridge.session_links.add(self.bridge.relation_key(kinds[index], nodes[index]),
                                                   self.bridge.relation_key(kinds[index + 1], nodes[index + 1]))
@@ -407,8 +414,9 @@ class ForceArchiveTest(unittest.TestCase):
             with self.subTest(backend=backend):
                 parent, _ = self.session()
                 child, _ = self.session(backend=backend)
-                self.bridge.db.execute("DELETE FROM sessions WHERE id=?", (child,))
-                self.bridge.db.commit()
+                with self.bridge.lock:
+                    self.bridge.db.execute("DELETE FROM sessions WHERE id=?", (child,))
+                    self.bridge.db.commit()
                 self.bridge.session_links.add(self.bridge.relation_key("claude", parent),
                                               self.bridge.relation_key(backend, child))
                 missing = rc.ApiError(404, "session_not_found", "Không tìm thấy phiên.")
@@ -424,14 +432,15 @@ class ForceArchiveTest(unittest.TestCase):
         child, _ = self.session(backend="antigravity")
         grandchild, _ = self.session(backend="claude")
         unrelated, _ = self.session(backend="opencode")
-        value = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (child,)).fetchone()[0])
-        value["directory"] = "/fixture/project-b"
-        # A sibling project rather than a directory within the parent's project.
-        parent_value = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (parent,)).fetchone()[0])
-        parent_value["directory"] = "/fixture/project-a"
-        for sid, row in ((parent, parent_value), (child, value)):
-            self.bridge.db.execute("UPDATE sessions SET value=? WHERE id=?", (rc.encode(row), sid))
-        self.bridge.db.commit()
+        with self.bridge.lock:
+            value = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (child,)).fetchone()[0])
+            value["directory"] = "/fixture/project-b"
+            # A sibling project rather than a directory within the parent's project.
+            parent_value = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?", (parent,)).fetchone()[0])
+            parent_value["directory"] = "/fixture/project-a"
+            for sid, row in ((parent, parent_value), (child, value)):
+                self.bridge.db.execute("UPDATE sessions SET value=? WHERE id=?", (rc.encode(row), sid))
+            self.bridge.db.commit()
         self.bridge.session_links.add(self.bridge.relation_key("claude", parent),
                                       self.bridge.relation_key("antigravity", child))
         self.bridge.session_links.add(self.bridge.relation_key("antigravity", child),

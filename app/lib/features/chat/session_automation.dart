@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import '../../core/opencode/orphan_question.dart';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/backend_capabilities.dart';
@@ -111,6 +113,7 @@ class SessionAutomationState {
   }
 
   ChatRequest explain(ChatRequest request) {
+    if (request is OrphanQuestionRequest) return request;
     if (request is QuestionRequest) {
       final reason = enabled ? manualQuestionReason : null;
       if (request is ExplainedQuestionRequest && request.reason == reason) {
@@ -514,6 +517,18 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       _client is BridgeSessionClient &&
           (_client as BridgeSessionClient).capabilities.permissionAutomation;
 
+  String? get _bridgeUpgradeNotice {
+    final source = ref.read(laneClientProvider(key.serverId));
+    return source is MultiAgentClient
+        ? source.bridge.upgradeNotice?.call()
+        : _automationClient?.bridge.upgradeNotice?.call();
+  }
+
+  String get _unsupportedBridgeReason =>
+      'backend chưa hỗ trợ tự duyệt trên bridge; cần cập nhật bridge. '
+      '${_bridgeUpgradeNotice ?? 'Cờ chưa được đồng bộ xuống bridge.'} '
+      'Auto access tạm thời chưa hoạt động; bạn có thể duyệt tay';
+
   void _applyBridge(BridgeAutomationState value) {
     _ancestor?.close();
     _ancestor = null;
@@ -595,7 +610,19 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       }
     }
     if (!_bridgeSupported) {
-      if (state.bridgeManaged) state = state.copyWith(bridgeManaged: false);
+      // Missing automation is only a global error when a policy is enabled or
+      // a device choice still needs acknowledgement. Manual cards keep their
+      // unsupported reason even when both switches are off by default.
+      final needsAutomation =
+          state.enabled ||
+          state.saving ||
+          _unconfirmedAccess ||
+          _unconfirmedMerge;
+      state = state.copyWith(
+        bridgeManaged: false,
+        error: needsAutomation ? _unsupportedBridgeReason : null,
+      );
+      _process();
       return;
     }
     final client = _automationClient;
@@ -1003,7 +1030,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
       return 'chưa đồng bộ được cờ với bridge; bạn có thể duyệt tay';
     }
     if (!_bridgeSupported) {
-      return 'backend chưa hỗ trợ tự duyệt trên bridge; bạn có thể duyệt tay';
+      return _unsupportedBridgeReason;
     }
     return 'bridge chưa cung cấp lý do; bạn có thể duyệt tay';
   }

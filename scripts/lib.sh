@@ -75,7 +75,7 @@ run_opencode() {
     OC_MODEL="${picked%%$'\t'*}"
     log "model $OC_MODEL (${picked#*$'\t'})"
   fi
-  local args=(run --format json --model "$OC_MODEL" --auto)
+  local args=(run --format json --model "$OC_MODEL" --agent build)
   if [[ -n "${OC_ATTACH:-}" ]]; then
     if curl -fsS -m 3 "$OC_ATTACH/global/health" >/dev/null 2>&1; then
       args+=(--attach "$OC_ATTACH" --dir "$wt")
@@ -193,8 +193,18 @@ main_checkout_dirty() {
 verify_and_commit() {
   local id="$1" msg="$2" wt rd vrc=0
   wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"
+  if [[ "${OC_DEFER_VERIFY:-0}" == 1 ]]; then
+    log "hoãn verify và commit task $id để điều phối review/kiểm tra gộp"
+    return 0
+  fi
   if main_checkout_dirty; then
     echo fail >"$rd/verify.status"; echo "main checkout dirty" >"$rd/verify.log"; return 1
+  fi
+  if [[ -f "$ROOT/.runs/skip-verify" ]]; then  # tạm: gom nhiều task rồi verify một lần
+    echo skipped >"$rd/verify.status"
+    git -C "$wt" add -A
+    git -C "$wt" diff --cached --quiet || git -C "$wt" commit -qm "$msg"
+    log "bỏ verify riêng, đã commit task $id"; return 0
   fi
   log "verify task $id"
   "$ROOT/scripts/verify.sh" "$wt" >"$rd/verify.log" 2>&1 || vrc=$?
