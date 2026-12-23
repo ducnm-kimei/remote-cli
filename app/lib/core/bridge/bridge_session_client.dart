@@ -718,6 +718,10 @@ class BridgeSessionClient extends OpencodeClient
               : 'Ảnh đính kèm không hợp lệ. Hãy chọn lại ảnh rồi gửi.',
         );
       }
+      if (error.status == 409 && error.code == 'claude_resume_incomplete') {
+        // A 409 which needs recovery is not "busy": keep it a hard failure.
+        throw BridgePromptException(409, error.message, code: error.code);
+      }
       // Preserve the existing outbox's retryable HTTP classification.
       throw OpencodeHttpException(
         error.status ?? 500,
@@ -932,6 +936,7 @@ class BridgeSessionClient extends OpencodeClient
     );
     _questionIds.remove(requestId);
   }
+
   @override
   Future<void> replyPermission(
     String requestId,
@@ -1101,10 +1106,7 @@ class BridgeSessionClient extends OpencodeClient
             if (permission.isQuestion) {
               yield normalized('question.asked', questionData(permission));
             } else {
-              yield normalized(
-                'permission.asked',
-                permissionData(permission),
-              );
+              yield normalized('permission.asked', permissionData(permission));
             }
           }
         }

@@ -119,11 +119,10 @@ class QueueTest(unittest.TestCase):
     def settle(self):
         self.queue.deliver()
 
-    def test_without_rcc_the_message_is_refused(self):
+    def test_without_rcc_the_message_goes_to_the_runtime_deliverer(self):
+        # Task 173: a session the bridge itself drives no longer needs a terminal.
         self.assertIsNone(self.queue.list(self.sid)["injectable"])
-        with self.assertRaises(rc.ApiError) as raised:
-            self.add()
-        self.assertEqual(raised.exception.code, "terminal_unavailable")
+        self.assertEqual(self.add()["deliverer"], "runtime")
 
     def test_waits_while_busy_waiting_or_drafting_then_types_once(self):
         terminal = self.terminal()

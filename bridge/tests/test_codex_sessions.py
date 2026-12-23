@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import threading
 import unittest
 import uuid
 from unittest import mock
@@ -47,10 +48,10 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertEqual(code, 201, value)
         return value["id"]
 
-    def native_thread(self, source="exec", turns=None, cwd=None):
+    def native_thread(self, source="exec", turns=None, cwd=None, age_seconds=600):
         self.assertIsNone(self.bridge.codex.rpc, "Seed native threads before starting the fixture server")
         native = str(uuid.uuid4())
-        at = int(time.time()) - 600
+        at = int(time.time()) - age_seconds
         path = self.state / "codex-fixture.json"
         threads = json.loads(path.read_text()) if path.exists() else {}
         threads[native] = {"id": native, "cwd": cwd or str(self.work), "createdAt": at, "updatedAt": at,
@@ -101,6 +102,136 @@ class CodexSessionsTest(unittest.TestCase):
             return []
         lines = path.read_text().splitlines(keepends=True)
         return [json.loads(line) for line in lines if line.endswith("\n")]
+
+    def test_http_force_codex_idle_leaf_archives_native_and_bridge(self):
+        sid = self.native_thread(source="cli", age_seconds=0)
+        code, value = self.request("PATCH", "/sessions/" + sid, {"archived": True, "force": True})
+        self.assertEqual(code, 200, value)
+        self.assertTrue(value["archived"])
+        self.assertNotIn("warning", value)
+        with self.bridge.lock:
+            flag = self.bridge.flag(sid)
+        self.assertEqual(flag["archivedBy"], "manual")
+        self.assertIsNotNone(flag["forceClosedAt"])
+        archives = [row for row in self.audit() if row.get("method") == "thread/archive"]
+        self.assertEqual([row["params"]["threadId"] for row in archives], [sid[4:]])
+
+    def test_http_archive_parent_cascades_into_real_codex_adapter(self):
+        child = self.native_thread(source="cli", age_seconds=0)
+        parent = self.bridge.create({"backend": "claude", "directory": str(self.work)})["id"]
+        self.bridge.session_links.add(self.bridge.relation_key("claude", parent),
+                                      self.bridge.relation_key("codex", child))
+        # Ordinary manual archive of a recorded tree also closes its children.
+        code, value = self.request("PATCH", "/sessions/" + parent, {"archived": True})
+        self.assertEqual(code, 200, value)
+        self.assertTrue(value["archived"])
+        self.assertNotIn("warning", value)
+        self.assertNotIn("errors", value)
+        with self.bridge.lock:
+            self.assertTrue(self.bridge.flag(child)["archived"])
+            self.assertIsNotNone(self.bridge.flag(child)["forceClosedAt"])
+        self.assertEqual([row["params"]["threadId"] for row in self.audit()
+                          if row.get("method") == "thread/archive"], [child[4:]])
+
+    def test_http_force_codex_busy_interrupt_and_wait_are_outside_database_lock(self):
+        sid = self.create()
+        self.assertEqual(self.prompt(sid, "hold")[0], 202)
+        shared.wait_for(lambda: self.bridge.runtimes[sid].items, description="busy Codex turn")
+        code, error = self.request("PATCH", "/sessions/" + sid, {"archived": True})
+        self.assertEqual((code, error["error"]["code"]), (409, "session_busy"))
+        runtime = self.bridge.runtimes[sid]
+        original_call, original_wait = self.bridge.codex.call, runtime.turn_done.wait
+
+        def call(method, *args, **kwargs):
+            if method in ("turn/interrupt", "thread/archive"):
+                self.assertFalse(self.bridge.lock._is_owned(), method)
+            return original_call(method, *args, **kwargs)
+
+        def wait(*args, **kwargs):
+            self.assertFalse(self.bridge.lock._is_owned(), "turn completion wait")
+            return original_wait(*args, **kwargs)
+
+        with mock.patch.object(self.bridge.codex, "call", side_effect=call), mock.patch.object(
+                runtime.turn_done, "wait", side_effect=wait):
+            code, value = self.request("PATCH", "/sessions/" + sid, {"archived": True, "force": True})
+        self.assertEqual(code, 200, value)
+        self.assertTrue(value["archived"])
+        self.assertNotIn(sid, self.bridge.runtimes)
+        self.assertEqual(sum(row.get("method") == "turn/interrupt" for row in self.audit()), 1)
+
+    def test_http_force_codex_pending_permission_is_cancelled_exactly_once(self):
+        sid = self.create()
+        self.assertEqual(self.prompt(sid, "approval")[0], 202)
+        shared.wait_for(self.bridge.permissions, description="Codex permission before archive")
+        request = self.bridge.permissions()[0]
+        code, error = self.request("PATCH", "/sessions/" + sid, {"archived": True})
+        self.assertEqual((code, error["error"]["code"]), (409, "session_busy"))
+        self.assertEqual(self.bridge.permissions(), [request])
+        code, value = self.request("PATCH", "/sessions/" + sid, {"archived": True, "force": True})
+        self.assertEqual(code, 200, value)
+        self.assertTrue(value["archived"])
+        self.assertEqual(self.bridge.permissions(), [])
+        replies = [row for row in self.audit() if row.get("id") == "server-approval"]
+        self.assertEqual([row["result"] for row in replies], [{"decision": "cancel"}])
+
+    def test_http_codex_foreign_writer_requires_force_and_only_stops_exact_session(self):
+        sid = self.native_thread(source="cli", age_seconds=0)
+        self.processes[777] = {"ppid": 1, "started": 10, "backend": "codex", "nativeId": sid[4:],
+                               "headless": False, "cwd": str(self.work)}
+        self.processes[778] = dict(self.processes[777], nativeId=str(uuid.uuid4()))
+        with mock.patch.object(rc, "stop_session_cli_process", return_value=False) as stop:
+            code, error = self.request("PATCH", "/sessions/" + sid, {"archived": True})
+            self.assertEqual((code, error["error"]["code"]), (409, "session_busy"))
+            stop.assert_not_called()
+            self.assertFalse(any(row.get("method") == "thread/archive" for row in self.audit()))
+            code, value = self.request("PATCH", "/sessions/" + sid, {"archived": True, "force": True})
+        self.assertEqual(code, 200, value)
+        self.assertTrue(value["archived"])
+        self.assertEqual(value["warning"], "process_not_identified")
+        stop.assert_called_once_with(777, 10)
+
+    def test_http_force_codex_rpc_allows_database_reads_and_keeps_upgrade_busy(self):
+        # This barrier tests manual close, not the independent inactivity timer.
+        sid = self.native_thread(source="cli", age_seconds=0)
+        entered, release = threading.Event(), threading.Event()
+        result, failures = [], []
+        original_call = self.bridge.codex.call
+
+        def call(method, *args, **kwargs):
+            if method == "thread/archive":
+                self.assertFalse(self.bridge.lock._is_owned())
+                entered.set()
+                if not release.wait(3):
+                    raise AssertionError("Archive RPC barrier was not released")
+            return original_call(method, *args, **kwargs)
+
+        def archive():
+            try:
+                result.append(self.request("PATCH", "/sessions/" + sid, {"archived": True, "force": True}))
+            except BaseException as error:
+                failures.append(error)
+
+        with mock.patch.object(self.bridge.codex, "call", side_effect=call):
+            thread = threading.Thread(target=archive)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                acquired = self.bridge.lock.acquire(timeout=1)
+                self.assertTrue(acquired, "Archive RPC blocked Bridge.lock")
+                if acquired:
+                    try:
+                        self.assertEqual(self.bridge.db.execute("SELECT 1").fetchone(), (1,))
+                        self.assertFalse(self.bridge.prepare_upgrade())
+                    finally:
+                        self.bridge.lock.release()
+            finally:
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(result[0][0], 200, result)
+        self.assertEqual(self.bridge.mutations_in_flight, 0)
+        self.assertTrue(self.bridge.prepare_upgrade())
 
     def test_discovery_handshake_schema_and_capability_gates(self):
         info = self.bridge.codex.info(False)

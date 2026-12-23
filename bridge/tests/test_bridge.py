@@ -210,8 +210,9 @@ class BridgeTest(unittest.TestCase):
             "sessions": True, "prompt": True, "interrupt": True, "models": True,
             "stream": True, "resume": True, "permissions": True, "history": True, "permissionMode": "interactive",
             "archive": True, "complete": True, "forceArchive": True, "diskCleanup": True,
-            "compact": True, "terminalQueue": True, "bgAttach": True, "sessionTree": True,
-            "permissionAutomation": True})
+            "compact": True, "terminalQueue": True, "messageQueue": True, "bgAttach": True,
+            "sessionTree": True, "permissionAutomation": True,
+            "automationRules": True})
 
     def test_info_reports_opencode_versions_and_throttles_checks(self):
         installed = self.work / "installed"

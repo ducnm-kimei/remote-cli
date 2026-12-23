@@ -19,17 +19,17 @@ import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
 import '../../core/bridge/bridge_session_client.dart'
-    show BridgeSessionClient, maxClaudeImageBytes, terminalBusyMessage;
+    show maxClaudeImageBytes, terminalBusyMessage;
 import '../../core/bridge/models.dart'
     show
         BackgroundWork,
         RcBridgeException,
         TerminalQueueItem,
-        TerminalQueueItemState,
-        TerminalQueueMode;
+        TerminalQueueItemState;
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
+import '../../core/opencode/orphan_question.dart';
 import '../../core/opencode/onboarding_models.dart' show ProviderModelInfo;
 import '../../core/opencode/opencode_client.dart' show ContextCompactionOutcome;
 import '../../core/preview/port_parser.dart';
@@ -61,7 +61,6 @@ import '../handoff/handoff_widgets.dart';
 import '../handoff/account_handoff_widgets.dart';
 import '../handoff/account_handoff_controller.dart';
 import '../progress/progress_widgets.dart';
-import 'bg_attach_control.dart';
 import 'worker_task_card.dart';
 import 'chat_commands.dart';
 import 'chat_controller.dart';
@@ -74,13 +73,14 @@ import 'chat_state.dart';
 import 'message_time.dart';
 import 'message_view.dart';
 import 'model_picker.dart';
+import 'pending_reply_controller.dart';
+import 'queued_message_bubble.dart';
 import 'request_cards.dart';
 import 'session_automation.dart';
 import 'session_automation_controls.dart';
 import 'permission_automation_policy.dart';
 import 'session_view_heartbeat.dart';
 import 'terminal_queue_controller.dart';
-import 'terminal_queue_panel.dart';
 
 class _AutoApprovalProgress extends ConsumerWidget {
   const _AutoApprovalProgress({required this.chatKey});
@@ -184,7 +184,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   bool _atBottom = true;
   bool _newMessages = false;
   bool _pickingImage = false;
-  bool _sendNow = false;
+  late final _ChatQueueHost _queueHost = _ChatQueueHost(this);
+  late final TerminalQueueController _queue;
   String? _lastScannedMessageId;
   int _lastScannedPartCount = 0;
   late final PortPreviewManager _portPreview;
@@ -224,6 +225,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _portPreview.addWatcher();
     });
+    _queue = ref.read(terminalQueueControllerProvider(_queueKey).notifier);
+    _queue.attachHost(_queueHost);
     scheduleMicrotask(() {
       if (mounted) {
         unawaited(
@@ -238,6 +241,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   @override
   void dispose() {
+    _queue.detachHost(_queueHost);
     _speech.removeListener(_onSpeechChanged);
     _speech.dispose();
     _portPreview.removeWatcher();
@@ -283,8 +287,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       localeId: locale,
       silenceTimeout: Duration(seconds: silenceSeconds),
       initialText: _text.text,
-      selectionStart: selection.isValid ? selection.baseOffset : _text.text.length,
-      selectionEnd: selection.isValid ? selection.extentOffset : _text.text.length,
+      selectionStart: selection.isValid
+          ? selection.baseOffset
+          : _text.text.length,
+      selectionEnd: selection.isValid
+          ? selection.extentOffset
+          : _text.text.length,
       onTextChanged: _applySpeechResult,
       onCancelled: _applySpeechResult,
     );
@@ -344,19 +352,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 
   bool get _bridgeSupportsAutomationRules {
-    final conn = ref.read(bridgeTransportProvider(widget.serverId)).asData?.value;
+    final conn = ref
+        .read(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value;
     if (conn == null) return false;
     return conn.info.automationRules ||
-        conn.info.backends.any(
-          (b) => b.capabilities?.automationRules == true,
-        );
+        conn.info.backends.any((b) => b.capabilities?.automationRules == true);
   }
 
   Future<void> _alwaysAllowCommand(
     PermissionRequest request,
     String pattern,
   ) async {
-    final conn = ref.read(bridgeTransportProvider(widget.serverId)).asData?.value;
+    final conn = ref
+        .read(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value;
     if (conn == null) return;
     await _perform(() async {
       await conn.client.createAutomationRule(
@@ -367,6 +379,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       );
       await _controller.replyPermission(request, PermissionReply.once);
     });
+  }
+
+  PendingReplyState get _pendingReplies =>
+      ref.read(pendingReplyControllerProvider(_key));
+
+  Future<void> _retryPendingReply(String requestId) async {
+    await ref
+        .read(pendingReplyControllerProvider(_key).notifier)
+        .retry(requestId);
   }
 
   Future<void> _perform(Future<void> Function() action) async {
@@ -508,18 +529,45 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
-  bool get _queueMode {
+  /// True when Send should queue the message instead of sending it directly.
+  bool get _routeToQueue {
     final state = ref.read(chatControllerProvider(_key));
     final capabilities = capabilitiesFor(
       ref.read(laneClientProvider(widget.serverId)),
       widget.lane.id,
     );
     final queue = ref.read(terminalQueueControllerProvider(_queueKey));
-    return terminalQueueActive(
-      capability: capabilities.terminalQueue,
+    return routeThroughQueue(
+      local: widget.lane.backend == AgentBackendId.opencode,
+      messageQueue: capabilities.messageQueue,
+      terminalQueue: capabilities.terminalQueue,
+      busy: state.busy || state.thinking,
+      sessionState: state.sessionState,
+      hasRequests: state.requests.isNotEmpty,
       liveOnTerminal: state.liveOnTerminal,
+      liveKind: state.liveKind,
       injectable: queue.injectable,
+      hasWaitingItems: queue.items.any((item) => item.state.pending),
     );
+  }
+
+  /// Task 187: a question nobody holds any more is answered by a message that
+  /// quotes it, through the normal send path (which queues while busy).
+  Future<void> _answerOrphan(
+    OrphanQuestionRequest request,
+    List<List<String>> answers,
+  ) async {
+    final text = orphanAnswerMessage(request.questions, answers);
+    final preferences = ref.read(chatPreferencesProvider(_key).notifier);
+    final draft = _text.text;
+    _controller.setOrphanAnswered(request.id, true);
+    _text.text = text;
+    await _send();
+    if (!mounted) return;
+    final stuck = _text.text == text;
+    if (stuck) _controller.setOrphanAnswered(request.id, false);
+    _text.text = draft;
+    preferences.draft(draft);
   }
 
   Future<void> _send() async {
@@ -534,8 +582,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       await _runChatCommand(command);
       return;
     }
-    if (_queueMode) {
-      if (attachments.isNotEmpty) {
+    final local = widget.lane.backend == AgentBackendId.opencode;
+    if (_routeToQueue) {
+      // Images go through the app-local queue (opencode). The bridge queue is
+      // text-only for now: a terminal refuses images, other backends send them
+      // on the normal path, which waits for the session itself.
+      final bridgeTextOnly = !local && attachments.isNotEmpty;
+      if (bridgeTextOnly && state.liveOnTerminal) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Hàng đợi terminal chỉ nhận tin nhắn văn bản.'),
@@ -543,40 +596,45 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         );
         return;
       }
-      if (text.trim().isEmpty) return;
-      final mode = _sendNow ? TerminalQueueMode.now : TerminalQueueMode.idle;
-      final pickedModel = ref.read(chatPreferencesProvider(_key)).model;
-      final queueModel =
-          pickedModel != null &&
-              pickedModel.providerId == widget.lane.backend.name
-          ? pickedModel.modelId
-          : null;
-      if (!mounted) return;
-      _text.clear();
-      ref.read(chatPreferencesProvider(_key).notifier).draft('');
-      final sent = await ref
-          .read(terminalQueueControllerProvider(_queueKey).notifier)
-          .enqueue(text, mode: mode, model: queueModel);
-      if (!mounted) return;
-      if (!sent) {
-        _text.text = text;
-        ref.read(chatPreferencesProvider(_key).notifier).draft(text);
-        setState(() {});
-        final error = ref
-            .read(terminalQueueControllerProvider(_queueKey))
-            .error;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(error ?? 'Không đưa được tin vào hàng đợi terminal.'),
-          ),
+      if (!bridgeTextOnly) {
+        if (text.trim().isEmpty && attachments.isEmpty) return;
+        final pickedModel = ref.read(chatPreferencesProvider(_key)).model;
+        final queueModel =
+            pickedModel != null &&
+                pickedModel.providerId == widget.lane.backend.name
+            ? pickedModel.modelId
+            : null;
+        if (!mounted) return;
+        _text.clear();
+        final preferences = ref.read(chatPreferencesProvider(_key).notifier);
+        preferences.draft('');
+        final sent = await _queue.enqueue(
+          text,
+          model: queueModel,
+          attachments: [for (final image in attachments) image.toJson()],
         );
-      } else {
-        _atBottom = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _bottom();
-        });
+        if (!mounted) return;
+        if (!sent) {
+          _text.text = text;
+          preferences.draft(text);
+          setState(() {});
+          final error = ref
+              .read(terminalQueueControllerProvider(_queueKey))
+              .error;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(error ?? 'Không đưa được tin vào hàng đợi.'),
+            ),
+          );
+        } else {
+          preferences.clearSentAttachments(attachments);
+          _atBottom = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _bottom();
+          });
+        }
+        return;
       }
-      return;
     }
     if (state.terminalBusy) {
       ScaffoldMessenger.of(context)
@@ -630,14 +688,41 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       return;
     }
     if (!mounted) return;
-    final ok = await ref
-        .read(terminalQueueControllerProvider(_queueKey).notifier)
-        .cancel(item.id);
+    final ok = await _queue.cancel(item.id);
     if (!ok && mounted) {
       final error = ref.read(terminalQueueControllerProvider(_queueKey)).error;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(error ?? 'Không huỷ được tin đang chờ.')),
       );
+    }
+  }
+
+  Future<void> _sendQueueItemNow(TerminalQueueItem item) async {
+    final state = ref.read(chatControllerProvider(_key));
+    // Only a running turn can be cut short; an idle session sends without
+    // asking.
+    final turnRunning =
+        state.busy ||
+        state.thinking ||
+        state.sessionState == AgentSessionState.running;
+    if (turnRunning && !await confirmInterruptForSendNow(context)) return;
+    if (!mounted) return;
+    final ok = await _queue.sendNow(item.id);
+    if (!ok && mounted) {
+      final error = ref.read(terminalQueueControllerProvider(_queueKey)).error;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error ?? 'Không gửi ngay được.')));
+    }
+  }
+
+  Future<void> _retryQueueItem(TerminalQueueItem item) async {
+    final ok = await _queue.retry(item.id);
+    if (!ok && mounted) {
+      final error = ref.read(terminalQueueControllerProvider(_queueKey)).error;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error ?? 'Không gửi lại được.')));
     }
   }
 
@@ -816,7 +901,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         );
         return;
       }
-      final total = existing.fold<int>(0, (sum, img) => sum + img.sizeBytes) + size;
+      final total =
+          existing.fold<int>(0, (sum, img) => sum + img.sizeBytes) + size;
       if (total > maxChatImageTotalBytes) {
         _showImageError('Tổng dung lượng ảnh trong một tin tối đa 30 MB.');
         return;
@@ -1032,7 +1118,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ),
       );
 
-  Future<void> _more({Future<Map<String, dynamic>> Function()? attach}) async {
+  Future<void> _more() async {
     final lane =
         ref
             .read(allBackendLanesProvider(widget.serverId))
@@ -1067,11 +1153,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               onPressed: () => Navigator.pop(context, 'open-terminal'),
               child: const Text('Mở trên terminal PC'),
             ),
-          if (attach != null)
-            CupertinoActionSheetAction(
-              onPressed: () => Navigator.pop(context, 'attach'),
-              child: const Text('Gắn điều khiển'),
-            ),
           if (canForceClose)
             CupertinoActionSheetAction(
               isDestructiveAction: true,
@@ -1082,18 +1163,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             onPressed: () => Navigator.pop(context, 'account-handoff'),
             child: const Text('Chuyển tài khoản/CLI…'),
           ),
-          for (final entry in const [
-            ('preview', 'Mở Preview / Danh sách cổng'),
-            ('reload', 'Tải lại chat'),
-            ('install', 'Cài provider…'),
-            ('remove', 'Gỡ provider…'),
-            ('profiles', 'Hồ sơ provider'),
-          ].where(
-            (entry) =>
-                entry.$1 == 'preview' ||
-                entry.$1 == 'reload' ||
-                _supportsProviderLogin,
-          ))
+          for (final entry
+              in const [
+                ('preview', 'Mở Preview / Danh sách cổng'),
+                ('reload', 'Tải lại chat'),
+                ('install', 'Cài provider…'),
+                ('remove', 'Gỡ provider…'),
+                ('profiles', 'Hồ sơ provider'),
+              ].where(
+                (entry) =>
+                    entry.$1 == 'preview' ||
+                    entry.$1 == 'reload' ||
+                    _supportsProviderLogin,
+              ))
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(context, entry.$1),
               child: Text(entry.$2),
@@ -1114,8 +1196,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       await _controller.reload();
     } else if (action == 'open-terminal') {
       await _openInTerminal(lane);
-    } else if (action == 'attach' && attach != null) {
-      await confirmAttachControl(context, attach: attach);
     } else if (action == 'force-close') {
       if (!await confirmForceArchive(context) || !mounted) return;
       await _forceClose(lane);
@@ -1152,9 +1232,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         directory: lane.directory,
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message)),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
       unawaited(
         Future<void>.delayed(const Duration(milliseconds: 1500), () async {
           if (!mounted) return;
@@ -1167,9 +1246,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       );
     } on RcBridgeException catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message)),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error.message)));
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1264,9 +1342,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     key: const ValueKey('background-work'),
     width: double.infinity,
     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-    color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(
-      alpha: 0.55,
-    ),
+    color: Theme.of(context).colorScheme.surfaceContainerHighest
+        .withValues(alpha: 0.55),
     child: Row(
       children: [
         Icon(
@@ -1406,8 +1483,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       block: item,
       timeLabel: timestamps.visibleLabel(item.parts.last.messageId),
       active:
-          (state.thinking ||
-              state.sessionState == AgentSessionState.running) &&
+          (state.thinking || state.sessionState == AgentSessionState.running) &&
           transcript.activeBlockIndex == transcript.indices[item.id],
     ),
     ErrorTimelineItem() => Padding(
@@ -1430,8 +1506,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         PermissionRequest() => PermissionCard(
           key: ValueKey(request.id),
           request: request,
-          replying: state.replying[request.id],
-          enabled: state.canReply,
+          replying:
+              state.replying[request.id] ??
+              _pendingReplies.items[request.id]?.label,
+          pending: _pendingReplies.items[request.id],
+          onRetryPending: () => unawaited(_retryPendingReply(request.id)),
+          // Replies are queued when the session cannot take them right now.
+          enabled: true,
           disabledReason: state.connected
               ? 'Đang đồng bộ yêu cầu quyền với server…'
               : 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
@@ -1445,10 +1526,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         QuestionRequest() => QuestionCard(
           key: ValueKey(request.id),
           request: request,
-          replying: state.replying[request.id],
-          onReply: (answers) => unawaited(
-            _perform(() => _controller.replyQuestion(request, answers)),
-          ),
+          replying:
+              state.replying[request.id] ??
+              _pendingReplies.items[request.id]?.label,
+          pending: _pendingReplies.items[request.id],
+          onRetryPending: () => unawaited(_retryPendingReply(request.id)),
+          onReply: (answers) => request is OrphanQuestionRequest
+              ? unawaited(_answerOrphan(request, answers))
+              : unawaited(
+                  _perform(() => _controller.replyQuestion(request, answers)),
+                ),
           onReject: () =>
               unawaited(_perform(() => _controller.rejectQuestion(request))),
         ),
@@ -1459,6 +1546,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
+    final pendingReplies = ref.watch(pendingReplyControllerProvider(_key));
     final accountLimited =
         widget.lane.backend != AgentBackendId.opencode &&
         ref.watch(accountHandoffProvider(_key)).limited;
@@ -1471,17 +1559,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         : null;
     final laneClient = ref.watch(laneClientProvider(widget.serverId));
     final capabilities = capabilitiesFor(laneClient, widget.lane.id);
-    final selectedClient = sessionClient(laneClient, widget.lane.id);
-    final bgClient = selectedClient is BridgeSessionClient
-        ? selectedClient
-        : null;
     final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
     ref.listen(
       chatControllerProvider(_key).select((value) => value.messages.length),
       (before, next) {
         if (before != null &&
             next > before &&
-            capabilities.terminalQueue &&
+            capabilities.hasQueueEndpoint &&
             ref.read(terminalQueueControllerProvider(_queueKey)).hasPending) {
           unawaited(
             ref
@@ -1494,7 +1578,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ref.listen(
       chatControllerProvider(_key).select((value) => value.liveOnTerminal),
       (before, next) {
-        if (before != next && capabilities.terminalQueue) {
+        if (before != next && capabilities.hasQueueEndpoint) {
           unawaited(
             ref
                 .read(terminalQueueControllerProvider(_queueKey).notifier)
@@ -1503,10 +1587,43 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         }
       },
     );
+    // The app-held opencode queue delivers when the session turns idle.
     ref.listen(
       chatControllerProvider(_key).select(
-        (value) => value.lastModel?.modelId ?? value.sessionModel,
+        (value) => (
+          value.busy,
+          value.thinking,
+          value.sessionState,
+          value.requests.length,
+          value.connected,
+          value.synchronizing,
+        ),
       ),
+      (_, _) => unawaited(_queue.pumpLocal()),
+    );
+    ref.listen(
+      outboxControllerProvider(widget.serverId).select(
+        (value) =>
+            value.items.where((i) => i.sessionId == widget.lane.id).length,
+      ),
+      (_, _) => unawaited(_queue.pumpLocal()),
+    );
+    // A delivered bubble is replaced by the real message: fetch it now.
+    ref.listen(
+      terminalQueueControllerProvider(_queueKey).select(
+        (value) => value.items
+            .where((item) => item.state == TerminalQueueItemState.delivered)
+            .length,
+      ),
+      (before, next) {
+        if (next > (before ?? 0)) {
+          unawaited(_controller.refresh(silent: true));
+        }
+      },
+    );
+    ref.listen(
+      chatControllerProvider(_key)
+          .select((value) => value.lastModel?.modelId ?? value.sessionModel),
       (before, next) {
         if (before != null && next != null && before != next) {
           final picked = ref.read(chatPreferencesProvider(_key)).model;
@@ -1516,31 +1633,35 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         }
       },
     );
-    final backend = widget.lane.backend;
-    final canAttach =
-        capabilities.bgAttach &&
-        (backend == AgentBackendId.opencode
-            ? selectedClient != null
-            : bgClient != null &&
-                  (backend != AgentBackendId.claude ||
-                      shouldOfferBgAttach(
-                        supported: true,
-                        liveKind: state.liveKind,
-                        terminalSynced: queueState.synced,
-                        injectable: queueState.injectable,
-                      )));
-    final inlineAttach = canAttach && backend == AgentBackendId.claude;
-    Future<Map<String, dynamic>> attach() => backend == AgentBackendId.opencode
-        ? selectedClient!.attachSharedSession(
-            widget.lane.id,
-            directory: widget.lane.directory,
-          )
-        : bgClient!.attachControl(widget.lane.id);
-    final queueItems = queueState.items;
-    final queueMode = terminalQueueActive(
-      capability: capabilities.terminalQueue,
+    final queueItems = visibleQueueItems(
+      queueState.items,
+      messages: state.messages,
+      deliveredAt: queueState.deliveredAt,
+    );
+    // Legacy bridges (terminalQueue only) queue just for a typeable terminal.
+    final queueMode =
+        capabilities.hasQueueEndpoint &&
+        terminalQueueActive(
+          capability: capabilities.hasQueueEndpoint,
+          liveOnTerminal: state.liveOnTerminal,
+          injectable: queueState.injectable,
+        );
+    // A terminal queue takes text only; opencode and the other bridge backends
+    // can still carry images.
+    final textOnlyQueue =
+        (queueMode && !capabilities.messageQueue) ||
+        (capabilities.messageQueue && state.liveOnTerminal);
+    final queueRoute = routeThroughQueue(
+      local: widget.lane.backend == AgentBackendId.opencode,
+      messageQueue: capabilities.messageQueue,
+      terminalQueue: capabilities.terminalQueue,
+      busy: state.busy || state.thinking,
+      sessionState: state.sessionState,
+      hasRequests: state.requests.isNotEmpty,
       liveOnTerminal: state.liveOnTerminal,
+      liveKind: state.liveKind,
       injectable: queueState.injectable,
+      hasWaitingItems: queueState.items.any((item) => item.state.pending),
     );
     final permissions = state.requests.whereType<PermissionRequest>().toList();
     // Excluding permissions before grouping also keeps activity blocks stable
@@ -1583,11 +1704,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final transferring =
         (handoff?.transferring ?? false) || incoming?.accepted == false;
     final contextMeterMode =
-        ref
-            .watch(settingsControllerProvider)
-            .asData
-            ?.value
-            .contextMeterMode ??
+        ref.watch(settingsControllerProvider).asData?.value.contextMeterMode ??
         ContextMeterMode.modelWindow;
     final useFixedBudget = contextMeterMode == ContextMeterMode.fixedBudget;
     final contextBudget = handoffData?.settings.budget ?? 150000;
@@ -1632,13 +1749,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final modelLabel =
         variantGroup?.baseName ?? model?.name ?? model?.modelId ?? 'Model';
     final modelLevelLabel = variantGroup?.levelOf(model);
-    final hasModelLevels = variantGroup != null && variantGroup.levels.length > 1;
+    final hasModelLevels =
+        variantGroup != null && variantGroup.levels.length > 1;
     final modelImageInput =
         widget.lane.backend != AgentBackendId.codex ||
         catalogModel?.imageInput == true;
     final canAttachImage =
-        capabilities.imageInput && modelImageInput && !queueMode;
-    final imageInputReason = queueMode
+        capabilities.imageInput && modelImageInput && !textOnlyQueue;
+    final imageInputReason = textOnlyQueue
         ? 'Hàng đợi terminal chỉ nhận văn bản.'
         : capabilities.imageInput && !modelImageInput
         ? 'Model Codex đã chọn không hỗ trợ nhận ảnh.'
@@ -1874,8 +1992,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           trailing: CupertinoButton(
             padding: EdgeInsets.zero,
             minimumSize: const Size(38, 44),
-            onPressed: () =>
-                _more(attach: canAttach && !inlineAttach ? attach : null),
+            onPressed: _more,
             child: const Icon(
               Icons.more_horiz_rounded,
               semanticLabel: 'Thêm thao tác',
@@ -1888,10 +2005,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             children: [
               if (state.liveOnTerminal &&
                   !accountLimited &&
-                  !(capabilities.terminalQueue && queueMode) &&
+                  !(capabilities.hasQueueEndpoint &&
+                      (queueMode || capabilities.messageQueue)) &&
                   !(widget.lane.backend == AgentBackendId.claude &&
                       !state.externalReadOnly &&
                       !queueMode &&
+                      !capabilities.messageQueue &&
                       state.terminalBusy))
                 Padding(
                   key: const ValueKey('terminal-live-banner'),
@@ -1902,7 +2021,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   child: Text(
                     state.externalReadOnly
                         ? 'Phiên Codex đang mở ở terminal — chỉ xem. Hãy đóng phiên terminal để tiếp tục.'
-                        : !capabilities.terminalQueue
+                        : !capabilities.hasQueueEndpoint
                         ? 'Phiên đang mở ở terminal.'
                         : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
                   ),
@@ -1936,8 +2055,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   children: [
                     if (state.liveOnTerminal &&
                         !accountLimited &&
-                        capabilities.terminalQueue &&
-                        queueMode)
+                        capabilities.hasQueueEndpoint &&
+                        (queueMode || capabilities.messageQueue))
                       Padding(
                         padding: const EdgeInsets.only(right: 4),
                         child: CupertinoButton(
@@ -1954,7 +2073,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             builder: (dialogContext) => CupertinoAlertDialog(
                               title: const Text('Phiên mở qua rcc'),
                               content: const Text(
-                                'Tin nhắn sẽ vào hàng đợi terminal, gửi khi rảnh hoặc chọn dừng và gửi ngay.',
+                                'Khi agent đang bận, tin nhắn hiện thành bong bóng “Đang chờ” trong khung chat. Bấm Gửi ngay để dừng lượt hiện tại và gửi trước, hoặc Huỷ để bỏ tin.',
                               ),
                               actions: [
                                 CupertinoDialogAction(
@@ -1990,9 +2109,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       ),
                     Expanded(
                       child: Row(
-                        mainAxisAlignment: inlineAttach
-                            ? MainAxisAlignment.start
-                            : MainAxisAlignment.center,
+                        mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           if (capabilities.models)
                             Flexible(
@@ -2103,11 +2220,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ],
                       ),
                     ),
-                    if (inlineAttach)
-                      BgAttachControl(
-                        key: ValueKey((widget.serverId, widget.lane.id)),
-                        attach: attach,
-                      ),
                   ],
                 ),
               ),
@@ -2295,6 +2407,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       controller: _scroll,
                                       itemCount:
                                           timeline.length +
+                                          queueItems.length +
                                           pendingIndicator +
                                           (state.hasOlderMessages ||
                                                   state.loadingOlder
@@ -2311,9 +2424,52 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             : timeline.length -
                                                   timelineIndex -
                                                   1 +
+                                                  queueItems.length +
                                                   pendingIndicator;
                                       },
                                       itemBuilder: (context, index) {
+                                        // Waiting messages sit below the
+                                        // transcript, oldest nearest the top.
+                                        if (index < queueItems.length) {
+                                          final item =
+                                              queueItems[queueItems.length -
+                                                  index -
+                                                  1];
+                                          return QueuedMessageBubble(
+                                            key: ValueKey('queued-${item.id}'),
+                                            item: item,
+                                            reason: terminalQueueReason(
+                                              item,
+                                              liveOnTerminal:
+                                                  state.liveOnTerminal,
+                                              sessionState:
+                                                  state.sessionState ??
+                                                  (state.busy || state.thinking
+                                                      ? AgentSessionState
+                                                            .running
+                                                      : null),
+                                              waitingForPermission:
+                                                  state.requests.any(
+                                                    (request) =>
+                                                        request
+                                                            is PermissionRequest,
+                                                  ),
+                                              waitingForQuestion:
+                                                  state.requests.any(
+                                                    (request) =>
+                                                        request
+                                                            is QuestionRequest,
+                                                  ),
+                                              local:
+                                                  widget.lane.backend ==
+                                                  AgentBackendId.opencode,
+                                            ),
+                                            onSendNow: _sendQueueItemNow,
+                                            onCancel: _cancelQueueItem,
+                                            onRetry: _retryQueueItem,
+                                          );
+                                        }
+                                        index -= queueItems.length;
                                         if (pendingIndicator == 1 &&
                                             index == 0) {
                                           return const ActivityIndicatorRow(
@@ -2406,7 +2562,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   requests: permissions,
                                   notices: permissionNotices,
                                   replying: state.replying,
-                                  enabled: state.canReply,
+                                  pending: pendingReplies.items,
+                                  onRetryPending: (id) =>
+                                      unawaited(_retryPendingReply(id)),
+                                  enabled: true,
                                   disabledReason: state.connected
                                       ? 'Đang đồng bộ yêu cầu quyền với server…'
                                       : 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
@@ -2424,16 +2583,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ),
                       ),
                       _AutoApprovalProgress(chatKey: _key),
-                      TerminalQueuePanel(
-                        items: queueItems,
-                        reason: (item) => terminalQueueReason(
-                          item,
-                          liveOnTerminal: state.liveOnTerminal,
-                          sessionState: state.sessionState,
-                          waitingForPermission: state.requests.isNotEmpty,
-                        ),
-                        onCancel: _cancelQueueItem,
-                      ),
                       Container(
                         padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
                         decoration: BoxDecoration(
@@ -2451,44 +2600,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (queueMode)
-                              Padding(
-                                key: const ValueKey('queue-mode'),
-                                padding: const EdgeInsets.only(bottom: 6),
-                                child: SizedBox(
-                                  width: double.infinity,
-                                  child: CupertinoSlidingSegmentedControl<bool>(
-                                    groupValue: _sendNow,
-                                    onValueChanged: (value) {
-                                      if (value != null) {
-                                        setState(() => _sendNow = value);
-                                      }
-                                    },
-                                    children: const {
-                                      false: Padding(
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 4,
-                                        ),
-                                        child: Text(
-                                          'Gửi khi rảnh',
-                                          style: TextStyle(fontSize: 12),
-                                        ),
-                                      ),
-                                      true: Padding(
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 4,
-                                        ),
-                                        child: Text(
-                                          'Dừng và gửi ngay',
-                                          style: TextStyle(fontSize: 12),
-                                        ),
-                                      ),
-                                    },
-                                  ),
-                                ),
-                              ),
                             if (preferences.attachments.isNotEmpty)
                               SizedBox(
                                 height: 76,
@@ -2901,8 +3012,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 4),
-                                if (!queueMode &&
-                                    capabilities.prompt &&
+                                if (capabilities.prompt &&
                                     state.busy &&
                                     (_text.text.trim().isNotEmpty ||
                                         preferences.attachments.isNotEmpty))
@@ -2927,7 +3037,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         state.thinking ||
                                         state.sessionState ==
                                             AgentSessionState.running) &&
-                                    (capabilities.interrupt || queueMode))
+                                    (capabilities.interrupt || queueRoute))
                                   ChatComposerButton(
                                     key: const ValueKey('chat-stop'),
                                     onPressed:
@@ -2942,30 +3052,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     icon: Icons.stop_rounded,
                                     label: 'Dừng agent (Esc)',
                                   ),
-                                if (queueMode &&
-                                    (_text.text.trim().isNotEmpty ||
-                                        !(state.busy ||
-                                            state.thinking ||
-                                            state.sessionState ==
-                                                AgentSessionState.running)))
-                                  ChatComposerButton(
-                                    key: const ValueKey('queue-send'),
-                                    label: _sendNow
-                                        ? 'Dừng và gửi ngay'
-                                        : 'Gửi khi rảnh',
-                                    primary: true,
-                                    onPressed:
-                                        !transferring &&
-                                            outgoing == null &&
-                                            _text.text.trim().isNotEmpty
-                                        ? _send
-                                        : null,
-                                    icon: _sendNow
-                                        ? Icons.bolt_rounded
-                                        : Icons.schedule_rounded,
-                                  )
-                                else if (!queueMode &&
-                                    !(state.busy && capabilities.interrupt))
+                                if (!(state.busy && capabilities.interrupt))
                                   ChatComposerButton(
                                     key: const ValueKey('chat-send'),
                                     onPressed:
@@ -3004,22 +3091,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ),
     );
     final queuePolling =
-        capabilities.terminalQueue &&
+        capabilities.hasQueueEndpoint &&
         (state.liveOnTerminal ||
             queueItems.any(
               (item) =>
                   item.state.pending ||
-                  item.state == TerminalQueueItemState.unknown,
-            ));
+                   item.state == TerminalQueueItemState.unknown,
+             ));
+    final queueInterval = queueItems.any((item) => item.state.pending)
+        ? const Duration(seconds: 1)
+        : queueItems.any(
+                (item) =>
+                    item.state == TerminalQueueItemState.unknown &&
+                    DateTime.now().difference(item.createdAt) <
+                        const Duration(minutes: 1),
+              )
+        ? const Duration(seconds: 5)
+        : const Duration(seconds: 30);
     return SessionPolling(
-      interval: queueItems.any((item) => item.state.pending)
-          ? const Duration(seconds: 1)
-          : const Duration(seconds: 30),
+      interval: queueInterval,
       enabled: queuePolling,
       onPoll: () async {
         await ref
             .read(terminalQueueControllerProvider(_queueKey).notifier)
-            .refresh(silent: true);
+            .refresh(silent: true, messages: state.messages);
         return mounted &&
             ref.read(terminalQueueControllerProvider(_queueKey)).error == null;
       },
@@ -3099,4 +3194,55 @@ class _ChatUpgradeBanner extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// Bridges the open chat to the app-held opencode queue.
+class _ChatQueueHost implements LocalQueueHost {
+  _ChatQueueHost(this._screen);
+  final _ChatScreenState _screen;
+
+  ChatController get _chat => _screen._controller;
+  ChatState get _state =>
+      _screen.ref.read(chatControllerProvider(_screen._key));
+
+  @override
+  bool get idle {
+    if (!_screen.mounted) return false;
+    final state = _state;
+    final outboxBusy = _screen.ref
+        .read(outboxControllerProvider(_screen.widget.serverId))
+        .items
+        .any(
+          (item) =>
+              item.sessionId == _screen.widget.lane.id &&
+              (item.status == OutboxStatus.queued ||
+                  item.status == OutboxStatus.uploading ||
+                  item.status == OutboxStatus.sending),
+        );
+    return state.connected &&
+        !state.synchronizing &&
+        !state.busy &&
+        !state.thinking &&
+        state.sessionState != AgentSessionState.running &&
+        state.sessionState != AgentSessionState.waiting &&
+        state.requests.isEmpty &&
+        !outboxBusy;
+  }
+
+  @override
+  Future<bool> send(
+    String text, {
+    List<Map<String, dynamic>> attachments = const [],
+    String? model,
+    required void Function() onPersisted,
+  }) => _chat.send(
+    text,
+    attachments: [
+      for (final json in attachments) ChatImageAttachment.fromJson(json),
+    ],
+    onPersisted: onPersisted,
+  );
+
+  @override
+  Future<void> abort() => _chat.stop();
 }

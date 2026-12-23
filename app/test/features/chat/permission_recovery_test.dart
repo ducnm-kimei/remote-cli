@@ -85,7 +85,7 @@ void main() {
   }
 
   testWidgets(
-    'SSE drops while busy: retain card, disable approval, stop thinking, reconcile idle',
+    'SSE drops while busy: retain card, keep approval enabled, stop thinking, reconcile idle',
     (tester) async {
       client.permissionList = [chatPermission()];
       client.statuses = {
@@ -101,10 +101,7 @@ void main() {
       expect(offline.requests, hasLength(1));
       expect(find.byKey(const ValueKey('pending-activity')), findsNothing);
       expect(find.text('Kết nối lại'), findsOneWidget);
-      expect(
-        find.text('Mất kết nối — không thể duyệt. Đang kết nối lại…'),
-        findsOneWidget,
-      );
+      // Replies are never blocked: offline taps are stored and retried.
       for (final choice in PermissionReply.values) {
         expect(
           tester
@@ -115,7 +112,7 @@ void main() {
                 ),
               )
               .onPressed,
-          isNull,
+          isNotNull,
         );
       }
       client.permissionList = [];
@@ -245,14 +242,21 @@ void main() {
       await showChat(tester);
       client.replyError = TimeoutException('simulated transport timeout');
       await tester.tap(find.byKey(const ValueKey('per_1-once')));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      // Run the bounded automatic retries to exhaustion.
+      await tester.pump(const Duration(seconds: 90));
+      await tester.pump();
       expect(container.read(chatControllerProvider(chatKey)).connected, isTrue);
       expect(container.read(chatControllerProvider(chatKey)).replying, isEmpty);
       expect(find.byType(PermissionCard), findsOneWidget);
       expect(
-        find.textContaining('chưa xác nhận được thao tác duyệt'),
+        find.text('Chưa gửi được câu trả lời. Chạm Thử lại để gửi.'),
         findsOneWidget,
       );
+      client.replyError = null;
+      await tester.tap(find.byKey(const ValueKey('pending-reply-retry')));
+      await tester.pumpAndSettle();
+      expect(client.replies.last['reply'], 'once');
     },
   );
 

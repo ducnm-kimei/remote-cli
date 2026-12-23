@@ -11,6 +11,37 @@ secure storage, and passes it through SSH stdin. The Flutter bundle references
 `../bridge/rc_bridge.py` directly: there is one canonical script. A Dart test
 compares its bundled bytes with the server source.
 
+### Managed release identity and deferred upgrades (task 170)
+
+Release 1.5.5 includes the OpenCode bridge-owned permission automation and archive
+fixes previously shipped with unchanged version 1.5.4. Older app bootstrap skipped
+all equal-version managed daemons, leaving some installations without those fixes.
+Bootstrap now checks equal versions through the existing locked guarded helper.
+Python's standard-library SHA-256 compares bundled UTF-8 bytes with the startup
+`scriptSha256` from authenticated `/info?auth=false&bootstrap=managed`. Never use
+the compatibility SHA returned by the bare `auth=false` query: that can describe
+the adjacent disposable `rc_bridge.py` rather than the serving managed process.
+
+Same version and same runtime SHA does not prepare, write or restart. Different
+SHA still requires an exact rollback, verified listener and `/upgrade/prepare`;
+active turns and pending approvals defer the upgrade. Missing/unknown runtime SHA
+requires investigation before manual upgrade, without replacing code or guessing
+a rollback. An older bundle never downgrades a newer daemon. Health checks and
+rollback remain mandatory after replacement.
+
+Until capability discovery succeeds, Auto access stays manual and the app shows
+the upgrade/deferred reason; device choices remain unconfirmed rather than being
+reported as saved on the bridge. On refresh/reconnection the app rediscovers
+capabilities, reads the exact session's flags and sends only unconfirmed explicit
+choices. There is no device auto-reply fallback or automatic opt-in for new lanes.
+
+The same skipped upgrade can retain pre-task-166 archive code. This explains a
+possible deployment gap, not a verified cause of a newly reported Claude close
+failure. Diagnose that report with the backend/session ID, action (ordinary close
+or force close), exact HTTP status/error code and per-child `errors`/`warnings`,
+plus authenticated managed runtime version/SHA and capability metadata. Do not
+collect credentials or conversation contents, or close live sessions to probe.
+
 ## macOS startup and keychain (task 065)
 
 The app starts macOS bridges in the logged-in user's Aqua session through
@@ -131,6 +162,19 @@ logs `bridge.live_watch duration_ms=... delay_seconds=...` for percentile measur
 A reaper round longer than one second logs one `bridge.reap` line with total time
 and `watchdog_ms`, `completion_ms`, `automation_ms`, `runtimes_ms`, `relations_ms`,
 `stop_ms` and `codex_archive_ms`; it contains no session IDs, paths or chat content.
+It is also logged when the round holds `Bridge.lock` for more than 200 ms, with
+`lock_held_ms`, `lock_wait_ms`, `lock_max_ms` and `<step>_lock_ms`.
+
+`GET /permissions` never takes `Bridge.lock`; `GET /info` waits at most 200 ms for
+it and otherwise answers its last value with `stale: true`.
+
+`/info` advertises `sessionTreeSync`. `POST /session-links/tree` then accepts
+`{etag, version, sessions: [changed rows], remove: [keys]}`; `final: false` stores a
+partial upload. The response carries `etag` and `version`, `unchanged: true` when
+the edges still match `version`, or `reset: true` when the app must resend all rows.
+Since 1.5.10 an invalid row (or remove key) is skipped and logged as
+`sessions.tree_row_skipped reason=…` instead of rejecting the whole upload; only a
+malformed body shape (non-list `sessions`/`remove`, bad `etag`, >1024 rows) is 400.A request with only `sessions` keeps the previous behaviour.
 
 Controlled, content-free fixture measurements can be reproduced inside this checkout:
 
@@ -458,6 +502,32 @@ daemon's inherited environment.
 OpenCode `OPENCODE_PID` is resolved through the live `pid → session` map recorded
 during the scan, so full `opencode run` chains still link while the opener lives.
 Environment and file-probe errors never drop sessions from the list.
+
+### Detached children (task 181)
+
+A child started through `nohup`/a runner script (`ppid=1`, no CLI ancestor) is
+linked from its inherited ids: `RC_OPENER`, `OPENCODE_SESSION_ID` (exported by
+OpenCode's tool shell) and `CLAUDE_CODE_SESSION_ID` (plus the task-143 variables
+above). Only those allowlisted values are read; only session ids are logged.
+
+- **`RC_OPENER=<backend>:<id>` is the strongest evidence.** A dispatch script
+  that sets it (e.g. `RC_OPENER=opencode:ses_…` or
+  `RC_OPENER=claude:<account>:<uuid>`) wins whenever that id is well-formed,
+  is not the child itself and does not close a cycle. Scripts are encouraged to
+  set it; the bridge never requires other repositories to change.
+- Otherwise one valid inherited id (existing session, not the child, no cycle,
+  same project) is accepted. Several distinct ids — such as a correct
+  `OPENCODE_SESSION_ID` next to a stale `CLAUDE_CODE_SESSION_ID` inherited when
+  the runner started — are never chosen by variable order: only a candidate with
+  message/tool activity in the 5 minutes before the child's start qualifies, and
+  the closest activity wins (OpenCode: `opencode.db` message/part times, read
+  only; Claude: transcript timestamps; other CLIs: stored `updatedAt`). No
+  evidence or a tie writes no edge and the opener keeps `child_unknown`.
+- The edge (with the child's pid/start lease) is written on first sight to the
+  shared relation ledger, so it survives the child exiting and bridge restarts.
+  A child keeps its first opener; resumed processes are skipped.
+- Each process environment is read once per (pid, start) — empty answers are
+  remembered too — and never again once its session has an opener.
 
 ## Connection-screen login (task 029)
 

@@ -305,4 +305,30 @@ void main() {
       isEmpty,
     );
   });
+
+  test('bridge display edges (standalone and inferred sprint) nest under the leader', () {
+    final leader = lane('ses_leader', backend: AgentBackendId.opencode);
+    final standalone = lane('ses_standalone', backend: AgentBackendId.opencode);
+    final sprint = lane('ses_sprint', backend: AgentBackendId.opencode);
+    final state = LaneState(
+      lanes: {
+        for (final row in [leader, standalone, sprint]) row.id: row,
+      },
+      displayParents: {
+        'opencode:ses_standalone': 'opencode:ses_leader',
+        'opencode:ses_sprint': 'opencode:ses_leader',
+      },
+    );
+    final built = buildSessionTree(
+      state.lanes.values,
+      parentOf: (row) => displaySessionParent(state, row),
+    );
+    expect(built.roots.map((node) => node.lane.id), ['ses_leader']);
+    expect(built['opencode:ses_leader']!.children, hasLength(2));
+    // A child removed from the store keeps no row, and the leader stays a root.
+    final without = buildSessionTree([
+      leader,
+    ], parentOf: (row) => displaySessionParent(state, row));
+    expect(without.roots.single.lane.id, 'ses_leader');
+  });
 }

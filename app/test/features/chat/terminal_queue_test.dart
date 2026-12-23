@@ -1,10 +1,14 @@
 import 'dart:async';
 
+// fake_async is already pulled in by flutter_test; avoid a new dependency.
+// ignore: depend_on_referenced_packages
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/agents/backend_capabilities.dart';
 import 'package:remote_cli/core/bridge/models.dart';
+import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/storage/terminal_queue_store.dart';
 import 'package:remote_cli/core/terminal/terminal_queue_gateway.dart';
@@ -69,6 +73,20 @@ TerminalQueueItem item(
   mode: mode,
   reason: reason,
   createdAt: DateTime.utc(2026, 12, 9),
+);
+
+ChatMessage userMessage(
+  String id,
+  String text, {
+  DateTime? createdAt,
+}) => ChatMessage(
+  info: MessageInfo(
+    id: id,
+    sessionId: key.sessionId,
+    role: 'user',
+    createdAt: createdAt,
+  ),
+  parts: [ChatPart({'type': 'text', 'text': text})],
 );
 
 ({ProviderContainer container, FakeSecureStore store}) setUpQueue(
@@ -202,7 +220,24 @@ void main() {
         liveOnTerminal: true,
         sessionState: AgentSessionState.waiting,
       ),
+      'Agent đang chờ bạn phản hồi.',
+    );
+    expect(
+      terminalQueueReason(
+        queued,
+        liveOnTerminal: true,
+        waitingForPermission: true,
+        waitingForQuestion: true,
+      ),
       'Đang chờ bạn phê duyệt quyền.',
+    );
+    expect(
+      terminalQueueReason(
+        queued,
+        liveOnTerminal: true,
+        waitingForQuestion: true,
+      ),
+      'Đang chờ bạn trả lời câu hỏi.',
     );
     expect(
       terminalQueueReason(queued, liveOnTerminal: true),
@@ -371,6 +406,186 @@ void main() {
     final state = setup.container.read(terminalQueueControllerProvider(key));
     expect(state.items.single.id, id);
     expect(state.items.single.state, TerminalQueueItemState.queued);
+  });
+
+  test('old delivered history is not adopted on refresh or after linger', () async {
+    final old = item('old', TerminalQueueItemState.delivered);
+    final gateway = FakeQueueGateway()
+      ..snapshot = TerminalQueueSnapshot(injectable: true, items: [old]);
+    final setup = setUpQueue(gateway);
+    addTearDown(setup.container.dispose);
+    final controller = await restoredController(setup);
+
+    await controller.refresh();
+    expect(setup.container.read(terminalQueueControllerProvider(key)).items,
+        isEmpty);
+    await controller.refresh();
+    expect(setup.container.read(terminalQueueControllerProvider(key)).items,
+        isEmpty);
+  });
+
+  test('queued item is shown on delivered transition', () async {
+    final gateway = FakeQueueGateway()
+      ..snapshot = TerminalQueueSnapshot(
+        injectable: true,
+        items: [item('transition', TerminalQueueItemState.queued)],
+      );
+    final setup = setUpQueue(gateway);
+    addTearDown(setup.container.dispose);
+    final controller = await restoredController(setup);
+    await controller.refresh();
+    gateway.snapshot = TerminalQueueSnapshot(
+      injectable: true,
+      items: [item('transition', TerminalQueueItemState.delivered)],
+    );
+    await controller.refresh();
+    final state = setup.container.read(terminalQueueControllerProvider(key));
+    expect(state.items.single.state, TerminalQueueItemState.delivered);
+    expect(state.deliveredAt, contains('transition'));
+  });
+
+  test('delivered bubble expires without refresh and stays gone', () {
+    fakeAsync((async) {
+      final delivered = item('timer', TerminalQueueItemState.delivered);
+      final gateway = FakeQueueGateway()
+        ..snapshot = TerminalQueueSnapshot(
+          injectable: true,
+          items: [item('timer', TerminalQueueItemState.queued)],
+        );
+      final setup = setUpQueue(gateway);
+      final controller = setup.container.read(
+        terminalQueueControllerProvider(key).notifier,
+      );
+      async.flushMicrotasks();
+      gateway.snapshot = TerminalQueueSnapshot(
+        injectable: true,
+        items: [delivered],
+      );
+      final refresh = controller.refresh();
+      async.flushMicrotasks();
+      expect(
+        setup.container.read(terminalQueueControllerProvider(key)).items,
+        hasLength(1),
+      );
+
+      async.elapse(deliveredBubbleLinger);
+      async.flushMicrotasks();
+      expect(
+        setup.container.read(terminalQueueControllerProvider(key)).items,
+        isEmpty,
+      );
+      final afterExpiry = controller.refresh();
+      async.flushMicrotasks();
+      expect(
+        setup.container.read(terminalQueueControllerProvider(key)).items,
+        isEmpty,
+      );
+      setup.container.dispose();
+      // Keep futures observed to avoid unhandled asynchronous errors.
+      unawaited(refresh);
+      unawaited(afterExpiry);
+    });
+  });
+
+  test('unknown item reconciles to one recent transcript message and persists removal', () async {
+    final gateway = FakeQueueGateway()
+      ..snapshot = TerminalQueueSnapshot(
+        injectable: true,
+        items: [item('uncertain', TerminalQueueItemState.unknown)],
+      );
+    final setup = setUpQueue(gateway);
+    addTearDown(setup.container.dispose);
+    final controller = await restoredController(setup);
+    final uncertain = item('uncertain', TerminalQueueItemState.unknown);
+    gateway.snapshot = TerminalQueueSnapshot(injectable: true, items: [uncertain]);
+    await controller.refresh(
+      messages: [
+        userMessage(
+          'real',
+          '  ${uncertain.text}  ',
+          createdAt: uncertain.createdAt.subtract(const Duration(seconds: 10)),
+        ),
+      ],
+    );
+
+    expect(setup.container.read(terminalQueueControllerProvider(key)).items,
+        isEmpty);
+    expect(
+      await TerminalQueueStore(setup.store).read(key.serverId, key.sessionId),
+      isEmpty,
+    );
+  });
+
+  test('one transcript message resolves only one matching unknown item', () {
+    final first = item('first', TerminalQueueItemState.unknown);
+    final second = TerminalQueueItem(
+      id: 'second',
+      text: first.text,
+      state: TerminalQueueItemState.unknown,
+      createdAt: first.createdAt,
+    );
+    final resolved = reconcileUnknownQueueItems(
+      [first, second],
+      [
+        userMessage(
+          'real',
+          first.text,
+          createdAt: first.createdAt.add(const Duration(seconds: 1)),
+        ),
+      ],
+    );
+    expect(resolved, [second]);
+    expect(
+      reconcileUnknownQueueItems(
+        [first],
+        [
+          userMessage(
+            'old',
+            first.text,
+            createdAt: first.createdAt.subtract(const Duration(seconds: 11)),
+          ),
+        ],
+      ),
+      [first],
+    );
+    expect(reconcileUnknownQueueItems([first], [userMessage('no-time', first.text)]),
+        [first]);
+  });
+
+  test('transcript message resolves the same item across refreshes only', () async {
+    final first = item('first', TerminalQueueItemState.unknown);
+    final second = TerminalQueueItem(
+      id: 'second',
+      text: first.text,
+      state: TerminalQueueItemState.unknown,
+      createdAt: first.createdAt,
+    );
+    final transcript = [
+      userMessage(
+        'real',
+        first.text,
+        createdAt: first.createdAt.add(const Duration(seconds: 1)),
+      ),
+    ];
+    final gateway = FakeQueueGateway()
+      ..snapshot = TerminalQueueSnapshot(
+        injectable: true,
+        items: [first, second],
+      );
+    final setup = setUpQueue(gateway);
+    addTearDown(setup.container.dispose);
+    final controller = await restoredController(setup);
+
+    await controller.refresh(messages: transcript);
+    await controller.refresh(messages: transcript);
+
+    final state = setup.container.read(terminalQueueControllerProvider(key));
+    expect(state.items.map((entry) => entry.id), ['second']);
+    final saved = await TerminalQueueStore(setup.store).read(
+      key.serverId,
+      key.sessionId,
+    );
+    expect(saved.map((entry) => entry.id), ['second']);
   });
 
   test(
