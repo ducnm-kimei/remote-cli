@@ -172,7 +172,9 @@ it and otherwise answers its last value with `stale: true`.
 `{etag, version, sessions: [changed rows], remove: [keys]}`; `final: false` stores a
 partial upload. The response carries `etag` and `version`, `unchanged: true` when
 the edges still match `version`, or `reset: true` when the app must resend all rows.
-A request with only `sessions` keeps the previous behaviour.
+Since 1.5.10 an invalid row (or remove key) is skipped and logged as
+`sessions.tree_row_skipped reason=…` instead of rejecting the whole upload; only a
+malformed body shape (non-list `sessions`/`remove`, bad `etag`, >1024 rows) is 400.A request with only `sessions` keeps the previous behaviour.
 
 Controlled, content-free fixture measurements can be reproduced inside this checkout:
 

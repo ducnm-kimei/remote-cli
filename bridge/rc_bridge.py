@@ -47,7 +47,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.9"
+VERSION = "1.5.10"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -14699,21 +14699,36 @@ class Bridge:
         if requested is not None and base is None:
             return {"reset": True}  # Bridge restarted or the cache moved on: resend.
         rows = {key: dict(row) for key, row in (base or {}).items()}
-        try:
-            for key in remove:
+        skipped = 0
+        for key in remove:
+            try:
                 rows.pop(session_ref(key), None)
-            fresh = {}
-            for row in sessions:
+            except (ValueError, KeyError, TypeError, AttributeError):
+                skipped += 1
+                self.log.info("sessions.tree_row_skipped reason=invalid_remove_key")
+        fresh = {}
+        for row in sessions:
+            # One bad row must not reject the whole upload (task 187).
+            try:
                 key = session_ref(row)
                 directory, title = row.get("directory"), row.get("title")
-                if (not isinstance(directory, str) or len(directory) > 4096 or
-                        title is not None and (not isinstance(title, str) or len(title) > 8192)):
-                    raise ValueError("Invalid row")
-                fresh.setdefault(key, {"directory": directory, "title": title,
-                                       "explicitParent": row.get("explicitParent") is True})
-            rows.update(fresh)
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.") from None
+                if not isinstance(directory, str):
+                    raise ValueError("directory")
+                if len(directory) > 4096:
+                    raise ValueError("directory_too_long")
+                if title is not None and not isinstance(title, str):
+                    raise ValueError("title")
+                if isinstance(title, str) and len(title) > 8192:
+                    raise ValueError("title_too_long")
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                skipped += 1
+                reason = "invalid_reference" if not isinstance(row, (dict, str)) or \
+                    str(error) == "Invalid session reference" else str(error)
+                self.log.info("sessions.tree_row_skipped reason=%s", reason)
+                continue
+            fresh.setdefault(key, {"directory": directory, "title": title,
+                                   "explicitParent": row.get("explicitParent") is True})
+        rows.update(fresh)
         if len(rows) > 1024:
             raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.")
         # The etag is the content of the row set, so identical rows always share it.

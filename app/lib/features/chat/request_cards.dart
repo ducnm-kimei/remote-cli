@@ -8,10 +8,31 @@ import 'package:flutter/material.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_v2_adapter.dart';
+import '../../core/opencode/orphan_question.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/widgets.dart';
 import 'permission_automation_policy.dart';
 import 'session_automation.dart';
+
+/// Task 187: where the answer of a question card goes when no server holds it.
+class _OrphanNote extends StatelessWidget {
+  const _OrphanNote(this.note);
+  final String note;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    key: const ValueKey('orphan-question-note'),
+    padding: const EdgeInsets.only(top: 8, bottom: 8),
+    child: Text(
+      note,
+      style: TextStyle(
+        fontSize: 12,
+        height: 1.4,
+        color: IosColors.resolve(IosColors.secondaryLabel, context),
+      ),
+    ),
+  );
+}
 
 class _AutomationReason extends StatelessWidget {
   const _AutomationReason(this.reason);
@@ -731,6 +752,8 @@ class _QuestionCardState extends State<QuestionCard> {
         const _RequestHeading('AGENT HỎI', Icons.question_mark_rounded),
         if (widget.request case ExplainedQuestionRequest(:final reason))
           _AutomationReason(reason),
+        if (widget.request case OrphanQuestionRequest(:final note))
+          _OrphanNote(note),
         for (var index = 0; index < widget.request.questions.length; index++)
           if (_visible(index)) ...[
             Padding(

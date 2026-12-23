@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import '../../core/opencode/orphan_question.dart';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/backend_capabilities.dart';
@@ -111,6 +113,7 @@ class SessionAutomationState {
   }
 
   ChatRequest explain(ChatRequest request) {
+    if (request is OrphanQuestionRequest) return request;
     if (request is QuestionRequest) {
       final reason = enabled ? manualQuestionReason : null;
       if (request is ExplainedQuestionRequest && request.reason == reason) {

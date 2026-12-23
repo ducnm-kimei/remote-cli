@@ -66,11 +66,9 @@ class SessionTreeSyncTest(unittest.TestCase):
         self.assertEqual(self.bridge.display_session_parents({"etag": "f" * 32, "sessions": []}),
                          {"reset": True})
 
-    def test_invalid_uploads_are_rejected_before_any_cache_is_touched(self):
+    def test_malformed_uploads_are_rejected_before_any_cache_is_touched(self):
         rows = self.rows()
         for body in ({"sessions": rows * 342}, {"sessions": rows, "remove": "opencode:ses_leader"},
-                     {"sessions": [dict(rows[0], directory=None)]},
-                     {"sessions": [dict(rows[0], title="x" * 8193)]},
                      {"etag": 5, "sessions": []}):
             with self.subTest(body=str(body)[:40]):
                 with self.assertRaises(rc.ApiError) as raised:
@@ -95,6 +93,25 @@ class SessionTreeSyncTest(unittest.TestCase):
         self.assertTrue(all(size < 32 * 1024 for size in sizes), sizes)
         self.assertEqual(len(result["parents"]), 900)
         self.assertNotIn("partial", result)
+
+    def test_invalid_rows_are_skipped_not_fatal(self):
+        """187: one bad row used to turn the whole upload into 400 invalid_relationship."""
+        rows = self.rows() + [
+            {"backend": "opencode", "id": "ses/bad id", "directory": "/x", "title": "x"},
+            {"backend": "nope", "id": "ses_x", "directory": "/x"},
+            {"backend": "opencode", "id": "ses_nodir"},
+            {"backend": "opencode", "id": "ses_badtitle", "directory": "/x", "title": 5},
+            {"backend": "opencode", "id": "ses_long", "directory": "/" + "a" * 5000},
+            "garbage", 7, None]
+        with self.assertLogs(self.bridge.log, level="INFO") as logs:
+            status, body = self.request("POST", "/session-links/tree",
+                                        {"sessions": rows, "remove": ["bad", 3]})
+        self.assertEqual((status, body["parents"]), (200, [EDGE]))
+        skipped = [line for line in logs.output if "sessions.tree_row_skipped" in line]
+        self.assertEqual(len(skipped), 10)
+        self.assertTrue(all("reason=" in line for line in skipped))
+        # A non-list body is still refused.
+        self.assertEqual(self.request("POST", "/session-links/tree", {"sessions": "x"})[0], 400)
 
 
 if __name__ == "__main__":

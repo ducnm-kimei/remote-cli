@@ -17,6 +17,7 @@ import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/opencode_v2_client.dart';
+import '../../core/opencode/orphan_question.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../core/storage/pending_reply_store.dart';
 import '../lanes/lanes_controller.dart';
@@ -1587,10 +1588,27 @@ class ChatController extends Notifier<ChatState> {
   Future<void> replyQuestion(
     QuestionRequest request,
     List<List<String>> answers,
-  ) => _submitReply(PendingReply.answer(request.id, answers));
+  ) async {
+    // An orphan card has no server request; the screen sends a message.
+    if (isOrphanQuestionId(request.id)) return;
+    await _submitReply(PendingReply.answer(request.id, answers));
+  }
 
-  Future<void> rejectQuestion(QuestionRequest request) =>
-      _submitReply(PendingReply.reject(request.id));
+  Future<void> rejectQuestion(QuestionRequest request) async {
+    if (isOrphanQuestionId(request.id)) {
+      setOrphanAnswered(request.id, true);
+      return;
+    }
+    await _submitReply(PendingReply.reject(request.id));
+  }
+
+  /// Hides (or brings back) a question card rebuilt from the transcript.
+  void setOrphanAnswered(String id, bool answered) {
+    if (!ref.mounted) return;
+    final next = {...state.answeredOrphans};
+    if (!(answered ? next.add(id) : next.remove(id))) return;
+    state = state.copyWith(answeredOrphans: next);
+  }
 
   bool _hasPendingReply(String id) =>
       ref.read(pendingReplyControllerProvider(key)).items.containsKey(id);

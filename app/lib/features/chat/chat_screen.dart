@@ -29,6 +29,7 @@ import '../../core/bridge/models.dart'
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
+import '../../core/opencode/orphan_question.dart';
 import '../../core/opencode/onboarding_models.dart' show ProviderModelInfo;
 import '../../core/opencode/opencode_client.dart' show ContextCompactionOutcome;
 import '../../core/preview/port_parser.dart';
@@ -548,6 +549,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       injectable: queue.injectable,
       hasWaitingItems: queue.items.any((item) => item.state.pending),
     );
+  }
+
+  /// Task 187: a question nobody holds any more is answered by a message that
+  /// quotes it, through the normal send path (which queues while busy).
+  Future<void> _answerOrphan(
+    OrphanQuestionRequest request,
+    List<List<String>> answers,
+  ) async {
+    final text = orphanAnswerMessage(request.questions, answers);
+    final preferences = ref.read(chatPreferencesProvider(_key).notifier);
+    final draft = _text.text;
+    _controller.setOrphanAnswered(request.id, true);
+    _text.text = text;
+    await _send();
+    if (!mounted) return;
+    final stuck = _text.text == text;
+    if (stuck) _controller.setOrphanAnswered(request.id, false);
+    _text.text = draft;
+    preferences.draft(draft);
   }
 
   Future<void> _send() async {
@@ -1511,9 +1531,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               _pendingReplies.items[request.id]?.label,
           pending: _pendingReplies.items[request.id],
           onRetryPending: () => unawaited(_retryPendingReply(request.id)),
-          onReply: (answers) => unawaited(
-            _perform(() => _controller.replyQuestion(request, answers)),
-          ),
+          onReply: (answers) => request is OrphanQuestionRequest
+              ? unawaited(_answerOrphan(request, answers))
+              : unawaited(
+                  _perform(() => _controller.replyQuestion(request, answers)),
+                ),
           onReject: () =>
               unawaited(_perform(() => _controller.rejectQuestion(request))),
         ),
