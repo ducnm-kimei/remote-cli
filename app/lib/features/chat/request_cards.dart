@@ -1,3 +1,5 @@
+import '../../core/storage/pending_reply_store.dart';
+
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
@@ -157,8 +159,12 @@ class PendingPermissionPanel extends StatefulWidget {
     required this.disabledReason,
     required this.onReply,
     this.notices = const [],
+    this.pending = const {},
+    this.onRetryPending,
   });
   final List<PermissionRequest> requests;
+  final Map<String, PendingReply> pending;
+  final void Function(String requestId)? onRetryPending;
   final Map<String, String> replying;
   final bool enabled;
   final String disabledReason;
@@ -223,7 +229,13 @@ class _PendingPermissionPanelState extends State<PendingPermissionPanel> {
                           PermissionCard(
                             key: ValueKey(request.id),
                             request: request,
-                            replying: widget.replying[request.id],
+                            replying:
+                                widget.replying[request.id] ??
+                                widget.pending[request.id]?.label,
+                            pending: widget.pending[request.id],
+                            onRetryPending: widget.onRetryPending == null
+                                ? null
+                                : () => widget.onRetryPending!(request.id),
                             enabled: widget.enabled,
                             disabledReason: widget.disabledReason,
                             onReply: (reply) => widget.onReply(request, reply),
@@ -342,11 +354,17 @@ class PermissionCard extends StatelessWidget {
     required this.onReply,
     this.onAlwaysAllowCommand,
     this.replying,
+    this.pending,
+    this.onRetryPending,
     this.enabled = true,
     this.disabledReason = 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
   });
   final PermissionRequest request;
   final String? replying;
+
+  /// A reply stored for retry; the buttons stay locked until it is delivered.
+  final PendingReply? pending;
+  final VoidCallback? onRetryPending;
   final bool enabled;
   final String disabledReason;
   final void Function(PermissionReply) onReply;
@@ -533,6 +551,12 @@ class PermissionCard extends StatelessWidget {
               ),
             ),
           ],
+          if (pending?.waiting == true)
+            PendingReplyNote(
+              key: ValueKey('${request.id}-pending-reply'),
+              pending: pending!,
+              onRetry: onRetryPending,
+            ),
           const SizedBox(height: 10),
           Text(
             request.allowsReply(PermissionReply.always)
@@ -611,9 +635,15 @@ class QuestionCard extends StatefulWidget {
     required this.onReply,
     required this.onReject,
     this.replying,
+    this.pending,
+    this.onRetryPending,
   });
   final QuestionRequest request;
   final String? replying;
+
+  /// A reply stored for retry; the card stays locked until it is delivered.
+  final PendingReply? pending;
+  final VoidCallback? onRetryPending;
   final void Function(List<List<String>>) onReply;
   final VoidCallback onReject;
   @override
@@ -826,6 +856,12 @@ class _QuestionCardState extends State<QuestionCard> {
                 ),
             ],
           ],
+        if (widget.pending?.waiting == true)
+          PendingReplyNote(
+            key: ValueKey('${widget.request.id}-pending-reply'),
+            pending: widget.pending!,
+            onRetry: widget.onRetryPending,
+          ),
         Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
@@ -889,6 +925,52 @@ class _CustomAnswerState extends State<_CustomAnswer> {
               : () => widget.onSend(_text.text),
           icon: const Icon(Icons.send),
         ),
+      ],
+    ),
+  );
+}
+
+/// Shown on a card whose reply is stored locally: waiting for a retry, or
+/// stalled after the automatic retries ran out.
+class PendingReplyNote extends StatelessWidget {
+  const PendingReplyNote({super.key, required this.pending, this.onRetry});
+  final PendingReply pending;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 8),
+    child: Row(
+      children: [
+        if (!pending.stalled) ...[
+          const CupertinoActivityIndicator(radius: 8),
+          const SizedBox(width: 8),
+        ],
+        Expanded(
+          child: Text(
+            pending.stalled
+                ? 'Chưa gửi được câu trả lời. Chạm Thử lại để gửi.'
+                : 'Đang chờ gửi — app sẽ tự thử lại.',
+            key: const ValueKey('pending-reply-text'),
+            style: TextStyle(
+              fontSize: 13,
+              color: IosColors.resolve(
+                pending.stalled
+                    ? IosColors.warningLabel
+                    : IosColors.secondaryLabel,
+                context,
+              ),
+            ),
+          ),
+        ),
+        if (pending.stalled && onRetry != null)
+          CupertinoButton(
+            key: const ValueKey('pending-reply-retry'),
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            minimumSize: const Size(44, 44),
+            onPressed: onRetry,
+            child: const Text('Thử lại'),
+          ),
       ],
     ),
   );

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -19,12 +18,14 @@ import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/opencode_v2_client.dart';
 import '../../core/opencode/request_failure.dart';
+import '../../core/storage/pending_reply_store.dart';
 import '../lanes/lanes_controller.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_repository.dart';
 import '../progress/progress_state.dart';
 import 'chat_reducer.dart';
 import 'chat_state.dart';
+import 'pending_reply_controller.dart';
 import 'permission_automation_policy.dart';
 import 'session_automation.dart';
 
@@ -182,6 +183,10 @@ class ChatController extends Notifier<ChatState> {
       },
     );
     final subscription = lanes.events.listen(_onEvent);
+    final repliesSubscription = ref
+        .read(pendingReplyControllerProvider(key).notifier)
+        .settled
+        .listen(_onReplySettled);
     _startPolling();
     ref.onCancel(_stopTimers);
     ref.onResume(_startPolling);
@@ -192,6 +197,7 @@ class ChatController extends Notifier<ChatState> {
       _generation++;
       _stopTimers();
       unawaited(subscription.cancel());
+      unawaited(repliesSubscription.cancel());
     });
     scheduleMicrotask(() {
       if (ref.mounted) _setClient(ref.read(laneClientProvider(key.serverId)));
@@ -530,6 +536,11 @@ class ChatController extends Notifier<ChatState> {
       }.contains(event.type)) {
         final id = event.properties['requestID'] ?? event.properties['id'];
         _replyTimers.remove(id)?.cancel();
+        if (id is String) {
+          unawaited(
+            ref.read(pendingReplyControllerProvider(key).notifier).forget(id),
+          );
+        }
       }
       if (event.type == 'message.updated') {
         final info = MessageInfo.fromJson(jsonObject(event.properties['info']));
@@ -977,13 +988,6 @@ class ChatController extends Notifier<ChatState> {
   bool get _recovering =>
       !state.connected ||
       ref.read(lanesControllerProvider(key.serverId)).reconnecting;
-
-  bool _isTransportFailure(Object error) {
-    if (error is OpencodeHttpException) return false;
-    return error is TimeoutException ||
-        error is SocketException ||
-        error is HttpException;
-  }
 
   void _disconnected() {
     _automation.setConnected(false);
@@ -1573,122 +1577,108 @@ class ChatController extends Notifier<ChatState> {
   ) async {
     if (request.sessionId != key.sessionId ||
         state.replying.containsKey(request.id) ||
+        _hasPendingReply(request.id) ||
         !_automation.beginManual(request.id)) {
       return;
     }
-    final generation = _generation;
-    try {
-      await _reply(
-        request.id,
-        reply.name,
-        () => _requireClient().replyPermission(
-          request.id,
-          reply,
-          directory: _directory,
-        ),
-      );
-    } catch (error) {
-      final expired =
-          (error is RcBridgeException && error.status == 404) ||
-          (error is OpencodeHttpException && error.statusCode == 404);
-      if (ref.mounted) {
-        if (expired) {
-          // A 404 is authoritative even if a lane snapshot still contains the
-          // request. Keep metadata refreshes from restoring that stale card.
-          _automation.resolve(request.id);
-        } else {
-          if (_isTransportFailure(error) || !state.connected) {
-            _automation.setConnected(false);
-          }
-          _automation.manualFailed(request.id);
-        }
-      }
-      if (!_current(generation)) return;
-      final offline = _isTransportFailure(error) || !state.connected;
-      if (!expired && !offline) {
-        unawaited(refresh());
-        rethrow;
-      }
-      state = state.copyWith(
-        requestNotice: expired
-            ? 'Yêu cầu quyền đã hết hạn hoặc đã kết thúc. Đang đồng bộ lại.'
-            : offline
-            ? '${backendForSession(key.sessionId).label}: chưa xác nhận được thao tác duyệt. Hãy thử lại.'
-            : 'Không gửi được yêu cầu. Vui lòng thử lại.',
-      );
-      if (offline) {
-        ref
-            .read(connectionManagerProvider.notifier)
-            .reportSseFailure(
-              key.serverId,
-              backend:
-                  backendForSession(key.sessionId) == AgentBackendId.opencode
-                  ? 'opencode'
-                  : 'rc-bridge',
-            );
-        unawaited(refresh(silent: true, includeHistory: false));
-      }
-      if (_client != null && state.connected) {
-        if (expired) {
-          // The shared pending snapshot also drives badges and Auto access.
-          unawaited(
-            ref.read(lanesControllerProvider(key.serverId).notifier).refresh(),
-          );
-        }
-        // A poll already in flight may still contain the expired permission.
-        // Queue one fresh snapshot after it, sharing the same request slot.
-        if (_refreshing != null) {
-          _refreshAgain = true;
-        } else {
-          unawaited(refresh());
-        }
-      }
-    }
+    await _submitReply(PendingReply.permission(request.id, reply.name));
   }
 
   Future<void> replyQuestion(
     QuestionRequest request,
     List<List<String>> answers,
-  ) => _reply(
-    request.id,
-    answers.expand((a) => a).join(', '),
-    () => _requireClient().replyQuestion(
-      request.id,
-      answers,
-      directory: _directory,
-    ),
-  );
+  ) => _submitReply(PendingReply.answer(request.id, answers));
 
-  Future<void> rejectQuestion(QuestionRequest request) => _reply(
-    request.id,
-    'reject',
-    () => _requireClient().rejectQuestion(request.id, directory: _directory),
-  );
+  Future<void> rejectQuestion(QuestionRequest request) =>
+      _submitReply(PendingReply.reject(request.id));
 
-  Future<void> _reply(
-    String id,
-    String choice,
-    Future<void> Function() action,
-  ) async {
-    if (state.replying.containsKey(id)) return;
-    final generation = _generation;
-    state = state.copyWith(replying: {...state.replying, id: choice});
-    try {
-      await action().timeout(const Duration(seconds: 90));
-      if (_current(generation) && state.replying.containsKey(id)) {
+  bool _hasPendingReply(String id) =>
+      ref.read(pendingReplyControllerProvider(key)).items.containsKey(id);
+
+  /// Cards are answered even while the session is busy, synchronizing or
+  /// running background work; a reply which cannot be delivered now is kept in
+  /// the durable pending-reply queue and retried.
+  Future<void> _submitReply(PendingReply reply) async {
+    final id = reply.requestId;
+    if (state.replying.containsKey(id) || _hasPendingReply(id)) return;
+    state = state.copyWith(replying: {...state.replying, id: reply.label});
+    final outcome = await ref
+        .read(pendingReplyControllerProvider(key).notifier)
+        .submit(reply);
+    if (!ref.mounted) return;
+    if (outcome.kind == ReplyOutcomeKind.queued) {
+      // The pending queue now owns the "waiting to send" state of the card.
+      state = state.copyWith(replying: {...state.replying}..remove(id));
+      _afterQueuedReply(outcome);
+    } else {
+      _onReplySettled(outcome);
+    }
+  }
+
+  void _afterQueuedReply(ReplyOutcome outcome) {
+    if (!outcome.transport && state.connected) return;
+    _automation.setConnected(false);
+    ref
+        .read(connectionManagerProvider.notifier)
+        .reportSseFailure(
+          key.serverId,
+          backend: backendForSession(key.sessionId) == AgentBackendId.opencode
+              ? 'opencode'
+              : 'rc-bridge',
+        );
+    unawaited(refresh(silent: true, includeHistory: false));
+  }
+
+  void _onReplySettled(ReplyOutcome outcome) {
+    if (!ref.mounted) return;
+    final id = outcome.reply.requestId;
+    final permission = outcome.reply.kind == PendingReplyKind.permission;
+    switch (outcome.kind) {
+      case ReplyOutcomeKind.sent:
+        // The SSE acknowledgement may have beaten this callback.
+        if (!state.requests.any((request) => request.id == id)) break;
+        state = state.copyWith(
+          replying: {...state.replying, id: outcome.reply.label},
+        );
         _replyTimers.remove(id)?.cancel();
         _replyTimers[id] = Timer(const Duration(seconds: 2), () {
           _replyTimers.remove(id);
-          if (!_current(generation)) return;
+          if (!ref.mounted) return;
           state = state.copyWith(replying: {...state.replying}..remove(id));
           unawaited(refresh());
         });
-      }
-    } catch (_) {
-      if (_current(generation)) {
-        state = state.copyWith(replying: {...state.replying}..remove(id));
-      }
-      rethrow;
+      case ReplyOutcomeKind.closed:
+      case ReplyOutcomeKind.rejected:
+        state = state.copyWith(
+          replying: {...state.replying}..remove(id),
+          requestNotice: outcome.kind == ReplyOutcomeKind.closed
+              ? (permission
+                    ? 'Yêu cầu quyền đã hết hạn hoặc đã kết thúc. Đang đồng bộ lại.'
+                    : 'Thẻ câu hỏi đã đóng hoặc hết hạn nên không gửi được câu trả lời.')
+              : outcome.message ?? 'Server từ chối câu trả lời.',
+        );
+        if (permission) {
+          // A 404 is authoritative even if a lane snapshot still contains the
+          // request. Keep metadata refreshes from restoring that stale card.
+          if (outcome.kind == ReplyOutcomeKind.closed) {
+            _automation.resolve(id);
+          } else {
+            _automation.manualFailed(id);
+          }
+        }
+        if (outcome.kind == ReplyOutcomeKind.closed) {
+          unawaited(
+            ref.read(lanesControllerProvider(key.serverId).notifier).refresh(),
+          );
+        }
+        if (_refreshing != null) {
+          _refreshAgain = true;
+        } else {
+          unawaited(refresh());
+        }
+      case ReplyOutcomeKind.queued:
+      case ReplyOutcomeKind.duplicate:
+        break;
     }
   }
 }

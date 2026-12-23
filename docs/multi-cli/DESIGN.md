@@ -990,7 +990,7 @@ Trạng thái tin: `queued`, `sending`, `delivered`, `unknown` (không xác nh�
 
 OpenCode không đi qua `rcc` hay hàng đợi này: app gửi và dừng bằng API của server chung.
 
-Giao diện hàng đợi trong app: task 088.
+Giao diện hàng đợi trong app: task 088, thay bằng bong bóng hàng đợi ở task 174 (dưới đây).
 
 ### Cài, cập nhật, gỡ `rcc` (task 087)
 
@@ -998,3 +998,15 @@ Giao diện hàng đợi trong app: task 088.
 - `rcc --setup status|install|alias-on|alias-off` in JSON. `install` bật alias sẵn (như `alias-on`); `alias-off` lưu dấu từ chối để lần cài/kết nối sau không bật lại, `alias-on` xoá dấu. Lỗi đọc/ghi file cấu hình shell chỉ trả `error` để app hiển thị, không làm hỏng kết nối.
 - Alias nằm trong khối `# >>> remote-cli >>>`, mỗi dòng có đuôi `# rcc`. Ubuntu: `.bashrc`, `.zshrc`; macOS: `.zshrc`, `.bash_profile`. Tên người dùng đã tự định nghĩa trong các file đó được bỏ qua (alias nằm ở file `source` khác thì không phát hiện được). Alias chỉ có hiệu lực với terminal mở sau đó.
 - `server/uninstall.sh` gỡ lệnh, file, alias, dấu từ chối và socket.
+
+### Hàng đợi tin nhắn trong app (task 174)
+
+Mọi phiên đang mở của mọi CLI dùng **một** cách gửi: bấm Gửi là xong, không còn chọn "Gửi khi rảnh / Gửi ngay" và không còn nút "Gắn điều khiển" (`BgAttachControl` đã bỏ).
+
+- Phiên đang chạy/chờ thẻ/chưa đồng bộ: tin hiện ở cuối cuộc trò chuyện thành một bong bóng nhãn **Đang chờ** với hai nút **Gửi ngay** và **Huỷ**; phiên rảnh thì gửi luôn. Nhãn khác: *Đang giao*, *Đã giao* (giữ vài giây rồi nhường chỗ cho tin thật), *Chưa rõ* (chưa chắc đã giao; không bao giờ tự gửi lại, huỷ phải xác nhận), *Gửi lỗi* (có nút Thử lại).
+- **Gửi ngay** hỏi xác nhận "Dừng lượt đang chạy để gửi ngay?" khi lượt đang chạy, rồi dừng lượt và gửi. Với bridge (`messageQueue`), app huỷ bản chờ rồi gửi lại cùng chữ với `mode: now` (id mới; chưa có endpoint "đẩy lên" — task 173).
+- **Claude/Codex/Antigravity** (bridge có capability `messageQueue`): hàng đợi nằm ở bridge nên tin vẫn được giao khi app tắt. Bridge cũ chỉ có `terminalQueue` giữ hành vi cũ: chỉ phiên terminal `rcc` có hàng đợi, không có chế độ `now`.
+- **opencode**: hàng đợi nằm trong app (lưu máy), tin chỉ được giao khi app còn kết nối; mở lại app sẽ giao tiếp, tin đang giao dở khi app chết thành *Chưa rõ*. Outbox coi `409` của opencode là "đang bận", giữ tin chờ rảnh thay vì báo lỗi.
+- Ảnh: hàng đợi bridge chỉ nhận chữ; tin có ảnh đi đường gửi thẳng như trước, phiên terminal báo "Hàng đợi terminal chỉ nhận tin nhắn văn bản."
+
+**Trả lời thẻ câu hỏi / xin quyền không bao giờ bị chặn:** nút luôn bấm được (kể cả khi đang đồng bộ hay mất kết nối). Câu trả lời lưu bền theo từng thẻ (`chat.pendingReplies.v1.*`) rồi gửi; lỗi tạm (mạng, 5xx, 408/409/423/425/429) tự thử lại tối đa 6 lần, lùi 2s→30s, thẻ hiện "Đang chờ gửi — app sẽ tự thử lại."; hết lượt hiện "Chưa gửi được câu trả lời. Chạm Thử lại để gửi." Mở lại app giao tiếp. `404` = thẻ đã đóng/hết hạn: báo một lần, không thử lại; 4xx khác = bị từ chối, báo và bỏ. Bấm hai lần chỉ gửi một.
