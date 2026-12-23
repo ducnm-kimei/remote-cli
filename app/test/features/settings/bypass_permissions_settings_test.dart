@@ -23,9 +23,8 @@ void main() {
     final container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(store),
-        bridgeTransportProvider(server.id).overrideWith(
-          (ref) async => bridge?.connection,
-        ),
+        bridgeTransportProvider(server.id)
+            .overrideWith((ref) async => bridge?.connection),
       ],
     );
     addTearDown(container.dispose);

@@ -75,19 +75,18 @@ TerminalQueueItem item(
   createdAt: DateTime.utc(2026, 12, 9),
 );
 
-ChatMessage userMessage(
-  String id,
-  String text, {
-  DateTime? createdAt,
-}) => ChatMessage(
-  info: MessageInfo(
-    id: id,
-    sessionId: key.sessionId,
-    role: 'user',
-    createdAt: createdAt,
-  ),
-  parts: [ChatPart({'type': 'text', 'text': text})],
-);
+ChatMessage userMessage(String id, String text, {DateTime? createdAt}) =>
+    ChatMessage(
+      info: MessageInfo(
+        id: id,
+        sessionId: key.sessionId,
+        role: 'user',
+        createdAt: createdAt,
+      ),
+      parts: [
+        ChatPart({'type': 'text', 'text': text}),
+      ],
+    );
 
 ({ProviderContainer container, FakeSecureStore store}) setUpQueue(
   FakeQueueGateway gateway, {
@@ -408,21 +407,28 @@ void main() {
     expect(state.items.single.state, TerminalQueueItemState.queued);
   });
 
-  test('old delivered history is not adopted on refresh or after linger', () async {
-    final old = item('old', TerminalQueueItemState.delivered);
-    final gateway = FakeQueueGateway()
-      ..snapshot = TerminalQueueSnapshot(injectable: true, items: [old]);
-    final setup = setUpQueue(gateway);
-    addTearDown(setup.container.dispose);
-    final controller = await restoredController(setup);
+  test(
+    'old delivered history is not adopted on refresh or after linger',
+    () async {
+      final old = item('old', TerminalQueueItemState.delivered);
+      final gateway = FakeQueueGateway()
+        ..snapshot = TerminalQueueSnapshot(injectable: true, items: [old]);
+      final setup = setUpQueue(gateway);
+      addTearDown(setup.container.dispose);
+      final controller = await restoredController(setup);
 
-    await controller.refresh();
-    expect(setup.container.read(terminalQueueControllerProvider(key)).items,
-        isEmpty);
-    await controller.refresh();
-    expect(setup.container.read(terminalQueueControllerProvider(key)).items,
-        isEmpty);
-  });
+      await controller.refresh();
+      expect(
+        setup.container.read(terminalQueueControllerProvider(key)).items,
+        isEmpty,
+      );
+      await controller.refresh();
+      expect(
+        setup.container.read(terminalQueueControllerProvider(key)).items,
+        isEmpty,
+      );
+    },
+  );
 
   test('queued item is shown on delivered transition', () async {
     final gateway = FakeQueueGateway()
@@ -497,7 +503,10 @@ void main() {
     addTearDown(setup.container.dispose);
     final controller = await restoredController(setup);
     final uncertain = item('uncertain', TerminalQueueItemState.unknown);
-    gateway.snapshot = TerminalQueueSnapshot(injectable: true, items: [uncertain]);
+    gateway.snapshot = TerminalQueueSnapshot(
+      injectable: true,
+      items: [uncertain],
+    );
     await controller.refresh(
       messages: [
         userMessage(
@@ -508,8 +517,10 @@ void main() {
       ],
     );
 
-    expect(setup.container.read(terminalQueueControllerProvider(key)).items,
-        isEmpty);
+    expect(
+      setup.container.read(terminalQueueControllerProvider(key)).items,
+      isEmpty,
+    );
     expect(
       await TerminalQueueStore(setup.store).read(key.serverId, key.sessionId),
       isEmpty,
@@ -548,45 +559,48 @@ void main() {
       ),
       [first],
     );
-    expect(reconcileUnknownQueueItems([first], [userMessage('no-time', first.text)]),
-        [first]);
+    expect(
+      reconcileUnknownQueueItems([first], [userMessage('no-time', first.text)]),
+      [first],
+    );
   });
 
-  test('transcript message resolves the same item across refreshes only', () async {
-    final first = item('first', TerminalQueueItemState.unknown);
-    final second = TerminalQueueItem(
-      id: 'second',
-      text: first.text,
-      state: TerminalQueueItemState.unknown,
-      createdAt: first.createdAt,
-    );
-    final transcript = [
-      userMessage(
-        'real',
-        first.text,
-        createdAt: first.createdAt.add(const Duration(seconds: 1)),
-      ),
-    ];
-    final gateway = FakeQueueGateway()
-      ..snapshot = TerminalQueueSnapshot(
-        injectable: true,
-        items: [first, second],
+  test(
+    'transcript message resolves the same item across refreshes only',
+    () async {
+      final first = item('first', TerminalQueueItemState.unknown);
+      final second = TerminalQueueItem(
+        id: 'second',
+        text: first.text,
+        state: TerminalQueueItemState.unknown,
+        createdAt: first.createdAt,
       );
-    final setup = setUpQueue(gateway);
-    addTearDown(setup.container.dispose);
-    final controller = await restoredController(setup);
+      final transcript = [
+        userMessage(
+          'real',
+          first.text,
+          createdAt: first.createdAt.add(const Duration(seconds: 1)),
+        ),
+      ];
+      final gateway = FakeQueueGateway()
+        ..snapshot = TerminalQueueSnapshot(
+          injectable: true,
+          items: [first, second],
+        );
+      final setup = setUpQueue(gateway);
+      addTearDown(setup.container.dispose);
+      final controller = await restoredController(setup);
 
-    await controller.refresh(messages: transcript);
-    await controller.refresh(messages: transcript);
+      await controller.refresh(messages: transcript);
+      await controller.refresh(messages: transcript);
 
-    final state = setup.container.read(terminalQueueControllerProvider(key));
-    expect(state.items.map((entry) => entry.id), ['second']);
-    final saved = await TerminalQueueStore(setup.store).read(
-      key.serverId,
-      key.sessionId,
-    );
-    expect(saved.map((entry) => entry.id), ['second']);
-  });
+      final state = setup.container.read(terminalQueueControllerProvider(key));
+      expect(state.items.map((entry) => entry.id), ['second']);
+      final saved = await TerminalQueueStore(setup.store)
+          .read(key.serverId, key.sessionId);
+      expect(saved.map((entry) => entry.id), ['second']);
+    },
+  );
 
   test(
     'refresh during POST keeps the sending item and does not overlap',

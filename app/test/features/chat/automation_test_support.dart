@@ -289,9 +289,8 @@ class AutomationHarness {
       overrides: [
         secureStoreProvider.overrideWithValue(this.storage),
         if (transport != null)
-          bridgeTransportProvider('server').overrideWith(
-            (ref) async => transport,
-          ),
+          bridgeTransportProvider('server')
+              .overrideWith((ref) async => transport),
         laneClientProvider('server').overrideWith(
           (ref) => ref.watch(clientAvailabilityProvider) ? client : null,
         ),

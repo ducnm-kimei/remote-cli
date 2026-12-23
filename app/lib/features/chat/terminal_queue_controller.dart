@@ -204,10 +204,10 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
       final snapshot = await gateway.fetchTerminalQueue(key.sessionId);
       if (!ref.mounted || generation != _generation) return;
       final serverIds = {for (final item in snapshot.items) item.id};
-      final reconciledIds = _reconciledUnknownIds(
-        [...snapshot.items, ...state.items],
-        messages,
-      );
+      final reconciledIds = _reconciledUnknownIds([
+        ...snapshot.items,
+        ...state.items,
+      ], messages);
       final now = DateTime.now();
       final seen = {...state.deliveredAt};
       final previouslyHeld = {
@@ -238,16 +238,16 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
         items: [
           for (final item in snapshot.items)
             if (!reconciledIds.contains(item.id))
-            if (item.state != TerminalQueueItemState.delivered ||
-                seen.containsKey(item.id))
-              item,
+              if (item.state != TerminalQueueItemState.delivered ||
+                  seen.containsKey(item.id))
+                item,
           for (final item in state.items)
             if (!reconciledIds.contains(item.id))
-            if (!serverIds.contains(item.id) &&
-                (item.state == TerminalQueueItemState.sending ||
-                    _posting.contains(item.id) ||
-                    item.state.needsAttention))
-              item,
+              if (!serverIds.contains(item.id) &&
+                  (item.state == TerminalQueueItemState.sending ||
+                      _posting.contains(item.id) ||
+                      item.state.needsAttention))
+                item,
         ],
         deliveredAt: seen,
         injectable: snapshot.injectable,
