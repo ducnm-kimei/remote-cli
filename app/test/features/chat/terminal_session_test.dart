@@ -456,7 +456,12 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.text('Phiên đang mở ở terminal.'), findsOneWidget);
+        expect(
+          find.text(
+            'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
+          ),
+          findsOneWidget,
+        );
         expect(
           tester
               .widget<TextField>(find.byKey(const ValueKey('chat-input')))
@@ -717,9 +722,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
         expect(
           find.text(
-            headless
-                ? 'Phiên đang do workflow điều khiển — chỉ xem'
-                : 'Phiên đang mở ở terminal.',
+            headless ? 'Phiên đang do workflow điều khiển — chỉ xem' : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
           ),
           findsOneWidget,
         );

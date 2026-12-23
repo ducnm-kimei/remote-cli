@@ -108,7 +108,7 @@ void main() {
   late Directory imageSupport;
 
   setUp(() async {
-    imageSupport = Directory('build').createTempSync('task190-images-');
+    imageSupport = Directory.systemTemp.createTempSync('remote-cli-images-');
     client = FakeChatClient();
     lanes = FakeLanesController(
       'server',

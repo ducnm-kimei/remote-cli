@@ -214,7 +214,7 @@ void main() {
     late _FakeClipboardService clipboard;
 
     setUp(() {
-      tempDir = Directory('build').createTempSync('task190-markup-');
+      tempDir = Directory.systemTemp.createTempSync('rc-markup-test-');
       client = FakeChatClient();
       lanes = FakeLanesController(
         'server',

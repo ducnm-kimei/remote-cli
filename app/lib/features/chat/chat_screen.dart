@@ -2021,7 +2021,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   child: Text(
                     state.externalReadOnly
                         ? 'Phiên Codex đang mở ở terminal — chỉ xem. Hãy đóng phiên terminal để tiếp tục.'
-                        : !capabilities.hasQueueEndpoint
+                        // Claude takes over on send even without a queue.
+                        : !capabilities.hasQueueEndpoint &&
+                              widget.lane.backend != AgentBackendId.claude
                         ? 'Phiên đang mở ở terminal.'
                         : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
                   ),
@@ -2448,14 +2450,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                                       ? AgentSessionState
                                                             .running
                                                       : null),
-                                              waitingForPermission:
-                                                  state.requests.any(
+                                              waitingForPermission: state
+                                                  .requests
+                                                  .any(
                                                     (request) =>
                                                         request
                                                             is PermissionRequest,
                                                   ),
-                                              waitingForQuestion:
-                                                  state.requests.any(
+                                              waitingForQuestion: state.requests
+                                                  .any(
                                                     (request) =>
                                                         request
                                                             is QuestionRequest,
@@ -3096,16 +3099,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             queueItems.any(
               (item) =>
                   item.state.pending ||
-                   item.state == TerminalQueueItemState.unknown,
-             ));
+                  item.state == TerminalQueueItemState.unknown,
+            ));
     final queueInterval = queueItems.any((item) => item.state.pending)
         ? const Duration(seconds: 1)
         : queueItems.any(
-                (item) =>
-                    item.state == TerminalQueueItemState.unknown &&
-                    DateTime.now().difference(item.createdAt) <
-                        const Duration(minutes: 1),
-              )
+            (item) =>
+                item.state == TerminalQueueItemState.unknown &&
+                DateTime.now().difference(item.createdAt) <
+                    const Duration(minutes: 1),
+          )
         ? const Duration(seconds: 5)
         : const Duration(seconds: 30);
     return SessionPolling(
