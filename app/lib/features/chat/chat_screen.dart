@@ -2449,7 +2449,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                                             .running
                                                       : null),
                                               waitingForPermission:
-                                                  state.requests.isNotEmpty,
+                                                  state.requests.any(
+                                                    (request) =>
+                                                        request
+                                                            is PermissionRequest,
+                                                  ),
+                                              waitingForQuestion:
+                                                  state.requests.any(
+                                                    (request) =>
+                                                        request
+                                                            is QuestionRequest,
+                                                  ),
                                               local:
                                                   widget.lane.backend ==
                                                   AgentBackendId.opencode,
@@ -3086,17 +3096,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             queueItems.any(
               (item) =>
                   item.state.pending ||
-                  item.state == TerminalQueueItemState.unknown,
-            ));
+                   item.state == TerminalQueueItemState.unknown,
+             ));
+    final queueInterval = queueItems.any((item) => item.state.pending)
+        ? const Duration(seconds: 1)
+        : queueItems.any(
+                (item) =>
+                    item.state == TerminalQueueItemState.unknown &&
+                    DateTime.now().difference(item.createdAt) <
+                        const Duration(minutes: 1),
+              )
+        ? const Duration(seconds: 5)
+        : const Duration(seconds: 30);
     return SessionPolling(
-      interval: queueItems.any((item) => item.state.pending)
-          ? const Duration(seconds: 1)
-          : const Duration(seconds: 30),
+      interval: queueInterval,
       enabled: queuePolling,
       onPoll: () async {
         await ref
             .read(terminalQueueControllerProvider(_queueKey).notifier)
-            .refresh(silent: true);
+            .refresh(silent: true, messages: state.messages);
         return mounted &&
             ref.read(terminalQueueControllerProvider(_queueKey)).error == null;
       },

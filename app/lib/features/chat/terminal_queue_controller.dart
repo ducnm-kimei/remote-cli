@@ -122,6 +122,9 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
   int _generation = 0;
   LocalQueueHost? _host;
   Timer? _hold;
+  final _deliveryTimers = <String, Timer>{};
+  final _unknownMessageByItemId = <String, String>{};
+  final _usedTranscriptMessageIds = <String>{};
   bool _pumping = false;
 
   /// opencode keeps its queue in the app: its server has no way to cancel a
@@ -140,6 +143,9 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
     ref.onDispose(() {
       _generation++;
       _hold?.cancel();
+      for (final timer in _deliveryTimers.values) {
+        timer.cancel();
+      }
     });
     _restoring = _restore();
     return const TerminalQueueState();
@@ -171,17 +177,23 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
     }
   }
 
-  Future<void> refresh({bool silent = false}) {
+  Future<void> refresh({
+    bool silent = false,
+    Iterable<ChatMessage> messages = const [],
+  }) {
     if (_inFlight case final pending?) return pending;
     late final Future<void> tracked;
-    tracked = _runRefresh(silent: silent).whenComplete(() {
+    tracked = _runRefresh(silent: silent, messages: messages).whenComplete(() {
       if (identical(_inFlight, tracked)) _inFlight = null;
     });
     _inFlight = tracked;
     return tracked;
   }
 
-  Future<void> _runRefresh({required bool silent}) async {
+  Future<void> _runRefresh({
+    required bool silent,
+    required Iterable<ChatMessage> messages,
+  }) async {
     final gateway = _gateway;
     if (gateway == null) return;
     final generation = _generation;
@@ -192,11 +204,23 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
       final snapshot = await gateway.fetchTerminalQueue(key.sessionId);
       if (!ref.mounted || generation != _generation) return;
       final serverIds = {for (final item in snapshot.items) item.id};
+      final reconciledIds = _reconciledUnknownIds(
+        [...snapshot.items, ...state.items],
+        messages,
+      );
       final now = DateTime.now();
       final seen = {...state.deliveredAt};
+      final previouslyHeld = {
+        for (final item in state.items)
+          if (item.state != TerminalQueueItemState.delivered) item.id,
+      };
       for (final item in snapshot.items) {
-        if (item.state == TerminalQueueItemState.delivered) {
-          seen.putIfAbsent(item.id, () => now);
+        if (item.state == TerminalQueueItemState.delivered &&
+            previouslyHeld.contains(item.id)) {
+          if (!seen.containsKey(item.id)) {
+            seen[item.id] = now;
+            _scheduleDeliveryExpiry(item.id);
+          }
         }
       }
       // A delivered bubble lingers until the real message shows up, then goes.
@@ -205,13 +229,20 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
             now.difference(at) > deliveredBubbleLinger * 4 ||
             !serverIds.contains(id),
       );
+      for (final id in [..._deliveryTimers.keys]) {
+        if (!seen.containsKey(id)) {
+          _deliveryTimers.remove(id)?.cancel();
+        }
+      }
       state = state.copyWith(
         items: [
           for (final item in snapshot.items)
+            if (!reconciledIds.contains(item.id))
             if (item.state != TerminalQueueItemState.delivered ||
                 seen.containsKey(item.id))
               item,
           for (final item in state.items)
+            if (!reconciledIds.contains(item.id))
             if (!serverIds.contains(item.id) &&
                 (item.state == TerminalQueueItemState.sending ||
                     _posting.contains(item.id) ||
@@ -236,6 +267,53 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
               error: _message(error, 'Không xem được hàng đợi terminal.'),
             );
     }
+  }
+
+  Set<String> _reconciledUnknownIds(
+    Iterable<TerminalQueueItem> items,
+    Iterable<ChatMessage> messages,
+  ) {
+    final transcript = messages.toList();
+    final resolved = <String>{};
+    for (final item in items) {
+      if (item.state != TerminalQueueItemState.unknown) continue;
+      final knownMessageId = _unknownMessageByItemId[item.id];
+      if (knownMessageId != null) {
+        resolved.add(item.id);
+        continue;
+      }
+      final matchedMessage = _matchingUserMessage(
+        item,
+        transcript,
+        _usedTranscriptMessageIds,
+      );
+      if (matchedMessage != null) {
+        _unknownMessageByItemId[item.id] = matchedMessage.info.id;
+        _usedTranscriptMessageIds.add(matchedMessage.info.id);
+        resolved.add(item.id);
+      }
+    }
+    return resolved;
+  }
+
+  void _scheduleDeliveryExpiry(String id) {
+    _deliveryTimers.remove(id)?.cancel();
+    _deliveryTimers[id] = Timer(deliveredBubbleLinger, () {
+      _deliveryTimers.remove(id);
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        items: [
+          for (final item in state.items)
+            if (item.id != id || item.state != TerminalQueueItemState.delivered)
+              item,
+        ],
+        deliveredAt: {
+          for (final entry in state.deliveredAt.entries)
+            if (entry.key != id) entry.key: entry.value,
+        },
+      );
+      unawaited(_persist());
+    });
   }
 
   Future<bool> enqueue(
@@ -619,6 +697,43 @@ List<TerminalQueueItem> recoverTerminalQueueItems(
       item,
 ];
 
+/// Removes uncertain queue entries only when a recent real user message proves
+/// delivery. Each transcript message can resolve at most one queue entry.
+List<TerminalQueueItem> reconcileUnknownQueueItems(
+  Iterable<TerminalQueueItem> items,
+  Iterable<ChatMessage> messages,
+) {
+  final transcript = messages.toList();
+  final matchedMessageIds = <String>{};
+  return [
+    for (final item in items)
+      if (item.state != TerminalQueueItemState.unknown ||
+          _matchingUserMessage(item, transcript, matchedMessageIds) == null)
+        item,
+  ];
+}
+
+ChatMessage? _matchingUserMessage(
+  TerminalQueueItem item,
+  List<ChatMessage> messages,
+  Set<String> matchedMessageIds,
+) {
+  final floor = item.createdAt.subtract(const Duration(seconds: 10));
+  for (final message in messages) {
+    final createdAt = message.info.createdAt?.toUtc();
+    if (message.info.role != 'user' ||
+        message.text.trim() != item.text.trim() ||
+        createdAt == null ||
+        createdAt.isBefore(floor) ||
+        matchedMessageIds.contains(message.info.id)) {
+      continue;
+    }
+    matchedMessageIds.add(message.info.id);
+    return message;
+  }
+  return null;
+}
+
 /// Short reason shown on a waiting bubble. [local] marks the app-held opencode
 /// queue; [liveOnTerminal] only matters for terminal-delivered items.
 String terminalQueueReason(
@@ -626,6 +741,7 @@ String terminalQueueReason(
   required bool liveOnTerminal,
   AgentSessionState? sessionState,
   bool waitingForPermission = false,
+  bool waitingForQuestion = false,
   bool local = false,
 }) {
   final viaTerminal =
@@ -658,8 +774,12 @@ String terminalQueueReason(
     case 'waiting_response':
       return 'Lượt chạy chưa có phản hồi nên chưa dừng được.';
   }
-  if (waitingForPermission || sessionState == AgentSessionState.waiting) {
+  if (waitingForPermission) {
     return 'Đang chờ bạn phê duyệt quyền.';
+  }
+  if (waitingForQuestion) return 'Đang chờ bạn trả lời câu hỏi.';
+  if (sessionState == AgentSessionState.waiting) {
+    return 'Agent đang chờ bạn phản hồi.';
   }
   if (sessionState == AgentSessionState.running) {
     return item.mode == TerminalQueueMode.now
