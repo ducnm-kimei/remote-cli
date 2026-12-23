@@ -49,6 +49,40 @@ void main() {
     unawaited(request.response.close());
   }
 
+  test('info reads bypass permissions, null for an older bridge', () async {
+    bool? reported;
+    server.listen((request) {
+      respond(request, {
+        'version': '1.5.4',
+        'pid': 1,
+        'backends': [],
+        'bypassPermissions': ?reported,
+      });
+    });
+    expect((await client.info()).bypassPermissions, isNull);
+    for (final value in [true, false]) {
+      reported = value;
+      expect((await client.info()).bypassPermissions, value);
+    }
+  });
+
+  test('set bypass permissions posts the switch', () async {
+    server.listen((request) async {
+      calls.add('${request.method} ${request.uri}');
+      final raw = await utf8.decoder.bind(request).join();
+      final body = jsonDecode(raw) as Map<String, dynamic>;
+      bodies.add(body);
+      respond(request, {'enabled': body['enabled']});
+    });
+    expect(await client.setBypassPermissions(true), isTrue);
+    expect(await client.setBypassPermissions(false), isFalse);
+    expect(calls, ['POST /bypass-permissions', 'POST /bypass-permissions']);
+    expect(bodies, [
+      {'enabled': true},
+      {'enabled': false},
+    ]);
+  });
+
   test('force close tree follows bridge capability on reconnect', () async {
     var supported = true;
     server.listen((request) {

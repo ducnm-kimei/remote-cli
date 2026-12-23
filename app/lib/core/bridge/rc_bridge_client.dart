@@ -964,6 +964,16 @@ class RcBridgeClient {
     ),
   );
 
+  Future<bool> setBypassPermissions(bool enabled) async =>
+      bridgeObject(
+        await request(
+          'POST',
+          '/bypass-permissions',
+          body: {'enabled': enabled},
+        ),
+      )['enabled'] ==
+      true;
+
   Future<BridgeAutomationRulesSnapshot> automationRules() async =>
       BridgeAutomationRulesSnapshot.fromJson(
         bridgeObject(await request('GET', '/automation/rules')),
