@@ -42,6 +42,7 @@ if "--version" in sys.argv:
     sys.exit(0)
 if "--help" in sys.argv:
     print("-p --output-format json --model")
+    print("--dangerously-skip-permissions Auto-approve all tool permission requests")
     if not (root / "agy-no-settings").exists():
         print("--settings Settings for this session")
     if not (root / "agy-json-only").exists():
@@ -69,8 +70,11 @@ def record(name, value):
 
 
 if "acp" in sys.argv:
-    live = "--settings" in sys.argv
-    if live:
+    live = "--settings" in sys.argv or "--dangerously-skip-permissions" in sys.argv
+    if "--dangerously-skip-permissions" in sys.argv:
+        assert sys.argv.index("--dangerously-skip-permissions") < sys.argv.index("acp")
+        record("agy-invocations.jsonl", {"argv": sys.argv[1:], "cwd": str(Path.cwd())})
+    elif live:
         assert sys.argv.index("--settings") < sys.argv.index("acp")
         assert json.loads(sys.argv[sys.argv.index("--settings") + 1]) == {"agentMode": "", "toolPermission": "request-review"}
         assert "--dangerously-skip-permissions" not in sys.argv

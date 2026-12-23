@@ -92,6 +92,7 @@ class ReaperDiagnosticsTest(unittest.TestCase):
             idle_seconds=600, closed=mock.Mock(), _remember_watchdog_children=mock.Mock(),
             _stop_stuck_turns=mock.Mock(), runtimes={}, last_completion_poll=0,
             poll_completed_sessions=mock.Mock(), sweep_automation=mock.Mock(),
+            close_stale_runtimes=mock.Mock(),
             lock=threading.RLock(), pending={},
             codex=SimpleNamespace(attached={}, archive_inactive=mock.Mock()), log=mock.Mock())
         bridge.closed.wait.side_effect = [False, True]

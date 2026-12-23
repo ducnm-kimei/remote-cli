@@ -262,6 +262,36 @@ still ask to attach one specific session with `POST /sessions/{id}/attach`
 `POST /sessions/{id}/detach`; detach only stops the bridge-owned attach, never
 the session or its daemon.
 
+## Bypass permissions (task 191)
+
+One bridge-wide switch, OFF by default, that runs every session the app opens or
+takes over, and their child sessions, without permission prompts.
+
+```http
+GET  /info                 -> {"bypassPermissions": false, ...}
+POST /bypass-permissions   {"enabled": true} -> {"enabled": true}
+```
+
+It is stored in `bypass-permissions.json` (mode 0600) in the state directory; a
+missing or damaged file means OFF.
+
+**While ON, nothing asks for consent.** Merge, delete and network commands run
+directly, the app's allow/ask rules and Auto access/Auto merge are ignored, Codex
+has no sandbox, and *every* OpenCode session on that server is auto-approved,
+including ones opened in a terminal. Only questions from the agent still wait.
+
+- Claude runs with `--permission-mode bypassPermissions` (not as root without
+  `IS_SANDBOX`, where the bridge allows each request instead), Antigravity with
+  `--dangerously-skip-permissions`, Codex with `approvalPolicy=never` and
+  `danger-full-access` (restricted as before when managed requirements forbid
+  either; requests are still accepted), and OpenCode requests get `once`.
+- Idle processes and Codex threads are closed on a change. A running turn is not
+  interrupted; the new mode applies from the next turn.
+- Child sessions get their CLI's flag through the `link-bin` wrappers. A child
+  started by absolute path skips the wrapper and gets no flag, as does a command
+  with no parent session, a management subcommand, `codex review`, or a command
+  that already names its own permission or sandbox mode.
+
 ## Per-session permission automation (task 152)
 
 The bridge owns automatic approvals so a closed app, background gap or failing

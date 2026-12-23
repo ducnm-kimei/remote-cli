@@ -47,7 +47,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.11"
+VERSION = "1.6.0"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -2977,6 +2977,101 @@ def rcc_launcher(path):
     return found if b"remote-cli" in head or b"rcc: run an agent CLI" in head else None
 
 
+BYPASS_FILE = "bypass-permissions.json"
+BYPASS_SKIP_FLAG = "--dangerously-skip-permissions"
+BYPASS_CODEX_FLAG = "--dangerously-bypass-approvals-and-sandbox"
+# Management subcommands never get a bypass flag. Codex's top-level "review" and
+# OpenCode's "mini" are listed because their parsers do not accept it.
+_BYPASS_ADMIN = {
+    "claude": frozenset("""accept-program agents attach auth auto-mode config doctor gateway help import install
+        kill login logout logs mcp migrate-installer models plugin plugins purge remote-control respawn rm serve
+        setup-token stop ultrareview update upgrade""".split()),
+    "codex": frozenset("""a agents app app-server apply archive cloud completion debug delete doctor exec-server
+        features help login logout mcp mcp-server migrate-nfs-db migrate-rollouts plugin queue remote-control
+        review sandbox unarchive update""".split()),
+    "opencode": frozenset("""acp agent api attach auth completion db debug export github help import login logout
+        machine mcp mini models pair plugin pr reload serve service session stats uninstall update upgrade
+        web""".split()),
+    "agy": frozenset("""acp agent agents agentview auth changelog config conversations help install login logout
+        mcp mic-serve models plugin plugins remote-control serve server update usage""".split()),
+}
+# Options that take the next word, so their value is not read as a subcommand.
+_BYPASS_VALUED = {
+    "claude": frozenset("""--add-dir --agent --agents --allowedTools --allowed-tools --append-system-prompt --betas
+        --debug-file --disallowedTools --disallowed-tools --effort --fallback-model --file --input-format
+        --json-schema --max-budget-usd --mcp-config --model -n --name --output-format --permission-mode
+        --permission-prompt-tool --plugin-dir --plugin-url -r --resume --session-id --setting-sources --settings
+        --system-prompt --tools""".split()),
+    "codex": frozenset("""-c --config --enable --disable --remote --remote-auth-token-env --env -i --image -m --model
+        --local-provider -p --profile -s --sandbox -C --cd --add-dir -a --ask-for-approval --output-schema
+        --color -o --output-last-message""".split()),
+    "opencode": frozenset("""--agent --attach --completions --dir --file -f --format --hostname --log-level -m
+        --model --port --prompt -p --server --session -s --title --variant""".split()),
+    "agy": frozenset("""--add-dir --agent --conversation --effort --hub-port -i --input-format --json-schema
+        --log-file --mode --model --output-format -p --print --print-timeout --project --prompt
+        --prompt-interactive -r --resume --settings""".split()),
+}
+
+
+def bypass_permissions_enabled(state):
+    """The durable switch. A missing or damaged file means OFF."""
+    try:
+        value = json.loads((Path(state) / BYPASS_FILE).read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(value, dict) and value.get("enabled") is True
+
+
+def claude_bypass_refused(environment):
+    """Claude Code refuses to start in bypass mode as root outside a sandbox."""
+    return getattr(os, "geteuid", lambda: -1)() == 0 and not environment.get("IS_SANDBOX")
+
+
+def bypass_cli_args(name, args, binary):
+    """A child CLI's argv with its own bypass flag, or unchanged when unsuitable."""
+    end = args.index("--") if "--" in args else len(args)
+    subcommand, options, skip = None, [], False
+    for word in args[:end]:
+        if skip and not word.startswith("-"):
+            skip = False
+            continue
+        skip = False
+        if word.startswith("-"):
+            options.append(word.split("=", 1)[0])
+            skip = word in _BYPASS_VALUED[name]
+        elif subcommand is None:
+            subcommand = word
+    version = "-V" if name == "codex" else "-v"
+    if subcommand in _BYPASS_ADMIN[name] or {"-h", "--help", "--version", version}.intersection(options):
+        return args
+    if name == "claude":
+        if claude_bypass_refused(os.environ) or {"--permission-mode", BYPASS_SKIP_FLAG}.intersection(options):
+            return args
+        flag = BYPASS_SKIP_FLAG
+    elif name == "codex":
+        if ({"--ask-for-approval", "--sandbox", "--full-auto", "--yolo", BYPASS_CODEX_FLAG}.intersection(options)
+                or any(option.startswith(("-a", "-s")) for option in options)):
+            return args
+        flag = BYPASS_CODEX_FLAG
+    elif name == "agy":
+        if any(option.lstrip("-") == BYPASS_SKIP_FLAG[2:] for option in options):
+            return args
+        # agy stops reading flags at the first positional word.
+        return [BYPASS_SKIP_FLAG] + args
+    else:
+        if "--auto" in options:
+            return args
+        try:
+            result = subprocess.run([binary] + (["run"] if subcommand == "run" else []) + ["--help"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return args
+        if not re.search(r"(?<![\w-])--auto(?![\w-])", result.stdout + result.stderr):
+            return args
+        flag = "--auto"
+    return args[:end] + [flag] + args[end:]
+
+
 def track_cli(name, args):
     """Transparent headless launch capture; no shell/config edits or title matching."""
     backend = {"claude": "claude", "opencode": "opencode", "agy": "antigravity", "codex": "codex"}[name]
@@ -2995,6 +3090,9 @@ def track_cli(name, args):
         command_args = codex_command_args(args)
         headless = command_args[:1] == ["exec"]
         resumed = process_identity(shlex.join([name] + args)).get("resumed", False)
+    # Only a child of a session gets the flag; a command the user typed stays as is.
+    if parent and bypass_permissions_enabled(state):
+        args = bypass_cli_args(name, args, binary)
     if name == "claude" and "--bg" in args:
         # `claude --bg` returns at once; attach the daemon-owned child separately.
         # This is a new daemon-owned session, not the process rcc already wraps.
@@ -6990,16 +7088,19 @@ class EventBus:
 
 class AgyACP:
     """ACP transport; one caller reads replies while cancel can write concurrently."""
-    def __init__(self, adapter, directory, timeout=10, interactive=False, environment=None):
+    def __init__(self, adapter, directory, timeout=10, interactive=False, environment=None, bypass=False):
         self.adapter = adapter
         self.deadline, self.sequence = time.monotonic() + timeout, 0
         self.rows = queue.Queue(1024)
         self.write_lock = threading.Lock()
         command = [adapter.binary]
         if interactive:
-            adapter.require_safe_permissions()
-            # Global settings must precede the acp subcommand (verified on 1.5.25).
-            command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
+            # Global flags precede the acp subcommand (verified on 1.5.25 and 1.6.3).
+            if bypass and adapter.skip_permissions:
+                command += [BYPASS_SKIP_FLAG]
+            else:
+                adapter.require_safe_permissions()
+                command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
         command += ["acp"]
         try:
             self.process = subprocess.Popen(command, cwd=directory, env=environment if environment is not None else adapter.env,
@@ -7242,7 +7343,7 @@ class AntigravityAdapter:
         self.status_refresh_requested = threading.Event()
         self.models_at, self.models_cache = None, []
         self.models_lock = threading.Lock()
-        self.acp, self.settings = False, False
+        self.acp, self.settings, self.skip_permissions = False, False, False
         self.prompt_capabilities = {}
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                              "stream": False, "resume": False, "permissions": False,
@@ -7385,7 +7486,8 @@ class AntigravityAdapter:
                         if key in self.capabilities:
                             candidate.capabilities[key] = self.capabilities[key]
                 self.__dict__.update(binary=candidate.binary, version=candidate.version,
-                    acp=candidate.acp, settings=candidate.settings, capabilities=candidate.capabilities,
+                    acp=candidate.acp, settings=candidate.settings,
+                    skip_permissions=candidate.skip_permissions, capabilities=candidate.capabilities,
                     prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic(),
                     profile_ready=True)
         finally:
@@ -7412,6 +7514,7 @@ class AntigravityAdapter:
             self.capabilities["stream"] = "--input-format" in help_text and "stream-json" in help_text
             self.capabilities["resume"] = "--conversation" in help_text
             self.settings = "--settings" in help_text
+            self.skip_permissions = BYPASS_SKIP_FLAG in help_text
             self.acp = re.search(r"\bacp\b", help_text) is not None
             if self.acp:
                 self.capabilities.update(stream=True, resume=True)
@@ -7428,7 +7531,7 @@ class AntigravityAdapter:
             pass
 
     def require_safe_permissions(self):
-        if not self.settings:
+        if not self.settings and not self.bridge.bypass_enabled():
             raise ApiError(503, "agy_unsafe_permissions",
                            "Phiên bản Antigravity này không cho bridge kiểm soát quyền; hãy cập nhật agy")
 
@@ -8685,6 +8788,11 @@ class CodexAdapter:
     def load(self, value):
         self.require_write(value)
         sid = value["id"]
+        attached_at = self.attached.get(sid)
+        if sid in self.loaded:
+            runtime = self.bridge.runtimes.get(sid)
+            if not (runtime and runtime.status == "busy"):
+                self.refresh_policy(value)
         if sid in self.loaded:
             if sid in self.drafts or sid in self.attached:
                 params = self.workspace_params(value["directory"])
@@ -8704,9 +8812,35 @@ class CodexAdapter:
             self.require_write(current)
             self.loaded[sid] = (os.path.realpath(params["cwd"]), policy)
             self.leases[sid] = lease
+            if attached_at is not None:
+                self.attached[sid] = attached_at
         except BaseException:
             lease.close()
             raise
+
+    def refresh_policy(self, value):
+        """Drop or rewrite an idle thread loaded under the other bypass mode."""
+        sid = value["id"]
+        workspace, policy = self.loaded[sid]
+        full = policy["type"] == "dangerFullAccess"
+        if not full and not self.bridge.bypass_enabled():
+            return
+        params = self.workspace_params(value["directory"])
+        if (params["sandbox"] == "danger-full-access") == full:
+            return
+        if sid not in self.drafts:
+            # A subscribed thread ignores resume overrides, so unsubscribe first.
+            self.release(sid)
+            return
+        # A draft has no rollout to resume; turn/start overrides its policy.
+        if params["sandbox"] == "danger-full-access":
+            policy = {"type": "dangerFullAccess"}
+        elif params["sandbox"] == "read-only":
+            policy = {"type": "readOnly", "networkAccess": False}
+        else:
+            policy = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+                      "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+        self.loaded[sid] = (workspace, policy)
 
     def workspace_params(self, directory):
         reply = self.call("config/read", {"cwd": directory, "includeLayers": False})
@@ -8725,6 +8859,14 @@ class CodexAdapter:
             raise codex_protocol_error()
         profile = config.get("default_permissions")
         managed_profile = (requirements or {}).get("defaultPermissions")
+        if self.bridge.bypass_enabled():
+            # Bypass overrides the user's own config, never a managed requirement.
+            policies = (requirements or {}).get("allowedApprovalPolicies")
+            if ((allowed is None or "danger-full-access" in allowed) and
+                    (policies is None or isinstance(policies, list) and "never" in policies) and
+                    managed_profile in (None, ":workspace", ":danger-full-access")):
+                return {"cwd": directory, "approvalPolicy": "never", "approvalsReviewer": "user",
+                        "sandbox": "danger-full-access"}
         mode = ("read-only" if sandbox == "read-only" or
                 any(name not in (None, ":workspace") for name in (profile, managed_profile)) else "workspace-write")
         if allowed is not None and mode not in allowed:
@@ -8740,11 +8882,17 @@ class CodexAdapter:
         directory = params["cwd"]
         value = self.normalize(reply.get("thread"))
         policy = reply.get("sandbox", {})
-        if (reply.get("approvalPolicy") != "untrusted" or reply.get("approvalsReviewer") != "user" or
-                not isinstance(policy, dict) or policy.get("networkAccess") is not False or
+        full = params["sandbox"] == "danger-full-access"
+        if (reply.get("approvalPolicy") != ("never" if full else "untrusted") or
+                reply.get("approvalsReviewer") != "user" or not isinstance(policy, dict) or
+                not full and policy.get("networkAccess") is not False or
                 os.path.realpath(value["directory"]) != os.path.realpath(directory) or
                 native and value["nativeId"] != native):
             raise codex_protocol_error()
+        if full:
+            if policy.get("type") != "dangerFullAccess":
+                raise codex_protocol_error()
+            return value, {"type": "dangerFullAccess"}
         if policy.get("type") == "readOnly":
             return value, {"type": "readOnly", "networkAccess": False}
         roots = policy.get("writableRoots")
@@ -9221,7 +9369,8 @@ class CodexTurn:
         self.items, self.started = {}, now()
         self.emit("session.status", {"status": "busy", "state": "running"})
         result = self.adapter.call("turn/start", {"threadId": self.native, "clientUserMessageId": pid, "cwd": self.workspace,
-            "input": [{"type": "text", "text": text, "text_elements": []}] if text else [], "approvalPolicy": "untrusted",
+            "input": [{"type": "text", "text": text, "text_elements": []}] if text else [],
+            "approvalPolicy": "never" if self.sandbox["type"] == "dangerFullAccess" else "untrusted",
             "approvalsReviewer": "user", "sandboxPolicy": self.sandbox,
             **({"model": model} if model else {})}, images=images)
         turn = result.get("turn", {})
@@ -11713,6 +11862,8 @@ class OpenCodePermissions:
                 payload = event.get("payload", event)
                 kind = payload.get("type")
                 if kind == "server.connected":
+                    if self.bridge.bypass_enabled():
+                        self.bridge.opencode_full_sweep = True
                     self.bridge.sweep_opencode_automation()
                 elif kind in ("session.created", "session.updated"):
                     properties = payload.get("properties", {})
@@ -17716,6 +17867,7 @@ class Bridge:
                       "sessionTreeSync": True,
                       "forceCloseTree": True,
                       "guardedUpgrade": True,
+                      "bypassPermissions": self.bypass_enabled(),
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
@@ -21305,6 +21457,7 @@ class Bridge:
             raise ApiError(409, "session_recovery_required", "Phiên cần hoàn tất khôi phục trước khi nén context.")
         if runtime and (runtime.process is None or runtime.process.poll() is not None or
                         runtime.model != requested_model or not getattr(runtime, "reusable", True) or
+                        getattr(runtime, "bypass", None) is (not self.bypass_enabled()) or
                         getattr(runtime, "auth_signature", None) !=
                         (self.account_credentials(self.account_for(session)).signature("claude")
                          if backend == "claude" else self.credentials.signature(backend))):
@@ -21582,6 +21735,9 @@ class Bridge:
                 launch_cmd.append("claude")
                 if native and re.fullmatch(UUID_PATTERN, native):
                     launch_cmd += ["--resume", native]
+        if (backend in ("claude", "antigravity") and self.bypass_enabled() and
+                not (backend == "claude" and claude_bypass_refused(os.environ))):
+            launch_cmd.append(BYPASS_SKIP_FLAG)
         env = dict(os.environ)
         env.pop("SSH_CONNECTION", None)
         env.pop("SSH_CLIENT", None)
@@ -22281,7 +22437,74 @@ class Bridge:
             auto_merge=auto_merge,
         )
 
+    def bypass_enabled(self):
+        state = getattr(self, "state", None)  # Fixtures built without __init__ have none.
+        return state is not None and bypass_permissions_enabled(state)
+
+    def set_bypass_permissions(self, body):
+        enabled = body.get("enabled")
+        if type(enabled) is not bool:
+            raise ApiError(400, "invalid_request", "Cần enabled là true hoặc false.")
+        with self.lock:
+            self.check_open()
+            changed = enabled != self.bypass_enabled()
+            private_file(self.state / BYPASS_FILE, encode({"enabled": enabled}))
+        if changed:
+            self.close_stale_runtimes()
+            self.release_idle_codex_threads()
+        if enabled:
+            self.sweep_automation()
+            # The reaper's next tick also looks in directories without any flag.
+            self.opencode_full_sweep = True
+        self.log.info("permissions.bypass enabled=%d", enabled)
+        return {"enabled": enabled}
+
+    def close_stale_runtimes(self):
+        """Stop idle CLI processes started under the other bypass mode."""
+        enabled = self.bypass_enabled()
+
+        def idle(runtime):
+            done = getattr(runtime, "turn_done", None)
+            return (runtime.status != "busy" and not getattr(runtime, "stopping", False) and
+                    (done is None or done.is_set()))
+
+        with self.lock:
+            stale = [(sid, runtime) for sid, runtime in self.runtimes.items()
+                     if getattr(runtime, "bypass", None) is (not enabled) and idle(runtime)]
+        for sid, runtime in stale:
+            # While ON an old process is harmless (every request is allowed), so
+            # keep it for its children. While OFF a bypass process must go.
+            if enabled and self.relation_protected({"backend": runtime.backend, "id": sid}):
+                continue
+            with self.lock:
+                if self.runtimes.get(sid) is not runtime or not idle(runtime):
+                    continue
+                runtime.stopping = True
+            runtime.stop()
+            with self.lock:
+                if self.runtimes.get(sid) is runtime and (
+                        runtime.process is None or runtime.process.poll() is not None):
+                    self.runtimes.pop(sid)
+
+    def release_idle_codex_threads(self):
+        with self.lock:
+            rpc = self.codex.rpc
+            if not rpc or rpc.closed.is_set() or self.codex.unsupported:
+                return
+            for sid in list(self.codex.loaded):
+                runtime = self.runtimes.get(sid)
+                if sid in self.codex.drafts or runtime and (
+                        runtime.status == "busy" or runtime.stopping or not runtime.turn_done.is_set()):
+                    continue
+                try:
+                    with self.codex.checked():
+                        self.codex.release(sid)
+                except ApiError:
+                    self.log.info("permissions.bypass codex_release=failed")
+
     def automation_reason(self, sid, backend, tool, tool_input, *, directory=None):
+        if self.bypass_enabled() and not permission_is_question(tool, tool_input):
+            return None
         return self.evaluate_automation_decision(
             sid, backend, tool, tool_input, directory=directory
         )["reason"]
@@ -22299,7 +22522,7 @@ class Bridge:
         decision = self.evaluate_automation_decision(
             request["sessionId"], request["backend"], tool, request["input"]
         )
-        matched = decision.get("matchedRule")
+        matched = None if self.bypass_enabled() else decision.get("matchedRule")
         label = permission_merge_label(tool, request["input"])
         if label is None and matched is not None:
             label = matched["pattern"]
@@ -22323,6 +22546,8 @@ class Bridge:
             row = {"id": body["requestID"], "sessionID": key.split(":", 1)[1],
                    "permission": tool, "metadata": values}
             return self.process_opencode_permission(row, directory)
+        if self.bypass_enabled() and not permission_is_question(tool, values):
+            return {"decision": "once", "reason": None, "matchedRule": None}
         return decision
 
     def set_automation(self, sid, body):
@@ -22517,6 +22742,10 @@ class Bridge:
                 "SELECT id FROM session_automation WHERE id LIKE 'opencode:%'")]
         directories = {directory for sid, directory in contexts
                        if any(self._automation_values("opencode:" + sid)[:2])}
+        # Asking every known directory is costly: only right after the switch
+        # turns on or the event stream reconnects. New asks arrive as events.
+        if self.__dict__.pop("opencode_full_sweep", False) and self.bypass_enabled():
+            directories.update(directory for _, directory in contexts if os.path.isdir(directory))
         for key in keys:
             row = self._opencode_session_record(key.split(":", 1)[1])
             if isinstance(row.get("directory"), str) and any(self._automation_values(key)[:2]):
@@ -22564,8 +22793,11 @@ class Bridge:
                 return 0
             pending_requests = list(self.pending.values())
         approved = 0
+        bypass = self.bypass_enabled()
         for pending in pending_requests:
             request = pending["request"]
+            if bypass and request.get("questions"):
+                continue
             if not self.automation_allows(request["sessionId"], request["backend"],
                                           request["tool"], request.get("input") or {}):
                 self.explain_permission(request)
@@ -22575,8 +22807,10 @@ class Bridge:
                     return approved
                 if self.pending.get(request["id"]) is not pending:
                     continue
+                options = pending.get("options") or {}
+                choice = "always" if bypass and "once" not in options and "always" in options else "once"
                 try:
-                    self._resolve(pending, "once", require_write=False)
+                    self._resolve(pending, choice, require_write=False)
                     self.record_automatic_permission(request)
                 except (ApiError, OSError, ValueError):
                     continue
@@ -22990,11 +23224,14 @@ class Bridge:
             questions = extract_bridge_questions(request["tool"], request["input"], acp_options=options)
             if questions:
                 request["questions"] = questions
+            choice = mapping.get("once")
+            if choice is None and self.bypass_enabled():
+                choice = mapping.get("always")
             if (not questions and
                     self.automation_allows(runtime.sid, "antigravity", request["tool"], request["input"]) and
-                    "once" in mapping):
+                    choice is not None):
                 self.record_automatic_permission(request)
-                return {"outcome": {"outcome": "selected", "optionId": mapping["once"]}}
+                return {"outcome": {"outcome": "selected", "optionId": choice}}
             if "once" not in mapping and not questions:
                 request["input"]["supportedReplies"] = list(mapping)
             self.explain_permission(request)
@@ -23174,6 +23411,11 @@ class Bridge:
             except (ApiError, OSError, ValueError):
                 pass
             mark("automation_ms")
+            try:
+                self.close_stale_runtimes()  # Turns that were running when the switch changed.
+            except (ApiError, OSError, ValueError):
+                pass
+            mark("bypass_ms")
             expired, idle_candidates = [], []
             with meter.hold():
                 for pending in list(self.pending.values()):
@@ -23356,6 +23598,10 @@ class ClaudeProcess:
                    "--resume" if resume else "--session-id", self.native_id]
         if model:
             command += ["--model", model]
+        self.bypass = bridge.bypass_enabled()
+        # AskUserQuestion still reaches the permission tool in this mode (2.1.357).
+        if self.bypass and not claude_bypass_refused(bridge.account_environment(account)):
+            command += ["--permission-mode", "bypassPermissions"]
         try:
             self.process = subprocess.Popen(command, cwd=session["directory"], stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -23730,7 +23976,8 @@ class AntigravityACPProcess(ClaudeProcess):
             prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
         if prior and not self.native:
             raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
-        self.client = AgyACP(bridge.agy, session["directory"], interactive=True,
+        self.bypass = bridge.bypass_enabled()
+        self.client = AgyACP(bridge.agy, session["directory"], interactive=True, bypass=self.bypass,
                              environment=tracking_environment(bridge.agy.env, "antigravity", self.sid, bridge.state))
         self.process, self.reader = self.client.process, self.client.reader
         try:
@@ -23931,7 +24178,10 @@ class AntigravityProcess(ClaudeProcess):
         self.command = [bridge.agy.binary, "--output-format", "stream-json" if self.reusable else "json"]
         if self.reusable:
             self.command += ["--input-format", "stream-json", "--disable-slash-commands"]
-        if bridge.agy.settings:
+        self.bypass = bridge.bypass_enabled()
+        if self.bypass and bridge.agy.skip_permissions:
+            self.command += [BYPASS_SKIP_FLAG]
+        elif bridge.agy.settings:
             # Keep the user's scoped allow/ask/deny rules; avoid agy's default auto mode.
             self.command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
         if conversation:
@@ -24182,7 +24432,7 @@ class Handler(BaseHTTPRequestHandler):
             parts = [unquote(part) for part in urlsplit(self.path).path.strip("/").split("/")]
         except (ValueError, AttributeError):
             return "/:id"
-        routes = ("/events", "/info", "/system/stats", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/commands", "/sessions",
+        routes = ("/events", "/info", "/system/stats", "/codex/recovery", "/upgrade/prepare", "/bypass-permissions", "/accounts", "/permissions", "/models", "/commands", "/sessions",
                   "/session-links", "/session-links/check", "/session-links/protect", "/session-links/tree", "/projects/resolve",
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
                   "/accounts/:id/usage", "/accounts/:id/restore", "/accounts/:id/logout",
@@ -24336,6 +24586,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(path) >= 2 and path[0] == "sessions" and not bridge.legacy_projects and re.fullmatch(
                     r"[0-9a-fA-F-]{36}", path[1]):
                 path[1] = bridge.default_account + ":" + path[1]
+            if self.command == "POST" and path == ["bypass-permissions"]:
+                self.respond(200, bridge.set_bypass_permissions(self.body()))
+                return
             if self.command == "POST" and path == ["automation", "evaluate"]:
                 self.respond(200, bridge.evaluate_automation(self.body()))
                 return
