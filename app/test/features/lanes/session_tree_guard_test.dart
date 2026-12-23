@@ -82,9 +82,12 @@ class BridgeWire extends RcBridgeClient {
   BridgeWire()
     : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: 'fixture');
   final edges = <Map<String, dynamic>>[];
+  final scopes = <String, Map<String, dynamic>>{};
+  final reads = <Map<String, String>>[];
   Map<String, dynamic>? checked;
   bool blocked = true;
   bool failed = false;
+  bool degraded = false;
   @override
   Future<Object?> request(
     String method,
@@ -94,7 +97,10 @@ class BridgeWire extends RcBridgeClient {
     void Function(HttpHeaders)? onResponse,
   }) async {
     if (failed) throw StateError('Offline bridge');
-    if (path == '/session-links') return {'edges': edges, 'degraded': false};
+    if (path == '/session-links') {
+      reads.add(query);
+      return {'edges': edges, ...?scopes[query['id']], 'degraded': degraded};
+    }
     checked = body;
     return {'blocked': blocked, 'readyAt': null};
   }
@@ -410,4 +416,205 @@ void main() {
       'claude:account:worker',
     );
   });
+
+  Map<String, dynamic> edge(String parent, String child) => {
+    'opener': relationRef(parent),
+    'opened': relationRef(child),
+  };
+
+  for (final scoped in [false, true]) {
+    test(
+      'archive sends the expected merged edges with scoped=$scoped',
+      () async {
+        const root = 'opencode:ses_root';
+        const nativeChild = 'opencode:ses_native';
+        const worker = 'claude:account:worker';
+        const newer = 'claude:account:newer';
+        final direct = edge(root, worker);
+        final unrelated = edge('claude:account:other', 'claude:account:child');
+        final downstream = edge(nativeChild, 'opencode:ses_downstream');
+        final bridge = BridgeWire()
+          ..edges.addAll([direct, unrelated, downstream]);
+        addTearDown(bridge.close);
+        if (scoped) {
+          bridge.scopes.addAll({
+            'ses_root': {
+              'scoped': true,
+              'nodes': [
+                for (final key in [root, worker, newer]) relationRef(key),
+              ],
+              'edges': [direct],
+            },
+            'ses_native': {
+              'scoped': true,
+              'nodes': [
+                relationRef(nativeChild),
+                relationRef('opencode:ses_downstream'),
+              ],
+              'edges': [downstream],
+            },
+          });
+        }
+        final native = Wire(OpencodeProtocol.v1)
+          ..add('ses_root')
+          ..add('ses_native', parent: 'ses_root')
+          ..add('ses_downstream')
+          ..add('ses_managed', metadata: {'rcParent': relationRef(root)});
+        final shared = MultiAgentClient(
+          opencode: native,
+          backends: {},
+          bridge: bridge,
+        );
+        String stored = jsonEncode({
+          'parents': {
+            'opencode:ses_managed': root,
+            'claude:account:child': 'claude:account:other',
+            'opencode:ses_other_child': 'opencode:ses_other',
+            'claude:account:lineage_child': newer,
+          },
+        });
+        final guard = SessionTreeGuard(
+          read: () async => stored,
+          write: (value) async {
+            stored = value;
+          },
+          now: () => at,
+          protections: () => [
+            {'session': relationRef(worker), 'pinned': true},
+          ],
+        );
+        if (scoped) {
+          bridge.scopes['ses_managed'] = {
+            'scoped': true,
+            'nodes': [relationRef('opencode:ses_managed')],
+            'edges': [],
+          };
+        }
+        expect(
+          await guard.allows(shared, lane('ses_root'), takeover: worker),
+          false,
+        );
+        expect(bridge.reads, [
+          {'backend': 'opencode', 'id': 'ses_root'},
+          if (scoped) ...[
+            {'backend': 'opencode', 'id': 'ses_managed'},
+            {'backend': 'opencode', 'id': 'ses_native'},
+          ],
+        ]);
+        final checked = bridge.checked!;
+        expect(
+          checked['edges'],
+          unorderedEquals([
+            direct,
+            edge(root, nativeChild),
+            downstream,
+            edge(root, 'opencode:ses_managed'),
+            edge(newer, 'claude:account:lineage_child'),
+            if (!scoped) ...[
+              unrelated,
+              edge('opencode:ses_other', 'opencode:ses_other_child'),
+            ],
+          ]),
+        );
+        expect(checked['takeover'], relationRef(worker));
+        expect(checked['protections'], [
+          {'session': relationRef(worker), 'pinned': true},
+        ]);
+        expect(
+          (checked['states'] as List).map((row) => row['session']['id']),
+          unorderedEquals([
+            'ses_root',
+            'ses_native',
+            'ses_managed',
+            'ses_downstream',
+          ]),
+        );
+        expect(
+          jsonDecode(stored)['parents']['claude:account:child'],
+          'claude:account:other',
+        );
+        bridge.blocked = false;
+        expect(
+          await guard.allows(shared, lane('ses_root'), takeover: worker),
+          true,
+        );
+        bridge.checked = null;
+        bridge.degraded = true;
+        expect(await guard.allows(shared, lane('ses_root')), false);
+        expect(bridge.checked, isNull);
+        bridge.degraded = false;
+        bridge.failed = true;
+        await expectLater(
+          guard.allows(shared, lane('ses_root')),
+          throwsStateError,
+        );
+        expect(bridge.checked, isNull);
+      },
+    );
+  }
+
+  test('scoped ancestors expose opener conflicts and cycles', () async {
+    const root = 'opencode:ses_root';
+    const opener = 'claude:account:opener';
+    final bridge = BridgeWire();
+    addTearDown(bridge.close);
+    final scope = bridge.scopes['ses_root'] = {
+      'scoped': true,
+      'nodes': [relationRef(root), relationRef(opener)],
+      'edges': [edge(opener, root)],
+    };
+    final native = Wire(OpencodeProtocol.v1)..add('ses_root');
+    final shared = MultiAgentClient(
+      opencode: native,
+      backends: {},
+      bridge: bridge,
+    );
+    String? stored = jsonEncode({
+      'parents': {root: 'claude:account:previous'},
+    });
+    final guard = SessionTreeGuard(
+      read: () async => stored,
+      write: (value) async {
+        stored = value;
+      },
+      now: () => at,
+    );
+    await expectLater(guard.allows(shared, lane('ses_root')), throwsStateError);
+    expect(bridge.checked, isNull);
+    stored = null;
+    scope['edges'] = [edge(opener, root), edge(root, opener)];
+    await expectLater(guard.allows(shared, lane('ses_root')), throwsStateError);
+    expect(bridge.checked, isNull);
+  });
+
+  test(
+    'direct child lookup scopes the opener and accepts legacy snapshots',
+    () async {
+      final bridge = BridgeWire();
+      addTearDown(bridge.close);
+      final opener = relationRef('claude:account:root');
+      final opened = relationRef('opencode:ses_child');
+      final direct = edge('claude:account:root', 'opencode:ses_child');
+      bridge.edges.add(direct);
+      expect(
+        await bridge.isDirectSessionChild(opener: opener, opened: opened),
+        true,
+      );
+      bridge.scopes['account:root'] = {
+        'scoped': true,
+        'nodes': [opener, opened],
+        'edges': [direct],
+      };
+      expect(
+        await bridge.isDirectSessionChild(opener: opener, opened: opened),
+        true,
+      );
+      expect(bridge.reads, [opener, opener]);
+      bridge.degraded = true;
+      await expectLater(
+        bridge.isDirectSessionChild(opener: opener, opened: opened),
+        throwsFormatException,
+      );
+    },
+  );
 }

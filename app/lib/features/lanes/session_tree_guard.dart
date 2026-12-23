@@ -47,10 +47,49 @@ final guardedSessionClientProvider =
       ),
     );
 
-final sessionTreeParentsProvider =
+final _observedSessionTreeParentsProvider =
     NotifierProvider.family<SessionTreeParents, Map<String, String>, String>(
       SessionTreeParents.new,
     );
+
+// Active-session counts also need openers whose children are off the current
+// page. Seed that UI from a full read per bridge connection, independently of
+// the branch reads used for archive checks.
+final _sessionTreeParentSnapshotProvider =
+    FutureProvider.family<Map<String, String>, String>((ref, serverId) async {
+      final bridge = ref.watch(
+        laneClientProvider(serverId).select(
+          (client) => client is MultiAgentClient
+              ? client.bridge
+              : client is BridgeSessionClient
+              ? client.bridge
+              : null,
+        ),
+      );
+      if (bridge == null) return const {};
+      final snapshot = await bridge.sessionLinks();
+      if (snapshot['degraded'] != false || snapshot['edges'] is! List) {
+        return const {};
+      }
+      return {
+        for (final value in snapshot['edges'] as List)
+          _relationKey(jsonObject(value)['opened']): _relationKey(
+            jsonObject(value)['opener'],
+          ),
+      };
+    }, retry: (count, error) => null);
+
+final sessionTreeParentsProvider = Provider.family<Map<String, String>, String>(
+  (ref, serverId) => Map.unmodifiable({
+    ...?ref.watch(_sessionTreeParentSnapshotProvider(serverId)).asData?.value,
+    ...ref.watch(_observedSessionTreeParentsProvider(serverId)),
+  }),
+);
+
+String _relationKey(Object? value) {
+  final reference = jsonObject(value);
+  return relationId(reference['backend'] as String, reference['id'] as String);
+}
 
 class SessionTreeParents extends Notifier<Map<String, String>> {
   SessionTreeParents(this.serverId);
@@ -74,7 +113,7 @@ final sessionTreeGuardProvider = Provider.family<SessionTreeGuard, String>((
     onParents: (parents) {
       if (ref.mounted) {
         ref
-            .read(sessionTreeParentsProvider(serverId).notifier)
+            .read(_observedSessionTreeParentsProvider(serverId).notifier)
             .publish(parents);
       }
     },
@@ -251,11 +290,12 @@ class SessionTreeGuard {
       jsonObject(cache['directories']),
     );
     final releases = Map<String, dynamic>.from(jsonObject(cache['releases']));
-    final edges = <Map<String, dynamic>>[];
     final states = <Map<String, dynamic>>[];
     final closed = <String, bool>{};
     final seen = <String>{};
     final verifiedParents = <String, String>{};
+    final branchNodes = {root};
+    var fullSnapshot = false;
 
     void edge(String parent, String child, {bool verified = true}) {
       if (parents[child] != null && parents[child] != parent) {
@@ -270,26 +310,30 @@ class SessionTreeGuard {
       if (ancestor == child) throw StateError('Quan hệ phiên có chu trình.');
       parents[child] = parent;
       if (verified) verifiedParents[child] = parent;
-      edges.add({'opener': relationRef(parent), 'opened': relationRef(child)});
     }
 
-    if (bridge != null) {
-      final snapshot = jsonObject(
-        await bridge.request('GET', '/session-links'),
-      );
+    Future<bool> loadBranch(String key) async {
+      final snapshot = await bridge!.sessionLinks(root: relationRef(key));
       if (snapshot['degraded'] != false || snapshot['edges'] is! List) {
         return false;
       }
+      if (snapshot.containsKey('scoped')) {
+        if (snapshot['scoped'] != true || snapshot['nodes'] is! List) {
+          return false;
+        }
+        branchNodes.addAll((snapshot['nodes'] as List).map(_relationKey));
+        branchNodes.add(key);
+      } else {
+        fullSnapshot = true;
+      }
       for (final value in snapshot['edges'] as List) {
         final row = jsonObject(value);
-        final parent = jsonObject(row['opener']);
-        final child = jsonObject(row['opened']);
-        edge(
-          relationId(parent['backend'] as String, parent['id'] as String),
-          relationId(child['backend'] as String, child['id'] as String),
-        );
+        edge(_relationKey(row['opener']), _relationKey(row['opened']));
       }
+      return true;
     }
+
+    if (bridge != null && !await loadBranch(root)) return false;
     for (final entry
         in local?.sessionParents.entries ??
             const <MapEntry<String, String>>[]) {
@@ -414,10 +458,20 @@ class SessionTreeGuard {
       }
     }
 
-    collect(root);
-    for (final child in descendants) {
-      await visit(child);
-    }
+    int parentCount;
+    do {
+      parentCount = parents.length;
+      descendants.clear();
+      collect(root);
+      for (final child in descendants) {
+        // A native-only edge can connect a session that already has its own
+        // ledger subtree. Read it before checking its descendants.
+        if (bridge != null && !fullSnapshot && !branchNodes.contains(child)) {
+          if (!await loadBranch(child)) return false;
+        }
+        await visit(child);
+      }
+    } while (bridge != null && !fullSnapshot && parents.length != parentCount);
     // A normal handoff successor is not a child in the ownership ledger. Only
     // fresh server/native relationship evidence may exempt a direct branch.
     final verifiedTakeover =
@@ -431,19 +485,41 @@ class SessionTreeGuard {
     );
     onParents?.call(parents);
     if (bridge != null) {
+      final edges = <Map<String, dynamic>>[];
+      if (fullSnapshot) {
+        // Legacy snapshots lack lineage membership for filtering cached edges.
+        for (final entry in parents.entries) {
+          edges.add({
+            'opener': relationRef(entry.value as String),
+            'opened': relationRef(entry.key),
+          });
+        }
+      } else {
+        final childrenByParent = <String, List<String>>{};
+        for (final entry in parents.entries) {
+          childrenByParent
+              .putIfAbsent(entry.value as String, () => [])
+              .add(entry.key);
+        }
+        final pending = branchNodes.toList();
+        while (pending.isNotEmpty) {
+          final parent = pending.removeLast();
+          for (final child in childrenByParent[parent] ?? const <String>[]) {
+            edges.add({
+              'opener': relationRef(parent),
+              'opened': relationRef(child),
+            });
+            if (branchNodes.add(child)) pending.add(child);
+          }
+        }
+      }
       final result = jsonObject(
         await bridge.request(
           'POST',
           '/session-links/check',
           body: {
             'session': relationRef(root),
-            'edges': [
-              for (final entry in parents.entries)
-                {
-                  'opener': relationRef(entry.value as String),
-                  'opened': relationRef(entry.key),
-                },
-            ],
+            'edges': edges,
             'states': states,
             'protections': protectionRows,
             if (verifiedTakeover != null)
