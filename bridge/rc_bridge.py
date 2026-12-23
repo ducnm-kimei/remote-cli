@@ -5031,7 +5031,10 @@ def codex_command_args(args):
 
 
 def process_identity(command):
-    """Project argv immediately to identifiers. Never retain prompt/other arguments."""
+    """Project argv immediately to identifiers. Never retain prompt/other arguments.
+
+    The only non-id value kept is an explicit `opencode run --title` (task 182).
+    """
     try:
         words = shlex.split(command)
     except ValueError:
@@ -5077,9 +5080,27 @@ def process_identity(command):
     valued = {"--model", "--input-format", "--output-format", "--permission-prompt-tool",
               "--mcp-config", "--settings", "--agent", "--permission-mode", "--max-turns",
               "--max-budget-usd", "--allowedTools", "--disallowedTools", "--append-system-prompt"}
+    if backend == "opencode":
+        # `opencode run` options that take a value; skipping them keeps the
+        # value from being mistaken for the positional prompt.
+        valued = valued | {"-m", "--format", "--port", "--hostname", "--attach", "--file", "-f",
+                           "--variant", "--log-level", "--dir", "--command", "--title"}
+    title, attached = None, False
     index = 1
     while index < len(words):
         word = words[index]
+        if backend == "opencode" and "=" in word and word.startswith("--"):
+            # `--flag=value` spelling: a single word, never a prompt.
+            name, value = word.split("=", 1)
+            if name in flags and re.fullmatch(pattern, value):
+                sid = value
+                found.add(sid)
+            elif name == "--title":
+                title = value
+            elif name == "--attach":
+                attached = True
+            index += 1
+            continue
         if word in flags:
             if index + 1 < len(words) and re.fullmatch(pattern, words[index + 1]):
                 sid = words[index + 1]
@@ -5093,12 +5114,23 @@ def process_identity(command):
         elif backend == "opencode" and word == "run":
             headless = True
         elif word in valued:
+            if backend == "opencode" and word == "--title" and index + 1 < len(words):
+                title = words[index + 1]
+            elif backend == "opencode" and word == "--attach":
+                attached = True
             index += 2
             continue
         elif not word.startswith("-") or word == "--":
             break
         index += 1
     result = {"backend": backend, "nativeId": sid, "headless": headless}
+    if backend == "opencode" and headless and not sid:
+        # Task 182: a standalone `opencode run` owns a private server, so its
+        # session is identified later by this explicit title (not the prompt).
+        if title and len(title) <= 512:
+            result["runTitle"] = title
+        if attached:
+            result["attached"] = True
     if len(found) > 1:
         # A process owning multiple sessions must never be stopped for one of them.
         result["shared"] = True
@@ -15101,6 +15133,90 @@ class Bridge:
             return False
         return False
 
+    OPENCODE_RUN_RETRY = 10.0
+    OPENCODE_RUN_DEADLINE = 0.25
+
+    def _opencode_run_session(self, pid, row):
+        """Task 182: match a live `opencode run --title X` to its one session_v2 row.
+
+        Evidence: same title, same directory as the process cwd, and written
+        after the process started. Several candidates are ambiguous and stay
+        unmatched (counted in the log); nothing is guessed. Results are
+        remembered per (pid, start) and the read never holds ``Bridge.lock``.
+        """
+        started = row.get("started")
+        title = row.get("runTitle")
+        if not title or started is None:
+            return None
+        key = (pid, started)
+        matches = self.__dict__.setdefault("opencode_run_matches", {})
+        if key in matches:
+            return matches[key]
+        misses = self.__dict__.setdefault("opencode_run_misses", {})
+        moment = time.monotonic()
+        if key in misses and moment - misses[key][0] < self.OPENCODE_RUN_RETRY:
+            return None
+        cwd = row.get("cwd") or process_cwd(pid, timeout=0.2)
+        outcome, candidates = "unmatched", ()
+        if cwd:
+            candidates = self._opencode_run_candidates(title, cwd, started)
+            outcome = ("matched" if candidates is not None and len(candidates) == 1 else
+                       "unreadable" if candidates is None else
+                       "ambiguous" if candidates else "unmatched")
+        else:
+            outcome = "no_cwd"
+        if outcome == "matched":
+            matches[key] = candidates[0]
+            misses.pop(key, None)
+            self.log.info("opencode.run_match matched pid=%s", pid)
+            return candidates[0]
+        previous = misses.get(key, (0, None))[1]
+        misses[key] = (moment, outcome)
+        if outcome != previous:
+            counts = self.__dict__.setdefault("opencode_run_counts", {})
+            counts[outcome] = counts.get(outcome, 0) + 1
+            if outcome != "unmatched":
+                self.log.info("opencode.run_match %s pid=%s candidates=%d total=%d", outcome, pid,
+                              len(candidates or ()), counts[outcome])
+        return None
+
+    def _opencode_run_candidates(self, title, cwd, started):
+        """Read-only, time-boxed lookup in OpenCode's session_v2 (never message/part)."""
+        path = Path(getattr(self, "data_home", self.home / ".local/share")) / "opencode" / "opencode.db"
+        if not path.is_file():
+            return None
+        try:
+            real = os.path.realpath(cwd)
+        except (OSError, ValueError):
+            return None
+        deadline = time.monotonic() + self.OPENCODE_RUN_DEADLINE
+        db = None
+        try:
+            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=self.OPENCODE_RUN_DEADLINE,
+                                 check_same_thread=False)
+            db.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 1000)
+            rows = db.execute("SELECT id,directory FROM session_v2 WHERE title=? AND time_updated>=?",
+                              (title, int((started - 1) * 1000))).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            return None
+        finally:
+            if db is not None:
+                db.close()
+        found = []
+        for sid, directory in rows:
+            if (isinstance(sid, str) and re.fullmatch(r"ses_[A-Za-z0-9]+", sid) and isinstance(directory, str)
+                    and os.path.realpath(directory) == real and sid not in found):
+                found.append(sid)
+        return found
+
+    def _prune_opencode_run_matches(self, processes):
+        for name in ("opencode_run_matches", "opencode_run_misses"):
+            cache = self.__dict__.get(name)
+            if cache:
+                for pid, started in list(cache):
+                    if processes.get(pid, {}).get("started") != started:
+                        cache.pop((pid, started), None)
+
     def _opencode_session_exists(self, sid):
         try:
             root = self._opencode_storage() / "session"
@@ -15597,6 +15713,10 @@ class Bridge:
                 owner = stored_keys[leased[pid]]
                 native = owner.get("nativeId") or self._key_session_id(leased[pid]).split(":")[-1]
             headless = bool(row.get("headless"))
+            if (not native and backend == "opencode" and headless and row.get("runTitle")
+                    and not row.get("attached") and not row.get("server")):
+                # Standalone runs never appear on the shared server (task 182).
+                native = self._opencode_run_session(pid, row)
             opened_native, ambiguous_files = None, False
             if not native and backend in ("codex", "antigravity") and not row.get("server") and _alive(pid):
                 # The child CLI writes exactly one rollout/conversation file while
@@ -15678,6 +15798,8 @@ class Bridge:
             if pid in excluded or not row.get("backend"):
                 continue
             records[pid] = resolve(pid, row)
+        if target is None and getattr(processes, "available", True):
+            self._prune_opencode_run_matches(processes)
 
         # A headless child with no readable session is background work of its
         # nearest readable ancestor session. It never becomes a list entry and

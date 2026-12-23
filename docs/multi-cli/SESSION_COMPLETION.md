@@ -243,6 +243,30 @@ HTTP/SSE native khi app kết nối, không cần workflow gọi archive.
 Bridge cũng báo khi process OpenCode đã thoát, để session headless không bị giữ
 ở trạng thái running của snapshot cũ. App vẫn đọc kết quả native trước archive.
 
+### `opencode run --standalone` (182, 2026-12-23)
+
+Phiên chạy bằng `opencode run` không `--attach` dùng server riêng (cổng ngẫu
+nhiên), nên server chung 4096 không có `busy/active` cho nó. Bridge khớp mỗi
+tiến trình `opencode run` còn sống với phiên theo thứ tự bằng chứng:
+
+1. `--session <id>` (hoặc `--session=<id>`) trong dòng lệnh.
+2. Nếu không có: hàng `session_v2` trong `opencode.db` (mở chỉ đọc, giới hạn
+   0,25 s, không giữ `Bridge.lock`, chỉ bảng `session_v2`, không đụng
+   `message`/`part`) có `title` = `--title`, `directory` trùng cwd của tiến
+   trình (so `realpath`) và `time_updated` sau giờ khởi động tiến trình.
+
+Phiên khớp vào `process_live` với `liveKind="headless"` như đường 056, nên app
+hiện "Đang chạy (workflow)" và `archive_protected`/`completion_protected`/im 5
+phút giữ phiên tới khi tiến trình thoát; sau đó quy tắc hoàn tất 069 áp dụng như
+cũ. Kết quả khớp được nhớ theo (pid, thời điểm khởi động); chưa khớp thì thử lại
+sau 10 s. Tiến trình `--attach` (server chung) giữ nguyên hành vi cũ.
+
+Không khớp được (không đoán, log `opencode.run_match <lý do>` kèm bộ đếm):
+`ambiguous` (nhiều phiên cùng title/thư mục sau giờ khởi động), `no_cwd` (không
+đọc được cwd), `unreadable` (không có/không mở được DB trong hạn), và
+`unmatched` (chưa có hàng phù hợp, chỉ đếm không log). Title có khoảng trắng bị
+`ps` làm mất ranh giới trích dẫn nên thường rơi vào `unmatched`.
+
 Tiến trình do bridge sở hữu được đóng sau kết quả cuối. Terminal bên ngoài vẫn
 do người dùng/CLI sở hữu; app có thể lưu trữ hội thoại đã hoàn tất trong lúc
 terminal tương tác idle mà không ép dừng terminal. Job headless phải hết hoạt
