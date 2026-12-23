@@ -13,7 +13,7 @@ mkdir -p "$rd"
 preflight_git_auth
 git -C "$ROOT" fetch -q origin main
 for dep in $(task_field "$spec" depends | tr -d '[]",'); do
-  [[ -n "$(git -C "$ROOT" log origin/main --oneline --extended-regexp --grep "task $dep:|Merge pull request .*[/]task/$dep[-[:space:]]")" ]] \
+  [[ -n "$(git -C "$ROOT" log origin/main --oneline --extended-regexp --grep "task ${dep}:|Merge pull request .*[/]task/${dep}[-[:space:]]")" ]] \
     || die "task $id phụ thuộc task $dep chưa merge vào main"
 done
 
