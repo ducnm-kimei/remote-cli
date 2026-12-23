@@ -553,6 +553,47 @@ void main() {
     );
   }
 
+  test(
+    'children recorded under an older leader generation belong to the newest',
+    () async {
+      const older = 'opencode:ses_old_leader';
+      const root = 'opencode:ses_new_leader';
+      const child = 'opencode:ses_lane';
+      final bridge = BridgeWire()
+        ..scopes['ses_new_leader'] = {
+          'scoped': true,
+          'nodes': [
+            for (final key in [root, older, child]) relationRef(key),
+          ],
+          'edges': [edge(older, child)],
+          'lineage': [
+            {'previous': relationRef(older), 'newer': relationRef(root)},
+          ],
+        };
+      addTearDown(bridge.close);
+      final native = Wire(OpencodeProtocol.v1)
+        ..add('ses_new_leader')
+        ..add('ses_lane', metadata: {'rcParent': relationRef(older)});
+      final shared = MultiAgentClient(
+        opencode: native,
+        backends: {},
+        bridge: bridge,
+      );
+      final guard = SessionTreeGuard(
+        read: () async => null,
+        write: (_) async {},
+        now: () => at,
+      );
+      expect(await guard.allows(shared, lane('ses_new_leader')), false);
+      final checked = bridge.checked!;
+      expect(
+        (checked['states'] as List).map((row) => row['session']['id']),
+        unorderedEquals(['ses_new_leader', 'ses_lane']),
+      );
+      expect(checked['edges'], [edge(older, child)]);
+    },
+  );
+
   test('scoped ancestors expose opener conflicts and cycles', () async {
     const root = 'opencode:ses_root';
     const opener = 'claude:account:opener';
