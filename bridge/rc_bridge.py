@@ -9021,6 +9021,34 @@ class CodexAdapter:
             raise ApiError(503, "interrupt_failed", "Chưa xác nhận được lượt Codex đã dừng.")
         return {"ok": True}
 
+    def steer(self, sid, pid, text, model=None):
+        """Add a message to the running turn (`turn/steer`); only for the exact turn in progress.
+
+        Raises ApiError when nothing was accepted, so the caller may interrupt and start a new turn.
+        """
+        with self.bridge.lock, self.checked():
+            value = self.session(sid, include_history=False)
+            self.require_write(value)
+            runtime = self.bridge.runtimes.get(sid)
+            if (not runtime or runtime.status != "busy" or runtime.stopping or runtime.compacting or
+                    not isinstance(runtime.turn_id, str) or not runtime.turn_id):
+                raise ApiError(409, "steer_unavailable", "Không có lượt Codex đang chạy để chèn tin vào.")
+            expected = runtime.turn_id
+            digest = hashlib.sha256(encode([text, model]).encode()).hexdigest()
+            if self.bridge.db.execute("SELECT 1 FROM prompts WHERE session=? AND id=?", (sid, pid)).fetchone():
+                raise ApiError(409, "id_conflict", "ID đã được dùng.")
+            result = self.call("turn/steer", {"threadId": value["nativeId"], "expectedTurnId": expected,
+                                              "input": [{"type": "text", "text": text, "text_elements": []}]})
+            if isinstance(result, dict) and result.get("turnId") not in (None, expected):
+                raise ApiError(409, "steer_unavailable", "Codex không nhận tin vào lượt hiện tại.")
+            self.bridge.db.execute("INSERT INTO prompts VALUES (?,?,?,?)", (sid, pid, digest, pid))
+            user = {"id": pid, "role": "user", "createdAt": now(),
+                    "parts": [{"id": pid + ":text", "type": "text", "text": text}]}
+            self.bridge.store_message(sid, user)
+            self.bridge.db.commit()
+        self.bridge.bus.emit("message.created", sid, user, "codex")
+        return {"id": pid, "accepted": True}
+
     def close(self):
         with self.setup_lock:
             if self.rpc:
@@ -9190,13 +9218,18 @@ class TerminalQueue:
 
     PROTOCOL = 1
     LIMIT = 20
+    # Errors of `Bridge.prompt` that only mean "not now": nothing was accepted, so wait.
+    WAIT_CODES = ("session_busy", "terminal_busy", "session_stopping", "session_active", "interrupt_failed")
     AUTO_USER_PREFIXES = (
         "<local-command-caveat>", "<command-name>", "<command-message>", "<command-args>",
         "<local-command-stdout>", "<local-command-stderr>", "<system-reminder>", "[Request interrupted")
 
-    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0, compact_confirm_seconds=60.0):
+    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0, compact_confirm_seconds=60.0,
+                 attach_seconds=30.0):
         self.bridge, self.directory = bridge, Path(directory)
         self.tick, self.confirm_seconds = tick, confirm_seconds
+        self.attach_seconds = attach_seconds
+        self.attaching = {}  # session id -> monotonic start of the one attach we asked for
         self.compact_confirm_seconds = compact_confirm_seconds
         self.wake = threading.Event()
         self.delivery = threading.Lock()
@@ -9212,6 +9245,10 @@ class TerminalQueue:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0")
             if "model" not in columns:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN model TEXT")
+            if "deliverer" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN deliverer TEXT")
+            if "attachments" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN attachments TEXT")
             bridge.db.execute("UPDATE terminal_queue SET state='unknown', error=CASE WHEN text='/compact'"
                               " THEN 'compact_unconfirmed' ELSE 'inject_not_delivered' END WHERE state='sending'")
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -9314,24 +9351,87 @@ class TerminalQueue:
 
     def rows(self, sid):
         return [{"id": row[0], "text": row[1], "state": row[2], "error": row[3], "createdAt": row[4],
-                 "mode": row[5]}
+                 "mode": row[5], "deliverer": row[6], "imageCount": self.image_count(row[7])}
                 for row in self.bridge.db.execute(
-                    "SELECT id,text,state,error,created,mode FROM terminal_queue WHERE session=? ORDER BY seq",
-                    (sid,))]
+                    "SELECT id,text,state,error,created,mode,deliverer,attachments FROM terminal_queue"
+                    " WHERE session=? ORDER BY seq", (sid,))]
+
+    @staticmethod
+    def image_count(raw):
+        try:
+            value = json.loads(raw) if raw else []
+        except ValueError:
+            return 0
+        return len(value) if isinstance(value, list) else 0
+
+    def background(self, session):
+        """Whether this Claude session is a background agent the bridge may attach."""
+        if session.get("backend") != "claude":
+            return False
+        try:
+            aid = self.bridge.account_for(session)
+            native = session.get("nativeId") or session["id"].split(":")[-1]
+            return bool(self.bridge.bg_attachments.is_background(aid, native, session))
+        except (KeyError, OSError, ValueError, AttributeError, ApiError):
+            return False
+
+    def resolve(self, session):
+        """(deliverer, terminal) for one session.
+
+        terminal: typed into an rcc pty; bg-attach: a background Claude that the
+        bridge attaches first, then types; runtime: the bridge's own runtime (or
+        Codex app-server) takes the prompt when idle; none: cannot be delivered.
+        A Claude terminal without rcc has no deliverer at all (None).
+        """
+        backend = session.get("backend")
+        if backend == "codex":
+            return "runtime", None
+        terminal = self.find(session)
+        if backend == "antigravity":
+            if terminal:
+                # agy terminals only count when rcc really sees idle/busy; otherwise
+                # there is no safe moment to type.
+                if terminal[1].get("state") in ("idle", "busy", "waiting"):
+                    return "terminal", terminal
+                return "none", terminal
+            if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+                return "none", None
+            return "runtime", None
+        if terminal:
+            return "terminal", terminal
+        if self.background(session):
+            return "bg-attach", None
+        if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+            return None, None
+        return "runtime", None
 
     def list(self, sid):
         session = self.bridge.session(sid, check_recovery=False)
-        terminal = self.find(session)
-        status = terminal[1] if terminal else None
+        deliverer, terminal = self.resolve(session)
+        status = terminal[1] if terminal and deliverer == "terminal" else None
         with self.bridge.lock:
             items = self.rows(session["id"])
+        runtime = self.bridge.runtimes.get(session["id"])
         for item in items:
-            item["reason"] = self.waiting_reason(session, item, status)
-        return {"injectable": True if terminal else None, "items": items}
+            item["reason"] = self.waiting_reason(session, item, status, deliverer, runtime)
+            if item["state"] == "queued" and deliverer:
+                item["deliverer"] = deliverer
+        return {"injectable": True if terminal and deliverer == "terminal" else None,
+                "deliverer": deliverer, "messageQueue": True, "items": items}
 
-    def waiting_reason(self, session, item, status):
+    def waiting_reason(self, session, item, status, deliverer="terminal", runtime=None):
         """Why a queued message cannot be typed/interrupted yet, or None."""
-        if item.get("state") != "queued" or not status:
+        if item.get("state") != "queued":
+            return None
+        if deliverer == "runtime":
+            if runtime is not None and (runtime.status == "busy" or runtime.stopping):
+                return "runtime_busy"
+            if session.get("backend") == "claude" and session.get("liveKind") == "headless" and runtime is None:
+                return "workflow_active"
+            return None
+        if deliverer == "bg-attach":
+            return "attaching"
+        if not status:
             return None
         if status.get("draft") is True:
             return "terminal_draft"
@@ -9348,32 +9448,48 @@ class TerminalQueue:
         model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
         if model is not None and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", model):
             raise ApiError(400, "invalid_request", "Model trong hàng đợi không hợp lệ.")
+        attachments = body.get("attachments", [])
+        if (not isinstance(attachments, list) or len(attachments) > MAX_IMAGE_COUNT or
+                not all(isinstance(value, dict) for value in attachments)):
+            raise invalid_attachment("Mỗi tin nhắn chỉ được đính kèm tối đa 5 ảnh.")
         if (not isinstance(pid, str) or not re.fullmatch(r"[\w-]{1,80}", pid) or mode not in ("idle", "now") or
-                not isinstance(text, str) or not text.strip() or len(text.encode("utf-8", "replace")) > 32768):
+                not isinstance(text, str) or not (text.strip() or attachments) or
+                len(text.encode("utf-8", "replace")) > 32768):
             raise ApiError(400, "invalid_request", "Tin nhắn trong hàng đợi không hợp lệ.")
         session = self.bridge.session(sid, check_recovery=False)
         sid = session["id"]
-        terminal = self.find(session)
+        deliverer, terminal = self.resolve(session)
+        encoded_attachments = encode(attachments) if attachments else None
         with self.bridge.lock:
             self.bridge.check_open()
             existing = [row for row in self.rows(sid) if row["id"] == pid]
             if existing:
                 return existing[0]
-            if not terminal:
+            if deliverer is None:
                 raise ApiError(409, "terminal_unavailable", "Phiên này không chạy qua rcc nên app không gõ vào được.")
+            if attachments and deliverer != "runtime" and deliverer != "none":
+                raise ApiError(400, "image_input_unsupported",
+                               "Tin gõ vào terminal chưa gửi được ảnh. Hãy gửi ảnh khi phiên do bridge điều khiển.")
+            if attachments and deliverer == "runtime":
+                if session.get("backend") == "claude" and not CLAUDE_IMAGE_INPUT:
+                    raise ApiError(400, "image_input_unsupported", "Claude Code chưa được xác nhận đọc ảnh trên server này.")
+                if session.get("backend") == "antigravity" and not self.bridge.agy.capabilities.get("imageInput"):
+                    raise ApiError(400, "image_input_unsupported", "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
             with self.bridge.db:
                 # Finished rows are history for the app; keep only the newest few.
                 self.bridge.db.execute(
-                    "DELETE FROM terminal_queue WHERE session=? AND state='delivered' AND seq NOT IN "
+                    "DELETE FROM terminal_queue WHERE session=? AND state IN ('delivered','failed') AND seq NOT IN "
                     "(SELECT seq FROM terminal_queue WHERE session=? ORDER BY seq DESC LIMIT ?)",
                     (sid, sid, self.LIMIT))
                 if self.bridge.db.execute("SELECT count(*) FROM terminal_queue WHERE session=? AND state='queued'",
                                           (sid,)).fetchone()[0] >= self.LIMIT:
                     raise ApiError(409, "queue_full", "Hàng đợi đã đầy; hãy huỷ bớt tin.")
+                state, error = ("failed", "agy_terminal_unsupported") if deliverer == "none" else ("queued", None)
                 self.bridge.db.execute(
-                    "INSERT INTO terminal_queue (id,session,text,state,created,mode,model)"
-                    " VALUES (?,?,?,'queued',?,?,?)", (pid, sid, text, now(), mode, model))
-        if mode == "now":
+                    "INSERT INTO terminal_queue (id,session,text,state,error,created,mode,model,deliverer,attachments)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (pid, sid, text, state, error, now(), mode, model, deliverer, encoded_attachments))
+        if deliverer == "terminal" and mode == "now":
             self.interrupt_queued(session, terminal)
         self.wake.set()
         with self.bridge.lock:
@@ -9587,6 +9703,19 @@ class TerminalQueue:
             text = ""
         return text.lstrip().startswith(cls.AUTO_USER_PREFIXES)
 
+    def fail_session(self, sid, reason):
+        """Waiting messages of a session that can no longer take them become failed."""
+        self.attaching.pop(sid, None)
+        with self.bridge.lock, self.bridge.db:
+            return self.bridge.db.execute(
+                "UPDATE terminal_queue SET state='failed', error=? WHERE session=? AND state='queued'",
+                (reason[:40], sid)).rowcount
+
+    def set_deliverer(self, seq, deliverer):
+        with self.bridge.lock, self.bridge.db:
+            self.bridge.db.execute("UPDATE terminal_queue SET deliverer=? WHERE seq=? AND state='queued'",
+                                   (deliverer, seq))
+
     def deliver(self):
         """Try the oldest waiting message of each session once."""
         with self.delivery:
@@ -9594,69 +9723,188 @@ class TerminalQueue:
                 if self.bridge.closed.is_set():
                     return
                 waiting = {}
-                for seq, sid, text, mode, model in self.bridge.db.execute(
-                        "SELECT seq,session,text,mode,model FROM terminal_queue WHERE state='queued' ORDER BY seq"):
+                for seq, sid, text, mode, model, attachments in self.bridge.db.execute(
+                        "SELECT seq,session,text,mode,model,attachments FROM terminal_queue"
+                        " WHERE state='queued' ORDER BY seq"):
                     current = waiting.get(sid)
                     if current is None or (mode == "now" and current[2] != "now"):
-                        waiting[sid] = (seq, text, mode, model)
-            for sid, (seq, text, _mode, model) in waiting.items():
+                        waiting[sid] = (seq, text, mode, model, attachments)
+            for sid, row in waiting.items():
                 try:
                     session = self.bridge.session(sid, check_recovery=False)
-                    terminal = self.find(session)
-                    if not terminal:
-                        continue
-                    did_interrupt = bool(self.interrupt_queued(session, terminal))
-                    if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
-                        if _mode == "now" and did_interrupt:
-                            for _ in range(6):
-                                self.bridge.closed.wait(0.25)
-                                terminal = self.find(session)
-                                if not terminal or (terminal[1].get("state") == "idle" and terminal[1].get("draft") is False):
-                                    break
-                            if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
-                                continue
-                        else:
-                            continue
-                    path = self.transcript(session)
-                    if path is None:
-                        continue
-                    offset = path.stat().st_size
+                except ApiError as error:
+                    if error.code == "session_not_found":
+                        self.fail_session(sid, "session_closed")
+                    continue
+                except (OSError, KeyError):
+                    continue
+                if session.get("archived"):
+                    self.fail_session(sid, "session_archived")
+                    continue
+                try:
+                    self.deliver_one(session, sid, *row)
                 except (ApiError, OSError, KeyError):
                     continue
-                if not self.mark(seq, "sending", expected="queued"):
-                    continue  # Cancelled meanwhile.
-                try:
-                    if session.get("backend") == "antigravity" and isinstance(model, str) and model:
-                        native = self.bridge.agy.conversation(sid)
-                        current_model = (self.bridge.agy.last_transcript_model(native) if native else None) or session.get("model")
-                        if current_model != model:
-                            self.call(terminal[0], op="send", text="/model " + model)
-                            self.bridge.closed.wait(0.4)
-                    reply = self.call(terminal[0], op="send", text=text)
-                except (OSError, ValueError):
-                    self.mark(seq, "unknown", "inject_not_delivered")
-                    continue
-                if reply.get("ok"):
-                    if self.delivered(path, offset, text, compact=text == "/compact"):
-                        self.mark(seq, "delivered")
-                        self.bridge.bus.emit(
-                            "message.refresh",
-                            sid,
-                            {"source": "terminal_queue"},
-                            session.get("backend", "claude"),
-                        )
-                    elif text == "/compact":
-                        # The command was typed exactly once. A slow native
-                        # compaction is unknown, not a delivery failure.
-                        self.mark(seq, "unknown", "compact_unconfirmed")
-                    else:
-                        self.mark(seq, "unknown", "inject_not_delivered")
-                elif reply.get("typed") is False and reply.get("error") in ("terminal_busy", "terminal_draft"):
-                    self.mark(seq, "queued")  # Nothing was typed, so it is safe to wait.
+
+    def deliver_one(self, session, sid, seq, text, mode, model, attachments):
+        deliverer, terminal = self.resolve(session)
+        if deliverer == "bg-attach":
+            terminal = self.attach_background(session)
+            if terminal is None:
+                self.set_deliverer(seq, "bg-attach")
+                return
+            deliverer = "terminal"
+        else:
+            self.attaching.pop(sid, None)
+        if deliverer is None:
+            self.fail_session(sid, "terminal_unavailable")
+        elif deliverer == "none":
+            self.fail_session(sid, "agy_terminal_unsupported")
+        elif deliverer == "runtime":
+            self.set_deliverer(seq, "runtime")
+            self.deliver_runtime(session, sid, seq, text, mode, model, attachments)
+        else:
+            self.set_deliverer(seq, "terminal")
+            self.deliver_terminal(session, sid, seq, text, mode, model, terminal, attachments)
+
+    def attach_background(self, session):
+        """The terminal of a background Claude, attaching it once; None while waiting or failed."""
+        sid = session["id"]
+        started = self.attaching.get(sid)
+        if started is None:
+            try:
+                self.bridge.bg_attachments.attach(session)
+            except ApiError as error:
+                self.fail_session(sid, error.code if error.code.startswith("attach") else "attach_" + error.code)
+                return None
+            self.attaching[sid] = time.monotonic()
+            started = self.attaching[sid]
+        terminal = self.find(session)
+        if terminal:
+            self.attaching.pop(sid, None)
+            return terminal
+        if time.monotonic() - started > self.attach_seconds:
+            # One attach per message window: stop what we started so nothing lingers.
+            try:
+                self.bridge.bg_attachments.detach(session)
+            except (ApiError, OSError):
+                pass
+            self.fail_session(sid, "attach_timeout")
+        return None
+
+    def deliver_runtime(self, session, sid, seq, text, mode, model, attachments):
+        """Wait for the runtime to be idle, then hand the message to the bridge prompt path."""
+        backend = session.get("backend")
+        runtime = self.bridge.runtimes.get(sid)
+        busy = runtime is not None and (runtime.status == "busy" or runtime.stopping)
+        if backend == "claude" and session.get("liveKind") == "headless" and runtime is None:
+            return  # A workflow owns it; typing over its transcript could lose messages.
+        if busy and mode != "now":
+            return
+        if not self.mark(seq, "sending", expected="queued"):
+            return  # Cancelled meanwhile.
+        images = json.loads(attachments) if attachments else []
+        body = {"id": self.item_id(seq), "text": text}
+        if model:
+            body["model"] = model
+        if images:
+            body["attachments"] = images
+        if session.get("liveKind") != "headless":
+            body["confirmActive"] = True
+        try:
+            if busy:
+                # `now`: Codex takes steer without stopping the turn; the rest stop first.
+                if backend == "codex" and not images and self.steer_codex(sid, body["id"], text, model):
+                    self.mark(seq, "delivered")
+                    self.bridge.bus.emit("message.refresh", sid, {"source": "message_queue"}, backend)
+                    return
+                self.bridge.interrupt(sid)
+            self.bridge.prompt(sid, body)
+        except ApiError as error:
+            if error.code in self.WAIT_CODES:
+                self.mark(seq, "queued")  # Nothing was accepted; wait for the next turn gap.
+            else:
+                self.mark(seq, "failed", error.code[:40])
+            return
+        except Exception as error:  # Unknown outcome: never send it again.
+            self.bridge.log.info("message.queue_error type=%s", type(error).__name__)
+            self.mark(seq, "unknown", "inject_not_delivered")
+            return
+        self.mark(seq, "delivered")
+        self.bridge.bus.emit("message.refresh", sid, {"source": "message_queue"}, backend)
+        self.bridge.log.info("message.queue attempt session=%s", sid.split(":")[-1][:8])
+
+    def item_id(self, seq):
+        with self.bridge.lock:
+            return self.bridge.db.execute("SELECT id FROM terminal_queue WHERE seq=?", (seq,)).fetchone()[0]
+
+    def steer_codex(self, sid, pid, text, model):
+        try:
+            self.bridge.codex.steer(sid, pid, text, model)
+            return True
+        except ApiError:
+            return False  # Not accepted, so the interrupt + start path may take over.
+
+    def deliver_terminal(self, session, sid, seq, text, _mode, model, terminal, attachments=None):
+        if attachments:
+            self.mark_queued_failed(seq, "image_input_unsupported")
+            return
+        try:
+            did_interrupt = bool(self.interrupt_queued(session, terminal))
+            if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                if _mode == "now" and did_interrupt:
+                    for _ in range(6):
+                        self.bridge.closed.wait(0.25)
+                        terminal = self.find(session)
+                        if not terminal or (terminal[1].get("state") == "idle" and terminal[1].get("draft") is False):
+                            break
+                    if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                        return
                 else:
-                    # The text may be sitting in the input box: never type it again.
-                    self.mark(seq, "failed", str(reply.get("error") or "inject_not_delivered")[:40])
-                self.bridge.log.info("terminal.queue attempt session=%s", sid.split(":")[-1][:8])
+                    return
+            path = self.transcript(session)
+            if path is None:
+                return
+            offset = path.stat().st_size
+        except (ApiError, OSError, KeyError):
+            return
+        if not self.mark(seq, "sending", expected="queued"):
+            return  # Cancelled meanwhile.
+        try:
+            if session.get("backend") == "antigravity" and isinstance(model, str) and model:
+                native = self.bridge.agy.conversation(sid)
+                current_model = (self.bridge.agy.last_transcript_model(native) if native else None) or session.get("model")
+                if current_model != model:
+                    self.call(terminal[0], op="send", text="/model " + model)
+                    self.bridge.closed.wait(0.4)
+            reply = self.call(terminal[0], op="send", text=text)
+        except (OSError, ValueError):
+            self.mark(seq, "unknown", "inject_not_delivered")
+            return
+        if reply.get("ok"):
+            if self.delivered(path, offset, text, compact=text == "/compact"):
+                self.mark(seq, "delivered")
+                self.bridge.bus.emit(
+                    "message.refresh",
+                    sid,
+                    {"source": "terminal_queue"},
+                    session.get("backend", "claude"),
+                )
+            elif text == "/compact":
+                # The command was typed exactly once. A slow native
+                # compaction is unknown, not a delivery failure.
+                self.mark(seq, "unknown", "compact_unconfirmed")
+            else:
+                self.mark(seq, "unknown", "inject_not_delivered")
+        elif reply.get("typed") is False and reply.get("error") in ("terminal_busy", "terminal_draft"):
+            self.mark(seq, "queued")  # Nothing was typed, so it is safe to wait.
+        else:
+            # The text may be sitting in the input box: never type it again.
+            self.mark(seq, "failed", str(reply.get("error") or "inject_not_delivered")[:40])
+        self.bridge.log.info("terminal.queue attempt session=%s", sid.split(":")[-1][:8])
+
+    def mark_queued_failed(self, seq, reason):
+        self.mark(seq, "failed", reason, expected="queued")
 
     def run(self):
         while not self.bridge.closed.is_set():
@@ -16992,6 +17240,10 @@ class Bridge:
                     (not codex_row.get("capabilities", {}).get("prompt") and
                      self.codex_probes.pending(check_auth, self.codex_binary))))
             backend["capabilities"]["diskCleanup"] = True
+            for item in result["backends"]:
+                caps = item.setdefault("capabilities", {})
+                if item.get("id") in ("claude", "codex", "antigravity") and caps.get("prompt"):
+                    caps["messageQueue"] = True
             if not check_auth:
                 # SSH login flows perform their own background check. Health
                 # must not depend on a cold auth probe taking twenty seconds.
