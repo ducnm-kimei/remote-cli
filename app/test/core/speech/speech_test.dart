@@ -103,6 +103,27 @@ void main() {
       expect(res.cursorOffset, 16);
     });
 
+    test('separates dictated words from the surrounding text', () {
+      final res = insertTextAtCursor(
+        originalText: 'Xin chàobạn',
+        selectionStart: 8,
+        selectionEnd: 8,
+        insertion: 'tất cả',
+      );
+      expect(res.text, 'Xin chào tất cả bạn');
+      expect(res.cursorOffset, 16);
+    });
+
+    test('adds no space before punctuation or after a line break', () {
+      final res = insertTextAtCursor(
+        originalText: 'Dòng một\n.',
+        selectionStart: 9,
+        selectionEnd: 9,
+        insertion: 'hai',
+      );
+      expect(res.text, 'Dòng một\nhai.');
+    });
+
     test('appends at end when selection is invalid (-1)', () {
       final res = insertTextAtCursor(
         originalText: 'Hello ',

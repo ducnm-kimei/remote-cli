@@ -1978,6 +1978,7 @@ class LanesController extends Notifier<LaneState> {
       questions: questions,
       previous: ref.mounted ? state : LaneState(),
       activityAt: activityAt,
+      now: ref.read(staleLaneClockProvider)(),
     );
     snapshot = snapshot.copyWith(
       displayParents: displayParents,

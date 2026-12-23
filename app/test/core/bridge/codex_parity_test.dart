@@ -14,7 +14,6 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
-import 'package:remote_cli/features/chat/chat_controls.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/request_cards.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
@@ -586,25 +585,38 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      ChatComposerButton button() => tester.widget<ChatComposerButton>(
-        find.byKey(const ValueKey('chat-attach-image')),
-      );
-      expect(button().onPressed, isNotNull);
+      final option = find.byKey(const ValueKey('chat-attach-image'));
+      final reason = find.text('Model Codex đã chọn không hỗ trợ nhận ảnh.');
+      Future<void> openMenu() async {
+        await tester.tap(find.byTooltip('Thêm nội dung'));
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> closeMenu() async {
+        await tester.tap(find.text('Huỷ'));
+        await tester.pumpAndSettle();
+      }
+
+      await openMenu();
+      expect(option, findsOneWidget);
+      expect(reason, findsNothing);
+      await closeMenu();
       final options = await client.chatOptions(directory: '/fixture');
       await container
           .read(chatControllerProvider(_key).notifier)
           .selectModel(options.models.last);
       await tester.pumpAndSettle();
-      expect(button().onPressed, isNull);
-      expect(
-        find.byTooltip('Model Codex đã chọn không hỗ trợ nhận ảnh.'),
-        findsOneWidget,
-      );
+      await openMenu();
+      expect(option, findsNothing);
+      expect(reason, findsOneWidget);
+      await closeMenu();
       await container
           .read(chatControllerProvider(_key).notifier)
           .selectModel(options.models.first);
       await tester.pumpAndSettle();
-      expect(button().onPressed, isNotNull);
+      await openMenu();
+      expect(option, findsOneWidget);
+      await closeMenu();
       await tester.pumpWidget(const SizedBox());
     },
   );
