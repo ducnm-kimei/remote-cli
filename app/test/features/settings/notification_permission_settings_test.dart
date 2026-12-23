@@ -37,6 +37,7 @@ void main() {
       store.values['settings.v1'] = saved.encode();
       await pumpTestApp(tester, container, location: '/settings');
       await tester.ensureVisible(enable);
+      await tester.pumpAndSettle();
       expect(find.text('Chưa được cấp quyền'), findsOneWidget);
       expect(find.text('Bật thông báo'), findsOneWidget);
       expect(gateway.permissionRequests, 0);
@@ -66,6 +67,7 @@ void main() {
       gateway.permissionState = NotificationPermissionState.denied;
       await pumpTestApp(tester, container, location: '/settings');
       await tester.ensureVisible(enable);
+      await tester.pumpAndSettle();
       expect(find.text('Mở Cài đặt thông báo'), findsOneWidget);
       await tester.tap(enable);
       await tester.pumpAndSettle();
@@ -90,6 +92,7 @@ void main() {
       gateway.onRequest = () async => throw StateError('Request failed');
       await pumpTestApp(tester, container, location: '/settings');
       await tester.ensureVisible(enable);
+      await tester.pumpAndSettle();
       await tester.tap(enable);
       await tester.pumpAndSettle();
       expect(
@@ -103,6 +106,7 @@ void main() {
       expect(find.text('Không đọc được quyền thông báo'), findsOneWidget);
       gateway.onRequest = null;
       await tester.ensureVisible(retry);
+      await tester.pumpAndSettle();
       await tester.tap(retry);
       await tester.pumpAndSettle();
       await tester.tap(enable);
@@ -119,6 +123,7 @@ void main() {
       gateway.onRequest = () => answer.future;
       await pumpTestApp(tester, container, location: '/settings');
       await tester.ensureVisible(enable);
+      await tester.pumpAndSettle();
       await tester.tap(enable);
       await tester.pump();
       await tester.tap(enable);

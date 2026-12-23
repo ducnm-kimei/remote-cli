@@ -29,13 +29,7 @@ void main() {
       ],
     );
     addTearDown(container.dispose);
-    // Wide enough that the test font does not overflow other settings rows.
-    await pumpTestApp(
-      tester,
-      container,
-      location: '/settings',
-      size: const Size(600, 1000),
-    );
+    await pumpTestApp(tester, container, location: '/settings');
     await tester.scrollUntilVisible(
       toggle,
       200,

@@ -233,8 +233,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       GroupedRow(
         key: ValueKey(key),
         title: Text(title),
-        trailing: Text(
+        detail: Text(
           value,
+          textAlign: TextAlign.end,
           style: TextStyle(
             fontSize: 17,
             color: IosColors.resolve(IosColors.secondaryLabel, context),
