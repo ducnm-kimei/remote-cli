@@ -505,7 +505,7 @@ void main() {
           sessionState: AgentSessionState.waiting,
           local: true,
         ),
-        'Đang chờ bạn phê duyệt quyền.',
+        'Agent đang chờ bạn phản hồi.',
       );
       expect(
         terminalQueueReason(
