@@ -2033,6 +2033,7 @@ class SessionLinks:
                 CREATE TABLE IF NOT EXISTS native_children(id TEXT PRIMARY KEY, path TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS lineage(id TEXT PRIMARY KEY, previous TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS lineage_previous ON lineage(previous);
+                CREATE TABLE IF NOT EXISTS inferred(id TEXT PRIMARY KEY, kind TEXT NOT NULL);
             """)
         os.chmod(self.database, 0o600)
 
@@ -2068,24 +2069,51 @@ class SessionLinks:
                 cache[key] = row[0] if row else None
             return cache[key]
 
-        for opener, opened, pid, started in edges:
+        for item in edges:
+            opener, opened, pid, started = item[:4]
+            kind = item[4] if len(item) > 4 else None
             if self._newest_in(db, opener) == self._newest_in(db, opened):
                 raise ValueError("A continuation node cannot open itself")
+            marked = db.execute("SELECT kind FROM inferred WHERE id=?", (opened,)).fetchone()
+            if marked and kind is None:
+                # 183: real evidence always wins over an inferred (sprint) edge:
+                # confirm it when it agrees, replace it when it differs.
+                if parent_of(opened) not in (None, opener):
+                    db.execute("DELETE FROM edges WHERE opened=?", (opened,))
+                    cache[opened] = None
+                db.execute("DELETE FROM inferred WHERE id=?", (opened,))
             prior = self.validate_edge(opener, opened, parent_of)
             if not prior:
                 db.execute("INSERT INTO edges VALUES (?,?)", (opened, opener))
                 db.execute("INSERT OR REPLACE INTO releases VALUES (?,NULL)", (opener,))
                 cache[opened] = opener
+                if kind is not None:
+                    db.execute("INSERT OR REPLACE INTO inferred VALUES (?,?)", (opened, kind))
             for key in (opener, opened):
                 db.execute("INSERT OR IGNORE INTO nodes(id) VALUES (?)", (key,))
             if type(pid) is int and pid > 0 and isinstance(started, (float, int)) and not isinstance(started, bool):
                 db.execute("INSERT OR REPLACE INTO leases VALUES (?,?,?)", (opened, pid, started))
 
-    def add(self, opener, opened, pid=None, started=None):
+    def add(self, opener, opened, pid=None, started=None, inferred=None):
+        """Record an opener; ``inferred`` (e.g. "sprint") marks a derived edge
+        that any later real edge of the same child replaces (183)."""
         opener, opened = session_ref(opener), session_ref(opened)
         with self.lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._write_edges(db, [(opener, opened, pid, started)])
+            self._write_edges(db, [(opener, opened, pid, started, inferred)])
+
+    def inferred_kinds(self, keys=None):
+        """opened -> inference source for derived edges (all, or the given keys)."""
+        with self.lock, self.connect() as db:
+            if keys is None:
+                return dict(db.execute("SELECT id,kind FROM inferred"))
+            keys = list(dict.fromkeys(session_ref(key) for key in keys))
+            result = {}
+            for offset in range(0, len(keys), 800):
+                batch = keys[offset:offset + 800]
+                result.update(db.execute("SELECT id,kind FROM inferred WHERE id IN (" +
+                                         ",".join("?" for _ in batch) + ")", batch))
+            return result
 
     def add_many(self, edges):
         """One write transaction for every edge in an app check request."""
@@ -2116,6 +2144,10 @@ class SessionLinks:
                                     ",".join("?" for _ in batch) + ")", batch))
             paths.update(db.execute("SELECT id,path FROM native_children WHERE id IN (" +
                                     ",".join("?" for _ in batch) + ")", batch))
+            # 183: an inferred edge never blocks real native evidence.
+            for (key,) in db.execute("SELECT id FROM inferred WHERE id IN (" +
+                                     ",".join("?" for _ in batch) + ")", batch):
+                edges[key] = None
 
         def parent_of(key):
             if key not in edges:
@@ -2148,7 +2180,8 @@ class SessionLinks:
             # Serialize with hook/wrapper processes only when a write follows.
             db.execute("BEGIN IMMEDIATE")
             added, changed, rejected = self._plan_native(db, relations)
-            db.executemany("INSERT INTO edges VALUES (?,?)", added)
+            db.executemany("INSERT OR REPLACE INTO edges VALUES (?,?)", added)
+            db.executemany("DELETE FROM inferred WHERE id=?", ((opened,) for opened, _ in added))
             db.executemany("INSERT OR REPLACE INTO releases VALUES (?,NULL)",
                            ((key,) for key in {parent for _, parent in added}))
             db.executemany("INSERT OR IGNORE INTO nodes(id) VALUES (?)",
@@ -14134,6 +14167,7 @@ class Bridge:
             self.session_links.add_many(edges)
             self.session_links.protect_many(protections)
             self.session_links.observe_many(states)
+            self._link_sprint_lanes_of(key)
             if key.startswith("claude:"):
                 self.discover_session_children(key.split(":", 1)[1])
             return self.session_links.check(key, lambda child, seen: supplied.get(child)
@@ -14173,10 +14207,11 @@ class Bridge:
         if ((self.background_work.get(session["id"]) or {}).get("count") or
                 self._active_sprint_descendant(session)):
             return {"blocked": True, "readyAt": None, "hasChildren": True, "reason": "child_running"}
+        key = self.relation_key(session["backend"], session["id"])
+        self._link_sprint_lanes_of(key, session.get("directory"))
         if session["backend"] == "claude":
             self.discover_session_children(session["id"])
-        return self.session_links.check(self.relation_key(session["backend"], session["id"]),
-                                        self.relation_closed, except_opened)
+        return self.session_links.check(key, self.relation_closed, except_opened)
 
     @relation_metadata_only
     def relation_hold_detail(self, session):
@@ -14204,7 +14239,10 @@ class Bridge:
                 db.execute("BEGIN")
                 nodes, edges = self.session_links.branch_in(db, key)
                 result.update(nodes=[ref_json(node) for node in nodes], scoped=True)
-            result["edges"] = [{"opener": ref_json(parent), "opened": ref_json(child)}
+            edges = list(edges)
+            inferred = dict(db.execute("SELECT id,kind FROM inferred"))
+            result["edges"] = [dict({"opener": ref_json(parent), "opened": ref_json(child)},
+                                    **({"inferred": inferred[child]} if child in inferred else {}))
                                for child, parent in edges]
             return result
 
@@ -15915,6 +15953,10 @@ class Bridge:
         except Exception as error:
             # A failed environment read or probe must never drop the session list.
             log_internal_error(self.log, "sessions.environment_link_error", error)
+        try:
+            self._sync_sprint_links(processes, pids, matches, background)
+        except Exception as error:
+            log_internal_error(self.log, "sessions.sprint_link_error", error)
         # Publish only the immutable opener accepted by the ledger. A process
         # resume or a wrapper conflict must not leak a different display parent.
         keys = {sid: self.relation_key(row["backend"], sid) for sid, row in matches.items()}
@@ -16244,6 +16286,182 @@ class Bridge:
                 display = self._key_session_id(parent_key)
                 matches[sid]["parentSessionId"] = (display if parent_backend == matches[sid]["backend"]
                                                     else parent_key)
+
+    # 183: sprint lanes started without any inherited opener id -------------
+    def _opencode_rows(self, sql, parameters, deadline=0.25):
+        """Read-only, time-boxed multi-row query of OpenCode's own database."""
+        path = self._opencode_database()
+        if not path.is_file():
+            return None
+        limit = time.monotonic() + deadline
+        db = None
+        try:
+            db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=deadline,
+                                 check_same_thread=False)
+            db.set_progress_handler(lambda: 1 if time.monotonic() > limit else 0, 1000)
+            return db.execute(sql, parameters).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            return None
+        finally:
+            if db is not None:
+                db.close()
+
+    def _relation_directory(self, key, fallback=None):
+        """Working directory of a ledger node from metadata only (never secrets)."""
+        try:
+            with self.lock:
+                directory = self._stored_directory(key)
+        except Exception:
+            directory = None
+        if not directory and key.startswith("opencode:"):
+            native = key.split(":", 1)[1]
+            for table in ("session", "session_v2"):
+                rows = self._opencode_rows("SELECT directory FROM " + table + " WHERE id=?", (native,))
+                if rows and isinstance(rows[0][0], str) and rows[0][0]:
+                    directory = rows[0][0]
+                    break
+        return directory or fallback
+
+    def _sprint_leader_candidates(self, task_directory):
+        """Distinct leader nodes (newest generation) whose sprint owns ``task_directory``."""
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not policy.is_task(task_directory):
+            return []
+        found = []
+
+        def accept(key):
+            try:
+                members = self.session_links.node_members(key)
+            except Exception:
+                members = [key]
+            newest = members[0] if members else key
+            if newest not in found:
+                found.append(newest)
+
+        for key, directory in list((getattr(self, "tree_dirs", None) or {}).items()):
+            if self._sprint_matches(task_directory, directory):
+                accept(key)
+        with self.lock:
+            rows = self.db.execute("SELECT id,value FROM sessions").fetchall()
+        for sid, value in rows:
+            try:
+                value = json.loads(value)
+                if self._sprint_matches(task_directory, value.get("directory")):
+                    accept(self.relation_key(value.get("backend") or "claude", sid))
+            except (ValueError, TypeError, AttributeError):
+                continue
+        # OpenCode leaders live in OpenCode's own database. A leader directory is
+        # a sibling whose name is a hyphen-prefix of the task's directory name.
+        normalized = os.path.normpath(task_directory)
+        parent, name = os.path.dirname(normalized), os.path.basename(normalized)
+        names = [name[:index] for index, char in enumerate(name) if char == "-" and index]
+        directories = [os.path.join(parent, item) for item in names]
+        directories = [item for item in directories if self._sprint_matches(task_directory, item)]
+        if directories:
+            marks = ",".join("?" for _ in directories)
+            for table in ("session", "session_v2"):
+                rows = self._opencode_rows("SELECT id,directory FROM " + table + " WHERE directory IN (" +
+                                           marks + ") COLLATE NOCASE", directories)
+                for sid, directory in rows or ():
+                    if (isinstance(sid, str) and re.fullmatch(r"ses_[A-Za-z0-9_-]+", sid) and
+                            self._sprint_matches(task_directory, directory)):
+                        accept(self.relation_key("opencode", sid))
+        return found
+
+    def _infer_sprint_opener(self, child_key, started, directory=None):
+        """183: the sprint leader of a lane without any recorded opener.
+
+        Evidence: the lane directory belongs to exactly one leader sprint
+        (``_sprint_matches``) and exactly one such leader session was active in
+        181's window just before the lane started. Several active leaders, or
+        none, mean no edge: nothing is guessed.
+        """
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not isinstance(started, (int, float)) or isinstance(started, bool):
+            return None
+        directory = self._relation_directory(child_key, directory)
+        if not isinstance(directory, str) or not policy.is_task(directory):
+            return None
+        cache = self.__dict__.setdefault("sprint_opener_cache", {})
+        token = (child_key, started)
+        now = time.monotonic()
+        cached = cache.get(token)
+        if cached and (cached[0] or now - cached[1] < OPENER_NEGATIVE_RETRY):
+            return cached[0]
+        scored = []
+        for key in self._sprint_leader_candidates(directory):
+            # The sprint match is the project evidence (worktrees differ by
+            # design); a cycle is still rejected by the ledger on write.
+            if key == child_key:
+                continue
+            moment = self._session_activity_before(key, started)
+            if moment is not None:
+                scored.append(key)
+        result = scored[0] if len(scored) == 1 else None
+        if len(scored) > 1:
+            self.log.info("sessions.sprint_link ambiguous opened=%s candidates=%d", child_key, len(scored))
+        if len(cache) >= 1024:
+            cache.clear()
+        cache[token] = (result, now)
+        return result
+
+    def _add_sprint_link(self, parent_key, child_key, pid, started):
+        if not (type(pid) is int and pid > 0 and
+                isinstance(started, (int, float)) and not isinstance(started, bool)):
+            pid = started = None
+        try:
+            # The process lease keeps the lane (and so its leader) held while it runs.
+            self.session_links.add(parent_key, child_key, pid, started, inferred="sprint")
+        except ValueError:
+            return False  # A real opener already exists or the edge would close a cycle.
+        self.log.info("sessions.sprint_link opener=%s opened=%s", parent_key, child_key)
+        return True
+
+    def _sync_sprint_links(self, processes, pids, matches, background):
+        """Link running sprint lanes that 181's environment evidence left unlinked."""
+        if getattr(self, "attach_policy", None) is None:
+            return
+        keys = {pid: self.relation_key(matches[sid]["backend"], sid)
+                for pid, sid in pids.items() if sid in matches and pid not in background}
+        if not keys:
+            return
+        linked = self.session_links.parents(keys.values())
+        for pid, child_key in keys.items():
+            if linked.get(child_key):
+                continue
+            row = processes.get(pid, {})
+            started = row.get("started")
+            parent_key = self._infer_sprint_opener(child_key, started, row.get("cwd"))
+            if parent_key and self._add_sprint_link(parent_key, child_key, pid, started):
+                linked[child_key] = parent_key
+
+    def _link_sprint_lanes_of(self, leader_key, directory=None):
+        """Before a check of a sprint leader, link its still-running unlinked lanes."""
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return
+        try:
+            directory = directory if policy.is_leader(directory) else self._relation_directory(leader_key)
+            if not policy.is_leader(directory):
+                return
+            with self.lock:
+                recorded = dict(getattr(self, "process_sessions", None) or {})
+            lanes = {pid: value for pid, value in recorded.items() if value[1] != leader_key}
+            if not lanes:
+                return
+            linked = self.session_links.parents(key for _, key in lanes.values())
+            leader = self.session_links.newest(leader_key)
+            for pid, (started, child_key) in lanes.items():
+                if linked.get(child_key):
+                    continue
+                lane_directory = self._relation_directory(child_key)
+                if not self._sprint_matches(lane_directory, directory):
+                    continue
+                parent_key = self._infer_sprint_opener(child_key, started, lane_directory)
+                if parent_key and self.session_links.newest(parent_key) == leader:
+                    self._add_sprint_link(parent_key, child_key, pid, started)
+        except Exception as error:
+            log_internal_error(self.log, "sessions.sprint_link_error", error)
 
     def inspect_session(self, sid, force=False):
         """Refresh just the visible/sending session, independently of list scans."""

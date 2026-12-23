@@ -308,3 +308,19 @@ python3 bridge/tests/completion_smoke.py nguyenduc-kimei@100.127.166.37
 
 Script chỉ chuyển source và fixture vào thư mục tạm, chạy test rồi tự dọn;
 không triển khai hoặc khởi động lại bridge đang phục vụ người dùng.
+
+## Lane sprint nối với leader (task 183)
+
+Lane `…-s32-05` chạy qua runner (ppid=1, không có `OPENCODE_SESSION_ID`) không
+có cạnh từ môi trường (181). Bridge suy ra cạnh theo bằng chứng thật: thư mục
+lane khớp `_sprint_matches` với thư mục leader **và** đúng một phiên leader hoạt
+động trong cửa sổ nhận diện của 181 ngay trước khi lane khởi động. Cạnh được ghi
+vào sổ quan hệ (bền qua restart, hiện trong cây phiên) với dấu `inferred: sprint`;
+cạnh thật luôn thắng và thay cạnh suy ra. Bridge tự nối khi quét tiến trình và
+ngay trước `/session-links/check` của leader, nên lane còn chạy giữ leader, lane
+đóng xong thì leader tính lại 5 phút (086).
+
+Không suy cạnh khi: không có leader hoạt động, nhiều leader ứng viên, lane khác
+sprint/dự án, hoặc phiên không thuộc quy ước sprint. App không hỏi được bridge
+thì `session_tree_guard.dart` ném lỗi và không PATCH lưu trữ (đã có test).
+Lưu trữ thủ công không bị ảnh hưởng.
