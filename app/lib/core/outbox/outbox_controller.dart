@@ -542,7 +542,14 @@ class OutboxController extends Notifier<OutboxState> {
       if (!ref.mounted) return false;
       if (item(id) == null) return true;
       if (!_current(generation)) return false;
-      if (error is BridgePromptException && error.code == 'session_busy') {
+      // opencode answers 409 (ConflictError) when the session is mid-turn. That
+      // is "not now", not a rejection: keep the text queued until it is idle.
+      final sessionBusy =
+          (error is BridgePromptException && error.code == 'session_busy') ||
+          (error is! BridgePromptException &&
+              error is OpencodeHttpException &&
+              error.statusCode == 409);
+      if (sessionBusy) {
         _put(pending.copyWith(status: OutboxStatus.queued, clearError: true));
         await _persist();
         _deferred.add(id);
