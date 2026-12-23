@@ -38,10 +38,13 @@ class ProcessCacheTest(unittest.TestCase):
                            for pid in range(1, 501))
         output += "\n501 1 " + stamp + " /usr/local/bin/node /bin/claude --version"
         with mock.patch.object(rc.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=output)), \
-                mock.patch.object(rc.shlex, "split", wraps=rc.shlex.split) as split:
+                mock.patch.object(rc.shlex, "shlex", wraps=rc.shlex.shlex) as lexer:
             rows = rc.process_snapshot()
         self.assertEqual(len(rows), 501)
-        self.assertEqual(split.call_count, 2)  # identity and resume flags, only CLI
+        # Both shlex.split and leading_words build this lexer. Only the CLI row
+        # may be lexed (identity and resume flags), never the 500 others.
+        self.assertEqual([call.args[0] for call in lexer.call_args_list],
+                         ["/usr/local/bin/node /bin/claude --version"] * 2)
         self.assertEqual(rows[501]["backend"], "claude")
 
     def test_open_files_cache_is_separated_by_birth_time_and_access_mode(self):
