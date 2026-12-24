@@ -34,7 +34,7 @@ flutter:
   uses-material-design: true
   assets:
     - assets/rc_bridge.gz
-    - ../bridge/rcc
+    - assets/rcc.gz
     - assets/cli/opencode.png
     - assets/cli/claude.png
     - assets/cli/antigravity.png

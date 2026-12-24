@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart' show Icons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend.dart';
@@ -304,7 +305,7 @@ void main() {
       expect(
         find.descendant(
           of: _cli(AgentBackendId.claude),
-          matching: find.byIcon(CupertinoIcons.check_mark),
+          matching: find.byIcon(Icons.check),
         ),
         findsOneWidget,
       );

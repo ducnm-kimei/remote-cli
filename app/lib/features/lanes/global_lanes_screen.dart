@@ -36,6 +36,7 @@ import 'lanes_controller.dart';
 import 'backend_lanes.dart';
 import 'session_actions.dart';
 import 'session_preferences.dart';
+import 'remote_directory_picker.dart';
 import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
 import 'bridge_connection_provider.dart';
@@ -2120,7 +2121,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   final _message = TextEditingController();
   final _messageFocus = FocusNode();
   final _messageTarget = GlobalKey();
-  final _directoryInput = TextEditingController();
   bool _loading = true;
   bool _optionsReady = false;
   bool _creating = false;
@@ -2148,7 +2148,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     WidgetsBinding.instance.removeObserver(this);
     _messageFocus.dispose();
     _message.dispose();
-    _directoryInput.dispose();
     super.dispose();
   }
 
@@ -2171,7 +2170,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     });
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool reconnect = false}) async {
     final generation = ++_loadGeneration;
     final serverId = _serverId;
     final backend = _backend;
@@ -2181,7 +2180,25 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       _error = null;
       _optionsReady = false;
     });
+    var step = 'danh sách project';
     try {
+      if (reconnect) {
+        step = 'kết nối SSH';
+        await ref
+            .read(connectionManagerProvider.notifier)
+            .resync(serverId, force: true);
+        if (!mounted || generation != _loadGeneration) return;
+        if (ref.read(connectionManagerProvider)[serverId]?.status !=
+            ConnectionStatus.ready) {
+          setState(() {
+            _loading = false;
+            _error = 'Chưa kết nối lại được. Kiểm tra máy trong tab Connect.';
+          });
+          return;
+        }
+        ref.invalidate(bridgeTransportProvider(serverId));
+        step = 'danh sách project';
+      }
       if (_readyBackends.contains(backend)) {
         await ref.read(lanesControllerProvider(serverId).notifier).refresh();
       }
@@ -2189,6 +2206,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       final state = ref.read(allBackendLanesProvider(serverId));
       final recent = await ref.read(recentProjectProvider.future);
       if (!mounted || generation != _loadGeneration) return;
+      step = 'thư mục project';
       var directory =
           _directory ??
           recent[serverId] ??
@@ -2230,11 +2248,24 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         throw StateError('Chưa xác định được thư mục project.');
       }
       _directory = directory;
+      step = 'kết nối ${backend.label}';
       final shared = ref.read(laneClientProvider(serverId));
+      if (backend == AgentBackendId.codex &&
+          (shared is! MultiAgentClient ||
+              shared.backends[backend]?.capabilities.prompt != true)) {
+        setState(() {
+          _loading = false;
+          _error = 'Bridge chưa sẵn sàng cho Codex. Hãy thử lại.';
+        });
+        return;
+      }
       final client = shared is MultiAgentClient
           ? shared.forBackend(backend)
           : shared;
       if (client == null) throw StateError('Máy chưa sẵn sàng.');
+      step = backend == AgentBackendId.codex
+          ? 'danh sách model Codex'
+          : 'model và agent của ${backend.label}';
       final options = await client.chatOptions(directory: directory);
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
@@ -2253,11 +2284,14 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
             options.defaultAgent;
         _loading = false;
       });
-    } catch (_) {
+    } catch (error) {
       if (mounted && generation == _loadGeneration) {
         setState(() {
           _loading = false;
-          _error = 'Không tải được project, model hoặc agent.';
+          final failure = error is OpencodeRequestFailure
+              ? error
+              : OpencodeRequestFailure.from(error, endpoint: step);
+          _error = 'Không tải được $step. ${failure.description}.';
         });
       }
     }
@@ -2266,6 +2300,29 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   @override
   Widget build(BuildContext context) {
     final ready = ref.watch(sessionReadyBackendsProvider(_serverId));
+    if (_backend == AgentBackendId.codex) {
+      ref.listen(
+        bridgeBackendsProvider(_serverId).select(
+          (value) =>
+              value
+                  .asData
+                  ?.value
+                  ?.clients[AgentBackendId.codex]
+                  ?.capabilities
+                  .prompt ==
+              true,
+        ),
+        (previous, next) {
+          if (next &&
+              !_loading &&
+              !_optionsReady &&
+              !_creating &&
+              _createdSession == null) {
+            unawaited(_load());
+          }
+        },
+      );
+    }
     final accounts = ref.watch(claudeAccountInfoProvider(_serverId));
     final account = selectedClaudeAccount(
       accounts,
@@ -2470,6 +2527,27 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                   ),
                 ),
               ),
+            if (_error != null &&
+                !_optionsReady &&
+                !_loading &&
+                _createdSession == null)
+              CupertinoButton(
+                onPressed: () {
+                  if (_backend == AgentBackendId.codex) {
+                    ref.read(retryBridgeDiscoveryProvider(_serverId))();
+                  }
+                  unawaited(_load());
+                },
+                child: const Text('Tải lại cấu hình'),
+              ),
+            if (_error != null &&
+                !_optionsReady &&
+                !_loading &&
+                _createdSession == null)
+              CupertinoButton(
+                onPressed: () => _load(reconnect: true),
+                child: Text('Kết nối lại ${profile.name}'),
+              ),
             if (state.projects.isEmpty && !_loading)
               const Padding(
                 padding: EdgeInsets.all(24),
@@ -2586,36 +2664,18 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   );
 
   Future<void> _chooseDirectory() async {
-    _directoryInput.text = _directory ?? '';
-    final value = await showCupertinoDialog<String>(
-      context: context,
-      builder: (context) => CupertinoAlertDialog(
-        title: const Text('Chọn thư mục khác'),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: CupertinoTextField(
-            key: const ValueKey('project-directory'),
-            controller: _directoryInput,
-            placeholder: '/đường/dẫn/project',
-            autofocus: true,
-          ),
+    final serverId = _serverId;
+    final value = await Navigator.of(context).push<String>(
+      CupertinoPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => RemoteDirectoryPicker(
+          initialPath: _directory,
+          executor: () =>
+              ref.read(connectionManagerProvider.notifier).sshFor(serverId),
         ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Huỷ'),
-          ),
-          CupertinoDialogAction(
-            onPressed: () {
-              final path = _directoryInput.text.trim();
-              if (path.isNotEmpty) Navigator.pop(context, path);
-            },
-            child: const Text('Chọn'),
-          ),
-        ],
       ),
     );
-    if (value != null && mounted) {
+    if (value != null && mounted && serverId == _serverId) {
       setState(() {
         _directory = value;
         _directoryNotice = null;

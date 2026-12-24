@@ -281,6 +281,20 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertTrue(any(row["method"] == "thread/items/list" and row["params"]["cursor"] for row in self.audit() if "method" in row))
         self.assertTrue(all("exec" in row["params"]["sourceKinds"] for row in self.audit() if row.get("method") == "thread/list"))
 
+    def test_compact_completion_keeps_streamed_answer_and_status_available(self):
+        sid = self.create()
+        for view in ("summary", "notLoaded"):
+            with self.subTest(view=view):
+                self.assertEqual(self.prompt(sid, view)[0], 202)
+                self.done(sid)
+                self.assertFalse(self.bridge.codex.unsupported)
+                runtime = self.bridge.runtimes[sid]
+                self.assertTrue(runtime.successful_completion)
+                messages = [message for _, message in runtime.items.values()]
+                self.assertFalse(any(message["interrupted"] for message in messages))
+                self.assertEqual(sum(message["turnComplete"] for message in messages), 1)
+                self.assertEqual(self.request("GET", "/sessions?backend=codex")[0], 200)
+
     def test_stream_tool_deltas_idempotency_interrupt_and_exact_resume(self):
         sid = self.create()
         pid = str(uuid.uuid4())
@@ -406,8 +420,12 @@ class CodexSessionsTest(unittest.TestCase):
 
     def test_ambiguous_process_probe_failure_and_two_bridge_lease_block_writes(self):
         sid = self.create()
-        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "headless": True}
-        self.assertEqual(self.prompt(sid)[0], 409)
+        # PID 456 may exist on the host. Model a writer with unknown cwd
+        # and no rollout without consulting that unrelated process.
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None,
+                               "headless": True, "cwd": None, "rollouts": set()}
+        with mock.patch.object(rc, "_alive", return_value=True), mock.patch.object(rc, "process_open_files", return_value=[]):
+            self.assertEqual(self.prompt(sid)[0], 409)
         del self.processes[456]
         self.processes.available = False
         self.assertEqual(self.prompt(sid)[0], 503)

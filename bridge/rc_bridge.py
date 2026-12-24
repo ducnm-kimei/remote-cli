@@ -9566,7 +9566,11 @@ class CodexTurn:
     def finish(self, status, turn=None):
         self.bridge.reject_permissions(self.sid, "Lượt Codex đã kết thúc.", cancelled=True)
         turn = turn or {"status": status, "items": [item for item, _ in self.items.values()]}
-        turn = dict(turn, items=[item for item, _ in self.items.values()])
+        # turn/completed can omit or summarize items. The view on that
+        # notification does not describe the items collected from the stream.
+        if turn.get("itemsView", "full") not in ("full", "summary", "notLoaded"):
+            raise codex_protocol_error()
+        turn = dict(turn, itemsView="full", items=[item for item, _ in self.items.values()])
         at = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else now()
         final = self.adapter.final_item(turn)
         for item, message in self.items.values():
@@ -16552,7 +16556,8 @@ class Bridge:
                         prior and prior[0] == row.get("started") and prior[1].startswith("codex:")):
                     native = prior[1].split(":", 1)[1]
                 if (not native and not ambiguous_files and backend == "codex" and headless and
-                        not row.get("server") and not row.get("resumed")):
+                        not row.get("server") and not row.get("resumed") and
+                        isinstance(row.get("started"), (int, float))):
                     recent = [(candidate, directory) for candidate, directory, created in codex_candidates
                               if 0 <= created - row["started"] <= 5]
                     cwd = codex_cwd(pid) if recent else None

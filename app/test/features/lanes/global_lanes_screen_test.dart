@@ -15,6 +15,7 @@ import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/session_cli_picker.dart';
 import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
@@ -50,6 +51,14 @@ class _DormantTimer implements Timer {
 
 class _ServerChatClient extends FakeChatClient {
   _ServerChatClient(this.port);
+  bool failOptions = false;
+
+  @override
+  Future<ChatOptions> chatOptions({required String directory}) async {
+    if (failOptions) throw TimeoutException('test');
+    return super.chatOptions(directory: directory);
+  }
+
   final int port;
 
   @override
@@ -93,6 +102,7 @@ void main() {
     bool emptyMacSessions = false,
     bool singleWaitingMac = false,
     bool bridgeScans = false,
+    bool codexReady = false,
     Size size = const Size(390, 844),
   }) async {
     now = DateTime.utc(2026, 12, 5, 1);
@@ -189,6 +199,9 @@ void main() {
         outboxTimerProvider.overrideWithValue((_, _) => _DormantTimer()),
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
+        if (codexReady)
+          sessionReadyBackendsProvider('mac')
+              .overrideWithValue({AgentBackendId.codex}),
         sseClientFactoryProvider.overrideWithValue((uri) {
           final id = uri.port == 11001 ? 'mac' : 'vps';
           return streams[id] = FakeSseClient(uri);
@@ -532,6 +545,62 @@ void main() {
       },
     );
   }
+
+  testWidgets('retry options without creating or losing the project', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    (mac as _ServerChatClient).failOptions = true;
+    await tester.tap(find.byKey(const ValueKey('new-session')));
+    await tester.pumpAndSettle();
+    final retry = find.text('Tải lại cấu hình');
+    await revealNewSessionControl(tester, retry);
+    expect(find.textContaining('hết thời gian chờ'), findsOneWidget);
+    expect(mac.creations, isEmpty);
+    (mac as _ServerChatClient).failOptions = false;
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(retry, findsNothing);
+    expect(
+      tester
+          .widget<CupertinoButton>(find.byKey(const ValueKey('create-session')))
+          .onPressed,
+      isNotNull,
+    );
+    expect(mac.creations, isEmpty);
+  });
+
+  testWidgets(
+    'Codex waits for bridge and reconnects only the selected Mac without losing draft',
+    (tester) async {
+      await show(tester, location: '/chat?serverId=mac', codexReady: true);
+      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await tester.pumpAndSettle();
+      final message = find.byKey(const ValueKey('first-session-message'));
+      await revealNewSessionControl(tester, message);
+      await tester.enterText(message, 'Giữ bản nháp');
+      await tester.pumpAndSettle();
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pumpAndSettle();
+      final reconnect = find.text('Kết nối lại Mac mini');
+      await revealNewSessionControl(tester, reconnect);
+      expect(find.textContaining('Bridge chưa sẵn sàng'), findsOneWidget);
+      expect(
+        tester
+            .widget<CupertinoButton>(
+              find.byKey(const ValueKey('create-session')),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(reconnect);
+      await tester.pumpAndSettle();
+      expect(manager.disconnectCalls, ['mac']);
+      expect(manager.connectCalls, ['mac']);
+      expect(find.text('Giữ bản nháp'), findsOneWidget);
+      expect(mac.creations, isEmpty);
+    },
+  );
 
   testWidgets(
     'project header preselects its root instead of the recent project',

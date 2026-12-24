@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart' show Icons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/agent_backend.dart';
@@ -353,7 +354,7 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
                           const CupertinoActivityIndicator()
                         else if (isReady && widget.selected == id)
                           const Icon(
-                            CupertinoIcons.check_mark,
+                            Icons.check,
                             color: IosColors.accent,
                           )
                         else if (!isReady)
