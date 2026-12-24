@@ -34,7 +34,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLName</key>
-			<string>dev.remotecli.remoteCli</string>
+			<string>vn.kimei.remotecli.app</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>remotecli</string>
