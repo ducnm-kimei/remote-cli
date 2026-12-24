@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'handoff_policy.dart';
-import 'handoff_service.dart';
+import 'handoff_transcript.dart';
 
 class ContextMeter extends StatelessWidget {
   const ContextMeter({
@@ -34,42 +34,22 @@ class ContextMeter extends StatelessWidget {
   }
 }
 
-class LaneLinkBanner extends StatelessWidget {
-  const LaneLinkBanner({
-    super.key,
-    required this.link,
-    required this.outgoing,
-    required this.onOpen,
-  });
-  final LaneLink link;
-  final bool outgoing;
-  final VoidCallback onOpen;
-  @override
-  Widget build(BuildContext context) => Material(
-    color: Theme.of(context).colorScheme.secondaryContainer,
-    child: ListTile(
-      dense: true,
-      onTap: onOpen,
-      title: Text(
-        outgoing
-            ? 'Lane này đã chuyển sang › ${link.newTitle}'
-            : '← Tiếp nối từ ${link.oldTitle}',
-      ),
-      subtitle: link.archiveMessage == null ? null : Text(link.archiveMessage!),
-      trailing: const Icon(Icons.chevron_right),
-    ),
-  );
-}
-
 class HandoffContextCard extends StatelessWidget {
   const HandoffContextCard({super.key, required this.text});
   final String text;
   @override
   Widget build(BuildContext context) => Card(
     child: ExpansionTile(
-      title: const Text('📋 Ngữ cảnh từ lane trước'),
+      title: Text(
+        text.startsWith('Bạn đang TIẾP TỤC')
+            ? '📋 Bản bàn giao'
+            : '📋 Ngữ cảnh từ lane trước',
+      ),
       children: [
-        Padding(padding: const EdgeInsets.all(16), child: SelectableText(text)),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: SelectableText(handoffDisplayText(text)),
+        ),
       ],
     ),
   );

@@ -47,9 +47,23 @@ class SessionPolicyRecord {
   const SessionPolicyRecord({
     this.policy = const SessionPermissionPolicy(),
     this.attempts = const {},
+    this.inheritedAccess = false,
+    this.inheritedMerge = false,
+    this.unconfirmedAccess = false,
+    this.unconfirmedMerge = false,
   });
+
+  /// The user never chose this switch here, so the parent one applies.
+  final bool inheritedAccess;
+  final bool inheritedMerge;
+
+  /// The user changed this switch, but the bridge has not acknowledged it yet.
+  final bool unconfirmedAccess;
+  final bool unconfirmedMerge;
   final SessionPermissionPolicy policy;
   final Map<String, AutoPermissionAttempt> attempts;
+
+  bool get inherited => inheritedAccess && inheritedMerge;
 }
 
 final sessionPolicyStoreProvider = Provider(
@@ -65,9 +79,19 @@ class SessionPolicyStore {
 
   Future<SessionPolicyRecord> read(SessionPolicyKey scope) async {
     final raw = await storage.read(key(scope));
-    if (raw == null) return const SessionPolicyRecord();
+    if (raw == null) {
+      return const SessionPolicyRecord(
+        inheritedAccess: true,
+        inheritedMerge: true,
+      );
+    }
     final data = jsonDecode(raw) as Map<String, dynamic>;
+    final legacyInherited = data['inherited'] == true;
     return SessionPolicyRecord(
+      inheritedAccess: data['inheritedAccess'] == true || legacyInherited,
+      inheritedMerge: data['inheritedMerge'] == true || legacyInherited,
+      unconfirmedAccess: data['unconfirmedAccess'] == true,
+      unconfirmedMerge: data['unconfirmedMerge'] == true,
       policy: SessionPermissionPolicy(
         autoAccess: data['autoAccess'] == true,
         autoMerge: data['autoMerge'] == true,
@@ -94,6 +118,10 @@ class SessionPolicyStore {
         jsonEncode({
           'autoAccess': record.policy.autoAccess,
           'autoMerge': record.policy.autoMerge,
+          if (record.inheritedAccess) 'inheritedAccess': true,
+          if (record.inheritedMerge) 'inheritedMerge': true,
+          if (record.unconfirmedAccess) 'unconfirmedAccess': true,
+          if (record.unconfirmedMerge) 'unconfirmedMerge': true,
           'attempts': {
             for (final entry in record.attempts.entries)
               entry.key: entry.value.toJson(),

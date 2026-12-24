@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -172,7 +173,8 @@ class ProcStartTest(unittest.TestCase):
 
     def test_real_pid_with_claude_utc_start_in_all_timezones(self):
         before = time.time()
-        child = subprocess.Popen(["sleep", "30"], cwd=self.work)
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                 cwd=self.work, stdin=subprocess.PIPE)
         after = time.time()
         try:
             for name in TIMEZONES:
@@ -186,14 +188,16 @@ class ProcStartTest(unittest.TestCase):
                     self.registry(lstart(started - 60, utc=True), pid=child.pid)
                     self.assertEqual(self.signals.snapshot()[1], {})
                     self.assertEqual(self.signals.proc_start_mismatches, 1)
-            child.terminate()
-            child.wait(timeout=3)
+            child.stdin.close()
+            child.wait(timeout=20)
             self.assertEqual(self.signals.snapshot()[1], {})
             self.assertEqual(self.signals.proc_start_mismatches, 0)
         finally:
+            if not child.stdin.closed:
+                child.stdin.close()
             if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=3)
+                child.kill()
+                child.wait(timeout=20)
 
 
 if __name__ == "__main__":

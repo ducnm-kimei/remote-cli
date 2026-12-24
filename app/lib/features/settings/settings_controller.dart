@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/live_status/live_status_summary.dart';
 import '../../core/notify/notification_intent.dart';
 import '../../core/storage/secure_store.dart';
 import 'app_settings.dart';
@@ -92,4 +93,19 @@ class SettingsController extends AsyncNotifier<AppSettings> {
 
   Future<void> setPushRelayUrl(String url) =>
       _update((current) => current.copyWith(pushRelayUrl: url.trim()));
+  Future<void> setSpeechLocale(String locale) =>
+      _update((current) => current.copyWith(speechLocale: locale));
+
+  Future<void> setSpeechSilenceSeconds(int seconds) => _update(
+    (current) => current.copyWith(speechSilenceSeconds: seconds.clamp(2, 10)),
+  );
+
+  Future<void> setLiveActivityMode(LiveActivityMode mode) =>
+      _update((current) => current.copyWith(liveActivityMode: mode));
+
+  Future<void> setHideLiveActivityTitles(bool hide) =>
+      _update((current) => current.copyWith(hideLiveActivityTitles: hide));
+
+  Future<void> setContextMeterMode(ContextMeterMode mode) =>
+      _update((current) => current.copyWith(contextMeterMode: mode));
 }

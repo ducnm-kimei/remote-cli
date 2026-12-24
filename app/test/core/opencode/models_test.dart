@@ -3,6 +3,17 @@ import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 
 void main() {
+  test('workflow worktrees retain the repository root and name', () {
+    final project = OpencodeProject(
+      id: 'repo',
+      worktree: '/workspace/remote-cli/.worktrees/001',
+      sandboxes: ['/workspace/remote-cli/.worktrees/081'],
+    );
+    expect(project.rootDirectory, '/workspace/remote-cli');
+    expect(project.name, 'remote-cli');
+    expect(OpencodeProject(id: 'p', worktree: '/repo').rootDirectory, '/repo');
+  });
+
   test('models ignore new fields and tolerate missing or mistyped fields', () {
     final project = OpencodeProject.fromJson({
       'id': 'p1',

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart';
 
 import '../storage/secure_store.dart';
 import '../agents/agent_backend_id.dart';
@@ -68,13 +69,17 @@ Future<void> showActionFailure(
   ),
 );
 
+enum NotificationPermissionState { unknown, granted, denied, unsupported }
+
 abstract interface class NotificationGateway {
   bool get supported;
   Future<NotificationPayload?> initialize({
     required void Function(NotificationPayload) onOpen,
     required void Function(PendingNotificationAction) onAction,
   });
+  Future<NotificationPermissionState> checkPermissionState();
   Future<bool> requestPermission();
+  Future<void> openNotificationSettings();
   Future<void> show(NotificationIntent intent);
   Future<void> cancelAction(PendingNotificationAction action);
   Future<void> actionFailed(PendingNotificationAction action);
@@ -178,6 +183,26 @@ class LocalNotifier
   }
 
   @override
+  Future<NotificationPermissionState> checkPermissionState() async {
+    if (!supported) return NotificationPermissionState.unsupported;
+    final value = await _categories.invokeMethod<String>('getPermissionState');
+    return switch (value) {
+      'unknown' => NotificationPermissionState.unknown,
+      'granted' => NotificationPermissionState.granted,
+      'denied' => NotificationPermissionState.denied,
+      _ => throw StateError('Invalid notification permission state'),
+    };
+  }
+
+  @override
+  Future<void> openNotificationSettings() async {
+    if (!supported) return;
+    if (!await Geolocator.openAppSettings()) {
+      throw StateError('Cannot open app settings');
+    }
+  }
+
+  @override
   Future<bool> requestPermission() async {
     if (Platform.isIOS) {
       return await _plugin
@@ -208,9 +233,12 @@ class LocalNotifier
   Future<void> _show(NotificationIntent intent) async {
     if (!supported) return;
     final backend = intent.target.backend;
-    final logo = (await rootBundle.load(backend.asset)).buffer.asUint8List();
+    final asset = backend.asset;
+    final logo = asset == null
+        ? null
+        : (await rootBundle.load(asset)).buffer.asUint8List();
     File? logoFile;
-    if (Platform.isIOS) {
+    if (Platform.isIOS && logo != null) {
       logoFile = _logoFiles[backend];
       if (logoFile == null || !await logoFile.exists()) {
         final directory = await Directory.systemTemp.createTemp('rc-cli-logo-');
@@ -268,7 +296,7 @@ class LocalNotifier
           enableVibration: !intent.silent,
           onlyAlertOnce: intent.silent,
           groupKey: intent.target.threadIdentifier,
-          largeIcon: ByteArrayAndroidBitmap(logo),
+          largeIcon: logo == null ? null : ByteArrayAndroidBitmap(logo),
           styleInformation: BigTextStyleInformation(intent.body),
           actions: [
             for (final action in intent.actions)

@@ -53,6 +53,58 @@ class _MutableBridge extends FakeBridge {
   };
 }
 
+class _DiscoveringBridge extends FakeBridge {
+  bool discoveryPending = true;
+
+  @override
+  Map<String, dynamic> get info => {
+    ...super.info,
+    'backends': [
+      ...(super.info['backends'] as List),
+      {
+        'id': 'antigravity',
+        'installed': true,
+        'discoveryPending': discoveryPending,
+        'capabilities': {
+          'sessions': true,
+          'prompt': true,
+          'imageInput': !discoveryPending,
+          'permissions': !discoveryPending,
+        },
+      },
+    ],
+  };
+}
+
+class _CodexBridge extends FakeBridge {
+  _CodexBridge(this.includeCodex);
+  final bool includeCodex;
+  bool installing = false;
+
+  @override
+  Map<String, dynamic> get info => {
+    ...super.info,
+    'backends': [
+      ...(super.info['backends'] as List),
+      if (includeCodex)
+        {
+          'id': 'codex',
+          'installed': true,
+          'loggedIn': true,
+          if (installing) ...{
+            'discoveryPending': true,
+            'recoveryStatus': 'installing',
+          },
+          'capabilities': {
+            'sessions': !installing,
+            'prompt': !installing,
+            'protocol': 'app-server-v2-0.161.0',
+          },
+        },
+    ],
+  };
+}
+
 Map<String, dynamic> _infoWithoutAntigravity(_MutableBridge fake) {
   final info = fake.info;
   return {
@@ -64,10 +116,189 @@ Map<String, dynamic> _infoWithoutAntigravity(_MutableBridge fake) {
 }
 
 void main() {
+  test(
+    'Codex recovery refreshes the same transport after discovery times out',
+    () async {
+      final fake = _CodexBridge(true)..installing = true;
+      await fake.start();
+      addTearDown(fake.close);
+      final tunnel = _Tunnel();
+      final manager = FakeConnectionManager({
+        'server': const ServerConnection(
+          status: ConnectionStatus.ready,
+          enabledBackends: {AgentBackendId.claude, AgentBackendId.codex},
+        ),
+      })..sshConnections['server'] = FakeSshConnection();
+      var elapsed = Duration.zero;
+      var opens = 0;
+      final container = ProviderContainer(
+        overrides: [
+          connectionManagerProvider.overrideWith(() => manager),
+          openBridgeProvider.overrideWithValue((_, _) async {
+            opens++;
+            return RcBridgeConnection(
+              fake.client,
+              tunnel,
+              BridgeInfo.fromJson(fake.info),
+            );
+          }),
+          bridgeInfoPollingProvider.overrideWithValue(
+            BridgeInfoPolling(
+              interval: const Duration(milliseconds: 10),
+              now: () => elapsed,
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final provider = bridgeBackendsProvider('server');
+      final completed = Completer<BridgeBackends>();
+      final subscription = container.listen(provider, (_, next) {
+        final value = next.asData?.value;
+        if (value != null &&
+            value.clients.containsKey(AgentBackendId.codex) &&
+            !completed.isCompleted) {
+          completed.complete(value);
+        }
+      });
+      addTearDown(subscription.close);
+      final first = (await container.read(provider.future))!;
+      expect(first.clients.keys, {AgentBackendId.claude});
+      elapsed = const Duration(seconds: 40);
+      // Let at least one pending response arrive past the ordinary deadline.
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(completed.isCompleted, isFalse);
+      fake.installing = false;
+      final result = await completed.future.timeout(const Duration(seconds: 2));
+      expect(result.connection, same(first.connection));
+      expect(opens, 1);
+      expect(tunnel.closed, isFalse);
+    },
+  );
+
+  for (final includeCodex in [false, true]) {
+    test(
+      'Codex discovery is additive and keeps the same bridge; includeCodex=$includeCodex',
+      () async {
+        final fake = _CodexBridge(includeCodex);
+        await fake.start();
+        addTearDown(fake.close);
+        final tunnel = _Tunnel();
+        final manager = FakeConnectionManager({
+          'server': const ServerConnection(
+            status: ConnectionStatus.ready,
+            enabledBackends: {AgentBackendId.claude, AgentBackendId.codex},
+            backends: {
+              AgentBackendId.claude: AgentBackendState(
+                availability: AgentAvailability.installed,
+                binary: '/remote/claude',
+              ),
+              AgentBackendId.codex: AgentBackendState(
+                availability: AgentAvailability.installed,
+                binary: '/remote/codex',
+              ),
+            },
+          ),
+        })..sshConnections['server'] = FakeSshConnection();
+        var opens = 0;
+        final container = ProviderContainer(
+          overrides: [
+            connectionManagerProvider.overrideWith(() => manager),
+            openBridgeProvider.overrideWithValue((_, _) async {
+              opens++;
+              return RcBridgeConnection(
+                fake.client,
+                tunnel,
+                BridgeInfo.fromJson(fake.info),
+              );
+            }),
+            bridgeInfoPollingProvider.overrideWithValue(
+              const BridgeInfoPolling(timeout: Duration.zero),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        final result = await container.read(
+          bridgeBackendsProvider('server').future,
+        );
+        expect(result!.clients.keys.toSet(), {
+          AgentBackendId.claude,
+          if (includeCodex) AgentBackendId.codex,
+        });
+        expect(result.pendingBackends, {
+          if (!includeCodex) AgentBackendId.codex,
+        });
+        expect(container.read(controllableBackendsProvider('server')), {
+          AgentBackendId.claude,
+          if (includeCodex) AgentBackendId.codex,
+        });
+        expect(opens, 1);
+        expect(tunnel.closed, isFalse);
+        expect(manager.disconnectCalls, isEmpty);
+      },
+    );
+  }
   const ready = ServerConnection(
     status: ConnectionStatus.ready,
     enabledBackends: {AgentBackendId.claude, AgentBackendId.antigravity},
   );
+  test('pending backend metadata keeps Claude usable and later updates capability on the same tunnel', () async {
+    final fake = _DiscoveringBridge();
+    await fake.start();
+    final tunnel = _Tunnel();
+    final manager = FakeConnectionManager({'server': ready})
+      ..sshConnections['server'] = FakeSshConnection();
+    var opens = 0;
+    final container = ProviderContainer(
+      overrides: [
+        connectionManagerProvider.overrideWith(() => manager),
+        bridgeInfoPollingProvider.overrideWithValue(
+          const BridgeInfoPolling(interval: Duration(milliseconds: 10)),
+        ),
+        openBridgeProvider.overrideWithValue((_, _) async {
+          opens++;
+          return RcBridgeConnection(
+            fake.client,
+            tunnel,
+            BridgeInfo.fromJson(fake.info),
+          );
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+    addTearDown(fake.close);
+    final completed = Completer<BridgeBackends>();
+    final subscription = container.listen(bridgeBackendsProvider('server'), (
+      _,
+      next,
+    ) {
+      final value = next.asData?.value;
+      if (value?.clients[AgentBackendId.antigravity]?.capabilities.imageInput ==
+              true &&
+          !completed.isCompleted) {
+        completed.complete(value!);
+      }
+    });
+    addTearDown(subscription.close);
+    final initial = await container.read(
+      bridgeBackendsProvider('server').future,
+    );
+    expect(initial!.clients.keys, {AgentBackendId.claude});
+    fake.discoveryPending = false;
+    final updated = await completed.future.timeout(const Duration(seconds: 2));
+    expect(
+      updated.clients[AgentBackendId.antigravity]!.capabilities.permissions,
+      isTrue,
+    );
+    expect(updated.connection, same(initial.connection));
+    expect(
+      updated.clients[AgentBackendId.claude],
+      same(initial.clients[AgentBackendId.claude]),
+    );
+    expect(opens, 1);
+    expect(tunnel.closed, isFalse);
+    expect(manager.disconnectCalls, isEmpty);
+  });
   test('enabled bridge backends share one bootstrap and tunnel; disconnect closes it', () async {
     final fake = FakeBridge();
     await fake.start();

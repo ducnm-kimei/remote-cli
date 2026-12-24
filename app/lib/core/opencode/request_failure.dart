@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../bridge/models.dart';
 import 'opencode_client.dart';
 
 // Never retain the original exception: its message may contain a response body,
@@ -27,9 +28,20 @@ class OpencodeRequestFailure implements Exception {
         ? '${error.method} ${error.path}'
         : endpoint,
     attempts: attempts,
-    statusCode: error is OpencodeHttpException ? error.statusCode : null,
+    statusCode: switch (error) {
+      OpencodeHttpException(:final statusCode) => statusCode,
+      RcBridgeException(:final status) => status,
+      _ => null,
+    },
     kind: switch (error) {
       OpencodeHttpException() => 'http',
+      RcBridgeException(code: 'codex_protocol_unsupported') =>
+        'codex_protocol_unsupported',
+      RcBridgeException(code: 'session_not_found') => 'session_not_found',
+      RcBridgeException(code: 'invalid_directory') => 'invalid_directory',
+      RcBridgeException(code: 'terminal_owner_unknown') =>
+        'terminal_owner_unknown',
+      RcBridgeException(status: final int _) => 'http',
       TimeoutException() => 'timeout',
       SocketException() => 'socket',
       HttpException() => 'transport',
@@ -51,6 +63,11 @@ class OpencodeRequestFailure implements Exception {
     'invalid_response' => 'phản hồi không hợp lệ',
     'snapshot_overlap' => 'tin nhắn đang thay đổi, cần đồng bộ lại',
     'unsupported_on_v2' => 'Chưa hỗ trợ trên opencode v2 (đang làm)',
+    'codex_protocol_unsupported' => 'Giao thức Codex chưa được hỗ trợ',
+    'session_not_found' => 'Không tìm thấy phiên trên server',
+    'invalid_directory' => 'Thư mục đã chọn không tồn tại trên server',
+    'terminal_owner_unknown' =>
+      'Chưa xác minh được terminal đang giữ phiên Codex nào',
     _ => 'lỗi không xác định',
   };
 

@@ -8,6 +8,7 @@ import '../bridge/models.dart';
 import '../opencode/bootstrap.dart';
 import '../ssh/ssh_connector.dart';
 import 'agent_backend.dart';
+import 'codex_backend.dart';
 
 enum CliLoginPhase {
   checking,
@@ -23,27 +24,38 @@ enum CliLoginPhase {
 const truncatedLoginLinkError = 'Liên kết đăng nhập bị cắt, hãy thử lại';
 const _maxLoginUrlLength = 4096;
 
-bool _allowedLoginUri(Uri uri) {
-  if (uri.scheme != 'https' ||
-      uri.userInfo.isNotEmpty ||
-      uri.port != 443 ||
-      uri.toString().length > _maxLoginUrlLength) {
+bool _allowedLoginUri(Uri uri, AgentBackendId backendId) {
+  if (uri.scheme != 'https' || uri.toString().length > _maxLoginUrlLength) {
     return false;
   }
+  if (backendId == AgentBackendId.codex) {
+    return uri.host == 'auth.openai.com' &&
+        uri.path == '/codex/device' &&
+        uri.userInfo.isEmpty &&
+        uri.port == 443 &&
+        !uri.hasQuery &&
+        !uri.hasFragment;
+  }
+  if (backendId == AgentBackendId.claude) return true;
+  if (uri.userInfo.isNotEmpty || uri.port != 443) return false;
   final host = uri.host.toLowerCase();
   return host == 'claude.ai' ||
       host.endsWith('.claude.ai') ||
       host == 'console.anthropic.com' ||
       host == 'platform.claude.com' ||
+      (host == 'claude.com' && uri.path == '/cai/oauth/authorize') ||
       host == 'accounts.google.com' ||
       host == 'antigravity.google' ||
       host.endsWith('.antigravity.google') ||
       host == 'auth.openai.com';
 }
 
-/// Device verification has no authorization query; authorization URLs do.
-bool isCompleteLoginUrl(Uri uri) {
-  if (!_allowedLoginUri(uri) || uri.hasFragment) return false;
+/// Claude trusts CLI-provided HTTPS links; other backends keep OAuth validation.
+bool isCompleteLoginUrl(Uri uri, {required AgentBackendId backendId}) {
+  if (!_allowedLoginUri(uri, backendId)) return false;
+  if (backendId == AgentBackendId.codex) return true;
+  if (backendId == AgentBackendId.claude) return true;
+  if (uri.hasFragment) return false;
   if (uri.host == 'auth.openai.com' &&
       uri.path == '/codex/device' &&
       !uri.hasQuery) {
@@ -67,6 +79,7 @@ bool isCompleteLoginUrl(Uri uri) {
 
 class CliLoginState {
   const CliLoginState({
+    required this.backendId,
     this.phase = CliLoginPhase.checking,
     this.output = '',
     this.url,
@@ -75,8 +88,10 @@ class CliLoginState {
     this.detail,
     this.apiKey = false,
     this.rechecking = false,
+    this.deviceCode,
   });
 
+  final AgentBackendId backendId;
   final CliLoginPhase phase;
   final String output;
   final Uri? url;
@@ -85,8 +100,11 @@ class CliLoginState {
   final String? detail;
   final bool apiKey;
   final bool rechecking;
+  // Short-lived UI data. Never copy this into operation logs or diagnostics.
+  final String? deviceCode;
 
-  bool get canOpenUrl => url != null && isCompleteLoginUrl(url!);
+  bool get canOpenUrl =>
+      url != null && isCompleteLoginUrl(url!, backendId: backendId);
   String? get urlError =>
       url != null && !canOpenUrl ? truncatedLoginLinkError : null;
 
@@ -106,19 +124,29 @@ class CliLoginState {
       : phase == CliLoginPhase.checking
       ? 'Đang kiểm tra đăng nhập…'
       : phase == CliLoginPhase.unknown
-      ? 'Chưa xác định trạng thái đăng nhập'
+      ? backendId == AgentBackendId.codex
+            ? 'Không nhận ra trạng thái đăng nhập Codex. Hãy kiểm tra phiên bản CLI.'
+            : 'Chưa xác định trạng thái đăng nhập'
       : 'Chưa đăng nhập';
 }
 
 /// A streaming terminal parser: OSC/CSI sequences may span SSH packets. Raw
 /// output never leaves this short-lived buffer and is never a diagnostic log.
 class LoginOutput {
-  LoginOutput({this.onTerminalQuery, this.ptyWidth = 120});
+  LoginOutput({
+    required this.backendId,
+    this.onTerminalQuery,
+    this.ptyWidth = 120,
+  });
+  final AgentBackendId backendId;
   final void Function(String response)? onTerminalQuery;
   final int ptyWidth;
   String _escape = '';
+  bool _discardOsc = false;
   String _plain = '';
   bool _afterCr = false;
+  bool _hasHyperlink = false;
+  Uri? _hyperlinkUrl;
   final _urlSpans = <(int, int)>[];
   static final _urlToken = RegExp(r'''https://[^\s<>"\x1b]+''');
   static final _urlFragment = RegExp(
@@ -129,6 +157,14 @@ class LoginOutput {
   bool awaitingCode = false;
   bool succeeded = false;
   bool failed = false;
+
+  String? get deviceCode =>
+      backendId == AgentBackendId.codex &&
+          url?.toString() == codexDeviceLoginUrl
+      ? RegExp(
+          r'(?:^|\n)2\. Enter this one-time code \(expires in 15 minutes\)\n[ \t]*([A-Z0-9-]{8,32})[ \t]*\n',
+        ).firstMatch(_plain)?.group(1)
+      : null;
 
   void hide(String value) {
     if (value.isNotEmpty) _known.add(value);
@@ -142,9 +178,8 @@ class LoginOutput {
         if (_escape == '\x1b[' || _escape == '\x1b]') continue;
         if (_escape.startsWith('\x1b]')) {
           if (c == '\x07' || _escape.endsWith('\x1b\\')) {
-            if (_escape.startsWith('\x1b]11;?')) {
-              onTerminalQuery?.call('\x1b]11;rgb:0000/0000/0000\x07');
-            }
+            if (!_discardOsc) _finishOsc();
+            _discardOsc = false;
             _escape = '';
           }
         } else if (_escape.startsWith('\x1b[')) {
@@ -158,7 +193,15 @@ class LoginOutput {
         } else {
           _escape = '';
         }
-        if (_escape.length > 8192) _escape = '';
+        if (_escape.length > 8192) {
+          if (_escape.startsWith('\x1b]8;')) {
+            _hasHyperlink = true;
+            _hyperlinkUrl = null;
+          }
+          // Keep consuming oversized OSC payloads until their terminator.
+          _discardOsc = _escape.startsWith('\x1b]');
+          _escape = _discardOsc ? '\x1b]${c == '\x1b' ? c : ''}' : '';
+        }
         continue;
       }
       if (rune == 27 || rune == 0x9b || rune == 0x9d) {
@@ -180,18 +223,50 @@ class LoginOutput {
     }
     if (_plain.length > 32768) _plain = _plain.substring(_plain.length - 32768);
     _findUrls();
+    if (_hasHyperlink) url = _hyperlinkUrl;
+    if (backendId == AgentBackendId.codex) {
+      awaitingCode = false; // The user enters the code on ChatGPT, never stdin.
+      succeeded = RegExp(r'(?:^|\n)Successfully logged in(?:\n|$)')
+          .hasMatch(_plain);
+      failed = RegExp(
+        r'error logging in with device code|device auth timed out|device auth failed|device code request failed|expired code',
+        caseSensitive: false,
+      ).hasMatch(_plain);
+      return;
+    }
     awaitingCode = RegExp(
       r'(?:paste|enter|dán|nhập)[^\n]{0,80}(?:code|mã|url)|(?:code|mã)[^\n]{0,40}:',
       caseSensitive: false,
     ).hasMatch(_plain);
     succeeded = RegExp(
-      r'login successful|successfully (?:logged|signed) in|logged in as|signed in as|authentication (?:successful|complete)|[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)',
+      r'login (?:successful|complete)|successfully (?:logged|signed) in|logged in as|signed in as|authentication (?:successful|complete)|[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Google OAuth|Free|Personal|Business|Enterprise)[^)]*\)',
       caseSensitive: false,
     ).hasMatch(_plain);
     failed = RegExp(
-      r'login failed|authentication failed|invalid (?:code|api key)|access denied|authorization failed|token exchange failed|expired code',
+      r'login failed|authentication failed|invalid (?:code|api key|oauth callback)|oauth callback state mismatch|missing authorization code|failed to save|invalid_grant|access denied|authorization failed|token exchange failed|expired code',
       caseSensitive: false,
     ).hasMatch(_plain);
+  }
+
+  void _finishOsc() {
+    if (_escape.startsWith('\x1b]8;')) {
+      final end = _escape.length - (_escape.endsWith('\x07') ? 1 : 2);
+      final separator = _escape.indexOf(';', 4);
+      if (separator >= 0 && separator + 1 < end) {
+        _hasHyperlink = true;
+        _hyperlinkUrl = _parseLoginUri(_escape.substring(separator + 1, end));
+      }
+    } else if (_escape.startsWith('\x1b]11;?')) {
+      onTerminalQuery?.call('\x1b]11;rgb:0000/0000/0000\x07');
+    }
+  }
+
+  Uri? _parseLoginUri(String text) {
+    if (text.length > _maxLoginUrlLength) return null;
+    final candidate = Uri.tryParse(text);
+    return candidate != null && _allowedLoginUri(candidate, backendId)
+        ? candidate
+        : null;
   }
 
   void _findUrls() {
@@ -253,14 +328,19 @@ class LoginOutput {
             RegExp(r'%(?![A-Fa-f0-9]{2})').hasMatch(text)) {
           continue;
         }
-        final candidate = Uri.tryParse(text);
-        if (candidate != null && _allowedLoginUri(candidate)) url = candidate;
+        final candidate = _parseLoginUri(text);
+        if (candidate != null) url = candidate;
       }
       offset += line.length + 1;
     }
   }
 
   String get display {
+    if (backendId == AgentBackendId.codex) {
+      return deviceCode == null
+          ? 'Đang chờ mã thiết bị từ Codex…'
+          : 'Nhập mã thiết bị trên trang ChatGPT. Mã hết hạn sau 15 phút.';
+    }
     var safe = _plain;
     // Hide every fragment, including an incomplete URL or an untrusted host.
     for (final (start, end) in _urlSpans.reversed) {
@@ -305,7 +385,10 @@ class LoginOutput {
   void clear() {
     _plain = '';
     _escape = '';
+    _discardOsc = false;
     _afterCr = false;
+    _hasHyperlink = false;
+    _hyperlinkUrl = null;
     _urlSpans.clear();
     _known.clear();
     url = null;
@@ -338,7 +421,7 @@ class CliLoginService {
 
   Future<void> _upload() async {
     final result = await ssh.execStreaming(
-      RcBridgeBootstrap.uploadCommand,
+      RcBridgeBootstrap.uploadAuthCommand,
       stdin: utf8.encode(await loadScript()),
       timeout: const Duration(seconds: 20),
       onOutput: (_) {},
@@ -350,22 +433,37 @@ class CliLoginService {
     }
   }
 
-  String command(
-    AgentBackendId id,
-    String action,
-    String binary,
-  ) => OpencodeBootstrap.loginShellCommand(
-    '${action == 'login' ? 'stty -echo; exec ' : ''}'
-    'python3 "\$HOME/.local/share/remote-cli/bridge/rc_bridge.py" '
-    '--auth-action $action --auth-backend ${id.name} '
-    '--auth-binary ${shellQuote(binary)}'
-    '${configDir == null ? '' : ' --auth-config-dir ${shellQuote(configDir!)}'}',
-  );
+  String command(AgentBackendId id, String action, String binary) {
+    if (id == AgentBackendId.codex) {
+      final invocation = switch (action) {
+        'status' => '${shellQuote(binary)} login status',
+        'login' =>
+          'stty -echo; exec env BROWSER=false NO_COLOR=1 '
+              '${shellQuote(binary)} login --device-auth',
+        _ => throw UnsupportedError('Codex chỉ hỗ trợ tài khoản ChatGPT.'),
+      };
+      return OpencodeBootstrap.loginShellCommand(invocation);
+    }
+    return OpencodeBootstrap.loginShellCommand(
+      '${action == 'login' ? 'stty -echo; exec ' : ''}'
+      'python3 "${RcBridgeBootstrap.authHelperPath}" '
+      '--auth-action $action --auth-backend ${id.name} '
+      '--auth-binary ${shellQuote(binary)}'
+      '${configDir == null ? '' : ' --auth-config-dir ${shellQuote(configDir!)}'}',
+    );
+  }
 
   Future<(AgentLoginStatus, bool)> status(
     AgentBackendId id,
     String binary,
   ) async {
+    if (id == AgentBackendId.codex) {
+      final result = await ssh.exec(
+        command(id, 'status', binary),
+        timeout: const Duration(seconds: 20),
+      );
+      return (parseCodexLoginStatus(result), false);
+    }
     await prepare();
     final result = await ssh.exec(
       command(id, 'status', binary),
@@ -401,11 +499,16 @@ class CliLoginService {
   }
 
   Future<SshPtySession> open(AgentBackendId id, String binary) async {
-    await prepare();
+    if (id != AgentBackendId.codex) await prepare();
     return ssh.openInteractive(command(id, 'login', binary), width: ptyWidth);
   }
 
   Future<void> saveKey(AgentBackendId id, String binary, String key) async {
+    if (id == AgentBackendId.codex) {
+      throw UnsupportedError(
+        'Codex chỉ hỗ trợ đăng nhập bằng tài khoản ChatGPT.',
+      );
+    }
     if (key.isEmpty ||
         key.length > 8192 ||
         RegExp(r'[\s\x00-\x1f\x7f]').hasMatch(key)) {
@@ -428,19 +531,23 @@ class CliLoginFlow extends ChangeNotifier {
     this.id,
     this.binary,
     this.service, {
-    this.timeout = const Duration(minutes: 5),
+    Duration? timeout,
     bool previouslyLoggedIn = false,
-  }) : state = CliLoginState(
+  }) : timeout =
+           timeout ?? Duration(minutes: id == AgentBackendId.codex ? 15 : 5),
+       state = CliLoginState(
+         backendId: id,
          phase: previouslyLoggedIn
              ? CliLoginPhase.loggedIn
              : CliLoginPhase.checking,
-       );
+       ),
+       _output = LoginOutput(backendId: id);
   final AgentBackendId id;
   final String binary;
   final CliLoginService service;
   final Duration timeout;
   CliLoginState state;
-  LoginOutput _output = LoginOutput();
+  LoginOutput _output;
   SshPtySession? _pty;
   StreamSubscription<String>? _subscription;
   Timer? _deadline;
@@ -462,11 +569,12 @@ class CliLoginFlow extends ChangeNotifier {
     _publish(
       state.phase == CliLoginPhase.loggedIn
           ? CliLoginState(
+              backendId: id,
               phase: CliLoginPhase.loggedIn,
               apiKey: state.apiKey,
               rechecking: true,
             )
-          : const CliLoginState(),
+          : CliLoginState(backendId: id),
     );
     try {
       final result = await service
@@ -475,6 +583,7 @@ class CliLoginFlow extends ChangeNotifier {
       if (_disposed || generation != _generation) return;
       _publish(
         CliLoginState(
+          backendId: id,
           phase: switch (result.$1) {
             AgentLoginStatus.loggedIn ||
             AgentLoginStatus.notRequired => CliLoginPhase.loggedIn,
@@ -486,7 +595,7 @@ class CliLoginFlow extends ChangeNotifier {
       );
     } catch (_) {
       if (!_disposed && generation == _generation) {
-        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
+        _publish(CliLoginState(backendId: id, phase: CliLoginPhase.unknown));
       }
     }
   }
@@ -496,16 +605,16 @@ class CliLoginFlow extends ChangeNotifier {
     _verifying = false;
     unawaited(_stop());
     _output.clear();
-    _publish(const CliLoginState(phase: CliLoginPhase.choosing));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.choosing));
   }
 
-  void markLoggedIn({bool apiKey = false}) {
-    if (_disposed || state.phase == CliLoginPhase.loggedIn) return;
+  void markLoggedIn() {
+    if (state.phase == CliLoginPhase.loggedIn && !state.rechecking) return;
     ++_generation;
     _verifying = false;
     unawaited(_stop());
     _output.clear();
-    _publish(CliLoginState(phase: CliLoginPhase.loggedIn, apiKey: apiKey));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.loggedIn));
   }
 
   Future<void> start() async {
@@ -514,6 +623,7 @@ class CliLoginFlow extends ChangeNotifier {
     final generation = ++_generation;
     _output.clear();
     _output = LoginOutput(
+      backendId: id,
       ptyWidth: CliLoginService.ptyWidth,
       onTerminalQuery: (response) {
         final pty = _pty;
@@ -522,10 +632,14 @@ class CliLoginFlow extends ChangeNotifier {
         }
       },
     );
-    _publish(const CliLoginState(phase: CliLoginPhase.running));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.running));
     _deadline = Timer(timeout, () {
       if (generation == _generation) {
-        _fail('Đăng nhập quá thời gian chờ (5 phút). Hãy thử lại.');
+        _fail(
+          id == AgentBackendId.codex
+              ? 'Mã thiết bị đã hết hạn (15 phút). Hãy thử lại.'
+              : 'Đăng nhập quá thời gian chờ (5 phút). Hãy thử lại.',
+        );
       }
     });
     try {
@@ -543,16 +657,32 @@ class CliLoginFlow extends ChangeNotifier {
               _output.add(chunk);
               _publish(
                 CliLoginState(
+                  backendId: id,
                   phase: CliLoginPhase.running,
                   output: _output.display,
                   url: _output.url,
                   awaitingCode: _output.awaitingCode,
+                  deviceCode: _output.deviceCode,
                 ),
               );
               if (_output.failed) {
-                _fail('CLI từ chối đăng nhập hoặc mã đã hết hạn. Hãy thử lại.');
+                _fail(
+                  'CLI từ chối đăng nhập hoặc mã không hợp lệ/đã hết hạn. Hãy thử lại.',
+                  detail: _output.display,
+                );
               } else if (_output.succeeded) {
-                unawaited(_verify(generation));
+                if (id == AgentBackendId.antigravity) {
+                  // Allow agy login --no-browser to finish writing its token file before stopping PTY.
+                  Future<void>.delayed(const Duration(seconds: 2), () {
+                    if (!_disposed &&
+                        generation == _generation &&
+                        !_verifying) {
+                      unawaited(_verify(generation));
+                    }
+                  });
+                } else {
+                  unawaited(_verify(generation));
+                }
               }
             },
             onError: (Object _) {
@@ -581,17 +711,20 @@ class CliLoginFlow extends ChangeNotifier {
     } catch (_) {
       if (!_disposed && generation == _generation) {
         _fail(
-          'Không mở được PTY đăng nhập. Kiểm tra SSH và Python 3.8 trở lên rồi thử lại.',
+          id == AgentBackendId.codex
+              ? 'Không mở được đăng nhập thiết bị Codex. Kiểm tra SSH và phiên bản CLI rồi thử lại.'
+              : 'Không mở được PTY đăng nhập. Kiểm tra SSH và Python 3.8 trở lên rồi thử lại.',
         );
       }
     }
   }
 
   Future<void> submitCode(String code) async {
+    if (id == AgentBackendId.codex) return;
     if (state.phase != CliLoginPhase.running || _pty == null || _verifying) {
       return;
     }
-    final value = code.trim();
+    final value = code.replaceAll(RegExp(r'[\r\n]+'), '').trim();
     if (value.isEmpty ||
         value.length > 8192 ||
         RegExp(r'[\x00-\x1f\x7f]').hasMatch(value)) {
@@ -606,6 +739,7 @@ class CliLoginFlow extends ChangeNotifier {
   }
 
   Future<void> sendControl(String value) async {
+    if (id == AgentBackendId.codex) return;
     if (state.phase != CliLoginPhase.running || _pty == null) return;
     // Allow only the controls needed by first-run trust/theme/auth selectors.
     if (!['\r', '\x1b[A', '\x1b[B'].contains(value)) return;
@@ -621,7 +755,7 @@ class CliLoginFlow extends ChangeNotifier {
   Future<void> _verify(int generation) async {
     if (_disposed || _verifying || generation != _generation) return;
     _verifying = true;
-    _publish(const CliLoginState(phase: CliLoginPhase.verifying));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.verifying));
     try {
       await _stop();
       final result = await service
@@ -629,18 +763,28 @@ class CliLoginFlow extends ChangeNotifier {
           .timeout(const Duration(seconds: 35));
       if (_disposed || generation != _generation) return;
       if (result.$1 == AgentLoginStatus.unknown) {
-        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
+        _publish(CliLoginState(backendId: id, phase: CliLoginPhase.unknown));
         return;
       }
       if (result.$1 == AgentLoginStatus.loggedOut) {
-        _fail('CLI chưa lưu đăng nhập trên server. Hãy thử lại.');
+        final redacted = _output.display.trim();
+        _fail(
+          'CLI chưa lưu đăng nhập trên server. Hãy thử lại.',
+          detail: redacted.isEmpty ? null : redacted,
+        );
         return;
       }
       _output.clear();
-      _publish(CliLoginState(phase: CliLoginPhase.loggedIn, apiKey: result.$2));
+      _publish(
+        CliLoginState(
+          backendId: id,
+          phase: CliLoginPhase.loggedIn,
+          apiKey: result.$2,
+        ),
+      );
     } catch (_) {
       if (!_disposed && generation == _generation) {
-        _publish(const CliLoginState(phase: CliLoginPhase.unknown));
+        _publish(CliLoginState(backendId: id, phase: CliLoginPhase.unknown));
       }
     } finally {
       if (generation == _generation) _verifying = false;
@@ -648,10 +792,16 @@ class CliLoginFlow extends ChangeNotifier {
   }
 
   Future<void> saveKey(String key) async {
+    if (id == AgentBackendId.codex) {
+      _fail(
+        'Codex chỉ hỗ trợ đăng nhập bằng tài khoản ChatGPT qua mã thiết bị.',
+      );
+      return;
+    }
     if (state.busy) return;
     await _stop();
     final generation = ++_generation;
-    _publish(const CliLoginState(phase: CliLoginPhase.verifying));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.verifying));
     try {
       await service
           .saveKey(id, binary, key.trim())
@@ -672,21 +822,24 @@ class CliLoginFlow extends ChangeNotifier {
     _verifying = false;
     unawaited(_stop());
     _output.clear();
-    _publish(const CliLoginState(phase: CliLoginPhase.skipped));
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.skipped));
   }
 
-  void _fail(String message) {
+  void _fail(String message, {String? detail}) {
+    final safeDetail = detail?.trim();
     ++_generation;
     _verifying = false;
     unawaited(_stop());
     _output.clear();
-    // Details are deliberately categorical, never raw PTY or exception text.
+    // Details are deliberately categorical or already redacted by LoginOutput.display.
     _publish(
       CliLoginState(
+        backendId: id,
         phase: CliLoginPhase.failed,
         error: message,
-        detail:
-            'Đăng nhập ${id.label} chưa hoàn tất. Thông tin xác thực đã được ẩn.',
+        detail: (safeDetail != null && safeDetail.isNotEmpty)
+            ? safeDetail
+            : 'Đăng nhập ${id.label} chưa hoàn tất. Thông tin xác thực đã được ẩn.',
       ),
     );
   }

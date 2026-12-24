@@ -6,8 +6,15 @@ import 'dart:io';
 /// dispatches the three-argument UIApplication method on the main thread; Dart's
 /// UI isolate is not the UIKit thread. No plugin or native project edit is needed.
 class IosBrowser {
+  static bool isSupportedUri(Uri uri) {
+    if (uri.host.isEmpty) return false;
+    if (uri.scheme == 'https') return true;
+    return uri.scheme == 'http' &&
+        (uri.host == '127.0.0.1' || uri.host == 'localhost');
+  }
+
   static void open(Uri uri) {
-    if (!Platform.isIOS || uri.scheme != 'https' || uri.host.isEmpty) {
+    if (!Platform.isIOS || !isSupportedUri(uri)) {
       throw UnsupportedError('Liên kết trình duyệt không được hỗ trợ.');
     }
     final runtime = DynamicLibrary.process();

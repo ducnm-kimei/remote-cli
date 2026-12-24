@@ -19,7 +19,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>remote_cli</string>
+	<string>Remote CLI</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -32,12 +32,36 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>NSCameraUsageDescription</key>
-	<string>Chụp ảnh để gửi cho agent phân tích.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>vn.kimei.remotecli.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>remotecli</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Kết nối SSH tới server của bạn trong mạng nội bộ.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Chọn ảnh để gửi cho agent phân tích.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Chụp ảnh để gửi cho agent phân tích.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Dùng micro để nhập prompt bằng giọng nói ngay trên thiết bị.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Chuyển giọng nói thành văn bản ngay trên thiết bị để nhập prompt cho agent.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

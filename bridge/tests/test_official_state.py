@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -48,10 +49,16 @@ class OfficialStateTest(unittest.TestCase):
         return path
 
     def sleeper(self):
-        child = subprocess.Popen(["sleep", "30"], cwd=self.work)
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                 cwd=self.work, stdin=subprocess.PIPE)
         def stop():
-            child.terminate()
-            child.wait(timeout=3)
+            child.stdin.close()
+            try:
+                child.wait(timeout=20)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=20)
         self.addCleanup(stop)
         return child, rc.process_started(child.pid)
 
@@ -76,7 +83,7 @@ class OfficialStateTest(unittest.TestCase):
         self.assertTrue(self.bridge.session(live["id"])["liveOnTerminal"])
         with self.assertRaises(rc.ApiError) as error:
             self.bridge.prompt(live["id"], {"id": "unconfirmed", "text": "fixture"})
-        self.assertEqual(error.exception.code, "session_active")
+        self.assertEqual(error.exception.code, "terminal_busy")
         directory_mtime = path.parent.stat().st_mtime_ns
         self.registry(self.configs[0], sid, child.pid, started, "idle")
         self.assertEqual(path.parent.stat().st_mtime_ns, directory_mtime)
@@ -111,17 +118,18 @@ class OfficialStateTest(unittest.TestCase):
         sid = str(uuid.uuid4())
         paths = [self.registry(config, sid, child.pid, started - 60) for config in self.configs[:2]]
         self.open_bridge()
-        self.assertEqual(self.request("/info")[1]["diagnostics"], {"claudeProcStartMismatches": 0})
+        self.assertEqual(self.request("/info")[1]["diagnostics"]["claudeProcStartMismatches"], 0)
         cached_at = self.bridge.info_at
         for remaining in (2, 1, 0):
             self.bridge.scan_at = None
-            self.request("/sessions?backend=claude")
+            # Task 158 caches identical pages: ask for a fresh one to rescan.
+            self.request("/sessions?backend=claude&refresh=1")
             with mock.patch.object(rc.ClaudeSignals, "snapshot", side_effect=AssertionError("Info rescanned registry")), mock.patch.object(
                     self.bridge.credentials, "status", side_effect=AssertionError("Info bypassed auth cache")):
                 for endpoint in ("/info", "/info?auth=false"):
                     code, info, _ = self.request(endpoint)
                     self.assertEqual(code, 200)
-                    self.assertEqual(info["diagnostics"], {"claudeProcStartMismatches": remaining})
+                    self.assertEqual(info["diagnostics"]["claudeProcStartMismatches"], remaining)
                     self.assertEqual(self.bridge.info_at, cached_at)
             if remaining == 2:
                 self.registry(self.configs[0], sid, child.pid, started)
@@ -144,7 +152,7 @@ class OfficialStateTest(unittest.TestCase):
         self.open_bridge()
         wire = self.bridge.default_account + ":" + sid
         marker = uuid.uuid4().hex + uuid.uuid4().hex
-        for state, expected in (("done", "finished"), ("stopped", "stopped"), ("blocked", "waiting")):
+        for state, expected in (("done", "running"), ("stopped", "stopped"), ("blocked", "waiting")):
             self.job("linked", sid, state=state, detail="Review", tokens={"output": marker})
             self.assertEqual(self.current(wire)["state"], expected)
         self.job("linked", state="busy", linkScanPath=str(transcript),
@@ -172,6 +180,21 @@ class OfficialStateTest(unittest.TestCase):
         with mock.patch.object(rc.json, "loads", side_effect=loads):
             self.bridge.claude_signals[self.bridge.default_account].snapshot()
         self.assertFalse(any(marker in str(text) for text in decoded))
+
+    def test_done_job_requires_a_successfully_completed_transcript(self):
+        sid = str(uuid.uuid4())
+        transcript = self.transcript(self.configs[0], sid, age=0)
+        self.job("linked", sid, state="done")
+        self.open_bridge()
+        wire = self.bridge.default_account + ":" + sid
+        value = self.current(wire)
+        self.assertEqual(value["state"], "running")
+        self.assertFalse(value["turnEnded"])
+        with transcript.open("a") as stream:
+            stream.write('{"type":"result","subtype":"success"}\n')
+        value = self.current(wire)
+        self.assertEqual((value["state"], value["status"]), ("finished", "idle"))
+        self.assertTrue(value["turnEnded"])
 
     def test_key_never_opened_and_symlinks_cannot_escape_config(self):
         child, started = self.sleeper()
@@ -296,7 +319,7 @@ class AgyOfficialStateTest(unittest.TestCase):
                     rc.subprocess, "run", side_effect=subprocess.TimeoutExpired("fixture", 3)):
                 self.assertEqual(adapter.conversation_statuses(), {})
 
-    def test_active_overlay_and_slow_command_does_not_hold_common_lock(self):
+    def test_background_status_probe_does_not_block_sessions_or_common_lock(self):
         fixture = accounts.MultiAccountTest()
         fixture.setUp()
         try:
@@ -305,25 +328,34 @@ class AgyOfficialStateTest(unittest.TestCase):
             adapter = bridge.agy
             sid = str(uuid.uuid4())
             native = {"sessionId": sid, "cwd": str(fixture.work), "title": "Fixture"}
+            adapter.native = [native]
+            adapter.status_rows, adapter.status_at = {sid: "active"}, time.monotonic() - 4
             output = "ID                                    STATUS  SIZE  MODIFIED  TITLE\n" + sid + "  active  1     now       Fixture"
             entered, release = threading.Event(), threading.Event()
             def command(*args, **kwargs):
+                if args and args[0] and args[0][0] == "ps":
+                    return subprocess.CompletedProcess([], 0, "", "")  # The scan is not the probe under test.
                 entered.set()
-                release.wait(2)
+                if not release.wait(20):
+                    raise AssertionError("Agy status probe was not released")
                 return subprocess.CompletedProcess([], 0, output, "")
             adapter.binary = "fixture-agy"
             with mock.patch.object(adapter, "profile"), mock.patch.object(adapter, "login_status", return_value=True), mock.patch.object(
-                    adapter, "list_native", return_value=[native]), mock.patch.object(rc.subprocess, "run", side_effect=command):
-                result = []
-                worker = threading.Thread(target=lambda: result.extend(bridge.sessions("antigravity")))
+                    rc.subprocess, "run", side_effect=command):
+                worker = threading.Thread(target=adapter.conversation_statuses)
                 worker.start()
-                self.assertTrue(entered.wait(2))
-                self.assertTrue(bridge.lock.acquire(timeout=.2))
-                bridge.lock.release()
-                release.set()
-                worker.join(3)
+                try:
+                    self.assertTrue(entered.wait(20), "Agy status probe did not start")
+                    # The request path serves the cached native/status snapshot and
+                    # must not queue behind the CLI probe or hold the common lock.
+                    result = bridge.sessions("antigravity")
+                    self.assertTrue(bridge.lock.acquire(timeout=5), "Agy status probe held the common lock")
+                    bridge.lock.release()
+                    self.assertEqual((result[0]["state"], result[0]["liveOnTerminal"]), ("running", True))
+                finally:
+                    release.set()
+                worker.join(20)
                 self.assertFalse(worker.is_alive())
-                self.assertEqual((result[0]["state"], result[0]["liveOnTerminal"]), ("running", True))
         finally:
             fixture.tearDown()
 

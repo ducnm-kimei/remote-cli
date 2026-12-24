@@ -90,7 +90,7 @@ void main() {
     expect(manager.clientFor(id), isNotNull);
     subscription.close();
     await manager.connect(id);
-    expect(connector.calls, 1);
+    expect(connector.calls, 2);
     expect(ssh.closed, isFalse);
     expect(
       stages,
@@ -228,7 +228,7 @@ void main() {
   });
 
   test(
-    'transport closure changes ready to reconnecting and closes tunnel',
+    'transport closure replaces SSH immediately and preserves ready tunnel',
     () async {
       await repository.save(testServer(hostKeyFingerprint: testFingerprint));
       await manager.connect(id);
@@ -236,13 +236,11 @@ void main() {
       await flushAsync();
       expect(
         container.read(connectionManagerProvider)[id]!.status,
-        ConnectionStatus.reconnecting,
+        ConnectionStatus.ready,
       );
-      expect(
-        container.read(connectionManagerProvider)[id]!.error!.code,
-        ConnectionErrorCode.connectionLost,
-      );
-      expect(tunnel.closed, isTrue);
+      expect(container.read(connectionManagerProvider)[id]!.error, isNull);
+      expect(connector.calls, 3);
+      expect(tunnel.closed, isFalse);
     },
   );
 
@@ -269,4 +267,29 @@ void main() {
     expect(tunnel.closed, isFalse);
     expect(ssh.closed, isFalse);
   });
+
+  test(
+    'bulk authentication failure leaves urgent ready without a second prompt',
+    () async {
+      await repository.save(testServer(hostKeyFingerprint: testFingerprint));
+      final original = open;
+      open = () async {
+        connector.error = const ConnectionFailure(
+          ConnectionErrorCode.authenticationFailed,
+          'Fixture bulk unavailable',
+        );
+        return original();
+      };
+      await manager.connect(id);
+      await flushAsync();
+      final ready = container.read(connectionManagerProvider)[id]!;
+      expect(ready.status, ConnectionStatus.ready);
+      expect(ready.error, isNull);
+      expect(ready.hostKey, isNull);
+      expect(ready.lostPaths, isEmpty);
+      expect(connector.calls, 2);
+      expect(manager.clientFor(id), isNotNull);
+      expect(ssh.closed, isFalse);
+    },
+  );
 }

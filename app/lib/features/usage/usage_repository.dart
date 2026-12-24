@@ -10,6 +10,7 @@ import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/onboarding_models.dart';
 import '../../core/storage/secure_store.dart';
 import '../handoff/handoff_repository.dart';
+import '../lanes/bridge_connection_provider.dart';
 import '../servers/server_repository.dart';
 import 'usage_summary.dart';
 
@@ -165,15 +166,41 @@ class UsageRepository extends AsyncNotifier<UsageData> {
         for (final profile in profiles)
           (() async {
             final client = manager.clientFor(profile.id);
+            final bridge = ref
+                .read(bridgeTransportProvider(profile.id))
+                .asData
+                ?.value
+                ?.client;
             if (connections[profile.id]?.status != ConnectionStatus.ready ||
-                client == null) {
+                (client == null && bridge == null)) {
               stale.add(profile.id);
               return;
             }
-            try {
-              next[profile.id] = await source.load(client, profile.id);
+            final merged = <String, UsageSession>{};
+            var serverLoaded = false;
+            if (client != null) {
+              try {
+                for (final row in await source.load(client, profile.id)) {
+                  merged[row.id] = row;
+                }
+                serverLoaded = true;
+              } catch (_) {}
+            }
+            if (bridge != null) {
+              try {
+                for (final raw in await bridge.usageSessions()) {
+                  final session = UsageSession.fromJson(profile.id, raw);
+                  if (session.id.isNotEmpty) {
+                    merged[session.id] = session;
+                  }
+                }
+                serverLoaded = true;
+              } catch (_) {}
+            }
+            if (serverLoaded) {
+              next[profile.id] = merged.values.toList();
               loaded = true;
-            } catch (_) {
+            } else {
               stale.add(profile.id);
             }
           })(),

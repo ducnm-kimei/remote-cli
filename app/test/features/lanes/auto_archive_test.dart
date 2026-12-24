@@ -134,6 +134,9 @@ void main() {
         final container = ProviderContainer(
           overrides: [
             secureStoreProvider.overrideWithValue(FakeSecureStore()),
+            staleLaneClockProvider.overrideWithValue(
+              () => DateTime.utc(2026, 12, 6, 10, 5),
+            ),
             connectionManagerProvider.overrideWith(() => manager),
             laneClientProvider('mac').overrideWithValue(client),
             bridgeBackendsProvider('mac').overrideWith(
@@ -383,6 +386,9 @@ void main() {
         overrides: [
           secureStoreProvider.overrideWithValue(FakeSecureStore()),
           connectionManagerProvider.overrideWith(() => manager),
+          staleLaneClockProvider.overrideWithValue(
+            () => DateTime.utc(2026, 12, 6, 10, 30),
+          ),
           laneClientProvider('mac').overrideWithValue(client),
           staleLaneTimerFactoryProvider.overrideWithValue(
             (_, _) => _DormantTimer(),

@@ -7,7 +7,13 @@ import 'session_preferences.dart';
 /// Idle alone is never evidence of success. Bridge backends supply a verified
 /// finished state; native OpenCode candidates also need a successful final turn.
 bool canAutoCompleteSession(Lane lane, SessionFlags flags) =>
+    lane.autoArchiveEligible &&
+    const {
+      SessionOrigin.workflow,
+      SessionOrigin.background,
+    }.contains(lane.origin) &&
     !flags.pinned &&
+    flags.completionHoldAt == null &&
     lane.updatedAt.millisecondsSinceEpoch > 0 &&
     !isSessionArchived(lane, flags) &&
     lane.status == LaneStatus.idle &&

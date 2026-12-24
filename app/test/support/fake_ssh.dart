@@ -54,9 +54,28 @@ class FakeExecutor implements RemoteExecutor, RemoteStreamExecutor {
 }
 
 class FakeSshConnection
-    implements SshConnection, RemoteStreamExecutor, RemoteSftpConnection {
+    implements
+        SshConnection,
+        SshHealthProbe,
+        SshReceiveActivity,
+        RemoteStreamExecutor,
+        RemoteSftpConnection {
   final ended = Completer<void>();
   bool closed = false;
+  int pings = 0;
+  Future<void> Function()? onPing;
+  final activity = StreamController<void>.broadcast(sync: true);
+  @override
+  Stream<void> get received => activity.stream;
+  void receiveBytes() => activity.add(null);
+
+  @override
+  Future<void> ping() async {
+    pings++;
+    if (closed || ended.isCompleted) throw StateError('SSH closed');
+    await onPing?.call();
+  }
+
   Future<SshForwardChannel> Function(String host, int port)? forward;
   FutureOr<ExecResult> Function(String command)? execHandler;
   FakeRemoteSftp? sftp;
@@ -69,6 +88,7 @@ class FakeSshConnection
   @override
   Future<void> close() async {
     closed = true;
+    if (!activity.isClosed) unawaited(activity.close());
     if (!ended.isCompleted) ended.complete();
   }
 
@@ -209,8 +229,38 @@ class FakeSshConnector implements SshConnector {
       ),
     );
     cancellation.check();
-    return ssh;
+    if (calls == 1) return ssh;
+    return _ReplicaSsh(ssh)..onPing = ssh.onPing;
   }
+}
+
+// Distinct sockets share the fake remote host, including subclass installers
+// and their mutable state. Closing a replica must not close another path.
+class _ReplicaSsh extends FakeSshConnection {
+  _ReplicaSsh(this.source);
+  final FakeSshConnection source;
+  @override
+  Future<ExecResult> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 10),
+  }) => source.exec(command, timeout: timeout);
+  @override
+  Future<ExecResult> execStreaming(
+    String command, {
+    Duration timeout = const Duration(seconds: 10),
+    List<int>? stdin,
+    required void Function(String chunk) onOutput,
+  }) => source.execStreaming(
+    command,
+    timeout: timeout,
+    stdin: stdin,
+    onOutput: onOutput,
+  );
+  @override
+  Future<SshForwardChannel> forwardLocal(String host, int port) =>
+      source.forwardLocal(host, port);
+  @override
+  Future<RemoteSftp> openSftp() => source.openSftp();
 }
 
 ExecResult execOutput(String stdout, {int exitCode = 0, String stderr = ''}) =>

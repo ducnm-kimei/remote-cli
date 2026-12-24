@@ -7,7 +7,10 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/chat/pending_reply_controller.dart';
+import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/handoff/handoff_controller.dart';
+import 'package:remote_cli/features/handoff/handoff_policy.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/progress/progress_state.dart';
@@ -24,9 +27,19 @@ class _FakeHandoffController extends HandoffController {
   Completer<void>? beforeSendGate;
   Object? beforeSendError;
   bool moved = false;
+  int compactedCalls = 0;
 
   @override
   Map<String, LaneHandoffState> build() => {};
+
+  @override
+  Future<HandoffDecision> compacted(
+    String id, {
+    ChatModel? selectedModel,
+  }) async {
+    compactedCalls++;
+    return const HandoffDecision();
+  }
 
   @override
   Future<bool> beforeSend(
@@ -79,6 +92,78 @@ void main() {
     container.listen(chatControllerProvider(chatKey), (_, _) {});
     await flush();
   }
+
+  test('compaction requires a tap and blocks duplicate actions and sends while pending', () async {
+    await start();
+    expect(client.compactions, 0);
+    client.compactionGate = Completer<void>();
+    final operation = controller().compact();
+    expect(state().compacting, isTrue);
+    await expectLater(controller().compact(), throwsStateError);
+    expect(await controller().send('next'), isFalse);
+    expect(client.compactions, 1);
+    client.compactionGate!.complete();
+    await operation;
+    expect(state().compacting, isFalse);
+    expect(client.prompts, isEmpty);
+  });
+
+  test('compaction refuses running sessions and pending permissions', () async {
+    await start();
+    lanes.emitEvent(
+      chatEvent('session.status', {
+        'status': {'type': 'busy'},
+      }),
+    );
+    await expectLater(controller().compact(), throwsStateError);
+    lanes.emitEvent(
+      chatEvent('session.status', {
+        'status': {'type': 'idle'},
+      }),
+    );
+    lanes.emitEvent(
+      chatEvent('permission.asked', {
+        'id': 'per_1',
+        'permission': 'bash',
+        'patterns': ['pwd'],
+      }),
+    );
+    // Native requests are hidden while the bridge evaluates them, but must
+    // already block compaction during that asynchronous window.
+    await expectLater(controller().compact(), throwsStateError);
+    await container
+        .read(sessionAutomationProvider(chatKey).notifier)
+        .settled('per_1');
+    expect(state().requests, hasLength(1));
+    await expectLater(controller().compact(), throwsStateError);
+    expect(client.compactions, 0);
+  });
+
+  test('queued compaction is not treated as finished', () async {
+    await start();
+    client.compactionOutcome = ContextCompactionOutcome.queued;
+    final outcome = await controller().compact();
+    expect(outcome, ContextCompactionOutcome.queued);
+    expect(client.compactions, 1);
+    expect(handoff.compactedCalls, 0);
+  });
+
+  test('compaction stays in the current session when idle despite recovery or terminal state', () async {
+    await start();
+    lanes.emitEvent(
+      chatEvent('session.updated', {
+        'info': {'needsRecovery': true, 'liveOnTerminal': true},
+      }),
+    );
+    await flush();
+    expect(state().resumeBlocked, isTrue);
+    expect(state().liveOnTerminal, isTrue);
+    await controller().compact();
+    expect(client.compactions, 1);
+    expect(client.prompts, isEmpty);
+    expect(lanes.creations, isEmpty);
+    expect(state().compacting, isFalse);
+  });
 
   test('loads directory-scoped history, pending requests and config; reconnect refreshes', () async {
     client.history = [textMessage('msg_a', 'old')];
@@ -331,20 +416,25 @@ void main() {
       expect(state().replying, isEmpty);
       client.replyGate = null;
       client.failReply = true;
-      await expectLater(
-        controller().replyQuestion(chatQuestion(), [
-          ['A'],
-        ]),
-        throwsStateError,
-      );
-      expect(state().replying, isEmpty);
-      client.failReply = false;
+      // A failed delivery is kept for retry instead of throwing and losing the
+      // answer.
       await controller().replyQuestion(chatQuestion(), [
-        ['B'],
+        ['A'],
       ]);
+      expect(state().replying, isEmpty);
+      final pending = container.read(pendingReplyControllerProvider(chatKey));
+      expect(pending.items['que_1']?.waiting, isTrue);
+      client.failReply = false;
+      await container
+          .read(pendingReplyControllerProvider(chatKey).notifier)
+          .retry('que_1');
       expect(client.replies.last['answers'], [
-        ['B'],
+        ['A'],
       ]);
+      expect(
+        container.read(pendingReplyControllerProvider(chatKey)).items,
+        isEmpty,
+      );
       await controller().stop();
       expect(client.aborts, 1);
       expect(state().stopping, isFalse);
@@ -443,7 +533,6 @@ void main() {
     current = recovering.read(chatControllerProvider(chatKey));
     expect(current.connected, isTrue);
     expect(current.requests.single.id, 'per_1');
-    expect(current.replying, isEmpty);
     expect(current.messages.single.delivery, MessageDelivery.accepted);
     expect(
       replacement.prompts.single['messageID'],
@@ -451,6 +540,8 @@ void main() {
     );
     expect(replacement.prompts, hasLength(1));
     await notifier.replyPermission(chatPermission(), PermissionReply.reject);
-    expect(replacement.replies.single['reply'], 'reject');
+    // The choice made while the old tunnel was failing is delivered once the
+    // replacement client is up; a second tap on the same card is ignored.
+    expect(replacement.replies.single['reply'], 'once');
   });
 }

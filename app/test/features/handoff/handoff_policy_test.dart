@@ -266,12 +266,10 @@ void main() {
       expect(ProviderModelInfo.fromJson('m', {}).contextLimit, 0);
     },
   );
-  test('continuation titles increment only trailing suffix', () {
-    expect(nextLaneTitle('Task'), 'Task (tiếp 1)');
-    expect(nextLaneTitle('Task (tiếp 9)'), 'Task (tiếp 10)');
-    expect(
-      nextLaneTitle('Task (tiếp 2) revised'),
-      'Task (tiếp 2) revised (tiếp 1)',
-    );
+  test('successor keeps the session name without handoff suffixes', () {
+    expect(keptLaneTitle('Task'), 'Task');
+    expect(keptLaneTitle('Task (tiếp 9)'), 'Task');
+    expect(keptLaneTitle('Task (tiếp 1) [bg:msg_1] (tiếp 2)'), 'Task');
+    expect(keptLaneTitle('Task (tiếp 2) revised'), 'Task (tiếp 2) revised');
   });
 }

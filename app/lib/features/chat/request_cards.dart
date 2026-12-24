@@ -1,12 +1,38 @@
+import '../../core/storage/pending_reply_store.dart';
+
+import 'dart:convert';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_v2_adapter.dart';
+import '../../core/opencode/orphan_question.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/widgets.dart';
+import 'permission_automation_policy.dart';
 import 'session_automation.dart';
+
+/// Task 187: where the answer of a question card goes when no server holds it.
+class _OrphanNote extends StatelessWidget {
+  const _OrphanNote(this.note);
+  final String note;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    key: const ValueKey('orphan-question-note'),
+    padding: const EdgeInsets.only(top: 8, bottom: 8),
+    child: Text(
+      note,
+      style: TextStyle(
+        fontSize: 12,
+        height: 1.4,
+        color: IosColors.resolve(IosColors.secondaryLabel, context),
+      ),
+    ),
+  );
+}
 
 class _AutomationReason extends StatelessWidget {
   const _AutomationReason(this.reason);
@@ -154,8 +180,12 @@ class PendingPermissionPanel extends StatefulWidget {
     required this.disabledReason,
     required this.onReply,
     this.notices = const [],
+    this.pending = const {},
+    this.onRetryPending,
   });
   final List<PermissionRequest> requests;
+  final Map<String, PendingReply> pending;
+  final void Function(String requestId)? onRetryPending;
   final Map<String, String> replying;
   final bool enabled;
   final String disabledReason;
@@ -220,7 +250,13 @@ class _PendingPermissionPanelState extends State<PendingPermissionPanel> {
                           PermissionCard(
                             key: ValueKey(request.id),
                             request: request,
-                            replying: widget.replying[request.id],
+                            replying:
+                                widget.replying[request.id] ??
+                                widget.pending[request.id]?.label,
+                            pending: widget.pending[request.id],
+                            onRetryPending: widget.onRetryPending == null
+                                ? null
+                                : () => widget.onRetryPending!(request.id),
                             enabled: widget.enabled,
                             disabledReason: widget.disabledReason,
                             onReply: (reply) => widget.onReply(request, reply),
@@ -337,15 +373,23 @@ class PermissionCard extends StatelessWidget {
     super.key,
     required this.request,
     required this.onReply,
+    this.onAlwaysAllowCommand,
     this.replying,
+    this.pending,
+    this.onRetryPending,
     this.enabled = true,
     this.disabledReason = 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
   });
   final PermissionRequest request;
   final String? replying;
+
+  /// A reply stored for retry; the buttons stay locked until it is delivered.
+  final PendingReply? pending;
+  final VoidCallback? onRetryPending;
   final bool enabled;
   final String disabledReason;
   final void Function(PermissionReply) onReply;
+  final Future<void> Function(String pattern)? onAlwaysAllowCommand;
 
   @override
   Widget build(BuildContext context) {
@@ -371,6 +415,18 @@ class PermissionCard extends StatelessWidget {
     final scope = request.patterns.join(', ');
     final alwaysScope =
         (request.always.isEmpty ? request.patterns : request.always).join(', ');
+    final automationReason = switch (request) {
+      ExplainedPermissionRequest(:final reason) => reason,
+      _ => null,
+    };
+    final suggestedPattern =
+        onAlwaysAllowCommand != null &&
+            canOfferAlwaysAllowRule(
+              command: command,
+              automationReason: automationReason,
+            )
+        ? suggestedAllowPatternForCommand(command)
+        : null;
     return RequestFrame(
       hint: enabled ? 'Chạm một nút là gửi luôn' : disabledReason,
       child: Column(
@@ -417,6 +473,27 @@ class PermissionCard extends StatelessWidget {
             ),
           if (path != null)
             _PermissionDetails(key: ValueKey('${request.id}-path'), text: path),
+          if (jsonString(input['grantRoot']) case final String root)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-root'),
+              text: 'Gốc được yêu cầu: $root',
+            ),
+          if (jsonString(input['environmentId']) case final String environment)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-environment'),
+              text: 'Môi trường: $environment',
+            ),
+          if (input['permissions'] is Map)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-permissions'),
+              text: const JsonEncoder.withIndent('  ')
+                  .convert(input['permissions']),
+            ),
+          if (jsonString(input['reason']) case final String reason)
+            _PermissionDetails(
+              key: ValueKey('${request.id}-reason'),
+              text: reason,
+            ),
           if (scope.isNotEmpty && scope != command && scope != path)
             _PermissionDetails(
               key: ValueKey('${request.id}-scope'),
@@ -428,7 +505,10 @@ class PermissionCard extends StatelessWidget {
           PrimaryButton(
             key: ValueKey('${request.id}-once'),
             busy: enabled && replying == PermissionReply.once.name,
-            onPressed: !enabled || replying != null
+            onPressed:
+                !enabled ||
+                    replying != null ||
+                    !request.allowsReply(PermissionReply.once)
                 ? null
                 : () => onReply(PermissionReply.once),
             child: const Text(
@@ -440,10 +520,13 @@ class PermissionCard extends StatelessWidget {
           Row(
             children: [
               for (final (reply, label) in [
-                (PermissionReply.always, 'Luôn cho phép'),
+                if (request.allowsReply(PermissionReply.always))
+                  (PermissionReply.always, 'Luôn cho phép'),
                 (PermissionReply.reject, 'Từ chối'),
               ]) ...[
-                if (reply == PermissionReply.reject) const SizedBox(width: 8),
+                if (reply == PermissionReply.reject &&
+                    request.allowsReply(PermissionReply.always))
+                  const SizedBox(width: 8),
                 Expanded(
                   child: SecondaryButton(
                     key: ValueKey('${request.id}-${reply.name}'),
@@ -471,9 +554,36 @@ class PermissionCard extends StatelessWidget {
               ],
             ],
           ),
+          if (suggestedPattern != null) ...[
+            const SizedBox(height: 8),
+            SecondaryButton(
+              key: ValueKey('${request.id}-always-allow-rule'),
+              onPressed: !enabled || replying != null
+                  ? null
+                  : () => _showAlwaysAllowDialog(context, suggestedPattern),
+              child: Text(
+                'Luôn cho phép lệnh kiểu này',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: IosColors.resolve(IosColors.accent, context),
+                ),
+              ),
+            ),
+          ],
+          if (pending?.waiting == true)
+            PendingReplyNote(
+              key: ValueKey('${request.id}-pending-reply'),
+              pending: pending!,
+              onRetry: onRetryPending,
+            ),
           const SizedBox(height: 10),
           Text(
-            '“Luôn cho phép” áp dụng cho ${alwaysScope.isEmpty ? 'quyền này' : _permissionPreview(alwaysScope)} đến khi server khởi động lại.',
+            request.allowsReply(PermissionReply.always)
+                ? '“Luôn cho phép” áp dụng cho ${alwaysScope.isEmpty ? 'quyền này' : _permissionPreview(alwaysScope)} đến khi server khởi động lại.'
+                : jsonString(input['approvalScopeReason']) ??
+                      'CLI chỉ hỗ trợ duyệt từng yêu cầu.',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -486,6 +596,57 @@ class PermissionCard extends StatelessWidget {
       ),
     );
   }
+
+  Future<void> _showAlwaysAllowDialog(
+    BuildContext context,
+    String initialPattern,
+  ) async {
+    final controller = TextEditingController(text: initialPattern);
+    final savedPattern = await showCupertinoDialog<String>(
+      context: context,
+      builder: (dialogContext) => CupertinoAlertDialog(
+        title: const Text('Luôn cho phép lệnh kiểu này'),
+        content: Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Sửa mẫu tiền tố lệnh trước khi lưu. Luật sẽ áp dụng khi Auto access tắt và duyệt luôn yêu cầu này một lần.',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 10),
+              CupertinoTextField(
+                key: const ValueKey('always-allow-pattern-input'),
+                controller: controller,
+                autofocus: true,
+                placeholder: 'Ví dụ: npm test',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Huỷ'),
+          ),
+          CupertinoDialogAction(
+            key: const ValueKey('always-allow-pattern-save'),
+            isDefaultAction: true,
+            onPressed: () {
+              final value = controller.text.trim();
+              if (value.isEmpty) return;
+              Navigator.pop(dialogContext, value);
+            },
+            child: const Text('Lưu & duyệt'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (savedPattern == null || savedPattern.isEmpty) return;
+    await onAlwaysAllowCommand?.call(savedPattern);
+  }
 }
 
 class QuestionCard extends StatefulWidget {
@@ -495,9 +656,15 @@ class QuestionCard extends StatefulWidget {
     required this.onReply,
     required this.onReject,
     this.replying,
+    this.pending,
+    this.onRetryPending,
   });
   final QuestionRequest request;
   final String? replying;
+
+  /// A reply stored for retry; the card stays locked until it is delivered.
+  final PendingReply? pending;
+  final VoidCallback? onRetryPending;
   final void Function(List<List<String>>) onReply;
   final VoidCallback onReject;
   @override
@@ -585,6 +752,8 @@ class _QuestionCardState extends State<QuestionCard> {
         const _RequestHeading('AGENT HỎI', Icons.question_mark_rounded),
         if (widget.request case ExplainedQuestionRequest(:final reason))
           _AutomationReason(reason),
+        if (widget.request case OrphanQuestionRequest(:final note))
+          _OrphanNote(note),
         for (var index = 0; index < widget.request.questions.length; index++)
           if (_visible(index)) ...[
             Padding(
@@ -710,6 +879,12 @@ class _QuestionCardState extends State<QuestionCard> {
                 ),
             ],
           ],
+        if (widget.pending?.waiting == true)
+          PendingReplyNote(
+            key: ValueKey('${widget.request.id}-pending-reply'),
+            pending: widget.pending!,
+            onRetry: widget.onRetryPending,
+          ),
         Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
@@ -773,6 +948,52 @@ class _CustomAnswerState extends State<_CustomAnswer> {
               : () => widget.onSend(_text.text),
           icon: const Icon(Icons.send),
         ),
+      ],
+    ),
+  );
+}
+
+/// Shown on a card whose reply is stored locally: waiting for a retry, or
+/// stalled after the automatic retries ran out.
+class PendingReplyNote extends StatelessWidget {
+  const PendingReplyNote({super.key, required this.pending, this.onRetry});
+  final PendingReply pending;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 8),
+    child: Row(
+      children: [
+        if (!pending.stalled) ...[
+          const CupertinoActivityIndicator(radius: 8),
+          const SizedBox(width: 8),
+        ],
+        Expanded(
+          child: Text(
+            pending.stalled
+                ? 'Chưa gửi được câu trả lời. Chạm Thử lại để gửi.'
+                : 'Đang chờ gửi — app sẽ tự thử lại.',
+            key: const ValueKey('pending-reply-text'),
+            style: TextStyle(
+              fontSize: 13,
+              color: IosColors.resolve(
+                pending.stalled
+                    ? IosColors.warningLabel
+                    : IosColors.secondaryLabel,
+                context,
+              ),
+            ),
+          ),
+        ),
+        if (pending.stalled && onRetry != null)
+          CupertinoButton(
+            key: const ValueKey('pending-reply-retry'),
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            minimumSize: const Size(44, 44),
+            onPressed: onRetry,
+            child: const Text('Thử lại'),
+          ),
       ],
     ),
   );

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:developer' as developer;
-import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../features/servers/server_repository.dart';
 import '../agents/agent_backend.dart';
 import '../agents/cli_operation_log.dart';
+import '../agents/codex_backend.dart';
 import '../agents/installable_backend.dart';
 import '../agents/opencode_backend.dart';
 import '../util/redact.dart';
@@ -21,7 +21,11 @@ import '../ssh/host_key_policy.dart';
 import '../ssh/local_forwarder.dart';
 import '../ssh/ssh_connector.dart';
 import 'connection_failure.dart';
+import 'connection_diagnostics.dart';
 import 'reconnect_backoff.dart';
+import 'dual_ssh_connection.dart';
+import 'history_client.dart';
+import 'reconnect_history.dart';
 
 export '../agents/agent_backend.dart' show OpenOpencode, ReopenOpencode;
 
@@ -58,6 +62,10 @@ class ServerConnection {
     this.backends = const {},
     this.cliSetup = CliSetupPhase.none,
     this.enabledBackends = const {AgentBackendId.opencode},
+    this.slowNetwork = false,
+    this.lostPaths = const {},
+    this.reconnectEvents = const [],
+    this.opencodeUpdate,
   });
 
   final ConnectionStatus status;
@@ -77,6 +85,12 @@ class ServerConnection {
   final Map<AgentBackendId, AgentBackendState> backends;
   final CliSetupPhase cliSetup;
   final Set<AgentBackendId> enabledBackends;
+  final bool slowNetwork;
+  final Set<SshPathKind> lostPaths;
+  final List<SshPathEvent> reconnectEvents;
+
+  /// Installed versus running opencode, as last observed over SSH.
+  final OpencodeUpdateStatus? opencodeUpdate;
 
   Set<AgentBackendId> get readyBackends => status != ConnectionStatus.ready
       ? const {}
@@ -105,9 +119,18 @@ class ServerConnection {
     nextRetryAt: nextRetryAt,
     lastError: lastError,
     restartStatus: restartStatus,
+    opencodeUpdate: opencodeUpdate,
     backends: Map.unmodifiable(attempt.backends),
     cliSetup: attempt.cliSetup,
     enabledBackends: Set.unmodifiable(attempt.enabledBackends),
+    slowNetwork:
+        attempt.routes?.urgent.slow == true ||
+        attempt.routes?.bulk.slow == true,
+    lostPaths: {
+      if (attempt.routes?.urgent.lost == true) SshPathKind.urgent,
+      if (attempt.routes?.bulk.lost == true) SshPathKind.bulk,
+    },
+    reconnectEvents: List.unmodifiable(attempt.reconnectEvents),
   );
 
   bool get isBusy =>
@@ -138,6 +161,7 @@ final agentBackendsProvider = Provider<Map<AgentBackendId, AgentBackend>>(
     AgentBackendId.antigravity: const InstallableBackend(
       AgentBackendId.antigravity,
     ),
+    AgentBackendId.codex: const CodexBackend(),
   },
 );
 
@@ -159,6 +183,8 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
   final _attempts = <String, _ConnectionAttempt>{};
   final _manuallyDisconnected = <String>{};
   final _cleanups = <String, Future<void>>{};
+  final _transportRetries = StreamController<String>.broadcast();
+  Stream<String> get transportRetries => _transportRetries.stream;
   Set<ConnectivityResult>? _lastConnectivity;
   bool _networkAvailable = true;
   bool _restored = false;
@@ -172,12 +198,15 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         unawaited(attempt.close());
       }
       _attempts.clear();
+      unawaited(_transportRetries.close());
     });
     return const {};
   }
 
-  OpencodeClient? clientFor(String serverId) =>
-      _attempts[serverId]?.opencode?.client;
+  OpencodeClient? clientFor(String serverId) {
+    final client = _attempts[serverId]?.opencode?.client;
+    return client == null ? null : controlClient(client);
+  }
 
   AgentSessionClient? sessionClientFor(
     String serverId,
@@ -210,7 +239,13 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     );
   }
 
-  Future<void> restartOpencode(String serverId) async {
+  Future<void> restartOpencode(String serverId) =>
+      _reconnectOpencode(serverId, forceRestart: true);
+
+  Future<void> _reconnectOpencode(
+    String serverId, {
+    required bool forceRestart,
+  }) async {
     if (state[serverId]?.isBusy == true ||
         state[serverId]?.operationBusy == true) {
       return;
@@ -223,7 +258,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       serverId,
       _ConnectionAttempt()
         ..cleanup = cleanup
-        ..forceRestart = true,
+        ..forceRestart = forceRestart,
       reconnecting: false,
     );
   }
@@ -282,6 +317,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           'Thiếu thông tin xác thực. Hãy sửa server và nhập lại.',
         );
       }
+      final sshWatch = Stopwatch()..start();
       final ssh = await ref
           .read(sshConnectorProvider)
           .connect(
@@ -367,19 +403,68 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
               return true;
             },
           );
+      ref.read(connectionDiagnosticsProvider)(
+        'step=ssh result=ok elapsedMs=${sshWatch.elapsedMilliseconds}',
+      );
       if (attempt.cancellation.isCancelled) {
         await ssh.close();
         attempt.cancellation.check();
       }
-      attempt.ssh = ssh;
+      final routes = DualSshConnection(
+        initial: ssh,
+        connect: (cancellation) async {
+          final latest = await repository.get(serverId);
+          cancellation.check();
+          if (latest == null || latest.hostKeyFingerprint == null) {
+            throw const ConnectionCancelled();
+          }
+          return ref
+              .read(sshConnectorProvider)
+              .connect(
+                profile: latest,
+                secret: attempt.secret!,
+                cancellation: cancellation,
+                onVerifyHostKey: (key) async {
+                  cancellation.check();
+                  if (const HostKeyPolicy().evaluate(
+                        latest.hostKeyFingerprint,
+                        key.fingerprint,
+                      ) !=
+                      HostKeyDecision.trusted) {
+                    throw _changedKey(
+                      latest.hostKeyFingerprint!,
+                      key.fingerprint,
+                    );
+                  }
+                  return true;
+                },
+              );
+        },
+        onChange: () {
+          if (_isCurrent(serverId, attempt) && state[serverId] != null) {
+            _set(serverId, attempt, state[serverId]!);
+          }
+        },
+        onEvent: (event) {
+          if (!_isCurrent(serverId, attempt)) return;
+          attempt.reconnectEvents.add(event);
+          ref.read(reconnectHistoryProvider(serverId).notifier).record(event);
+          if (event.path == SshPathKind.urgent &&
+              event.reason == 'replacement_ready') {
+            _transportRetries.add(serverId);
+          }
+          if (attempt.reconnectEvents.length > 100) {
+            attempt.reconnectEvents.removeAt(0);
+          }
+          ref.read(connectionDiagnosticsProvider)(
+            'reconnect path=${event.path.name} reason=${event.reason} at=${event.at.toIso8601String()}',
+          );
+        },
+      );
+      attempt.routes = routes;
+      attempt.ssh = routes;
       attempt.enabledBackends = profile.enabledBackends;
       attempt.cancellation.check();
-      unawaited(
-        ssh.done.then<void>(
-          (_) => _connectionLost(serverId, attempt),
-          onError: (Object _) => _connectionLost(serverId, attempt),
-        ),
-      );
 
       if (!profile.hasSelectedBackends || profile.cliChoiceVersion < 1) {
         attempt.cliSetup = CliSetupPhase.detecting;
@@ -398,7 +483,12 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         );
         await attempt.cancellation.bind(attempt.backendAnswer!.future);
         attempt.backendAnswer = null;
-        await _prepareEnabledBackends(serverId, attempt, installOpencode: true);
+        await _prepareEnabledBackends(
+          serverId,
+          attempt,
+          installOpencode: true,
+          installCodex: true,
+        );
         attempt.cliSetup = CliSetupPhase.complete;
       } else {
         await _prepareEnabledBackends(serverId, attempt);
@@ -409,6 +499,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       if (!attempt.enabledBackends.contains(AgentBackendId.opencode) ||
           attempt.backends[AgentBackendId.opencode]?.availability ==
               AgentAvailability.failed) {
+        attempt.reconnecting = false;
+        attempt.reconnectAttempt = 0;
+        attempt.lossHandled = false;
         _set(
           serverId,
           attempt,
@@ -418,12 +511,13 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           ),
         );
         unawaited(_rememberConnected(serverId));
+        routes.startBulk();
         return;
       }
       await _openAttempt(
         serverId,
         attempt,
-        ssh,
+        routes,
         knownBinary: reconnecting ? attempt.knownBinary : null,
       );
     } on ConnectionCancelled {
@@ -523,8 +617,11 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     if (attempt.detectingBackends) return;
     attempt.detectingBackends = true;
     final previousPhase = attempt.cliSetup;
-    attempt.cliSetup = CliSetupPhase.detecting;
-    _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+    final silentRefresh = previousPhase == CliSetupPhase.complete;
+    if (!silentRefresh) {
+      attempt.cliSetup = CliSetupPhase.detecting;
+      _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+    }
     for (final backend in ref.read(agentBackendsProvider).values) {
       try {
         final detected = await attempt.cancellation.bind(backend.detect(ssh));
@@ -540,7 +637,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           attempt,
         );
       }
-      _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+      if (!silentRefresh) {
+        _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+      }
     }
     attempt.detectingBackends = false;
     attempt.cliSetup = previousPhase;
@@ -592,6 +691,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         serverId,
         attempt,
         installOpencode: attempt.opencode == null,
+        installCodex: true,
       );
       attempt.cliSetup = CliSetupPhase.complete;
       if (selected.contains(AgentBackendId.opencode) &&
@@ -610,6 +710,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             protocol: current?.protocol ?? OpencodeProtocol.v1,
             localPort: attempt.opencode?.localPort,
             operationLog: current?.operationLog ?? '',
+            opencodeUpdate: current?.opencodeUpdate,
           ),
         );
       }
@@ -633,6 +734,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     String id,
     _ConnectionAttempt attempt, {
     bool installOpencode = false,
+    bool installCodex = false,
   }) async {
     final backends = ref.read(agentBackendsProvider);
     for (final backendId in attempt.enabledBackends) {
@@ -645,6 +747,10 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             ? await attempt.cancellation.bind(backend.detect(attempt.ssh!))
             : cached;
         if (!detected.installed) {
+          if (backendId == AgentBackendId.codex && !installCodex) {
+            attempt.backends[backendId] = detected;
+            continue;
+          }
           attempt.cliSetup = CliSetupPhase.preparing;
           attempt.backends[backendId] = const AgentBackendState(
             availability: AgentAvailability.installing,
@@ -754,6 +860,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           final safe = _appendOperationLog(serverId, attempt, chunk);
           if (safe.isNotEmpty) onOutput?.call(safe);
         },
+        ensureV2Password: () => ref
+            .read(serverRepositoryProvider.notifier)
+            .ensureOpencodePassword(serverId),
       );
       final tail = _finishOperationLog(serverId, attempt);
       if (tail.isNotEmpty) onOutput?.call(tail);
@@ -814,6 +923,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           operationBusy: current?.operationBusy ?? false,
           operationLog: current?.operationLog ?? '',
           restartStatus: current?.restartStatus ?? OpencodeRestartStatus.none,
+          opencodeUpdate: current?.opencodeUpdate,
         ),
       );
     }
@@ -882,11 +992,57 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         restartStatus: attempt.recovery.used
             ? OpencodeRestartStatus.succeeded
             : OpencodeRestartStatus.none,
+        opencodeUpdate: opened.update,
       ),
     );
     attempt.recovery = OpencodeRecoveryBudget();
     attempt.forceRestart = false;
+    _scheduleStaleCheck(serverId, attempt);
     unawaited(_rememberConnected(serverId));
+    attempt.routes?.startBulk();
+  }
+
+  /// A server kept on an old opencode because it was busy is restarted at the
+  /// next check that finds it idle.
+  void _scheduleStaleCheck(String serverId, _ConnectionAttempt attempt) {
+    attempt.staleTimer?.cancel();
+    attempt.staleTimer = null;
+    if (state[serverId]?.opencodeUpdate?.upgrade != true) return;
+    attempt.staleTimer = Timer(const Duration(minutes: 1), () async {
+      if (!_isCurrent(serverId, attempt)) return;
+      if (attempt.running || state[serverId]?.operationBusy == true) {
+        _scheduleStaleCheck(serverId, attempt);
+        return;
+      }
+      if (state[serverId]?.status != ConnectionStatus.ready) return;
+      final opened = attempt.opencode;
+      final ssh = attempt.ssh;
+      if (opened == null || ssh == null) return;
+      try {
+        final idle =
+            await OpencodeBootstrap(
+              ssh,
+              cancellation: attempt.cancellation,
+            ).serverIsIdle(
+              protocol: opened.protocol,
+              password: opened.serverPassword,
+            );
+        if (!_isCurrent(serverId, attempt)) return;
+        if (idle &&
+            !attempt.running &&
+            state[serverId]?.operationBusy != true &&
+            state[serverId]?.status == ConnectionStatus.ready) {
+          // The reconnect probes versions and activity again before stopping.
+          await _reconnectOpencode(serverId, forceRestart: false);
+          return;
+        }
+      } on ConnectionCancelled {
+        return;
+      } catch (_) {
+        // Stay on the running server; the next check reads it again.
+      }
+      _scheduleStaleCheck(serverId, attempt);
+    });
   }
 
   void _beginOperation(String id, _ConnectionAttempt attempt) {
@@ -905,6 +1061,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationBusy: true,
         operationLog: '',
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
   }
@@ -931,6 +1088,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationBusy: true,
         operationLog: log.text,
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
     return log.text.startsWith(current.operationLog)
@@ -977,6 +1135,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationLog: current.operationLog,
         operationError: displayFailure.message,
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
   }
@@ -1006,20 +1165,6 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     final cleanup = attempt?.close() ?? _cleanups[serverId];
     if (cleanup != null) _cleanups[serverId] = cleanup;
     await cleanup;
-  }
-
-  Future<void> _connectionLost(String id, _ConnectionAttempt attempt) async {
-    if (!_isCurrent(id, attempt) || attempt.lossHandled) return;
-    attempt.lossHandled = true;
-    await _queueReconnect(
-      id,
-      attempt,
-      const ConnectionFailure(
-        ConnectionErrorCode.connectionLost,
-        'Mất kết nối. Đang thử kết nối lại…',
-      ),
-      attempt.reconnectAttempt + 1,
-    );
   }
 
   Future<void> _queueReconnect(
@@ -1072,7 +1217,16 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
 
   void retryNow(String serverId) {
     final attempt = _attempts[serverId];
-    if (attempt == null || !attempt.reconnecting || attempt.running) return;
+    if (attempt == null || attempt.running) return;
+    if (!attempt.reconnecting) {
+      if (attempt.routes case final routes?) {
+        if (routes.urgent.lost) routes.urgent.replace('manual_retry');
+        if (routes.bulk.lost) routes.bulk.replace('manual_retry');
+      }
+      _transportRetries.add(serverId);
+      unawaited(checkHealth(serverId));
+      return;
+    }
     attempt.retryTimer?.cancel();
     attempt.retryTimer = null;
     unawaited(
@@ -1085,55 +1239,228 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     );
   }
 
-  void reportSseFailure(String serverId) {
-    final attempt = _attempts[serverId];
-    if (attempt != null && state[serverId]?.status == ConnectionStatus.ready) {
-      unawaited(_connectionLost(serverId, attempt));
-    }
+  void reportSseFailure(String serverId, {String backend = 'opencode'}) {
+    unawaited(checkHealth(serverId, backend: backend));
   }
 
-  Future<void> checkHealth(String serverId) async {
+  // Providers that own additional tunnels register the health endpoint for that
+  // tunnel. The registration cannot outlive its connection attempt.
+  void Function() registerHealthProbe(
+    String serverId,
+    String backend,
+    Future<void> Function() probe,
+  ) {
+    final attempt = _attempts[serverId];
+    if (attempt == null) return () {};
+    attempt.healthProbes[backend] = probe;
+    return () {
+      if (identical(attempt.healthProbes[backend], probe)) {
+        attempt.healthProbes.remove(backend);
+      }
+    };
+  }
+
+  Future<void> checkHealth(String serverId, {String? backend}) {
     final attempt = _attempts[serverId];
     if (attempt == null ||
         attempt.reconnecting ||
         attempt.running ||
-        attempt.checkingHealth) {
-      return;
+        state[serverId]?.status != ConnectionStatus.ready) {
+      return Future.value();
     }
-    final client = attempt.opencode?.client;
-    if (client == null) return;
-    attempt.checkingHealth = true;
+    return attempt.healthCheck ??= _probeHealth(
+      serverId,
+      attempt,
+      backend,
+    ).whenComplete(() => attempt.healthCheck = null);
+  }
+
+  Future<void> _probeHealth(
+    String serverId,
+    _ConnectionAttempt attempt,
+    String? backend,
+  ) async {
+    final log = ref.read(connectionDiagnosticsProvider);
+    final probes = <String, Future<void> Function()>{
+      if (attempt.opencode case final connection?)
+        'opencode': () async {
+          await connection.client.health();
+        },
+      ...attempt.healthProbes,
+    };
+    final ordered = {
+      if (backend != null && probes.containsKey(backend)) backend,
+      ...probes.keys,
+    };
     try {
-      // A busy opencode (long tool call, compaction, queued requests) can miss
-      // a single short probe. Only treat repeated timeouts/socket errors as a
-      // lost tunnel so an active lane is not torn down and reconnected while it
-      // is still working.
-      for (var probe = 1; ; probe++) {
-        try {
-          final health = await client.health();
-          if (!health.healthy) {
-            throw const FormatException('Health unavailable.');
-          }
-          return;
-        } catch (error) {
-          final transient =
-              error is TimeoutException || error is SocketException;
-          if (probe > 1 || !transient || !_isCurrent(serverId, attempt)) {
-            await _connectionLost(serverId, attempt);
+      for (final name in ordered) {
+        for (var probe = 0; probe < 2; probe++) {
+          if (!_isCurrent(serverId, attempt)) return;
+          try {
+            await attempt.cancellation.bind(
+              measureConnectionStep(
+                log,
+                'probe.$name',
+                () => probes[name]!().timeout(const Duration(seconds: 3)),
+              ),
+            );
             return;
+          } catch (error) {
+            // Any HTTP response (including 5xx/auth/invalid JSON) demonstrates
+            // a live tunnel. Backend health is not SSH health.
+            if (error is OpencodeHttpException || error is FormatException) {
+              return;
+            }
+            if (probe == 0) {
+              await attempt.cancellation.bind(
+                Future<void>.delayed(const Duration(milliseconds: 250)),
+              );
+            }
           }
-          await Future<void>.delayed(const Duration(milliseconds: 250));
         }
       }
-    } finally {
-      attempt.checkingHealth = false;
+      // HTTP timeouts can be caused by a busy backend or main isolate. Only an
+      // independent SSH ping failing twice can authorize replacing transport.
+      for (var probe = 0; probe < 2; probe++) {
+        if (!_isCurrent(serverId, attempt)) return;
+        try {
+          await attempt.cancellation.bind(
+            measureConnectionStep(log, 'probe.ssh', () => attempt.ssh!.probe()),
+          );
+          return;
+        } catch (_) {
+          if (probe == 1) return;
+          // Yield before a fresh ping; do not treat a delayed timer callback as
+          // immediate proof of network loss after foreground/decode/render work.
+          await attempt.cancellation.bind(
+            Future<void>.delayed(const Duration(milliseconds: 250)),
+          );
+        }
+      }
+    } on ConnectionCancelled {
+      // Superseded/disconnected attempts cannot close their replacement.
     }
   }
 
-  Future<void> checkAllHealth() =>
-      Future.wait([for (final id in _attempts.keys.toList()) checkHealth(id)]);
+  Future<void> checkAllHealth() async {
+    await Future.wait([
+      for (final id in _attempts.keys.toList())
+        () async {
+          if (_attempts[id]?.reconnecting == true) {
+            retryNow(id);
+          } else {
+            _transportRetries.add(id);
+            await checkHealth(id);
+          }
+        }(),
+    ]);
+  }
+
+  /// Active resync for one server: reconnects if disconnected/reconnecting,
+  /// or probes the live tunnel and replaces stale SSH routes immediately
+  /// (e.g. after iOS wakes from sleep or user taps the Đồng bộ button).
+  Future<void> resync(
+    String serverId, {
+    String reason = 'manual_retry',
+    bool force = false,
+  }) async {
+    if (force) {
+      await disconnect(serverId);
+      await connect(serverId);
+      return;
+    }
+    final current = state[serverId];
+    final attempt = _attempts[serverId];
+    if (attempt == null ||
+        current == null ||
+        current.status == ConnectionStatus.idle ||
+        current.status == ConnectionStatus.failed) {
+      await connect(serverId);
+      return;
+    }
+    if (attempt.reconnecting) {
+      retryNow(serverId);
+      return;
+    }
+    if (attempt.running || current.status != ConnectionStatus.ready) {
+      return;
+    }
+    _transportRetries.add(serverId);
+    final alive = await _isTunnelResponsive(serverId, attempt);
+    if (!alive && _isCurrent(serverId, attempt)) {
+      if (attempt.routes != null) {
+        attempt.routes!.urgent.replace(reason);
+        attempt.routes!.bulk.replace(reason);
+      } else {
+        await connect(serverId);
+      }
+    }
+  }
+
+  Future<bool> _isTunnelResponsive(
+    String serverId,
+    _ConnectionAttempt attempt,
+  ) async {
+    final probes = <Future<void> Function()>[
+      if (attempt.opencode case final connection?)
+        () async {
+          await connection.client.health();
+        },
+      ...attempt.healthProbes.values,
+    ];
+    for (final probe in probes) {
+      if (!_isCurrent(serverId, attempt)) return true;
+      try {
+        await attempt.cancellation.bind(
+          probe().timeout(const Duration(seconds: 3)),
+        );
+        return true;
+      } on OpencodeHttpException {
+        return true;
+      } on FormatException {
+        return true;
+      } on ConnectionCancelled {
+        return true;
+      } catch (_) {
+        // Try next probe or fall back to SSH ping.
+      }
+    }
+    final ssh = attempt.ssh;
+    if (ssh == null) return false;
+    try {
+      await attempt.cancellation.bind(
+        ssh.probe().timeout(const Duration(seconds: 3)),
+      );
+      return true;
+    } on ConnectionCancelled {
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> resyncAll({
+    String reason = 'manual_retry',
+    bool force = false,
+  }) async {
+    final ids = <String>{
+      ..._attempts.keys,
+      ...state.entries
+          .where(
+            (e) =>
+                e.value.status == ConnectionStatus.failed ||
+                e.value.status == ConnectionStatus.ready ||
+                e.value.status == ConnectionStatus.reconnecting,
+          )
+          .map((e) => e.key),
+    };
+    await Future.wait([
+      for (final id in ids) resync(id, reason: reason, force: force),
+    ]);
+  }
 
   void networkChanged(List<ConnectivityResult> results) {
+    final hadConnectivity = _lastConnectivity != null;
     final current = results.toSet();
     final changed =
         _lastConnectivity == null ||
@@ -1149,7 +1476,10 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       if (entry.value.reconnecting) {
         if (available) retryNow(entry.key);
       } else {
-        unawaited(checkHealth(entry.key));
+        if (available && (hadConnectivity || restored)) {
+          entry.value.routes?.urgent.replace('network_changed');
+          entry.value.routes?.bulk.replace('network_changed');
+        }
       }
     }
   }
@@ -1348,6 +1678,8 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
 class _ConnectionAttempt {
   final cancellation = ConnectionCancellation();
   SshConnection? ssh;
+  DualSshConnection? routes;
+  final reconnectEvents = <SshPathEvent>[];
   OpencodeConnection? opencode;
   final agentConnections = <AgentBackendId, AgentBackendConnection>{};
   final backends = <AgentBackendId, AgentBackendState>{};
@@ -1363,9 +1695,11 @@ class _ConnectionAttempt {
   bool reconnecting = false;
   bool running = false;
   bool lossHandled = false;
-  bool checkingHealth = false;
+  Future<void>? healthCheck;
+  final healthProbes = <String, Future<void> Function()>{};
   Future<void>? cleanup;
   ServerSecret? secret;
+  Timer? staleTimer;
   ConnectionStep? activeStep;
   Stopwatch? stepWatch;
   OpencodeRecoveryBudget recovery = OpencodeRecoveryBudget();
@@ -1378,6 +1712,8 @@ class _ConnectionAttempt {
   Future<void> _close() async {
     retryTimer?.cancel();
     retryTimer = null;
+    staleTimer?.cancel();
+    staleTimer = null;
     cancellation.cancel();
     final answer = hostKeyAnswer;
     if (answer != null && !answer.isCompleted) answer.complete(false);

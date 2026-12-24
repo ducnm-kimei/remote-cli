@@ -69,6 +69,14 @@ class _ProviderProfileFormDialogState
   late final _maxTurns = TextEditingController(
     text: widget.profile?.maxTurns?.toString() ?? '',
   );
+  late final _contextLimit = TextEditingController(
+    text: (widget.profile?.contextLimit ?? ProviderProfile.defaultContextLimit)
+        .toString(),
+  );
+  late final _outputLimit = TextEditingController(
+    text: (widget.profile?.outputLimit ?? ProviderProfile.defaultOutputLimit)
+        .toString(),
+  );
   late String _npm =
       widget.profile?.npm ?? ProviderNpm.openaiCompatible.packageName;
   late bool _setAsDefault = widget.profile?.setAsDefault ?? false;
@@ -91,6 +99,8 @@ class _ProviderProfileFormDialogState
     _defaultModel.dispose();
     _secret.dispose();
     _maxTurns.dispose();
+    _contextLimit.dispose();
+    _outputLimit.dispose();
     for (final header in _headers) {
       header.dispose();
     }
@@ -153,6 +163,11 @@ class _ProviderProfileFormDialogState
                         controller: _providerKey,
                         enabled: !_saving,
                         autocorrect: false,
+                        enableSuggestions: false,
+                        obscureText: ProviderProfile.looksLikeApiKey(
+                          _providerKey.text,
+                        ),
+                        onChanged: (_) => setState(() {}),
                         decoration: const InputDecoration(
                           labelText: 'Khoá provider',
                           hintText: 'xingchi',
@@ -164,6 +179,11 @@ class _ProviderProfileFormDialogState
                             ? 'Chỉ dùng chữ thường, số và dấu gạch ngang.'
                             : null,
                       ),
+                      if (ProviderProfile.looksLikeApiKey(_providerKey.text))
+                        const Text(
+                          'Khoá provider trông giống API key. Hãy dùng tên định danh như xingchi; nhập bí mật vào ô API key.',
+                          key: ValueKey('provider-key-warning'),
+                        ),
                       const SizedBox(height: 12),
                       DropdownButtonFormField<String>(
                         key: const ValueKey('provider-npm'),
@@ -189,6 +209,7 @@ class _ProviderProfileFormDialogState
                         enabled: !_saving && !_fetching,
                         keyboardType: TextInputType.url,
                         autocorrect: false,
+                        onChanged: (_) => setState(() {}),
                         decoration: const InputDecoration(
                           labelText: 'Base URL',
                         ),
@@ -202,6 +223,14 @@ class _ProviderProfileFormDialogState
                           return null;
                         },
                       ),
+                      if (_npm == ProviderNpm.anthropic.packageName &&
+                          !(Uri.tryParse(_baseURL.text.trim())?.pathSegments
+                                  .contains('v1') ??
+                              false))
+                        const Text(
+                          'NPM Anthropic thường cần Base URL có /v1. Kiểm tra URL của nhà cung cấp trước khi lưu.',
+                          key: ValueKey('provider-anthropic-url-warning'),
+                        ),
                       const SizedBox(height: 12),
                       TextFormField(
                         key: const ValueKey('provider-api-key'),
@@ -283,6 +312,34 @@ class _ProviderProfileFormDialogState
                             value == null ||
                                 value.trim().isEmpty ||
                                 (int.tryParse(value.trim()) ?? 0) > 0
+                            ? null
+                            : 'Nhập số nguyên lớn hơn 0.',
+                      ),
+                      const SizedBox(height: 8),
+                      TextFormField(
+                        key: const ValueKey('provider-context-limit'),
+                        controller: _contextLimit,
+                        enabled: !_saving,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Giới hạn context (token)',
+                        ),
+                        validator: (value) =>
+                            (int.tryParse(value?.trim() ?? '') ?? 0) > 0
+                            ? null
+                            : 'Nhập số nguyên lớn hơn 0.',
+                      ),
+                      const SizedBox(height: 8),
+                      TextFormField(
+                        key: const ValueKey('provider-output-limit'),
+                        controller: _outputLimit,
+                        enabled: !_saving,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Giới hạn output (token)',
+                        ),
+                        validator: (value) =>
+                            (int.tryParse(value?.trim() ?? '') ?? 0) > 0
                             ? null
                             : 'Nhập số nguyên lớn hơn 0.',
                       ),
@@ -427,6 +484,8 @@ class _ProviderProfileFormDialogState
     headers: _headerValues,
     setAsDefault: widget.allowSetDefault && _setAsDefault,
     maxTurns: int.tryParse(_maxTurns.text.trim()),
+    contextLimit: int.tryParse(_contextLimit.text.trim()) ?? 0,
+    outputLimit: int.tryParse(_outputLimit.text.trim()) ?? 0,
   );
 
   Future<void> _fetchModels() async {

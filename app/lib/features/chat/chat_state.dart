@@ -1,4 +1,6 @@
 import '../../core/opencode/chat_models.dart';
+import '../../core/opencode/orphan_question.dart';
+import '../../core/agents/session_classification.dart';
 import '../progress/progress_state.dart';
 import 'agent_timeline.dart';
 
@@ -21,21 +23,38 @@ class ChatState {
     this.connected = false,
     this.synchronizing = false,
     this.resumeBlocked = false,
+    this.recoveryPromptIds = const {},
     this.liveOnTerminal = false,
     this.liveKind,
+    this.sessionState,
     this.waitingFor,
     this.requestNotice,
     this.stopping = false,
+    this.compacting = false,
     this.error,
     this.sessionError,
     this.authRequired = false,
     this.options = const ChatOptions(),
+    this.sessionModel,
     this.revision = 0,
+    this.answeredOrphans = const {},
     Map<String, PartAddress> requestAnchors = const {},
     Map<ProgressEntry, PartAddress> progressAnchors = const {},
     AgentTimeline? agentTimeline,
-  }) : messages = List.unmodifiable(messages),
-       requests = List.unmodifiable(requests),
+    // False only when copyWith reuses the already-frozen list, preserving its
+    // identity for memoized projections.
+    bool freezeMessages = true,
+  }) : messages = freezeMessages ? List.unmodifiable(messages) : messages,
+       requests = List.unmodifiable(
+         syncOrphanQuestions(
+           requests,
+           messages,
+           sessionId: sessionId,
+           holderAlive:
+               status == 'busy' || status == 'retry' || liveKind == 'headless',
+           answered: answeredOrphans,
+         ),
+       ),
        replying = Map.unmodifiable(replying),
        todos = List.unmodifiable(todos),
        progressEntries = List.unmodifiable(progressEntries),
@@ -45,7 +64,16 @@ class ChatState {
            agentTimeline ??
            AgentTimeline.build(
              messages,
-             requests: requests,
+             requests: syncOrphanQuestions(
+               requests,
+               messages,
+               sessionId: sessionId,
+               holderAlive:
+                   status == 'busy' ||
+                   status == 'retry' ||
+                   liveKind == 'headless',
+               answered: answeredOrphans,
+             ),
              progressEntries: progressEntries,
              requestAnchors: requestAnchors,
              progressAnchors: progressAnchors,
@@ -72,23 +100,52 @@ class ChatState {
   final bool connected;
   final bool synchronizing;
   final bool resumeBlocked;
+  final Set<String> recoveryPromptIds;
   final bool liveOnTerminal;
   final String? liveKind;
+  final AgentSessionState? sessionState;
+  bool get externalReadOnly =>
+      sessionId.startsWith('codex:') && (liveOnTerminal || liveKind != null);
+  bool get terminalBusy =>
+      externalReadOnly ||
+      sessionId.startsWith('claude:') &&
+          liveOnTerminal &&
+          liveKind != 'headless' &&
+          (sessionState == AgentSessionState.running ||
+              sessionState == AgentSessionState.waiting);
   final String? waitingFor;
   final String? requestNotice;
-  bool get canReply => connected && !synchronizing;
+  bool get canReply => connected && !synchronizing && !stopping && !compacting;
   bool get active => connected && !synchronizing && busy;
   final bool stopping;
+  final bool compacting;
   final String? error;
   final String? sessionError;
   final bool authRequired;
   final ChatOptions options;
+  final String? sessionModel;
   final int revision;
+
+  /// Task 187: orphan question cards the user already answered or skipped.
+  final Set<String> answeredOrphans;
+
+  ChatModel? get sessionChatModel {
+    final id = sessionModel;
+    if (id == null || id.isEmpty) return null;
+    return options.models
+            .where((model) => model.id == id || model.modelId == id)
+            .firstOrNull ??
+        ChatModel(providerId: '', modelId: id);
+  }
+
   bool get busy => status == 'busy' || status == 'retry';
 
   bool get thinking {
     if (!active) return false;
-    final latest = messages.lastOrNull;
+    // A worker progress card is not part of the conversation turn.
+    final latest = messages
+        .where((m) => !m.parts.any((p) => p.type == 'workerTask'))
+        .lastOrNull;
     if (latest == null || latest.info.role != 'assistant') return true;
     if (latest.info.error != null) return false;
     if (latest.info.completedAt == null) return true;
@@ -137,6 +194,12 @@ class ChatState {
       ?.info
       .agent;
 
+  static bool _holderAlive(String status, String? liveKind) =>
+      status == 'busy' || status == 'retry' || liveKind == 'headless';
+
+  static bool _sameRequests(List<ChatRequest> a, List<ChatRequest> b) =>
+      a.length == b.length && a.indexed.every((e) => identical(e.$2, b[e.$1]));
+
   ChatState copyWith({
     List<ChatMessage>? messages,
     List<ChatRequest>? requests,
@@ -153,18 +216,24 @@ class ChatState {
     bool? connected,
     bool? synchronizing,
     bool? resumeBlocked,
+    Set<String>? recoveryPromptIds,
     bool? liveOnTerminal,
     String? liveKind,
+    AgentSessionState? sessionState,
     bool clearLiveKind = false,
     String? waitingFor,
     bool clearWaitingFor = false,
     String? requestNotice,
     bool? stopping,
+    bool? compacting,
     String? error,
     String? sessionError,
     bool? authRequired,
     ChatOptions? options,
+    String? sessionModel,
+    bool clearSessionModel = false,
     int? revision,
+    Set<String>? answeredOrphans,
     bool clearError = false,
     bool clearSessionError = false,
     bool clearStatusMessage = false,
@@ -174,6 +243,7 @@ class ChatState {
   }) => ChatState(
     sessionId: sessionId,
     messages: messages ?? this.messages,
+    freezeMessages: messages != null,
     requests: requests ?? this.requests,
     replying: replying ?? this.replying,
     todos: todos ?? this.todos,
@@ -189,22 +259,40 @@ class ChatState {
     connected: connected ?? this.connected,
     synchronizing: synchronizing ?? this.synchronizing,
     resumeBlocked: resumeBlocked ?? this.resumeBlocked,
+    recoveryPromptIds: recoveryPromptIds ?? this.recoveryPromptIds,
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,
     liveKind: clearLiveKind ? null : liveKind ?? this.liveKind,
+    sessionState: sessionState ?? this.sessionState,
     waitingFor: clearWaitingFor ? null : waitingFor ?? this.waitingFor,
     requestNotice: requestNotice ?? this.requestNotice,
     stopping: stopping ?? this.stopping,
+    compacting: compacting ?? this.compacting,
     error: clearError ? null : error ?? this.error,
     sessionError: clearSessionError ? null : sessionError ?? this.sessionError,
     authRequired: authRequired ?? this.authRequired,
     options: options ?? this.options,
+    sessionModel: clearSessionModel ? null : sessionModel ?? this.sessionModel,
     revision: revision ?? this.revision,
+    answeredOrphans: answeredOrphans ?? this.answeredOrphans,
     requestAnchors: requestAnchors ?? this.requestAnchors,
     progressAnchors: progressAnchors ?? this.progressAnchors,
     agentTimeline:
         agentTimeline ??
         (messages == null &&
                 requests == null &&
+                _sameRequests(
+                  syncOrphanQuestions(
+                    this.requests,
+                    this.messages,
+                    sessionId: sessionId,
+                    holderAlive: _holderAlive(
+                      status ?? this.status,
+                      clearLiveKind ? null : liveKind ?? this.liveKind,
+                    ),
+                    answered: answeredOrphans ?? this.answeredOrphans,
+                  ),
+                  this.requests,
+                ) &&
                 progressEntries == null &&
                 requestAnchors == null &&
                 progressAnchors == null

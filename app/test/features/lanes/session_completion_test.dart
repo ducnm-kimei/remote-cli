@@ -15,13 +15,29 @@ import 'package:remote_cli/core/opencode/semver.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/session_completion.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
+import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
+import 'package:remote_cli/features/servers/server_repository.dart';
 
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
+import '../../support/server_fixtures.dart';
 
 final _at = DateTime.utc(2026, 12, 6, 12);
+
+BridgeSession _generatedSource() => BridgeSession.fromJson({
+  'id': 'ses_done',
+  'backend': 'opencode',
+  'title': 'Workflow',
+  'directory': '/fixture',
+  'createdAt': _at.toIso8601String(),
+  'updatedAt': _at.toIso8601String(),
+  'status': 'idle',
+  'origin': 'workflow',
+  'autoArchiveEligible': true,
+});
 
 ChatMessage _answer({String reason = 'stop', String? error}) =>
     ChatMessage.fromJson({
@@ -74,16 +90,27 @@ class _TestTimer implements Timer {
 }
 
 class _CompletionClient extends FakeLaneClient {
-  _CompletionClient(this.wireProtocol) {
+  _CompletionClient(this.wireProtocol, {bool automated = true}) {
     projectList = [OpencodeProject(id: 'p', worktree: '/fixture')];
     sessionLists['/fixture'] = [
-      OpencodeSession(
-        id: 'ses_done',
-        directory: '/fixture',
-        projectId: 'p',
-        title: 'Phiên đã xong',
-        updatedAt: _at,
-      ),
+      if (automated)
+        AccountSession(
+          source: _generatedSource(),
+          id: 'ses_done',
+          backend: AgentBackendId.opencode,
+          directory: '/fixture',
+          projectId: 'p',
+          title: 'Phiên tự sinh đã xong',
+          updatedAt: _at,
+        )
+      else
+        OpencodeSession(
+          id: 'ses_done',
+          directory: '/fixture',
+          projectId: 'p',
+          title: 'Phiên đã xong',
+          updatedAt: _at,
+        ),
     ];
   }
   final OpencodeProtocol wireProtocol;
@@ -140,7 +167,10 @@ class _CompletionWire extends RcBridgeClient {
   final AgentBackendId backend;
   final stream = StreamController<BridgeEvent>.broadcast();
   final patches = <Map<String, dynamic>>[];
+  final interactiveClaims = <String>[];
   bool archived = false;
+  bool automated = true;
+  String origin = 'workflow';
   Map<String, dynamic> get row => {
     'id': 'done',
     'backend': backend.name,
@@ -150,7 +180,8 @@ class _CompletionWire extends RcBridgeClient {
     'updatedAt': _at.add(const Duration(seconds: 1)).toIso8601String(),
     'status': 'idle',
     'state': 'finished',
-    'origin': 'terminal',
+    'origin': origin,
+    'autoArchiveEligible': automated,
     'archived': archived,
     if (archived) ...{
       'archivedBy': 'auto',
@@ -167,6 +198,17 @@ class _CompletionWire extends RcBridgeClient {
     Map<String, dynamic>? body,
     void Function(HttpHeaders)? onResponse,
   }) async {
+    if (path == '/session-links') {
+      return {'edges': <Object>[], 'degraded': false};
+    }
+    if (path == '/session-links/check') {
+      return {'blocked': false, 'readyAt': null};
+    }
+    if (path.endsWith('/view') && body?['interactive'] == true) {
+      interactiveClaims.add(path);
+      automated = false;
+      return {'ok': true};
+    }
     if (method == 'PATCH') {
       patches.add(body!);
       archived = body['archived'] == true;
@@ -199,16 +241,25 @@ class _ProcessWire extends _CompletionWire {
     'state': kind == null ? 'idle' : 'running',
     'liveKind': kind,
     'liveOnTerminal': kind == 'interactive',
+    'origin': kind == 'interactive' ? 'terminal' : 'workflow',
+    'autoArchiveEligible': automated && kind != 'interactive',
   };
 }
 
 class _Harness {
-  _Harness(OpencodeClient client) {
+  _Harness(OpencodeClient client, {bool autoArchive = false}) {
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         laneClientProvider('server').overrideWithValue(client),
         sseClientFactoryProvider.overrideWithValue((uri) => sse),
+        autoSessionArchiveEnabledProvider.overrideWithValue(autoArchive),
+        staleLaneClockProvider.overrideWithValue(() => clock),
+        opencodeIdleArchiveTimerProvider.overrideWithValue((_, callback) {
+          final timer = _TestTimer(callback);
+          idleTimers.add(timer);
+          return timer;
+        }),
         sessionCompletionSchedulerProvider.overrideWithValue((callback) {
           final timer = _TestTimer(callback);
           timers.add(timer);
@@ -219,6 +270,8 @@ class _Harness {
   }
   final sse = FakeSseClient(Uri.parse('http://127.0.0.1:1'));
   final timers = <_TestTimer>[];
+  final idleTimers = <_TestTimer>[];
+  DateTime clock = _at.add(const Duration(minutes: 6));
   late final ProviderContainer container;
   LanesController get controller =>
       container.read(lanesControllerProvider('server').notifier);
@@ -232,6 +285,7 @@ class _Harness {
   }
 
   Future<void> complete() async {
+    await Future<void>.delayed(Duration.zero);
     for (var i = 0; i < 8; i++) {
       final pending = timers.where((timer) => timer.isActive).toList();
       if (pending.isEmpty) break;
@@ -259,6 +313,8 @@ void main() {
           projectId: 'p',
           updatedAt: _at,
           backend: backend,
+          autoArchiveEligible: true,
+          origin: SessionOrigin.workflow,
           sessionState: backend == AgentBackendId.opencode
               ? null
               : AgentSessionState.finished,
@@ -272,11 +328,19 @@ void main() {
           lane.copyWith(lastError: 'CLI failed'),
           lane.copyWith(todos: [const OpencodeTodo(content: 'Còn việc')]),
           lane.copyWith(remoteArchived: true),
+          lane.copyWith(autoArchiveEligible: false),
+          lane.copyWith(origin: SessionOrigin.app),
+          lane.copyWith(origin: SessionOrigin.terminal),
+          lane.copyWith(origin: SessionOrigin.desktop),
         ]) {
           expect(canAutoCompleteSession(blocked, const SessionFlags()), false);
         }
         expect(
           canAutoCompleteSession(lane, const SessionFlags(pinned: true)),
+          false,
+        );
+        expect(
+          canAutoCompleteSession(lane, SessionFlags(completionHoldAt: _at)),
           false,
         );
       }
@@ -355,7 +419,48 @@ void main() {
 
   for (final protocol in OpencodeProtocol.values) {
     test(
-      'OpenCode $protocol archives, persists, restores and resumes without workflow',
+      'OpenCode $protocol allows explicit disabling of the idle sweeper',
+      () async {
+        final client = _CompletionClient(protocol, automated: false)
+          ..statuses['ses_done'] = const OpencodeSessionStatus(type: 'busy');
+        final harness = _Harness(client, autoArchive: false);
+        await harness.start();
+        client.statuses.clear();
+        harness.sse.emit(
+          const OpencodeEvent(
+            type: 'session.idle',
+            directory: '/fixture',
+            properties: {'sessionID': 'ses_done'},
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await harness.complete();
+        harness.clock = harness.clock.add(const Duration(hours: 1));
+        await harness.controller.refresh();
+        await harness.complete();
+        expect(
+          harness.container.read(autoSessionArchiveEnabledProvider),
+          false,
+        );
+        expect(harness.timers, isEmpty);
+        expect(harness.idleTimers, isEmpty);
+        expect(client.updates, isEmpty);
+        expect(harness.lane.isRunning, false);
+        expect(harness.lane.archivedAt, isNull);
+        expect(
+          harness.container
+              .read(activeSessionsProvider('server'))
+              .map((lane) => lane.id),
+          ['ses_done'],
+        );
+        await harness.controller.archiveLane(harness.lane);
+        expect(harness.lane.archivedAt, isNotNull);
+        await harness.controller.archiveLane(harness.lane, restore: true);
+        expect(harness.lane.archivedAt, isNull);
+      },
+    );
+    test(
+      'OpenCode $protocol archives a verified generated session and preserves restore',
       () async {
         final client = _CompletionClient(protocol);
         final harness = _Harness(client);
@@ -379,6 +484,56 @@ void main() {
       },
     );
   }
+
+  test('sandbox workflow stays visible while running and auto-archives after success', () async {
+    const root = '/workspace/remote-cli';
+    const sandbox = '$root/.worktrees/081';
+    final client = _CompletionClient(OpencodeProtocol.v1)
+      ..projectList = [
+        OpencodeProject(
+          id: 'p',
+          worktree: '$root/.worktrees/001',
+          sandboxes: [sandbox],
+        ),
+      ]
+      ..sessionLists = {
+        sandbox: [
+          AccountSession(
+            source: _generatedSource(),
+            backend: AgentBackendId.opencode,
+            id: 'ses_done',
+            projectId: 'p',
+            directory: sandbox,
+            title: 'task 081: Workflow',
+            updatedAt: _at,
+          ),
+        ],
+      }
+      ..statuses = {'ses_done': const OpencodeSessionStatus(type: 'busy')};
+    final harness = _Harness(client);
+    await harness.start();
+    await harness.complete();
+    expect(harness.lane.isRunning, isTrue);
+    expect(harness.lane.archivedAt, isNull);
+    expect(client.updates, isEmpty);
+    client.statuses.clear();
+    harness.sse.emit(
+      const OpencodeEvent(
+        type: 'session.idle',
+        directory: sandbox,
+        properties: {'sessionID': 'ses_done'},
+      ),
+    );
+    harness.clock = harness.clock.add(const Duration(minutes: 6));
+    await harness.controller.refresh();
+    await harness.complete();
+    expect(harness.lane.archivedAt, isNotNull);
+    expect(harness.lane.archivedBy, 'auto');
+    expect(client.updates.single.directory, sandbox);
+    await harness.controller.refresh();
+    expect(harness.lane.archivedBy, 'auto');
+    expect(harness.lane.directory, sandbox);
+  });
 
   test(
     'OpenCode headless exit reaches the shared completion controller',
@@ -413,21 +568,40 @@ void main() {
     },
   );
 
+  test('OpenCode resident TUI keeps its finished chat visible', () async {
+    final native = _CompletionClient(OpencodeProtocol.v1);
+    final wire = _ProcessWire()..kind = 'interactive';
+    addTearDown(wire.close);
+    final harness = _Harness(
+      MultiAgentClient(opencode: native, backends: {}, bridge: wire),
+    );
+    await harness.start();
+    await harness.complete();
+    expect(native.updates.where((row) => row.archivedAt != null), isEmpty);
+  });
+
   test(
-    'OpenCode resident TUI keeps native idle and can archive the finished turn',
+    'app prompt claims a generated OpenCode session before sending',
     () async {
       final native = _CompletionClient(OpencodeProtocol.v1);
-      final wire = _ProcessWire()..kind = 'interactive';
+      final wire = _ProcessWire()..kind = null;
       addTearDown(wire.close);
-      final harness = _Harness(
-        MultiAgentClient(opencode: native, backends: {}, bridge: wire),
+      final client = MultiAgentClient(
+        opencode: native,
+        backends: {},
+        bridge: wire,
       );
+      await client.promptAsync(
+        'ses_done',
+        directory: '/fixture',
+        text: 'Tiếp tục',
+      );
+      expect(wire.interactiveClaims, ['/sessions/ses_done/view']);
+      expect(wire.row['autoArchiveEligible'], false);
+      final harness = _Harness(client);
       await harness.start();
       await harness.complete();
-      expect(
-        native.updates.where((row) => row.archivedAt != null),
-        hasLength(1),
-      );
+      expect(native.updates, isEmpty);
     },
   );
 
@@ -452,14 +626,62 @@ void main() {
         ),
       );
       await harness.complete();
-      expect(
-        native.updates.where((row) => row.archivedAt != null),
-        hasLength(1),
-      );
+      expect(native.updates.where((row) => row.archivedAt != null), isEmpty);
     },
   );
 
   for (final backend in [AgentBackendId.claude, AgentBackendId.antigravity]) {
+    test(
+      '$backend relies on the bridge inactivity policy for app sessions',
+      () async {
+        final wire = _CompletionWire(backend)
+          ..automated = false
+          ..origin = 'app';
+        addTearDown(wire.close);
+        final client = BridgeSessionClient(
+          wire,
+          backend,
+          BridgeBackendInfo.fromJson({
+            'id': backend.name,
+            'installed': true,
+            'capabilities': {
+              'sessions': true,
+              'archive': true,
+              'complete': true,
+            },
+          }),
+        );
+        final harness = _Harness(
+          MultiAgentClient(
+            opencode: null,
+            backends: {backend: client},
+            bridge: wire,
+          ),
+          autoArchive: false,
+        );
+        await harness.container
+            .read(serverRepositoryProvider.notifier)
+            .save(
+              testServer(id: 'server').withBackends({backend}),
+              secret: testPasswordSecret,
+            );
+        await harness.start();
+        await harness.complete();
+        harness.clock = harness.clock.add(const Duration(hours: 1));
+        await harness.controller.refresh();
+        await harness.complete();
+        expect(wire.patches, isEmpty);
+        expect(harness.timers, isEmpty);
+        expect(harness.lane.sessionState, AgentSessionState.finished);
+        expect(harness.lane.remoteArchived, false);
+        expect(
+          harness.container
+              .read(activeSessionsProvider('server'))
+              .map((lane) => lane.id),
+          [harness.lane.id],
+        );
+      },
+    );
     test(
       '$backend uses guarded automatic archive instead of manual archive',
       () async {

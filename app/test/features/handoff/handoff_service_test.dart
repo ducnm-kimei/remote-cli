@@ -220,7 +220,7 @@ void main() {
     expect(client.creates, 1);
     expect(runner.calls, 1);
     expect(runner.selected?.id, selectedModel.id);
-    expect(saved.last.newTitle, 'Task (tiếp 3)');
+    expect(saved.last.newTitle, 'Task');
     expect(saved.map((l) => l.accepted), [false, true, true, true]);
     expect(results.first.sourceArchive, SourceArchiveStatus.completed);
     expect(client.archives, [(id: 'old', directory: '/project')]);

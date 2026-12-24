@@ -21,6 +21,7 @@ class ConnectionRuntime with WidgetsBindingObserver {
   StreamSubscription<Object?>? _network;
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
   bool _disposed = false;
+  DateTime? _pausedAt;
 
   ConnectionManager get _manager =>
       ref.read(connectionManagerProvider.notifier);
@@ -49,8 +50,33 @@ class ConnectionRuntime with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!_disposed && state == AppLifecycleState.resumed) {
+    if (_disposed) return;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _pausedAt ??= DateTime.now();
+      return;
+    }
+    if (state == AppLifecycleState.resumed) {
+      final pausedAt = _pausedAt;
+      _pausedAt = null;
       unawaited(_manager.checkAllHealth());
+      if (pausedAt != null &&
+          DateTime.now().difference(pausedAt) >= const Duration(seconds: 5)) {
+        unawaited(_resyncAfterResume());
+      }
+    }
+  }
+
+  Future<void> _resyncAfterResume() async {
+    await _manager.resyncAll(reason: 'app_resumed');
+    if (_disposed) return;
+    final connections = ref.read(connectionManagerProvider);
+    for (final entry in connections.entries) {
+      if (entry.value.status == ConnectionStatus.ready) {
+        unawaited(
+          ref.read(lanesControllerProvider(entry.key).notifier).refresh(),
+        );
+      }
     }
   }
 

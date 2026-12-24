@@ -12,6 +12,7 @@ import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
 import '../../ui/shell/session_selection.dart';
 import '../../core/storage/cleanup_settings.dart';
+import 'session_tree_guard.dart';
 
 typedef SessionKey = ({String serverId, String sessionId});
 
@@ -25,6 +26,9 @@ class SessionFlags {
     this.lastInteractedAt,
     this.completionHoldAt,
     this.autoArchived = false,
+    this.autoRestoreAttempts = 0,
+    this.autoRestoreAt,
+    this.autoArchiveMark,
   });
 
   final bool pinned;
@@ -32,6 +36,14 @@ class SessionFlags {
   final DateTime? lastInteractedAt;
   final DateTime? completionHoldAt;
   final bool autoArchived;
+
+  /// Failed automatic un-archive tries for the current auto-archive (185).
+  final int autoRestoreAttempts;
+  final DateTime? autoRestoreAt;
+
+  /// Server `updatedAt` right after the app archived it. Later server updates
+  /// mean real activity; comparing server times only keeps clock skew out.
+  final DateTime? autoArchiveMark;
 }
 
 const sessionRecency = Duration(days: 7);
@@ -44,9 +56,11 @@ bool isCompletedSession(
   SessionFlags flags,
   DateTime now, {
   Duration? completedAfter = const Duration(hours: 24),
+  bool hasOpenedSessions = false,
 }) {
   // Old daemons keep their original list behavior, including unknown timestamps.
-  if (lane.backend == AgentBackendId.opencode ||
+  if (hasOpenedSessions ||
+      lane.backend == AgentBackendId.opencode ||
       lane.origin == null ||
       lane.sessionState == null ||
       flags.pinned ||
@@ -125,6 +139,13 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
                 flags['completionHoldAt'] as String? ?? '',
               ),
               autoArchived: flags['autoArchived'] == true,
+              autoRestoreAttempts: flags['autoRestoreAttempts'] as int? ?? 0,
+              autoRestoreAt: DateTime.tryParse(
+                flags['autoRestoreAt'] as String? ?? '',
+              ),
+              autoArchiveMark: DateTime.tryParse(
+                flags['autoArchiveMark'] as String? ?? '',
+              ),
             ),
           );
         }),
@@ -147,6 +168,10 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
     DateTime? lastInteractedAt,
     DateTime? completionHoldAt,
     bool? autoArchived,
+    int? autoRestoreAttempts,
+    DateTime? autoRestoreAt,
+    DateTime? autoArchiveMark,
+    bool clearAutoRestore = false,
     bool remove = false,
   }) {
     final operation = _tail.then((_) async {
@@ -158,6 +183,14 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
         archived: archived ?? old.archived,
         completionHoldAt: completionHoldAt ?? old.completionHoldAt,
         autoArchived: autoArchived ?? old.autoArchived,
+        autoRestoreAttempts: clearAutoRestore
+            ? 0
+            : autoRestoreAttempts ?? old.autoRestoreAttempts,
+        autoRestoreAt: clearAutoRestore
+            ? null
+            : autoRestoreAt ?? old.autoRestoreAt,
+        autoArchiveMark:
+            autoArchiveMark ?? (clearAutoRestore ? null : old.autoArchiveMark),
         lastInteractedAt:
             lastInteractedAt == null ||
                 (old.lastInteractedAt?.isAfter(lastInteractedAt) ?? false)
@@ -168,6 +201,7 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
           (!next.pinned &&
               !next.archived &&
               !next.autoArchived &&
+              next.autoRestoreAttempts == 0 &&
               next.completionHoldAt == null &&
               next.lastInteractedAt == null)) {
         entries.remove(sessionStorageKey(key));
@@ -184,6 +218,14 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
                   'pinned': entry.value.pinned,
                   'archived': entry.value.archived,
                   'autoArchived': entry.value.autoArchived,
+                  if (entry.value.autoRestoreAttempts > 0)
+                    'autoRestoreAttempts': entry.value.autoRestoreAttempts,
+                  'autoRestoreAt': ?entry.value.autoRestoreAt
+                      ?.toUtc()
+                      .toIso8601String(),
+                  'autoArchiveMark': ?entry.value.autoArchiveMark
+                      ?.toUtc()
+                      .toIso8601String(),
                   'completionHoldAt': ?entry.value.completionHoldAt
                       ?.toUtc()
                       .toIso8601String(),
@@ -213,6 +255,7 @@ final sessionArchiveSupportProvider = FutureProvider.family<bool, String>((
 /// The same live set backs counts and badges, independent of search text.
 final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
   final state = ref.watch(allBackendLanesProvider(id));
+  final parents = ref.watch(sessionTreeParentsProvider(id));
   final preferences = ref.watch(sessionPreferencesProvider).asData?.value;
   ref.watch(sessionListNowProvider);
   final now = ref.read(staleLaneClockProvider)();
@@ -232,6 +275,16 @@ final activeSessionsProvider = Provider.family<List<Lane>, String>((ref, id) {
                   const SessionFlags(),
               now,
               completedAfter: hours == 0 ? null : Duration(hours: hours),
+              hasOpenedSessions:
+                  parents.containsValue(laneRelationId(lane)) ||
+                  state.displayParents.containsValue(laneRelationId(lane)) ||
+                  state.sessionParents.containsValue(lane.id) ||
+                  state.lanes.values.any(
+                    (child) =>
+                        child.parentSessionId == lane.id ||
+                        child.parentSessionId ==
+                            '${lane.backend.name}:${lane.id}',
+                  ),
             ),
       )
       .toList();

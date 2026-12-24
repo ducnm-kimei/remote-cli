@@ -1,6 +1,6 @@
 import 'package:flutter/cupertino.dart';
 
-enum SessionAction { rename, pin, summarize, archive, delete }
+enum SessionAction { rename, pin, summarize, archive, forceClose, delete }
 
 Future<SessionAction?> showSessionActions(
   BuildContext context, {
@@ -11,6 +11,8 @@ Future<SessionAction?> showSessionActions(
   bool canRename = true,
   bool canSummarize = true,
   bool canDelete = true,
+  bool canArchive = true,
+  bool canForceClose = false,
 }) => showCupertinoModalPopup<SessionAction>(
   context: context,
   builder: (context) => CupertinoActionSheet(
@@ -22,11 +24,15 @@ Future<SessionAction?> showSessionActions(
         SessionAction.pin: pinned ? 'Bỏ ghim' : 'Ghim lên đầu',
         if (canSummarize)
           SessionAction.summarize: 'Tóm tắt & tiếp tục ở session mới',
-        SessionAction.archive: archived ? 'Bỏ lưu trữ' : 'Lưu trữ',
+        if (canArchive)
+          SessionAction.archive: archived ? 'Bỏ lưu trữ' : 'Lưu trữ',
+        if (canForceClose) SessionAction.forceClose: 'Đóng phiên',
         if (canDelete) SessionAction.delete: 'Xoá session',
       }.entries)
         CupertinoActionSheetAction(
-          isDestructiveAction: entry.key == SessionAction.delete,
+          isDestructiveAction:
+              entry.key == SessionAction.delete ||
+              entry.key == SessionAction.forceClose,
           onPressed: () => Navigator.pop(context, entry.key),
           child: Text(entry.value),
         ),
@@ -53,6 +59,59 @@ Future<bool> confirmSessionDeletion(BuildContext context, int count) async =>
             isDestructiveAction: true,
             onPressed: () => Navigator.pop(context, true),
             child: Text(count == 1 ? 'Xoá session' : 'Xoá $count session'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    ) ==
+    true;
+
+Future<bool> confirmArchiveTree(
+  BuildContext context, {
+  required int total,
+  required int running,
+  required int waiting,
+}) async =>
+    await showCupertinoModalPopup<bool>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Lưu trữ cả cây phiên?'),
+        message: Text(
+          'Sẽ đóng $total phiên con ($running đang chạy, $waiting chờ bạn). '
+          'Cha vẫn giữ lịch sử. Phiên con đang chạy có thể không đóng được '
+          'nếu server chưa hỗ trợ.',
+        ),
+        actions: [
+          CupertinoActionSheetAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: Text('Lưu trữ $total phiên con'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    ) ==
+    true;
+
+Future<bool> confirmForceArchive(BuildContext context) async =>
+    await showCupertinoModalPopup<bool>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Đóng phiên?'),
+        message: const Text(
+          'Tiến trình của phiên sẽ bị dừng, việc đang chạy dở bị cắt. Lịch sử trò chuyện vẫn được giữ.',
+        ),
+        actions: [
+          CupertinoActionSheetAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Đóng phiên'),
           ),
         ],
         cancelButton: CupertinoActionSheetAction(

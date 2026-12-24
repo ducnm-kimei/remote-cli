@@ -1,24 +1,32 @@
 import 'dart:async';
-import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/agent_backend_id.dart';
+import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/cli_auth_controller.dart';
+import '../../core/agents/cli_login.dart' show CliLoginPhase;
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/history_client.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/opencode/opencode_event.dart';
 import '../../core/opencode/opencode_diagnostics.dart';
 import '../../core/opencode/opencode_v2_client.dart';
+import '../../core/opencode/orphan_question.dart';
 import '../../core/opencode/request_failure.dart';
+import '../../core/storage/pending_reply_store.dart';
 import '../lanes/lanes_controller.dart';
+import '../handoff/handoff_controller.dart';
+import '../handoff/handoff_repository.dart';
 import '../progress/progress_state.dart';
 import 'chat_reducer.dart';
 import 'chat_state.dart';
+import 'pending_reply_controller.dart';
 import 'permission_automation_policy.dart';
 import 'session_automation.dart';
 
@@ -73,6 +81,11 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
     agent: state.agent,
     attachments: state.attachments,
   );
+  void clearModel() => state = ChatPreferences(
+    draft: state.draft,
+    agent: state.agent,
+    attachments: state.attachments,
+  );
   void agent(String value) => state = ChatPreferences(
     draft: state.draft,
     model: state.model,
@@ -100,8 +113,10 @@ class ChatController extends Notifier<ChatState> {
   Completer<void>? _olderPending;
   bool _refreshAgain = false;
   bool _historyInitialized = false;
+  bool _repairGap = false;
+  Set<String>? _gapBoundaryIds;
   bool _containsImagePrompt = false;
-  int _historyLimit = 100;
+  int _historyLimit = 20;
   final _seenCursors = <String>{};
   final _failures = <String, OpencodeRequestFailure>{};
   final _unanchoredMessages = <String>{};
@@ -111,7 +126,11 @@ class ChatController extends Notifier<ChatState> {
       ref.read(sessionAutomationProvider(key).notifier);
   Timer? _pendingPoll;
   final _replyTimers = <String, Timer>{};
-  int _transportFailures = 0;
+  bool _sseHealthy = true;
+  int _sseEpoch = 0;
+  String? _streamError;
+  final _sends = <String, Future<bool>>{};
+  int _stopRevision = 0;
 
   @override
   ChatState build() {
@@ -134,7 +153,7 @@ class ChatController extends Notifier<ChatState> {
         _refreshing = null;
         _olderPending = null;
         _historyInitialized = false;
-        _historyLimit = 100;
+        _historyLimit = 20;
         _seenCursors.clear();
         _failures.clear();
         _unanchoredMessages.clear();
@@ -148,7 +167,27 @@ class ChatController extends Notifier<ChatState> {
       laneClientProvider(key.serverId),
       (_, client) => _setClient(client),
     );
+    ref.listen(
+      lanesControllerProvider(key.serverId)
+          .select((state) => state.lanes[key.sessionId]?.model),
+      (_, model) {
+        final next =
+            (key.sessionId.startsWith('claude:') ||
+                key.sessionId.startsWith('antigravity:'))
+            ? model
+            : null;
+        if (!ref.mounted || next == state.sessionModel) return;
+        state = state.copyWith(
+          sessionModel: next,
+          clearSessionModel: next == null,
+        );
+      },
+    );
     final subscription = lanes.events.listen(_onEvent);
+    final repliesSubscription = ref
+        .read(pendingReplyControllerProvider(key).notifier)
+        .settled
+        .listen(_onReplySettled);
     _startPolling();
     ref.onCancel(_stopTimers);
     ref.onResume(_startPolling);
@@ -159,6 +198,7 @@ class ChatController extends Notifier<ChatState> {
       _generation++;
       _stopTimers();
       unawaited(subscription.cancel());
+      unawaited(repliesSubscription.cancel());
     });
     scheduleMicrotask(() {
       if (ref.mounted) _setClient(ref.read(laneClientProvider(key.serverId)));
@@ -167,6 +207,16 @@ class ChatController extends Notifier<ChatState> {
         .read(lanesControllerProvider(key.serverId))
         .lanes[key.sessionId];
     final backend = AgentBackendId.parse(key.sessionId.split(':').first);
+    if (backend != null && backend != AgentBackendId.opencode) {
+      ref.listen(
+        cliAuthProvider(key.serverId).select((map) => map[backend]?.phase),
+        (_, next) {
+          if (next == CliLoginPhase.loggedIn && state.authRequired) {
+            state = state.copyWith(authRequired: false);
+          }
+        },
+      );
+    }
     final outbox = ref.read(outboxControllerProvider(key.serverId));
     _containsImagePrompt =
         outbox.items.any(
@@ -182,7 +232,13 @@ class ChatController extends Notifier<ChatState> {
       sessionId: key.sessionId,
       liveOnTerminal: lane?.liveOnTerminal ?? false,
       liveKind: lane?.liveKind,
+      sessionState: lane?.sessionState,
       waitingFor: lane?.waitingFor,
+      sessionModel:
+          (lane?.backend == AgentBackendId.claude ||
+              lane?.backend == AgentBackendId.antigravity)
+          ? lane?.model
+          : null,
       authRequired:
           backend != null &&
           backend != AgentBackendId.opencode &&
@@ -197,11 +253,19 @@ class ChatController extends Notifier<ChatState> {
 
   List<ChatMessage> _outboxMessages(OutboxState outbox) => [
     for (final item in outbox.items)
-      if (item.sessionId == key.sessionId) item.message,
+      if (item.sessionId == key.sessionId)
+        item.copyWith(lastError: _promptError(item)).message,
     ...outbox.confirmed.where(
       (message) => message.info.sessionId == key.sessionId,
     ),
   ];
+
+  String? _promptError(OutboxItem item) => item.lastError == null
+      ? null
+      : (_client is BridgeSessionClient
+                ? (_client as BridgeSessionClient).promptError(item.messageId)
+                : null) ??
+            item.lastError;
 
   void _startPolling() {
     _pendingPoll?.cancel();
@@ -209,10 +273,26 @@ class ChatController extends Notifier<ChatState> {
       if (ref.mounted &&
           _client != null &&
           state.connected &&
-          !state.liveOnTerminal &&
-          state.liveKind != 'headless' &&
-          (state.busy || state.requests.isNotEmpty || state.synchronizing)) {
-        unawaited(refresh());
+          state.liveKind != 'headless') {
+        final liveTerminalActive =
+            state.liveOnTerminal &&
+            (state.busy ||
+                state.sessionState == AgentSessionState.running ||
+                !_sseHealthy);
+        final standardActive =
+            !state.liveOnTerminal &&
+            (state.busy || state.requests.isNotEmpty || state.synchronizing);
+        if (liveTerminalActive || standardActive) {
+          unawaited(
+            refresh(
+              silent: true,
+              recentLimit: liveTerminalActive ? 10 : 5,
+              includeHistory:
+                  liveTerminalActive ||
+                  (!_sseHealthy && !_failures.containsKey(_messageEndpoint)),
+            ),
+          );
+        }
       }
     });
   }
@@ -238,12 +318,12 @@ class ChatController extends Notifier<ChatState> {
         )) {
       _containsImagePrompt = true;
     }
-    final failure = outbox.items
+    final failedItem = outbox.items
         .where(
           (item) => item.sessionId == key.sessionId && item.lastError != null,
         )
-        .lastOrNull
-        ?.lastError;
+        .lastOrNull;
+    final failure = failedItem == null ? null : _promptError(failedItem);
     final previousError = _outboxError;
     _outboxError = outbox.storageError ?? failure;
     state = state.copyWith(
@@ -290,7 +370,7 @@ class ChatController extends Notifier<ChatState> {
       error: _outboxError,
       clearError: _outboxError == null,
     );
-    state = state.copyWith(replying: {}, stopping: false);
+    state = state.copyWith(replying: {}, stopping: false, compacting: false);
     if (client is BridgeSessionClient) {
       final failure = client.authFailure(key.sessionId);
       if (failure != null) {
@@ -323,7 +403,47 @@ class ChatController extends Notifier<ChatState> {
 
   void _onEvent(OpencodeEvent event) {
     if (!ref.mounted) return;
+    final sharedClient = ref.read(laneClientProvider(key.serverId));
+    if (sharedClient is MultiAgentClient) {
+      sharedClient.observeOpenCodeEvent(event);
+    }
+    if (event.type.startsWith('backend.')) {
+      final backend = backendForSession(key.sessionId);
+      final source = event.properties['backend'];
+      if (source !=
+          (backend == AgentBackendId.opencode ? 'opencode' : 'rc-bridge')) {
+        return;
+      }
+      if (event.type == 'backend.disconnected') {
+        _rememberGapBoundary();
+        _sseEpoch++;
+        _sseHealthy = false;
+        state = state.copyWith(synchronizing: true);
+        _streamError =
+            '${backend.label}: luồng sự kiện bị gián đoạn. Đang thử lại…';
+        _automation.setConnected(false);
+        _showReadFailures();
+      } else if (event.type == 'backend.connected') {
+        final hadGap = !_sseHealthy;
+        _sseEpoch++;
+        _sseHealthy = true;
+        if (hadGap) state = state.copyWith(synchronizing: true);
+        _streamError = null;
+        _showReadFailures();
+        if (hadGap) {
+          _historyInitialized = false;
+          _repairGap = true;
+        }
+        if (_refreshing != null) {
+          _refreshAgain = true;
+        } else {
+          unawaited(refresh(silent: true));
+        }
+      }
+      return;
+    }
     if (event.type == 'reconnecting') {
+      _rememberGapBoundary();
       _disconnected();
     } else if (event.type == 'server.connected' ||
         event.type == 'reconnected') {
@@ -332,14 +452,19 @@ class ChatController extends Notifier<ChatState> {
       // Start from the newest cursor after an SSE gap, including when a live
       // event already overlaps that page but intervening history is missing.
       _historyInitialized = false;
+      _repairGap = true;
       if (_refreshing != null) {
         _refreshAgain = true;
       } else {
-        unawaited(refresh());
+        unawaited(refresh(silent: true));
       }
     } else if (event.type == 'options.updated' && _client != null) {
       _optionsLoading = _loadOptions(_client!, _generation);
     } else if (event.sessionID == key.sessionId) {
+      if (event.type == 'permission.asked' &&
+          _automation.wasCancelled(jsonString(event.properties['id']) ?? '')) {
+        return;
+      }
       if (event.type == 'session.updated' && _client is OpencodeV2Client) {
         final info = jsonObject(event.properties['info']);
         if (info['model'] is Map) {
@@ -353,11 +478,24 @@ class ChatController extends Notifier<ChatState> {
               .agent(info['agent'] as String);
         }
       }
+      if (event.type == 'session.updated' &&
+          _client is BridgeSessionClient &&
+          (key.sessionId.startsWith('claude:') ||
+              key.sessionId.startsWith('antigravity:'))) {
+        final info = jsonObject(event.properties['info']);
+        if (info.containsKey('model')) {
+          final model = jsonString(info['model']);
+          state = state.copyWith(
+            sessionModel: model,
+            clearSessionModel: model == null,
+          );
+        }
+      }
       if (event.type == 'message.refresh') {
         if (_refreshing != null) {
           _refreshAgain = true;
         } else {
-          unawaited(refresh());
+          unawaited(refresh(silent: true));
         }
         return;
       }
@@ -373,6 +511,9 @@ class ChatController extends Notifier<ChatState> {
           jsonString(event.properties['requestID']) ??
               jsonString(event.properties['id']) ??
               '',
+          automaticLabel: event.properties['automatic'] == true
+              ? event.properties['label'] as String? ?? 'công cụ'
+              : null,
         );
       }
       final automation = ref.read(sessionAutomationProvider(key));
@@ -396,6 +537,11 @@ class ChatController extends Notifier<ChatState> {
       }.contains(event.type)) {
         final id = event.properties['requestID'] ?? event.properties['id'];
         _replyTimers.remove(id)?.cancel();
+        if (id is String) {
+          unawaited(
+            ref.read(pendingReplyControllerProvider(key).notifier).forget(id),
+          );
+        }
       }
       if (event.type == 'message.updated') {
         final info = MessageInfo.fromJson(jsonObject(event.properties['info']));
@@ -441,12 +587,18 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
-  Future<void> refresh({bool silent = false}) {
+  Future<void> refresh({
+    bool silent = false,
+    int? recentLimit,
+    bool includeHistory = true,
+  }) {
     if (_refreshing case final operation?) return operation.done;
     final client = _client;
     if (client == null || _directory.isEmpty) return Future.value();
     final generation = _generation;
     final before = state;
+    final sseEpoch = _sseEpoch;
+    final stopRevision = _stopRevision;
     final directory = _directory;
     var permissionsSynced = false;
     var statusSynced = false;
@@ -456,7 +608,16 @@ class ChatController extends Notifier<ChatState> {
       // Commit each endpoint independently, even while others are retrying.
       // A failure retains that endpoint's previous state and all live events.
       await Future.wait([
-        _readPage(client, generation, directory, before, buffer, older: false),
+        if (includeHistory)
+          _readPage(
+            client,
+            generation,
+            directory,
+            before,
+            buffer,
+            older: false,
+            limit: recentLimit ?? 20,
+          ),
         _readPart(
           client,
           generation,
@@ -465,7 +626,11 @@ class ChatController extends Notifier<ChatState> {
               ? client.sessionPermissions(key.sessionId)
               : client.permissionRequests(directory: directory),
           (requests) {
-            _applyRequests<PermissionRequest>(requests, buffer);
+            _applyRequests<PermissionRequest>(
+              requests,
+              buffer,
+              authoritative: stopRevision == _stopRevision,
+            );
             permissionsSynced = true;
           },
         ),
@@ -488,11 +653,23 @@ class ChatController extends Notifier<ChatState> {
               if (_current(generation)) {
                 state = state.copyWith(
                   resumeBlocked: session.needsRecovery,
+                  clearSessionError:
+                      state.resumeBlocked && !session.needsRecovery,
                   liveOnTerminal: session.liveOnTerminal ?? false,
                   liveKind: session.liveKind,
+                  sessionState: session.state,
                   clearLiveKind: session.liveKind == null,
                   waitingFor: session.waitingFor,
                   clearWaitingFor: session.waitingFor == null,
+                  sessionModel:
+                      (key.sessionId.startsWith('claude:') ||
+                          key.sessionId.startsWith('antigravity:'))
+                      ? session.model
+                      : null,
+                  clearSessionModel:
+                      (!key.sessionId.startsWith('claude:') &&
+                          !key.sessionId.startsWith('antigravity:')) ||
+                      session.model == null,
                 );
                 ref
                     .read(lanesControllerProvider(key.serverId).notifier)
@@ -532,6 +709,20 @@ class ChatController extends Notifier<ChatState> {
           },
           (statuses) {
             statusSynced = true;
+            final shared = ref.read(laneClientProvider(key.serverId));
+            if (shared is MultiAgentClient &&
+                backendForSession(key.sessionId) == AgentBackendId.opencode) {
+              shared.observeOpenCodeSnapshot(
+                sessions: [
+                  OpencodeSession(id: key.sessionId, directory: directory),
+                ],
+                statuses: {
+                  key.sessionId:
+                      statuses[key.sessionId] ??
+                      const OpencodeSessionStatus(type: 'idle'),
+                },
+              );
+            }
             final status = statuses[key.sessionId];
             var snapshot = state.copyWith(
               status: status?.type ?? 'idle',
@@ -564,9 +755,10 @@ class ChatController extends Notifier<ChatState> {
       ]);
       if (_current(generation) &&
           state.connected &&
+          _sseHealthy &&
+          sseEpoch == _sseEpoch &&
           permissionsSynced &&
           statusSynced) {
-        _transportFailures = 0;
         state = state.copyWith(synchronizing: false);
         _automation.setConnected(true);
         _automation.completeSynchronization();
@@ -584,20 +776,63 @@ class ChatController extends Notifier<ChatState> {
     List<OpencodeEvent> buffer, {
     required bool older,
     String? cursor,
-    int limit = 100,
+    int limit = 20,
   }) async {
+    final reader = historyClient(client);
     final unanchored = {..._unanchoredMessages};
     await _readPart(
-      client,
+      reader,
       generation,
       _messageEndpoint,
-      () => client.messagePage(
-        key.sessionId,
-        directory: directory,
-        before: cursor,
-        limit: limit,
-      ),
+      () async {
+        var page = await reader.messagePage(
+          key.sessionId,
+          directory: directory,
+          before: cursor,
+          limit: limit,
+        );
+        if (older || !_repairGap || before.messages.isEmpty) return page;
+        final known =
+            _gapBoundaryIds ??
+            before.messages.map((message) => message.info.id).toSet();
+        final cursors = <String>{};
+        var window = limit;
+        var merged = page.messages;
+        while (_current(generation) &&
+            page.hasMore &&
+            !page.messages.any((message) => known.contains(message.info.id))) {
+          final next = page.nextCursor;
+          if (next != null && !cursors.add(next)) {
+            throw const FormatException('Cursor lặp lại.');
+          }
+          if (next == null) window += limit;
+          page = await reader.messagePage(
+            key.sessionId,
+            directory: directory,
+            before: next,
+            limit: next == null ? window : limit,
+          );
+          final updated = mergeChatMessages(merged, page.messages);
+          if (updated.length == merged.length && page.nextCursor == null) break;
+          merged = updated;
+        }
+        return MessagePage(
+          messages: merged,
+          nextCursor: page.nextCursor,
+          limit: page.limit,
+        );
+      },
       (page) {
+        if (!older && _repairGap) {
+          _repairGap = false;
+          _gapBoundaryIds = null;
+        }
+        final shared = ref.read(laneClientProvider(key.serverId));
+        if (!older &&
+            shared is MultiAgentClient &&
+            backendForSession(key.sessionId) == AgentBackendId.opencode) {
+          shared.observeOpenCodeHistory(key.sessionId, page);
+        }
         if (older) {
           if (cursor != null) _seenCursors.add(cursor);
           _historyLimit = limit;
@@ -616,6 +851,7 @@ class ChatController extends Notifier<ChatState> {
       onFailure: () => state = older
           ? state.copyWith(loadingOlder: false)
           : state.copyWith(loading: false),
+      history: true,
     );
     // Keep repairs in the same slot/buffer. Without offsets, deltas arriving
     // during a repair may still overlap GET. Allow one further confirmation,
@@ -652,10 +888,10 @@ class ChatController extends Notifier<ChatState> {
         final eventOffset = buffer.length;
         var needsConfirmation = false;
         await _readPart(
-          client,
+          reader,
           generation,
           endpoint,
-          () => client.message(key.sessionId, id, directory: directory),
+          () => reader.message(key.sessionId, id, directory: directory),
           (message) {
             state = _reconcileMessages(
               [message],
@@ -671,6 +907,7 @@ class ChatController extends Notifier<ChatState> {
                 .confirmMessages([message]);
             if (!needsConfirmation) _unanchoredMessages.remove(id);
           },
+          history: true,
         );
         if (!_current(generation) || !needsConfirmation) break;
         if (confirmation == 2) {
@@ -694,28 +931,16 @@ class ChatController extends Notifier<ChatState> {
     Future<T> Function() read,
     void Function(T) commit, {
     void Function()? onFailure,
+    bool history = false,
   }) async {
+    final timeout = history && client is BridgeSessionClient
+        ? historyReadTimeout
+        : client.timeout;
     try {
       final result = await retryOpencodeRead(
-        () async {
-          try {
-            return await read().timeout(
-              client.timeout > const Duration(seconds: 20)
-                  ? const Duration(seconds: 20)
-                  : client.timeout,
-            );
-          } catch (error) {
-            if (_current(generation) &&
-                _isTransportFailure(error) &&
-                (state.busy || state.requests.isNotEmpty) &&
-                ++_transportFailures >= 2) {
-              _disconnected(report: true);
-            }
-            rethrow;
-          }
-        },
+        read,
         endpoint: endpoint,
-        timeout: client.timeout,
+        timeout: timeout,
         isCurrent: () => _current(generation),
       );
       if (!_current(generation)) return;
@@ -726,6 +951,18 @@ class ChatController extends Notifier<ChatState> {
       final failure = error is OpencodeRequestFailure
           ? error
           : OpencodeRequestFailure.from(error, endpoint: endpoint);
+      if (!history &&
+          const {'timeout', 'socket', 'transport'}.contains(failure.kind)) {
+        ref
+            .read(connectionManagerProvider.notifier)
+            .reportSseFailure(
+              key.serverId,
+              backend:
+                  backendForSession(key.sessionId) == AgentBackendId.opencode
+                  ? 'opencode'
+                  : 'rc-bridge',
+            );
+      }
       if (_recovering) {
         // The tunnel is being replaced and the reconnect snapshot will re-read
         // this endpoint. Surfacing the raw transport failure now would only add
@@ -753,14 +990,7 @@ class ChatController extends Notifier<ChatState> {
       !state.connected ||
       ref.read(lanesControllerProvider(key.serverId)).reconnecting;
 
-  bool _isTransportFailure(Object error) {
-    if (error is OpencodeHttpException) return error.statusCode >= 500;
-    return error is TimeoutException ||
-        error is IOException ||
-        (error is RcBridgeException && (error.status ?? 0) >= 500);
-  }
-
-  void _disconnected({bool report = false}) {
+  void _disconnected() {
     _automation.setConnected(false);
     if (state.connected) {
       _generation++;
@@ -781,11 +1011,13 @@ class ChatController extends Notifier<ChatState> {
     }
     _replyTimers.clear();
     _discardReadFailures();
-    if (report) {
-      ref
-          .read(connectionManagerProvider.notifier)
-          .reportSseFailure(key.serverId);
-    }
+  }
+
+  void _rememberGapBoundary() {
+    _gapBoundaryIds ??= state.messages
+        .where((message) => message.delivery == MessageDelivery.confirmed)
+        .map((message) => message.info.id)
+        .toSet();
   }
 
   void reconnect() {
@@ -815,17 +1047,21 @@ class ChatController extends Notifier<ChatState> {
       return;
     }
     state = state.copyWith(
-      error: _failures.isEmpty
-          ? null
-          : '${_failures.values.join(' ')} Bấm Tải lại để phục hồi.',
-      clearError: _failures.isEmpty,
+      error:
+          _streamError ??
+          (_failures.isEmpty
+              ? _outboxError
+              : '${backendForSession(key.sessionId).label}: ${_failures.values.join(' ')} Bấm Thử lại để phục hồi.'),
+      clearError:
+          _streamError == null && _failures.isEmpty && _outboxError == null,
     );
   }
 
   void _applyRequests<T extends ChatRequest>(
     List<T> requests,
-    List<OpencodeEvent> buffer,
-  ) {
+    List<OpencodeEvent> buffer, {
+    bool authoritative = true,
+  }) {
     final pending = <String, ChatRequest>{
       for (final request in state.requests)
         if (request is! T) request.id: request,
@@ -851,6 +1087,7 @@ class ChatController extends Notifier<ChatState> {
         snapshot.requests.whereType<PermissionRequest>().toList(),
         _directory,
         synchronized: false,
+        authoritative: authoritative,
       );
     }
     final ended = state.requests.whereType<PermissionRequest>().any(
@@ -913,7 +1150,9 @@ class ChatController extends Notifier<ChatState> {
             !page.messages.any((m) => previousIds.contains(m.info.id)));
     if (resetCursor) {
       _seenCursors.clear();
-      _historyLimit = page.limit ?? 100;
+      // Latest-page refreshes stay small. Preserve only the window explicitly
+      // expanded by Load more, so a reconnect cannot prematurely end pagination.
+      if ((page.limit ?? 20) > _historyLimit) _historyLimit = page.limit!;
     }
     final updateCursor = older || resetCursor;
     final cursorStalled =
@@ -963,6 +1202,32 @@ class ChatController extends Notifier<ChatState> {
     List<OpencodeEvent> buffer, {
     void Function(String messageId)? onUnanchoredDelta,
   }) {
+    if (_client is BridgeSessionClient && onUnanchoredDelta != null) {
+      // Bridge deltas are normalized to whole parts. After a gap, such a part
+      // can contain an old prefix plus a new suffix while missing the middle.
+      // Confirm conflicting parts after this page instead of trusting their
+      // apparent completeness when replaying the buffered events.
+      for (final event in buffer) {
+        if (event.type != 'message.part.updated') continue;
+        final part = jsonObject(event.properties['part']);
+        final id = jsonString(part['messageID']);
+        final message = messages
+            .where((message) => message.info.id == id)
+            .firstOrNull;
+        final snapshot = message?.parts
+            .where((row) => row.id == part['id'])
+            .firstOrNull;
+        final text = part['text'];
+        final authoritative = snapshot?.data['text'];
+        if (id != null &&
+            text is String &&
+            authoritative is String &&
+            text != authoritative &&
+            !text.startsWith(authoritative)) {
+          onUnanchoredDelta(id);
+        }
+      }
+    }
     // A page cannot prove deletion. Use the pre-request prefix so replay does
     // not append buffered deltas twice to a message missing from this page.
     final snapshot = state.copyWith(
@@ -1014,7 +1279,7 @@ class ChatController extends Notifier<ChatState> {
     if (client == null || !state.connected) return;
     final before = state;
     final cursor = state.olderCursor;
-    final limit = cursor == null ? _historyLimit + 100 : 100;
+    final limit = cursor == null ? _historyLimit + 20 : 20;
     final directory = _directory;
     await _runHistoryOperation(generation, older: true, (buffer) async {
       await _readPage(
@@ -1040,7 +1305,10 @@ class ChatController extends Notifier<ChatState> {
     final operation = _HistoryOperation();
     // Reserve the slot before notifying listeners or starting any request.
     _refreshing = operation;
-    state = state.copyWith(loading: !older && !silent, loadingOlder: older);
+    state = state.copyWith(
+      loading: !older && !silent && state.messages.isEmpty,
+      loadingOlder: older,
+    );
     unawaited(() async {
       try {
         await read(operation.events);
@@ -1059,7 +1327,7 @@ class ChatController extends Notifier<ChatState> {
     _refreshing = null;
     if (_refreshAgain) {
       _refreshAgain = false;
-      unawaited(refresh());
+      unawaited(refresh(silent: true));
     }
   }
 
@@ -1105,6 +1373,11 @@ class ChatController extends Notifier<ChatState> {
     List<ChatImageAttachment> attachments = const [],
     void Function()? onPersisted,
   }) {
+    if (state.compacting) return Future.value(false);
+    if (state.terminalBusy) {
+      state = state.copyWith(error: terminalBusyMessage);
+      return Future.value(false);
+    }
     if ((text.trim().isEmpty && attachments.isEmpty) || _directory.isEmpty) {
       return Future.value(false);
     }
@@ -1123,6 +1396,13 @@ class ChatController extends Notifier<ChatState> {
         preferences.model ?? state.lastModel ?? state.options.defaultModel;
     final agent =
         preferences.agent ?? state.lastAgent ?? state.options.defaultAgent;
+    final signature = jsonEncode([
+      text,
+      model?.id,
+      agent,
+      for (final image in attachments) [image.localPath, image.remotePath],
+    ]);
+    if (_sends[signature] case final pending?) return pending;
     // Capture retained notifiers before returning. No continuation uses this
     // auto-disposed controller, including while storage or handoff is awaiting.
     Future<bool> enqueue(bool autoMerge) {
@@ -1142,11 +1422,17 @@ class ChatController extends Notifier<ChatState> {
       return queued.then(outbox.deliver).catchError((Object _) => false);
     }
 
-    return automationState.loaded
+    final operation = automationState.loaded
         ? enqueue(automationState.policy.autoMerge)
         : automation.restored.then(
             (_) => enqueue(automation.currentPolicy.autoMerge),
           );
+    late final Future<bool> sending;
+    sending = operation.whenComplete(() {
+      if (identical(_sends[signature], sending)) _sends.remove(signature);
+    });
+    _sends[signature] = sending;
+    return sending;
   }
 
   Future<bool> retry(String id) =>
@@ -1178,12 +1464,82 @@ class ChatController extends Notifier<ChatState> {
   Future<void> discardFailed(String id) =>
       ref.read(outboxControllerProvider(key.serverId).notifier).discard(id);
 
+  Future<ContextCompactionOutcome> compact() async {
+    final client = _requireClient();
+    final handoff = ref.read(
+      handoffControllerProvider(key.serverId),
+    )[key.sessionId];
+    final data = ref.read(handoffRepositoryProvider).asData?.value;
+    if (state.busy ||
+        state.requests.isNotEmpty ||
+        ref.read(sessionAutomationProvider(key)).pending.isNotEmpty ||
+        !state.canReply ||
+        _sends.isNotEmpty ||
+        handoff?.transferring == true ||
+        data?.outgoing(key.serverId, key.sessionId, includePending: true) !=
+            null) {
+      throw StateError('Phiên đang bận; hãy chờ trước khi nén context.');
+    }
+    final preferences = ref.read(chatPreferencesProvider(key));
+    final model =
+        preferences.model ?? state.lastModel ?? state.options.defaultModel;
+    final generation = _generation;
+    var outcome = ContextCompactionOutcome.completed;
+    state = state.copyWith(compacting: true);
+    try {
+      outcome = await client.compactSession(
+        key.sessionId,
+        directory: _directory,
+        model: model,
+      );
+    } finally {
+      if (_current(generation)) {
+        final refreshing = _refreshing;
+        if (refreshing != null) await refreshing.done;
+        if (_current(generation)) {
+          try {
+            await refresh(silent: true);
+          } finally {
+            if (_current(generation)) state = state.copyWith(compacting: false);
+          }
+        }
+      }
+    }
+    if (outcome == ContextCompactionOutcome.completed && _current(generation)) {
+      await ref
+          .read(handoffControllerProvider(key.serverId).notifier)
+          .compacted(key.sessionId, selectedModel: model);
+    }
+    return outcome;
+  }
+
   Future<void> stop() async {
     if (state.stopping) return;
+    final shared = ref.read(laneClientProvider(key.serverId));
+    final client = shared ?? _requireClient();
+    final directory = _directory;
     final generation = _generation;
+    _stopRevision++;
     state = state.copyWith(stopping: true);
     try {
-      await _requireClient().abort(key.sessionId, directory: _directory);
+      await _automation.pauseForStop(
+        () => client.abort(key.sessionId, directory: directory),
+      );
+      _stopRevision++;
+      if (_current(generation)) {
+        // Read all pending endpoints after acknowledgement. Only the server can
+        // distinguish cancelled requests from requests which are still alive.
+        final refreshing = _refreshing;
+        if (refreshing != null) await refreshing.done;
+        if (_current(generation)) await refresh(silent: true);
+      }
+    } catch (_) {
+      if (_current(generation)) {
+        state = state.copyWith(
+          sessionError: 'Chưa xác nhận được lượt đã dừng. Tin nhắn được giữ lại để thử lại.',
+        );
+      }
+      rethrow;
     } finally {
       if (_current(generation)) state = state.copyWith(stopping: false);
     }
@@ -1222,111 +1578,125 @@ class ChatController extends Notifier<ChatState> {
   ) async {
     if (request.sessionId != key.sessionId ||
         state.replying.containsKey(request.id) ||
+        _hasPendingReply(request.id) ||
         !_automation.beginManual(request.id)) {
       return;
     }
-    final generation = _generation;
-    try {
-      await _reply(
-        request.id,
-        reply.name,
-        () => _requireClient().replyPermission(
-          request.id,
-          reply,
-          directory: _directory,
-        ),
-      );
-    } catch (error) {
-      final expired =
-          (error is RcBridgeException && error.status == 404) ||
-          (error is OpencodeHttpException && error.statusCode == 404);
-      if (ref.mounted) {
-        if (expired) {
-          // A 404 is authoritative even if a lane snapshot still contains the
-          // request. Keep metadata refreshes from restoring that stale card.
-          _automation.resolve(request.id);
-        } else {
-          if (_isTransportFailure(error) || !state.connected) {
-            _automation.setConnected(false);
-          }
-          _automation.manualFailed(request.id);
-        }
-      }
-      if (!_current(generation)) return;
-      final offline = _isTransportFailure(error) || !state.connected;
-      if (!expired && !offline) {
-        unawaited(refresh());
-        rethrow;
-      }
-      state = state.copyWith(
-        requestNotice: expired
-            ? 'Yêu cầu quyền đã hết hạn hoặc đã kết thúc. Đang đồng bộ lại.'
-            : offline
-            ? 'Mất kết nối — không thể duyệt. Đang kết nối lại…'
-            : 'Không gửi được yêu cầu. Vui lòng thử lại.',
-      );
-      if (offline) _disconnected(report: true);
-      if (_client != null && state.connected) {
-        if (expired) {
-          // The shared pending snapshot also drives badges and Auto access.
-          unawaited(
-            ref.read(lanesControllerProvider(key.serverId).notifier).refresh(),
-          );
-        }
-        // A poll already in flight may still contain the expired permission.
-        // Queue one fresh snapshot after it, sharing the same request slot.
-        if (_refreshing != null) {
-          _refreshAgain = true;
-        } else {
-          unawaited(refresh());
-        }
-      }
-    }
+    await _submitReply(PendingReply.permission(request.id, reply.name));
   }
 
   Future<void> replyQuestion(
     QuestionRequest request,
     List<List<String>> answers,
-  ) => _reply(
-    request.id,
-    answers.expand((a) => a).join(', '),
-    () => _requireClient().replyQuestion(
-      request.id,
-      answers,
-      directory: _directory,
-    ),
-  );
-
-  Future<void> rejectQuestion(QuestionRequest request) => _reply(
-    request.id,
-    'reject',
-    () => _requireClient().rejectQuestion(request.id, directory: _directory),
-  );
-
-  Future<void> _reply(
-    String id,
-    String choice,
-    Future<void> Function() action,
   ) async {
-    if (state.replying.containsKey(id)) return;
-    final generation = _generation;
-    state = state.copyWith(replying: {...state.replying, id: choice});
-    try {
-      await action().timeout(const Duration(seconds: 10));
-      if (_current(generation) && state.replying.containsKey(id)) {
+    // An orphan card has no server request; the screen sends a message.
+    if (isOrphanQuestionId(request.id)) return;
+    await _submitReply(PendingReply.answer(request.id, answers));
+  }
+
+  Future<void> rejectQuestion(QuestionRequest request) async {
+    if (isOrphanQuestionId(request.id)) {
+      setOrphanAnswered(request.id, true);
+      return;
+    }
+    await _submitReply(PendingReply.reject(request.id));
+  }
+
+  /// Hides (or brings back) a question card rebuilt from the transcript.
+  void setOrphanAnswered(String id, bool answered) {
+    if (!ref.mounted) return;
+    final next = {...state.answeredOrphans};
+    if (!(answered ? next.add(id) : next.remove(id))) return;
+    state = state.copyWith(answeredOrphans: next);
+  }
+
+  bool _hasPendingReply(String id) =>
+      ref.read(pendingReplyControllerProvider(key)).items.containsKey(id);
+
+  /// Cards are answered even while the session is busy, synchronizing or
+  /// running background work; a reply which cannot be delivered now is kept in
+  /// the durable pending-reply queue and retried.
+  Future<void> _submitReply(PendingReply reply) async {
+    final id = reply.requestId;
+    if (state.replying.containsKey(id) || _hasPendingReply(id)) return;
+    state = state.copyWith(replying: {...state.replying, id: reply.label});
+    final outcome = await ref
+        .read(pendingReplyControllerProvider(key).notifier)
+        .submit(reply);
+    if (!ref.mounted) return;
+    if (outcome.kind == ReplyOutcomeKind.queued) {
+      // The pending queue now owns the "waiting to send" state of the card.
+      state = state.copyWith(replying: {...state.replying}..remove(id));
+      _afterQueuedReply(outcome);
+    } else {
+      _onReplySettled(outcome);
+    }
+  }
+
+  void _afterQueuedReply(ReplyOutcome outcome) {
+    if (!outcome.transport && state.connected) return;
+    _automation.setConnected(false);
+    ref
+        .read(connectionManagerProvider.notifier)
+        .reportSseFailure(
+          key.serverId,
+          backend: backendForSession(key.sessionId) == AgentBackendId.opencode
+              ? 'opencode'
+              : 'rc-bridge',
+        );
+    unawaited(refresh(silent: true, includeHistory: false));
+  }
+
+  void _onReplySettled(ReplyOutcome outcome) {
+    if (!ref.mounted) return;
+    final id = outcome.reply.requestId;
+    final permission = outcome.reply.kind == PendingReplyKind.permission;
+    switch (outcome.kind) {
+      case ReplyOutcomeKind.sent:
+        // The SSE acknowledgement may have beaten this callback.
+        if (!state.requests.any((request) => request.id == id)) break;
+        state = state.copyWith(
+          replying: {...state.replying, id: outcome.reply.label},
+        );
         _replyTimers.remove(id)?.cancel();
         _replyTimers[id] = Timer(const Duration(seconds: 2), () {
           _replyTimers.remove(id);
-          if (!_current(generation)) return;
+          if (!ref.mounted) return;
           state = state.copyWith(replying: {...state.replying}..remove(id));
           unawaited(refresh());
         });
-      }
-    } catch (_) {
-      if (_current(generation)) {
-        state = state.copyWith(replying: {...state.replying}..remove(id));
-      }
-      rethrow;
+      case ReplyOutcomeKind.closed:
+      case ReplyOutcomeKind.rejected:
+        state = state.copyWith(
+          replying: {...state.replying}..remove(id),
+          requestNotice: outcome.kind == ReplyOutcomeKind.closed
+              ? (permission
+                    ? 'Yêu cầu quyền đã hết hạn hoặc đã kết thúc. Đang đồng bộ lại.'
+                    : 'Thẻ câu hỏi đã đóng hoặc hết hạn nên không gửi được câu trả lời.')
+              : outcome.message ?? 'Server từ chối câu trả lời.',
+        );
+        if (permission) {
+          // A 404 is authoritative even if a lane snapshot still contains the
+          // request. Keep metadata refreshes from restoring that stale card.
+          if (outcome.kind == ReplyOutcomeKind.closed) {
+            _automation.resolve(id);
+          } else {
+            _automation.manualFailed(id);
+          }
+        }
+        if (outcome.kind == ReplyOutcomeKind.closed) {
+          unawaited(
+            ref.read(lanesControllerProvider(key.serverId).notifier).refresh(),
+          );
+        }
+        if (_refreshing != null) {
+          _refreshAgain = true;
+        } else {
+          unawaited(refresh());
+        }
+      case ReplyOutcomeKind.queued:
+      case ReplyOutcomeKind.duplicate:
+        break;
     }
   }
 }

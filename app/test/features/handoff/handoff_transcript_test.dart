@@ -73,6 +73,17 @@ void main() {
       20000,
     );
   });
+  test('display hides only the continuation preface', () {
+    const upper =
+        'Bạn đang TIẾP TỤC công việc dở từ phiên trước (old)\n'
+        '## Bản tóm tắt\nbody';
+    expect(handoffDisplayText(upper), '## Bản tóm tắt\nbody');
+    const lower =
+        'Bạn đang tiếp tục công việc từ lane trước (old) đã bị cắt.\n\n'
+        '### Bản bàn giao\nsummary';
+    expect(handoffDisplayText(lower), '### Bản bàn giao\nsummary');
+    expect(handoffDisplayText('ordinary text'), 'ordinary text');
+  });
   test('handoff is recognized separately from ordinary user text', () {
     final prompt = continuationPrompt('old', 'summary', pending: 'Continue');
     expect(

@@ -72,6 +72,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 700));
       expect(find.text('Đang kết nối lại… (lần 2)'), findsOneWidget);
       expect(find.bySemanticsLabel('Đang kết nối lại'), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-disconnected')), findsNothing);
+      expect(find.textContaining('Claude đang chờ'), findsNothing);
       expect(tester.widget<ListView>(list).controller, same(scroll));
       expect(scroll.offset, closeTo(offset, 2));
       expect(tester.widget<TextField>(input).controller, same(text));
@@ -102,4 +104,34 @@ void main() {
       expect(find.text('↓ Tin mới'), findsOneWidget);
     },
   );
+
+  testWidgets('disconnected OpenCode session names its own backend', (
+    tester,
+  ) async {
+    final manager = FakeConnectionManager();
+    final lanes = FakeLanesController(
+      'server',
+      LaneState(lanes: {chatLane.id: chatLane}),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        connectionManagerProvider.overrideWith(() => manager),
+        lanesControllerProvider('server').overrideWith(() => lanes),
+      ],
+    );
+    addTearDown(container.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          home: LanesScreen(serverId: 'server', selectedSessionId: chatLane.id),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('chat-disconnected')), findsOneWidget);
+    expect(find.textContaining('Mất kết nối opencode'), findsOneWidget);
+    expect(find.textContaining('Claude'), findsNothing);
+  });
 }

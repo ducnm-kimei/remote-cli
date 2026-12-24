@@ -19,6 +19,11 @@ void main() {
       ));
       if (request.uri.path.endsWith('/prompt_async')) {
         request.response.statusCode = 204;
+      } else if (request.uri.path == '/session/status') {
+        request.response.write('{}');
+      } else if (request.uri.path == '/permission' ||
+          request.uri.path == '/question') {
+        request.response.write('[]');
       } else {
         request.response.write('true');
       }
@@ -109,6 +114,11 @@ void main() {
     expect(requests[7].path, '/question/que_1/reject');
     expect(requests[8].path, '/session/ses_1/abort');
     expect(requests[8].body, isNull);
+    expect(requests.skip(9).map((request) => request.path), [
+      '/session/status',
+      '/permission',
+      '/question',
+    ]);
   });
 
   test('history limit, pending payloads and configured models/visible primary agents', () async {

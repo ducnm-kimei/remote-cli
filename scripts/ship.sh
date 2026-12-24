@@ -40,9 +40,10 @@ gh pr merge "$br" --squash --subject "$title" --delete-branch=false >/dev/null
 log "đã merge $pr"
 # Hide this task's opencode sessions from session lists (archive; temp ones deleted).
 python3 "$ROOT/scripts/oc-archive.py" "$wt" || true
-git -C "$ROOT" worktree remove --force "$wt"
+git -C "$ROOT" worktree remove --force "$wt" || rm -rf "$wt"
 git -C "$ROOT" branch -D "$br" >/dev/null 2>&1 || true
 git -C "$ROOT" push -q origin --delete "$br" 2>/dev/null || true
 git -C "$ROOT" pull -q --ff-only origin main
 echo merged >"$rd/state"
+"$ROOT/scripts/clean-worktrees.sh" || true  # also sweeps other merged worktrees
 log "task $id xong, main đã cập nhật"

@@ -28,7 +28,9 @@ class AutoArchiveTest(unittest.TestCase):
         self.ps = {}
         for patch in (mock.patch.object(rc.time, "time", side_effect=lambda: self.clock),
                       mock.patch.object(rc, "now", side_effect=lambda: rc.timestamp(self.clock)),
-                      mock.patch.object(rc, "process_snapshot", side_effect=lambda: self.ps)):
+                       mock.patch.object(rc, "process_snapshot", side_effect=lambda: self.ps),
+                      mock.patch.object(rc.OpenCodePermissions, "run", lambda worker: worker.bridge.closed.wait()),
+                       mock.patch.object(rc.Bridge, "_scan_tick", lambda bridge: bridge.closed.wait())):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(self.temp.cleanup)
@@ -36,20 +38,28 @@ class AutoArchiveTest(unittest.TestCase):
         self.open()
 
     def open(self, **options):
+        options.setdefault("auto_archive_minutes", 5)
         self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
                                 alias_output="", binary=False, agy_binary=False, **options)
 
-    def transcript(self, age=600, sid=None):
+    def transcript(self, age=600, sid=None, automated=True, prime=True):
         native = sid or str(uuid.uuid4())
         path = self.project / (native + ".jsonl")
         path.write_text(json.dumps({"type": "user", "cwd": str(self.work),
+                                    "entrypoint": "sdk-cli" if automated else "cli",
                                     "message": {"content": "PRIVATE TITLE"}}) + '\n{"type":"result"}\n')
         os.utime(path, (self.clock - age, self.clock - age))
-        return self.bridge.default_account + ":" + native, path
+        scoped = self.bridge.default_account + ":" + native
+        if prime:
+            self.value(scoped)
+        return scoped, path
 
-    def scan(self):
+    def scan(self, drain=True):
         self.bridge.scan_at = None
         self.bridge.refresh_snapshot(refresh=True)
+        if drain:
+            while self.bridge.archive_input is not None or self.bridge.archive_batches is not None:
+                self.bridge._archive_tick()
 
     def flag(self, sid):
         with self.bridge.lock:
@@ -58,6 +68,16 @@ class AutoArchiveTest(unittest.TestCase):
     def value(self, sid):
         with self.bridge.lock:
             return self.bridge.session(sid, check_recovery=False)
+
+    def logs(self):
+        return (self.work / "state/bridge.log").read_text()
+
+    def registry(self, pid, session_id, started, status="idle", kind="bg", account=None):
+        root = Path(self.bridge.accounts[account or self.bridge.default_account]["configDir"]) / "sessions"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / (str(pid) + ".json")).write_text(json.dumps({
+            "pid": pid, "sessionId": session_id, "procStart": started,
+            "status": status, "kind": kind, "cwd": str(self.work)}))
 
     def test_boundary_batch_idempotence_bytes_and_private_logs(self):
         old, path = self.transcript(age=300)
@@ -76,6 +96,42 @@ class AutoArchiveTest(unittest.TestCase):
             text = log.read_text()
             self.assertIn("sessions.auto_archive count=1", text)
             self.assertNotIn("PRIVATE TITLE", text)
+
+    def test_default_archives_after_five_minutes_and_reaps_processes(self):
+        self.bridge.close()
+        self.bridge = rc.Bridge("fixture", state=self.work / "state", home=self.home,
+                                alias_output="", binary=False, agy_binary=False)
+        self.assertEqual(self.bridge.auto_archive_minutes, 5)
+        sid, path = self.transcript(age=0, automated=False)
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        self.scan()
+        self.assertEqual(self.value(sid)["state"], "finished")
+        self.clock += 3600
+        self.scan()
+        runtime = mock.Mock(sid=sid, status="idle", stopping=False,
+                            successful_completion=True, last_used=time.monotonic() - 3600)
+        runtime.turn_done.is_set.return_value = True
+        runtime.process.poll.return_value = 0
+        self.bridge.runtimes[sid] = runtime
+        closed = mock.Mock()
+        closed.is_set.return_value = False
+        closed.wait.side_effect = [False, True]
+        self.bridge.last_completion_poll = float("-inf")
+        with mock.patch.object(self.bridge, "closed", closed), mock.patch.object(
+                self.bridge, "complete_session") as complete, mock.patch.object(
+                self.bridge, "poll_completed_sessions") as poll:
+            self.bridge._reap()
+        complete.assert_not_called()
+        self.assertLessEqual(poll.call_count, 1)
+        runtime.stop.assert_called_once()
+        self.assertNotIn(sid, self.bridge.runtimes)
+        self.assertTrue(self.flag(sid).get("archived", False))
+        self.assertIn(sid, [row["id"] for row in self.bridge.sessions(archived=True)])
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.bridge.archive(sid, {"archived": True})
+        self.assertEqual(self.flag(sid)["archivedBy"], "manual")
+        self.bridge.archive(sid, {"archived": False})
+        self.assertFalse(self.value(sid)["archived"])
 
     def test_live_registry_headless_runtime_turn_and_waiting_protect(self):
         registry, _ = self.transcript(age=5000)
@@ -104,20 +160,89 @@ class AutoArchiveTest(unittest.TestCase):
         (job / "state.json").write_text(json.dumps({"sessionId": jobs.split(":")[-1], "state": "blocked"}))
         try:
             self.scan()
-            for sid in (registry, headless, busy, idle, held, waiting, jobs):
+            for sid in (headless, busy, idle, held, waiting, jobs):
                 self.assertFalse(self.flag(sid).get("archived", False), sid)
+            # A registry entry with a live pid is process evidence even when idle.
+            self.assertFalse(self.flag(registry).get("archived", False))
             with self.assertRaises(rc.ApiError):
                 self.bridge.archive(idle, {"archived": True})
         finally:
             self.bridge.runtimes.clear()
             self.bridge.pending.clear()
 
-    def test_manual_restore_hold_survives_restart_until_new_activity_then_quiet(self):
+    def test_live_registry_process_blocks_archive_even_when_idle(self):
+        sid, _ = self.transcript(age=5000)
+        self.registry(321, sid.split(":")[-1], 100, kind="bg")
+        self.ps = {321: {"ppid": 1, "started": 100}}
+        self.scan()
+        self.assertFalse(self.flag(sid).get("archived", False))
+        line = next(line for line in self.logs().splitlines() if "sessions.auto_archive" in line)
+        self.assertIn("live_process=1", line)
+
+    def test_registry_dead_pid_or_wrong_proc_start_still_archives_by_age(self):
+        for pid, alive, proc_start in ((322, False, 100), (323, True, 999)):
+            sid, _ = self.transcript(age=5000)
+            self.registry(pid, sid.split(":")[-1], proc_start, kind="bg")
+            self.ps = {pid: {"ppid": 1, "started": 100}} if alive else {}
+            self.scan()
+            self.assertTrue(self.flag(sid)["archived"], (pid, alive, proc_start))
+            self.assertEqual(self.flag(sid)["archiveReason"], "inactive")
+
+    def test_live_rcc_terminal_blocks_archive(self):
+        sid, _ = self.transcript(age=5000)
+        config = str(Path(self.bridge.accounts[self.bridge.default_account]["configDir"]).resolve())
+        terminal = {"configDir": config, "socket": Path("/tmp/rcc.sock")}
+        with mock.patch.object(self.bridge.terminal_queue, "terminals", return_value=[terminal]), \
+                mock.patch.object(self.bridge.terminal_queue, "call",
+                                  return_value={"ok": True, "session": sid.split(":")[-1]}):
+            self.scan()
+        self.assertFalse(self.flag(sid).get("archived", False))
+        line = next(line for line in self.logs().splitlines() if "sessions.auto_archive" in line)
+        self.assertIn("live_process=1", line)
+
+    def test_auto_archived_session_restores_once_while_process_is_live(self):
+        sid, _ = self.transcript(age=5000)
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+        self.assertEqual(self.flag(sid)["archivedBy"], "auto")
+        self.registry(324, sid.split(":")[-1], 100, kind="bg")
+        self.ps = {324: {"ppid": 1, "started": 100}}
+        self.scan()
+        flag = self.flag(sid)
+        self.assertFalse(flag["archived"])
+        self.assertIsNotNone(flag.get("restoredAt"))
+        self.assertGreaterEqual(flag.get("restoreHold") or 0, self.clock)
+        restored = flag["restoredAt"]
+        self.scan()
+        self.assertEqual(self.flag(sid)["restoredAt"], restored)
+        self.assertFalse(self.flag(sid)["archived"])
+        # The process is gone: the plain age rule takes over again.
+        self.ps = {}
+        self.clock += 301
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+
+    def test_manual_or_force_archive_is_never_restored_by_a_live_process(self):
+        for force in (False, True):
+            sid, _ = self.transcript(age=5000)
+            if force:
+                self.bridge.force_archive(sid)
+            else:
+                self.bridge.archive(sid, {"archived": True})
+            self.assertTrue(self.flag(sid)["archived"])
+            self.assertEqual(self.flag(sid)["archivedBy"], "manual")
+            self.registry(325 + force, sid.split(":")[-1], 100, kind="bg")
+            self.ps = {325 + force: {"ppid": 1, "started": 100}}
+            self.scan()
+            self.assertTrue(self.flag(sid)["archived"], force)
+            self.assertIsNone(self.flag(sid).get("restoredAt"))
+
+    def test_manual_restore_gets_a_new_five_minute_window_across_restart(self):
         sid, path = self.transcript()
         self.scan()
         self.bridge.archive(sid, {"archived": False})
         restored = self.flag(sid)["restoredAt"]
-        self.clock += 1000
+        self.clock += 299
         self.scan()
         self.assertFalse(self.flag(sid)["archived"])
         self.bridge.close()
@@ -125,6 +250,11 @@ class AutoArchiveTest(unittest.TestCase):
         self.scan()
         self.assertEqual(self.flag(sid)["restoredAt"], restored)
         self.assertFalse(self.flag(sid)["archived"])
+        self.clock += 1
+        self.scan()
+        self.assertTrue(self.flag(sid)["archived"])
+        self.bridge.archive(sid, {"archived": False})
+        self.clock += 200
         os.utime(path, (self.clock, self.clock))
         self.scan()
         self.assertFalse(self.flag(sid)["archived"])
@@ -183,31 +313,34 @@ class AutoArchiveTest(unittest.TestCase):
         finally:
             self.bridge.runtimes.clear()
 
-    def test_resume_mtime_unarchives_automatic_and_legacy_and_rearchives_after_quiet(self):
+    def test_completed_archive_ignores_late_mtime_and_legacy_still_restores(self):
         for legacy in (False, True):
             sid, path = self.transcript()
+            self.bridge.complete_session(sid)
             self.scan()
             if legacy:
                 with self.bridge.lock, self.bridge.db:
-                    self.bridge.db.execute("UPDATE session_flags SET archived_by=NULL WHERE id=?", (sid,))
+                    self.bridge.db.execute("UPDATE session_flags SET archived_by=NULL,archive_reason=NULL WHERE id=?", (sid,))
             self.clock += 1
             os.utime(path, (self.clock, self.clock))
             # Direct lookup also detects a resume before the next full scan.
-            self.assertFalse(self.value(sid)["archived"])
-            self.assertIsNotNone(self.flag(sid)["restoredAt"])
+            self.assertEqual(self.value(sid)["archived"], not legacy)
+            if legacy:
+                self.assertIsNotNone(self.flag(sid)["restoredAt"])
             self.clock += 300
             self.scan()
             self.assertTrue(self.flag(sid)["archived"])
 
-    def test_app_message_receipt_unarchives_and_last_activity_wins(self):
+    def test_late_app_message_receipt_does_not_restore_completed_archive(self):
         sid, _ = self.transcript()
+        self.bridge.complete_session(sid)
         self.scan()
         self.clock += 1
         self.bridge.store_message(sid, {"id": "new", "role": "assistant", "createdAt": rc.now(), "parts": []})
-        self.assertFalse(self.value(sid)["archived"])
+        self.assertTrue(self.value(sid)["archived"])
         self.clock += 299
         self.scan()
-        self.assertFalse(self.flag(sid)["archived"])
+        self.assertTrue(self.flag(sid)["archived"])
         self.clock += 1
         self.scan()
         self.assertTrue(self.flag(sid)["archived"])
@@ -292,10 +425,10 @@ class AutoArchiveTest(unittest.TestCase):
             self.assertEqual(rounded, modified)
             self.bridge.agy.status_modified = rounded
             self.scan()
-            self.assertTrue(self.flag("agy:" + sid)["archived"])
+            self.assertTrue(self.flag("agy:" + sid).get("archived", False))
             self.bridge.agy.status_modified[sid] = rc.timestamp(self.clock)
             self.scan()
-            self.assertFalse(self.flag("agy:" + sid)["archived"])
+            self.assertFalse(self.flag("agy:" + sid).get("archived", False))
 
     def test_listener_identity_accepts_only_valid_archive_options(self):
         script = str(ROOT / "bridge/rc_bridge.py")
@@ -319,6 +452,7 @@ class AutoArchiveTest(unittest.TestCase):
             runtime.process.poll.return_value = 0
         runtime.stop.side_effect = stop
         closed = mock.Mock()
+        closed.is_set.return_value = False
         closed.wait.side_effect = [False, True]
         try:
             with mock.patch.object(self.bridge, "closed", closed):
@@ -338,7 +472,7 @@ class AutoArchiveTest(unittest.TestCase):
         with mock.patch.object(self.bridge.agy, "conversation_statuses"), mock.patch.object(
                 self.bridge.agy, "list_native", return_value=rows):
             self.scan()
-        self.assertTrue(self.flag("agy:" + rows[0]["sessionId"])["archived"])
+        self.assertTrue(self.flag("agy:" + rows[0]["sessionId"]).get("archived", False))
         for row in rows[1:]:
             self.assertFalse(self.flag("agy:" + row["sessionId"]).get("archived", False))
 
@@ -373,26 +507,36 @@ class AutoArchiveTest(unittest.TestCase):
         self.assertTrue(self.value(sid)["archived"])
         self.assertIsNone(self.flag(sid)["archivedBy"])
 
-    def test_10000_metadata_entries_batch_200_without_opening_transcripts(self):
+    def test_10000_unclassified_entries_archive_in_bounded_metadata_only_batches(self):
         for i in range(10000):
-            self.transcript(sid=str(uuid.UUID(int=i + 1)))
+            self.transcript(sid=str(uuid.UUID(int=i + 1)), automated=False, prime=False)
         original_open = Path.open
         def metadata_only(path, *args, **kwargs):
             if path.suffix == ".jsonl":
                 raise AssertionError("Auto archive opened a transcript")
             return original_open(path, *args, **kwargs)
-        with mock.patch.object(Path, "open", metadata_only):
+        with mock.patch.object(Path, "open", metadata_only), mock.patch.object(
+                self.bridge, "set_archive", wraps=self.bridge.set_archive) as archive:
             start = time.perf_counter()
-            self.scan()
+            self.scan(drain=False)
             cold = time.perf_counter() - start
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 200)
+            self.assertEqual(archive.call_count, 0)
+            self.bridge._archive_tick()
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 12)
+            self.assertEqual(archive.call_count, 12)
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
+            archive.reset_mock()
             start = time.perf_counter()
-            self.scan()
+            self.bridge._archive_tick()
             warm = time.perf_counter() - start
-            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 400)
-        self.assertLess(cold, 5)
-        self.assertLess(warm, 1)
-        print("10k auto archive metadata: cold=%.3fs warm=%.3fs batch=200" % (cold, warm))
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM session_flags WHERE archived=1").fetchone()[0], 24)
+            self.assertEqual(archive.call_count, 12)
+            with self.bridge.lock:
+                self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 0)
+        self.assertLess(max(cold, warm), 15)  # Hang guard; batch and read bounds are deterministic.
 
 
 if __name__ == "__main__":

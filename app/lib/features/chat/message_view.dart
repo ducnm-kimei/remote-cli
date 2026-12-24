@@ -9,6 +9,7 @@ import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/models.dart';
 import '../../ui/theme/ios_theme.dart';
 import 'agent_timeline.dart';
+import 'message_time.dart';
 
 class MessageView extends StatelessWidget {
   const MessageView({
@@ -18,16 +19,33 @@ class MessageView extends StatelessWidget {
     this.onRetry,
     this.onEdit,
     this.onDiscard,
+    this.showTime = true,
+    this.streaming = false,
+    this.now,
+    this.timeZoneOffset,
   });
   final ChatMessage message;
   final bool busy;
   final VoidCallback? onRetry;
   final VoidCallback? onEdit;
   final VoidCallback? onDiscard;
+  final bool showTime;
+  final bool streaming;
+  final DateTime? now;
+  final Duration? timeZoneOffset;
 
   @override
   Widget build(BuildContext context) {
     final user = message.info.role == 'user';
+    final label = formatChatTimestamp(
+      message.info.createdAt,
+      now: now,
+      timeZoneOffset: timeZoneOffset,
+    );
+    final timestamp = showTime ? label : null;
+    // Only the live row reserves a clock slot, so the label appearing later
+    // cannot shift the scroll position and finished rows add no blank space.
+    final reserveClock = streaming && label != null;
     if (!user) {
       final timeline = AgentTimeline.build([message]);
       return Column(
@@ -50,6 +68,19 @@ class MessageView extends StatelessWidget {
               TurnFooter() => TurnFooterView(footer: item, busy: busy),
               _ => const SizedBox.shrink(),
             },
+          if (timestamp != null || reserveClock)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: SizedBox(
+                height: 16,
+                child: timestamp == null
+                    ? null
+                    : Align(
+                        alignment: Alignment.centerRight,
+                        child: ChatTimestamp(label: timestamp),
+                      ),
+              ),
+            ),
         ],
       );
     }
@@ -139,6 +170,22 @@ class MessageView extends StatelessWidget {
           ),
         if (user && message.delivery == MessageDelivery.failed)
           Text('Gửi lỗi', style: TextStyle(fontSize: 12, color: bubbleText)),
+        if (timestamp != null || reserveClock)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: SizedBox(
+              height: 16,
+              child: timestamp == null
+                  ? null
+                  : Align(
+                      alignment: Alignment.centerRight,
+                      child: ChatTimestamp(
+                        label: timestamp,
+                        color: bubbleText.withValues(alpha: .85),
+                      ),
+                    ),
+            ),
+          ),
       ],
     );
     return Padding(
@@ -349,30 +396,86 @@ class TurnFooterView extends StatelessWidget {
     required this.footer,
     required this.busy,
     this.thinking = false,
+    this.timeLabel,
   });
   final TurnFooter footer;
   final bool busy;
   final bool thinking;
+  final String? timeLabel;
+
+  String _formatTokens(int tokens) {
+    if (tokens >= 1000000) {
+      return '${(tokens / 1000000).toStringAsFixed(1).replaceAll('.', ',')}M';
+    }
+    if (tokens >= 1000) {
+      return '${(tokens / 1000).toStringAsFixed(1).replaceAll('.', ',')}K';
+    }
+    return '$tokens';
+  }
+
+  String? _turnDurationLabel() {
+    final first = footer.messages.firstOrNull;
+    final last = footer.messages.lastOrNull;
+    if (first == null || last == null) return null;
+    final start = first.createdAt;
+    final end = last.completedAt;
+    if (start == null || end == null) return null;
+    final diff = end.difference(start);
+    if (diff.inSeconds < 1 || diff.inHours >= 24) return null;
+    if (diff.inMinutes < 1) return '${diff.inSeconds}s';
+    if (diff.inHours < 1) {
+      final secs = diff.inSeconds % 60;
+      return '${diff.inMinutes}m ${secs.toString().padLeft(2, '0')}s';
+    }
+    final mins = diff.inMinutes % 60;
+    return '${diff.inHours}g ${mins.toString().padLeft(2, '0')}m';
+  }
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      if (thinking) const ActivityIndicatorRow(),
-      if (!busy && footer.completed && (footer.tokens > 0 || footer.cost > 0))
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-          child: Text(
-            '${footer.tokens} token · \$${footer.cost.toStringAsFixed(5)}',
-            key: ValueKey('usage-${footer.messages.last.id}'),
-            style: TextStyle(
-              fontSize: 12,
-              color: IosColors.resolve(IosColors.secondaryLabel, context),
+  Widget build(BuildContext context) {
+    final showUsage =
+        !busy && footer.completed && (footer.tokens > 0 || footer.cost > 0);
+    final durationLabel = !busy && footer.completed ? _turnDurationLabel() : null;
+    final usageParts = <String>[
+      if (showUsage && footer.tokens > 0) '${_formatTokens(footer.tokens)} token',
+      if (showUsage && footer.cost > 0) '\$${footer.cost.toStringAsFixed(5)}',
+      ?durationLabel,
+    ];
+    final usageLabel = usageParts.isEmpty ? null : usageParts.join(' · ');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (thinking) const ActivityIndicatorRow(),
+        if (usageLabel != null || timeLabel != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+            child: Row(
+              children: [
+                if (usageLabel != null)
+                  Expanded(
+                    child: Text(
+                      usageLabel,
+                      key: ValueKey('usage-${footer.messages.last.id}'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: IosColors.resolve(
+                          IosColors.secondaryLabel,
+                          context,
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  const Spacer(),
+                if (usageLabel != null && timeLabel != null)
+                  const SizedBox(width: 8),
+                if (timeLabel != null) ChatTimestamp(label: timeLabel!),
+              ],
             ),
           ),
-        ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 class ActivityIndicatorRow extends StatelessWidget {
@@ -390,10 +493,12 @@ class _ActivityLabel extends StatelessWidget {
     required this.label,
     this.failures = '',
     this.active = false,
+    this.timeLabel,
   });
   final String label;
   final String failures;
   final bool active;
+  final String? timeLabel;
 
   @override
   Widget build(BuildContext context) => Semantics(
@@ -408,7 +513,10 @@ class _ActivityLabel extends StatelessWidget {
         ),
         const SizedBox(width: 9),
         if (active) ...[
-          const CupertinoActivityIndicator(radius: 6),
+          CupertinoActivityIndicator(
+            radius: 8,
+            color: IosColors.resolve(IosColors.accent, context),
+          ),
           const SizedBox(width: 8),
         ],
         Expanded(
@@ -434,6 +542,10 @@ class _ActivityLabel extends StatelessWidget {
               ),
             ),
           ),
+        if (timeLabel != null) ...[
+          const SizedBox(width: 6),
+          ChatTimestamp(label: timeLabel!),
+        ],
       ],
     ),
   );
@@ -444,9 +556,11 @@ class ActivityBlockView extends StatelessWidget {
     super.key,
     required this.block,
     this.active = false,
+    this.timeLabel,
   });
   final ActivityBlock block;
   final bool active;
+  final String? timeLabel;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -459,6 +573,7 @@ class ActivityBlockView extends StatelessWidget {
             : block.summary.label,
         failures: block.summary.failureLabel,
         active: active,
+        timeLabel: timeLabel,
       ),
       details: () => Padding(
         padding: const EdgeInsets.only(left: 8, bottom: 6),

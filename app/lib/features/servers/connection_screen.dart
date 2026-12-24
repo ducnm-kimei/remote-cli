@@ -8,11 +8,27 @@ import 'package:go_router/go_router.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/connection/connection_failure.dart';
+import '../../core/connection/reconnect_history.dart';
 import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_auth_controller.dart';
+import '../../core/bridge/rcc_installer.dart';
+import '../lanes/bridge_connection_provider.dart';
+import '../lanes/opencode_update_banner.dart';
 import 'cli_login_steps.dart';
 import 'cli_selection.dart';
 import 'server_repository.dart';
+
+String _reconnectReason(String reason) => switch (reason) {
+  'silent_30s' => 'Im lặng 30 giây',
+  'socket_closed' => 'Socket đóng',
+  'network_changed' => 'Thiết bị đổi mạng',
+  'old_recovered' => 'Giữ đường cũ đã hồi phục',
+  'replacement_ready' => 'Chuyển sang kết nối mới',
+  'replacement_timeout' => 'Mất kết nối sau hạn phục hồi',
+  'manual_retry' => 'Thử lại thủ công',
+  'app_resumed' => 'Mở lại ứng dụng',
+  _ => 'Kết nối lại',
+};
 
 class ConnectionScreen extends ConsumerStatefulWidget {
   const ConnectionScreen({
@@ -78,11 +94,19 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
             connections[widget.serverId] ?? const ServerConnection(),
       ),
     );
+    final rcc = ref
+        .watch(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value
+        ?.rcc;
     final profiles = ref.watch(serverRepositoryProvider).asData?.value;
     final profile = profiles
         ?.where((profile) => profile.id == widget.serverId)
         .firstOrNull;
     final manageCli = widget.manageCli || _manageCli;
+    final reconnectHistory = ref.watch(
+      reconnectHistoryProvider(widget.serverId),
+    );
     if (_shouldLeave(connection)) {
       // A root host-key dialog can pause this route's provider listener. A fast
       // handshake may reach ready before that dialog finishes closing.
@@ -138,6 +162,10 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                       ),
                     ],
                   ),
+                SlowNetworkNotice(connection: connection),
+                OpencodeUpdateBanner(serverId: widget.serverId),
+                if (rcc != null && connection.status == ConnectionStatus.ready)
+                  _RccAliasRow(serverId: widget.serverId, rcc: rcc),
                 for (final step in _steps.entries.where(
                   (step) =>
                       step.key.index <
@@ -254,7 +282,42 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                   ),
                   const SizedBox(height: 12),
                 ],
-                if (connection.error case final error?) ...[
+                if (connection.error?.code ==
+                    ConnectionErrorCode.opencodeProtocolMismatch) ...[
+                  Card(
+                    key: const ValueKey('protocol-mismatch-notice'),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            connection.error!.message,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(connection.error!.detail ?? ''),
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            key: const ValueKey('restart-opencode-mismatch'),
+                            onPressed: connection.isBusy
+                                ? null
+                                : () => ref
+                                      .read(connectionManagerProvider.notifier)
+                                      .restartOpencode(widget.serverId),
+                            icon: const Icon(Icons.restart_alt),
+                            label: const Text('Khởi động lại opencode'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                if (connection.error case final error?
+                    when error.code !=
+                        ConnectionErrorCode.opencodeProtocolMismatch) ...[
                   Text(
                     error.message,
                     style: TextStyle(
@@ -404,6 +467,24 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     label: const Text('Ngắt kết nối'),
                   ),
                 ],
+                if (manageCli || reconnectHistory.isNotEmpty)
+                  ExpansionTile(
+                    key: const ValueKey('reconnect-history'),
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('Lịch sử kết nối lại'),
+                    children: [
+                      if (reconnectHistory.isEmpty)
+                        const ListTile(title: Text('Chưa có lần kết nối lại.')),
+                      for (final event in reconnectHistory.reversed)
+                        ListTile(
+                          dense: true,
+                          title: Text(
+                            'Đường ${event.path.name == 'urgent' ? 'gấp' : 'tải'} · ${_reconnectReason(event.reason)}',
+                          ),
+                          subtitle: Text(event.at.toLocal().toIso8601String()),
+                        ),
+                    ],
+                  ),
               ],
             ),
           ),
@@ -521,6 +602,74 @@ class _ConnectionStep extends StatelessWidget {
             ? 'Xong'
             : 'Đang chờ',
       ),
+    );
+  }
+}
+
+/// Shell aliases are enabled by setup; the switch turns them off or on again.
+class _RccAliasRow extends ConsumerStatefulWidget {
+  const _RccAliasRow({required this.serverId, required this.rcc});
+
+  final String serverId;
+  final RccStatus rcc;
+
+  @override
+  ConsumerState<_RccAliasRow> createState() => _RccAliasRowState();
+}
+
+class _RccAliasRowState extends ConsumerState<_RccAliasRow> {
+  late bool _enabled = widget.rcc.aliases.values.contains('on');
+  bool _busy = false;
+
+  Future<void> _toggle(bool value) async {
+    final ssh = ref
+        .read(connectionManagerProvider.notifier)
+        .sshFor(widget.serverId);
+    if (ssh == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Server chưa kết nối nên chưa đổi alias.'),
+        ),
+      );
+      return;
+    }
+    setState(() => _busy = true);
+    final status = await RccInstaller(ssh).setAliases(value);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      if (status.error == null) {
+        _enabled = status.aliases.values.contains('on');
+      }
+    });
+    final problem = status.problem;
+    if (problem != null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(problem)));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final problem = widget.rcc.problem;
+    return ListTile(
+      key: const ValueKey('rcc-alias'),
+      contentPadding: EdgeInsets.zero,
+      title: const Text('Alias rcc trong shell'),
+      subtitle: Text(
+        'Gõ "claude"/"opencode" là mở qua rcc, dùng được hàng đợi tin nhắn khi terminal bận. '
+        'Alias chỉ có hiệu lực với terminal mở sau đó.'
+        '${problem == null ? '' : '\n$problem'}',
+      ),
+      trailing: _busy
+          ? const SizedBox.square(
+              dimension: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Switch(
+              value: _enabled,
+              onChanged: widget.rcc.error == null ? _toggle : null,
+            ),
     );
   }
 }

@@ -48,9 +48,10 @@ class HeadlessTest(unittest.TestCase):
         sid, _ = self.session_fixture()
         wrapper = self.work / "fixture" / "claude"
         wrapper.parent.mkdir()
-        wrapper.write_text("import time\ntime.sleep(1.5)\n")
+        wrapper.write_text("import sys\nsys.stdin.read()\n")
         marker = "fixture-private-" + uuid.uuid4().hex
-        child = subprocess.Popen([sys.executable, str(wrapper), "-p", "--session-id", sid, marker], cwd=self.work)
+        child = subprocess.Popen([sys.executable, str(wrapper), "-p", "--session-id", sid, marker],
+                                 cwd=self.work, stdin=subprocess.PIPE)
         try:
             self.open_bridge()
             page = self.bridge.sessions("claude")
@@ -60,7 +61,13 @@ class HeadlessTest(unittest.TestCase):
             self.assertNotIn(marker, json.dumps(page))
             self.assertNotIn(marker, json.dumps(self.bridge.processes))
         finally:
-            child.wait(timeout=5)  # The inspected process exits naturally; no signals.
+            child.stdin.close()  # Keep it alive until inspection has completed, then release via EOF.
+            try:
+                child.wait(timeout=20)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=20)
         self.scan({})
         self.bridge.missing_since[value["id"]] = time.monotonic() - 8
         self.assertEqual(self.value(sid)["state"], "finished")
@@ -148,6 +155,7 @@ class HeadlessTest(unittest.TestCase):
         self.open_bridge()
         session = self.bridge.create({"backend": "claude", "directory": str(self.work)})
         runtime = mock.Mock(status=status, process=mock.Mock(pid=200), stopping=False)
+        runtime.process.poll.return_value = None
         self.bridge.runtimes[session["id"]] = runtime
         self.addCleanup(lambda: self.bridge and self.bridge.runtimes.clear())
         return session, runtime
@@ -158,7 +166,7 @@ class HeadlessTest(unittest.TestCase):
         value = self.value(session["id"])
         self.assertEqual((value["state"], value["origin"]), ("running", "app"))
         self.assertNotIn("liveKind", value)
-        with self.assertRaises(rc.ApiError) as error:
+        with self.bridge.lock, self.assertRaises(rc.ApiError) as error:
             self.bridge._prompt(value, {}, "p", "fixture", None, [])
         self.assertEqual(error.exception.code, "session_busy")
 
@@ -168,7 +176,8 @@ class HeadlessTest(unittest.TestCase):
         value = self.value(session["id"])
         self.assertEqual((value["state"], value["origin"]), ("idle", "app"))
         self.assertNotIn("liveKind", value)
-        with mock.patch.object(self.bridge, "inspect_session"), mock.patch.object(self.bridge, "native_session", return_value=None):
+        with mock.patch.object(self.bridge, "inspect_session"), mock.patch.object(
+                self.bridge, "native_session", return_value=None), self.bridge.lock:
             # Stop at backend setup after the ownership guard; no CLI is started.
             runtime.auth_signature = self.bridge.account_credentials(self.bridge.default_account).signature("claude")
             runtime.model = None
@@ -181,14 +190,15 @@ class HeadlessTest(unittest.TestCase):
         self.scan({**self.process(session["nativeId"], 200), **self.process(session["nativeId"], 300)})
         value = self.value(session["id"])
         self.assertEqual((value["state"], value["liveKind"], value["origin"]), ("running", "headless", "app"))
-        with self.assertRaises(rc.ApiError) as error:
+        with self.bridge.lock, self.assertRaises(rc.ApiError) as error:
             self.bridge._prompt(value, {}, "p", "fixture", None, [])
         self.assertEqual(error.exception.code, "session_active")
         self.assertIn("workflow", error.exception.message)
         runtime.auth_signature = self.bridge.account_credentials(self.bridge.default_account).signature("claude")
         runtime.model = None
         runtime.process.poll.return_value = None
-        self.assertTrue(self.bridge._prompt(value, {"confirmActive": True}, "p", "fixture", None, [])["accepted"])
+        with self.bridge.lock:
+            self.assertTrue(self.bridge._prompt(value, {"confirmActive": True}, "p", "fixture", None, [])["accepted"])
 
     def test_restarted_bridge_treats_orphan_as_headless_without_signals(self):
         sid, _ = self.session_fixture()
@@ -211,7 +221,8 @@ class HeadlessTest(unittest.TestCase):
         self.assertNotIn(value["id"], self.bridge.missing_since)
 
     def test_interactive_registry_still_overrides_weak_fallback(self):
-        sid, _ = self.session_fixture()
+        sid, path = self.session_fixture()
+        os.utime(path, (time.time() - 20, time.time() - 20))
         directory = self.configs[0] / "sessions"
         directory.mkdir()
         started = int(time.time()) - 1
@@ -221,6 +232,38 @@ class HeadlessTest(unittest.TestCase):
         self.scan(self.process(sid, headless=False))
         value = self.value(sid)
         self.assertEqual((value["state"], value["liveOnTerminal"], value["liveKind"]), ("finished", True, "interactive"))
+
+    def test_registered_headless_worker_is_not_taken_for_the_session_writing_in_its_cwd(self):
+        # A cook phase runs `claude -p` in the task's directory while the task session keeps
+        # writing its transcript there. The registry names the worker's own session, so the
+        # same-cwd guess must not turn it into the task session.
+        task, _ = self.session_fixture(finished=False)
+        worker = str(uuid.uuid4())
+        directory = self.configs[0] / "sessions"
+        directory.mkdir()
+        started = int(time.time()) - 1
+        (directory / "123.json").write_text(json.dumps({"pid": 123, "sessionId": worker, "procStart": started,
+            "status": "busy", "kind": "interactive", "entrypoint": "sdk-cli", "cwd": str(self.work)}))
+        self.open_bridge()
+        rows = {**self.process(None, 123), **self.process(task, 124, headless=False)}
+        environment = {123: {"CLAUDE_CODE_SESSION_ID": task}}
+        self.bridge.scan_at = None
+        with mock.patch.object(rc, "process_snapshot", return_value=rows), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.work)), \
+                mock.patch.object(rc, "process_environments", return_value=environment):
+            self.bridge.refresh_snapshot(refresh=True)
+        self.assertNotEqual(self.value(task).get("liveKind"), "headless")
+        self.assertIn(self.bridge.default_account + ":" + worker, self.bridge.background_suppressed |
+                      {self.bridge.session_id(worker)})
+        self.assertEqual(1, self.bridge.background_work_value(self.bridge.session_id(task))["count"])
+        # Opening one session re-reads only that session's signals; it must not wipe the
+        # grouping the full scan found for every other process.
+        with mock.patch.object(rc, "process_snapshot", return_value=rows), \
+                mock.patch.object(rc, "process_cwd", return_value=str(self.work)), \
+                mock.patch.object(rc, "process_environments", return_value=environment):
+            self.bridge.inspect_session(task, force=True)
+        self.assertIn(self.bridge.session_id(worker), self.bridge.background_suppressed)
+        self.assertEqual(1, self.bridge.background_work_value(self.bridge.session_id(task))["count"])
 
     def test_regular_http_reads_snapshot_header_without_process_agy_or_directory_scan(self):
         self.session_fixture()
@@ -244,18 +287,22 @@ class HeadlessTest(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         def probe():
             entered.set()
-            release.wait(2)
+            if not release.wait(20):
+                raise AssertionError("Snapshot probe was not released")
             return {}
         with mock.patch.object(rc, "process_snapshot", side_effect=probe) as ps:
             workers = [threading.Thread(target=lambda: self.bridge.refresh_snapshot(True)) for _ in range(4)]
             for worker in workers:
                 worker.start()
-            self.assertTrue(entered.wait(1))
-            self.assertTrue(self.bridge.lock.acquire(timeout=.2))
-            self.bridge.lock.release()
-            release.set()
+            try:
+                self.assertTrue(entered.wait(20), "Snapshot probe did not start")
+                self.assertTrue(self.bridge.lock.acquire(timeout=5), "Snapshot probe held the common lock")
+                self.bridge.lock.release()
+            finally:
+                release.set()
             for worker in workers:
-                worker.join(3)
+                worker.join(20)
+                self.assertFalse(worker.is_alive())
             self.assertEqual(ps.call_count, 1)
             self.bridge.refresh_snapshot(True)
             self.assertEqual(ps.call_count, 1)
@@ -263,12 +310,22 @@ class HeadlessTest(unittest.TestCase):
             self.bridge.refresh_snapshot(True)
             self.assertEqual(ps.call_count, 2)
         self.assertEqual(self.bridge.scan_interval, 300)
-        event = mock.Mock()
-        event.wait.side_effect = [False, True]
-        with mock.patch.object(self.bridge, "closed", event), mock.patch.object(self.bridge, "refresh_snapshot") as refresh:
-            self.bridge._scan_tick()
-            event.wait.assert_called_with(300)
-            refresh.assert_called_once_with(refresh=True)
+        scanner = object.__new__(rc.Bridge)
+        scanner.scan_interval = self.bridge.scan_interval
+        scanner.closed = threading.Event()
+        scanner.archive_batches = scanner.archive_input = None
+        scanner._archive_tick = mock.Mock()
+        scanner.refresh_snapshot = mock.Mock(side_effect=lambda **_: scanner.closed.set())
+        scanner.scan_wake = mock.Mock()
+        real_clock = rc.time
+        caller = threading.get_ident()
+        ticks = iter((0, 0, 300, 300))
+        clock = mock.Mock(wraps=real_clock)
+        clock.monotonic.side_effect = lambda: next(ticks) if threading.get_ident() == caller else real_clock.monotonic()
+        with mock.patch.object(rc, "time", clock):
+            scanner._scan_tick()
+        scanner.scan_wake.wait.assert_called_once_with(300)
+        scanner.refresh_snapshot.assert_called_once_with(refresh=True)
 
     def test_agy_and_opencode_run_use_process_signals_and_server_fallback(self):
         self.open_bridge()

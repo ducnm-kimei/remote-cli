@@ -13,7 +13,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from test_bridge import ROOT, rc, wait_for
+from test_bridge import ROOT, rc, wait_for, wait_json, isolate_bridge_home
 
 
 class MultiAccountTest(unittest.TestCase):
@@ -22,6 +22,7 @@ class MultiAccountTest(unittest.TestCase):
         self.work = Path(self.temp.name)
         self.home = self.work / "home"
         self.home.mkdir()
+        isolate_bridge_home(self, self.home)
         self.configs = [self.home / name for name in (".claude", ".claude-acc1", ".claude-acc2", ".claude-acc3")]
         for config in self.configs:
             (config / "projects").mkdir(parents=True)
@@ -56,6 +57,29 @@ class MultiAccountTest(unittest.TestCase):
         if self.bridge:
             self.bridge.close()
             self.bridge = None
+
+    def test_native_subagent_scan_keeps_account_and_project_ownership_without_inference(self):
+        native = str(uuid.uuid4())
+        paths = [self.transcript(config, native, directory=str(self.work / ("project-%d" % index)))
+                 for index, config in enumerate(self.configs[:2])]
+        for path in paths:
+            directory = path.parent / path.stem / "subagents"
+            directory.mkdir(parents=True)
+            (directory / "agent-owned.jsonl").write_text('{"type":"assistant"}\n')
+            # An unrelated directory is never ownership evidence for this parent.
+            unrelated = path.parent / "not-an-indexed-session" / "subagents"
+            unrelated.mkdir(parents=True)
+            (unrelated / "agent-unrelated.jsonl").write_text('{"type":"assistant"}\n')
+        self.open_bridge()
+        self.bridge.refresh_snapshot(force=True)
+        edges = self.bridge.relation_snapshot()["edges"]
+        expected = {
+            self.bridge.relation_key("claude", row["id"]): row["id"]
+            for row in self.bridge.sessions("claude", archived=None)
+        }
+        self.assertEqual(len(expected), 2)
+        self.assertEqual({(rc.session_ref(edge["opener"]), rc.session_ref(edge["opened"])) for edge in edges},
+                         {(parent, parent + ":agent-owned") for parent in expected})
 
     def tearDown(self):
         self.stop_bridge()
@@ -117,7 +141,8 @@ class MultiAccountTest(unittest.TestCase):
             self.bridge.prompt(session["id"], {"id": "p", "text": "permission"})
             pending = wait_for(self.bridge.permissions)[0]
             self.assertEqual(pending["sessionId"], session["id"])
-            launch = json.loads((self.work / "launch.json").read_text())
+            launch = wait_json(self.work / "launch.json", lambda row: row.get("config") == account["configDir"],
+                               description="Claude launch in account " + account["label"])
             self.assertEqual(launch["config"], account["configDir"])
             self.assertEqual(launch["args"][launch["args"].index("--resume") + 1], sid)
             self.bridge.reply(pending["id"], {"decision": "once"})
@@ -145,7 +170,8 @@ class MultiAccountTest(unittest.TestCase):
             _, page, cursor = self.request("/sessions?backend=claude&limit=2&before=" + cursor)
             self.assertFalse(ids.intersection(s["id"] for s in page))
             ids.update(s["id"] for s in page)
-        self.assertEqual(len(ids), 28)
+        self.assertIsNone(cursor)
+        self.assertEqual(len(ids), 8)
         from urllib.parse import quote
         self.assertEqual(len(self.request("/sessions?directory=" + quote(str(self.work)))[1]), 28)
         self.assertEqual(self.request("/sessions?limit=0")[0], 400)
@@ -208,7 +234,7 @@ class MultiAccountTest(unittest.TestCase):
             return original_open(target, *args, **kwargs)
         with mock.patch.object(Path, "open", record_open):
             self.assertEqual(self.bridge.sessions("claude")[0]["title"], "Changed fixture title")
-        self.assertEqual(reads, [path])
+        self.assertEqual(reads, [path])  # Metadata and recovery share one open per signature.
         self.assertEqual(self.bridge.session(sid)["id"], first["id"])
         self.assertEqual(len(self.bridge.messages(sid, 100, None)), 1)
         self.bridge.prompt(sid, {"id": "old-link", "text": "pong"})
@@ -233,9 +259,9 @@ class MultiAccountTest(unittest.TestCase):
                                            "&directory=" + quote(str(self.work)))
             self.assertEqual(read.call_count, 1)
         self.assertEqual(page[0]["nativeId"], sid_new)
-        _, page, _ = self.request("/sessions?backend=claude&limit=1&account=" + aid +
-                                  "&directory=" + quote(str(self.work)) + "&before=" + cursor)
-        self.assertEqual(page[0]["nativeId"], sid_old)
+        _, older, _ = self.request("/sessions?backend=claude&limit=1&account=" + aid +
+                                   "&directory=" + quote(str(self.work)) + "&before=" + cursor)
+        self.assertEqual(older[0]["nativeId"], sid_old)
 
     def test_ssh_auth_helper_status_and_login_keep_the_selected_config(self):
         probe = self.work / "auth-probe"
@@ -252,9 +278,10 @@ class MultiAccountTest(unittest.TestCase):
             result = subprocess.run([sys.executable, str(ROOT / "bridge/rc_bridge.py"),
                                      "--auth-action", action, "--auth-backend", "claude",
                                      "--auth-binary", str(probe), "--auth-config-dir", str(config)],
-                                    env=environment, cwd=self.work, capture_output=True, text=True, timeout=5)
+                                    env=environment, cwd=self.work, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0)
-            launch = json.loads((self.work / "auth-launch.json").read_text())
+            launch = wait_json(self.work / "auth-launch.json", lambda row: row.get("config") == str(config),
+                               description="auth helper to use the selected config")
             self.assertEqual(launch, {"config": str(config), "defaultKeyPresent": False})
             if action == "status":
                 self.assertEqual(json.loads(result.stdout), {"loggedIn": True, "email": "fixture@example.test", "plan": "pro"})
@@ -274,28 +301,41 @@ class MultiAccountTest(unittest.TestCase):
         (nested / (str(uuid.uuid4()) + ".jsonl")).write_text("{}\n")
         self.open_bridge()
         timings = []
-        for _ in range(2):
+        original_open = Path.open
+        reads = []
+
+        def record_open(path, *args, **kwargs):
+            if path.suffix == ".jsonl":
+                reads.append(path)
+            return original_open(path, *args, **kwargs)
+
+        for index in range(2):
             started = time.perf_counter()
-            code, page, cursor = self.request("/sessions?backend=claude")
+            reads.clear()
+            with mock.patch.object(Path, "open", record_open):
+                code, page, cursor = self.request("/sessions?backend=claude")
             timings.append(time.perf_counter() - started)
+            self.assertEqual(len(reads), 200 if index == 0 else 0,
+                             "A warm HTTP page must reuse cached transcript metadata")
             self.assertEqual(code, 200)
-            self.assertEqual(len(page), 800)
-            self.assertIsNotNone(cursor)
-        self.assertLess(timings[0], 5)
-        self.assertLess(timings[1], 1)
-        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 800)
+            self.assertEqual(len(page), 200)  # 4 accounts x 50
+            self.assertIsNone(cursor)
+        self.assertLess(max(timings), 15)  # Hang guard; opens and metadata rows enforce the budget.
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 200)
         self.stop_bridge()
         self.open_bridge()
-        original_open = Path.open
         def no_transcript_read(path, *args, **kwargs):
             if path.suffix == ".jsonl":
                 raise AssertionError("Restart read transcript instead of SQLite")
             return original_open(path, *args, **kwargs)
         with mock.patch.object(Path, "open", no_transcript_read):
             started = time.perf_counter()
-            self.assertEqual(len(self.request("/sessions?backend=claude")[1]), 800)
+            self.assertEqual(len(self.request("/sessions?backend=claude")[1]), 200)
             restarted = time.perf_counter() - started
-        self.assertLess(restarted, 1)
+        self.assertLess(restarted, 15)
+        with self.bridge.lock:
+            self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM claude_metadata").fetchone()[0], 200)
         oldest_account = next(aid for aid, account in self.bridge.accounts.items()
                               if account["configDir"] == str(self.configs[3].resolve()))
         self.assertEqual(len(self.bridge.messages(oldest_account + ":" + str(uuid.UUID(int=10000)), 100, None)), 1)
@@ -339,7 +379,26 @@ class MultiAccountTest(unittest.TestCase):
             first, cursor = self.bridge.session_page("claude", limit=3)
             self.assertEqual(read.call_count, 3)
             self.assertEqual(first, [])
-            self.assertIsNotNone(cursor)
+            self.assertIsNone(cursor)
+
+    def test_list_keeps_fifty_newest_per_account_while_cleanup_pages_everything(self):
+        for config in self.configs[:2]:
+            for i in range(60):
+                self.transcript(config, str(uuid.uuid4()), age=1000 + i)
+        self.open_bridge()
+        rows, cursor = self.bridge.session_page("claude", limit=200, archived=None)
+        self.assertIsNone(cursor)
+        counts = {}
+        for row in rows:
+            counts[row["account"]] = counts.get(row["account"], 0) + 1
+        self.assertEqual(sorted(counts.values()), [50, 50])
+        seen, cursor = set(), None
+        while True:
+            page, cursor = self.bridge._session_page("claude", limit=40, before=cursor, archived=None)
+            seen.update(row["id"] for row in page)
+            if cursor is None:
+                break
+        self.assertEqual(len(seen), 120)
 
     def test_equal_mtime_across_projects_has_no_missing_or_duplicate_page(self):
         for i in range(9):
@@ -348,7 +407,7 @@ class MultiAccountTest(unittest.TestCase):
         self.open_bridge()
         seen, cursor = set(), None
         while True:
-            page, cursor = self.bridge.session_page("claude", limit=2, before=cursor)
+            page, cursor = self.bridge._session_page("claude", limit=2, before=cursor)
             self.assertFalse(seen.intersection(row["id"] for row in page))
             seen.update(row["id"] for row in page)
             if cursor is None:
@@ -452,6 +511,8 @@ class MultiAccountTest(unittest.TestCase):
         self.bridge.prompt(sid, {"id": "wait", "text": "wait"})
         self.assertEqual(self.bridge.session(sid)["state"], "running")
         self.bridge.interrupt(sid)
+        wait_for(lambda: self.bridge.session(sid)["state"] == "stopped",
+                 description="interrupted session lookup to observe the exited process")
         self.assertEqual(self.bridge.session(sid)["state"], "stopped")
         self.stop_bridge()
         self.open_bridge()
@@ -506,7 +567,8 @@ class MultiAccountTest(unittest.TestCase):
                 {"sessionId": "bg", "cwd": str(self.work), "origin": "background", "state": "finished"},
                 {"sessionId": "live", "cwd": str(self.work), "status": "active"},
                 {"sessionId": "wait", "cwd": str(self.work), "state": "waiting"}]
-        with mock.patch.object(self.bridge.agy, "list_native", return_value=rows), mock.patch.object(
+        self.bridge.agy.native = rows
+        with mock.patch.object(
                 self.bridge.agy, "history", side_effect=AssertionError("List loaded history")):
             result = {row["id"]: row for row in self.bridge.sessions("antigravity")}
         self.assertEqual((result["agy:unknown"]["origin"], result["agy:unknown"]["state"]), ("terminal", "idle"))

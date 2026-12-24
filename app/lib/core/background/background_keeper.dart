@@ -99,6 +99,24 @@ class BackgroundKeeper {
     }
   }
 
+  /// Updates the existing Android foreground service notification with the
+  /// throttled live lane summary without creating any new notification channel.
+  Future<void> updateLiveStatusNotification({
+    required String title,
+    required String text,
+  }) async {
+    if (_disposed || !Platform.isAndroid) return;
+    try {
+      if (!await FlutterForegroundTask.isRunningService) return;
+      await FlutterForegroundTask.updateService(
+        notificationTitle: title,
+        notificationText: text,
+      );
+    } catch (_) {
+      // Ignore foreground service update failures silently.
+    }
+  }
+
   Future<void> _stop() async {
     if (Platform.isAndroid && await FlutterForegroundTask.isRunningService) {
       await FlutterForegroundTask.stopService();

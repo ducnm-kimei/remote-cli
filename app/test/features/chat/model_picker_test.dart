@@ -188,4 +188,111 @@ void main() {
     expect(find.byKey(const ValueKey('picker-search')), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  test('groupModelsByBase separates model and effort level cleanly', () {
+    const models = [
+      ChatModel(
+        providerId: 'antigravity',
+        modelId: 'gemini-4-neon-high',
+        name: 'Gemini 4 Neon (High)',
+      ),
+      ChatModel(
+        providerId: 'antigravity',
+        modelId: 'gemini-4-neon-xhigh',
+        name: 'Gemini 4 Neon (XHigh)',
+      ),
+      ChatModel(
+        providerId: 'antigravity',
+        modelId: 'gemini-4-neon-low',
+        name: 'Gemini 4 Neon (Low)',
+      ),
+      ChatModel(
+        providerId: 'antigravity',
+        modelId: 'gemini-4-neon-medium',
+        name: 'Gemini 4 Neon (Medium)',
+      ),
+      ChatModel(
+        providerId: 'antigravity',
+        modelId: 'claude-opus-5-5-high',
+        name: 'Claude Opus 5.5 (High)',
+      ),
+      ChatModel(
+        providerId: 'antigravity',
+        modelId: 'claude-opus-5-5-low',
+        name: 'Claude Opus 5.5 (Low)',
+      ),
+      ChatModel(
+        providerId: 'opencode',
+        modelId: 'solo-model',
+        name: 'Solo Model',
+      ),
+    ];
+
+    final groups = groupModelsByBase(models);
+    expect(groups.length, 2);
+    expect(groups[0].baseName, 'Gemini 4 Neon');
+    expect(groups[0].levels.map((e) => e.level).toList(), [
+      'Low',
+      'Medium',
+      'High',
+      'XHigh',
+    ]);
+    expect(groups[1].baseName, 'Claude Opus 5.5');
+    expect(
+      groups[1].pickVariant(preferredLevel: 'High').modelId,
+      'claude-opus-5-5-high',
+    );
+    expect(
+      groups[1].pickVariant(preferredLevel: 'XHigh').modelId,
+      'claude-opus-5-5-high',
+    );
+    expect(findModelVariantGroup(models, models.last), isNull);
+    expect(
+      findModelVariantGroup(models, models.first)?.levelOf(models.first),
+      'High',
+    );
+  });
+
+  testWidgets('showModelLevelPicker returns the selected effort variant', (
+    tester,
+  ) async {
+    const models = [
+      ChatModel(
+        providerId: 'antigravity',
+        modelId: 'gemini-4-neon-low',
+        name: 'Gemini 4 Neon (Low)',
+      ),
+      ChatModel(
+        providerId: 'antigravity',
+        modelId: 'gemini-4-neon-high',
+        name: 'Gemini 4 Neon (High)',
+      ),
+    ];
+    final group = groupModelsByBase(models).single;
+    ChatModel? picked;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => CupertinoButton(
+            onPressed: () async {
+              picked = await showModelLevelPicker(
+                context: context,
+                group: group,
+                selected: models.first,
+              );
+            },
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    expect(find.text('Chọn mức độ'), findsOneWidget);
+    expect(find.text('Low'), findsOneWidget);
+    expect(find.text('High'), findsOneWidget);
+    await tester.tap(find.text('High'));
+    await tester.pumpAndSettle();
+    expect(picked?.modelId, 'gemini-4-neon-high');
+  });
 }

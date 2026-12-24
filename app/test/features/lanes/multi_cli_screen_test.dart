@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart' show CupertinoButton;
+import 'package:flutter/cupertino.dart' show CupertinoButton, CupertinoIcons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend.dart';
@@ -36,7 +36,9 @@ void main() {
     );
     await tester.runAsync(() async {
       for (final id in AgentBackendId.values) {
-        await precacheImage(AssetImage(id.asset), context);
+        if (id.asset case final asset?) {
+          await precacheImage(AssetImage(asset), context);
+        }
       }
     });
     await tester.pumpAndSettle();
@@ -47,6 +49,7 @@ void main() {
     bool selecting = false,
     bool withAccounts = false,
     bool singleAccounts = false,
+    bool withCodex = false,
   }) async {
     usePhoneViewport(tester);
     tester.view.physicalSize = const Size(430, 1100);
@@ -79,6 +82,9 @@ void main() {
                         binary: '/remote/bin/agy',
                         version: '1.0.0',
                       ),
+                      AgentBackendId.codex: AgentBackendState(
+                        availability: AgentAvailability.missing,
+                      ),
                     },
                   )
                 : const ServerConnection(
@@ -102,7 +108,7 @@ void main() {
           })
           ..clients['one'] = FakeChatClient()
           ..clients['two'] = FakeChatClient();
-    // Keep the golden's relative labels in the current minute, with stable order.
+    // Keep relative labels in the current minute. Only completed replies sort.
     final fixtureNow = DateTime.now().toUtc();
     Lane lane(AgentBackendId backend, String title, int minute) => Lane(
       id: 'shared-id',
@@ -111,6 +117,10 @@ void main() {
       directory: '/workspace/demo',
       projectId: '',
       updatedAt: fixtureNow.subtract(Duration(seconds: 30 - minute)),
+      lastAssistantResponse: AssistantResponse(
+        id: '${backend.name}-answer',
+        at: fixtureNow.subtract(Duration(seconds: 30 - minute)),
+      ),
     );
     final oc = lane(
       AgentBackendId.opencode,
@@ -125,8 +135,17 @@ void main() {
     final agy = lane(AgentBackendId.antigravity, 'Dựng giao diện', 30);
     final container = ProviderContainer(
       overrides: [
+        if (withCodex)
+          sessionReadyBackendsProvider(
+            'one',
+          ).overrideWithValue({AgentBackendId.opencode, AgentBackendId.codex}),
         if (withAccounts || singleAccounts) ...[
           for (final id in ['one', 'two']) ...[
+            claudeAccountInfoProvider(id).overrideWith(
+              (ref) async =>
+                  ref.watch(claudeAccountsProvider(id)) ??
+                  const <BridgeAccount>[],
+            ),
             sessionReadyBackendsProvider(id).overrideWithValue({
               AgentBackendId.opencode,
               AgentBackendId.claude,
@@ -138,6 +157,7 @@ void main() {
               'id': 'default-b',
               'label': 'Server B default',
               'configDir': '/server-b/.claude',
+              'loggedIn': true,
             }),
           ]),
           claudeAccountsProvider('one').overrideWithValue([
@@ -145,12 +165,14 @@ void main() {
               'id': 'a',
               'label': withAccounts ? 'claude3' : '.claude',
               'configDir': '/fixture/.claude-acc3',
+              'loggedIn': true,
             }),
             if (withAccounts)
               BridgeAccount.fromJson({
                 'id': 'b',
                 'label': 'claude2',
                 'configDir': '/fixture/.claude-acc2',
+                'loggedIn': true,
               }),
           ]),
         ],
@@ -164,7 +186,7 @@ void main() {
             'one',
             LaneState(
               projects: [
-                if (withAccounts || singleAccounts)
+                if (withAccounts || singleAccounts || withCodex)
                   OpencodeProject(id: 'fixture', worktree: '/workspace/demo'),
               ],
               lanes: {oc.id: oc},
@@ -187,6 +209,12 @@ void main() {
         ),
         additionalBackendLanesProvider('one').overrideWithValue({
           AgentBackendId.claude: LaneState(lanes: {cc.id: cc}),
+          if (withCodex)
+            AgentBackendId.codex: LaneState(
+              lanes: {
+                'shared-id': lane(AgentBackendId.codex, 'Codex fixture', 15),
+              },
+            ),
         }),
         additionalBackendLanesProvider('two').overrideWithValue({
           AgentBackendId.antigravity: LaneState(lanes: {agy.id: agy}),
@@ -216,9 +244,17 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Chọn CLI'), findsOneWidget);
-      expect(find.text('Chưa cài'), findsOneWidget);
+      for (final backend in ['claude', 'codex']) {
+        expect(
+          find.descendant(
+            of: find.byKey(ValueKey('select-cli-$backend')),
+            matching: find.text('Chưa cài'),
+          ),
+          findsOneWidget,
+        );
+      }
       expect(find.textContaining('1.19.6'), findsOneWidget);
-      expect(find.byType(CliLogo), findsNWidgets(3));
+      expect(find.byType(CliLogo), findsNWidgets(4));
       await loadLogos(tester);
       await tester.tap(find.byKey(const ValueKey('select-cli-claude')));
       await tester.pumpAndSettle();
@@ -238,7 +274,7 @@ void main() {
   );
 
   testWidgets(
-    'merged sessions sort by recency across servers, keep distinct IDs, show three logos and filter',
+    'merged sessions sort by completed response across servers, keep distinct IDs, show three logos and filter',
     (tester) async {
       final container = await setup(tester);
       await tester.pumpWidget(
@@ -295,9 +331,7 @@ void main() {
     },
   );
 
-  testWidgets('new session offers all three CLI with their status', (
-    tester,
-  ) async {
+  testWidgets('new session offers all four CLIs for setup', (tester) async {
     final container = await setup(tester);
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -313,7 +347,7 @@ void main() {
     final sheet = find.byKey(const ValueKey('new-session-capture'));
     expect(
       find.descendant(of: sheet, matching: find.byType(CliLogo)),
-      findsNWidgets(3),
+      findsNWidgets(4),
     );
     expect(
       find.descendant(of: sheet, matching: find.text('opencode')),
@@ -324,6 +358,50 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets(
+    'Codex appears in the list and can be selected for a new session',
+    (tester) async {
+      final container = await setup(tester, withCodex: true);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const SheetTestApp(
+            home: GlobalLanesScreen(initialServerId: 'one'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('session-row-one/codex:shared-id'));
+      expect(row, findsOneWidget);
+      expect(
+        tester
+            .widget<CliLogo>(
+              find.descendant(of: row, matching: find.byType(CliLogo)),
+            )
+            .backend,
+        AgentBackendId.codex,
+      );
+      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await tester.pumpAndSettle();
+      final picker = find.byKey(const ValueKey('session-cli-codex'));
+      await tester.ensureVisible(picker);
+      await tester.tap(picker);
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: picker,
+          matching: find.byIcon(CupertinoIcons.check_mark),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('first-session-message')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('notification banner uses the CLI logo from its payload', (
     tester,
@@ -356,7 +434,7 @@ void main() {
   });
 
   testWidgets(
-    'Claude account labels, account filters and terminal activity are visible',
+    'Claude account labels and terminal activity are visible without account filter row',
     (tester) async {
       final container = await setup(tester, withAccounts: true);
       await tester.pumpWidget(
@@ -368,17 +446,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('claude-account-filters')),
-        findsOneWidget,
+        findsNothing,
       );
-      await tester.tap(find.byKey(const ValueKey('account-filter-one/a')));
-      await tester.pumpAndSettle();
       expect(find.text('Rà soát đăng nhập'), findsOneWidget);
-      expect(find.text('Sửa API'), findsNothing);
       expect(find.text('Đang chạy ở terminal'), findsOneWidget);
       expect(find.text('claude3'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('account-filter-one/b')));
-      await tester.pumpAndSettle();
-      expect(find.text('Rà soát đăng nhập'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('filter-two')));
       await tester.pumpAndSettle();
       expect(
@@ -391,7 +463,7 @@ void main() {
   );
 
   testWidgets(
-    'two servers with one account each have no account filters or extra account picker',
+    'one account has no account filter and is visible in the new session picker',
     (tester) async {
       final container = await setup(tester, singleAccounts: true);
       await tester.pumpWidget(
@@ -427,7 +499,7 @@ void main() {
             )
             .first,
       );
-      expect(find.text('TÀI KHOẢN CLAUDE'), findsNothing);
+      expect(find.text('TÀI KHOẢN CLAUDE'), findsOneWidget);
       expect(find.text('Server B default'), findsNothing);
     },
   );
@@ -477,7 +549,10 @@ void main() {
           )
           .first;
       expect(
-        find.descendant(of: chosen, matching: find.byIcon(Icons.check)),
+        find.descendant(
+          of: chosen,
+          matching: find.byIcon(CupertinoIcons.check_mark),
+        ),
         findsOneWidget,
       );
       await tester.scrollUntilVisible(
@@ -487,7 +562,7 @@ void main() {
       );
       await tester.tap(sheetText('Linux'));
       await tester.pumpAndSettle();
-      expect(sheetText('TÀI KHOẢN CLAUDE'), findsNothing);
+      expect(sheetText('TÀI KHOẢN CLAUDE'), findsOneWidget);
       expect(sheetText('claude2'), findsNothing);
       expect(sheetText('claude3'), findsNothing);
     },

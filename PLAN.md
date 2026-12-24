@@ -149,6 +149,7 @@ Màn hình: Danh sách server · Form server · Danh sách lane (nhóm theo proj
 | Giữ nền | iOS: `geolocator` (background location, accuracy thấp, `pausesLocationUpdatesAutomatically=false`) · Android: `flutter_foreground_task` |
 | Markdown/code | `flutter_markdown` + highlight |
 | Deep link | `go_router` |
+| Giọng nói | `speech_to_text` (nhận dạng trên máy qua Apple Speech / Android SpeechRecognizer, không gửi audio qua server của mình) |
 
 ## 7. Cấu trúc thư mục
 
@@ -217,6 +218,6 @@ remote-cli/
 ## 12. Môi trường hiện có (đã kiểm tra)
 
 - macOS 14 (arm64), Flutter 3.47.5, Xcode 16.2, iOS Simulator 17.5 / 18.3
-- opencode 1.19.6 (npm, Node 20 qua nvm), provider `xingchi/gpt-6.1-sol` hoạt động
+- opencode 1.19.6 (npm, Node 20 qua nvm), model thực thi DeepSeek/GLM của `opencode-go`, chọn theo `WORKFLOW.md` (không dùng provider `xingchi` nữa)
 - SSH `localhost:22` đang mở
 - iTerm đã tắt Rosetta; Terminal.app vẫn còn bật Rosetta

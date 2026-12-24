@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/bridge/bridge_session_client.dart';
+import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
@@ -11,6 +13,28 @@ import 'package:remote_cli/features/lanes/lanes_controller.dart';
 
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_lanes.dart';
+import '../../support/fake_secure_store.dart';
+
+class _PartialArchiveClient extends FakeLaneClient {
+  @override
+  Future<OpencodeSession> updateSession(
+    String id, {
+    required String directory,
+    String? title,
+    DateTime? archivedAt,
+    bool restore = false,
+  }) async {
+    throw BridgeArchiveException(
+      OpencodeSession(
+        id: id,
+        directory: directory,
+        title: 'Original',
+        archivedAt: archivedAt,
+      ),
+      'Codex child: Giao thức Codex chưa được hỗ trợ',
+    );
+  }
+}
 
 Future<void> flushAsync() async {
   for (var i = 0; i < 5; i++) {
@@ -58,6 +82,7 @@ void main() {
     container = ProviderContainer(
       overrides: [
         connectionManagerProvider.overrideWith(() => manager),
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
         sseClientFactoryProvider.overrideWithValue((uri) {
           final stream = FakeSseClient(uri);
           streams.add(stream);
@@ -68,6 +93,84 @@ void main() {
     addTearDown(container.dispose);
     state();
   });
+
+  test(
+    'partial archive applies parent state before reporting child failure',
+    () async {
+      final partial = _PartialArchiveClient()
+        ..projectList = [project]
+        ..sessionLists = client.sessionLists;
+      manager.clients['server'] = partial;
+      ready();
+      await flushAsync();
+      await expectLater(
+        controller().archiveLane(state().lanes['ses_1']!),
+        throwsA(
+          isA<BridgeArchiveException>().having(
+            (error) => error.message,
+            'message',
+            contains('Codex child'),
+          ),
+        ),
+      );
+      expect(state().lanes['ses_1']!.archivedAt, isNotNull);
+    },
+  );
+
+  test('explicit bridge archive flag clears an old OpenCode archive', () async {
+    ready();
+    await flushAsync();
+    controller().updateBridgeSession(
+      OpencodeSession(
+        id: 'ses_1',
+        directory: '/other-worktree',
+        archivedAt: DateTime.utc(2026),
+      ),
+      archived: true,
+    );
+    expect(state().lanes['ses_1']!.archivedAt, isNotNull);
+    controller().updateBridgeSession(
+      const OpencodeSession(id: 'ses_1', directory: '/other-worktree'),
+      archived: false,
+    );
+    expect(state().lanes['ses_1']!.archivedAt, isNull);
+  });
+
+  test(
+    'v1 initial snapshot finds workflow sessions in sandboxes without SSE',
+    () async {
+      const root = '/workspace/remote-cli';
+      const sandbox = '$root/.worktrees/081';
+      client
+        ..projectList = [
+          OpencodeProject(
+            id: 'repo',
+            worktree: '$root/.worktrees/001',
+            sandboxes: [sandbox],
+          ),
+        ]
+        ..sessionLists = {
+          sandbox: const [
+            OpencodeSession(
+              id: 'ses_task_081',
+              projectId: 'repo',
+              directory: sandbox,
+              title: 'task 081: Workflow',
+            ),
+          ],
+        }
+        ..statuses = {'ses_task_081': const OpencodeSessionStatus(type: 'busy')}
+        ..permissions = []
+        ..questions = [];
+      ready();
+      await flushAsync();
+
+      expect(state().hasSnapshot, isTrue);
+      expect(state().lanes.keys, ['ses_task_081']);
+      expect(state().lanes['ses_task_081']!.directory, sandbox);
+      expect(state().lanes['ses_task_081']!.status, LaneStatus.busy);
+    },
+  );
 
   test(
     'waits for ready, snapshots all directories and retains one SSE per server',
@@ -91,7 +194,7 @@ void main() {
         client.permissionDirectories,
         client.questionDirectories,
       ]) {
-        expect(directories.toSet(), {'/backend', '/branch', '/other-worktree'});
+        expect(directories.toSet(), {'/other-worktree'});
       }
       final subscription = container.listen(
         lanesControllerProvider('server'),
@@ -104,29 +207,33 @@ void main() {
     },
   );
 
-  test('SSE connected/reconnected resnapshots and removes stale lane/request state', () async {
-    ready();
-    await flushAsync();
-    streams.single.emit(const OpencodeEvent(type: 'server.connected'));
-    await flushAsync();
-    expect(client.snapshots, 2);
-    streams.single.emit(const OpencodeEvent(type: 'reconnecting'));
-    expect(state().reconnecting, isTrue);
-    client.sessionLists = {
-      '/backend': const [
-        OpencodeSession(id: 'ses_new', projectId: 'p', directory: '/backend'),
-      ],
-    };
-    client.permissions = [];
-    client.questions = [];
-    streams.single.emit(const OpencodeEvent(type: 'reconnected'));
-    await flushAsync();
-    expect(state().reconnecting, isFalse);
-    expect(state().lanes.keys, ['ses_new']);
-    expect(state().permissions, isEmpty);
-    expect(state().questions, isEmpty);
-    expect(client.snapshots, 3);
-  });
+  test(
+    'SSE recovery repairs pending state without reloading the session list',
+    () async {
+      ready();
+      await flushAsync();
+      streams.single.emit(const OpencodeEvent(type: 'server.connected'));
+      await flushAsync();
+      expect(client.snapshots, 2);
+      streams.single.emit(const OpencodeEvent(type: 'reconnecting'));
+      expect(state().reconnecting, isFalse);
+      expect(state().error, contains('OpenCode'));
+      client.sessionLists = {
+        '/backend': const [
+          OpencodeSession(id: 'ses_new', projectId: 'p', directory: '/backend'),
+        ],
+      };
+      client.permissions = [];
+      client.questions = [];
+      streams.single.emit(const OpencodeEvent(type: 'reconnected'));
+      await flushAsync();
+      expect(state().reconnecting, isFalse);
+      expect(state().lanes.keys, ['ses_1']);
+      expect(state().permissions, isEmpty);
+      expect(state().questions, isEmpty);
+      expect(client.snapshots, 2);
+    },
+  );
 
   test(
     'events during refresh are replayed over snapshot and requests deduplicate',

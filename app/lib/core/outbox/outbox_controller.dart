@@ -9,6 +9,7 @@ import '../../core/connection/connection_manager.dart';
 import '../../features/handoff/handoff_controller.dart';
 import '../../features/lanes/lanes_controller.dart';
 import '../../features/progress/progress_prompt.dart';
+import '../bridge/bridge_session_client.dart';
 import '../opencode/message_id.dart';
 import '../opencode/opencode_client.dart';
 import '../opencode/opencode_diagnostics.dart';
@@ -55,6 +56,7 @@ class OutboxController extends Notifier<OutboxState> {
   final _submitted = <String>{};
   final _reconcile = <String>{};
   final _deferred = <String>{};
+  final _waitingForIdle = <String, Set<String>>{};
   OpencodeClient? _client;
   int _generation = 0;
   Timer? _expiry;
@@ -257,6 +259,7 @@ class OutboxController extends Notifier<OutboxState> {
 
   void _readyToReconcile() {
     _deferred.clear();
+    _waitingForIdle.clear();
     _reconcile.addAll(
       state.items
           .where(
@@ -308,6 +311,15 @@ class OutboxController extends Notifier<OutboxState> {
           ),
         );
         _saveLater();
+      }
+    } else if (event.type == 'session.idle' ||
+        (event.type == 'session.status' &&
+            jsonObject(event.properties['status'])['type'] == 'idle')) {
+      final sid = event.sessionID;
+      final waiting = sid == null ? null : _waitingForIdle.remove(sid);
+      if (waiting != null && waiting.isNotEmpty) {
+        _deferred.removeAll(waiting);
+        _drain();
       }
     }
   }
@@ -530,6 +542,22 @@ class OutboxController extends Notifier<OutboxState> {
       if (!ref.mounted) return false;
       if (item(id) == null) return true;
       if (!_current(generation)) return false;
+      // opencode answers 409 (ConflictError) when the session is mid-turn. That
+      // is "not now", not a rejection: keep the text queued until it is idle.
+      final sessionBusy =
+          (error is BridgePromptException && error.code == 'session_busy') ||
+          (error is! BridgePromptException &&
+              error is OpencodeHttpException &&
+              error.statusCode == 409);
+      if (sessionBusy) {
+        _put(pending.copyWith(status: OutboxStatus.queued, clearError: true));
+        await _persist();
+        _deferred.add(id);
+        _waitingForIdle
+            .putIfAbsent(pending.sessionId, () => <String>{})
+            .add(id);
+        return false;
+      }
       final failure = OpencodeRequestFailure.from(error, endpoint: _endpoint);
       _trace('prompt.failed', pending, failure: failure);
       final status = failure.retryable

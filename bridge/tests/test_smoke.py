@@ -12,6 +12,8 @@ import time
 import unittest
 import uuid
 
+import isolate_env  # noqa: F401  (must run before the bridge is used)
+
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("bridge_smoke", str(ROOT / "bridge/rc_bridge.py"))
 rc = importlib.util.module_from_spec(spec)

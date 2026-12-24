@@ -22,9 +22,18 @@ def fixture(name):
 
 if len(sys.argv) == 1:
     auth = (root / "agy-auth").read_text() if (root / "agy-auth").exists() else "true"
-    print({"true": "Signed in as fixture-user", "false": "Sign in to continue"}.get(auth, "Unknown renderer"), flush=True)
-    if (root / "agy-auth-wait").exists():
+    if (root / "agy-login-silent").exists():
+        # A wedged TUI that never renders its banner: the probe must give up on its own.
         time.sleep(60)
+        sys.exit(0)
+    if (root / "agy-login-slow").exists():
+        # A banner that arrives after the probe's silence deadline.
+        time.sleep(8)
+    print({"true": "Signed in as fixture-user", "false": "Sign in to continue"}.get(auth, "Unknown renderer"), flush=True)
+    if auth in ("true", "false") or (root / "agy-auth-wait").exists():
+        # A real interactive TUI stays alive after its banner. Let the probe reap
+        # it after reading, instead of racing an immediate synthetic process exit.
+        signal.pause()
     sys.exit(0)
 
 
@@ -33,6 +42,7 @@ if "--version" in sys.argv:
     sys.exit(0)
 if "--help" in sys.argv:
     print("-p --output-format json --model")
+    print("--dangerously-skip-permissions Auto-approve all tool permission requests")
     if not (root / "agy-no-settings").exists():
         print("--settings Settings for this session")
     if not (root / "agy-json-only").exists():
@@ -60,8 +70,11 @@ def record(name, value):
 
 
 if "acp" in sys.argv:
-    live = "--settings" in sys.argv
-    if live:
+    live = "--settings" in sys.argv or "--dangerously-skip-permissions" in sys.argv
+    if "--dangerously-skip-permissions" in sys.argv:
+        assert sys.argv.index("--dangerously-skip-permissions") < sys.argv.index("acp")
+        record("agy-invocations.jsonl", {"argv": sys.argv[1:], "cwd": str(Path.cwd())})
+    elif live:
         assert sys.argv.index("--settings") < sys.argv.index("acp")
         assert json.loads(sys.argv[sys.argv.index("--settings") + 1]) == {"agentMode": "", "toolPermission": "request-review"}
         assert "--dangerously-skip-permissions" not in sys.argv
@@ -91,6 +104,11 @@ if "acp" in sys.argv:
             if pending and rid == pending["id"]:
                 record("agy-permission-decisions.jsonl", request)
                 outcome = request["result"]["outcome"]
+                if waiting["text"] == "permission-expired":
+                    # Reproduce a runtime which never progresses after the
+                    # permission deadline, but still accepts session/cancel.
+                    pending = None
+                    continue
                 if outcome["outcome"] == "cancelled":
                     send({"jsonrpc": "2.0", "id": waiting["rid"], "result": {"stopReason": "cancelled"}})
                 else:

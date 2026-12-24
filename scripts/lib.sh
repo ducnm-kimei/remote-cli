@@ -7,7 +7,8 @@ ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 # When called from inside a worktree, ROOT must still be the main checkout.
 ROOT="$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")"
 export ROOT
-OC_MODEL="${OC_MODEL:-xingchi/gpt-6.1-sol}"
+# Empty: scripts/oc-model.py picks DeepSeek or GLM per task. Set to force a model.
+OC_MODEL="${OC_MODEL:-}"
 # Run agents on the shared opencode server (the one the app connects to) so their
 # sessions show up live in the app with notifications. Set OC_ATTACH= to disable.
 OC_ATTACH="${OC_ATTACH-http://127.0.0.1:4096}"
@@ -65,7 +66,16 @@ run_opencode() {
   wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"; n="$(next_run "$id")"
   out="$rd/run-$n.jsonl"
   title="task $id: $(task_field "$(task_spec "$id")" title)"
-  local args=(run --format json --model "$OC_MODEL" --auto)
+  # Local, so continuations and retries (recursive calls) keep the same model.
+  local OC_MODEL="${OC_MODEL:-}"
+  if [[ -z "$OC_MODEL" ]]; then
+    local rounds picked
+    rounds="$(find "$rd" -maxdepth 1 -name 'fix-[0-9]*.md' | wc -l | tr -d ' ')"
+    picked="$(python3 "$ROOT/scripts/oc-model.py" "$(task_spec "$id")" "$rounds")" || die "không chọn được model"
+    OC_MODEL="${picked%%$'\t'*}"
+    log "model $OC_MODEL (${picked#*$'\t'})"
+  fi
+  local args=(run --format json --model "$OC_MODEL" --agent build)
   if [[ -n "${OC_ATTACH:-}" ]]; then
     if curl -fsS -m 3 "$OC_ATTACH/global/health" >/dev/null 2>&1; then
       args+=(--attach "$OC_ATTACH" --dir "$wt")
@@ -78,7 +88,7 @@ run_opencode() {
   local rc=0 attempt
   for attempt in 1 2 3; do
     rc=0
-    (cd "$wt" && with_timeout "$OC_TIMEOUT" opencode "${args[@]}" "$(cat "$msg")") >"$out" 2>"$rd/run-$n.stderr" || rc=$?
+    (cd "$wt" && RC_JOB_PID="$$" with_timeout "$OC_TIMEOUT" python3 "$ROOT/bridge/rc_bridge.py" --track-cli opencode -- "${args[@]}" "$(cat "$msg")") >"$out" 2>"$rd/run-$n.stderr" || rc=$?
     # opencode sometimes reports "Session not found" right after a previous run; retry briefly.
     if [[ $rc -ne 0 && ! -s "$out" ]] && grep -q 'Session not found' "$rd/run-$n.stderr"; then
       log "opencode báo Session not found (lần $attempt), thử lại sau 5s"; sleep 5; continue
@@ -183,8 +193,18 @@ main_checkout_dirty() {
 verify_and_commit() {
   local id="$1" msg="$2" wt rd vrc=0
   wt="$(wt_dir "$id")"; rd="$(run_dir "$id")"
+  if [[ "${OC_DEFER_VERIFY:-0}" == 1 ]]; then
+    log "hoãn verify và commit task $id để điều phối review/kiểm tra gộp"
+    return 0
+  fi
   if main_checkout_dirty; then
     echo fail >"$rd/verify.status"; echo "main checkout dirty" >"$rd/verify.log"; return 1
+  fi
+  if [[ -f "$ROOT/.runs/skip-verify" ]]; then  # tạm: gom nhiều task rồi verify một lần
+    echo skipped >"$rd/verify.status"
+    git -C "$wt" add -A
+    git -C "$wt" diff --cached --quiet || git -C "$wt" commit -qm "$msg"
+    log "bỏ verify riêng, đã commit task $id"; return 0
   fi
   log "verify task $id"
   "$ROOT/scripts/verify.sh" "$wt" >"$rd/verify.log" 2>&1 || vrc=$?

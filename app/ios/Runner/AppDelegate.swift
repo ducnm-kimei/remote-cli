@@ -2,6 +2,9 @@ import Flutter
 import UIKit
 import UserNotifications
 import flutter_local_notifications
+#if canImport(ActivityKit)
+import ActivityKit
+#endif
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -108,6 +111,23 @@ import flutter_local_notifications
     }
     FlutterMethodChannel(name: "rc.notifications", binaryMessenger: registrar.messenger())
       .setMethodCallHandler { call, result in
+        if call.method == "getPermissionState" {
+          UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let state: String
+            switch settings.authorizationStatus {
+            case .notDetermined: state = "unknown"
+            case .denied: state = "denied"
+            case .authorized, .provisional, .ephemeral: state = "granted"
+            @unknown default:
+              DispatchQueue.main.async {
+                result(FlutterError(code: "unknown_permission", message: "Unknown notification authorization status", details: nil))
+              }
+              return
+            }
+            DispatchQueue.main.async { result(state) }
+          }
+          return
+        }
         if call.method == "getCategories" {
           let center = UNUserNotificationCenter.current()
           center.getNotificationCategories { categories in
@@ -146,5 +166,176 @@ import flutter_local_notifications
           DispatchQueue.main.async { result(nil) }
         }
       }
+    FlutterMethodChannel(name: "rc.clipboard", binaryMessenger: registrar.messenger())
+      .setMethodCallHandler { call, result in
+        switch call.method {
+        case "hasImage":
+          result(UIPasteboard.general.hasImages)
+        case "readImage":
+          guard let image = UIPasteboard.general.image else {
+            result(nil)
+            return
+          }
+          let maxDim: CGFloat = 2048
+          let pixelWidth = image.size.width * image.scale
+          let pixelHeight = image.size.height * image.scale
+          let largest = max(pixelWidth, pixelHeight)
+          let targetImage: UIImage
+          if largest > maxDim, largest > 0 {
+            let scale = maxDim / largest
+            let newSize = CGSize(
+              width: max(1, floor(pixelWidth * scale)),
+              height: max(1, floor(pixelHeight * scale))
+            )
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+            targetImage = renderer.image { _ in
+              image.draw(in: CGRect(origin: .zero, size: newSize))
+            }
+          } else {
+            targetImage = image
+          }
+          if let jpg = targetImage.jpegData(compressionQuality: 0.85) {
+            result(["bytes": FlutterStandardTypedData(bytes: jpg), "filename": "clipboard.jpg", "mimeType": "image/jpeg"])
+          } else if let png = targetImage.pngData() {
+            result(["bytes": FlutterStandardTypedData(bytes: png), "filename": "clipboard.png", "mimeType": "image/png"])
+          } else {
+            result(nil)
+          }
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
+    FlutterMethodChannel(name: "rc.liveactivity", binaryMessenger: registrar.messenger())
+      .setMethodCallHandler { call, result in
+        #if canImport(ActivityKit)
+        if #available(iOS 16.2, *) {
+          let authInfo = ActivityAuthorizationInfo()
+          switch call.method {
+          case "current":
+            let active = Activity<RemoteCliActivityAttributes>.activities.first
+            result(active?.id)
+          case "start":
+            guard authInfo.areActivitiesEnabled,
+              let args = call.arguments as? [String: Any],
+              let state = Self.parseLiveStatusState(args) else {
+              result(nil)
+              return
+            }
+            let staleDate = Self.parseStaleDate(args)
+            let content = ActivityContent(state: state, staleDate: staleDate)
+            do {
+              let activity = try Activity<RemoteCliActivityAttributes>.request(
+                attributes: RemoteCliActivityAttributes(),
+                content: content,
+                pushType: nil
+              )
+              result(activity.id)
+            } catch {
+              result(nil)
+            }
+          case "update":
+            guard let args = call.arguments as? [String: Any],
+              let id = args["id"] as? String,
+              let state = Self.parseLiveStatusState(args),
+              let activity = Activity<RemoteCliActivityAttributes>.activities.first(where: { $0.id == id }) else {
+              result(false)
+              return
+            }
+            let staleDate = Self.parseStaleDate(args)
+            let alert = args["alert"] as? Bool == true
+            let content = ActivityContent(state: state, staleDate: staleDate)
+            let alertConfig: AlertConfiguration? = alert
+              ? AlertConfiguration(
+                  title: LocalizedStringResource(stringLiteral: state.headline),
+                  body: LocalizedStringResource(stringLiteral: state.lanes.first?.title ?? "Agent cần bạn chú ý"),
+                  sound: .default
+                )
+              : nil
+            Task {
+              await activity.update(content, alertConfiguration: alertConfig)
+              DispatchQueue.main.async { result(true) }
+            }
+          case "end":
+            guard let args = call.arguments as? [String: Any],
+              let id = args["id"] as? String,
+              let activity = Activity<RemoteCliActivityAttributes>.activities.first(where: { $0.id == id }) else {
+              result(nil)
+              return
+            }
+            let state = Self.parseLiveStatusState(args) ?? activity.content.state
+            let dismissAfter = (args["dismissAfterSeconds"] as? Double) ?? 900.0
+            let content = ActivityContent(state: state, staleDate: nil)
+            let policy: ActivityUIDismissalPolicy = dismissAfter > 0
+              ? .after(Date().addingTimeInterval(dismissAfter))
+              : .immediate
+            Task {
+              await activity.end(content, dismissalPolicy: policy)
+              DispatchQueue.main.async { result(nil) }
+            }
+          default:
+            result(FlutterMethodNotImplemented)
+          }
+          return
+        }
+        #endif
+        switch call.method {
+        case "current", "start", "end":
+          result(nil)
+        case "update":
+          result(false)
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
   }
+
+  #if canImport(ActivityKit)
+  @available(iOS 16.2, *)
+  private static func parseStaleDate(_ args: [String: Any]) -> Date? {
+    if let epoch = args["staleDateEpochSeconds"] as? Double {
+      return Date(timeIntervalSince1970: epoch)
+    }
+    return Date().addingTimeInterval(120)
+  }
+
+  @available(iOS 16.2, *)
+  private static func parseLiveStatusState(_ args: [String: Any]) -> RemoteCliActivityAttributes.ContentState? {
+    let running = (args["running"] as? Int) ?? 0
+    let waiting = (args["waiting"] as? Int) ?? 0
+    let errored = (args["errored"] as? Int) ?? 0
+    let doneRecently = (args["doneRecently"] as? Int) ?? 0
+    let connectionState = (args["connectionState"] as? String) ?? "ok"
+    let headline = (args["headline"] as? String) ?? "Remote CLI"
+    let primaryDeepLink = (args["primaryDeepLink"] as? String) ?? "remotecli://"
+    let rawLanes = (args["lanes"] as? [[String: Any]]) ?? []
+    let lanes: [RemoteCliActivityAttributes.LaneSnapshot] = rawLanes.prefix(3).compactMap { row in
+      guard let serverId = row["serverId"] as? String,
+        let sessionId = row["sessionId"] as? String,
+        let title = row["title"] as? String else { return nil }
+      return RemoteCliActivityAttributes.LaneSnapshot(
+        serverId: serverId,
+        sessionId: sessionId,
+        title: title,
+        project: (row["project"] as? String) ?? "",
+        cli: (row["cli"] as? String) ?? "",
+        phase: (row["phase"] as? String) ?? "running",
+        deepLink: (row["deepLink"] as? String) ?? primaryDeepLink,
+        startedAtEpochSeconds: row["startedAtEpochSeconds"] as? Double,
+        detail: row["detail"] as? String
+      )
+    }
+    return RemoteCliActivityAttributes.ContentState(
+      running: running,
+      waiting: waiting,
+      errored: errored,
+      doneRecently: doneRecently,
+      connectionState: connectionState,
+      headline: headline,
+      primaryDeepLink: primaryDeepLink,
+      lanes: lanes
+    )
+  }
+  #endif
 }

@@ -102,22 +102,30 @@ bool providerUnauthorized(Object? value) {
 }
 
 class ChatModel {
-  const ChatModel({required this.providerId, required this.modelId, this.name});
+  const ChatModel({
+    required this.providerId,
+    required this.modelId,
+    this.name,
+    this.imageInput,
+  });
 
   final String providerId;
   final String modelId;
   final String? name;
+  final bool? imageInput;
   String get id => '$providerId/$modelId';
 
   factory ChatModel.fromJson(Map<String, dynamic> json) => ChatModel(
     providerId: jsonString(json['providerID']) ?? '',
     modelId: jsonString(json['modelID']) ?? jsonString(json['id']) ?? '',
     name: jsonString(json['name']),
+    imageInput: json['imageInput'] is bool ? json['imageInput'] as bool : null,
   );
 
   Map<String, dynamic> toJson() => {
     'providerID': providerId,
     'modelID': modelId,
+    'imageInput': ?imageInput,
   };
 }
 
@@ -160,6 +168,9 @@ class MessageInfo {
     this.agent,
     this.error,
     this.outcome,
+    this.finish,
+    this.sourceType,
+    this.turnComplete = false,
     this.cost = 0,
     Map<String, dynamic> tokens = const {},
   }) : tokens = Map.unmodifiable(tokens);
@@ -173,6 +184,9 @@ class MessageInfo {
   final String? agent;
   final String? error;
   final String? outcome;
+  final String? finish;
+  final String? sourceType;
+  final bool turnComplete;
   final double cost;
   final Map<String, dynamic> tokens;
 
@@ -191,6 +205,7 @@ class MessageInfo {
     return [
       tokens['input'],
       tokens['output'],
+      tokens['reasoning'],
       cache['read'],
       cache['write'],
     ].whereType<num>().fold(0, (sum, value) => sum + value.toInt());
@@ -209,6 +224,9 @@ class MessageInfo {
       agent: jsonString(json['agent']) ?? jsonString(json['mode']),
       error: opencodeError(json['error']),
       outcome: jsonString(json['outcome']),
+      finish: jsonString(json['finish']),
+      sourceType: jsonString(json['type']),
+      turnComplete: json['turnComplete'] == true && json['interrupted'] != true,
       cost: json['cost'] is num ? (json['cost'] as num).toDouble() : 0,
       tokens: jsonObject(json['tokens']),
     );
@@ -335,6 +353,10 @@ class PermissionRequest extends ChatRequest {
   final List<String> always;
   final Map<String, dynamic> metadata;
 
+  bool allowsReply(PermissionReply reply) =>
+      metadata['supportedReplies'] is! List ||
+      (metadata['supportedReplies'] as List).contains(reply.name);
+
   factory PermissionRequest.fromJson(Map<String, dynamic> json) =>
       PermissionRequest(
         id: jsonString(json['id']) ?? '',
@@ -353,7 +375,11 @@ class QuestionOption {
   final String label;
   final String description;
   factory QuestionOption.fromJson(Map<String, dynamic> json) => QuestionOption(
-    label: jsonString(json['label']) ?? '',
+    label:
+        jsonString(json['label']) ??
+        jsonString(json['title']) ??
+        jsonString(json['name']) ??
+        (json['value']?.toString() ?? ''),
     description: jsonString(json['description']) ?? '',
   );
 }

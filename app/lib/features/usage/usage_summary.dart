@@ -117,15 +117,25 @@ class UsageSession {
     this.cost,
     this.free = false,
     this.providerName,
+    this.accountId,
+    this.accountLabel,
   });
 
   final String serverId, id;
   final UsageModelKey model;
   final String? providerName;
+  final String? accountId;
+  final String? accountLabel;
   final DateTime? updatedAt, createdAt;
   final UsageTokens tokens;
   final double? cost;
   final bool free;
+
+  String get effectiveAccountId =>
+      accountId ?? 'provider:${model.providerId}';
+
+  String get effectiveAccountLabel =>
+      accountLabel ?? providerName ?? model.providerId;
 
   double? estimatedCost(Map<String, UsagePrice> prices) {
     if (cost != null && cost! > 0) return cost;
@@ -142,6 +152,7 @@ class UsageSession {
   }) {
     final model = jsonObject(json['model']);
     final time = jsonObject(json['time']);
+    final account = jsonObject(json['account']);
     return UsageSession(
       serverId: serverId,
       id: jsonString(json['id']) ?? '',
@@ -158,6 +169,9 @@ class UsageSession {
       cost: _cost(json['cost']),
       free: free || json['usageFree'] == true,
       providerName: providerName ?? jsonString(json['usageProviderName']),
+      accountId: jsonString(account['id']) ?? jsonString(json['accountId']),
+      accountLabel:
+          jsonString(account['label']) ?? jsonString(json['accountLabel']),
     );
   }
 
@@ -172,6 +186,8 @@ class UsageSession {
     'cost': cost,
     'usageFree': free,
     'usageProviderName': providerName,
+    if (accountId != null) 'accountId': accountId,
+    if (accountLabel != null) 'accountLabel': accountLabel,
   };
 }
 
@@ -215,6 +231,8 @@ class UsageSummary {
   const UsageSummary({
     required this.total,
     required this.byServer,
+    required this.byAccount,
+    this.accountLabels = const {},
     required this.byModel,
     required this.days,
     required this.savedTokens,
@@ -222,6 +240,8 @@ class UsageSummary {
 
   final UsageTotal total;
   final Map<String, UsageTotal> byServer;
+  final Map<String, UsageTotal> byAccount;
+  final Map<String, String> accountLabels;
   final Map<UsageModelKey, UsageTotal> byModel;
   final List<UsageDay> days;
   final int savedTokens;
@@ -260,6 +280,8 @@ UsageSummary aggregateUsage(
   }
   var total = const UsageTotal();
   final servers = <String, UsageTotal>{};
+  final accounts = <String, UsageTotal>{};
+  final accountLabels = <String, String>{};
   final models = <UsageModelKey, UsageTotal>{};
   for (final session in unique.values) {
     final at = session.updatedAt;
@@ -267,6 +289,13 @@ UsageSummary aggregateUsage(
     total = total.add(session, prices);
     servers.update(
       session.serverId,
+      (value) => value.add(session, prices),
+      ifAbsent: () => const UsageTotal().add(session, prices),
+    );
+    final accountKey = session.effectiveAccountId;
+    accountLabels.putIfAbsent(accountKey, () => session.effectiveAccountLabel);
+    accounts.update(
+      accountKey,
       (value) => value.add(session, prices),
       ifAbsent: () => const UsageTotal().add(session, prices),
     );
@@ -280,6 +309,8 @@ UsageSummary aggregateUsage(
   return UsageSummary(
     total: total,
     byServer: Map.unmodifiable(servers),
+    byAccount: Map.unmodifiable(accounts),
+    accountLabels: Map.unmodifiable(accountLabels),
     byModel: Map.unmodifiable(models),
     days: [
       for (final entry in buckets.entries) UsageDay(entry.key, entry.value),

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "scope": "isolated_worktree_home",
+  "modelRequests": 0,
+  "clis": {
+    "claude": {
+      "installed": true,
+      "version": "2.1.339",
+      "helpExitCode": 0,
+      "helpAdvertises": {
+        "--print": true,
+        "--strict-mcp-config": true,
+        "--mcp-config": true,
+        "--permission-prompt-tool": true
+      },
+      "scopedAuth": "logged_out",
+      "authExitCode": 1
+    },
+    "agy": {
+      "installed": true,
+      "version": "1.5.25",
+      "helpExitCode": 0,
+      "helpAdvertises": {
+        "acp": true,
+        "--conversation": true,
+        "--settings": true
+      }
+    },
+    "codex": {
+      "installed": true,
+      "version": "0.161.0",
+      "helpExitCode": 0,
+      "resumeHelp": true,
+      "scopedAuth": "logged_out",
+      "authExitCode": 1
+    },
+    "opencode": {
+      "installed": true,
+      "version": "1.19.6",
+      "helpExitCode": 0,
+      "helpAdvertises": {
+        "--session": true,
+        "--continue": true,
+        "--model": true
+      }
+    }
+  },
+  "experiment": {
+    "status": "not_measured",
+    "reason": "scoped_auth_unavailable",
+    "cache_creation_input_tokens": null,
+    "cache_read_input_tokens": null
+  }
+}

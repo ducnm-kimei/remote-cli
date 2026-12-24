@@ -17,6 +17,9 @@ import 'package:remote_cli/features/handoff/handoff_service.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_screen.dart';
+import 'package:remote_cli/features/lanes/project_group_preferences.dart';
+import 'package:remote_cli/features/lanes/session_preferences.dart';
+import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
@@ -66,6 +69,10 @@ void main() {
             final router = GoRouter(
               routes: [
                 GoRoute(path: '/', builder: (_, _) => const SizedBox.shrink()),
+                GoRoute(
+                  path: '/chat',
+                  builder: (_, _) => const SizedBox.shrink(),
+                ),
                 GoRoute(
                   path: '/servers/:id',
                   builder: (_, state) =>
@@ -169,6 +176,9 @@ void main() {
         connectionManagerProvider.overrideWith(() => manager),
         sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
         staleLaneTimerFactoryProvider.overrideWithValue(
+          (_, _) => DormantRefreshTimer(),
+        ),
+        opencodeIdleArchiveTimerProvider.overrideWithValue(
           (_, _) => DormantRefreshTimer(),
         ),
       ],
@@ -281,6 +291,85 @@ void main() {
   });
 
   testWidgets(
+    'worktree lanes join the repository group without a worktree label',
+    (tester) async {
+      const root = '/workspace/remote-cli';
+      const sandbox = '$root/.worktrees/081';
+      final lane = Lane(
+        id: 'workflow',
+        title: 'task 081: Workflow',
+        directory: sandbox,
+        projectId: 'repo',
+        updatedAt: DateTime.utc(2026, 12, 7),
+        status: LaneStatus.busy,
+      );
+      await showScreen(
+        tester,
+        LaneState(
+          projects: [
+            OpencodeProject(
+              id: 'repo',
+              worktree: '$root/.worktrees/001',
+              sandboxes: [sandbox],
+            ),
+          ],
+          lanes: {lane.id: lane},
+        ),
+      );
+      expect(find.text('remote-cli'), findsOneWidget);
+      expect(find.textContaining('Worktree'), findsNothing);
+      expect(find.text('001'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'server project headers collapse, retain pins and create at the root',
+    (tester) async {
+      const root = '/workspace/shop';
+      const worktree = '$root/.claude/worktrees/task';
+      final lane = Lane(
+        id: 'branch',
+        title: 'Branch',
+        directory: worktree,
+        projectId: 'repo',
+        updatedAt: DateTime.utc(2026),
+      );
+      await showScreen(
+        tester,
+        LaneState(
+          projects: [OpencodeProject(id: 'repo', worktree: worktree)],
+          lanes: {lane.id: lane},
+        ),
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('project-toggle-/workspace/shop')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('lane-branch')), findsNothing);
+      expect(
+        container.read(projectGroupPreferencesProvider).requireValue,
+        contains(
+          projectGroupStorageKey((serverId: server.id, directory: root)),
+        ),
+      );
+      await container.read(sessionPreferencesProvider.notifier).setFlags((
+        serverId: server.id,
+        sessionId: lane.key,
+      ), pinned: true);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('lane-branch')), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('project-create-/workspace/shop')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tạo lane'));
+      await tester.pumpAndSettle();
+      expect(lanes.creations.single.directory, root);
+      expect(lanes.initial.lanes['branch']!.directory, worktree);
+    },
+  );
+
+  testWidgets(
     'ready screen groups projects, shows priority badges and sorted lanes',
     (tester) async {
       await showScreen(tester, example());
@@ -295,7 +384,7 @@ void main() {
       ]) {
         expect(find.text(badge), findsOneWidget);
       }
-      final ids = ['question', 'permission', 'busy', 'idle'];
+      final ids = ['busy', 'idle', 'permission', 'question'];
       for (var index = 1; index < ids.length; index++) {
         expect(
           tester.getTopLeft(find.byKey(ValueKey('lane-${ids[index - 1]}'))).dy,
@@ -457,7 +546,14 @@ void main() {
     expect(find.byKey(const ValueKey('lane-list')), findsNothing);
     await tester.tap(find.byTooltip('Về danh sách lane'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('lane-list')), findsOneWidget);
+    final uri = container
+        .read(routerProvider)
+        .routeInformationProvider
+        .value
+        .uri;
+    expect(uri.path, '/chat');
+    expect(uri.queryParameters['serverId'], server.id);
+    expect(find.byType(ChatScreen), findsNothing);
   });
 
   testWidgets(

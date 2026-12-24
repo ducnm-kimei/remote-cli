@@ -423,9 +423,14 @@ giữ các assertion trạng thái/nội dung và kiểm tra health không gọi
   Server chỉ có một tài khoản ẩn cả bộ lọc và phần chọn tài khoản ở Session mới;
   hai server mỗi server một tài khoản cũng không tạo bộ lọc giả. Khi xem mọi server,
   nhãn bộ lọc thêm tên server, khóa lọc gồm server/account để không trộn tài khoản.
-  Gửi vào active phải xác nhận “Session đang chạy ở terminal — vẫn gửi?”; Huỷ
-  không gửi request prompt. Bridge trả 409 `session_active` nếu thiếu
-  `confirmActive:true`, cũng xử lý trường hợp active xuất hiện sau snapshot.
+  Gửi vào terminal Claude đang nghỉ phải xác nhận “Tiếp quản phiên đang mở ở
+  terminal?” và giải thích terminal cũ có thể lệch trạng thái; Huỷ không gửi
+  request prompt. Bridge trả 409 `session_active` nếu thiếu `confirmActive:true`.
+  Terminal bận (`running`/`waiting` hoặc transcript vừa ghi trong 10 giây) trả
+  409 `terminal_busy` kể cả đã xác nhận. Bridge đọc lại tín hiệu ngay trước khi
+  nhận prompt để chặn terminal bắt đầu chạy sau snapshot/xác nhận. App báo
+  “Terminal đang xử lý — chờ xong mới gửi được.” và giữ nội dung trong ô nhập
+  hoặc outbox để người dùng gửi lại.
   Hộp thoại hết hạn sau 20 giây để không gửi muộn sau timeout outbox.
 - `BridgeSessionClient` cache Future danh sách và quyền trong từng vòng refresh;
   `sessions(dir)`/`sessionStatus` dùng snapshot đó. Controller tải từng nguồn
@@ -566,9 +571,9 @@ thành công, Xcode build 13,7 giây, kết quả `app/build/ios/iphonesimulator
   `archived_at`, `restored_at`, `archive_activity`, `restore_hold`, `viewed_at`.
   Các cờ cũ được giữ; watermark cho cờ archive cũ lấy thời điểm migration.
 - Lưu trữ tự động trả `archivedBy:"auto"`, thủ công trả `"manual"`, cùng
-  `archivedAt`. `PATCH archived:false` ghi `restoredAt` và giữ phiên cho tới khi
-  có hoạt động mới **sau thời điểm khôi phục**, rồi lại im lặng đủ N phút. Mốc này
-  bền qua restart. Prompt mới vào phiên archived tự khôi phục ngay; workflow
+  `archivedAt`. `PATCH archived:false` ghi `restoredAt` và tính lại N phút từ
+  lúc khôi phục: không phát sinh hoạt động hay lượt xem thì tự lưu trữ lại; có
+  hoạt động mới thì tính từ hoạt động đó. Mốc này bền qua restart. Prompt mới vào phiên archived tự khôi phục ngay; workflow
   `--resume` đổi mtime/agy MODIFIED cũng tự khôi phục trong scan hoặc lần đọc
   phiên tiếp theo. Khôi phục tự động ghi `restoredAt`, không đặt hold thủ công.
   Mọi thao tác chỉ ghi SQLite bridge; không sửa/xoá/di chuyển transcript.
@@ -714,7 +719,7 @@ của sáu phiên này và không truy cập checkout khác.
   ngoài khóa chung và không khởi chạy `--resume` để xem. Bridge cũ thiếu trường
   mới vẫn dùng trạng thái cũ và tải lại khi kéo xuống.
 - Nhãn “Đang chạy (workflow)” và nguồn workflow bổ sung terminal/desktop/app;
-  giữ nguyên “Đang chạy ở terminal”, banner chỉ xem và xác nhận terminal.
+  terminal Claude dùng banner nghỉ/bận và xác nhận tiếp quản theo task 071.
   Headless dùng cùng `confirmActiveSend/confirmActive` với cảnh báo ghi chồng
   transcript, gợi ý chờ tiến trình cũ tự thoát. OpenCode bổ sung tín hiệu tiến
   trình vào phiên lấy từ server native, cả cấu hình chỉ OpenCode; `--continue`
@@ -780,11 +785,20 @@ cold 0,380 s, snapshot 0,011 s, restart 0,378 s. Smoke haiku chưa chạy đư�
   nền giữ snapshot, vị trí cuộn, các trang đã tải thêm và cursor; không bật thanh
   loading và không tải lịch sử từng phiên bridge để dựng danh sách.
 - Dòng live ghi “Đang chạy ở terminal”; phiên live idle có thêm “Đang nghỉ” và
-  không cộng vào số đang chạy. Chat có banner “Phiên đang chạy ở terminal — chỉ
-  xem”, poll lịch sử/trạng thái mỗi 4 giây trong cùng điều kiện hiển thị và
+  không cộng vào số đang chạy. Chat Claude nghỉ có banner “Phiên đang mở ở
+  terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.”;
+  khi bận ghi “Terminal đang xử lý — chờ xong mới gửi được.”. Chat poll
+  lịch sử/trạng thái mỗi 4 giây trong cùng điều kiện hiển thị và
   foreground, dừng ngay khi hết live/rời màn. Cơ chế merge lịch sử/phân trang hiện
-  có giữ các tin cũ và vị trí cuộn. Gửi vào phiên live, kể cả idle, vẫn qua
-  `confirmActive`; bridge kiểm tra lại trước nhận prompt. Không suy phiên live
+  có giữ các tin cũ và vị trí cuộn. Terminal nghỉ nhập/gửi được sau `confirmActive`;
+  `running`/`waiting` hoặc transcript thay đổi trong 10 giây bị chặn bằng
+  `terminal_busy`, không mở hộp xác nhận nếu app đã biết bận. Chỉ PID tương tác
+  còn sống không đủ để suy đang chạy; sổ busy/job và mtime xác định lượt bận.
+  Sau tiếp quản, `--resume` thuộc bridge và nguồn lưu bền là `origin:app`; banner
+  terminal tắt ngay khi không còn nhận diện tiến trình terminal. Bridge không
+  dừng hay can thiệp tiến trình ngoài app. Workflow vẫn có banner chỉ xem và
+  hợp đồng xác nhận cũ. Antigravity/OpenCode giữ hành vi gửi hiện có vì tín hiệu
+  live chưa phân biệt nghỉ/bận đáng tin như Claude. Không suy phiên live
   đang dùng tool là phiên cần phục hồi lượt quyền bị gián đoạn.
 - Running/waiting/stopped/finished/idle có biểu tượng và nhãn riêng; waiting có
   waitingFor nếu có. Bộ đếm chỉ cộng running và waiting vào từng nhóm tương ứng.
@@ -944,3 +958,78 @@ analyze sạch; Dart **985 test qua, 2 skip**, Python **127 test, 3 skip**.
 - **029** Đăng nhập tương tác trên màn kết nối (PTY qua SSH, bắt URL, ô nhập code) cho claude/agy/opencode auth. depends 027.
 - **030** Adapter Antigravity trong bridge. depends 028.
 - **031** Nối UI: lane Claude/Antigravity trong danh sách + chat (timeline 024, quyền, dừng, outbox 026) qua bridge. depends 027, 028.
+
+## Điều khiển phiên terminal: `rcc` và hàng đợi (task 072)
+
+`bridge/rcc` chạy CLI trong pty để terminal và app dùng **cùng một phiên**.
+
+```bash
+rcc claude                 # như `claude`, app gửi tin được
+rcc opencode               # = opencode attach vào server chung
+rcc agy                    # chạy được, nhưng app chưa gõ vào (xem dưới)
+alias claude='rcc claude'  # cài đặt tự thêm; tắt bằng alias-off
+```
+
+Lệnh không tương tác (`-p`, subcommand, stdin không phải tty) chạy thẳng CLI.
+
+**Socket:** `~/.remotecli/pty/<pid>.sock` và `<pid>.json` (thư mục 0700, socket 0600, kiểm cùng uid). Giao thức một dòng JSON, có `v: 1`: `status`, `send`, `interrupt`.
+
+**Chỉ gõ khi chắc chắn an toàn:** file phiên của Claude báo `idle`, và không có chữ gõ dở. Dán xong kiểm lại rồi mới Enter; nếu trạng thái đổi thì không Enter. `agy` chưa có tín hiệu idle/xin quyền đáng tin nên `injectable: null`.
+
+**Hàng đợi** (bridge, lưu trong SQLite):
+
+| API | Việc |
+|---|---|
+| `GET /sessions/{id}/queue` | `{injectable, deliverer, messageQueue, items}`; mỗi item có `deliverer`, `reason`, `imageCount` |
+| `POST /sessions/{id}/queue` `{id, text, mode, model?, attachments?}` | `mode`: `idle` (mặc định) hoặc `now`; gửi lại cùng `id` là idempotent |
+| `DELETE /sessions/{id}/queue/{itemId}` | huỷ tin chưa gửi |
+
+Trạng thái tin: `queued`, `sending`, `delivered`, `unknown` (không xác nhận được), `failed` (chữ có thể còn trong ô nhập). Tin `unknown`/`failed` không bao giờ tự gửi lại.
+
+**Giới hạn của `now`:** chỉ bấm Esc khi lượt đang chạy đã có câu trả lời hoặc lời gọi tool trong transcript. Đo với Claude 2.1.339: Esc trước thời điểm đó khiến Claude trả câu cũ về ô nhập và tin sau bị dính vào. Khi không dừng được, tin chờ đến lúc rảnh. Lượt chỉ sinh văn bản thường chỉ ghi transcript khi xong, nên cũng chờ.
+
+### Hàng đợi tin nhắn chung (task 173)
+
+Capability `messageQueue: true` (claude, codex, antigravity) báo mọi tin gửi vào phiên đang hoạt động có thể đi qua hàng đợi này: tin chờ tới khi giao được, không trả `session_busy`/`terminal_busy` chỉ vì phiên bận, và không cần "Gắn điều khiển". `terminalQueue` và các endpoint cũ giữ nguyên cho app cũ; field cũ không đổi nghĩa (`injectable` vẫn chỉ `true` khi có terminal rcc).
+
+Mỗi tin có `deliverer`, chọn lại mỗi lượt giao:
+
+| deliverer | Khi nào | Cách giao |
+|---|---|---|
+| `terminal` | Claude (và agy có tín hiệu idle) chạy qua rcc, có socket | Bơm vào pty như trên (chỉ khi idle, không có chữ gõ dở) |
+| `bg-attach` | Claude nền (`liveKind=bg`) chưa có socket | Bridge gọi `BackgroundAttachments.attach` đúng một lần cho phiên, chờ socket tối đa `attach_seconds` (30s); sau đó giao như `terminal`. Gắn lỗi → `failed` (`attach_*`); quá hạn → bridge `detach` tiến trình đã dựng và `failed` `attach_timeout`; không dựng lại cho tin đã hỏng |
+| `runtime` | Claude headless do bridge chạy, Codex, agy-ACP | Chờ runtime rảnh rồi gọi đường `prompt` của bridge (cùng id tin → idempotent). Lỗi "chưa lúc này" (`session_busy`, `terminal_busy`, `session_stopping`…) → tin quay lại `queued`; lỗi khác → `failed` kèm mã |
+| `none` | agy mở ở terminal không có tín hiệu idle | `failed` ngay, `error: agy_terminal_unsupported`; không gõ vào terminal |
+
+Claude ở terminal thường (không rcc) vẫn bị từ chối `409 terminal_unavailable` như trước.
+
+**`mode: now` theo backend:** claude terminal — Esc rồi gõ (như trên); claude headless và agy-ACP — `interrupt` runtime rồi `prompt`; Codex — `turn/steer` với `expectedTurnId` của lượt đang chạy (chèn vào lượt, không cần dừng); nếu steer lỗi hoặc không có lượt thì `interrupt` rồi `turn/start`. Bridge không bao giờ gửi `turn/start` khi runtime Codex còn busy: đo trên app-server 0.177.3, `turn/start` khi bận trả lại *cùng turnId* nên tin thứ hai không được xử lý riêng.
+
+**Bất biến:** FIFO, mỗi phiên một tin tại một thời điểm; `sending` chốt trước khi giao nên restart bridge đổi thành `unknown` và không giao trùng; `unknown`/`failed` không tự gửi lại; huỷ chỉ được khi chưa `sending`. Phiên bị xoá hoặc lưu trữ → các tin `queued` thành `failed` (`session_closed`/`session_archived`), không treo. Tối đa `LIMIT` (20) tin `queued` mỗi phiên.
+
+**Ảnh:** chỉ deliverer `runtime` nhận `attachments` (kiểm `imageInput` của backend ngay khi thêm; Codex kiểm theo model lúc giao). Các deliverer gõ vào terminal từ chối `400 image_input_unsupported` — không im lặng bỏ ảnh. Tin `now` có ảnh trên Codex không dùng steer mà interrupt + start.
+
+Không log nội dung tin. OpenCode không đi qua bridge queue: server tự xếp hàng `prompt_async` và app giữ hàng đợi (task 174).
+
+OpenCode không đi qua `rcc` hay hàng đợi này: app gửi và dừng bằng API của server chung.
+
+Giao diện hàng đợi trong app: task 088, thay bằng bong bóng hàng đợi ở task 174 (dưới đây).
+
+### Cài, cập nhật, gỡ `rcc` (task 087)
+
+- Khi kết nối bridge, app tải `rcc` lên `~/.local/share/remote-cli/rcc/rcc.py` (chỉ khi nội dung khác, thay nguyên tử) và tạo lệnh `~/.local/bin/rcc`. File `rcc` không do remote-cli tạo được giữ nguyên. Lỗi ở bước này không làm hỏng kết nối.
+- `rcc --setup status|install|alias-on|alias-off` in JSON. `install` bật alias sẵn (như `alias-on`); `alias-off` lưu dấu từ chối để lần cài/kết nối sau không bật lại, `alias-on` xoá dấu. Lỗi đọc/ghi file cấu hình shell chỉ trả `error` để app hiển thị, không làm hỏng kết nối.
+- Alias nằm trong khối `# >>> remote-cli >>>`, mỗi dòng có đuôi `# rcc`. Ubuntu: `.bashrc`, `.zshrc`; macOS: `.zshrc`, `.bash_profile`. Tên người dùng đã tự định nghĩa trong các file đó được bỏ qua (alias nằm ở file `source` khác thì không phát hiện được). Alias chỉ có hiệu lực với terminal mở sau đó.
+- `server/uninstall.sh` gỡ lệnh, file, alias, dấu từ chối và socket.
+
+### Hàng đợi tin nhắn trong app (task 174)
+
+Mọi phiên đang mở của mọi CLI dùng **một** cách gửi: bấm Gửi là xong, không còn chọn "Gửi khi rảnh / Gửi ngay" và không còn nút "Gắn điều khiển" (`BgAttachControl` đã bỏ).
+
+- Phiên đang chạy/chờ thẻ/chưa đồng bộ: tin hiện ở cuối cuộc trò chuyện thành một bong bóng nhãn **Đang chờ** với hai nút **Gửi ngay** và **Huỷ**; phiên rảnh thì gửi luôn. Nhãn khác: *Đang giao*, *Đã giao* (giữ vài giây rồi nhường chỗ cho tin thật), *Chưa rõ* (chưa chắc đã giao; không bao giờ tự gửi lại, huỷ phải xác nhận), *Gửi lỗi* (có nút Thử lại).
+- **Gửi ngay** hỏi xác nhận "Dừng lượt đang chạy để gửi ngay?" khi lượt đang chạy, rồi dừng lượt và gửi. Với bridge (`messageQueue`), app huỷ bản chờ rồi gửi lại cùng chữ với `mode: now` (id mới; chưa có endpoint "đẩy lên" — task 173).
+- **Claude/Codex/Antigravity** (bridge có capability `messageQueue`): hàng đợi nằm ở bridge nên tin vẫn được giao khi app tắt. Bridge cũ chỉ có `terminalQueue` giữ hành vi cũ: chỉ phiên terminal `rcc` có hàng đợi, không có chế độ `now`.
+- **opencode**: hàng đợi nằm trong app (lưu máy), tin chỉ được giao khi app còn kết nối; mở lại app sẽ giao tiếp, tin đang giao dở khi app chết thành *Chưa rõ*. Outbox coi `409` của opencode là "đang bận", giữ tin chờ rảnh thay vì báo lỗi.
+- Ảnh: hàng đợi bridge chỉ nhận chữ; tin có ảnh đi đường gửi thẳng như trước, phiên terminal báo "Hàng đợi terminal chỉ nhận tin nhắn văn bản."
+
+**Trả lời thẻ câu hỏi / xin quyền không bao giờ bị chặn:** nút luôn bấm được (kể cả khi đang đồng bộ hay mất kết nối). Câu trả lời lưu bền theo từng thẻ (`chat.pendingReplies.v1.*`) rồi gửi; lỗi tạm (mạng, 5xx, 408/409/423/425/429) tự thử lại tối đa 6 lần, lùi 2s→30s, thẻ hiện "Đang chờ gửi — app sẽ tự thử lại."; hết lượt hiện "Chưa gửi được câu trả lời. Chạm Thử lại để gửi." Mở lại app giao tiếp. `404` = thẻ đã đóng/hết hạn: báo một lần, không thử lại; 4xx khác = bị từ chối, báo và bỏ. Bấm hai lần chỉ gửi một.

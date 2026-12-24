@@ -25,7 +25,12 @@ class ProviderProfile {
     this.headers = const {},
     this.setAsDefault = false,
     this.maxTurns,
+    this.contextLimit = defaultContextLimit,
+    this.outputLimit = defaultOutputLimit,
   });
+
+  static const defaultContextLimit = 162000;
+  static const defaultOutputLimit = 32000;
 
   final String id;
   final String name;
@@ -37,13 +42,23 @@ class ProviderProfile {
   final Map<String, String> headers;
   final bool setAsDefault;
   final int? maxTurns;
+  final int contextLimit;
+  final int outputLimit;
 
   static const providerKeyPattern = r'^[a-z0-9-]+$';
+  static bool looksLikeApiKey(String value) =>
+      value.trim().toLowerCase().startsWith('sk-');
+  static String displayKey(String value) =>
+      looksLikeApiKey(value) ? '(khoá provider đã che)' : value;
+  String get displayProviderKey => displayKey(providerKey);
   static final _headerNamePattern = RegExp(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$");
 
   String? validate() {
     if (maxTurns != null && maxTurns! <= 0) {
       return 'Giới hạn lượt phải lớn hơn 0.';
+    }
+    if (contextLimit <= 0 || outputLimit <= 0) {
+      return 'Giới hạn context và output phải lớn hơn 0.';
     }
     if (name.trim().isEmpty) return 'Hãy nhập tên hồ sơ provider.';
     if (!RegExp(providerKeyPattern).hasMatch(providerKey)) {
@@ -99,6 +114,8 @@ class ProviderProfile {
     'headers': headers,
     'setAsDefault': setAsDefault,
     'maxTurns': maxTurns,
+    'contextLimit': contextLimit,
+    'outputLimit': outputLimit,
   };
 
   factory ProviderProfile.fromJson(Map<String, dynamic> json) =>
@@ -115,5 +132,9 @@ class ProviderProfile {
         ),
         setAsDefault: json['setAsDefault'] as bool? ?? false,
         maxTurns: (json['maxTurns'] as num?)?.toInt(),
+        contextLimit:
+            (json['contextLimit'] as num?)?.toInt() ?? defaultContextLimit,
+        outputLimit:
+            (json['outputLimit'] as num?)?.toInt() ?? defaultOutputLimit,
       );
 }

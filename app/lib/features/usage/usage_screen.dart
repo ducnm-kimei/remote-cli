@@ -64,6 +64,8 @@ class _UsageScreenState extends ConsumerState<UsageScreen> {
     final names = {for (final server in servers) server.id: server.name};
     final byServer = summary.byServer.entries.toList()
       ..sort((a, b) => b.value.tokens.total.compareTo(a.value.tokens.total));
+    final byAccount = summary.byAccount.entries.toList()
+      ..sort((a, b) => b.value.tokens.total.compareTo(a.value.tokens.total));
     final byModel = summary.byModel.entries.toList()
       ..sort((a, b) => b.value.tokens.total.compareTo(a.value.tokens.total));
     final secondary = IosColors.resolve(IosColors.secondaryLabel, context);
@@ -181,6 +183,20 @@ class _UsageScreenState extends ConsumerState<UsageScreen> {
                         !data.refreshing &&
                         !usage.isLoading)
                       _note('Chưa có session trong khoảng thời gian này.'),
+                    GroupedSection(
+                      title: 'Theo tài khoản',
+                      children: [
+                        for (final entry in byAccount)
+                          _usageRow(
+                            title:
+                                summary.accountLabels[entry.key] ?? entry.key,
+                            subtitle: '${entry.value.sessions} session',
+                            total: entry.value,
+                          ),
+                        if (byAccount.isEmpty)
+                          _emptyRow('Chưa có dữ liệu theo tài khoản'),
+                      ],
+                    ),
                     GroupedSection(
                       title: 'Theo máy',
                       children: [

@@ -5,80 +5,111 @@ import '../agents/backend_capabilities.dart';
 import '../opencode/message_id.dart';
 import '../opencode/opencode_client.dart';
 import '../opencode/opencode_event.dart';
+import '../terminal/terminal_queue_gateway.dart';
 import 'rc_bridge_client.dart';
 
 const maxClaudeImageBytes = 5000000;
+const terminalBusyMessage = 'Terminal đang xử lý — chờ xong mới gửi được.';
 
 // Preserve HTTP retry classification while exposing only safe attachment errors.
 class BridgePromptException extends OpencodeHttpException {
-  BridgePromptException(int statusCode, this.userMessage)
+  BridgePromptException(int statusCode, this.userMessage, {this.code})
     : super(statusCode, 'POST', '/sessions/{id}/prompt');
 
   final String userMessage;
+  final String? code;
+}
+
+class BridgeArchiveException extends StateError {
+  BridgeArchiveException(this.session, String message) : super(message);
+  final OpencodeSession session;
 }
 
 // Adapter to the app's normalized session/message contract. Wire IDs stay local
 // to the daemon; all app identities include the backend, including permission IDs.
-class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
+class BridgeSessionClient extends OpencodeClient
+    implements AgentSessionClient, TerminalQueueGateway {
   BridgeSessionClient(this.bridge, this.backend, BridgeBackendInfo info)
-    : accounts = info.accounts,
-      serverArchive = info.capabilities?['archive'] == true,
-      serverCompletion = info.capabilities?['complete'] == true,
-      diskCleanup = info.capabilities?['diskCleanup'] == true,
-      capabilities = BackendCapabilities.bridge(backend, info.capabilities),
+    : _initialAccounts = info.accounts,
+      _serverArchive = info.capabilities?['archive'] == true,
+      _serverCompletion = info.capabilities?['complete'] == true,
+      diskCleanup =
+          backend != AgentBackendId.codex &&
+          info.capabilities?['diskCleanup'] == true,
+      _capabilities = BackendCapabilities.bridge(backend, info.capabilities),
       super(baseUrl: bridge.baseUrl, timeout: bridge.timeout);
 
   final RcBridgeClient bridge;
   final AgentBackendId backend;
-  final BackendCapabilities capabilities;
-  final List<BridgeAccount> accounts;
-  final bool serverArchive;
-  final bool serverCompletion;
+  final BackendCapabilities _capabilities;
+  int? _codexUnsupportedAt;
+  BackendCapabilities get capabilities =>
+      _codexUnsupportedAt == bridge.codexVerification
+      ? const BackendCapabilities()
+      : _capabilities;
+  final List<BridgeAccount> _initialAccounts;
+  List<BridgeAccount> get accounts =>
+      bridge.accountSnapshot ?? _initialAccounts;
+  final bool _serverArchive;
+  final bool _serverCompletion;
+  bool get serverArchive =>
+      _serverArchive &&
+      (backend != AgentBackendId.codex || capabilities.archive);
+  bool get serverCompletion =>
+      _serverCompletion &&
+      (backend != AgentBackendId.codex || capabilities.sessions);
   final bool diskCleanup;
   Future<bool> Function(String sessionId)? confirmActiveSend;
   String? confirmationLiveKind;
+  // The outbox classifies HTTP failures; keep the safe explanation by its ID
+  // so chat can display terminal_busy without losing the durable queued text.
+  final _promptErrors = <String, String>{};
+  String? promptError(String messageId) => _promptErrors[messageId];
   Future<List<BridgeSession>>? _snapshot;
   Future<List<BridgePermission>>? _permissionsSnapshot;
-  Future<List<OpencodeSession>>? _loadingMore;
-  int _refreshGeneration = 0;
-  String? _nextCursor;
-  String? _archivedCursor;
-  Future<List<BridgeSession>>? _retainedSnapshot;
-  bool _hasLoadedMore = false;
-  bool get hasMore => _nextCursor != null || _archivedCursor != null;
+  bool get hasMore => false;
 
   void beginRefresh({bool preservePages = false}) {
-    _refreshGeneration++;
-    _retainedSnapshot = preservePages && _hasLoadedMore ? _snapshot : null;
+    bridge.expirePageCache();
     _snapshot = null;
     _permissionsSnapshot = null;
-    _loadingMore = null;
-    if (_retainedSnapshot == null) {
-      _nextCursor = null;
-      _archivedCursor = null;
-      _hasLoadedMore = false;
-    }
   }
 
   Future<List<BridgeSession>> _list() {
-    final generation = _refreshGeneration;
-    final retained = _retainedSnapshot;
     return _snapshot ??= () async {
-      final page = await bridge.sessionPage(backend: backend.name);
+      final page = await bridge.sessionPage(backend: backend.name, limit: 50);
       final archived = serverArchive
-          ? await bridge.sessionPage(backend: backend.name, archived: true)
+          ? await bridge.sessionPage(
+              backend: backend.name,
+              limit: 50,
+              archived: true,
+            )
           : null;
-      if (generation == _refreshGeneration && retained == null) {
-        _nextCursor = page.nextCursor;
-        _archivedCursor = archived?.nextCursor;
-      }
-      final rows = [...page.sessions, ...?archived?.sessions];
-      if (retained == null) return rows;
-      final previous = await retained;
-      return {
-        for (final row in previous) row.id: row,
-        for (final row in rows) row.id: row,
-      }.values.toList();
+      final counts = <String?, int>{};
+      final recent =
+          {
+            for (final row in [...page.sessions, ...?archived?.sessions])
+              row.id: row,
+          }.values.toList()..sort((a, b) {
+            final order = b.updatedAt.compareTo(a.updatedAt);
+            return order != 0 ? order : b.id.compareTo(a.id);
+          });
+      final rows = [
+        for (final row in recent)
+          if (counts.update(
+                    row.account,
+                    (count) => count + 1,
+                    ifAbsent: () => 1,
+                  ) <=
+                  50 ||
+              row.status == BridgeSessionStatus.busy ||
+              const {
+                AgentSessionState.running,
+                AgentSessionState.waiting,
+              }.contains(row.state))
+            row,
+      ];
+      return rows;
     }();
   }
 
@@ -93,6 +124,32 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
 
   Future<void> recoverSession(String id) => bridge.recoverSession(local(id));
 
+  Future<Map<String, dynamic>> attachControl(String id) {
+    if (!capabilities.bgAttach) {
+      throw StateError('Server chưa hỗ trợ gắn điều khiển phiên nền.');
+    }
+    return bridge.attachSession(local(id));
+  }
+
+  Future<Map<String, dynamic>> detachControl(String id) =>
+      bridge.detachSession(local(id));
+
+  Future<OpencodeSession> archiveAfterHandoff(
+    String id, {
+    Map<String, dynamic>? takeover,
+  }) async {
+    final session = normalizeSession(
+      await bridge.archiveSession(
+        local(id),
+        true,
+        reason: 'handoff',
+        takeover: takeover,
+      ),
+    );
+    _snapshot = null;
+    return session;
+  }
+
   Future<OpencodeSession> completeSession(
     String id,
     DateTime expectedUpdatedAt,
@@ -104,40 +161,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     return session;
   }
 
-  Future<List<OpencodeSession>> loadMore() {
-    final generation = _refreshGeneration;
-    return _loadingMore ??= _loadMore(generation).whenComplete(() {
-      if (generation == _refreshGeneration) _loadingMore = null;
-    });
-  }
-
-  Future<List<OpencodeSession>> _loadMore(int generation) async {
-    final previous = await _list();
-    final cursor = _nextCursor;
-    final archivedCursor = _archivedCursor;
-    if ((cursor == null && archivedCursor == null) ||
-        generation != _refreshGeneration) {
-      return const [];
-    }
-    final page = await bridge.sessionPage(
-      backend: backend.name,
-      before: cursor ?? archivedCursor,
-      archived: cursor == null,
-    );
-    if (generation != _refreshGeneration) return const [];
-    _hasLoadedMore = true;
-    if (cursor != null) {
-      _nextCursor = page.nextCursor;
-    } else {
-      _archivedCursor = page.nextCursor;
-    }
-    _snapshot = Future.value(
-      {
-        for (final row in [...previous, ...page.sessions]) row.id: row,
-      }.values.toList(),
-    );
-    return page.sessions.map(normalizeSession).toList();
-  }
+  Future<List<OpencodeSession>> loadMore() async => const [];
 
   BridgeEvent? authFailure(String sessionId) =>
       bridge.authFailure(backend.name, local(sessionId));
@@ -146,6 +170,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   final _infos = <String, Map<String, dynamic>>{};
   final _parts = <String, Map<String, dynamic>>{};
   final _seen = <String>{};
+  final _questionIds = <String>{};
   String scoped(String id) => backendSessionId(backend, id);
   String local(String id) =>
       id.startsWith('${backend.name}:') ? bridgeLocalId(id) : id;
@@ -159,6 +184,29 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   @override
   bool get supportsImageInput => capabilities.imageInput;
 
+  @override
+  bool get supportsContextCompaction => capabilities.compact;
+  @override
+  String? get contextCompactionUnavailableReason => capabilities.compactReason;
+
+  @override
+  Future<ContextCompactionOutcome> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) => runContextCompaction(
+    sessionId,
+    directory: directory,
+    compact: () async {
+      final result = await bridge.request(
+        'POST',
+        '/sessions/${Uri.encodeComponent(local(sessionId))}/compact',
+        body: {},
+      );
+      return result is Map && result['queued'] == true;
+    },
+  );
+
   OpencodeSession normalizeSession(BridgeSession session) {
     _sessions[session.id] = session;
     _statuses[session.id] = session.status.name;
@@ -169,10 +217,21 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       directory: session.directory,
       projectId: 'bridge:${session.directory}',
       title: session.title,
+      model: session.model,
       updatedAt: session.updatedAt,
+      createdAt: session.createdAtTrusted
+          ? responseTime(session.createdAt.toIso8601String())
+          : null,
+      lastAssistantResponse: AssistantResponse.fromJson({
+        'lastAssistantResponseAt': session.lastAssistantResponseAt
+            ?.toIso8601String(),
+        'lastAssistantResponseId': session.lastAssistantResponseId,
+        'assistantResponseIds': session.assistantResponseIds,
+      }),
       archivedAt: session.archived == true
           ? session.archivedAt ?? session.createdAt
           : null,
+      backgroundWork: session.backgroundWork,
     );
   }
 
@@ -187,14 +246,49 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     DateTime? archivedAt,
     bool restore = false,
   }) async {
-    if (!serverArchive || title != null) {
+    if (title != null) {
+      if (!capabilities.rename) {
+        throw StateError('CLI chưa hỗ trợ đổi tên phiên.');
+      }
+      final session = normalizeSession(
+        BridgeSession.fromJson(
+          bridgeObject(
+            await bridge.request(
+              'PATCH',
+              '/sessions/${Uri.encodeComponent(local(id))}',
+              body: {'title': title},
+            ),
+          ),
+        ),
+      );
+      _snapshot = null;
+      return session;
+    }
+    if (!serverArchive) {
       throw StateError('Bridge chưa hỗ trợ thao tác này.');
     }
-    final session = normalizeSession(
-      await bridge.archiveSession(local(id), !restore),
-    );
+    final archived = await bridge.archiveSession(local(id), !restore);
+    final session = normalizeSession(archived);
+    // Partial success still changes the server tree. Invalidate both caches
+    // before reporting errors so the next list reflects the actual archive.
+    bridge.expirePageCache();
     _snapshot = null;
+    if (archived.hasErrors) {
+      throw BridgeArchiveException(session, archived.archiveFailureMessage);
+    }
     return session;
+  }
+
+  @override
+  Future<void> deleteSession(String id, {required String directory}) async {
+    if (!capabilities.delete) throw StateError('CLI chưa hỗ trợ xoá phiên.');
+    await bridge.request(
+      'DELETE',
+      '/sessions/${Uri.encodeComponent(local(id))}',
+      body: {'confirmed': true},
+    );
+    _sessions.remove(local(id));
+    _snapshot = null;
   }
 
   @override
@@ -212,27 +306,34 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     bool askToolPermission = false,
   }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ tạo chat.');
-    return normalizeSession(
-      await bridge.createSession(
-        backend: backend.name,
-        directory: directory,
-        title: title,
-      ),
-    );
+    return createForAccount(directory, title: title);
   }
 
   Future<OpencodeSession> createForAccount(
     String directory, {
     String? title,
     String? account,
-  }) async => normalizeSession(
-    await bridge.createSession(
-      backend: backend.name,
-      directory: directory,
-      title: title,
-      account: account,
-    ),
-  );
+  }) async {
+    var selected = account;
+    if (backend == AgentBackendId.claude) {
+      final eligible = accounts.where((a) => !a.hidden && a.loggedIn == true);
+      selected ??= eligible.firstOrNull?.id;
+      if (bridge.accountSnapshot != null &&
+          !eligible.any((a) => a.id == selected)) {
+        throw StateError(
+          'Hãy chọn tài khoản Claude đang hiển thị và đã đăng nhập.',
+        );
+      }
+    }
+    return normalizeSession(
+      await bridge.createSession(
+        backend: backend.name,
+        directory: directory,
+        title: title,
+        account: selected,
+      ),
+    );
+  }
 
   @override
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
@@ -271,19 +372,25 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     },
   };
 
-  Map<String, dynamic> _info(
-    BridgeMessage message,
-    String sessionId, {
-    bool completed = false,
-  }) => {
+  Map<String, dynamic> _info(BridgeMessage message, String sessionId) => {
     'id': message.id,
     'sessionID': sessionId,
     'role': message.role,
+    'type': 'bridge',
     'time': {
       'created': message.createdAt.millisecondsSinceEpoch,
-      if (completed && message.role == 'assistant')
-        'completed': message.createdAt.millisecondsSinceEpoch,
+      if (message.completedAt != null)
+        'completed': message.completedAt!.millisecondsSinceEpoch,
     },
+    'turnComplete': message.turnComplete,
+    'interrupted': message.interrupted,
+    'finish': ?message.finish,
+    if (message.model != null && message.model!.isNotEmpty) ...{
+      'modelID': message.model,
+      'providerID': backend.name,
+    },
+    if (message.tokens.isNotEmpty) 'tokens': message.tokens,
+    if (message.interrupted) 'error': {'message': 'Lượt chạy đã dừng.'},
   };
 
   ChatMessage normalizeMessage(
@@ -291,19 +398,27 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     String sessionId, {
     bool history = false,
   }) {
-    final info = _info(
-      message,
-      sessionId,
-      completed:
-          history &&
-          _sessions[local(sessionId)]?.status != BridgeSessionStatus.busy,
-    );
+    final info = _info(message, sessionId);
     _infos['$sessionId/${message.id}'] = info;
     final parts = [
       for (final part in message.parts) _part(part, sessionId, message.id),
+      if (message.workerTask case final task?)
+        {
+          'id': 'worker',
+          'messageID': message.id,
+          'sessionID': sessionId,
+          'type': 'workerTask',
+          'workerTask': task,
+        },
     ];
     for (final part in parts) {
-      _parts.putIfAbsent('$sessionId/${message.id}/${part['id']}', () => part);
+      final key = '$sessionId/${message.id}/${part['id']}';
+      final old = _parts[key];
+      if (old == null ||
+          history &&
+              '${part['text'] ?? ''}'.length >= '${old['text'] ?? ''}'.length) {
+        _parts[key] = part;
+      }
     }
     return ChatMessage.fromJson({'info': info, 'parts': parts});
   }
@@ -370,14 +485,52 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   @override
-  Future<ChatOptions> chatOptions({required String directory}) async =>
-      ChatOptions(
-        models: [
-          if (capabilities.models)
-            for (final id in ['sonnet', 'haiku', 'opus'])
-              ChatModel(providerId: backend.name, modelId: id, name: id),
-        ],
-      );
+  Future<ChatOptions> chatOptions({required String directory}) async {
+    if ((backend == AgentBackendId.codex ||
+            backend == AgentBackendId.antigravity) &&
+        capabilities.models) {
+      try {
+        final response = await bridge.request(
+          'GET',
+          '/models',
+          query: {'backend': backend.name},
+        );
+        if (response is! List) {
+          throw FormatException(
+            'Danh sách model ${backend.label} không hợp lệ.',
+          );
+        }
+        final rows = response.map(bridgeObject).toList();
+        ChatModel model(Map<String, dynamic> row) => ChatModel(
+          providerId: backend.name,
+          modelId: row['model'] as String,
+          name: row['displayName'] as String,
+          imageInput:
+              row['inputModalities'] is List &&
+              (row['inputModalities'] as List).contains('image'),
+        );
+        return ChatOptions(
+          models: rows.map(model).toList(),
+          defaultModel: rows
+              .where((row) => row['isDefault'] == true)
+              .map(model)
+              .firstOrNull,
+        );
+      } on RcBridgeException catch (error) {
+        if (error.code == 'codex_protocol_unsupported') {
+          _codexUnsupportedAt = bridge.codexVerification;
+        }
+        rethrow;
+      }
+    }
+    return ChatOptions(
+      models: [
+        if (capabilities.models)
+          for (final id in ['sonnet', 'haiku', 'opus'])
+            ChatModel(providerId: backend.name, modelId: id, name: id),
+      ],
+    );
+  }
 
   @override
   Future<void> promptAsync(
@@ -398,6 +551,24 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     String? messageId,
     ChatModel? model,
     List<BridgeAttachment> attachments = const [],
+  }) => sendTurn(
+    sessionId,
+    messageId,
+    () => _sendPrompt(
+      sessionId,
+      text: text,
+      messageId: messageId,
+      model: model,
+      attachments: attachments,
+    ),
+  );
+
+  Future<void> _sendPrompt(
+    String sessionId, {
+    required String text,
+    String? messageId,
+    ChatModel? model,
+    List<BridgeAttachment> attachments = const [],
   }) async {
     if (!capabilities.prompt) throw StateError('CLI chưa hỗ trợ gửi tin.');
     var confirmed = false;
@@ -409,8 +580,26 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
             true &&
         DateTime.now().isBefore(deadline);
     final promptId = messageId ?? newMessageId();
+    _promptErrors.remove(promptId);
     try {
-      final session = _sessions[local(sessionId)];
+      var session = _sessions[local(sessionId)];
+      if (backend == AgentBackendId.codex ||
+          (backend == AgentBackendId.claude ||
+                  backend == AgentBackendId.antigravity) &&
+              session?.liveOnTerminal == true) {
+        session = await refreshSession(sessionId);
+      }
+      void checkTerminalBusy(BridgeSession? session) {
+        if (session?.terminalBusy == true) {
+          throw const RcBridgeException(
+            'terminal_busy',
+            terminalBusyMessage,
+            status: 409,
+          );
+        }
+      }
+
+      checkTerminalBusy(session);
       confirmationLiveKind = session?.liveKind;
       if (session?.liveKind == 'headless' ||
           (session?.liveOnTerminal ??
@@ -425,7 +614,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         }
       }
       Future<void> send() async {
-        await bridge.prompt(
+        final receipt = await bridge.prompt(
           local(sessionId),
           id: promptId,
           text: text,
@@ -434,7 +623,22 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
               ? model?.modelId
               : null,
           confirmActive: confirmed,
+          queueIfBusy: attachments.isEmpty,
         );
+        if (!receipt.accepted) {
+          throw const RcBridgeException(
+            'prompt_not_accepted',
+            'CLI chưa nhận bàn giao.',
+            status: 409,
+          );
+        }
+        if (receipt.recovered) {
+          bridge.reportRecoveryNotice(
+            backend.name,
+            local(sessionId),
+            promptId: promptId,
+          );
+        }
       }
 
       try {
@@ -443,20 +647,63 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         if (error.code != 'session_active' || confirmed) rethrow;
         // A workflow can start after the list snapshot. Fetch just this session
         // so the existing confirmation callback receives the correct warning.
+        BridgeSession? current;
         try {
-          confirmationLiveKind = (await refreshSession(sessionId)).liveKind;
+          current = await refreshSession(sessionId);
+          confirmationLiveKind = current.liveKind;
         } catch (_) {
           confirmationLiveKind = error.message.contains('workflow')
               ? 'headless'
               : null;
         }
+        checkTerminalBusy(current);
         confirmed = await confirm();
         if (!confirmed) rethrow;
         await send();
       }
     } on RcBridgeException catch (error) {
+      if (backend == AgentBackendId.codex &&
+          error.code == 'codex_protocol_unsupported') {
+        _codexUnsupportedAt = bridge.codexVerification;
+        throw BridgePromptException(
+          error.status ?? 502,
+          'Giao thức Codex chưa được hỗ trợ',
+        );
+      }
+      if (backend == AgentBackendId.codex &&
+          error.code == 'codex_workspace_policy') {
+        throw BridgePromptException(error.status ?? 403, error.message);
+      }
+      if (const {
+        'terminal_busy',
+        'session_stopping',
+        'interrupt_failed',
+      }.contains(error.code)) {
+        final message = error.code == 'terminal_busy'
+            ? terminalBusyMessage
+            : 'Chưa xác nhận được lượt đã dừng. Tin nhắn được giữ lại để thử lại.';
+        _promptErrors[promptId] = message;
+        if (_promptErrors.length > 128) {
+          _promptErrors.remove(_promptErrors.keys.first);
+        }
+        throw BridgePromptException(
+          error.status ?? 409,
+          message,
+          code: error.code,
+        );
+      }
+      if (error.code == 'session_busy') {
+        throw BridgePromptException(
+          error.status ?? 409,
+          error.message,
+          code: 'session_busy',
+        );
+      }
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));
+      }
+      if (error.status == 409 && error.code == 'claude_resume_incomplete') {
+        bridge.reportRecoveryRequired(backend.name, local(sessionId));
       }
       if (error.code == 'invalid_attachment' ||
           error.code == 'image_input_unsupported') {
@@ -465,9 +712,15 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           error.message == 'Claude Code chỉ nhận ảnh tối đa 5 MB mỗi ảnh.'
               ? error.message
               : error.code == 'image_input_unsupported'
-              ? 'Backend này chưa hỗ trợ nhận ảnh. Hãy kết nối lại để cập nhật.'
+              ? backend == AgentBackendId.codex
+                    ? 'Model Codex đã chọn không hỗ trợ nhận ảnh.'
+                    : 'Backend này chưa hỗ trợ nhận ảnh. Hãy kết nối lại để cập nhật.'
               : 'Ảnh đính kèm không hợp lệ. Hãy chọn lại ảnh rồi gửi.',
         );
+      }
+      if (error.status == 409 && error.code == 'claude_resume_incomplete') {
+        // A 409 which needs recovery is not "busy": keep it a hard failure.
+        throw BridgePromptException(409, error.message, code: error.code);
       }
       // Preserve the existing outbox's retryable HTTP classification.
       throw OpencodeHttpException(
@@ -507,6 +760,12 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
     if (attachments.isNotEmpty && !capabilities.imageInput) {
       throw BridgePromptException(400, 'Backend này chưa hỗ trợ nhận ảnh.');
     }
+    if (backend == AgentBackendId.codex && model?.imageInput == false) {
+      throw BridgePromptException(
+        400,
+        'Model Codex đã chọn không hỗ trợ nhận ảnh.',
+      );
+    }
     if (backend == AgentBackendId.claude &&
         attachments.any((image) => image.sizeBytes > maxClaudeImageBytes)) {
       throw BridgePromptException(
@@ -541,10 +800,36 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }
 
   @override
-  Future<void> abort(String sessionId, {required String directory}) async {
-    if (!capabilities.interrupt) throw StateError('CLI chưa hỗ trợ dừng.');
-    await bridge.interrupt(local(sessionId));
-  }
+  Future<void> abort(String sessionId, {required String directory}) =>
+      interruptTurn(sessionId, () async {
+        if (!capabilities.interrupt) throw StateError('CLI chưa hỗ trợ dừng.');
+        await bridge.interrupt(local(sessionId));
+        _snapshot = null;
+        _permissionsSnapshot = null;
+      });
+
+  @override
+  Future<TerminalQueueSnapshot> fetchTerminalQueue(String sessionId) =>
+      bridge.terminalQueue(local(sessionId));
+
+  @override
+  Future<void> enqueueTerminalQueue(
+    String sessionId, {
+    required String id,
+    required String text,
+    required TerminalQueueMode mode,
+    String? model,
+  }) => bridge.enqueueTerminalQueue(
+    local(sessionId),
+    id: id,
+    text: text,
+    mode: mode,
+    model: model,
+  );
+
+  @override
+  Future<void> cancelTerminalQueueItem(String sessionId, String itemId) =>
+      bridge.cancelTerminalQueueItem(local(sessionId), itemId);
 
   Map<String, dynamic> permissionData(BridgePermission request) => {
     'id': scoped(request.id),
@@ -561,8 +846,35 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       ])
         if (request.input[key] is String) request.input[key] as String,
     ],
-    'metadata': request.input,
+    'metadata': {
+      ...request.input,
+      if (request.automationReason != null)
+        'automationReason': request.automationReason,
+    },
   };
+
+  Future<BridgeAutomationState> automationState(String sessionId) =>
+      bridge.sessionAutomation(scoped(local(sessionId)));
+
+  Future<BridgeAutomationState> setAutomation(
+    String sessionId, {
+    required bool? autoAccess,
+    required bool? autoMerge,
+  }) => bridge.setSessionAutomation(
+    scoped(local(sessionId)),
+    autoAccess: autoAccess,
+    autoMerge: autoMerge,
+  );
+
+  Map<String, dynamic> questionData(BridgePermission permission) {
+    final id = scoped(permission.id);
+    _questionIds.add(id);
+    return {
+      'id': id,
+      'sessionID': scoped(permission.sessionId),
+      'questions': permission.questions,
+    };
+  }
 
   @override
   Future<List<PermissionRequest>> permissionRequests({
@@ -570,7 +882,7 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
   }) async => [
     if (capabilities.permissions)
       for (final permission in await bridge.permissions())
-        if (permission.backend == backend.name)
+        if (permission.backend == backend.name && !permission.isQuestion)
           PermissionRequest.fromJson(permissionData(permission)),
   ];
   @override
@@ -578,16 +890,53 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
       [
         if (capabilities.permissions)
           for (final permission in await _permissions())
-            if (permission.backend == backend.name)
+            if (permission.backend == backend.name && !permission.isQuestion)
               PendingRequest.fromJson(permissionData(permission)),
       ];
   @override
-  Future<List<PendingRequest>> pendingQuestions({String? directory}) async =>
-      [];
+  Future<List<PendingRequest>> pendingQuestions({String? directory}) async => [
+    if (capabilities.permissions)
+      for (final permission in await _permissions())
+        if (permission.backend == backend.name && permission.isQuestion)
+          PendingRequest.fromJson(questionData(permission)),
+  ];
   @override
   Future<List<QuestionRequest>> questionRequests({
     required String directory,
-  }) async => [];
+  }) async => [
+    if (capabilities.permissions)
+      for (final permission in await bridge.permissions())
+        if (permission.backend == backend.name && permission.isQuestion)
+          QuestionRequest.fromJson(questionData(permission)),
+  ];
+  @override
+  Future<void> replyQuestion(
+    String requestId,
+    List<List<String>> answers, {
+    required String directory,
+  }) async {
+    if (!capabilities.permissions) throw StateError('CLI chưa hỗ trợ câu hỏi.');
+    await bridge.replyPermission(
+      local(requestId),
+      BridgePermissionDecision.once,
+      answers: answers,
+    );
+    _questionIds.remove(requestId);
+  }
+
+  @override
+  Future<void> rejectQuestion(
+    String requestId, {
+    required String directory,
+  }) async {
+    if (!capabilities.permissions) throw StateError('CLI chưa hỗ trợ câu hỏi.');
+    await bridge.replyPermission(
+      local(requestId),
+      BridgePermissionDecision.reject,
+    );
+    _questionIds.remove(requestId);
+  }
+
   @override
   Future<void> replyPermission(
     String requestId,
@@ -628,6 +977,14 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         });
       case 'session.created':
       case 'session.updated':
+        if (data['worker'] == true) {
+          // A coding worker is a progress card in its opener's chat, not a row.
+          _sessions.remove(event.sessionId);
+          yield normalized('session.deleted', {
+            'info': {'id': id},
+          });
+          return;
+        }
         final session = normalizeSession(BridgeSession.fromJson(data));
         yield normalized(event.type, {'info': session.toJson()});
       case 'session.status':
@@ -636,10 +993,45 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
           'status': {'type': data['status'], 'state': ?data['state']},
         });
       case 'session.error':
+        if (backend == AgentBackendId.codex &&
+            data['code'] == 'codex_protocol_unsupported') {
+          _codexUnsupportedAt = bridge.codexVerification;
+        }
+        if (data['code'] == 'usage_limit') {
+          // Quota has its own destination card and durable handoff notice. Keep
+          // the shared status authoritative without a second generic error alert.
+          yield normalized('session.status', {
+            'status': {'type': 'error'},
+          });
+          yield normalized('session.usage_limit', {'error': data});
+          return;
+        }
         yield normalized('session.error', {
           'error': data,
           'authEventId': event.id,
         });
+      case 'session.resume_failed':
+        yield normalized(event.type, data);
+      case 'message.refresh':
+      case 'session.compacted':
+        yield normalized('message.refresh', {});
+      case 'session.recovered':
+        final message = data['message'];
+        if (message is String && message.isNotEmpty) {
+          yield normalized('session.recovered', {
+            'message': message,
+            'promptId': data['promptId'],
+          });
+        }
+      case 'worker.updated':
+        // The same card id is replaced in place; no new message per change.
+        final message = normalizeMessage(BridgeMessage.fromJson(data), id);
+        yield normalized('message.updated', {
+          'info': _infos['$id/${message.info.id}'],
+        });
+        for (final part in message.parts) {
+          yield normalized('message.part.updated', {'part': part.data});
+        }
       case 'message.created':
         if (data['pending'] == true) return;
         final message = normalizeMessage(BridgeMessage.fromJson(data), id);
@@ -669,6 +1061,19 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         );
         _parts['$id/${data['messageId']}/${part['id']}'] = part;
         yield normalized('message.part.updated', {'part': part});
+      case 'message.updated':
+        if (data['tokens'] is! Map<String, dynamic>) return;
+        final key = '$id/${data['messageId']}';
+        final info = <String, dynamic>{
+          ...?_infos[key],
+          'id': data['messageId'],
+          'sessionID': id,
+          'role': 'assistant',
+          'type': 'bridge',
+          'tokens': bridgeObject(data['tokens']),
+        };
+        _infos[key] = info;
+        yield normalized('message.updated', {'info': info});
       case 'message.completed':
         final key = '$id/${data['messageId']}';
         final previous =
@@ -676,10 +1081,20 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
             {'id': data['messageId'], 'sessionID': id, 'role': 'assistant'};
         final info = <String, dynamic>{
           ...previous,
+          'type': 'bridge',
           'time': {
             ...jsonObject(previous['time']),
-            'completed': event.at.millisecondsSinceEpoch,
+            if (responseTime(data['completedAt']) case final DateTime at)
+              'completed': at.millisecondsSinceEpoch,
           },
+          'turnComplete':
+              data['turnComplete'] == true && data['interrupted'] != true,
+          'interrupted': data['interrupted'] == true,
+          'finish': ?data['finish'],
+          if (data['tokens'] is Map<String, dynamic>)
+            'tokens': bridgeObject(data['tokens']),
+          if (data['interrupted'] == true)
+            'error': {'message': 'Lượt chạy đã dừng.'},
         };
         _infos[key] = info;
         yield normalized('message.updated', {'info': info});
@@ -687,17 +1102,34 @@ class BridgeSessionClient extends OpencodeClient implements AgentSessionClient {
         if (capabilities.permissions) {
           final permissions = bridgePermissions([data]);
           if (permissions.isNotEmpty) {
-            yield normalized(
-              'permission.asked',
-              permissionData(permissions.single),
-            );
+            final permission = permissions.single;
+            if (permission.isQuestion) {
+              yield normalized('question.asked', questionData(permission));
+            } else {
+              yield normalized('permission.asked', permissionData(permission));
+            }
           }
         }
+      case 'permission.automated':
       case 'permission.resolved':
-        yield normalized('permission.replied', {
-          'requestID': scoped(data['id'] as String),
-          'reply': data['decision'],
-        });
+        final reqId = scoped(data['id'] as String);
+        if (_questionIds.remove(reqId)) {
+          yield normalized(
+            data['decision'] == 'reject'
+                ? 'question.rejected'
+                : 'question.replied',
+            {'requestID': reqId},
+          );
+        } else {
+          yield normalized('permission.replied', {
+            'requestID': reqId,
+            'reply': data['decision'],
+            if (event.type == 'permission.automated') ...{
+              'automatic': true,
+              'label': data['label'],
+            },
+          });
+        }
     }
   }
 }
@@ -710,20 +1142,42 @@ class AccountSession extends OpencodeSession {
     required super.directory,
     required super.projectId,
     required super.title,
+    super.model,
     super.parentId,
+    super.parentSessionId,
+    super.treeParentId,
+    super.treeParentVerified,
     super.updatedAt,
+    super.createdAt,
+    super.lastAssistantResponse,
     super.archivedAt,
+    super.backgroundWork,
   });
   final BridgeSession source;
+
+  String? get _qualifiedParent {
+    final parent = source.parentSessionId ?? parentSessionId;
+    if (parent == null) return null;
+    if (parent.startsWith('opencode:')) return bridgeLocalId(parent);
+    if (parent.startsWith('ses_') ||
+        AgentBackendId.values.any(
+          (candidate) => parent.startsWith('${candidate.name}:'),
+        )) {
+      return parent;
+    }
+    return backendSessionId(backend, parent);
+  }
 
   @override
   Map<String, dynamic> toJson() => {
     ...super.toJson(),
+    'model': source.model,
     'account': source.account,
     'accountLabel': source.accountLabel,
     'terminalActive': source.status == BridgeSessionStatus.active,
     'bridgeStatus': source.status.name,
     'origin': ?source.origin?.name,
+    'autoArchiveEligible': source.autoArchiveEligible,
     'state': ?source.state?.name,
     'remoteArchived': ?source.archived,
     'archivedBy': source.archivedBy,
@@ -737,17 +1191,13 @@ class AccountSession extends OpencodeSession {
     },
     'liveOnTerminal': ?source.liveOnTerminal,
     'liveKind': source.liveKind,
-    'parentSessionId': source.parentSessionId == null
-        ? null
-        : source.parentSessionId!.startsWith('opencode:')
-        ? bridgeLocalId(source.parentSessionId!)
-        : source.parentSessionId!.startsWith('ses_')
-        ? source.parentSessionId
-        : (source.parentSessionId!.startsWith('claude:') ||
-                  source.parentSessionId!.startsWith('antigravity:') ||
-                  source.parentSessionId!.startsWith('opencode:')
-              ? source.parentSessionId
-              : backendSessionId(backend, source.parentSessionId!)),
+    'parentSessionId': _qualifiedParent,
+    if (source.treeParentId != null || source.treeParentVerified)
+      'treeParentId': source.treeParentId,
+    if (source.treeParentVerified) 'treeParentVerified': true,
+    'backgroundWork': source.backgroundWork.toJson(),
     'waitingFor': source.waitingFor,
+    if (source.error.isNotEmpty) 'error': source.error,
+    'needsRecovery': source.needsRecovery,
   };
 }

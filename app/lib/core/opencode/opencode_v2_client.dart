@@ -134,6 +134,10 @@ class OpencodeV2Client extends OpencodeClient {
   };
 
   @override
+  Map<String, String> sharedSessionLocation(String directory) =>
+      _location(directory);
+
+  @override
   Future<void> deleteSession(String id, {required String directory}) async {
     await request('DELETE', _sessionPath(id));
     _permissionOwners.removeWhere((_, owner) => owner == id);
@@ -309,7 +313,7 @@ class OpencodeV2Client extends OpencodeClient {
     Map<String, bool>? tools,
     bool noReply = false,
     List<ChatImageAttachment> attachments = const [],
-  }) async {
+  }) => sendTurn(sessionId, messageId, () async {
     if (attachments.length > maxChatImageCount ||
         attachments.any(
           (attachment) =>
@@ -373,7 +377,7 @@ class OpencodeV2Client extends OpencodeClient {
       throw ArgumentError('Nội dung gửi vượt quá giới hạn API opencode v2.');
     }
     await request('POST', '${_sessionPath(sessionId)}/prompt', body: body);
-  }
+  });
 
   String _safeFileName(String filename) {
     final leaf = filename.split(RegExp(r'[/\\]')).last;
@@ -383,9 +387,14 @@ class OpencodeV2Client extends OpencodeClient {
   }
 
   @override
-  Future<void> abort(String sessionId, {required String directory}) async {
-    await request('POST', '${_sessionPath(sessionId)}/interrupt');
-  }
+  Future<void> abort(String sessionId, {required String directory}) =>
+      interruptTurn(
+        sessionId,
+        () async {
+          await request('POST', '${_sessionPath(sessionId)}/interrupt');
+        },
+        reconcile: () => reconcileStoppedTurn(sessionId, directory: directory),
+      );
 
   List<PermissionRequest> _permissions(Object? response) =>
       _dataRows(response).map((row) {

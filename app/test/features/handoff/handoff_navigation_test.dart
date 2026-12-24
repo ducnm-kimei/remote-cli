@@ -31,7 +31,7 @@ class UiHandoffController extends HandoffController {
 
 void main() {
   testWidgets(
-    'transfer blocks composer, follows successor route, shows collapsed handoff and return link',
+    'transfer blocks composer, follows successor route, shows collapsed handoff without link banners',
     (tester) async {
       final controller = UiHandoffController('server');
       final client = FakeChatClient();
@@ -106,23 +106,14 @@ void main() {
       controller.emit(LaneHandoffState(link: link));
       await tester.pumpAndSettle();
       expect(router.routeInformationProvider.value.uri.path, endsWith('/next'));
-      expect(find.text('← Tiếp nối từ ${chatLane.title}'), findsOneWidget);
+      expect(find.textContaining('Tiếp nối từ'), findsNothing);
       expect(find.text('📋 Ngữ cảnh từ lane trước'), findsOneWidget);
       expect(find.textContaining('### Bản bàn giao'), findsNothing);
       expect(
         find.textContaining('Đã tóm tắt và chuyển sang lane mới.'),
         findsOneWidget,
       );
-      await tester.tap(find.text('← Tiếp nối từ ${chatLane.title}'));
-      await tester.pumpAndSettle();
-      expect(
-        router.routeInformationProvider.value.uri.path,
-        endsWith('/${chatLane.id}'),
-      );
-      expect(
-        find.text('Lane này đã chuyển sang › ${next.title}'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('Lane này đã chuyển sang'), findsNothing);
     },
   );
 }

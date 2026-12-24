@@ -65,6 +65,11 @@ Future<List<Map<String, dynamic>>> claudeBridgeFixture() async {
 }
 
 class FakeBridge {
+  FakeBridge({this.permissionAutomation = false});
+  final bool permissionAutomation;
+  bool autoAccess = false, autoMerge = false;
+  final automationWrites = <Map<String, dynamic>>[];
+  final automated = <String>{};
   static const directory = '/home/user/project';
   static const sessionId = '7df7203c-3928-4c5d-a4e4-b9dbdee5899b';
   final password = 'test-bridge-private';
@@ -85,6 +90,9 @@ class FakeBridge {
   int infoFailures = 0;
   bool authRequired = false;
   bool needsRecovery = false;
+  bool autoRecover = false;
+  bool reportsRecovery = true;
+  String? sessionModel = 'haiku';
   int permissionStatus = 200;
   int replyStatus = 200;
   Completer<void>? eventsGate;
@@ -98,8 +106,8 @@ class FakeBridge {
     'createdAt': '2026-12-05T10:00:00Z',
     'updatedAt': '2026-12-05T10:01:50Z',
     'status': status,
-    'model': 'haiku',
-    'needsRecovery': needsRecovery,
+    if (sessionModel != null) 'model': sessionModel,
+    if (reportsRecovery) 'needsRecovery': needsRecovery,
   };
   Map<String, dynamic> get info => {
     'version': '1.0.0',
@@ -110,6 +118,16 @@ class FakeBridge {
         'installed': true,
         'loggedIn': true,
         'version': '2.1.337',
+        if (permissionAutomation)
+          'capabilities': {
+            'sessions': true,
+            'history': true,
+            'prompt': true,
+            'interrupt': true,
+            'permissions': true,
+            'models': true,
+            'permissionAutomation': true,
+          },
       },
     ],
   };
@@ -162,6 +180,21 @@ class FakeBridge {
       } else {
         result = info;
       }
+    } else if (permissionAutomation && path.endsWith('/automation')) {
+      if (request.method == 'POST') {
+        automationWrites.add(Map.of(body));
+        autoAccess = body['autoAccess'] as bool? ?? autoAccess;
+        autoMerge = body['autoMerge'] as bool? ?? autoMerge;
+        await sweepAutomation();
+      }
+      result = {
+        'autoAccess': autoAccess,
+        'autoMerge': autoMerge,
+        'autoAccessSource': 'session',
+        'autoMergeSource': 'session',
+      };
+    } else if (permissionAutomation && path == '/automation/evaluate') {
+      result = {'decision': 'ask', 'reason': 'Yêu cầu cần duyệt tay'};
     } else if (path == '/sessions') {
       result = request.method == 'POST' ? session : [session];
       if (request.method == 'POST') {
@@ -181,6 +214,7 @@ class FakeBridge {
       result = end < 0 ? [] : history.sublist((end - limit).clamp(0, end), end);
     } else if (path.endsWith('/prompt')) {
       prompts.add(body);
+      var recovered = false;
       if (authRequired) {
         request.response.statusCode = 401;
         request.response.headers.contentType = ContentType.json;
@@ -195,6 +229,29 @@ class FakeBridge {
         await request.response.close();
         return;
       }
+      if (needsRecovery) {
+        if (!autoRecover) {
+          request.response.statusCode = 409;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'error': {
+                'code': 'claude_resume_incomplete',
+                'message': 'Lượt chờ quyền bị gián đoạn.',
+              },
+            }),
+          );
+          await request.response.close();
+          return;
+        }
+        needsRecovery = false;
+        recovered = true;
+        await emit('session.updated', session);
+        await emit('session.recovered', {
+          'promptId': body['id'],
+          'message': 'Đã bỏ lượt công cụ dở dang và gửi tin của bạn',
+        });
+      }
       final duplicate = !accepted.add(body['id'] as String);
       if (!duplicate) executions++;
       if (dropNextPrompt) {
@@ -202,7 +259,12 @@ class FakeBridge {
         (await request.response.detachSocket(writeHeaders: false)).destroy();
         return;
       }
-      result = {'id': body['id'], 'accepted': true, 'duplicate': duplicate};
+      result = {
+        'id': body['id'],
+        'accepted': true,
+        'duplicate': duplicate,
+        if (recovered) 'recovered': true,
+      };
       request.response.statusCode = 202;
       if (publishPrompts) {
         final message = <String, dynamic>{
@@ -277,6 +339,7 @@ class FakeBridge {
   }
 
   Future<void> ask({String id = 'permission-1'}) async {
+    if (automated.contains(id)) return;
     final permission = <String, dynamic>{
       'id': id,
       'backend': 'claude',
@@ -286,7 +349,28 @@ class FakeBridge {
       'createdAt': DateTime.now().toUtc().toIso8601String(),
     };
     pending.add(permission);
+    if (permissionAutomation && autoAccess) {
+      await sweepAutomation();
+      return;
+    }
     await emit('permission.requested', permission);
+  }
+
+  // Model bridge ownership at the HTTP/SSE boundary, never via an app reply.
+  // Policy classification itself is covered by the real Python bridge tests.
+  Future<void> sweepAutomation() async {
+    if (!autoAccess) return;
+    for (final row in pending.toList()) {
+      if (row['tool'] != 'Read') continue;
+      final id = row['id'] as String;
+      pending.remove(row);
+      if (!automated.add(id)) continue;
+      decisions.add('once');
+      await emit(
+        replyStatus == 404 ? 'permission.resolved' : 'permission.automated',
+        {'id': id, 'decision': 'once', 'label': 'Read'},
+      );
+    }
   }
 
   Future<void> close() async {

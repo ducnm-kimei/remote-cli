@@ -1,14 +1,20 @@
+import 'package:flutter/foundation.dart';
+
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/multi_agent_client.dart';
+import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
 import 'package:remote_cli/core/background/background_keeper.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/notify/local_notifier.dart';
 import 'package:remote_cli/core/notify/notification_banner.dart';
 import 'package:remote_cli/core/notify/notification_coordinator.dart';
 import 'package:remote_cli/core/notify/notification_intent.dart';
+import 'package:remote_cli/core/notify/notification_permission.dart';
 import 'package:remote_cli/core/notify/pending_action_queue.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/opencode/onboarding_models.dart';
@@ -25,18 +31,17 @@ import 'package:remote_cli/router.dart';
 
 import '../../support/fake_connection_manager.dart';
 import '../../support/fake_lanes.dart';
+import '../../support/fake_notification_gateway.dart';
 import '../../support/fake_secure_store.dart';
 
-class TestGateway implements NotificationGateway, ProgressNotificationGateway {
-  @override
-  bool get supported => true;
+class TestGateway extends FakeNotificationGateway
+    implements ProgressNotificationGateway {
   NotificationPayload? launch;
   final shown = <NotificationIntent>[];
   final active = <int, NotificationIntent>{};
   final removedProgress = <int>[];
   final cancelled = <PendingNotificationAction>[];
   final failed = <PendingNotificationAction>[];
-  int permissionRequests = 0;
   late void Function(NotificationPayload) open;
   late void Function(PendingNotificationAction) action;
 
@@ -48,12 +53,6 @@ class TestGateway implements NotificationGateway, ProgressNotificationGateway {
     open = onOpen;
     action = onAction;
     return launch;
-  }
-
-  @override
-  Future<bool> requestPermission() async {
-    permissionRequests++;
-    return true;
   }
 
   @override
@@ -79,16 +78,21 @@ class TestGateway implements NotificationGateway, ProgressNotificationGateway {
 
 class TestKeeper extends BackgroundKeeper {
   final updates = <({bool enabled, int servers, bool request})>[];
+  Completer<void>? pendingPermission;
   @override
   Future<void> update({
     required bool enabled,
     required int readyServers,
     bool requestPermission = false,
-  }) async => updates.add((
-    enabled: enabled,
-    servers: readyServers,
-    request: requestPermission,
-  ));
+  }) async {
+    updates.add((
+      enabled: enabled,
+      servers: readyServers,
+      request: requestPermission,
+    ));
+    if (requestPermission) await pendingPermission?.future;
+  }
+
   @override
   Future<void> dispose() async {}
 }
@@ -145,6 +149,38 @@ class TestNotifyClient extends FakeLaneClient {
   }) async {
     replies.add('$requestId:${reply.name}:$directory');
     if (failReply) throw StateError('Reply failed');
+  }
+}
+
+class _PermissionAutomationWire extends RcBridgeClient {
+  _PermissionAutomationWire()
+    : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: '');
+  final verdict = Completer<Map<String, dynamic>>();
+  int evaluations = 0;
+  @override
+  Stream<BridgeEvent> get events => const Stream.empty();
+  @override
+  Future<Object?> request(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+    Map<String, dynamic>? body,
+    Duration? requestTimeout,
+    Future<void>? cancelWhen,
+    void Function(HttpHeaders)? onResponse,
+  }) async {
+    if (path == '/info?auth=false') {
+      return {'opencodePermissionAutomation': true};
+    }
+    if (path == '/automation/evaluate') {
+      evaluations++;
+      return verdict.future;
+    }
+    return {
+      'autoAccess': true,
+      'autoMerge': false,
+      'autoAccessSource': 'session',
+    };
   }
 }
 
@@ -305,7 +341,10 @@ void main() {
   late Map<int, FakeSseClient> streams;
   late NotificationCoordinator coordinator;
 
+  var settleDelay = Duration.zero;
+
   setUp(() {
+    settleDelay = Duration.zero;
     manager = FakeConnectionManager()
       ..clients.addAll({
         'a': TestNotifyClient(11001),
@@ -320,6 +359,7 @@ void main() {
         connectionManagerProvider.overrideWith(() => manager),
         secureStoreProvider.overrideWithValue(store),
         notificationGatewayProvider.overrideWithValue(gateway),
+        notificationSettleDelayProvider.overrideWith((ref) => settleDelay),
         backgroundKeeperProvider.overrideWithValue(keeper),
         sseClientFactoryProvider.overrideWithValue(
           (uri) => streams[uri.port] = FakeSseClient(uri),
@@ -333,62 +373,327 @@ void main() {
   void ready(String id) =>
       manager.emit(id, const ServerConnection(status: ConnectionStatus.ready));
 
-  test('successful automatic permission reply suppresses waiting notification and clears badge', () async {
+  test(
+    'legacy permission flag cannot suppress an OS permission request',
+    () async {
+      await container.read(settingsControllerProvider.future);
+      await container
+          .read(settingsControllerProvider.notifier)
+          .markNotificationPermissionRequested();
+      await coordinator.start();
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  for (final status in [
+    NotificationPermissionState.granted,
+    NotificationPermissionState.denied,
+  ]) {
+    test('OS permission $status never triggers an automatic prompt', () async {
+      gateway.permissionState = status;
+      await coordinator.start();
+      ready('a');
+      ready('b');
+      await flush();
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionChecks, greaterThan(0));
+      expect(gateway.permissionRequests, 0);
+      expect(gateway.settingsOpened, 0);
+    });
+  }
+
+  test('a real denial is not requested again on resume or reconnect', () async {
+    gateway.onRequest = () async {
+      gateway.permissionState = NotificationPermissionState.denied;
+      return false;
+    };
     await coordinator.start();
     ready('a');
     await flush();
-    const key = (serverId: 'a', sessionId: 'lane');
-    await container
-        .read(sessionAutomationProvider(key).notifier)
-        .setAutoAccess(true);
-    streams[11001]!.emit(
-      const OpencodeEvent(
-        type: 'permission.asked',
-        directory: '/project',
-        properties: {
-          'id': 'automatic',
-          'sessionID': 'lane',
-          'permission': 'read',
-        },
-      ),
-    );
+    coordinator.setForeground(false);
+    coordinator.setForeground(true);
+    await manager.disconnect('a');
+    ready('a');
+    ready('b');
     await flush();
-    expect((manager.clients['a'] as TestNotifyClient).replies, [
-      'automatic:once:/project',
-    ]);
-    expect(container.read(notificationBannerProvider), isNull);
-    expect(gateway.shown, isEmpty);
+    expect(gateway.permissionRequests, 1);
     expect(
-      container
-          .read(lanesControllerProvider('a'))
-          .lanes['lane']!
-          .pendingPermission,
-      0,
-    );
-    streams[11001]!.emit(
-      const OpencodeEvent(
-        type: 'permission.asked',
-        directory: '/project',
-        properties: {
-          'id': 'automatic',
-          'sessionID': 'lane',
-          'permission': 'read',
-        },
-      ),
-    );
-    await flush();
-    expect((manager.clients['a'] as TestNotifyClient).replies, hasLength(1));
-    expect(
-      container
-          .read(lanesControllerProvider('a'))
-          .lanes['lane']!
-          .pendingPermission,
-      0,
+      container.read(notificationPermissionProvider).requireValue,
+      NotificationPermissionState.denied,
     );
   });
 
   test(
-    'failed automatic reply still delivers a waiting notification',
+    'request errors retry on the next foreground without using the legacy flag',
+    () async {
+      gateway.onRequest = () async => throw StateError('OS request failed');
+      await coordinator.start();
+      ready('a');
+      ready('b');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+      gateway.onRequest = null;
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 2);
+      expect(
+        container.read(notificationPermissionProvider).requireValue,
+        NotificationPermissionState.granted,
+      );
+    },
+  );
+
+  test(
+    'OS status read errors remain retryable on the next foreground',
+    () async {
+      gateway.onCheck = () async => throw StateError('OS status unavailable');
+      await coordinator.start();
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      gateway.onCheck = null;
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'an unchanged OS permission after a cancelled request retries on resume',
+    () async {
+      gateway.onRequest = () async => false;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+      gateway.onRequest = null;
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 2);
+    },
+  );
+
+  test('ready servers in the background wait until foreground and prompt only once', () async {
+    coordinator.setForeground(false);
+    await coordinator.start();
+    ready('a');
+    ready('b');
+    await flush();
+    expect(gateway.permissionRequests, 0);
+    coordinator.setForeground(true);
+    await flush();
+    expect(gateway.permissionRequests, 1);
+    coordinator.setForeground(false);
+    coordinator.setForeground(true);
+    await flush();
+    expect(gateway.permissionRequests, 1);
+  });
+
+  test(
+    'backgrounding during the OS status read defers the request until resume',
+    () async {
+      final checked = Completer<NotificationPermissionState>();
+      gateway.onCheck = () => checked.future;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      coordinator.setForeground(false);
+      checked.complete(NotificationPermissionState.unknown);
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      gateway.onCheck = null;
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'reconnecting servers cannot prompt until one is actually ready',
+    () async {
+      await coordinator.start();
+      manager.emit(
+        'a',
+        const ServerConnection(status: ConnectionStatus.reconnecting),
+      );
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'a disconnect during the OS status read cancels the pending prompt',
+    () async {
+      final checked = Completer<NotificationPermissionState>();
+      gateway.onCheck = () => checked.future;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      await manager.disconnect('a');
+      checked.complete(NotificationPermissionState.unknown);
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      gateway.onCheck = null;
+      ready('a');
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'simultaneous servers and resume coalesce while the OS request is pending',
+    () async {
+      final answer = Completer<bool>();
+      gateway.onRequest = () => answer.future;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      ready('b');
+      coordinator.setForeground(false);
+      coordinator.setForeground(true);
+      await flush();
+      expect(gateway.permissionRequests, 1);
+      gateway.permissionState = NotificationPermissionState.granted;
+      answer.complete(true);
+      await flush();
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test('enabling location during a notification prompt waits and retries after background', () async {
+    final answer = Completer<bool>();
+    gateway.onRequest = () => answer.future;
+    await coordinator.start();
+    ready('a');
+    await flush();
+    await container
+        .read(settingsControllerProvider.notifier)
+        .setKeepBackground(true);
+    await flush();
+    expect(keeper.updates.where((update) => update.request), isEmpty);
+    coordinator.setForeground(false);
+    gateway.permissionState = NotificationPermissionState.granted;
+    answer.complete(true);
+    await flush();
+    expect(keeper.updates.where((update) => update.request), isEmpty);
+    coordinator.setForeground(true);
+    await flush();
+    expect(keeper.updates.where((update) => update.request), hasLength(1));
+    expect(gateway.permissionRequests, 1);
+  });
+
+  test('a notification request error defers location authorization until retry succeeds', () async {
+    await container.read(settingsControllerProvider.future);
+    await container
+        .read(settingsControllerProvider.notifier)
+        .setKeepBackground(true);
+    gateway.onRequest = () async => throw StateError('OS request failed');
+    await coordinator.start();
+    ready('a');
+    await flush();
+    expect(gateway.permissionRequests, 1);
+    expect(keeper.updates.where((update) => update.request), isEmpty);
+    gateway.onRequest = null;
+    coordinator.setForeground(false);
+    coordinator.setForeground(true);
+    await flush();
+    expect(gateway.permissionRequests, 2);
+    expect(keeper.updates.where((update) => update.request), hasLength(1));
+  });
+
+  test(
+    'a settings permission request waits for an outstanding location request',
+    () async {
+      gateway.permissionState = NotificationPermissionState.granted;
+      await coordinator.start();
+      ready('a');
+      await flush();
+      final location = Completer<void>();
+      keeper.pendingPermission = location;
+      await container
+          .read(settingsControllerProvider.notifier)
+          .setKeepBackground(true);
+      await flush();
+      expect(keeper.updates.last.request, isTrue);
+      gateway.permissionState = NotificationPermissionState.unknown;
+      final enabling = container
+          .read(notificationPermissionProvider.notifier)
+          .enable();
+      await flush();
+      expect(gateway.permissionRequests, 0);
+      location.complete();
+      await enabling;
+      expect(gateway.permissionRequests, 1);
+    },
+  );
+
+  test(
+    'legacy bridge keeps native permission manual without device auto approval',
+    () async {
+      await coordinator.start();
+      ready('a');
+      await flush();
+      const key = (serverId: 'a', sessionId: 'lane');
+      await container
+          .read(sessionAutomationProvider(key).notifier)
+          .setAutoAccess(true);
+      streams[11001]!.emit(
+        const OpencodeEvent(
+          type: 'permission.asked',
+          directory: '/project',
+          properties: {
+            'id': 'automatic',
+            'sessionID': 'lane',
+            'permission': 'read',
+          },
+        ),
+      );
+      await flush();
+      expect((manager.clients['a'] as TestNotifyClient).replies, isEmpty);
+      expect(container.read(notificationBannerProvider), isNotNull);
+      expect(gateway.shown, isEmpty);
+      expect(
+        container
+            .read(lanesControllerProvider('a'))
+            .lanes['lane']!
+            .pendingPermission,
+        1,
+      );
+      streams[11001]!.emit(
+        const OpencodeEvent(
+          type: 'permission.asked',
+          directory: '/project',
+          properties: {
+            'id': 'automatic',
+            'sessionID': 'lane',
+            'permission': 'read',
+          },
+        ),
+      );
+      await flush();
+      expect((manager.clients['a'] as TestNotifyClient).replies, isEmpty);
+      expect(
+        container
+            .read(lanesControllerProvider('a'))
+            .lanes['lane']!
+            .pendingPermission,
+        1,
+      );
+    },
+  );
+
+  test(
+    'legacy permissions keep a waiting notification with Auto access enabled',
     () async {
       await coordinator.start();
       ready('a');
@@ -421,7 +726,7 @@ void main() {
     },
   );
 
-  test('enabling Auto access dismisses the waiting banner and cancels its system notification', () async {
+  test('legacy bridge cannot dismiss a pending permission by toggling a device flag', () async {
     await coordinator.start();
     ready('a');
     await flush();
@@ -448,9 +753,62 @@ void main() {
         )
         .setAutoAccess(true);
     await flush();
-    expect(container.read(notificationBannerProvider), isNull);
-    expect(gateway.cancelled.single.requestId, 'already-waiting');
+    expect(
+      container.read(notificationBannerProvider)?.requestId,
+      'already-waiting',
+    );
+    expect(gateway.cancelled, isEmpty);
   });
+  for (final handled in [true, false]) {
+    test(
+      'native permission arriving before bridge verdict handled=$handled waits before notifying',
+      () async {
+        final native = manager.clients['a'] as TestNotifyClient;
+        final bridge = _PermissionAutomationWire();
+        addTearDown(bridge.close);
+        manager.clients['a'] = MultiAgentClient(
+          opencode: native,
+          backends: {},
+          bridge: bridge,
+        );
+        await coordinator.start();
+        ready('a');
+        await flush();
+        const key = (serverId: 'a', sessionId: 'lane');
+        await container
+            .read(sessionAutomationProvider(key).notifier)
+            .refreshFromBridge();
+        streams[11001]!.emit(
+          const OpencodeEvent(
+            type: 'permission.asked',
+            directory: '/project',
+            properties: {
+              'id': 'native-race',
+              'sessionID': 'lane',
+              'permission': 'read',
+            },
+          ),
+        );
+        await flush();
+        expect(gateway.shown, isEmpty);
+        expect(container.read(notificationBannerProvider), isNull);
+        expect(bridge.evaluations, 1);
+        bridge.verdict.complete({
+          'handled': handled,
+          'decision': handled ? 'once' : 'ask',
+          'reason': handled ? null : 'lệnh merge — Auto merge đang tắt',
+        });
+        await flush();
+        expect(native.replies, isEmpty);
+        expect(
+          container.read(notificationBannerProvider),
+          handled ? isNull : isNotNull,
+        );
+        if (handled) expect(gateway.shown, isEmpty);
+      },
+    );
+  }
+
   OpencodeEvent permission() => const OpencodeEvent(
     type: 'permission.asked',
     directory: '/project',
@@ -461,6 +819,107 @@ void main() {
       'patterns': ['pwd'],
     },
   );
+
+  group('reopening the app', () {
+    setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.iOS);
+    tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    Future<FakeSseClient> background() async {
+      settleDelay = const Duration(milliseconds: 20);
+      await coordinator.start();
+      ready('a');
+      await flush();
+      coordinator.setLifecycle(AppLifecycleState.inactive);
+      coordinator.setLifecycle(AppLifecycleState.hidden);
+      coordinator.setLifecycle(AppLifecycleState.paused);
+      return streams[11001]!;
+    }
+
+    Future<void> settle() async {
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await flush();
+    }
+
+    void finishRun(FakeSseClient stream) {
+      for (final status in ['busy', 'idle']) {
+        stream.emit(
+          OpencodeEvent(
+            type: 'session.status',
+            properties: {
+              'sessionID': 'lane',
+              'status': {'type': status},
+            },
+          ),
+        );
+      }
+    }
+
+    test('still notifies while it stays in the background', () async {
+      finishRun(await background());
+      await flush();
+      expect(gateway.shown, isEmpty);
+      await settle();
+      expect(gateway.shown.single.kind, NotificationKind.idle);
+    });
+
+    for (final beforeLifecycle in [true, false]) {
+      test(
+        'drops completions and keeps pending requests as a banner '
+        '(events ${beforeLifecycle ? 'before' : 'after'} lifecycle)',
+        () async {
+          final stream = await background();
+          void emit() {
+            finishRun(stream);
+            stream.emit(permission());
+          }
+
+          if (beforeLifecycle) emit();
+          await flush();
+          coordinator.setLifecycle(AppLifecycleState.hidden);
+          coordinator.setLifecycle(AppLifecycleState.inactive);
+          if (!beforeLifecycle) emit();
+          await settle();
+          coordinator.setLifecycle(AppLifecycleState.resumed);
+          await settle();
+          expect(gateway.shown, isEmpty);
+          expect(
+            container.read(notificationBannerProvider)?.kind,
+            NotificationKind.permission,
+          );
+        },
+      );
+    }
+
+    test('drops an old error when resume completes during the hold', () async {
+      final stream = await background();
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.error',
+          properties: {'sessionID': 'lane'},
+        ),
+      );
+      await flush();
+      coordinator.setLifecycle(AppLifecycleState.hidden);
+      coordinator.setLifecycle(AppLifecycleState.inactive);
+      coordinator.setLifecycle(AppLifecycleState.resumed);
+      await settle();
+      expect(gateway.shown, isEmpty);
+      expect(container.read(notificationBannerProvider), isNull);
+    });
+
+    test('skips a permission answered while it was held', () async {
+      final stream = await background();
+      stream.emit(permission());
+      stream.emit(
+        const OpencodeEvent(
+          type: 'permission.replied',
+          properties: {'sessionID': 'lane', 'requestID': 'per_1'},
+        ),
+      );
+      await settle();
+      expect(gateway.shown, isEmpty);
+    });
+  });
 
   test('all ready servers start SSE without visiting lanes and notification permission waits for first connection', () async {
     await coordinator.start();

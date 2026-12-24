@@ -121,6 +121,50 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('archived list keeps older archives and reveals search matches', (
+    tester,
+  ) async {
+    await setup(tester);
+    Lane archived(String id, Duration ago) => Lane(
+      id: id,
+      title: id,
+      directory: '/fixture',
+      projectId: 'p',
+      updatedAt: now.subtract(const Duration(days: 2)),
+      archivedAt: now.subtract(ago),
+    );
+    final controller = container.read(
+      lanesControllerProvider('server').notifier,
+    ) as FakeLanesController;
+    controller.state = controller.state.copyWith(
+      lanes: {
+        for (final lane in [
+          archived('ses_recent', const Duration(minutes: 59)),
+          archived('ses_edge', const Duration(hours: 1)),
+          archived('ses_old', const Duration(minutes: 61)),
+        ])
+          lane.key: lane,
+      },
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Đã lưu trữ (3)'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('archived-sessions')));
+    await tester.pumpAndSettle();
+    expect(find.text('ses_recent'), findsOneWidget);
+    expect(find.text('ses_edge'), findsOneWidget);
+    expect(find.text('ses_old'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('archived-sessions')));
+    await tester.enterText(
+      find.byKey(const ValueKey('session-search')),
+      'ses_old',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('session-row-server/ses_old')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets(
     'default folds completed and old sessions, keeps live and old-daemon/opencode rows, counts correctly',
     (tester) async {
@@ -186,7 +230,7 @@ void main() {
       await tester.longPress(row('background-done'));
       await tester.pumpAndSettle();
       await tap(tester, find.text('Lưu trữ'));
-      expect(row('background-done'), findsNothing);
+      expect(row('background-done'), findsOneWidget);
       await tap(tester, find.byKey(const ValueKey('archived-sessions')));
       expect(row('background-done'), findsOneWidget);
       expect(client.updates, isEmpty);
@@ -242,7 +286,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Đang chạy ở terminal'), findsOneWidget);
-      expect(find.text('Đang chạy ở terminal · Đang nghỉ'), findsOneWidget);
+      expect(find.text('Terminal · Đang nghỉ'), findsOneWidget);
       expect(find.text('Chờ bạn: Duyệt tác vụ'), findsOneWidget);
       expect(find.text('Đã hoàn tất'), findsOneWidget);
       expect(find.text('Đang nghỉ'), findsOneWidget);

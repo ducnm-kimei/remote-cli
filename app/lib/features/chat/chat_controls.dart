@@ -69,18 +69,29 @@ class ChatContextControl extends StatelessWidget {
     required this.decision,
     required this.budget,
     required this.onTap,
+    this.usageKnown = true,
+    this.compacting = false,
+    this.useFixedBudget = false,
   });
 
   final HandoffDecision decision;
   final int budget;
   final VoidCallback onTap;
+  final bool usageKnown;
+  final bool compacting;
+  final bool useFixedBudget;
 
   @override
   Widget build(BuildContext context) {
-    final limit = decision.contextLimit > 0 ? decision.contextLimit : budget;
+    final showWarning = decision.needed || decision.warning;
+    final knownWindow = useFixedBudget ? budget > 0 : decision.contextLimit > 0;
+    final limit = useFixedBudget
+        ? (budget > 0 ? budget : decision.contextLimit)
+        : (decision.contextLimit > 0 ? decision.contextLimit : budget);
     final fraction = limit > 0
         ? (decision.contextTokens / limit).clamp(0.0, 1.0)
         : 0.0;
+    final percent = (fraction * 100).round();
     final color = IosColors.resolve(
       decision.needed
           ? IosColors.destructive
@@ -90,25 +101,70 @@ class ChatContextControl extends StatelessWidget {
       context,
     );
     return Semantics(
-      label:
-          'Context ${tokenLabel(decision.contextTokens)}${limit > 0 ? ' trên ${tokenLabel(limit)}, ${(fraction * 100).round()} phần trăm' : ''}',
+      label: !usageKnown
+          ? 'Chưa có số liệu context từ CLI'
+          : 'Context ${tokenLabel(decision.contextTokens)}${knownWindow
+                ? ' trên ${tokenLabel(limit)}, $percent phần trăm'
+                : budget > 0
+                ? ', ngân sách ${tokenLabel(budget)}'
+                : ', chưa rõ cửa sổ model'}',
       child: ChatControl(
         key: const ValueKey('context-meter'),
-        label: tokenLabel(decision.contextTokens),
-        tooltip: 'Context của lane',
+        label: compacting
+            ? 'Đang nén…'
+            : !usageKnown
+            ? 'Context'
+            : knownWindow
+            ? '$percent%'
+            : tokenLabel(decision.contextTokens),
+        tooltip: compacting
+            ? 'Đang nén…'
+            : !usageKnown
+            ? 'Chưa có số liệu context từ CLI'
+            : knownWindow
+            ? 'Context ${tokenLabel(decision.contextTokens)} / ${tokenLabel(limit)} ($percent%)'
+            : 'Context ${tokenLabel(decision.contextTokens)}${budget > 0 ? ' / ngân sách ${tokenLabel(budget)}' : ' · chưa rõ cửa sổ model'}',
         onPressed: onTap,
-        child: SizedBox(
-          width: 22,
-          height: 4,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(2),
-            child: LinearProgressIndicator(
-              value: fraction,
-              color: color,
-              backgroundColor: IosColors.resolve(IosColors.separator, context),
-            ),
-          ),
-        ),
+        child: showWarning
+            ? SizedBox(
+                width: 22,
+                height: 14,
+                child: Center(
+                  child: Semantics(
+                    container: true,
+                    label: 'Context sắp vượt ngân sách',
+                    child: Text(
+                      '!',
+                      key: const ValueKey('context-warning-badge'),
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w900,
+                        height: 1,
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : !usageKnown
+            ? null
+            : SizedBox(
+                width: 22,
+                height: 4,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: ExcludeSemantics(
+                    child: LinearProgressIndicator(
+                      value: fraction,
+                      color: color,
+                      backgroundColor: IosColors.resolve(
+                        IosColors.separator,
+                        context,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
       ),
     );
   }

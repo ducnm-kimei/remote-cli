@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -9,8 +10,8 @@ import '../../features/servers/server_profile.dart';
 import '../../features/servers/server_secret.dart';
 import '../connection/connection_failure.dart';
 import 'host_key_policy.dart';
+import 'ssh_algorithms.dart';
 import 'ssh_connector.dart';
-import 'ssh_keepalive.dart';
 
 class DartSshConnector implements SshConnector {
   const DartSshConnector();
@@ -49,6 +50,7 @@ class DartSshConnector implements SshConnector {
     Object? verificationError;
     var hostKeyVerified = false;
     Timer? handshakeTimer;
+    final activity = StreamController<void>.broadcast(sync: true);
     try {
       cancellation.check();
       socket = await SSHSocket.connect(
@@ -58,8 +60,15 @@ class DartSshConnector implements SshConnector {
       );
       cancellation.check();
       client = SSHClient(
-        socket,
+        _ObservedSocket(socket, activity),
         username: profile.username,
+        algorithms: preferredSshAlgorithms,
+        printDebug: (message) {
+          final diagnostic = negotiatedCipherDiagnostic(message);
+          if (diagnostic != null) {
+            developer.log(diagnostic, name: 'rc.ssh');
+          }
+        },
         identities: identities,
         onPasswordRequest: profile.authType == ServerAuthType.password
             ? () => secret.password
@@ -112,10 +121,11 @@ class DartSshConnector implements SshConnector {
       await cancellation.bind(client.authenticated);
       handshakeTimer?.cancel();
       cancellation.check();
-      return _DartSshConnection(client);
+      return _DartSshConnection(client, activity, socket);
     } catch (error) {
       handshakeTimer?.cancel();
       socket?.destroy();
+      unawaited(activity.close());
       if (client != null) {
         try {
           await client.close();
@@ -180,28 +190,32 @@ List<String>? passwordResponsesForUserInfo(
 class _DartSshConnection
     implements
         SshConnection,
+        SshHealthProbe,
+        SshReceiveActivity,
         RemoteStreamExecutor,
         RemoteSftpConnection,
         SshPtyConnection {
-  _DartSshConnection(this._client) {
-    _keepalive = SshKeepalive(
-      ping: _client.ping,
-      interval: DartSshConnector.keepAliveInterval,
-      onLost: () => unawaited(close()),
-    )..start();
+  _DartSshConnection(this._client, this._activity, this._socket) {
     unawaited(
       _client.done.then<void>(
-        (_) => _keepalive.stop(),
-        onError: (Object _) => _keepalive.stop(),
+        (_) => unawaited(_activity.close()),
+        onError: (Object _) => unawaited(_activity.close()),
       ),
     );
   }
 
   final SSHClient _client;
-  late final SshKeepalive _keepalive;
+  final StreamController<void> _activity;
+  final SSHSocket _socket;
+
+  @override
+  Stream<void> get received => _activity.stream;
 
   @override
   Future<void> get done => _client.done;
+
+  @override
+  Future<void> ping() => _client.ping();
 
   @override
   Future<ExecResult> exec(
@@ -307,9 +321,31 @@ class _DartSshConnection
 
   @override
   Future<void> close() {
-    _keepalive.stop();
+    _socket.destroy();
     return _client.close();
   }
+}
+
+class _ObservedSocket implements SSHSocket {
+  _ObservedSocket(this.socket, this.activity);
+  final SSHSocket socket;
+  final StreamController<void> activity;
+
+  @override
+  Stream<Uint8List> get stream => socket.stream.map((bytes) {
+    if (bytes.isNotEmpty && !activity.isClosed) activity.add(null);
+    return bytes;
+  });
+  @override
+  StreamSink<List<int>> get sink => socket.sink;
+  @override
+  Future<void> get done => socket.done;
+  @override
+  Future<void> close() => socket.close();
+  @override
+  Future<void> flush() => socket.flush();
+  @override
+  void destroy() => socket.destroy();
 }
 
 class _DartSshPtySession implements SshPtySession {

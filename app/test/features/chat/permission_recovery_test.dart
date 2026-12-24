@@ -85,7 +85,7 @@ void main() {
   }
 
   testWidgets(
-    'SSE drops while busy: retain card, disable approval, stop thinking, reconcile idle',
+    'SSE drops while busy: retain card, keep approval enabled, stop thinking, reconcile idle',
     (tester) async {
       client.permissionList = [chatPermission()];
       client.statuses = {
@@ -101,10 +101,7 @@ void main() {
       expect(offline.requests, hasLength(1));
       expect(find.byKey(const ValueKey('pending-activity')), findsNothing);
       expect(find.text('Kết nối lại'), findsOneWidget);
-      expect(
-        find.text('Mất kết nối — không thể duyệt. Đang kết nối lại…'),
-        findsOneWidget,
-      );
+      // Replies are never blocked: offline taps are stored and retried.
       for (final choice in PermissionReply.values) {
         expect(
           tester
@@ -115,7 +112,7 @@ void main() {
                 ),
               )
               .onPressed,
-          isNull,
+          isNotNull,
         );
       }
       client.permissionList = [];
@@ -239,23 +236,27 @@ void main() {
   );
 
   testWidgets(
-    'permission timeout explains connection loss and preserves the disabled card',
+    'permission timeout preserves the card and permits retry on the same tunnel',
     (tester) async {
       client.permissionList = [chatPermission()];
       await showChat(tester);
       client.replyError = TimeoutException('simulated transport timeout');
       await tester.tap(find.byKey(const ValueKey('per_1-once')));
-      await tester.pumpAndSettle();
-      expect(
-        container.read(chatControllerProvider(chatKey)).connected,
-        isFalse,
-      );
+      await tester.pump();
+      // Run the bounded automatic retries to exhaustion.
+      await tester.pump(const Duration(seconds: 90));
+      await tester.pump();
+      expect(container.read(chatControllerProvider(chatKey)).connected, isTrue);
       expect(container.read(chatControllerProvider(chatKey)).replying, isEmpty);
       expect(find.byType(PermissionCard), findsOneWidget);
       expect(
-        find.text('Mất kết nối — không thể duyệt. Đang kết nối lại…'),
-        findsNWidgets(2),
+        find.text('Chưa gửi được câu trả lời. Chạm Thử lại để gửi.'),
+        findsOneWidget,
       );
+      client.replyError = null;
+      await tester.tap(find.byKey(const ValueKey('pending-reply-retry')));
+      await tester.pumpAndSettle();
+      expect(client.replies.last['reply'], 'once');
     },
   );
 
@@ -290,7 +291,7 @@ void main() {
     expect(find.text('lib/example.dart'), findsOneWidget);
   });
 
-  testWidgets('repeated request timeouts while busy detect a dead connection', (
+  testWidgets('repeated backend request timeouts do not declare SSH lost', (
     tester,
   ) async {
     client.statuses = {
@@ -301,11 +302,12 @@ void main() {
     final refreshing = controller().refresh();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(milliseconds: 350));
     await refreshing;
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
     final state = container.read(chatControllerProvider(chatKey));
-    expect(state.connected, isFalse);
-    expect(state.thinking, isFalse);
-    expect(find.text('Kết nối lại'), findsOneWidget);
+    expect(state.connected, isTrue);
+    expect(state.error, contains('hết thời gian chờ'));
+    expect(find.text('Kết nối lại'), findsNothing);
   });
 }

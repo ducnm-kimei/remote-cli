@@ -6,6 +6,7 @@ import 'lane_state.dart';
 import 'lanes_controller.dart';
 import 'bridge_connection_provider.dart';
 import '../../core/bridge/models.dart';
+import 'project_directories.dart';
 
 // Bridge adapters supply one normalized snapshot per backend here. Keeping the
 // source separate preserves opencode's single SSE stream, reducer and outbox.
@@ -42,10 +43,9 @@ final allBackendLanesProvider = Provider.family<LaneState, String>((
         : bridgeError is RcBridgeException
         ? bridgeError.message
         : 'Không kết nối được rc-bridge. Hãy kết nối lại server.',
-    projects: {
-      for (final source in sources)
-        for (final project in source.projects) project.id: project,
-    }.values.toList(),
+    projects: mergeProjectDirectories([
+      for (final source in sources) ...source.projects,
+    ]),
     lanes: {
       for (final source in sources)
         for (final lane in source.lanes.values)

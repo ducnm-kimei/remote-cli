@@ -35,9 +35,9 @@ class _Tunnel implements PortForwarder {
   Future<void> close() async {}
 }
 
-Future<void> _until(bool Function() done) async {
+Future<void> _until(FutureOr<bool> Function() done) async {
   final deadline = DateTime.now().add(const Duration(seconds: 5));
-  while (!done()) {
+  while (!await done()) {
     if (DateTime.now().isAfter(deadline)) {
       fail('Timed out waiting for bridge notification.');
     }
@@ -80,6 +80,7 @@ void main() {
       overrides: [
         connectionManagerProvider.overrideWith(() => manager),
         secureStoreProvider.overrideWithValue(store),
+        notificationSettleDelayProvider.overrideWithValue(Duration.zero),
         notificationGatewayProvider.overrideWithValue(gateway),
         backgroundKeeperProvider.overrideWithValue(TestKeeper()),
         sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
@@ -111,7 +112,8 @@ void main() {
       directory: FakeBridge.directory,
       value: 'once',
     );
-    await PendingActionQueue(store).enqueue(pending);
+    final queue = PendingActionQueue(store);
+    await queue.enqueue(pending);
     await coordinator.start();
     expect(manager.connectCalls, contains('server'));
     expect(
@@ -129,13 +131,16 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(fake.decisions, isEmpty);
     expect(opencode.replies, isEmpty);
-    expect(await PendingActionQueue(store).read(), hasLength(1));
+    expect(await queue.read(), hasLength(1));
     finishBootstrap();
-    await _until(() => gateway.cancelled.isNotEmpty);
+    // The permission event may dismiss the alert before the reply returns.
+    await _until(
+      () async => gateway.cancelled.isNotEmpty && (await queue.read()).isEmpty,
+    );
     expect(fake.decisions, ['once']);
     expect(fake.requests, contains('POST /permissions/permission-1/reply'));
     expect(opencode.replies, isEmpty);
-    expect(await PendingActionQueue(store).read(), isEmpty);
+    expect(await queue.read(), isEmpty);
     gateway.action(pending);
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(fake.decisions, ['once']);
@@ -150,6 +155,16 @@ void main() {
     await _until(
       () => container.read(lanesControllerProvider('server')).hasSnapshot,
     );
+    // Native lanes have their own bounded response-history lookup at bootstrap.
+    final nativeHistoryReads = List.of(opencode.historyDirectories);
+    List<String> cancelledRequestIds() {
+      final ids = <String>[];
+      for (final cancelled in gateway.cancelled) {
+        if (!ids.contains(cancelled.requestId)) ids.add(cancelled.requestId);
+      }
+      return ids;
+    }
+
     for (final (index, reply) in ['once', 'always', 'reject'].indexed) {
       await fake.emit('permission.requested', {
         'id': 'permission-$index',
@@ -172,7 +187,14 @@ void main() {
           .singleWhere((action) => action.response.value == reply)
           .response;
       gateway.action(action);
-      await _until(() => gateway.cancelled.length == index + 1);
+      // The action dispatcher and the bridge's permission.resolved both clear
+      // the same request, so match removed request IDs in answer order instead
+      // of counting cancellation calls.
+      final answered = [
+        for (var i = 0; i <= index; i++) 'claude:permission-$i',
+      ];
+      await _until(() => cancelledRequestIds().length == answered.length);
+      expect(cancelledRequestIds(), answered);
       gateway.action(action);
     }
     expect(fake.decisions, ['once', 'always', 'reject']);
@@ -214,7 +236,7 @@ void main() {
       () => gateway.shown.any((intent) => intent.kind == NotificationKind.idle),
     );
     expect(gateway.shown.last.body, 'Kết quả từ Claude');
-    expect(opencode.historyDirectories, isEmpty);
+    expect(opencode.historyDirectories, nativeHistoryReads);
     await fake.emit('session.status', {'status': 'idle'});
     await fake.emit('session.error', {
       'code': 'runner_error',

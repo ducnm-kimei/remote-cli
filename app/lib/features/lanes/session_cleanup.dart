@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/bridge/bridge_session_client.dart';
+import '../../core/bridge/models.dart';
 import '../../core/opencode/opencode_client.dart';
 import '../../core/outbox/outbox_controller.dart';
 import '../../ui/shell/session_selection.dart';
@@ -10,6 +11,7 @@ import 'backend_lanes.dart';
 import 'lane_state.dart';
 import 'lanes_controller.dart';
 import 'session_preferences.dart';
+import 'session_tree_guard.dart';
 
 bool cleanupEligible(
   Lane lane,
@@ -71,7 +73,7 @@ class SessionCleanupService {
     return null;
   }
 
-  Future<void> setArchived(
+  Future<String?> setArchived(
     SessionKey key,
     Lane lane,
     bool archived, {
@@ -94,6 +96,42 @@ class SessionCleanupService {
       current,
     );
     if (client == null) throw StateError('Server chưa kết nối.');
+    if (bulk &&
+        archived &&
+        !await ref
+            .read(sessionTreeGuardProvider(key.serverId))
+            .allows(
+              ref.read(laneClientProvider(key.serverId))!,
+              current,
+              local: ref.read(lanesControllerProvider(key.serverId)),
+            )) {
+      throw StateError('Phiên còn phiên con hoặc chưa im đủ 5 phút.');
+    }
+    final shared = ref.read(laneClientProvider(key.serverId));
+    final treeBridge = shared is MultiAgentClient
+        ? shared.bridge
+        : client is BridgeSessionClient
+        ? client.bridge
+        : null;
+    if (archived && !bulk && treeBridge?.forceCloseTree == true) {
+      final closed = await treeBridge!.archiveSession(
+        client is BridgeSessionClient ? client.local(current.id) : current.id,
+        true,
+      );
+      if (client is BridgeSessionClient) {
+        ref
+            .read(lanesControllerProvider(key.serverId).notifier)
+            .updateBridgeSession(client.normalizeSession(closed));
+      } else {
+        // The bridge owns native OpenCode archive too; avoid a second PATCH.
+        _updateOpenCodeArchive(key, current, closed);
+      }
+      await ref
+          .read(sessionPreferencesProvider.notifier)
+          .setFlags(key, archived: false);
+      if (closed.hasErrors) throw StateError(closed.archiveFailureMessage);
+      return closed.archiveWarningMessage;
+    }
     final supported = current.backend == AgentBackendId.opencode
         ? await client.supportsSessionArchive()
         : client is BridgeSessionClient && client.serverArchive;
@@ -131,13 +169,54 @@ class SessionCleanupService {
               (bulk && protection(key, fresh) != null))) {
         throw StateError('Phiên vừa hoạt động; đã bỏ qua.');
       }
-      await ref
-          .read(lanesControllerProvider(key.serverId).notifier)
-          .archiveLane(fresh, restore: !archived);
+      if (bulk && archived) {
+        if (!await ref
+            .read(sessionTreeGuardProvider(key.serverId))
+            .allows(
+              ref.read(laneClientProvider(key.serverId))!,
+              fresh,
+              local: ref.read(lanesControllerProvider(key.serverId)),
+            )) {
+          throw StateError('Phiên con vừa hoạt động; đã bỏ qua.');
+        }
+        if (client is BridgeSessionClient) {
+          final response = await client.bridge.request(
+            'PATCH',
+            '/sessions/${Uri.encodeComponent(client.local(fresh.id))}',
+            body: {'archived': true, 'reason': 'bulk'},
+          );
+          final session = BridgeSession.fromJson(jsonObject(response));
+          ref
+              .read(lanesControllerProvider(key.serverId).notifier)
+              .updateBridgeSession(client.normalizeSession(session));
+          await ref
+              .read(sessionPreferencesProvider.notifier)
+              .setFlags(key, archived: false);
+          if (session.hasErrors) {
+            throw StateError(session.archiveFailureMessage);
+          }
+          return null;
+        }
+      }
+      try {
+        await ref
+            .read(lanesControllerProvider(key.serverId).notifier)
+            .archiveLane(fresh, restore: !archived);
+      } on BridgeArchiveException {
+        await ref
+            .read(sessionPreferencesProvider.notifier)
+            .setFlags(key, archived: false);
+        rethrow;
+      }
       await ref
           .read(sessionPreferencesProvider.notifier)
           .setFlags(key, archived: false);
     } else {
+      if (current.backend == AgentBackendId.codex) {
+        throw StateError(
+          'Codex chưa báo hỗ trợ lưu trữ phiên trên server. Hãy kết nối lại để cập nhật.',
+        );
+      }
       if (bulk && current.backend == AgentBackendId.opencode) {
         throw StateError(
           'opencode cũ chưa hỗ trợ lưu trữ phía server; đã bỏ qua.',
@@ -147,5 +226,76 @@ class SessionCleanupService {
           .read(sessionPreferencesProvider.notifier)
           .setFlags(key, archived: archived);
     }
+    return null;
+  }
+
+  Future<String?> forceArchive(SessionKey key, Lane lane) async {
+    final current =
+        ref.read(allBackendLanesProvider(key.serverId)).lanes[lane.key] ?? lane;
+    final shared = ref.read(laneClientProvider(key.serverId));
+    final client = sessionClientFor(shared, current);
+    if (client == null) throw StateError('Server chưa kết nối.');
+    if (!capabilitiesFor(client, current.id).forceArchive) {
+      throw StateError('Server cũ chưa hỗ trợ đóng phiên.');
+    }
+    if (current.backend == AgentBackendId.opencode) {
+      final bridge = shared is MultiAgentClient ? shared.bridge : null;
+      final closed = bridge?.forceCloseTree == true
+          ? await bridge!.archiveSession(current.id, true, force: true)
+          : null;
+      if (closed != null) {
+        _updateOpenCodeArchive(key, current, closed);
+      } else {
+        try {
+          await client.abort(current.id, directory: current.directory);
+        } catch (_) {
+          // The turn may already be gone; archive still has to proceed.
+        }
+        await ref
+            .read(lanesControllerProvider(key.serverId).notifier)
+            .archiveLane(current, restore: false);
+      }
+      await ref
+          .read(sessionPreferencesProvider.notifier)
+          .setFlags(key, archived: false);
+      if (closed != null && closed.hasErrors) {
+        throw StateError(closed.archiveFailureMessage);
+      }
+      return closed?.archiveWarningMessage;
+    }
+    if (client is! BridgeSessionClient) {
+      throw StateError('Server cũ chưa hỗ trợ đóng phiên.');
+    }
+    final closed = await client.bridge.archiveSession(
+      client.local(current.id),
+      true,
+      force: true,
+    );
+    ref
+        .read(lanesControllerProvider(key.serverId).notifier)
+        .updateBridgeSession(client.normalizeSession(closed));
+    await ref
+        .read(sessionPreferencesProvider.notifier)
+        .setFlags(key, archived: false);
+    if (closed.hasErrors) throw StateError(closed.archiveFailureMessage);
+    return closed.archiveWarningMessage;
+  }
+
+  void _updateOpenCodeArchive(SessionKey key, Lane lane, BridgeSession closed) {
+    ref
+        .read(lanesControllerProvider(key.serverId).notifier)
+        .updateBridgeSession(
+          OpencodeSession(
+            id: lane.id,
+            directory: lane.directory,
+            projectId: lane.projectId,
+            title: lane.title,
+            updatedAt: closed.updatedAt,
+            archivedAt: closed.archived == true
+                ? closed.archivedAt ?? DateTime.now().toUtc()
+                : null,
+          ),
+          archived: closed.archived,
+        );
   }
 }

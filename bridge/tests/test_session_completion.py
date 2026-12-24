@@ -1,4 +1,6 @@
-"""Successful completion is independent of workflows, wall-clock quiet and OS."""
+"""Only verified generated sessions may archive after successful completion."""
+import base64
+import http.client
 import json
 import os
 from pathlib import Path
@@ -84,6 +86,58 @@ class SessionCompletionTest(unittest.TestCase):
         self.assertTrue(self.value(sid)["archived"])
         self.assertEqual(self.bridge.sessions(archived=False), [])
 
+    def test_status_and_history_reads_hold_inactivity_archiving(self):
+        server = rc.BridgeHTTPServer(0, self.bridge)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for suffix in ("", "/messages"):
+                with self.subTest(suffix=suffix):
+                    sid, _ = self.transcript(age=0)
+                    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    try:
+                        connection.request("GET", "/sessions/" + sid + suffix, headers={
+                            "Authorization": "Basic " + base64.b64encode(b"rc:fixture").decode()})
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200)
+                        response.read()
+                    finally:
+                        connection.close()
+                    self.assertEqual(self.flag(sid)["viewedAt"], self.clock)
+                    self.assertFalse(self.bridge.session_links.check(
+                        "claude:" + sid, self.bridge.relation_closed)["hasChildren"])
+                    # Observe successful completion at the same clock instant as
+                    # the GET. Polling metadata must not add a quiet-time window.
+                    self.bridge.poll_completed_sessions()
+                    self.assertFalse(self.flag(sid).get("archived", False))
+                    self.clock += 360
+                    self.scan()
+                    self.assertTrue(self.flag(sid)["archived"])
+                    self.assertEqual(self.flag(sid)["archiveReason"], "inactive")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_explicit_app_protections_still_hold_child_and_parent(self):
+        parent, _ = self.transcript(age=0)
+        child, _ = self.transcript(age=0)
+        self.bridge.session_links.add("claude:" + parent, "claude:" + child)
+        self.bridge.view_session(child)
+        for pinned, until in ((True, None), (False, self.clock + 300)):
+            with self.subTest(pinned=pinned, until=until):
+                self.bridge.session_links.protect("claude:" + child, pinned, until)
+                for sid in (child, parent):
+                    with self.assertRaises(rc.ApiError):
+                        self.bridge.complete_session(sid)
+                    self.assertFalse(self.flag(sid).get("archived", False))
+        self.bridge.session_links.protect("claude:" + child, False, None)
+        self.assertTrue(self.bridge.complete_session(child)["archived"])
+        with self.assertRaises(rc.ApiError):
+            self.bridge.complete_session(parent)
+        self.clock += 300
+        self.assertTrue(self.bridge.complete_session(parent)["archived"])
+
     def test_actual_new_user_turn_restores_completed_session(self):
         sid, path = self.transcript(age=0)
         self.bridge.complete_session(sid)
@@ -108,11 +162,11 @@ class SessionCompletionTest(unittest.TestCase):
         (job / "state.json").write_text(json.dumps({"sessionId": sid.split(":")[-1], "state": "done"}))
         self.assertTrue(self.bridge.complete_session(sid)["archived"])
 
-    def test_macos_and_linux_live_busy_turn_protects_but_idle_terminal_can_archive(self):
+    def test_macos_and_linux_live_busy_and_idle_interactive_sessions_stay_open(self):
         directory = self.config / "sessions"
         directory.mkdir()
         for platform, start in (("darwin", 1799999999000), ("linux", "166360918")):
-            sid, transcript = self.transcript(age=0)
+            sid, transcript = self.transcript(age=0, automated=False)
             native = sid.split(":")[-1]
             self.ps = {123: {"ppid": 1, "started": 1799999999}}
             path = directory / "123.json"
@@ -127,7 +181,14 @@ class SessionCompletionTest(unittest.TestCase):
                 self.assertFalse(self.flag(sid).get("archived", False))
                 row["status"] = "idle"
                 path.write_text(json.dumps(row))
-                self.assertTrue(self.bridge.complete_session(sid)["archived"])
+                # A live terminal's freshly flushed transcript remains busy for
+                # takeover protection, even after its registry switches to idle.
+                with self.assertRaises(rc.ApiError):
+                    self.bridge.complete_session(sid)
+                self.clock += 11
+                with self.assertRaises(rc.ApiError):
+                    self.bridge.complete_session(sid)
+                self.assertFalse(self.value(sid)["archived"])
                 self.assertEqual(transcript.read_bytes(), before)
 
     def test_changed_version_pending_permission_failed_probe_and_dry_run_refuse(self):
@@ -185,7 +246,8 @@ class SessionCompletionTest(unittest.TestCase):
         results, errors = [], []
         def stop():
             closing.set()
-            release.wait(2)
+            if not release.wait(20):
+                raise AssertionError("Owned process close was not released")
             runtime.process.poll.return_value = 0
         runtime.stop.side_effect = stop
         def complete():
@@ -203,13 +265,18 @@ class SessionCompletionTest(unittest.TestCase):
             closer = threading.Thread(target=complete)
             sender = threading.Thread(target=prompt)
             closer.start()
-            self.assertTrue(closing.wait(2))
-            sender.start()
-            self.assertTrue(sending.wait(2))
-            send.assert_not_called()
-            release.set()
-            closer.join(3)
-            sender.join(3)
+            try:
+                self.assertTrue(closing.wait(20), "Owned process did not start closing")
+                sender.start()
+                self.assertTrue(sending.wait(20), "Next prompt did not start")
+                send.assert_not_called()
+            finally:
+                release.set()
+                closer.join(20)
+                if sender.ident is not None:
+                    sender.join(20)
+            self.assertFalse(closer.is_alive())
+            self.assertFalse(sender.is_alive())
             self.assertEqual(errors, [])
             self.assertEqual(results, [{"accepted": True}])
             send.assert_called_once()
@@ -244,12 +311,15 @@ class SessionCompletionTest(unittest.TestCase):
         self.assertEqual(runtime.client.mock_calls, [
             mock.call.call("session/close", {"sessionId": "conversation"}), mock.call.close()])
 
-    def test_background_watcher_emits_and_archives_without_phone_or_workflow(self):
+    def test_background_watcher_archives_generated_session_without_phone(self):
         sid, path = self.transcript(age=0)
         self.value(sid)  # A known native session, without a bridge-owned process.
         channel = self.bridge.bus.subscribe()
         before = path.read_bytes(), path.stat().st_mtime_ns
         self.bridge.poll_completed_sessions()
+        self.assertFalse(self.flag(sid).get("archived", False))
+        self.clock += 360
+        self.scan()
         self.assertTrue(self.flag(sid)["archived"])
         events = []
         while not channel.empty():
@@ -271,6 +341,13 @@ class SessionCompletionTest(unittest.TestCase):
                          ("opencode", "session.status", sid))
         self.assertEqual(event["data"], {"status": "idle", "state": "idle"})
         self.assertNotIn(sid, self.bridge.opencode_watch)
+        self.assertTrue(self.bridge.session(sid)["autoArchiveEligible"])
+        self.bridge.close()
+        self.open(auto_archive_minutes=0)
+        self.assertTrue(self.bridge.sessions("opencode")[0]["autoArchiveEligible"])
+        self.bridge.view_session(sid, interactive=True)
+        self.assertFalse(self.bridge.session(sid)["autoArchiveEligible"])
+        self.assertEqual(self.bridge.sessions("opencode"), [])
 
     def test_error_cancel_and_partial_tool_are_not_completed(self):
         sid, path = self.transcript(age=0)
@@ -281,12 +358,110 @@ class SessionCompletionTest(unittest.TestCase):
             {"type": "interrupted"},
         ]
         for index, row in enumerate(rows):
-            path.write_text(json.dumps({"type": "user", "cwd": str(self.work)}) + "\n" + json.dumps(row) + "\n")
+            path.write_text(json.dumps({"type": "user", "cwd": str(self.work), "entrypoint": "sdk-cli"}) + "\n" + json.dumps(row) + "\n")
             self.clock += 1
             os.utime(path, (self.clock, self.clock))
             with self.subTest(index=index), self.assertRaises(rc.ApiError):
                 self.bridge.complete_session(sid)
             self.assertFalse(self.flag(sid).get("archived", False))
+
+    def test_user_and_unknown_sessions_archive_after_inactivity(self):
+        for entrypoint in ("cli", "claude-desktop", None, "unknown"):
+            sid, path = self.transcript(age=3600, automated=False, prime=False)
+            path.write_text(json.dumps({"type": "user", "cwd": str(self.work), "entrypoint": entrypoint}) +
+                            '\n{"type":"result","subtype":"success"}\n')
+            os.utime(path, (self.clock - 3600, self.clock - 3600))
+            with self.subTest(entrypoint=entrypoint):
+                self.assertFalse(self.value(sid)["autoArchiveEligible"])
+                self.scan()
+                self.bridge.poll_completed_sessions()
+                self.assertTrue(self.value(sid)["archived"])
+                self.assertEqual(self.flag(sid)["archiveReason"], "inactive")
+
+    def test_worker_job_requires_success_and_keeps_unfinished_todos(self):
+        sid, path = self.transcript(age=0, prime=False)
+        path.write_text(json.dumps({"type": "user", "cwd": str(self.work)}) + '\n{"type":"result"}\n')
+        directory = self.config / "jobs" / "worker"
+        directory.mkdir(parents=True)
+        (directory / "state.json").write_text(json.dumps({"sessionId": sid.split(":")[-1], "state": "done"}))
+        todos = self.config / "todos"
+        todos.mkdir()
+        todo = todos / (sid.split(":")[-1] + ".json")
+        for status in ("pending", "in_progress", "unknown"):
+            todo.write_text(json.dumps([{"content": "Remaining work", "status": status}]))
+            with self.subTest(status=status), self.assertRaises(rc.ApiError):
+                self.bridge.complete_session(sid)
+            self.assertFalse(self.value(sid)["archived"])
+        todo.write_text('[{"status":"completed"}]')
+        self.assertTrue(self.bridge.complete_session(sid)["archived"])
+
+    def test_external_print_launch_is_durable_but_resume_and_app_ownership_are_not_eligible(self):
+        for kind in ("oneshot", "resume", "app", "interactive", "ambiguous"):
+            sid, path = self.transcript(age=0, prime=False)
+            native = sid.split(":")[-1]
+            path.write_text(json.dumps({"type": "user", "cwd": str(self.work)}) + '\n{"type":"result"}\n')
+            self.ps = {123: {"ppid": 1, "started": self.clock - 1, "backend": "claude",
+                             "nativeId": None if kind == "ambiguous" else native,
+                             "headless": kind != "interactive", "resumed": kind == "resume"}}
+            if kind == "app":
+                with self.bridge.lock, self.bridge.db:
+                    self.bridge.db.execute("INSERT INTO prompts VALUES (?,?,?,?)", (sid, "app-turn", "digest", "uuid"))
+            self.scan()
+            self.value(sid)
+            self.ps = {}
+            self.bridge.last_live.clear()
+            self.bridge.missing_since.clear()
+            self.scan()
+            with self.subTest(kind=kind):
+                self.assertEqual(self.value(sid)["autoArchiveEligible"], kind == "oneshot")
+                if kind == "oneshot":
+                    self.bridge.close()
+                    self.open(auto_archive_minutes=0)
+                    self.assertTrue(self.value(sid)["autoArchiveEligible"])
+                    self.assertTrue(self.bridge.complete_session(sid)["archived"])
+                else:
+                    with self.assertRaises(rc.ApiError):
+                        self.bridge.complete_session(sid)
+                    self.assertFalse(self.value(sid)["archived"])
+
+    def test_interactive_history_cannot_become_generated_after_headless_resume(self):
+        sid, path = self.transcript(age=0, automated=False)
+        with path.open("a") as stream:
+            stream.write('{"type":"user","entrypoint":"sdk-cli"}\n{"type":"result"}\n')
+        self.clock += 1
+        os.utime(path, (self.clock, self.clock))
+        self.assertFalse(self.value(sid)["autoArchiveEligible"])
+        with self.assertRaises(rc.ApiError):
+            self.bridge.complete_session(sid)
+
+    def test_worker_done_cannot_override_a_failed_or_incomplete_final_turn(self):
+        sid, path = self.transcript(age=0)
+        directory = self.config / "jobs" / "failed-worker"
+        directory.mkdir(parents=True)
+        (directory / "state.json").write_text(json.dumps({"sessionId": sid.split(":")[-1], "state": "done"}))
+        for final in ({"type": "result", "is_error": True},
+                      {"type": "interrupted"},
+                      {"type": "assistant", "message": {"stop_reason": "max_tokens", "content": [{"type": "text", "text": "Partial"}]}},
+                      {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "pending"}]}}):
+            self.clock += 1
+            path.write_text(json.dumps({"type": "user", "entrypoint": "sdk-cli", "cwd": str(self.work)}) + "\n" +
+                            json.dumps(final) + "\n")
+            os.utime(path, (self.clock, self.clock))
+            with self.subTest(final=final), self.assertRaises(rc.ApiError):
+                self.bridge.complete_session(sid)
+            self.assertFalse(self.value(sid)["archived"])
+
+    def test_unfinished_todowrite_keeps_successful_generated_session_open(self):
+        sid, path = self.transcript(age=0)
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "TodoWrite", "id": "todo", "input": {"todos": [{"status": "pending"}]}}
+            ]}}) + '\n{"type":"result","subtype":"success"}\n')
+        self.clock += 1
+        os.utime(path, (self.clock, self.clock))
+        with self.assertRaises(rc.ApiError):
+            self.bridge.complete_session(sid)
+        self.assertFalse(self.value(sid)["archived"])
 
     def test_acp_only_end_turn_is_successful(self):
         for reason in ("end_turn", "cancelled", "max_tokens", "refusal", "max_turn_requests"):
@@ -309,17 +484,24 @@ class CompletionPipeTest(unittest.TestCase):
     create = bridge_tests.BridgeTest.create
     prompt = bridge_tests.BridgeTest.prompt
 
-    def test_real_owned_pipe_eof_archive_resume_and_history(self):
+    def test_real_app_owned_pipe_keeps_completed_chat_and_history(self):
         sid = self.create()
         self.assertEqual(self.prompt(sid)[0], 202)
         with self.bridge.lock:
-            process = self.bridge.runtimes[sid].process
+            runtime = self.bridge.runtimes[sid]
+            process = runtime.process
+        wait_for(runtime.turn_done.is_set, description="owned process to finish its turn")
+        session = self.request("GET", "/sessions/" + sid)[1]
+        status, result = self.request("PATCH", "/sessions/" + sid, {
+            "archived": True, "reason": "completed", "expectedUpdatedAt": session["updatedAt"]})
+        self.assertEqual(status, 409, result)
+        self.assertFalse(session["autoArchiveEligible"])
         def archived():
             with self.bridge.lock:
                 return self.bridge.flag(sid).get("archived")
-        wait_for(archived, timeout=8)
-        self.assertIsNotNone(process.poll())
-        self.assertEqual(self.request("GET", "/sessions?backend=" + self.backend)[1], [])
+        self.assertFalse(archived())
+        self.assertIsNone(process.poll())
+        self.assertTrue(self.request("GET", "/sessions?backend=" + self.backend)[1])
         history = self.request("GET", "/sessions/" + sid + "/messages")[1]
         self.assertTrue(any(part.get("text", "").strip() == "pong" for row in history for part in row["parts"]))
         self.assertEqual(self.prompt(sid, text="wait")[0], 202)
@@ -333,9 +515,9 @@ class AgyCompletionPipeTest(CompletionPipeTest):
     start = agy_tests.AntigravityTest.start
     create = agy_tests.AntigravityTest.create
 
-    def test_real_owned_pipe_eof_archive_resume_and_history(self):
+    def test_real_app_owned_pipe_keeps_completed_chat_and_history(self):
         (self.work / "agy-auth").write_text("true")
-        super().test_real_owned_pipe_eof_archive_resume_and_history()
+        super().test_real_app_owned_pipe_keeps_completed_chat_and_history()
 
 
 if __name__ == "__main__":

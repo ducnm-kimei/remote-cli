@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../ssh/local_forwarder.dart';
 import '../ssh/ssh_connector.dart';
+import 'dual_ssh_connection.dart';
 
 // Own both halves of each tunnel socket. EOF from either half must destroy the
 // channel: waiting for both halves leaves a hung server holding the other open.
@@ -11,10 +12,14 @@ class ConnectionForwarder implements PortForwarder {
   ConnectionForwarder(
     this._ssh, {
     this.channelTimeout = const Duration(seconds: 5),
+    this.bind = ServerSocket.bind,
+    this.raw = false,
   });
 
   final SshConnection _ssh;
   final Duration channelTimeout;
+  final Future<ServerSocket> Function(InternetAddress address, int port) bind;
+  final bool raw;
   final _connections = <_TunnelSocket>{};
   ServerSocket? _server;
   StreamSubscription<Socket>? _listener;
@@ -28,29 +33,55 @@ class ConnectionForwarder implements PortForwarder {
   int get localPort => _server!.port;
 
   @override
-  Future<int> start(int remotePort) async {
+  Future<int> start(
+    int remotePort, {
+    String remoteHost = '127.0.0.1',
+    int preferredLocalPort = 0,
+  }) async {
     if (_closed || _server != null) {
       throw StateError('Tunnel đã đóng hoặc đang chạy.');
     }
-    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    ServerSocket server;
+    if (preferredLocalPort >= 1024 && preferredLocalPort <= 65535) {
+      try {
+        server = await bind(InternetAddress.loopbackIPv4, preferredLocalPort);
+      } on SocketException {
+        server = await bind(InternetAddress.loopbackIPv4, 0);
+      }
+    } else {
+      server = await bind(InternetAddress.loopbackIPv4, 0);
+    }
     if (_closed) {
       await server.close();
       throw const ConnectionCancelled();
     }
     _server = server;
-    _listener = server.listen((socket) {
-      if (_closed) {
-        socket.destroy();
-        return;
-      }
-      final connection = _TunnelSocket(socket);
-      _connections.add(connection);
-      unawaited(_pipe(connection, remotePort));
-    });
+    _listener = server.listen(
+      (socket) {
+        if (_closed) {
+          socket.destroy();
+          return;
+        }
+        final connection = _TunnelSocket(socket);
+        _connections.add(connection);
+        unawaited(_pipe(connection, remotePort, remoteHost: remoteHost));
+      },
+      onError: (Object _) {
+        // A client can reset a queued socket before accept (for example while
+        // replacing SSE). Keep the listener and existing SSH channels alive.
+        if (!_closed) {
+          developer.log('event=accept_failed step=tunnel', name: 'rc.connect');
+        }
+      },
+    );
     return server.port;
   }
 
-  Future<void> _pipe(_TunnelSocket connection, int remotePort) async {
+  Future<void> _pipe(
+    _TunnelSocket connection,
+    int remotePort, {
+    String remoteHost = '127.0.0.1',
+  }) async {
     // Listen immediately, including while SSH is still opening the channel, so
     // a cancelled HTTP connection also cancels ownership of a late channel.
     final pending = <List<int>>[];
@@ -74,7 +105,11 @@ class ConnectionForwarder implements PortForwarder {
     );
     StreamSubscription<List<int>>? remote;
     try {
-      final opening = _ssh.forwardLocal('127.0.0.1', remotePort).then((
+      final ssh = _ssh;
+      final futureChannel = raw && ssh is DualSshConnection
+          ? ssh.forwardRawLocal(remoteHost, remotePort)
+          : ssh.forwardLocal(remoteHost, remotePort);
+      final opening = futureChannel.then((
         channel,
       ) {
         if (connection.closed || _closed) {

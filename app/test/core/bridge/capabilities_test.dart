@@ -4,6 +4,120 @@ import 'package:remote_cli/core/agents/backend_capabilities.dart';
 import 'package:remote_cli/core/bridge/models.dart';
 
 void main() {
+  test('force archive needs the explicit new server capability', () {
+    expect(const BackendCapabilities.opencode().forceArchive, isTrue);
+    expect(
+      BackendCapabilities.bridge(AgentBackendId.claude, {
+        'archive': true,
+        'forceArchive': true,
+      }).forceArchive,
+      isTrue,
+    );
+    expect(
+      BackendCapabilities.bridge(AgentBackendId.claude, {
+        'archive': true,
+      }).forceArchive,
+      isFalse,
+    );
+    expect(
+      BackendCapabilities.bridge(AgentBackendId.claude, null).forceArchive,
+      isFalse,
+    );
+  });
+
+  test('Codex requires the verified protocol and keeps unsupported features disabled', () {
+    for (final values in <Map<String, dynamic>?>[
+      null,
+      {},
+      {
+        'sessions': true,
+        'history': true,
+        'prompt': true,
+        'interrupt': true,
+        'permissions': true,
+        'models': true,
+        'imageInput': true,
+      },
+    ]) {
+      final caps = BackendCapabilities.bridge(AgentBackendId.codex, values);
+      expect([
+        caps.sessions,
+        caps.history,
+        caps.prompt,
+        caps.interrupt,
+        caps.permissions,
+        caps.models,
+        caps.agents,
+        caps.handoff,
+        caps.rename,
+        caps.delete,
+        caps.imageInput,
+      ], everyElement(isFalse));
+    }
+    expect(backendForSession('codex:fixture-thread'), AgentBackendId.codex);
+    expect(AgentBackendId.parse('future-cli'), isNull);
+    final supported = BackendCapabilities.bridge(AgentBackendId.codex, {
+      'protocol': 'app-server-v2-0.161.0',
+      'sessions': true,
+      'history': true,
+      'prompt': true,
+      'interrupt': true,
+      'permissions': true,
+      'models': true,
+      'imageInput': true,
+      'rename': true,
+      'delete': true,
+      'agents': true,
+      'handoff': true,
+      'archive': true,
+    });
+    expect([
+      supported.sessions,
+      supported.history,
+      supported.prompt,
+      supported.interrupt,
+      supported.permissions,
+      supported.models,
+      supported.imageInput,
+      supported.rename,
+      supported.delete,
+      supported.archive,
+    ], everyElement(isTrue));
+    expect([supported.handoff, supported.agents], everyElement(isFalse));
+    for (final key in [
+      'sessions',
+      'history',
+      'prompt',
+      'interrupt',
+      'permissions',
+      'models',
+      'imageInput',
+      'rename',
+      'delete',
+      'archive',
+    ]) {
+      final caps = BackendCapabilities.bridge(AgentBackendId.codex, {
+        'protocol': 'app-server-v2-0.161.0',
+        key: true,
+      });
+      expect(
+        {
+          'sessions': caps.sessions,
+          'history': caps.history,
+          'prompt': caps.prompt,
+          'interrupt': caps.interrupt,
+          'permissions': caps.permissions,
+          'models': caps.models,
+          'imageInput': caps.imageInput,
+          'rename': caps.rename,
+          'delete': caps.delete,
+          'archive': caps.archive,
+        }.entries.where((entry) => entry.value).map((entry) => entry.key),
+        [key],
+      );
+    }
+  });
+
   test(
     'info keeps distinct capabilities and unknown login for each backend',
     () {
@@ -73,12 +187,8 @@ void main() {
         expect(app.history, isTrue);
         expect(app.models, backend.id == 'claude');
         expect(app.imageInput, isFalse);
-        expect([
-          app.agents,
-          app.handoff,
-          app.rename,
-          app.delete,
-        ], everyElement(isFalse));
+        expect(app.handoff, isTrue);
+        expect([app.agents, app.rename, app.delete], everyElement(isFalse));
       }
     },
   );

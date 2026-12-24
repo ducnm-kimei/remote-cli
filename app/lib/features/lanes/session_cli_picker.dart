@@ -58,7 +58,10 @@ final sessionReadyBackendsProvider =
                 (profile?.enabledBackends.contains(id) ?? false) &&
                 (id == AgentBackendId.opencode ||
                     (id == AgentBackendId.claude &&
-                        accounts.any((account) => account.loggedIn == true)) ||
+                        accounts.any(
+                          (account) =>
+                              !account.hidden && account.loggedIn == true,
+                        )) ||
                     bridgeAuth[id] == true ||
                     auth[id]?.phase == CliLoginPhase.loggedIn ||
                     connection?.backends[id]?.login ==
@@ -150,7 +153,7 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
         if (ref.read(bridgeTransportProvider(widget.serverId)).hasError) {
           ref.invalidate(bridgeTransportProvider(widget.serverId));
         }
-        ref.invalidate(bridgeBackendsProvider(widget.serverId));
+        ref.read(retryBridgeDiscoveryProvider(widget.serverId))();
         ref.invalidate(bridgeAuthStatusProvider(widget.serverId));
       }
     } catch (_) {
@@ -171,6 +174,16 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
         const ServerConnection();
     final ready = ref.watch(sessionReadyBackendsProvider(widget.serverId));
     final auth = ref.watch(cliAuthProvider(widget.serverId));
+    ref.listen(cliAuthProvider(widget.serverId), (previous, next) {
+      if (next[AgentBackendId.claude]?.phase == CliLoginPhase.loggedIn &&
+          previous?[AgentBackendId.claude]?.phase != CliLoginPhase.loggedIn) {
+        scheduleMicrotask(() {
+          if (mounted) {
+            ref.invalidate(claudeAccountInfoProvider(widget.serverId));
+          }
+        });
+      }
+    });
     final bridge = ref.watch(bridgeBackendsProvider(widget.serverId));
     final enabled = _enabledBackends();
     // First-time SSH connections pause for CLI selection. Complete that existing
@@ -216,17 +229,27 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
                   final adding = _preparing == id;
                   final installing =
                       backend?.availability == AgentAvailability.installing;
+                  final discovery = bridge.asData?.value;
+                  final discoveryPending =
+                      discovery?.pendingBackends.contains(id) == true;
+                  final discoveryTimedOut =
+                      discoveryPending && discovery?.discoveryTimedOut == true;
                   final connecting =
                       enabled.contains(id) &&
                       id != AgentBackendId.opencode &&
                       login?.phase == CliLoginPhase.loggedIn &&
-                      bridge.isLoading;
+                      (bridge.isLoading ||
+                          discoveryPending && !discoveryTimedOut);
                   final busy =
                       adding || installing || login?.busy == true || connecting;
                   final error =
                       _errors[id] ??
                       backend?.error ??
                       login?.error ??
+                      discovery?.controlReasons[id] ??
+                      (discoveryTimedOut
+                          ? 'Chưa xác minh được khả năng CLI. Hãy thử lại.'
+                          : null) ??
                       (enabled.contains(id) &&
                               id != AgentBackendId.opencode &&
                               bridge.hasError

@@ -179,6 +179,11 @@ class NotificationPolicy {
             after.lanes[sessionId]?.status != LaneStatus.idle) {
           return null;
         }
+        if (lane?.backend == AgentBackendId.codex &&
+            after.lanes[sessionId]?.sessionState !=
+                AgentSessionState.finished) {
+          return null;
+        }
         kind = NotificationKind.idle;
         title = '✅ Đã xong · $laneTitle';
         body = assistantPreview(
@@ -198,16 +203,17 @@ class NotificationPolicy {
               'always': 'Luôn cho phép',
               'reject': 'Từ chối',
             }.entries)
-              NotificationAction(
-                title: reply.value,
-                response: PendingNotificationAction(
-                  target: target,
-                  kind: kind,
-                  requestId: request.id,
-                  directory: directory,
-                  value: reply.key,
+              if (request.allowsReply(PermissionReply.values.byName(reply.key)))
+                NotificationAction(
+                  title: reply.value,
+                  response: PendingNotificationAction(
+                    target: target,
+                    kind: kind,
+                    requestId: request.id,
+                    directory: directory,
+                    value: reply.key,
+                  ),
                 ),
-              ),
           ];
         }
       case 'question.asked':

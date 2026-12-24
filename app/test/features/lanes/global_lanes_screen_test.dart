@@ -15,8 +15,10 @@ import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
+import 'package:remote_cli/features/lanes/project_group_preferences.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
@@ -31,6 +33,7 @@ import '../../support/fake_ssh.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
 import 'refresh_bridge_fixture.dart';
+import '../handoff/fake_account_handoff.dart';
 
 class _DormantTimer implements Timer {
   bool _active = true;
@@ -90,6 +93,7 @@ void main() {
     bool emptyMacSessions = false,
     bool singleWaitingMac = false,
     bool bridgeScans = false,
+    Size size = const Size(390, 844),
   }) async {
     now = DateTime.utc(2026, 12, 5, 1);
     mac = _ServerChatClient(11001)
@@ -192,6 +196,9 @@ void main() {
         staleLaneTimerFactoryProvider.overrideWithValue(
           (_, _) => _DormantTimer(),
         ),
+        opencodeIdleArchiveTimerProvider.overrideWithValue(
+          (_, _) => _DormantTimer(),
+        ),
         staleLaneClockProvider.overrideWithValue(() => now),
       ],
     );
@@ -202,15 +209,34 @@ void main() {
     await container
         .read(serverRepositoryProvider.notifier)
         .save(b, secret: testPasswordSecret);
-    await pumpTestApp(tester, container, location: location);
+    await pumpTestApp(tester, container, location: location, size: size);
   }
 
   Future<void> openActions(WidgetTester tester, String id) async {
     final row = find.byKey(ValueKey('session-row-$id'));
     await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
     await tester.longPress(row);
     await tester.pumpAndSettle();
     expect(find.byType(CupertinoActionSheet), findsOneWidget);
+  }
+
+  Future<void> revealNewSessionControl(
+    WidgetTester tester,
+    Finder control,
+  ) async {
+    await tester.scrollUntilVisible(
+      control,
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byKey(const ValueKey('new-session-scroll')),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.pumpAndSettle();
+    expect(control.hitTestable(), findsOneWidget);
   }
 
   double contrastRatio(Color foreground, Color background) {
@@ -224,6 +250,415 @@ void main() {
         : foregroundLuminance;
     return (lighter + .05) / (darker + .05);
   }
+
+  for (final filter in ['', '?serverId=mac']) {
+    testWidgets(
+      'response order survives status, project and pin changes with server filter $filter',
+      (tester) async {
+        await show(
+          tester,
+          location: '/chat$filter',
+          emptyMacSessions: true,
+          size: const Size(1024, 1500),
+        );
+        final controller = container.read(
+          lanesControllerProvider('mac').notifier,
+        );
+        OpencodeSession row(String id, String directory, int response) =>
+            OpencodeSession.fromJson({
+              'id': id,
+              'directory': directory,
+              'title': id,
+              'time': {
+                'created': now.millisecondsSinceEpoch,
+                'updated': now.millisecondsSinceEpoch,
+              },
+              'lastAssistantResponseId': '$id-$response',
+              'lastAssistantResponseAt': now
+                  .add(Duration(seconds: response))
+                  .toIso8601String(),
+            });
+        controller.updateBridgeSession(row('older', '/fixture/a', 1));
+        controller.updateBridgeSession(row('newer', '/fixture/b', 2));
+        controller.updateBridgeSession(row('same-project', '/fixture/a', 3));
+        await tester.pumpAndSettle();
+        Finder lane(String id) => find.byKey(ValueKey('session-row-mac/$id'));
+        void above(String a, String b) => expect(
+          tester.getTopLeft(lane(a)).dy,
+          lessThan(tester.getTopLeft(lane(b)).dy),
+        );
+        above('same-project', 'older');
+        above('older', 'newer'); // Project A uses its latest response.
+        streams['mac']!.emit(
+          OpencodeEvent(
+            type: 'permission.asked',
+            properties: {'sessionID': 'older', 'id': 'request'},
+            receivedAt: now.add(const Duration(hours: 1)),
+          ),
+        );
+        streams['mac']!.emit(
+          OpencodeEvent(
+            type: 'session.status',
+            properties: {
+              'sessionID': 'older',
+              'status': {'type': 'busy'},
+            },
+            receivedAt: now.add(const Duration(hours: 1)),
+          ),
+        );
+        await tester.pumpAndSettle();
+        above('same-project', 'older');
+        above('older', 'newer');
+        controller.updateBridgeSession(row('newer', '/fixture/b', 4));
+        await tester.pumpAndSettle();
+        above('newer', 'same-project');
+        await container.read(sessionPreferencesProvider.notifier).setFlags((
+          serverId: 'mac',
+          sessionId: 'older',
+        ), pinned: true);
+        await tester.pumpAndSettle();
+        above('older', 'newer');
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'sandbox sessions show the repository label and a small worktree badge',
+    (tester) async {
+      await show(
+        tester,
+        location: '/chat?serverId=mac',
+        emptyMacSessions: true,
+      );
+      const root = '/workspace/remote-cli';
+      const sandbox = '$root/.worktrees/081';
+      mac
+        ..projectList = [
+          OpencodeProject(
+            id: 'repo',
+            worktree: '$root/.worktrees/001',
+            sandboxes: [sandbox],
+          ),
+        ]
+        ..sessionLists = {
+          sandbox: const [
+            OpencodeSession(
+              id: 'task-081',
+              projectId: 'repo',
+              directory: sandbox,
+              title: 'task 081: Workflow',
+            ),
+          ],
+        }
+        ..statuses = {'task-081': const OpencodeSessionStatus(type: 'busy')};
+      await container.read(lanesControllerProvider('mac').notifier).refresh();
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('session-row-mac/task-081'));
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(of: row, matching: find.textContaining('remote-cli')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: row, matching: find.text('Worktree · 081')),
+        findsNothing,
+      );
+      expect(find.text('001'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final size in [const Size(390, 1000), const Size(1024, 1000)]) {
+    testWidgets(
+      'project groups merge every CLI and worktree at width ${size.width}',
+      (tester) async {
+        await show(tester, emptyMacSessions: true, size: size);
+        const root = '/workspace/shop';
+        const external = '/outside/feature';
+        await container
+            .read(serverRepositoryProvider.notifier)
+            .save(
+              testServer(
+                id: 'mac',
+                name: 'Mac mini',
+              ).withBackends(AgentBackendId.values.toSet()),
+            );
+        mac.projectList = [
+          OpencodeProject(
+            id: 'repo',
+            worktree: '$root/.worktrees/old',
+            sandboxes: ['$root/.worktrees/one', external],
+          ),
+          OpencodeProject(id: 'other', worktree: '/other/shop'),
+        ];
+        mac.sessionLists = {
+          root: const [
+            OpencodeSession(
+              id: 'root',
+              projectId: 'repo',
+              directory: root,
+              title: 'Root session',
+            ),
+          ],
+          '$root/.worktrees/one': const [
+            OpencodeSession(
+              id: 'worktree',
+              projectId: 'repo',
+              directory: '$root/.worktrees/one',
+              title: 'Worktree session',
+            ),
+          ],
+          '/other/shop': const [
+            OpencodeSession(
+              id: 'other',
+              projectId: 'other',
+              directory: '/other/shop',
+              title: 'Other shop',
+            ),
+          ],
+        };
+        final controller = container.read(
+          lanesControllerProvider('mac').notifier,
+        );
+        await controller.refresh();
+        controller.updateBridgeSession(
+          const OpencodeSession(
+            id: 'claude:branch',
+            backend: AgentBackendId.claude,
+            directory: '$root/.claude/worktrees/two',
+            title: 'Claude branch',
+          ),
+        );
+        controller.updateBridgeSession(
+          const OpencodeSession(
+            id: 'antigravity:branch',
+            backend: AgentBackendId.antigravity,
+            directory: external,
+            title: 'Antigravity branch',
+          ),
+        );
+        container
+            .read(lanesControllerProvider('vps').notifier)
+            .updateBridgeSession(
+              const OpencodeSession(
+                id: 'same-path',
+                directory: root,
+                title: 'Remote shop',
+              ),
+            );
+        await tester.pumpAndSettle();
+        final id = projectGroupStorageKey((serverId: 'mac', directory: root));
+        final group = find.byKey(ValueKey('project-group-active-$id'));
+        expect(group, findsOneWidget);
+        for (final key in [
+          'mac/root',
+          'mac/worktree',
+          'mac/claude:branch',
+          'mac/antigravity:branch',
+        ]) {
+          expect(
+            find.descendant(
+              of: group,
+              matching: find.byKey(ValueKey('session-row-$key')),
+            ),
+            findsOneWidget,
+          );
+        }
+        expect(
+          find.byKey(
+            ValueKey(
+              'project-group-active-${projectGroupStorageKey((serverId: 'mac', directory: '/other/shop'))}',
+            ),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(
+            ValueKey(
+              'project-group-active-${projectGroupStorageKey((serverId: 'vps', directory: root))}',
+            ),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text(root), findsWidgets);
+        expect(find.text('/other/shop'), findsOneWidget);
+
+        await container.read(sessionPreferencesProvider.notifier).setFlags((
+          serverId: 'mac',
+          sessionId: 'claude:branch',
+        ), pinned: true);
+        final toggle = find.byKey(ValueKey('project-toggle-active-$id'));
+        await tester.ensureVisible(toggle);
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('session-row-mac/worktree')),
+          findsNothing,
+        );
+        final pin = find.byKey(const ValueKey('session-row-mac/claude:branch'));
+        expect(pin, findsOneWidget);
+        expect(find.descendant(of: group, matching: pin), findsNothing);
+        expect(
+          tester.getTopLeft(pin).dy,
+          lessThan(tester.getTopLeft(group).dy),
+        );
+        final search = find.byKey(const ValueKey('session-search'));
+        await tester.ensureVisible(search);
+        await tester.enterText(search, 'Worktree session');
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('session-row-mac/worktree')),
+          findsOneWidget,
+        );
+        await tester.enterText(search, '');
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('session-row-mac/worktree')),
+          findsNothing,
+        );
+        expect(
+          container.read(projectGroupPreferencesProvider).requireValue,
+          contains(id),
+        );
+        expect(
+          container
+              .read(visibleLanesProvider('mac'))
+              .lanes['antigravity:branch']!
+              .directory,
+          external,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'project header preselects its root instead of the recent project',
+    (tester) async {
+      await show(tester, location: '/chat?serverId=mac');
+      await container
+          .read(recentProjectProvider.notifier)
+          .remember('mac', '/workspace/backend');
+      final id = projectGroupStorageKey((
+        serverId: 'mac',
+        directory: '/workspace/web',
+      ));
+      final create = find.byKey(ValueKey('project-create-active-$id'));
+      await tester.ensureVisible(create);
+      await tester.tap(create);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('create-session')));
+      await tester.pumpAndSettle();
+      expect(mac.creations.single.directory, '/workspace/web');
+    },
+  );
+
+  for (final worktree in [
+    '.worktrees/new',
+    '.claude/worktrees/new',
+    'external',
+  ]) {
+    testWidgets(
+      'new session deduplicates projects and normalizes manually entered $worktree',
+      (tester) async {
+        await show(
+          tester,
+          location: '/chat?serverId=mac',
+          emptyMacSessions: true,
+        );
+        const root = '/workspace/shop';
+        mac.projectList = [
+          OpencodeProject(
+            id: 'one',
+            worktree: '$root/.worktrees/old',
+            sandboxes: ['/outside/feature'],
+          ),
+          OpencodeProject(id: 'two', worktree: '$root/.claude/worktrees/other'),
+        ];
+        await tester.tap(find.byKey(const ValueKey('new-session')));
+        await tester.pumpAndSettle();
+        expect(find.text(root), findsOneWidget);
+        expect(find.text('$root/.worktrees/old'), findsNothing);
+        expect(find.text('$root/.claude/worktrees/other'), findsNothing);
+        final choose = find.text('Chọn thư mục khác…');
+        await tester.ensureVisible(choose);
+        await tester.tap(choose);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('project-directory')),
+          worktree == 'external' ? '/outside/feature' : '$root/$worktree',
+        );
+        await tester.tap(find.text('Chọn'));
+        await tester.pumpAndSettle();
+        final notice = find.byKey(const ValueKey('project-directory-notice'));
+        expect(notice, findsOneWidget);
+        expect(
+          find.descendant(
+            of: notice,
+            matching: find.textContaining('thư mục dự án gốc: $root'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('create-session')));
+        await tester.pumpAndSettle();
+        expect(mac.creations.single.directory, root);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'opening, prompting and archiving a grouped worktree retains its cwd',
+    (tester) async {
+      await show(
+        tester,
+        location: '/chat?serverId=mac',
+        emptyMacSessions: true,
+      );
+      const root = '/workspace/shop';
+      const worktree = '$root/.claude/worktrees/task';
+      mac.projectList = [
+        OpencodeProject(id: 'repo', worktree: root, sandboxes: [worktree]),
+      ];
+      mac.sessionLists = {
+        worktree: const [
+          OpencodeSession(
+            id: 'branch',
+            projectId: 'repo',
+            directory: worktree,
+            title: 'Branch chat',
+          ),
+        ],
+      };
+      await container.read(lanesControllerProvider('mac').notifier).refresh();
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('session-row-mac/branch'));
+      await tester.ensureVisible(row);
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(mac.historyDirectories.last, worktree);
+      await tester.enterText(
+        find.byKey(const ValueKey('chat-input')),
+        'Continue here',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('chat-send')));
+      await tester.pumpAndSettle();
+      expect(mac.prompts.single['directory'], worktree);
+      final controller = container.read(
+        lanesControllerProvider('mac').notifier,
+      );
+      await controller.archiveLane(
+        container.read(visibleLanesProvider('mac')).lanes['branch']!,
+      );
+      expect(mac.updates.single.directory, worktree);
+      expect(
+        container.read(visibleLanesProvider('mac')).lanes['branch']!.directory,
+        worktree,
+      );
+    },
+  );
 
   testWidgets(
     'Chat pulls show one loader, keep rows and recover after slow or failed scans',
@@ -379,9 +814,20 @@ void main() {
         controller.updateBridgeSession(_WorkflowFixtureSession(id));
       }
       await tester.pumpAndSettle();
-      expect(find.textContaining('2 đang chạy'), findsOneWidget);
+      expect(
+        find.text('● Đã kết nối · 2 session · 2 đang chạy · 0 chờ bạn'),
+        findsOneWidget,
+      );
       expect(find.text('Đang chạy (workflow)'), findsNWidgets(2));
-      expect(find.textContaining('con của Workflow parent'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('session-row-mac/claude:parent')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('session-row-mac/claude:child')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('con của'), findsNothing);
       expect(find.textContaining('Workflow'), findsWidgets);
     },
   );
@@ -807,6 +1253,61 @@ void main() {
     },
   );
 
+  testWidgets('global context summary is available only for OpenCode', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    final wire = AccountHandoffWire();
+    addTearDown(() async {
+      await wire.bus.close();
+      await wire.close();
+    });
+    manager.clients['mac'] = MultiAgentClient(
+      opencode: mac,
+      bridge: wire,
+      backends: accountHandoffClient(
+        wire,
+        AccountHandoffNativeClient(wire),
+      ).backends,
+    );
+    container.invalidate(laneClientProvider('mac'));
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(
+          testServer(
+            id: 'mac',
+            name: 'Mac mini',
+          ).withBackends(AgentBackendId.values.toSet()),
+        );
+    final controller = container.read(lanesControllerProvider('mac').notifier);
+    for (final backend in [AgentBackendId.claude, AgentBackendId.antigravity]) {
+      final id = 'actions-${backend.name}';
+      wire.rows[id] = AccountHandoffWire.sessionRow(id, backend.name);
+    }
+    await controller.refresh();
+    await tester.pumpAndSettle();
+    const label = 'Tóm tắt & tiếp tục ở session mới';
+    await openActions(tester, 'mac/idle');
+    expect(find.text(label), findsOneWidget);
+    await tester.tap(find.text('Huỷ'));
+    await tester.pumpAndSettle();
+    for (final backend in [AgentBackendId.claude, AgentBackendId.antigravity]) {
+      expect(
+        capabilitiesFor(
+          manager.clients['mac'],
+          '${backend.name}:actions-${backend.name}',
+        ).handoff,
+        isTrue,
+      );
+      await openActions(tester, 'mac/${backend.name}:actions-${backend.name}');
+      expect(find.text(label), findsNothing);
+      await tester.tap(find.text('Huỷ'));
+      await tester.pumpAndSettle();
+    }
+    expect(wire.creates, 0);
+    expect(wire.promptPosts, 0);
+  });
+
   testWidgets('new session falls back to SSH home when no project exists', (
     tester,
   ) async {
@@ -851,9 +1352,10 @@ void main() {
       await tester.tap(find.text('Lưu trữ'));
       await tester.pumpAndSettle();
       expect(mac.updates, isEmpty);
-
-      await tester.tap(find.byTooltip('Đóng thông báo'));
+      expect(find.text('Đóng phiên?'), findsOneWidget);
+      await tester.tap(find.text('Huỷ'));
       await tester.pumpAndSettle();
+
       await tester.tap(find.byKey(const ValueKey('edit-sessions')));
       await tester.pumpAndSettle();
       for (final id in ['mac/question', 'mac/idle']) {
@@ -881,6 +1383,50 @@ void main() {
     },
   );
 
+  testWidgets('force close reports children that could not be closed', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    final wire = AccountHandoffWire();
+    addTearDown(() async {
+      await wire.bus.close();
+      await wire.close();
+    });
+    manager.clients['mac'] = accountHandoffClient(
+      wire,
+      AccountHandoffNativeClient(wire),
+    );
+    container.invalidate(laneClientProvider('mac'));
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(
+          testServer(
+            id: 'mac',
+            name: 'Mac mini',
+          ).withBackends(AgentBackendId.values.toSet()),
+        );
+    wire.rows['stuck'] = {
+      ...AccountHandoffWire.sessionRow('stuck', 'claude'),
+      'status': 'error',
+      'state': 'stopped',
+    };
+    wire.archiveErrors.add({
+      'backend': 'claude',
+      'id': 'child',
+      'code': 'child_close_failed',
+    });
+    await container.read(lanesControllerProvider('mac').notifier).refresh();
+    await tester.pumpAndSettle();
+    await openActions(tester, 'mac/claude:stuck');
+    await tester.tap(find.text('Đóng phiên'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Đóng phiên').last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('phiên con chưa đóng'), findsOneWidget);
+    await tester.tap(find.byTooltip('Đóng thông báo'));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets(
     'delete asks for confirmation and calls DELETE on the matching server',
     (tester) async {
@@ -904,21 +1450,31 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('new-session')));
       await tester.pumpAndSettle();
       expect(find.text('Session mới'), findsOneWidget);
+      expect(
+        tester
+            .widget<CupertinoButton>(
+              find.byKey(const ValueKey('session-cli-codex')),
+            )
+            .onPressed,
+        isNotNull,
+      );
       await tester.tap(find.text('vps-prod').last);
       await tester.pumpAndSettle();
       expect(find.text('/srv/api'), findsOneWidget);
+      await revealNewSessionControl(tester, find.text('Model'));
       await tester.tap(find.text('Model'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('gpt-6.1-sol').last);
       await tester.pumpAndSettle();
+      await revealNewSessionControl(tester, find.text('Agent'));
       await tester.tap(find.text('Agent'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('plan'));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(
+      await revealNewSessionControl(
+        tester,
         find.byKey(const ValueKey('first-session-message')),
       );
-      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('first-session-message')));
       await tester.enterText(
         find.byKey(const ValueKey('first-session-message')),
@@ -966,6 +1522,10 @@ void main() {
       vps.failPrompt = true;
       await tester.tap(find.byKey(const ValueKey('new-session')));
       await tester.pumpAndSettle();
+      await revealNewSessionControl(
+        tester,
+        find.byKey(const ValueKey('first-session-message')),
+      );
       await tester.enterText(
         find.byKey(const ValueKey('first-session-message')),
         'Câu hỏi cần thử lại',
@@ -1008,6 +1568,10 @@ void main() {
       vps.promptGate = Completer<void>();
       await tester.tap(find.byKey(const ValueKey('new-session')));
       await tester.pumpAndSettle();
+      await revealNewSessionControl(
+        tester,
+        find.byKey(const ValueKey('first-session-message')),
+      );
       await tester.enterText(
         find.byKey(const ValueKey('first-session-message')),
         'Tiếp tục khi rời chat',

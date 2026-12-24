@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../features/lanes/bridge_connection_provider.dart';
 import '../connection/connection_manager.dart';
 import '../ssh/ssh_connector.dart';
 import '../storage/secure_store.dart';
@@ -41,6 +42,17 @@ class CliAuthController extends Notifier<Map<AgentBackendId, CliLoginState>> {
       connectionManagerProvider.select((value) => value[serverId]),
       (_, connection) => _sync(connection),
     );
+    // A status check can finish "unknown" before the bridge transport is ready.
+    // Recheck it once the bridge becomes available instead of requiring a tap.
+    ref.listen(bridgeTransportProvider(serverId), (_, next) {
+      if (_disposed || !next.hasValue || next.value == null) return;
+      for (final flow in _flows.values) {
+        if (flow.state.phase == CliLoginPhase.unknown ||
+            flow.state.phase == CliLoginPhase.failed) {
+          unawaited(flow.check().catchError((Object _) {}));
+        }
+      }
+    });
     ref.onDispose(() {
       _disposed = true;
       for (final flow in _flows.values) {
@@ -82,6 +94,13 @@ class CliAuthController extends Notifier<Map<AgentBackendId, CliLoginState>> {
     _remembered.remove(id);
     _saveRemembered();
     _flows[id]?.chooseLogin();
+  }
+
+  void markLoggedIn(AgentBackendId id) {
+    if (id == AgentBackendId.opencode) return;
+    _required.remove(id);
+    if (_remembered.add(id)) _saveRemembered();
+    _flows[id]?.markLoggedIn();
   }
 
   void _saveRemembered() {

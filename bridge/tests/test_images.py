@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import os
+import threading
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -46,7 +47,9 @@ class ImageTest(unittest.TestCase):
         image = self.image(sid)
         self.assertEqual(self.send(sid, [image])[0], 202)
         self.idle(sid)
-        received = json.loads((self.work / "received-image.json").read_text())
+        received = helpers.wait_json(self.work / "received-image.json", lambda row:
+                                     row.get("message", {}).get("content", [{}])[0].get("text") == "Mô tả ảnh",
+                                     description="Claude image prompt with caption")
         content = received["message"]["content"]
         self.assertEqual(content[0], {"type": "text", "text": "Mô tả ảnh"})
         self.assertEqual(content[1], {"type": "image", "source": {
@@ -60,11 +63,14 @@ class ImageTest(unittest.TestCase):
         self.assertTrue(self.send(sid, [dict(image, name="different label")])[1]["duplicate"])
         self.assertEqual(self.send(sid, [image], pid="only", text="")[0], 202)
         self.idle(sid)
-        content = json.loads((self.work / "received-image.json").read_text())["message"]["content"]
+        content = helpers.wait_json(self.work / "received-image.json", lambda row:
+                                    [block.get("type") for block in row.get("message", {}).get("content", [])] == ["image"],
+                                    description="Claude image-only prompt")["message"]["content"]
         self.assertEqual([block["type"] for block in content], ["image"])
         self.restart()
         self.assertTrue(self.send(sid, [image])[1]["duplicate"])
-        self.assertEqual(len((self.work / "prompts.count").read_text().splitlines()), 2)
+        self.assertEqual(len(helpers.wait_file(self.work / "prompts.count", lambda text: len(text.splitlines()) == 2,
+                                              description="two accepted image prompts").splitlines()), 2)
         log = (self.state / "bridge.log").read_text()
         self.assertNotIn(image["path"], log)
         self.assertNotIn(content[0]["source"]["data"], log)
@@ -89,7 +95,9 @@ class ImageTest(unittest.TestCase):
             image = dict(self.image(sid, name="file-" + str(index), data=data), mime=mime)
             self.assertEqual(self.send(sid, [image], pid=str(index))[0], 202)
             self.idle(sid)
-            content = json.loads((self.work / "received-image.json").read_text())["message"]["content"][-1]
+            content = helpers.wait_json(self.work / "received-image.json", lambda row:
+                                        row.get("message", {}).get("content", [{}])[-1].get("source", {}).get("media_type") == mime,
+                                        description="Claude image MIME=" + mime)["message"]["content"][-1]
             self.assertEqual(content["source"]["media_type"], mime)
             self.assertEqual(base64.b64decode(content["source"]["data"]), data)
         image = self.image(sid)
@@ -97,8 +105,25 @@ class ImageTest(unittest.TestCase):
         helpers.wait_for(lambda: self.bridge.runtimes[sid].status == "error")
         self.assertFalse(any(row["id"] == "auth-image" for row in self.request("GET", "/sessions/" + sid + "/messages")[1]))
         (self.work / "auth-enabled").touch()
-        self.assertFalse(self.send(sid, [image], pid="auth-image", text="auth-json")[1]["duplicate"])
+        (self.work / "received-image.json").unlink()
+        status, receipt = self.send(sid, [image], pid="auth-image", text="auth-json")
+        self.assertEqual(status, 202, receipt)
+        self.assertFalse(receipt["duplicate"])
+        helpers.wait_for(lambda: any(row["id"] == "auth-image" and not row.get("pending") for row in
+                                     self.request("GET", "/sessions/" + sid + "/messages")[1]),
+                         description="retried image prompt to be confirmed in history")
         self.idle(sid)
+        session = self.request("GET", "/sessions/" + sid)[1]
+        self.assertEqual((session["state"], session["status"]), ("finished", "idle"))
+        self.assertFalse(session["archived"])
+        self.assertIn(sid, [row["id"] for row in self.request("GET", "/sessions?backend=claude")[1]])
+        received = helpers.wait_json(self.work / "received-image.json", lambda row:
+                                     row.get("message", {}).get("content", [{}])[0].get("text") == "auth-json",
+                                     description="retried Claude image prompt")
+        self.assertEqual(received["message"]["content"], [
+            {"type": "text", "text": "auth-json"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                         "data": base64.b64encode(PNG).decode()}}])
         self.assertTrue(self.send(sid, [image], pid="auth-image", text="auth-json")[1]["duplicate"])
 
     def test_bad_metadata_never_reads_payload_or_records_prompt(self):
@@ -240,7 +265,15 @@ class AntigravityImageTest(unittest.TestCase):
     idle = agy_helpers.AntigravityTest.idle
     start = agy_helpers.AntigravityTest.start
     refresh = agy_helpers.AntigravityTest.refresh
-    rows = agy_helpers.AntigravityTest.rows
+    wait_rows = agy_helpers.AntigravityTest.wait_rows
+
+    def capability_info(self):
+        def ready():
+            code, info = self.request("GET", "/info?auth=false")
+            self.assertEqual(code, 200)
+            backend = info["backends"][1]
+            return backend if not backend.get("discoveryPending") else None
+        return helpers.wait_for(ready, description="Antigravity capability discovery to complete")
 
     def image(self, sid, data=PNG):
         path = attachment_root(self.work, sid, "antigravity") / "screen.png"
@@ -250,16 +283,109 @@ class AntigravityImageTest(unittest.TestCase):
     def send(self, sid, images, pid="image", text="Mô tả ảnh"):
         return self.request("POST", "/sessions/" + sid + "/prompt", {"id": pid, "text": text, "attachments": images})
 
+    def warm_refresh(self, stage, live_downgrade=False):
+        self.assertTrue(self.capability_info()["capabilities"]["imageInput"])
+        entered, release = threading.Event(), threading.Event()
+        refresh_thread = []
+        run, call = rc.subprocess.run, rc.AgyACP.call
+        adapter_info = self.bridge.agy.info
+
+        def hold():
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Warm discovery was not released")
+
+        def held_run(command, **kwargs):
+            if threading.get_ident() in refresh_thread and command[1:] == ["--" + stage]:
+                hold()
+            return run(command, **kwargs)
+
+        def held_call(client, method, *args, **kwargs):
+            if threading.get_ident() in refresh_thread and method == "initialize" and stage == "acp":
+                if live_downgrade:
+                    result = call(client, method, *args, **kwargs)
+                    hold()
+                    return result
+                hold()
+            return call(client, method, *args, **kwargs)
+
+        def refresh(check_auth=True):
+            refresh_thread.append(threading.get_ident())
+            return adapter_info(check_auth=check_auth)
+
+        with mock.patch.object(self.bridge, "completion_protected", return_value=True):
+            sid = self.create()
+            image = self.image(sid)
+            self.assertEqual(self.send(sid, [image], pid="warm")[0], 202)
+            self.idle(sid)
+            self.bridge.agy.profile_at = None
+            with mock.patch.object(rc.subprocess, "run", side_effect=held_run), \
+                    mock.patch.object(rc.AgyACP, "call", new=held_call), \
+                    mock.patch.object(self.bridge.agy, "info", side_effect=refresh):
+                self.assertEqual(self.request("GET", "/info?auth=false")[0], 200)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    with self.bridge.backend_probes.lock:
+                        discovery = self.bridge.backend_probes.entries["profile"]["future"]
+                    code, info = self.request("GET", "/info?auth=false")
+                    self.assertEqual(code, 200)
+                    self.assertTrue(info["backends"][1]["discoveryPending"])
+                    self.assertTrue(info["backends"][1]["capabilities"]["imageInput"])
+                    self.assertTrue(info["backends"][1]["promptCapabilities"]["image"])
+                    if live_downgrade:
+                        (self.work / "agy-live-no-image").touch()
+                        other = self.create()
+                        code, body = self.send(other, [self.image(other)], pid="live-guard")
+                        self.assertEqual((code, body["error"]["code"]), (400, "image_input_unsupported"))
+                        info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+                        self.assertTrue(info["discoveryPending"])
+                        self.assertFalse(info["capabilities"]["imageInput"])
+                        self.assertEqual(info["promptCapabilities"], {})
+                    else:
+                        code, body = self.send(sid, [image], pid="during-refresh")
+                        self.assertEqual(code, 202, body)
+                        self.idle(sid)
+                        self.assertTrue(self.bridge.agy.capabilities["imageInput"])
+                        self.assertEqual(self.bridge.agy.prompt_capabilities["image"], True)
+                        (self.work / "agy-no-image").touch()
+                finally:
+                    release.set()
+                discovery.result(timeout=5)
+            if not live_downgrade and self.bridge.agy.capabilities["imageInput"]:
+                # A live send can initialize later than the in-flight discovery.
+                # A fresh probe can then observe the new capability.
+                self.bridge.agy.profile_at = None
+                self.bridge.agy.profile()
+            self.assertFalse(self.bridge.agy.capabilities["imageInput"])
+            self.assertTrue(self.bridge.agy.capabilities["permissions"])
+            code, body = self.send(sid, [image], pid="after-refresh")
+            self.assertEqual((code, body["error"]["code"]), (400, "image_input_unsupported"))
+
+    def test_warm_version_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("version")
+
+    def test_warm_help_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("help")
+
+    def test_warm_acp_refresh_keeps_verified_images_until_publication(self):
+        self.warm_refresh("acp")
+
+    def test_live_initialize_downgrade_wins_over_an_older_profile_probe(self):
+        self.warm_refresh("acp", live_downgrade=True)
+
     def test_acp_images_image_only_and_capability_from_initialize(self):
-        info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+        info = self.capability_info()
         self.assertTrue(info["capabilities"]["imageInput"])
         self.assertEqual(info["promptCapabilities"], {"image": True, "audio": False, "embeddedContext": True})
         sid = self.create()
         image = self.image(sid)
-        for pid, text in (("caption", "Mô tả ảnh"), ("only", "")):
+        for index, (pid, text) in enumerate((("caption", "Mô tả ảnh"), ("only", "")), 1):
             self.assertEqual(self.send(sid, [image], pid=pid, text=text)[0], 202)
             self.idle(sid)
-            request = [row for row in self.rows("agy-acp-requests.jsonl") if row.get("method") == "session/prompt"][-1]
+            requests = self.wait_rows("agy-acp-requests.jsonl", lambda rows: len([
+                row for row in rows if row.get("method") == "session/prompt"]) == index,
+                description="ACP image prompt number %d" % index)
+            request = [row for row in requests if row.get("method") == "session/prompt"][-1]
             prompt = request["params"]["prompt"]
             self.assertEqual(prompt[-1], {"type": "image", "mimeType": "image/png", "data": base64.b64encode(PNG).decode()})
             self.assertEqual([block["type"] for block in prompt], ["text", "image"] if text else ["image"])
@@ -274,7 +400,7 @@ class AntigravityImageTest(unittest.TestCase):
         for marker in ("agy-no-image", "agy-no-acp"):
             (self.work / marker).touch()
             self.refresh()
-            info = self.request("GET", "/info?auth=false")[1]["backends"][1]
+            info = self.capability_info()
             self.assertFalse(info["capabilities"]["imageInput"])
             self.assertIn("ACP", info["capabilities"]["imageInputReason"])
             sid = self.create()
@@ -284,7 +410,7 @@ class AntigravityImageTest(unittest.TestCase):
 
     def test_live_initialize_must_also_advertise_images(self):
         (self.work / "agy-live-no-image").touch()
-        self.assertTrue(self.request("GET", "/info")[1]["backends"][1]["capabilities"]["imageInput"])
+        self.assertTrue(self.capability_info()["capabilities"]["imageInput"])
         sid = self.create()
         status, error = self.send(sid, [self.image(sid)])
         self.assertEqual((status, error["error"]["code"]), (400, "image_input_unsupported"))

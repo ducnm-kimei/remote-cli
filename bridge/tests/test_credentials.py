@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import isolate_env  # noqa: F401  (must run before the bridge is used)
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("credential_bridge", str(ROOT / "bridge/rc_bridge.py"))
 rc = importlib.util.module_from_spec(SPEC)

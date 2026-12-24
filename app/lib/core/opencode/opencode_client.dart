@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'models.dart';
+import 'message_id.dart';
 import 'chat_models.dart';
 import 'onboarding_models.dart';
 import 'semver.dart';
@@ -38,6 +39,13 @@ class UnsupportedOnV2 implements Exception {
   String toString() => message;
 }
 
+// Display reads tolerate bad rows. The destructive provider check opts into
+// fail-closed parsing for the same requests (and client fakes keep one API).
+const _strictParsing = #opencodeStrictParsing;
+bool get _strict => Zone.current[_strictParsing] == true;
+Future<T> strictParsing<T>(Future<T> Function() read) =>
+    runZoned(read, zoneValues: {_strictParsing: true});
+
 class OpencodeHealth {
   const OpencodeHealth({required this.healthy, required this.version});
 
@@ -57,6 +65,8 @@ class OpencodeHealth {
   }
 }
 
+enum ContextCompactionOutcome { completed, queued }
+
 class OpencodeClient {
   const OpencodeClient({
     required this.baseUrl,
@@ -66,6 +76,95 @@ class OpencodeClient {
   final Uri baseUrl;
   final Duration timeout;
 
+  static final _turnActions = Expando<_TurnActions>();
+  _TurnActions get _actions => _turnActions[this] ??= _TurnActions();
+
+  // Shared by recovery, native fallback and bridge adapters. Caller timeouts
+  // never release a delivery while its underlying action still owns the slot.
+  Future<void> sendTurn(
+    String sessionId,
+    String? messageId,
+    Future<void> Function() send,
+  ) {
+    final actions = _actions;
+    final key = (sessionId, messageId ?? Object());
+    final pending = actions.deliveries[key];
+    if (pending != null) return pending;
+    final previous = actions.queues[sessionId] ?? Future<void>.value();
+    final interrupt = actions.interrupts[sessionId];
+    late final Future<void> operation;
+    operation = previous
+        .catchError((Object _) {})
+        .then((_) async {
+          await interrupt;
+          await actions.interrupts[sessionId];
+          final reconcile = actions.unconfirmed[sessionId];
+          if (reconcile != null) {
+            await reconcile();
+            if (identical(actions.unconfirmed[sessionId], reconcile)) {
+              actions.unconfirmed.remove(sessionId);
+            }
+          }
+          await send();
+        })
+        .whenComplete(() {
+          actions.deliveries.remove(key);
+          if (identical(actions.queues[sessionId], operation)) {
+            actions.queues.remove(sessionId);
+          }
+        });
+    actions.deliveries[key] = operation;
+    actions.queues[sessionId] = operation;
+    return operation;
+  }
+
+  Future<void> interruptTurn(
+    String sessionId,
+    Future<void> Function() interrupt, {
+    Future<void> Function()? reconcile,
+  }) {
+    final actions = _actions;
+    if (actions.interrupts[sessionId] case final pending?) return pending;
+    if (reconcile != null) actions.unconfirmed[sessionId] = reconcile;
+    late final Future<void> operation;
+    operation =
+        Future<void>(() async {
+          // Interrupt must reach a running prompt before its HTTP reply completes.
+          await interrupt();
+          await reconcile?.call();
+          actions.unconfirmed.remove(sessionId);
+        }).whenComplete(() {
+          if (identical(actions.interrupts[sessionId], operation)) {
+            actions.interrupts.remove(sessionId);
+          }
+        });
+    actions.interrupts[sessionId] = operation;
+    return operation;
+  }
+
+  Future<void> reconcileStoppedTurn(
+    String sessionId, {
+    required String directory,
+  }) async {
+    // Acknowledgement can precede idle on older native servers. A fresh status
+    // is also required on retry after an uncertain interrupt; never abort again.
+    for (var attempt = 0; ; attempt++) {
+      final statuses = await sessionStatus(directory: directory);
+      if (statuses[sessionId]?.isBusy != true) {
+        final permissions = await pendingPermissions(directory: directory);
+        final questions = await pendingQuestions(directory: directory);
+        if (!permissions.any((request) => request.sessionId == sessionId) &&
+            !questions.any((request) => request.sessionId == sessionId)) {
+          return;
+        }
+      }
+      if (attempt == 20) {
+        throw OpencodeHttpException(409, 'POST', '/session/{id}/abort');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+  }
+
   OpencodeProtocol get protocol => OpencodeProtocol.v1;
   bool get supportsImageInput => protocol == OpencodeProtocol.v1;
   Map<String, String> get requestHeaders => const {};
@@ -73,11 +172,14 @@ class OpencodeClient {
   bool get supportsTodos => true;
   bool get supportsProviderLogin => true;
   bool get supportsDefaultModelUpdate => true;
+  bool get supportsContextCompaction => true;
+  String? get contextCompactionUnavailableReason => null;
 
   // Keep the transport's const construction and identity stable when settings
   // change. The resolver also covers deferred delivery after a lane handoff.
   static final _systemPrompts = Expando<Future<String?> Function()>();
   static final _scopes = Expando<TunnelHttpScope>();
+  static final _globalSessionSupport = Expando<bool>();
 
   TunnelHttpScope get _scope =>
       _scopes[this] ??= TunnelHttpScope.forUrl(baseUrl);
@@ -160,23 +262,90 @@ class OpencodeClient {
     await _request('PATCH', '/config', body: {'model': model});
   }
 
-  Future<List<OpencodeProject>> projects() async =>
-      _objects(await _request('GET', '/project'))
-          .map(OpencodeProject.fromJson)
-          .where((project) => project.worktree.isNotEmpty)
-          .toList();
+  Future<List<OpencodeProject>> projects() async {
+    final rows = _activityObjects(await _request('GET', '/project'));
+    final projects = rows.map(OpencodeProject.fromJson).toList();
+    if (_strict &&
+        (projects.any((project) => project.worktree.isEmpty) ||
+            rows.any((row) {
+              final sandboxes = row['sandboxes'];
+              return sandboxes != null &&
+                  (sandboxes is! List ||
+                      sandboxes.any((path) => path is! String || path.isEmpty));
+            }))) {
+      throw const FormatException('Phản hồi project không hợp lệ.');
+    }
+    return projects.where((project) => project.worktree.isNotEmpty).toList();
+  }
 
   Future<List<OpencodeSession>> sessions(String directory) async =>
-      _objects(
-            await _request(
-              'GET',
-              '/session',
-              query: {'directory': directory, 'scope': 'project'},
-            ),
-          )
-          .map(OpencodeSession.fromJson)
-          .where((session) => session.id.isNotEmpty)
-          .toList();
+      _activityObjects(
+        await _request(
+          'GET',
+          '/session',
+          query: {'directory': directory, 'scope': 'project'},
+        ),
+      ).map(_activitySession).nonNulls.toList();
+
+  // null means this v1 server needs directory-scoped discovery. Cache only an
+  // unsupported route; transport/server failures must still fail the refresh.
+  Future<List<OpencodeSession>?> globalSessions() async {
+    if (_globalSessionSupport[this] == false) return null;
+    final sessions = <String, OpencodeSession>{};
+    final cursors = <String>{};
+    String? cursor;
+    do {
+      String? nextCursor;
+      Object? response;
+      try {
+        response = await _request(
+          'GET',
+          '/experimental/session',
+          query: {
+            'limit': '200',
+            // Include archives for the existing archive/restore UI, and keep
+            // children so their status can protect a running parent.
+            'archived': 'true',
+            'cursor': ?cursor,
+          },
+          onResponse: (headers) {
+            nextCursor = jsonString(headers.value('x-next-cursor'));
+            if (nextCursor != null) return;
+            for (final match in RegExp(
+              r'<([^>]+)>;\s*rel="?next"?',
+            ).allMatches(headers.value('link') ?? '')) {
+              nextCursor = jsonString(
+                Uri.tryParse(match.group(1)!)?.queryParameters['cursor'],
+              );
+              if (nextCursor != null) return;
+            }
+          },
+        );
+      } on OpencodeHttpException catch (error) {
+        if (cursor == null &&
+            const {404, 405, 501}.contains(error.statusCode)) {
+          _globalSessionSupport[this] = false;
+          return null;
+        }
+        rethrow;
+      } on OpencodeProtocolMismatchException {
+        // Older servers can return the web app HTML for an unknown API route.
+        if (cursor != null) rethrow;
+        _globalSessionSupport[this] = false;
+        return null;
+      }
+      for (final row in _activityObjects(response)) {
+        final session = _activitySession(row);
+        if (session != null) sessions.putIfAbsent(session.id, () => session);
+      }
+      if (nextCursor == null) break;
+      if (!cursors.add(nextCursor!)) {
+        throw const FormatException('Con trỏ danh sách session bị lặp.');
+      }
+      cursor = nextCursor;
+    } while (true);
+    return sessions.values.toList();
+  }
 
   Future<OpencodeSession> createSession(
     String directory, {
@@ -212,6 +381,28 @@ class OpencodeClient {
       query: {'directory': directory},
     );
   }
+
+  Future<Map<String, dynamic>> attachSharedSession(
+    String id, {
+    required String directory,
+  }) async {
+    final value = jsonObject(
+      await request(
+        'GET',
+        '/session/${Uri.encodeComponent(id)}',
+        query: sharedSessionLocation(directory),
+      ),
+    );
+    final session = value['data'] is Map ? jsonObject(value['data']) : value;
+    if (session['id'] != id) {
+      throw const FormatException('Server không xác nhận đúng phiên OpenCode.');
+    }
+    return {'attached': true, 'status': 'already'};
+  }
+
+  Map<String, String> sharedSessionLocation(String directory) => {
+    if (directory.isNotEmpty) 'directory': directory,
+  };
 
   Future<OpencodeSession> updateSession(
     String id, {
@@ -274,9 +465,20 @@ class OpencodeClient {
   Future<Map<String, OpencodeSessionStatus>> sessionStatus({
     String? directory,
   }) async {
-    final json = jsonObject(
-      await _request('GET', '/session/status', query: _directory(directory)),
+    final response = await _request(
+      'GET',
+      '/session/status',
+      query: _directory(directory),
     );
+    if (_strict &&
+        (response is! Map ||
+            response.keys.any((key) => key is! String || key.isEmpty) ||
+            response.values.any(
+              (value) => value is! Map || jsonString(value['type']) == null,
+            ))) {
+      throw const FormatException('Phản hồi trạng thái session không hợp lệ.');
+    }
+    final json = jsonObject(response);
     return {
       for (final entry in json.entries)
         entry.key: OpencodeSessionStatus.fromJson(jsonObject(entry.value)),
@@ -406,7 +608,7 @@ class OpencodeClient {
     Map<String, bool>? tools,
     bool noReply = false,
     List<ChatImageAttachment> attachments = const [],
-  }) async {
+  }) => sendTurn(sessionId, messageId, () async {
     if (attachments.isNotEmpty && !supportsImageInput) {
       throw UnsupportedError('Backend chưa hỗ trợ nhận ảnh.');
     }
@@ -428,15 +630,94 @@ class OpencodeClient {
         if (noReply) 'noReply': true,
       },
     );
+  });
+
+  Future<ContextCompactionOutcome> compactSession(
+    String sessionId, {
+    required String directory,
+    ChatModel? model,
+  }) => runContextCompaction(
+    sessionId,
+    directory: directory,
+    compact: () async {
+      if (protocol == OpencodeProtocol.v2) {
+        await request(
+          'POST',
+          '/session/${Uri.encodeComponent(sessionId)}/compact',
+          body: {'id': newMessageId(), 'delivery': 'queue'},
+        );
+        return false;
+      }
+      final selected =
+          model ?? (await chatOptions(directory: directory)).defaultModel;
+      if (selected == null) {
+        throw StateError('Hãy chọn model trước khi nén context.');
+      }
+      final result = await request(
+        'POST',
+        '/session/${Uri.encodeComponent(sessionId)}/summarize',
+        query: {'directory': directory},
+        body: {
+          'providerID': selected.providerId,
+          'modelID': selected.modelId,
+          'auto': false,
+        },
+        requestTimeout: const Duration(minutes: 2),
+      );
+      if (result != true) {
+        throw StateError('CLI chưa xác nhận yêu cầu nén context.');
+      }
+      return false;
+    },
+  );
+
+  Future<ContextCompactionOutcome> runContextCompaction(
+    String sessionId, {
+    required String directory,
+    required Future<bool> Function() compact,
+  }) async {
+    if (!supportsContextCompaction) {
+      throw UnsupportedError(
+        contextCompactionUnavailableReason ?? 'CLI chưa hỗ trợ nén context.',
+      );
+    }
+    final actions = _actions;
+    if (actions.queues.containsKey(sessionId) ||
+        actions.interrupts.containsKey(sessionId) ||
+        actions.unconfirmed.containsKey(sessionId)) {
+      throw StateError('Phiên đang bận; hãy chờ trước khi nén context.');
+    }
+    var queued = false;
+    await sendTurn(sessionId, null, () async {
+      final statuses = await sessionStatus(directory: directory);
+      final permissions = await pendingPermissions(directory: directory);
+      final questions = await pendingQuestions(directory: directory);
+      if (statuses[sessionId]?.isBusy == true ||
+          permissions.any((request) => request.sessionId == sessionId) ||
+          questions.any((request) => request.sessionId == sessionId)) {
+        throw StateError(
+          'Phiên đang chạy hoặc chờ phản hồi; chưa thể nén context.',
+        );
+      }
+      queued = await compact();
+    });
+    return queued
+        ? ContextCompactionOutcome.queued
+        : ContextCompactionOutcome.completed;
   }
 
-  Future<void> abort(String sessionId, {required String directory}) async {
-    await _request(
-      'POST',
-      '/session/${Uri.encodeComponent(sessionId)}/abort',
-      query: {'directory': directory},
-    );
-  }
+  Future<void> abort(String sessionId, {required String directory}) =>
+      interruptTurn(
+        sessionId,
+        () async {
+          await _request(
+            'POST',
+            '/session/${Uri.encodeComponent(sessionId)}/abort',
+            query: {'directory': directory},
+          );
+        },
+        reconcile: () => reconcileStoppedTurn(sessionId, directory: directory),
+      );
 
   Future<List<PermissionRequest>> permissionRequests({
     required String directory,
@@ -605,13 +886,35 @@ class OpencodeClient {
     return models != null && modelIds.every(models.contains);
   }
 
-  Future<List<PendingRequest>> _pending(String path, String? directory) async =>
-      _objects(await _request('GET', path, query: _directory(directory)))
-          .map(PendingRequest.fromJson)
-          .where(
-            (request) => request.id.isNotEmpty && request.sessionId.isNotEmpty,
-          )
-          .toList();
+  Future<List<PendingRequest>> _pending(String path, String? directory) async {
+    final requests = _activityObjects(
+      await _request('GET', path, query: _directory(directory)),
+    ).map(PendingRequest.fromJson).toList();
+    bool invalid(PendingRequest request) =>
+        request.id.isEmpty || request.sessionId.isEmpty;
+    if (_strict && requests.any(invalid)) {
+      throw const FormatException('Phản hồi quyền/câu hỏi không hợp lệ.');
+    }
+    return requests.where((request) => !invalid(request)).toList();
+  }
+
+  // Dropping malformed rows could make a destructive provider reload look safe,
+  // so strict discovery and pending requests fail closed.
+  List<Map<String, dynamic>> _activityObjects(Object? value) {
+    if (_strict && (value is! List || value.any((row) => row is! Map))) {
+      throw const FormatException(
+        'Phản hồi danh sách session/project không hợp lệ.',
+      );
+    }
+    return _objects(value);
+  }
+
+  OpencodeSession? _activitySession(Map<String, dynamic> row) {
+    final session = OpencodeSession.fromJson(row);
+    if (session.id.isNotEmpty) return session;
+    if (_strict) throw const FormatException('Phản hồi session không hợp lệ.');
+    return null;
+  }
 
   Map<String, String> _directory(String? directory) => {
     'directory': ?directory,
@@ -701,6 +1004,13 @@ class OpencodeClient {
       await cancellation?.cancel();
     }
   }
+}
+
+class _TurnActions {
+  final deliveries = <(String, Object), Future<void>>{};
+  final queues = <String, Future<void>>{};
+  final interrupts = <String, Future<void>>{};
+  final unconfirmed = <String, Future<void> Function()>{};
 }
 
 // Explicit versioned name for callers that choose a transport from bootstrap.

@@ -1,0 +1,87 @@
+[
+  {
+    "name": "capture_five_hour",
+    "source": "capture",
+    "provenance": "capture thật từ transcript của người dùng 2026-12-02; frame đã lược ID do review vòng 1 cung cấp",
+    "at": "2026-12-02T10:00:00Z",
+    "input": {
+      "type": "assistant",
+      "isApiErrorMessage": true,
+      "error": "rate_limit",
+      "apiError": "usage_limit_reached",
+      "message": {
+        "model": "<synthetic>",
+        "role": "assistant",
+        "stop_reason": "stop_sequence",
+        "content": [{"type": "text", "text": "You've hit your 5-hour limit · resets 7pm (Asia/Saigon)"}]
+      },
+      "apiErrorParams": {
+        "rate_limit_info": {
+          "status": "rejected", "resetsAt": 1796212800, "rateLimitType": "five_hour",
+          "overageStatus": "rejected", "overageDisabledReason": "org_level_disabled", "isUsingOverage": false
+        },
+        "plan_limit_line": "You've hit your 5-hour limit · resets 7pm (Asia/Saigon)"
+      },
+      "quotaLimits": {
+        "status": "rejected", "resetsAt": 1796212800, "rateLimitType": "five_hour",
+        "unifiedRateLimitFallbackAvailable": false
+      }
+    },
+    "reset": "2026-12-02T12:00:00.000000Z",
+    "scope": "five_hour"
+  },
+  {
+    "name": "capture_seven_day",
+    "source": "capture",
+    "provenance": "capture thật từ transcript của người dùng 2026-12-02; biến thể weekly cùng envelope được mô tả trong review vòng 1",
+    "at": "2026-12-02T10:00:00Z",
+    "input": {
+      "type": "assistant",
+      "isApiErrorMessage": true,
+      "error": "rate_limit",
+      "apiError": "usage_limit_reached",
+      "message": {
+        "model": "<synthetic>",
+        "role": "assistant",
+        "stop_reason": "stop_sequence",
+        "content": [{"type": "text", "text": "You've hit your weekly limit · resets 6am (Asia/Saigon)"}]
+      },
+      "apiErrorParams": {
+        "rate_limit_info": {"status": "rejected", "resetsAt": 1796511600, "rateLimitType": "seven_day"},
+        "plan_limit_line": "You've hit your weekly limit · resets 6am (Asia/Saigon)"
+      },
+      "quotaLimits": {"status": "rejected", "resetsAt": 1796511600, "rateLimitType": "seven_day"}
+    },
+    "reset": "2026-12-05T23:00:00.000000Z",
+    "scope": "weekly"
+  },
+  {
+    "name": "capture_text_only",
+    "source": "capture",
+    "provenance": "capture thật từ transcript của người dùng 2026-12-02; projection của capture_five_hour chỉ giữ error envelope và text nguyên văn, bỏ metadata epoch để kiểm thử fallback",
+    "at": "2026-12-02T10:00:00Z",
+    "input": {
+      "type": "assistant",
+      "isApiErrorMessage": true,
+      "error": "rate_limit",
+      "message": {
+        "model": "<synthetic>",
+        "role": "assistant",
+        "stop_reason": "stop_sequence",
+        "content": [{"type": "text", "text": "You've hit your 5-hour limit · resets 7pm (Asia/Saigon)"}]
+      }
+    },
+    "reset": "2026-12-02T12:00:00.000000Z",
+    "scope": "five_hour"
+  },
+  {"name":"result_epoch","source":"synthetic","input":{"type":"result","is_error":true,"result":"usage limit reached|1893456000"},"reset":"2030-01-01T00:00:00.000000Z","scope":"unknown"},
+  {"name":"result_errors","source":"synthetic","input":{"type":"result","is_error":true,"errors":["usage limit reached|1893456000"]},"reset":"2030-01-01T00:00:00.000000Z","scope":"unknown"},
+  {"name":"result_human","source":"synthetic","at":"2026-12-02T10:00:00Z","input":{"type":"result","is_error":true,"result":"You've hit your limit · resets 4pm (Asia/Ho_Chi_Minh)"},"reset":"2026-12-03T09:00:00.000000Z","scope":"unknown"},
+  {"name":"result_iso","source":"synthetic","input":{"type":"result","is_error":true,"result":"You've hit your limit · resets 2030-01-01T07:00:00+07:00"},"reset":"2030-01-01T00:00:00.000000Z","scope":"unknown"},
+  {"name":"five_hour_event","source":"synthetic","input":{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1893456000,"rateLimitType":"five_hour"}},"reset":"2030-01-01T00:00:00.000000Z","scope":"five_hour"},
+  {"name":"weekly_event","source":"synthetic","input":{"type":"rate_limit_event","status":"rejected","resetsAt":"2030-01-01T00:00:00Z","rateLimitType":"weekly"},"reset":"2030-01-01T00:00:00.000000Z","scope":"weekly"},
+  {"name":"opus_event","source":"synthetic","input":{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1893456000000,"rateLimitType":"seven_day_opus"}},"reset":"2030-01-01T00:00:00.000000Z","scope":"opus"},
+  {"name":"stderr_epoch","source":"synthetic","input":"usage limit reached|1893456000","reset":"2030-01-01T00:00:00.000000Z","scope":"unknown"},
+  {"name":"stderr_human","source":"synthetic","input":"You've hit your limit · resets 4pm","reset":null,"scope":"unknown"},
+  {"name":"warning","source":"synthetic","input":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1893456000,"rateLimitType":"five_hour"}},"reset":"2030-01-01T00:00:00.000000Z","scope":"five_hour","warning":true}
+]

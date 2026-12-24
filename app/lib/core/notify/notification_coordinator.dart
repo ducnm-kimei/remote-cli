@@ -27,9 +27,16 @@ import 'notification_action_dispatcher.dart';
 import 'notification_banner.dart';
 import 'notification_intent.dart';
 import 'notification_policy.dart';
+import 'notification_permission.dart';
 import 'notification_deduplicator.dart';
 import 'pending_action_queue.dart';
 import 'progress_notifications.dart';
+
+// iOS delivers events buffered during suspension just before it reports the app
+// as resumed. Hold system notifications long enough to see that happen.
+final notificationSettleDelayProvider = Provider<Duration>(
+  (ref) => const Duration(seconds: 1),
+);
 
 final notificationCoordinatorProvider = Provider<NotificationCoordinator>((
   ref,
@@ -52,6 +59,11 @@ class NotificationCoordinator {
   final _progress = ProgressNotifications();
   final _deduplicator = NotificationDeduplicator();
   final _permissionDecisions = <ChatKey, Future<void>>{};
+  final _settleTimers = <Timer>{};
+  final _resolvedRequests = <(String, String)>{};
+  int _resumes = 0;
+  bool _wasPaused = false;
+  bool _returning = false;
   StreamSubscription<AutoPermissionResolution>? _autoApprovals;
   StreamSubscription<String>? _apnsTokens;
   StreamSubscription<NotificationPayload>? _apnsTaps;
@@ -64,10 +76,27 @@ class NotificationCoordinator {
   bool _started = false;
   bool _disposed = false;
   bool _foreground = true;
+  bool _keeperPermissionPending = false;
   bool get foreground => _foreground;
   set foreground(bool value) {
     _foreground = value;
     ref.read(automationForegroundProvider.notifier).set(value);
+    ref.read(notificationPermissionProvider.notifier).setForeground(value);
+  }
+
+  void setLifecycle(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) _wasPaused = true;
+    if (state == AppLifecycleState.resumed) {
+      if (_wasPaused) _resumes++;
+      _wasPaused = false;
+    }
+    // Only the way back from the background, not leaving or a system overlay.
+    _returning =
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        _wasPaused &&
+        (state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.inactive);
+    setForeground(state == AppLifecycleState.resumed);
   }
 
   NotificationGateway get _gateway => ref.read(notificationGatewayProvider);
@@ -214,31 +243,41 @@ class NotificationCoordinator {
   }
 
   Future<void> _onServerReady({bool requestKeeperPermission = false}) async {
+    await _requestNotificationPermission();
     try {
-      if (_subscriptions.isNotEmpty &&
-          !_settings.notificationPermissionRequested &&
-          foreground) {
-        // Persist first so simultaneous ready servers cannot prompt twice.
-        _settings = _settings.copyWith(notificationPermissionRequested: true);
-        await ref
-            .read(settingsControllerProvider.notifier)
-            .markNotificationPermissionRequested();
-        if (_disposed) return;
-        if (!await _gateway.requestPermission()) {
-          _notice(
-            'Thông báo chưa được cấp quyền. Bạn có thể bật trong Cài đặt của điện thoại.',
-          );
-        }
-      }
       await _dispatcher?.drain();
       if (!_disposed) {
-        await _updateKeeper(requestPermission: requestKeeperPermission);
+        await _updateKeeper(
+          requestPermission: requestKeeperPermission,
+          notificationChecked: true,
+        );
         unawaited(ref.read(apnsServiceProvider).register());
         unawaited(_syncApnsRegistrations());
       }
     } catch (_) {
       if (!_disposed) {
         _notice('Không xử lý được hành động đang chờ. Hãy kết nối lại server.');
+      }
+    }
+  }
+
+  Future<void> _requestNotificationPermission() async {
+    if (_disposed) return;
+    try {
+      final actual = await ref
+          .read(notificationPermissionProvider.notifier)
+          .requestAutomatically(
+            canRequest: () =>
+                !_disposed && foreground && _readyServers.isNotEmpty,
+          );
+      if (actual == NotificationPermissionState.denied) {
+        _notice(
+          'Thông báo chưa được cấp quyền. Bạn có thể bật trong Cài đặt của điện thoại.',
+        );
+      }
+    } catch (_) {
+      if (!_disposed) {
+        _notice('Không xin được quyền thông báo. Hãy thử lại trong Cài đặt.');
       }
     }
   }
@@ -274,6 +313,16 @@ class NotificationCoordinator {
     if (_disposed) return;
     final event = transition.event;
     final ChatKey key = (serverId: serverId, sessionId: event.sessionID ?? '');
+    if (event.type == 'question.replied' || event.type == 'question.rejected') {
+      final requestId =
+          jsonString(event.properties['requestID']) ??
+          jsonString(event.properties['id']);
+      if (requestId != null) _resolvedRequests.add((serverId, requestId));
+    }
+    if (event.type == 'permission.replied') {
+      unawaited(_clearResolvedPermission(serverId, transition));
+      return;
+    }
     if (event.type == 'permission.asked') {
       final previous = _permissionDecisions[key] ?? Future<void>.value();
       final decision = previous.then((_) async {
@@ -324,10 +373,57 @@ class NotificationCoordinator {
     _evaluateTransition(serverId, transition);
   }
 
+  Future<void> _clearResolvedPermission(
+    String serverId,
+    LaneTransition transition,
+  ) async {
+    final event = transition.event;
+    final requestId =
+        jsonString(event.properties['requestID']) ??
+        jsonString(event.properties['id']);
+    final sessionId = event.sessionID;
+    if (requestId == null ||
+        requestId.isEmpty ||
+        sessionId == null ||
+        sessionId.isEmpty) {
+      return;
+    }
+    final target = NotificationPayload(
+      serverId: serverId,
+      sessionId: sessionId,
+      backend: backendForSession(sessionId),
+    );
+    _resolvedRequests.add((serverId, requestId));
+    final banner = ref.read(notificationBannerProvider);
+    if (banner?.kind == NotificationKind.permission &&
+        banner?.requestId == requestId &&
+        banner?.target?.serverId == serverId &&
+        banner?.target?.laneId == sessionId) {
+      ref.read(notificationBannerProvider.notifier).dismiss();
+    }
+    try {
+      await _gateway.cancelAction(
+        PendingNotificationAction(
+          target: target,
+          kind: NotificationKind.permission,
+          requestId: requestId,
+          directory:
+              transition.after.lanes[sessionId]?.directory ??
+              event.directory ??
+              '-',
+          value: 'once',
+        ),
+      );
+    } catch (_) {
+      // A resolved request needs no replacement alert.
+    }
+  }
+
   Future<void> _clearAutomaticPermissionNotice(
     AutoPermissionResolution resolution,
   ) async {
     if (_disposed) return;
+    _resolvedRequests.add((resolution.key.serverId, resolution.requestId));
     final banner = ref.read(notificationBannerProvider);
     if (banner?.kind == NotificationKind.permission &&
         banner?.requestId == resolution.requestId &&
@@ -456,6 +552,7 @@ class NotificationCoordinator {
     NotificationIntent intent,
     LaneTransition transition,
   ) async {
+    final resumesBefore = _resumes;
     try {
       if (intent.kind == NotificationKind.idle) {
         final lane = transition.after.lanes[intent.target.laneId];
@@ -482,11 +579,37 @@ class NotificationCoordinator {
           }
         }
       }
+      // Progress is silent and must not be shown after its run was cleared.
+      var held = false;
+      if (!foreground &&
+          !_returning &&
+          intent.kind != NotificationKind.progress) {
+        held = ref.read(notificationSettleDelayProvider) > Duration.zero;
+        await _settle();
+      }
       if (_disposed ||
           _settings.disabledFor(intent.serverId).contains(intent.kind)) {
         return;
       }
-      if (foreground) {
+      // Also true when the app finished resuming while this was being held.
+      final returning =
+          _returning ||
+          (defaultTargetPlatform == TargetPlatform.iOS &&
+              _resumes != resumesBefore);
+      if ((held || returning) &&
+          (intent.kind == NotificationKind.permission ||
+              intent.kind == NotificationKind.question) &&
+          _resolvedRequests.contains((intent.serverId, intent.requestId))) {
+        return;
+      }
+      // Reopening the app: the lane list already shows what finished meanwhile.
+      // Only requests still waiting for an answer deserve a banner.
+      if (returning &&
+          intent.kind != NotificationKind.permission &&
+          intent.kind != NotificationKind.question) {
+        return;
+      }
+      if (foreground || returning) {
         if (!intent.allowsBanner) return;
         final open = _openLane;
         if (open?.serverId == intent.serverId &&
@@ -504,6 +627,19 @@ class NotificationCoordinator {
         _notice('Không hiển thị được thông báo.', target: intent.target);
       }
     }
+  }
+
+  Future<void> _settle() {
+    final delay = ref.read(notificationSettleDelayProvider);
+    if (delay == Duration.zero) return Future.value();
+    final done = Completer<void>();
+    late final Timer timer;
+    timer = Timer(delay, () {
+      _settleTimers.remove(timer);
+      done.complete();
+    });
+    _settleTimers.add(timer);
+    return done.future;
   }
 
   NotificationPayload? get _openLane {
@@ -546,20 +682,46 @@ class NotificationCoordinator {
     }
     if (_started && !_disposed && value) {
       unawaited(_onServerReady());
-      unawaited(_updateKeeper());
       unawaited(_restoreActions());
     }
   }
 
-  Future<void> _updateKeeper({bool requestPermission = false}) async {
+  Future<void> _updateKeeper({
+    bool requestPermission = false,
+    bool notificationChecked = false,
+  }) async {
     if (_disposed) return;
-    await ref
-        .read(backgroundKeeperProvider)
-        .update(
-          enabled: _settings.keepBackgroundConnection,
-          readyServers: _subscriptions.length,
-          requestPermission: requestPermission && foreground,
-        );
+    if (requestPermission) _keeperPermissionPending = true;
+    // Settings can enable the keeper while a server is becoming ready. Always
+    // finish notification authorization before starting a location prompt.
+    if (_keeperPermissionPending && !notificationChecked) {
+      await _requestNotificationPermission();
+    }
+    if (_disposed) return;
+    await ref.read(notificationPermissionProvider.notifier).serialize(() async {
+      if (_disposed) return;
+      final notificationPermission = ref
+          .read(notificationPermissionProvider)
+          .asData
+          ?.value;
+      final notificationSettled =
+          notificationPermission == NotificationPermissionState.granted ||
+          notificationPermission == NotificationPermissionState.denied;
+      final request =
+          _keeperPermissionPending &&
+          foreground &&
+          _readyServers.isNotEmpty &&
+          notificationSettled &&
+          _settings.keepBackgroundConnection;
+      if (request) _keeperPermissionPending = false;
+      await ref
+          .read(backgroundKeeperProvider)
+          .update(
+            enabled: _settings.keepBackgroundConnection,
+            readyServers: _subscriptions.length,
+            requestPermission: request,
+          );
+    });
   }
 
   Future<void> _syncApnsRegistrations() async {
@@ -609,6 +771,10 @@ class NotificationCoordinator {
     unawaited(_apnsTokens?.cancel());
     unawaited(_apnsTaps?.cancel());
     _permissionDecisions.clear();
+    for (final timer in _settleTimers) {
+      timer.cancel();
+    }
+    _settleTimers.clear();
     _connections?.close();
     _settingsSubscription?.close();
     for (final timer in _pendingCreated.values) {

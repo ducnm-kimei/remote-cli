@@ -11,12 +11,14 @@ class GroupedPage extends StatelessWidget {
     required this.children,
     this.trailing,
     this.scrollKey,
+    this.lazy = false,
   });
 
   final String title;
   final List<Widget> children;
   final Widget? trailing;
   final Key? scrollKey;
+  final bool lazy;
 
   @override
   Widget build(BuildContext context) => CupertinoPageScaffold(
@@ -47,18 +49,34 @@ class GroupedPage extends StatelessWidget {
           ),
           SliverSafeArea(
             top: false,
-            sliver: SliverToBoxAdapter(
-              child: Align(
-                alignment: Alignment.topCenter,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 840),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [...children, const SizedBox(height: 24)],
+            sliver: lazy
+                ? SliverList.builder(
+                    itemCount: children.length + 1,
+                    itemBuilder: (context, index) => Align(
+                      alignment: Alignment.topCenter,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 840),
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: index == children.length
+                              ? const SizedBox(height: 24)
+                              : children[index],
+                        ),
+                      ),
+                    ),
+                  )
+                : SliverToBoxAdapter(
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 840),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [...children, const SizedBox(height: 24)],
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            ),
           ),
         ],
       ),

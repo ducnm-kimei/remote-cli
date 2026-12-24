@@ -1,4 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/bridge/bridge_session_client.dart';
+import 'package:remote_cli/core/bridge/models.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/opencode_event.dart';
 import 'package:remote_cli/features/lanes/lane_reducer.dart';
@@ -35,6 +38,96 @@ void main() {
       });
   LaneState initial() =>
       apply(LaneState(projects: [project]), created('ses_1'));
+
+  test('session.created adds each backend once and ignores duplicates', () {
+    final cases = {
+      'claude:6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f': 'claude',
+      'codex:6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f': 'codex',
+      'antigravity:agy:abc123': 'antigravity',
+      'ses_opencode1': 'opencode',
+    };
+    var state = LaneState(projects: [project]);
+    for (final entry in cases.entries) {
+      final event = OpencodeEvent.fromJson({
+        'directory': '/workspace/backend',
+        'payload': {
+          'type': 'session.created',
+          'properties': {
+            'sessionID': entry.key,
+            'info': {
+              'id': entry.key,
+              'projectID': 'p',
+              'directory': '/workspace/backend',
+              'backend': entry.value,
+              'title': 'Lane ${entry.key}',
+              'time': {
+                'created': time.millisecondsSinceEpoch,
+                'updated': time.millisecondsSinceEpoch,
+              },
+            },
+          },
+        },
+      }, receivedAt: time);
+      state = apply(state, event);
+      state = apply(state, event);
+    }
+    expect(state.lanes.keys.toSet(), cases.keys.toSet());
+    expect(state.lanes.length, cases.length);
+  });
+
+  test('preserves task children and cross-CLI opener metadata across snapshot and SSE', () {
+    final nativeChild = OpencodeSession.fromJson({
+      'id': 'ses_task',
+      'projectID': 'p',
+      'directory': '/workspace/branch',
+      'parentID': 'ses_1',
+      'metadata': {
+        'rcParent': {'backend': 'codex', 'id': 'abc'},
+      },
+    });
+    var state = laneSnapshot(
+      projects: [project],
+      sessions: [
+        const OpencodeSession(
+          id: 'ses_1',
+          projectId: 'p',
+          directory: '/workspace/backend',
+        ),
+        const OpencodeSession(
+          id: 'ses_worker',
+          projectId: 'p',
+          directory: '/workspace/backend/nested',
+          parentId: 'ses_1',
+        ),
+        const OpencodeSession(
+          id: 'ses_sibling_task',
+          projectId: 'p',
+          directory: '/workspace/backend-s15-22',
+          parentId: 'ses_1',
+        ),
+        nativeChild,
+      ],
+      statuses: const {'ses_task': OpencodeSessionStatus(type: 'busy')},
+      permissions: const [],
+      questions: const [],
+      previous: LaneState(),
+    );
+
+    expect(
+      state.lanes.keys,
+      containsAll(['ses_1', 'ses_task', 'ses_sibling_task']),
+    );
+    expect(state.lanes['ses_sibling_task']?.parentSessionId, 'ses_1');
+    expect(state.lanes['ses_task']?.parentSessionId, 'codex:abc');
+    expect(state.childSessionIds, {'ses_worker'});
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': {'id': 'ses_task', 'title': 'Updated task'},
+      }),
+    );
+    expect(state.lanes['ses_task']?.parentSessionId, 'codex:abc');
+  });
 
   test('real lifecycle: created → busy → permission asked/replied → idle → deleted', () {
     final empty = LaneState(projects: [project]);
@@ -177,6 +270,36 @@ void main() {
     expect(partial.lanes['ses_1']!.title, 'Renamed');
   });
 
+  test('temporary titles never overwrite a real session name', () {
+    var state = apply(
+      initial(),
+      event('session.updated', {
+        'info': {'id': 'ses_1', 'title': 'S10-01'},
+      }),
+    );
+    expect(state.lanes['ses_1']!.title, 'S10-01');
+    for (final temp in [
+      'Claude Code',
+      'Claude Code · backend',
+      'Antigravity',
+    ]) {
+      state = apply(
+        state,
+        event('session.updated', {
+          'info': {'id': 'ses_1', 'title': temp},
+        }),
+      );
+      expect(state.lanes['ses_1']!.title, 'S10-01');
+    }
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': {'id': 'ses_1', 'title': 'S10-02'},
+      }),
+    );
+    expect(state.lanes['ses_1']!.title, 'S10-02');
+  });
+
   test('child sessions stay hidden for creation and updates', () {
     var state = apply(initial(), created('ses_child', parentId: 'ses_1'));
     expect(state.lanes.keys, ['ses_1']);
@@ -194,13 +317,14 @@ void main() {
       }),
     );
     expect(state.lanes.keys, ['ses_1']);
+    state = apply(state, created('ses_parent'));
     state = apply(
       state,
       event('session.updated', {
         'info': {'id': 'ses_1', 'parentID': 'ses_parent'},
       }),
     );
-    expect(state.lanes, isEmpty);
+    expect(state.lanes.keys, ['ses_parent']);
   });
 
   test(
@@ -343,49 +467,126 @@ void main() {
     expect(state.groups.single.project.name, 'renamed');
   });
 
-  test(
-    'sorting: attention, busy, then most recently updated with stable ties',
-    () {
-      Lane lane(
-        String id,
-        int minutes, {
-        LaneStatus status = LaneStatus.idle,
-        int permission = 0,
-        int question = 0,
-      }) => Lane(
-        id: id,
-        title: id,
-        directory: '/workspace/backend',
-        projectId: 'p',
-        updatedAt: time.add(Duration(minutes: minutes)),
-        status: status,
-        pendingPermission: permission,
-        pendingQuestion: question,
-      );
-      final lanes = [
-        lane('idle-old', 0),
-        lane('busy', 1, status: LaneStatus.busy),
-        lane('permission', 2, permission: 1),
-        lane('question', 3, question: 1),
-        lane('idle-new', 10),
-        lane('error', 5, status: LaneStatus.error),
-      ];
-      final state = LaneState(
-        projects: [project],
-        lanes: {for (final lane in lanes) lane.id: lane},
-      );
-      expect(state.sortedLanes.map((lane) => lane.id), [
-        'question',
-        'permission',
-        'busy',
-        'idle-new',
-        'error',
-        'idle-old',
-      ]);
-      expect(compareLanes(lane('a', 1), lane('b', 1)), lessThan(0));
-      expect(() => state.lanes.clear(), throwsUnsupportedError);
-      expect(() => state.projects.clear(), throwsUnsupportedError);
-      expect(() => state.groups.single.lanes.clear(), throwsUnsupportedError);
-    },
-  );
+  test('sorting uses only response/creation time and stable identity ties', () {
+    Lane lane(
+      String id,
+      int minutes, {
+      LaneStatus status = LaneStatus.idle,
+      int permission = 0,
+      int question = 0,
+    }) => Lane(
+      id: id,
+      title: id,
+      directory: '/workspace/backend',
+      projectId: 'p',
+      updatedAt: time.add(Duration(minutes: minutes)),
+      createdAt: time,
+      lastAssistantResponse: AssistantResponse(
+        id: '$id-response',
+        at: time.add(Duration(minutes: minutes)),
+      ),
+      status: status,
+      pendingPermission: permission,
+      pendingQuestion: question,
+    );
+    final lanes = [
+      lane('idle-old', 0),
+      lane('busy', 1, status: LaneStatus.busy),
+      lane('permission', 2, permission: 1),
+      lane('question', 3, question: 1),
+      lane('idle-new', 10),
+      lane('error', 5, status: LaneStatus.error),
+    ];
+    final state = LaneState(
+      projects: [project],
+      lanes: {for (final lane in lanes) lane.id: lane},
+    );
+    expect(state.sortedLanes.map((lane) => lane.id), [
+      'idle-new',
+      'error',
+      'question',
+      'permission',
+      'busy',
+      'idle-old',
+    ]);
+    expect(compareLanes(lane('a', 1), lane('b', 1)), lessThan(0));
+    expect(() => state.lanes.clear(), throwsUnsupportedError);
+    expect(() => state.projects.clear(), throwsUnsupportedError);
+    expect(() => state.groups.single.lanes.clear(), throwsUnsupportedError);
+  });
+
+  test('treeParentId: strings apply, incremental null keeps, verified or list clears', () {
+    Map<String, dynamic> info(Map<String, dynamic> extra) => {
+      'id': 'ses_1',
+      'projectID': 'p',
+      'directory': '/workspace/backend',
+      'time': {
+        'created': time.millisecondsSinceEpoch,
+        'updated': time.millisecondsSinceEpoch,
+      },
+      ...extra,
+    };
+    AccountSession account(String? treeParentId) => AccountSession(
+      source: BridgeSession.fromJson({
+        'id': 'ses_1',
+        'backend': 'opencode',
+        'title': 'Lane ses_1',
+        'directory': '/workspace/backend',
+        'createdAt': time.toIso8601String(),
+        'updatedAt': time.toIso8601String(),
+        'status': 'idle',
+        'treeParentId': ?treeParentId,
+      }),
+      id: 'ses_1',
+      backend: AgentBackendId.opencode,
+      directory: '/workspace/backend',
+      projectId: 'p',
+      title: 'Lane ses_1',
+      updatedAt: time,
+    );
+
+    var state = apply(LaneState(projects: [project]), created('ses_1'));
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': info({'treeParentId': 'claude:leader'}),
+      }),
+    );
+    expect(state.lanes['ses_1']!.treeParentId, 'claude:leader');
+
+    // An ordinary event cannot erase a parent that is already known.
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': info({'treeParentId': null}),
+      }),
+    );
+    expect(state.lanes['ses_1']!.treeParentId, 'claude:leader');
+
+    // A full list snapshot is authoritative and may return the lane to root.
+    state = laneSnapshot(
+      projects: [project],
+      sessions: [account(null)],
+      statuses: {},
+      permissions: [],
+      questions: [],
+      previous: state,
+    );
+    expect(state.lanes['ses_1']!.treeParentId, isNull);
+
+    // A marked (verified) event may also clear it explicitly.
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': info({'treeParentId': 'claude:leader'}),
+      }),
+    );
+    state = apply(
+      state,
+      event('session.updated', {
+        'info': info({'treeParentId': null, 'treeParentVerified': true}),
+      }),
+    );
+    expect(state.lanes['ses_1']!.treeParentId, isNull);
+  });
 }
