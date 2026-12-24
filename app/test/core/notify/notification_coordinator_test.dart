@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
@@ -339,7 +341,10 @@ void main() {
   late Map<int, FakeSseClient> streams;
   late NotificationCoordinator coordinator;
 
+  var settleDelay = Duration.zero;
+
   setUp(() {
+    settleDelay = Duration.zero;
     manager = FakeConnectionManager()
       ..clients.addAll({
         'a': TestNotifyClient(11001),
@@ -354,6 +359,7 @@ void main() {
         connectionManagerProvider.overrideWith(() => manager),
         secureStoreProvider.overrideWithValue(store),
         notificationGatewayProvider.overrideWithValue(gateway),
+        notificationSettleDelayProvider.overrideWith((ref) => settleDelay),
         backgroundKeeperProvider.overrideWithValue(keeper),
         sseClientFactoryProvider.overrideWithValue(
           (uri) => streams[uri.port] = FakeSseClient(uri),
@@ -813,6 +819,107 @@ void main() {
       'patterns': ['pwd'],
     },
   );
+
+  group('reopening the app', () {
+    setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.iOS);
+    tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    Future<FakeSseClient> background() async {
+      settleDelay = const Duration(milliseconds: 20);
+      await coordinator.start();
+      ready('a');
+      await flush();
+      coordinator.setLifecycle(AppLifecycleState.inactive);
+      coordinator.setLifecycle(AppLifecycleState.hidden);
+      coordinator.setLifecycle(AppLifecycleState.paused);
+      return streams[11001]!;
+    }
+
+    Future<void> settle() async {
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await flush();
+    }
+
+    void finishRun(FakeSseClient stream) {
+      for (final status in ['busy', 'idle']) {
+        stream.emit(
+          OpencodeEvent(
+            type: 'session.status',
+            properties: {
+              'sessionID': 'lane',
+              'status': {'type': status},
+            },
+          ),
+        );
+      }
+    }
+
+    test('still notifies while it stays in the background', () async {
+      finishRun(await background());
+      await flush();
+      expect(gateway.shown, isEmpty);
+      await settle();
+      expect(gateway.shown.single.kind, NotificationKind.idle);
+    });
+
+    for (final beforeLifecycle in [true, false]) {
+      test(
+        'drops completions and keeps pending requests as a banner '
+        '(events ${beforeLifecycle ? 'before' : 'after'} lifecycle)',
+        () async {
+          final stream = await background();
+          void emit() {
+            finishRun(stream);
+            stream.emit(permission());
+          }
+
+          if (beforeLifecycle) emit();
+          await flush();
+          coordinator.setLifecycle(AppLifecycleState.hidden);
+          coordinator.setLifecycle(AppLifecycleState.inactive);
+          if (!beforeLifecycle) emit();
+          await settle();
+          coordinator.setLifecycle(AppLifecycleState.resumed);
+          await settle();
+          expect(gateway.shown, isEmpty);
+          expect(
+            container.read(notificationBannerProvider)?.kind,
+            NotificationKind.permission,
+          );
+        },
+      );
+    }
+
+    test('drops an old error when resume completes during the hold', () async {
+      final stream = await background();
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.error',
+          properties: {'sessionID': 'lane'},
+        ),
+      );
+      await flush();
+      coordinator.setLifecycle(AppLifecycleState.hidden);
+      coordinator.setLifecycle(AppLifecycleState.inactive);
+      coordinator.setLifecycle(AppLifecycleState.resumed);
+      await settle();
+      expect(gateway.shown, isEmpty);
+      expect(container.read(notificationBannerProvider), isNull);
+    });
+
+    test('skips a permission answered while it was held', () async {
+      final stream = await background();
+      stream.emit(permission());
+      stream.emit(
+        const OpencodeEvent(
+          type: 'permission.replied',
+          properties: {'sessionID': 'lane', 'requestID': 'per_1'},
+        ),
+      );
+      await settle();
+      expect(gateway.shown, isEmpty);
+    });
+  });
 
   test('all ready servers start SSE without visiting lanes and notification permission waits for first connection', () async {
     await coordinator.start();

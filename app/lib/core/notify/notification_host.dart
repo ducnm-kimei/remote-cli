@@ -36,9 +36,8 @@ class _NotificationHostState extends ConsumerState<NotificationHost>
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) => ref
-      .read(notificationCoordinatorProvider)
-      .setForeground(state == AppLifecycleState.resumed);
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      ref.read(notificationCoordinatorProvider).setLifecycle(state);
 
   @override
   void dispose() {
