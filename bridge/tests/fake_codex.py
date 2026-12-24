@@ -130,6 +130,8 @@ for line in sys.stdin:
                    "inputModalities": ["text"] if mode == "text-models" else ["text", "image"], "isDefault": True},
                   {"id": "text-id", "model": "fixture-text", "displayName": "Fixture Text", "hidden": False,
                    "inputModalities": ["text"], "isDefault": False}]
+        if VERSION in ("0.177.3", "0.177.4"):
+            models[0]["inputModalities"].append("audio")
         offset = int(params.get("cursor") or 0)
         reply(rid, data=models[offset:offset + 1], nextCursor="1" if offset == 0 else None)
     elif method == "thread/name/set":
@@ -153,9 +155,14 @@ for line in sys.stdin:
                 "message": f"thread {native} is not materialized yet; thread/turns/list is unavailable before first user message"}})
             continue
         turns = list(reversed(threads[native]["turns"]))
+        if VERSION in ("0.177.3", "0.177.4"):
+            turns = [dict(turn, itemsView=params.get("itemsView", "summary")) for turn in turns]
         offset = int(params.get("cursor") or 0)
         reply(rid, data=turns[offset:offset + 2], nextCursor=str(offset + 2) if len(turns) > offset + 2 else None)
     elif method == "thread/items/list":
+        if VERSION in ("0.177.3", "0.177.4"):
+            send({"id": rid, "error": {"code": -32601, "message": "thread/items/list is not supported yet"}})
+            continue
         items = [{"turnId": turn["id"], "item": item, "startedAtMs": turn["startedAt"] * 1000 + index,
                   "completedAtMs": (turn.get("completedAt") or turn["startedAt"]) * 1000}
                  for turn in threads[params["threadId"]]["turns"] for index, item in enumerate(turn["items"])]
@@ -251,7 +258,8 @@ for line in sys.stdin:
             continue
         turn.update(status="completed", completedAt=turn["startedAt"] + 1)
         save()
-        notify("turn/completed", threadId=native, turn=turn)
+        completed = dict(turn, itemsView="summary", items=[]) if VERSION in ("0.177.3", "0.177.4") else turn
+        notify("turn/completed", threadId=native, turn=completed)
     elif method == "turn/interrupt":
         native = params["threadId"]
         turn = active[native]

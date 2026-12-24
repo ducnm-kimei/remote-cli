@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_forwarder.dart';
@@ -40,6 +41,34 @@ class _AcceptServer extends Fake implements ServerSocket {
     await subscription.cancel();
     await events.close();
     return this;
+  }
+}
+
+class _ResetSocket extends Fake implements Socket {
+  final reads = StreamController<Uint8List>();
+  final writes = Completer<void>();
+  bool destroyed = false;
+
+  @override
+  Future<void> get done => writes.future;
+
+  @override
+  StreamSubscription<Uint8List> listen(
+    void Function(Uint8List)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => reads.stream.listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+
+  @override
+  void destroy() {
+    destroyed = true;
+    unawaited(reads.close());
   }
 }
 
@@ -133,6 +162,29 @@ void main() {
       expect(fixture.maxChannels, 1);
     },
   );
+
+  test('a write-side socket reset closes only its tunnel channel', () async {
+    final listener = _AcceptServer(
+      await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
+    );
+    final forwarder = ConnectionForwarder(
+      FakeSshConnection()..forward = fixture.forward,
+      bind: (_, _) async => listener,
+    );
+    final port = await forwarder.start(4096);
+    addTearDown(forwarder.close);
+    final reset = _ResetSocket();
+    listener.events.add(reset);
+    await fixture.waitFor(() => forwarder.openChannels == 1);
+    reset.writes.completeError(
+      const SocketException('Connection reset by peer'),
+    );
+    await fixture.waitFor(() => reset.destroyed && forwarder.openChannels == 0);
+    fixture.healthResponds = true;
+    final next = OpencodeClient(baseUrl: Uri.parse('http://127.0.0.1:$port'));
+    addTearDown(next.close);
+    expect((await next.health()).healthy, isTrue);
+  });
 
   test(
     'silent SSE header timeouts close each channel before automatic retry',

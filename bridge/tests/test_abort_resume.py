@@ -43,7 +43,7 @@ class AbortResumeCases:
         for index in range(3):
             self.assertEqual(self.prompt(sid, "wait", "wait-%d" % index)[0], 202)
             self.received(2 * index + 1)
-            native = self.native(sid)
+            native = wait_for(lambda: self.native(sid), description="bridge to record the conversation ID")
             before = self.bridge.session(sid)
             self.assertEqual(self.interrupt(sid)[0], 200)
             self.assertEqual(self.native(sid), native)
