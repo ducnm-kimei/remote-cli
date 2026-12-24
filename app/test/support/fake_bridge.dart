@@ -322,6 +322,7 @@ class FakeBridge {
     String type,
     Map<String, dynamic> data, {
     String? eventId,
+    String sessionId = FakeBridge.sessionId,
   }) async {
     if (type == 'session.status') status = data['status'] as String;
     final event = {

@@ -165,6 +165,9 @@ class NotificationPolicy {
             jsonObject(event.properties['info'])['parentID'] != null ||
             after.childSessionIds.contains(sessionId) ||
             lane == null ||
+            lane.createdAt == null ||
+            context.now.difference(lane.createdAt!).abs() >
+                const Duration(minutes: 5) ||
             before.lanes.containsKey(sessionId)) {
           return null;
         }
