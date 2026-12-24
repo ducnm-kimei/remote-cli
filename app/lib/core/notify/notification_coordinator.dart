@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:isolate';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../features/lanes/bridge_connection_provider.dart';
 import '../../features/lanes/lane_transition.dart';
 import '../../features/lanes/lanes_controller.dart';
 import '../../features/chat/chat_state.dart';
@@ -19,6 +21,7 @@ import '../connection/connection_manager.dart';
 import '../opencode/ephemeral_session_provider.dart';
 import '../opencode/opencode_client.dart';
 import '../storage/secure_store.dart';
+import 'apns_service.dart';
 import 'local_notifier.dart';
 import 'notification_action_dispatcher.dart';
 import 'notification_banner.dart';
@@ -50,6 +53,8 @@ class NotificationCoordinator {
   final _deduplicator = NotificationDeduplicator();
   final _permissionDecisions = <ChatKey, Future<void>>{};
   StreamSubscription<AutoPermissionResolution>? _autoApprovals;
+  StreamSubscription<String>? _apnsTokens;
+  StreamSubscription<NotificationPayload>? _apnsTaps;
   Set<String> _readyServers = {};
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
   ProviderSubscription<AsyncValue<AppSettings>>? _settingsSubscription;
@@ -129,6 +134,7 @@ class NotificationCoordinator {
         final enabledNow =
             value.keepBackgroundConnection &&
             !_settings.keepBackgroundConnection;
+        final relayChanged = value.pushRelayUrl != _settings.pushRelayUrl;
         _settings = value;
         for (final target in _progressTargets.values.toList()) {
           if (_settings
@@ -138,12 +144,21 @@ class NotificationCoordinator {
           }
         }
         unawaited(_updateKeeper(requestPermission: enabledNow));
+        if (relayChanged) unawaited(_syncApnsRegistrations());
       });
+      final apns = ref.read(apnsServiceProvider);
+      _apnsTokens = apns.onToken.listen((_) {
+        unawaited(_syncApnsRegistrations());
+      });
+      _apnsTaps = apns.onTap.listen(openLane);
+      final initialApnsTap = await apns.takeInitialTap();
+      if (_disposed) return;
       _connections = ref.container.listen(connectionManagerProvider, (_, next) {
         if (!_disposed) _syncConnections(next);
       });
       _syncConnections(ref.read(connectionManagerProvider));
       if (launch != null) openLane(launch);
+      if (initialApnsTap != null) openLane(initialApnsTap);
       await _restoreActions();
     } catch (_) {
       if (!_disposed) {
@@ -218,6 +233,8 @@ class NotificationCoordinator {
       await _dispatcher?.drain();
       if (!_disposed) {
         await _updateKeeper(requestPermission: requestKeeperPermission);
+        unawaited(ref.read(apnsServiceProvider).register());
+        unawaited(_syncApnsRegistrations());
       }
     } catch (_) {
       if (!_disposed) {
@@ -545,6 +562,39 @@ class NotificationCoordinator {
         );
   }
 
+  Future<void> _syncApnsRegistrations() async {
+    if (_disposed) return;
+    final apns = ref.read(apnsServiceProvider);
+    final token = apns.token;
+    if (!apns.supported || token == null || token.isEmpty) return;
+    final relayUrl = _settings.pushRelayUrl.isNotEmpty
+        ? _settings.pushRelayUrl
+        : kDefaultPushRelayUrl;
+    for (final serverId in _readyServers.toList()) {
+      if (_disposed) return;
+      final client = ref
+          .read(bridgeTransportProvider(serverId))
+          .asData
+          ?.value
+          ?.client;
+      if (client == null) continue;
+      try {
+        if (relayUrl.isEmpty) {
+          await client.unregisterPush(deviceToken: token);
+        } else {
+          await client.registerPush(
+            deviceToken: token,
+            relayUrl: relayUrl,
+            serverId: serverId,
+            sandbox: kDebugMode,
+          );
+        }
+      } catch (_) {
+        // Older bridges or offline relays must never disrupt active chat.
+      }
+    }
+  }
+
   void _notice(String title, {NotificationPayload? target}) {
     if (!_disposed && foreground) {
       ref
@@ -556,6 +606,8 @@ class NotificationCoordinator {
   void dispose() {
     _disposed = true;
     unawaited(_autoApprovals?.cancel());
+    unawaited(_apnsTokens?.cancel());
+    unawaited(_apnsTaps?.cancel());
     _permissionDecisions.clear();
     _connections?.close();
     _settingsSubscription?.close();

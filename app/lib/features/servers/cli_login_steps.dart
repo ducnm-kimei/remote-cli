@@ -12,6 +12,7 @@ import '../../core/agents/cli_login.dart';
 import '../../core/agents/ios_browser.dart';
 import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
+import '../lanes/bridge_connection_provider.dart';
 import '../lanes/claude_accounts.dart';
 
 typedef CliBrowserOpener = Future<void> Function(BuildContext context, Uri uri);
@@ -28,6 +29,22 @@ class CliLoginSteps extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final states = ref.watch(cliAuthProvider(serverId));
     final controller = ref.read(cliAuthProvider(serverId).notifier);
+    final bridgeAuth =
+        ref.watch(bridgeAuthStatusProvider(serverId)).asData?.value ??
+        const <AgentBackendId, bool>{};
+    for (final entry in bridgeAuth.entries) {
+      if (entry.value && !controller.needsLogin(entry.key)) {
+        final flow = controller.flowFor(entry.key);
+        if (flow != null &&
+            flow.state.phase != CliLoginPhase.loggedIn &&
+            flow.state.phase != CliLoginPhase.running &&
+            flow.state.phase != CliLoginPhase.verifying) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (context.mounted) flow.markLoggedIn();
+          });
+        }
+      }
+    }
     final accounts = (backendId == null || backendId == AgentBackendId.claude)
         ? ref.watch(claudeAccountInfoProvider(serverId)).asData?.value ??
               const <BridgeAccount>[]

@@ -340,6 +340,32 @@ class RcBridgeClient {
     );
   }
 
+  Future<void> registerPush({
+    required String deviceToken,
+    required String relayUrl,
+    required String serverId,
+    required bool sandbox,
+  }) async {
+    await request(
+      'POST',
+      '/push/register',
+      body: {
+        'deviceToken': deviceToken,
+        'relayUrl': relayUrl,
+        'serverId': serverId,
+        'sandbox': sandbox,
+      },
+    );
+  }
+
+  Future<void> unregisterPush({String? deviceToken}) async {
+    await request(
+      'POST',
+      '/push/unregister',
+      body: {'deviceToken': ?deviceToken},
+    );
+  }
+
   Future<Object?> request(
     String method,
     String path, {
@@ -390,7 +416,13 @@ class RcBridgeClient {
             }
             return raw.isEmpty ? null : jsonDecode(raw);
           }())
-          .timeout(timeout);
+          .timeout(
+            path == '/info' &&
+                    query['auth'] == 'true' &&
+                    timeout < const Duration(seconds: 25)
+                ? const Duration(seconds: 25)
+                : timeout,
+          );
       _requestFailures = 0;
       return result;
     } catch (error) {

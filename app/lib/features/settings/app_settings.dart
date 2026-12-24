@@ -17,6 +17,7 @@ class AppSettings {
     this.autoStopStaleLanes = true,
     this.staleLaneThresholdMinutes = 60,
     this.notificationDefaultsVersion = currentNotificationDefaultsVersion,
+    this.pushRelayUrl = '',
   });
 
   final Set<NotificationKind> disabledKinds;
@@ -29,6 +30,7 @@ class AppSettings {
   final bool autoStopStaleLanes;
   final int staleLaneThresholdMinutes;
   final int notificationDefaultsVersion;
+  final String pushRelayUrl;
 
   bool get needsNotificationDefaultsMigration =>
       notificationDefaultsVersion < currentNotificationDefaultsVersion;
@@ -64,6 +66,7 @@ class AppSettings {
     bool? autoStopStaleLanes,
     int? staleLaneThresholdMinutes,
     int? notificationDefaultsVersion,
+    String? pushRelayUrl,
   }) => AppSettings(
     disabledKinds: disabledKinds ?? this.disabledKinds,
     serverDisabledKinds: serverDisabledKinds ?? this.serverDisabledKinds,
@@ -80,6 +83,7 @@ class AppSettings {
         staleLaneThresholdMinutes ?? this.staleLaneThresholdMinutes,
     notificationDefaultsVersion:
         notificationDefaultsVersion ?? this.notificationDefaultsVersion,
+    pushRelayUrl: pushRelayUrl ?? this.pushRelayUrl,
   );
 
   String encode() => jsonEncode({
@@ -95,6 +99,7 @@ class AppSettings {
     'autoStopStaleLanes': autoStopStaleLanes,
     'staleLaneThresholdMinutes': staleLaneThresholdMinutes,
     'notificationDefaultsVersion': notificationDefaultsVersion,
+    if (pushRelayUrl.isNotEmpty) 'pushRelayUrl': pushRelayUrl,
   });
 
   factory AppSettings.decode(String encoded) {
@@ -128,6 +133,9 @@ class AppSettings {
       lastConnectedServerIds: json['lastConnectedServerIds'] is List
           ? (json['lastConnectedServerIds'] as List).whereType<String>().toSet()
           : const {},
+      pushRelayUrl: json['pushRelayUrl'] is String
+          ? (json['pushRelayUrl'] as String).trim()
+          : '',
     );
   }
 }

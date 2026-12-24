@@ -89,4 +89,7 @@ class SettingsController extends AsyncNotifier<AppSettings> {
   Future<void> markNotificationPermissionRequested() => _update(
     (current) => current.copyWith(notificationPermissionRequested: true),
   );
+
+  Future<void> setPushRelayUrl(String url) =>
+      _update((current) => current.copyWith(pushRelayUrl: url.trim()));
 }

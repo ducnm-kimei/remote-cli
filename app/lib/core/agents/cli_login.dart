@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 
 import '../bridge/bootstrap.dart';
 import '../bridge/models.dart';
@@ -323,7 +322,7 @@ class CliLoginService {
     this.ssh, {
     Future<String> Function()? loadScript,
     this.configDir,
-  }) : loadScript = loadScript ?? (() => rootBundle.loadString(rcBridgeAsset));
+  }) : loadScript = loadScript ?? loadRcBridgeScript;
   final SshConnection ssh;
   final String? configDir;
   final Future<String> Function() loadScript;
@@ -498,6 +497,15 @@ class CliLoginFlow extends ChangeNotifier {
     unawaited(_stop());
     _output.clear();
     _publish(const CliLoginState(phase: CliLoginPhase.choosing));
+  }
+
+  void markLoggedIn({bool apiKey = false}) {
+    if (_disposed || state.phase == CliLoginPhase.loggedIn) return;
+    ++_generation;
+    _verifying = false;
+    unawaited(_stop());
+    _output.clear();
+    _publish(CliLoginState(phase: CliLoginPhase.loggedIn, apiKey: apiKey));
   }
 
   Future<void> start() async {

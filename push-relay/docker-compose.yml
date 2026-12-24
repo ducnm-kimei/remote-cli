@@ -1,0 +1,15 @@
+services:
+  push-relay:
+    build: .
+    container_name: remote-cli-push-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      PORT: "8787"
+      APNS_TEAM_ID: "QD7698TVHB"
+      APNS_BUNDLE_ID: "vn.kimei.remotecli.app"
+      APNS_KEY_ID: "${APNS_KEY_ID}"
+      APNS_PRIVATE_KEY_PATH: "/run/secrets/apns.p8"
+    volumes:
+      - ./apns.p8:/run/secrets/apns.p8:ro
