@@ -44,6 +44,7 @@ OpencodeEvent eventFor(NotificationKind kind) => OpencodeEvent(
         'title': 'Sửa API',
         'directory': '/repo/project',
         'projectID': 'p',
+        'time': {'created': now.millisecondsSinceEpoch},
       },
     },
     NotificationKind.idle => {'sessionID': 'lane'},
