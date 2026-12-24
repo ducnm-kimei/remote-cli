@@ -861,6 +861,8 @@ class CodexSessionsTest(unittest.TestCase):
         self.assertEqual(info["compatibility"], "app-server-v2-0.174.0")
         self.assertEqual(info["capabilities"]["protocol"], "app-server-v2-0.174.0")
         self.assertTrue((self.work / "codex-workspace-fixture").is_file())
+        self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages")[0], 200)
+        self.assertTrue(any(row.get("method") == "thread/items/list" for row in self.audit()))
 
     def test_partial_answer_phase_is_accepted_without_becoming_the_final_answer(self):
         at = int(time.time()) - 600
@@ -871,6 +873,72 @@ class CodexSessionsTest(unittest.TestCase):
         value = self.request("GET", "/sessions/" + sid)[1]
         self.assertFalse(self.bridge.codex.unsupported)
         self.assertNotEqual(value.get("lastAssistantResponseId"), "partial-answer")
+
+    def test_codex_01773_recovers_paginated_desktop_history_and_can_resume(self):
+        self.check_turn_history("0.177.3")
+
+    def test_codex_01774_recovers_paginated_desktop_history_and_can_resume(self):
+        self.check_turn_history("0.177.4")
+
+    def check_turn_history(self, version):
+        native_hash = "07815987d36dbce253fcbc4d09a1cc1e375c724be0ebd4a7eb42df714cd2d890"
+        schema = ('{"fixture":"codex-v2-%s"}\n' % version).encode()
+        at = int(time.time()) - 600
+        turns = [{"id": f"turn-{i}", "status": "completed", "startedAt": at + i,
+                  "completedAt": at + i + 1, "itemsView": "full", "items": [
+                      {"id": f"input-{i}", "type": "userMessage", "clientId": f"client-{i}",
+                       "content": [{"type": "text", "text": "Synthetic input"}]},
+                      {"id": f"answer-{i}", "type": "agentMessage", "text": "Synthetic answer",
+                       "phase": "final_answer", "startedAtMs": (at + i) * 1000 + 10}]}
+                 for i in range(3)]
+        sid = self.native_thread(source="vscode", turns=turns)
+        self.processes[456] = {"ppid": 1, "started": 1, "backend": "codex",
+                               "server": True, "rollouts": {sid[4:]}}
+        with mock.patch.dict(os.environ, {"CODEX_FIXTURE_VERSION": version}), mock.patch.object(
+                rc, "CODEX_PROTOCOLS", {hashlib.sha256(schema).hexdigest(): "app-server-v2-0.177.3"}):
+            code, latest = self.request("GET", "/sessions/" + sid + "/messages?limit=3")
+            self.assertEqual(code, 200, latest)
+            self.assertEqual([message["id"] for message in latest], ["answer-1", "client-2", "answer-2"])
+            self.assertEqual(latest[-1]["createdAt"], rc.timestamp(at + 2 + 0.01))
+            code, older = self.request("GET", "/sessions/" + sid + "/messages?limit=3&before=answer-1")
+            self.assertEqual(code, 200, older)
+            self.assertEqual([message["id"] for message in older], ["client-0", "answer-0", "client-1"])
+            code, error = self.prompt(sid)
+            self.assertEqual(code, 409)
+            self.assertEqual(error["error"]["code"], "terminal_busy")
+            self.assertFalse(any(row.get("method") == "thread/resume" for row in self.audit()))
+            del self.processes[456]
+            self.assertEqual(self.bridge.codex.models()[0]["inputModalities"], ["text", "image"])
+            self.assertEqual(self.request("POST", "/sessions/" + sid + "/attach", {}),
+                             (200, {"attached": True, "status": "started"}))
+            self.assertEqual(self.prompt(sid)[0], 202)
+            self.done(sid)
+            code, after = self.request("GET", "/sessions/" + sid + "/messages?limit=6")
+            self.assertEqual(code, 200, after)
+            answers = [message for message in after if message["id"].startswith("answer-")
+                       and message["parts"][0].get("text") == "Fixture answer"]
+            self.assertEqual(len(answers), 1)
+            self.assertTrue(answers[0]["turnComplete"])
+            self.assertFalse(self.bridge.codex.unsupported)
+        audit = self.audit()
+        self.assertEqual(self.surveyed_protocols.get(native_hash), "app-server-v2-0.177.3")
+        self.assertTrue(any(row.get("method") == "thread/turns/list" and row["params"].get("cursor")
+                            for row in audit))
+        self.assertFalse(any(row.get("method") == "thread/items/list" for row in audit))
+        self.assertTrue(all(row["params"]["threadId"] == sid[4:] for row in audit
+                            if row.get("method") in ("thread/resume", "turn/start")))
+
+    def test_turn_history_rejects_summary_or_missing_items(self):
+        self.bridge.codex.protocol = rc.CODEX_TURN_HISTORY_PROTOCOL
+        for turn in ({"itemsView": "summary", "items": []}, {"items": []},
+                     {"itemsView": "full", "items": None}):
+            with self.subTest(turn=turn), mock.patch.object(self.bridge.codex, "pages", return_value=[[turn]]):
+                with self.assertRaises(rc.ApiError) as error:
+                    list(self.bridge.codex.history_items("fixture-native"))
+                self.assertEqual(error.exception.code, "codex_protocol_unsupported")
+
+    def test_bridge_release_version(self):
+        self.assertEqual(rc.VERSION, "1.6.2")
 
     def test_daemon_and_unrelated_cwd_writers_do_not_block_display_write_or_archive(self):
         sid, archived = self.native_thread(), self.native_thread()
