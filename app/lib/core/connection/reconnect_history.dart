@@ -14,7 +14,20 @@ const _reasons = {
   'replacement_ready',
   'replacement_timeout',
   'manual_retry',
+  'app_resumed',
+  'server_reconnect',
+  'transport_lost',
 };
+
+class AppForeground extends Notifier<bool> {
+  @override
+  bool build() => true;
+  void set(bool value) => state = value;
+}
+
+final appForegroundProvider = NotifierProvider<AppForeground, bool>(
+  AppForeground.new,
+);
 
 final reconnectHistoryProvider =
     NotifierProvider.family<ReconnectHistory, List<SshPathEvent>, String>(
@@ -54,7 +67,24 @@ class ReconnectHistory extends Notifier<List<SshPathEvent>> {
             .firstOrNull;
         final at = DateTime.tryParse('${row['at']}');
         if (path != null && at != null) {
-          restored.add(SshPathEvent(path, row['reason'] as String, at));
+          restored.add(
+            SshPathEvent(
+              path,
+              row['reason'] as String,
+              at,
+              inForeground: row['foreground'] is bool
+                  ? row['foreground'] as bool
+                  : null,
+              backgroundMilliseconds:
+                  row['backgroundMs'] is int &&
+                      (row['backgroundMs'] as int) >= 0
+                  ? row['backgroundMs'] as int
+                  : null,
+              trigger: _reasons.contains(row['trigger'])
+                  ? row['trigger'] as String
+                  : null,
+            ),
+          );
         }
       }
       state = _bounded([...restored, ...state]);
@@ -65,6 +95,14 @@ class ReconnectHistory extends Notifier<List<SshPathEvent>> {
 
   void record(SshPathEvent event) {
     if (!_reasons.contains(event.reason)) return;
+    event = SshPathEvent(
+      event.path,
+      event.reason,
+      event.at,
+      inForeground: event.inForeground ?? ref.read(appForegroundProvider),
+      backgroundMilliseconds: event.backgroundMilliseconds?.clamp(0, 1 << 53),
+      trigger: _reasons.contains(event.trigger) ? event.trigger : null,
+    );
     state = _bounded([...state, event]);
     _writing = _writing
         .then((_) async {
@@ -80,6 +118,11 @@ class ReconnectHistory extends Notifier<List<SshPathEvent>> {
                       'path': row.path.name,
                       'reason': row.reason,
                       'at': row.at.toUtc().toIso8601String(),
+                      if (row.inForeground != null)
+                        'foreground': row.inForeground,
+                      if (row.backgroundMilliseconds != null)
+                        'backgroundMs': row.backgroundMilliseconds,
+                      if (row.trigger != null) 'trigger': row.trigger,
                     },
                 ]),
               );

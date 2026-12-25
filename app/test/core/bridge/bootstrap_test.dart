@@ -1,12 +1,17 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/bridge/bootstrap.dart';
 import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/ssh/local_forwarder.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/lanes/bridge_connection_provider.dart';
 
+import '../../support/fake_connection_manager.dart';
 import '../../support/fake_ssh.dart';
 
 class MemorySecrets implements SecureStore {
@@ -1629,6 +1634,95 @@ print(json.dumps(config))
       await server.close(force: true);
     }
   });
+
+  for (final status in [503, 401]) {
+    test(
+      '/info HTTP $status survives bootstrap with the correct retry policy',
+      () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        var responseStatus = status;
+        server.listen((request) async {
+          expect(request.uri.path, '/info');
+          request.response.statusCode = responseStatus;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            responseStatus == 200
+                ? healthy.split('\n').first
+                : '{"error":{"code":"http_error","message":"raw-info-body"}}',
+          );
+          await request.response.close();
+        });
+        final exec = FakeExecutor((command) {
+          if (command == RcBridgeBootstrap.pythonCommand) {
+            return execOutput('Python 3.9.1');
+          }
+          if (command == RcBridgeBootstrap.uploadCommand) {
+            return execOutput('unchanged $sha');
+          }
+          return execOutput(healthy);
+        });
+        final store = MemorySecrets();
+        final tunnels = <FakeBridgeForwarder>[];
+        final manager = FakeConnectionManager({
+          'a': const ServerConnection(status: ConnectionStatus.ready),
+        })..sshConnections['a'] = FakeSshConnection();
+        final container = ProviderContainer(
+          overrides: [
+            connectionManagerProvider.overrideWith(() => manager),
+            openBridgeProvider.overrideWithValue((_, id) {
+              final tunnel = FakeBridgeForwarder(server.port);
+              tunnels.add(tunnel);
+              return RcBridgeBootstrap(
+                exec,
+                secureStore: store,
+                serverId: id,
+                loadScript: () async => 'script',
+              ).connect(forwarder: tunnel);
+            }),
+          ],
+        );
+        addTearDown(container.dispose);
+        final provider = bridgeTransportProvider('a');
+        final subscription = container.listen(provider, (_, _) {});
+        await expectLater(
+          container.read(provider.future),
+          throwsA(
+            isA<BridgeOpenException>()
+                .having((error) => error.status, 'HTTP status', status)
+                .having(
+                  (error) => '$error',
+                  'message',
+                  isNot(contains('raw-info-body')),
+                ),
+          ),
+        );
+        expect(tunnels.single.closed, isTrue);
+        responseStatus = 200;
+
+        if (status == 503) {
+          final recovered = Completer<RcBridgeConnection>();
+          final recovery = container.listen(provider, (_, next) {
+            if (next.asData?.value case final connection?) {
+              recovered.complete(connection);
+            }
+          });
+          addTearDown(recovery.close);
+          expect(
+            (await recovered.future.timeout(const Duration(seconds: 8)))
+                .info
+                .pid,
+            42,
+          );
+          expect(tunnels, hasLength(2));
+        } else {
+          await Future<void>.delayed(const Duration(milliseconds: 5500));
+          expect(subscription.read().hasError, isTrue);
+          expect(tunnels, hasLength(1));
+        }
+      },
+    );
+  }
 
   test('every bootstrap code maps to an explicit open stage', () {
     expect(RcBridgeBootstrap.stageFor('python_missing'), BridgeOpenStage.ssh);

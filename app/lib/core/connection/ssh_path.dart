@@ -6,10 +6,20 @@ import '../ssh/ssh_keepalive.dart';
 enum SshPathKind { urgent, bulk }
 
 class SshPathEvent {
-  const SshPathEvent(this.path, this.reason, this.at);
+  const SshPathEvent(
+    this.path,
+    this.reason,
+    this.at, {
+    this.inForeground,
+    this.backgroundMilliseconds,
+    this.trigger,
+  });
   final SshPathKind path;
   final String reason;
   final DateTime at;
+  final bool? inForeground;
+  final int? backgroundMilliseconds;
+  final String? trigger;
 }
 
 /// Races a replacement against the existing socket. No request timeout can

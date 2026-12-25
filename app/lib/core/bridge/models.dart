@@ -398,9 +398,10 @@ class ClaudeAccountQuota {
 enum BridgeOpenStage { ssh, bootstrap, register, tunnel, info }
 
 class BridgeOpenException implements Exception {
-  const BridgeOpenException(this.stage, this.code);
+  const BridgeOpenException(this.stage, this.code, {this.status});
   final BridgeOpenStage stage;
   final String? code;
+  final int? status;
 
   String get message => switch (stage) {
     BridgeOpenStage.ssh => 'Không mở được SSH tới server để chuẩn bị bridge. Hãy kiểm tra kết nối rồi thử lại.',

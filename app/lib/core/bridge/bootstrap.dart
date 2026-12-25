@@ -982,7 +982,11 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
     try {
       await ensureServer();
     } on RcBridgeException catch (error) {
-      throw BridgeOpenException(stageFor(error.code), error.code);
+      throw BridgeOpenException(
+        stageFor(error.code),
+        error.code,
+        status: error.status,
+      );
     }
     // Never fails the connection: a missing rcc only disables terminal input.
     final rcc = await _bind(
@@ -1030,7 +1034,11 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
     } on RcBridgeException catch (error) {
       await client?.close();
       await tunnel.close();
-      throw BridgeOpenException(stageFor(error.code), error.code);
+      throw BridgeOpenException(
+        stageFor(error.code),
+        error.code,
+        status: error.status,
+      );
     } catch (error) {
       final stage = client == null
           ? BridgeOpenStage.tunnel

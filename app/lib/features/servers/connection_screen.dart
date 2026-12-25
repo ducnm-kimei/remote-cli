@@ -27,6 +27,8 @@ String _reconnectReason(String reason) => switch (reason) {
   'replacement_timeout' => 'Mất kết nối sau hạn phục hồi',
   'manual_retry' => 'Thử lại thủ công',
   'app_resumed' => 'Mở lại ứng dụng',
+  'server_reconnect' => 'Nối lại toàn bộ server',
+  'transport_lost' => 'Gián đoạn kết nối SSH',
   _ => 'Kết nối lại',
 };
 
@@ -479,9 +481,18 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                         ListTile(
                           dense: true,
                           title: Text(
-                            'Đường ${event.path.name == 'urgent' ? 'gấp' : 'tải'} · ${_reconnectReason(event.reason)}',
+                            '${event.reason == 'app_resumed' || event.reason == 'server_reconnect' ? '' : 'Đường ${event.path.name == 'urgent' ? 'gấp' : 'tải'} · '}${_reconnectReason(event.reason)}'
+                            '${event.trigger == null ? '' : ' · ${_reconnectReason(event.trigger!)}'}',
                           ),
-                          subtitle: Text(event.at.toLocal().toIso8601String()),
+                          subtitle: Text(
+                            '${event.at.toLocal().toIso8601String()} · '
+                            '${event.inForeground == null
+                                ? 'Không rõ trạng thái app (bản cũ)'
+                                : event.inForeground!
+                                ? 'App ở trước'
+                                : 'App ở nền'}'
+                            '${event.backgroundMilliseconds == null ? '' : ' · Đã ở nền ${(event.backgroundMilliseconds! / 1000).toStringAsFixed(1)} giây'}',
+                          ),
                         ),
                     ],
                   ),
