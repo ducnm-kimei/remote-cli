@@ -2283,10 +2283,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           ),
                         ),
                       SlowNetworkNotice(connection: serverConnection),
-                      if (recovering) const Text('Đang nối lại…'),
-                      if (!recovering &&
-                          serverConnection.status ==
+                      if (recovering &&
+                          (!state.connected || state.error != null) &&
+                          serverConnection.status !=
                               ConnectionStatus.reconnecting)
+                        const Text('Đang nối lại…'),
+                      if (serverConnection.status ==
+                          ConnectionStatus.reconnecting)
                         ReconnectingBanner(
                           connection: serverConnection,
                           onRetry: () => ref
@@ -2315,8 +2318,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             ],
                           ),
                         ),
-                      if (!recovering &&
-                          state.connected &&
+                      if (state.connected &&
                           state.synchronizing &&
                           state.error == null)
                         const Text('Đang đồng bộ lại với server…'),

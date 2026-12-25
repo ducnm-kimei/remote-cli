@@ -16,7 +16,7 @@ final additionalBackendLanesProvider =
       (ref, serverId) => const {},
     );
 
-final laneRecoveryNoticeProvider = Provider.family<bool, String>((
+final laneRecoveryNoticeProvider = Provider.autoDispose.family<bool, String>((
   ref,
   serverId,
 ) {

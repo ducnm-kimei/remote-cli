@@ -234,17 +234,18 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                 ],
               ),
             SlowNetworkNotice(connection: connection),
-            if (recovering)
+            if (recovering &&
+                state.error != null &&
+                connection.status != ConnectionStatus.reconnecting)
               const _StatusBanner(icon: Icons.sync, message: 'Đang nối lại…'),
-            if (!recovering &&
-                connection.status == ConnectionStatus.reconnecting)
+            if (connection.status == ConnectionStatus.reconnecting)
               ReconnectingBanner(
                 connection: connection,
                 onRetry: () => ref
                     .read(connectionManagerProvider.notifier)
                     .retryNow(widget.serverId),
               ),
-            if (!recovering &&
+            if (!(recovering && state.error != null) &&
                 state.reconnecting &&
                 connection.status != ConnectionStatus.reconnecting)
               const _StatusBanner(

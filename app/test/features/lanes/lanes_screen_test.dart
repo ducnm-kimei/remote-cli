@@ -217,6 +217,25 @@ void main() {
       await tester.pump();
       expect(find.text('Đang nối lại…'), findsOneWidget);
       expect(find.text(error), findsNothing);
+      final manager = container.read(
+        connectionManagerProvider.notifier,
+      ) as FakeConnectionManager;
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.reconnecting,
+          reconnectAttempt: 2,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Đang kết nối lại… (lần 2)'), findsOneWidget);
+      expect(find.text('Đang nối lại…'), findsNothing);
+      expect(find.text(error), findsNothing);
+      manager.emit(
+        server.id,
+        const ServerConnection(status: ConnectionStatus.ready),
+      );
+      await tester.pump();
       expect(
         container.read(lanesControllerProvider(server.id)).lanes.keys.toSet(),
         before,
