@@ -1,6 +1,5 @@
 import Flutter
 import UIKit
-import CoreLocation
 import UserNotifications
 import flutter_local_notifications
 #if canImport(ActivityKit)
@@ -9,7 +8,9 @@ import ActivityKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
-  private let backgroundAuthorization = CLLocationManager()
+  private var apnsChannel: FlutterMethodChannel?
+  private var apnsDeviceToken: String?
+  private var pendingTapPayload: [String: String]?
 
   override func application(
     _ application: UIApplication,
@@ -19,22 +20,95 @@ import ActivityKit
     FlutterLocalNotificationsPlugin.setPluginRegistrantCallback { registry in
       GeneratedPluginRegistrant.register(with: registry)
     }
+    if let remote = launchOptions?[.remoteNotification] as? [AnyHashable: Any],
+      let payload = Self.extractPushTarget(from: remote) {
+      pendingTapPayload = payload
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+  ) {
+    let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+    apnsDeviceToken = token
+    DispatchQueue.main.async { [weak self] in
+      self?.apnsChannel?.invokeMethod("onToken", arguments: token)
+    }
+    super.application(application, didRegisterForRemoteNotificationsWithDeviceToken: deviceToken)
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    super.application(application, didFailToRegisterForRemoteNotificationsWithError: error)
+  }
+
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    if response.notification.request.trigger is UNPushNotificationTrigger,
+      let payload = Self.extractPushTarget(from: response.notification.request.content.userInfo) {
+      if let channel = apnsChannel {
+        DispatchQueue.main.async {
+          channel.invokeMethod("onTap", arguments: payload)
+        }
+      } else {
+        pendingTapPayload = payload
+      }
+      completionHandler()
+      return
+    }
+    super.userNotificationCenter(center, didReceive: response, withCompletionHandler: completionHandler)
+  }
+
+  private static func extractPushTarget(from userInfo: [AnyHashable: Any]) -> [String: String]? {
+    guard let serverId = userInfo["serverId"] as? String, !serverId.isEmpty,
+      let sessionId = userInfo["sessionId"] as? String, !sessionId.isEmpty else {
+      return nil
+    }
+    return ["serverId": serverId, "sessionId": sessionId]
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "RemoteCliBackground")!
     FlutterMethodChannel(name: "rc.background", binaryMessenger: registrar.messenger())
-      .setMethodCallHandler { [weak self] call, result in
-        guard call.method == "requestAlwaysAuthorization" else {
+      .setMethodCallHandler { call, result in
+        guard call.method == "openAppSettings",
+          let url = URL(string: UIApplication.openSettingsURLString) else {
           result(FlutterMethodNotImplemented)
           return
         }
-        // Geolocator requests When In Use first; its public API cannot upgrade it.
-        self?.backgroundAuthorization.requestAlwaysAuthorization()
-        result(nil)
+        DispatchQueue.main.async {
+          UIApplication.shared.open(url, options: [:]) { opened in
+            result(opened)
+          }
+        }
       }
+    let apns = FlutterMethodChannel(name: "rc.apns", binaryMessenger: registrar.messenger())
+    apnsChannel = apns
+    apns.setMethodCallHandler { [weak self] call, result in
+      switch call.method {
+      case "register":
+        DispatchQueue.main.async {
+          UIApplication.shared.registerForRemoteNotifications()
+          result(self?.apnsDeviceToken)
+        }
+      case "getToken":
+        result(self?.apnsDeviceToken)
+      case "getInitialTap":
+        let payload = self?.pendingTapPayload
+        self?.pendingTapPayload = nil
+        result(payload)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
     FlutterMethodChannel(name: "rc.notifications", binaryMessenger: registrar.messenger())
       .setMethodCallHandler { call, result in
         if call.method == "getPermissionState" {

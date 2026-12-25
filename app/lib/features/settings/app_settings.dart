@@ -29,6 +29,7 @@ class AppSettings {
     this.autoStopStaleLanes = true,
     this.staleLaneThresholdMinutes = 60,
     this.notificationDefaultsVersion = currentNotificationDefaultsVersion,
+    this.pushRelayUrl = '',
     this.speechLocale = defaultSpeechLocale,
     this.speechSilenceSeconds = defaultSpeechSilenceSeconds,
     this.liveActivityMode = LiveActivityMode.auto,
@@ -47,6 +48,7 @@ class AppSettings {
   final bool autoStopStaleLanes;
   final int staleLaneThresholdMinutes;
   final int notificationDefaultsVersion;
+  final String pushRelayUrl;
   final String speechLocale;
   final int speechSilenceSeconds;
   final LiveActivityMode liveActivityMode;
@@ -87,6 +89,7 @@ class AppSettings {
     bool? autoStopStaleLanes,
     int? staleLaneThresholdMinutes,
     int? notificationDefaultsVersion,
+    String? pushRelayUrl,
     String? speechLocale,
     int? speechSilenceSeconds,
     LiveActivityMode? liveActivityMode,
@@ -108,6 +111,7 @@ class AppSettings {
         staleLaneThresholdMinutes ?? this.staleLaneThresholdMinutes,
     notificationDefaultsVersion:
         notificationDefaultsVersion ?? this.notificationDefaultsVersion,
+    pushRelayUrl: pushRelayUrl ?? this.pushRelayUrl,
     speechLocale: speechLocale ?? this.speechLocale,
     speechSilenceSeconds: speechSilenceSeconds ?? this.speechSilenceSeconds,
     liveActivityMode: liveActivityMode ?? this.liveActivityMode,
@@ -129,6 +133,7 @@ class AppSettings {
     'autoStopStaleLanes': autoStopStaleLanes,
     'staleLaneThresholdMinutes': staleLaneThresholdMinutes,
     'notificationDefaultsVersion': notificationDefaultsVersion,
+    if (pushRelayUrl.isNotEmpty) 'pushRelayUrl': pushRelayUrl,
     'speechLocale': speechLocale,
     'speechSilenceSeconds': speechSilenceSeconds,
     'liveActivityMode': liveActivityMode.name,
@@ -167,8 +172,10 @@ class AppSettings {
       lastConnectedServerIds: json['lastConnectedServerIds'] is List
           ? (json['lastConnectedServerIds'] as List).whereType<String>().toSet()
           : const {},
-      speechLocale:
-          supportedSpeechLocales.contains(json['speechLocale'])
+      pushRelayUrl: json['pushRelayUrl'] is String
+          ? (json['pushRelayUrl'] as String).trim()
+          : '',
+      speechLocale: supportedSpeechLocales.contains(json['speechLocale'])
           ? json['speechLocale'] as String
           : defaultSpeechLocale,
       speechSilenceSeconds: json['speechSilenceSeconds'] is int

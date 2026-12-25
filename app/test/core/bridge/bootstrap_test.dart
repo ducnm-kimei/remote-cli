@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/bridge/bootstrap.dart';
 import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
@@ -502,7 +501,7 @@ void main() {
     'bundle asset is byte-identical to the canonical server script',
     () async {
       expect(
-        await rootBundle.loadString(rcBridgeAsset),
+        await loadRcBridgeScript(),
         await File('../bridge/rc_bridge.py').readAsString(),
       );
     },

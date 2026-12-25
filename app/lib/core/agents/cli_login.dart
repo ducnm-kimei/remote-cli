@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 
 import '../bridge/bootstrap.dart';
 import '../bridge/models.dart';
@@ -406,7 +405,7 @@ class CliLoginService {
     this.ssh, {
     Future<String> Function()? loadScript,
     this.configDir,
-  }) : loadScript = loadScript ?? (() => rootBundle.loadString(rcBridgeAsset));
+  }) : loadScript = loadScript ?? loadRcBridgeScript;
   final SshConnection ssh;
   final String? configDir;
   final Future<String> Function() loadScript;
@@ -675,7 +674,9 @@ class CliLoginFlow extends ChangeNotifier {
                 if (id == AgentBackendId.antigravity) {
                   // Allow agy login --no-browser to finish writing its token file before stopping PTY.
                   Future<void>.delayed(const Duration(seconds: 2), () {
-                    if (!_disposed && generation == _generation && !_verifying) {
+                    if (!_disposed &&
+                        generation == _generation &&
+                        !_verifying) {
                       unawaited(_verify(generation));
                     }
                   });

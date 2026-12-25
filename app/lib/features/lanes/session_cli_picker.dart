@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart' show Icons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/agent_backend.dart';
@@ -44,6 +45,9 @@ final sessionReadyBackendsProvider =
           .where((item) => item.id == serverId)
           .firstOrNull;
       final auth = ref.watch(cliAuthProvider(serverId));
+      final bridgeAuth =
+          ref.watch(bridgeAuthStatusProvider(serverId)).asData?.value ??
+          const <AgentBackendId, bool>{};
       final accounts =
           ref.watch(claudeAccountInfoProvider(serverId)).asData?.value ??
           ref.watch(claudeAccountsProvider(serverId)) ??
@@ -59,6 +63,7 @@ final sessionReadyBackendsProvider =
                           (account) =>
                               !account.hidden && account.loggedIn == true,
                         )) ||
+                    bridgeAuth[id] == true ||
                     auth[id]?.phase == CliLoginPhase.loggedIn ||
                     connection?.backends[id]?.login ==
                         AgentLoginStatus.loggedIn ||
@@ -150,6 +155,7 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
           ref.invalidate(bridgeTransportProvider(widget.serverId));
         }
         ref.read(retryBridgeDiscoveryProvider(widget.serverId))();
+        ref.invalidate(bridgeAuthStatusProvider(widget.serverId));
       }
     } catch (_) {
       if (mounted) {
@@ -348,7 +354,7 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
                           const CupertinoActivityIndicator()
                         else if (isReady && widget.selected == id)
                           const Icon(
-                            CupertinoIcons.check_mark,
+                            Icons.check,
                             color: IosColors.accent,
                           )
                         else if (!isReady)

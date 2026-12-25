@@ -47,7 +47,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -4221,7 +4221,8 @@ def agy_login_status_detail(binary, environment, cancel=None):
                 if email_match:
                     result["email"] = email_match.group(0)[:256]
                 return result
-            if re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)", plain, re.I):
+            if (re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", plain, re.I)
+                    and re.search(r"\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)", plain, re.I)):
                 email_match = re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", plain, re.I)
                 result = {"loggedIn": True}
                 if email_match:
@@ -7034,9 +7035,10 @@ class OpencodeVersionCache:
 
 
 class EventBus:
-    def __init__(self):
+    def __init__(self, on_unobserved=None):
         self.lock = threading.Lock()
         self.listeners = set()
+        self.on_unobserved = on_unobserved
         self.on_subscribe = None
         # Bumped by every event that can change a session row: cached list pages made
         # before it are stale (see Bridge.session_page_coalesced).
@@ -7067,6 +7069,7 @@ class EventBus:
         event = {"id": str(uuid.uuid4()), "type": kind, "backend": backend,
                  "sessionId": sid, "at": now(), "data": data}
         with self.lock:
+            has_listeners = bool(self.listeners)
             if kind.startswith(("session.", "worker.")):
                 self.generation += 1
             for channel in list(self.listeners):
@@ -7078,6 +7081,8 @@ class EventBus:
                     while not channel.empty():
                         channel.get_nowait()
                     channel.put_nowait(None)
+        if not has_listeners and self.on_unobserved is not None:
+            self.on_unobserved(event)
 
     def close(self):
         with self.lock:
@@ -7086,6 +7091,125 @@ class EventBus:
                     channel.get_nowait()
                 channel.put_nowait(None)
             self.listeners.clear()
+
+
+class PushDispatcher:
+    """Delivers privacy-preserving summary alerts to an HTTPS APNs push relay when no SSE client is attached."""
+
+    def __init__(self, state_dir, sender=None):
+        self.path = Path(state_dir) / "push.json"
+        self.lock = threading.Lock()
+        self.cooldown = {}
+        self.sender = sender or self._post
+        self.targets = self._load()
+
+    def _load(self):
+        try:
+            if self.path.exists() and not self.path.is_symlink():
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_file(self.path, encode(self.targets))
+
+    def register(self, body):
+        token = body.get("deviceToken")
+        relay = body.get("relayUrl")
+        server_id = body.get("serverId")
+        sandbox = bool(body.get("sandbox", False))
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-fA-F]{32,256}", token):
+            raise ApiError(400, "invalid_device_token", "Device token APNs không hợp lệ.")
+        if not isinstance(relay, str) or len(relay) > 512:
+            raise ApiError(400, "invalid_relay_url", "URL Push Relay không hợp lệ.")
+        parsed = urlsplit(relay.strip())
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ApiError(400, "invalid_relay_url", "URL Push Relay phải dùng HTTPS.")
+        if not isinstance(server_id, str) or not 1 <= len(server_id) <= 128:
+            raise ApiError(400, "invalid_server_id", "Thiếu serverId hợp lệ.")
+        with self.lock:
+            self.targets[token.lower()] = {
+                "relayUrl": relay.strip().rstrip("/"),
+                "serverId": server_id,
+                "sandbox": sandbox,
+            }
+            self._save()
+        return {"ok": True}
+
+    def unregister(self, body):
+        token = body.get("deviceToken")
+        with self.lock:
+            if isinstance(token, str) and token:
+                self.targets.pop(token.lower(), None)
+            else:
+                self.targets.clear()
+            self._save()
+        return {"ok": True}
+
+    def notify(self, event):
+        kind = event.get("type")
+        sid = event.get("sessionId") or ""
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        backend = event.get("backend") or "claude"
+        label = "Antigravity" if backend == "antigravity" else "Claude Code"
+        interruption = "active"
+        if kind == "permission.asked":
+            title, body, interruption = f"{label}: Cần duyệt quyền", "Agent đang chờ bạn cho phép thao tác.", "time-sensitive"
+        elif kind == "question.asked":
+            title, body, interruption = f"{label}: Có câu hỏi", "Mở ứng dụng để trả lời câu hỏi.", "time-sensitive"
+        elif kind == "session.error":
+            title, body, interruption = f"{label}: Phiên gặp lỗi", "Mở ứng dụng để xem chi tiết.", "time-sensitive"
+        elif kind == "session.status" and data.get("status") == "idle":
+            title, body = f"{label}: Hoàn tất", "Agent đã trả lời xong."
+        else:
+            return
+        with self.lock:
+            if not self.targets:
+                return
+            if kind == "session.status":
+                now_m = time.monotonic()
+                if now_m - self.cooldown.get(sid, 0) < 10:
+                    return
+                self.cooldown[sid] = now_m
+            snapshot = list(self.targets.items())
+        for token, cfg in snapshot:
+            payload = {
+                "deviceToken": token,
+                "sandbox": bool(cfg.get("sandbox", False)),
+                "title": title,
+                "body": body,
+                "serverId": cfg.get("serverId", ""),
+                "sessionId": sid,
+                "eventType": kind,
+                "interruptionLevel": interruption,
+            }
+            threading.Thread(
+                target=self._send_safe,
+                args=(cfg["relayUrl"] + "/v1/push", payload),
+                daemon=True,
+            ).start()
+
+    def _send_safe(self, url, payload):
+        try:
+            self.sender(url, payload)
+        except Exception:
+            pass  # Never log tokens or disrupt bridge threads on relay outage.
+
+    @staticmethod
+    def _post(url, payload):
+        import urllib.request
+        req = urllib.request.Request(
+            url,
+            data=encode(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as response:
+            response.read(256)
 
 
 class AgyACP:
@@ -9462,8 +9586,10 @@ class CodexTurn:
     def finish(self, status, turn=None):
         self.bridge.reject_permissions(self.sid, "Lượt Codex đã kết thúc.", cancelled=True)
         turn = turn or {"status": status, "items": [item for item, _ in self.items.values()]}
-        # Completion notifications may be summaries; use the full item frames
-        # collected from item/started and item/completed instead.
+        # turn/completed can omit or summarize items; its view does not describe
+        # the full item frames collected from item/started and item/completed.
+        if turn.get("itemsView", "full") not in ("full", "summary", "notLoaded"):
+            raise codex_protocol_error()
         turn = dict(turn, itemsView="full", items=[item for item, _ in self.items.values()])
         at = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else now()
         final = self.adapter.final_item(turn)
@@ -12407,7 +12533,8 @@ class Bridge:
         self.binary = None if self.claude_disabled else binary or find_claude()
         self.info_cache = None
         self.info_at = 0
-        self.bus = EventBus()
+        self.push = PushDispatcher(self.state)
+        self.bus = EventBus(on_unobserved=self.push.notify)
         with self.lock:
             self.helper_ids = {row[0] for row in self.db.execute("SELECT native FROM handoff_helpers")}
         self.agy = AntigravityAdapter(self, agy_binary, agy_env)
@@ -16449,7 +16576,8 @@ class Bridge:
                         prior and prior[0] == row.get("started") and prior[1].startswith("codex:")):
                     native = prior[1].split(":", 1)[1]
                 if (not native and not ambiguous_files and backend == "codex" and headless and
-                        not row.get("server") and not row.get("resumed")):
+                        not row.get("server") and not row.get("resumed") and
+                        isinstance(row.get("started"), (int, float))):
                     recent = [(candidate, directory) for candidate, directory, created in codex_candidates
                               if 0 <= created - row["started"] <= 5]
                     cwd = codex_cwd(pid) if recent else None
@@ -24822,6 +24950,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.view_session(path[1], interactive=body.get("interactive") is True))
                 elif len(path) == 3 and path[0] == "permissions" and path[2] == "reply":
                     self.respond(200, bridge.reply(path[1], self.body()))
+                elif path == ["push", "register"]:
+                    self.respond(200, bridge.push.register(self.body()))
+                elif path == ["push", "unregister"]:
+                    self.respond(200, bridge.push.unregister(self.body()))
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
         except ApiError as error:

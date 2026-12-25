@@ -91,13 +91,13 @@ class SettingsController extends AsyncNotifier<AppSettings> {
     (current) => current.copyWith(notificationPermissionRequested: true),
   );
 
+  Future<void> setPushRelayUrl(String url) =>
+      _update((current) => current.copyWith(pushRelayUrl: url.trim()));
   Future<void> setSpeechLocale(String locale) =>
       _update((current) => current.copyWith(speechLocale: locale));
 
   Future<void> setSpeechSilenceSeconds(int seconds) => _update(
-    (current) => current.copyWith(
-      speechSilenceSeconds: seconds.clamp(2, 10),
-    ),
+    (current) => current.copyWith(speechSilenceSeconds: seconds.clamp(2, 10)),
   );
 
   Future<void> setLiveActivityMode(LiveActivityMode mode) =>

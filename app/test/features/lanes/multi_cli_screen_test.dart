@@ -391,7 +391,7 @@ void main() {
       expect(
         find.descendant(
           of: picker,
-          matching: find.byIcon(CupertinoIcons.check_mark),
+          matching: find.byIcon(Icons.check),
         ),
         findsOneWidget,
       );

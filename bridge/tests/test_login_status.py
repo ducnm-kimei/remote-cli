@@ -70,6 +70,15 @@ class LoginStatusTest(unittest.TestCase):
         self.assertIsNone(self.probe_output("Sign-in settings", interactive=False))
         self.assertTrue(self.probe_output("Signed in as fixture\nSign in with another account"))
 
+    def test_agy_multiline_banner_with_email_and_plan_is_logged_in(self):
+        self.assertTrue(self.probe_output(
+            "Welcome to the Antigravity CLI. You are currently not signed in.\n"
+            "Signing in...\n"
+            "Antigravity CLI 1.5.25\n"
+            "fixture@example.com\n"
+            "Gemini 4 Neon (Medium)\n"
+            "? for shortcuts  Gemini 4 Neon · medium (Google AI Ultra)\n"))
+
     def test_claude_status_uses_twenty_seconds_and_accepts_configured_providers(self):
         for value, expected in (
                 ({"loggedIn": False, "authMethod": "none", "apiProvider": "firstParty"}, False),

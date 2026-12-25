@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:geolocator/geolocator.dart';
 
 final backgroundKeeperProvider = Provider<BackgroundKeeper>((ref) {
   final keeper = BackgroundKeeper();
@@ -14,7 +13,6 @@ final backgroundKeeperProvider = Provider<BackgroundKeeper>((ref) {
 
 class BackgroundKeeper {
   static const _channel = MethodChannel('rc.background');
-  StreamSubscription<Position>? _location;
   Future<void> _tail = Future.value();
   bool _disposed = false;
   String? issue;
@@ -49,50 +47,7 @@ class BackgroundKeeper {
       return;
     }
     try {
-      if (Platform.isIOS) {
-        if (!await Geolocator.isLocationServiceEnabled()) {
-          await _stop();
-          _report('Hãy bật Dịch vụ định vị trong Cài đặt để giữ kết nối nền.');
-          return;
-        }
-        var permission = await Geolocator.checkPermission();
-        if (requestPermission && permission == LocationPermission.denied) {
-          permission = await Geolocator.requestPermission();
-        }
-        if (requestPermission && permission == LocationPermission.whileInUse) {
-          await _channel.invokeMethod<void>('requestAlwaysAuthorization');
-          permission = await Geolocator.checkPermission();
-        }
-        if (permission != LocationPermission.always) {
-          await _stop();
-          _report(
-            'Mở Cài đặt → Remote CLI → Vị trí → Luôn luôn để giữ kết nối khi khoá máy.',
-          );
-          return;
-        }
-        if (_location == null && !_disposed) {
-          _location =
-              Geolocator.getPositionStream(
-                locationSettings: AppleSettings(
-                  accuracy: LocationAccuracy.reduced,
-                  distanceFilter: 1000,
-                  pauseLocationUpdatesAutomatically: false,
-                  allowBackgroundLocationUpdates: true,
-                  showBackgroundLocationIndicator: true,
-                  activityType: ActivityType.other,
-                ),
-              ).listen(
-                (_) {}, // Intentionally discard every location: never store/send/show it.
-                onError: (Object _) {
-                  unawaited(_location?.cancel());
-                  _location = null;
-                  _report(
-                    'Không giữ được kết nối nền. Kiểm tra quyền Vị trí trong Cài đặt.',
-                  );
-                },
-              );
-        }
-      } else if (Platform.isAndroid) {
+      if (Platform.isAndroid) {
         FlutterForegroundTask.init(
           androidNotificationOptions: AndroidNotificationOptions(
             channelId: 'rc.connection.v1',
@@ -136,7 +91,13 @@ class BackgroundKeeper {
     if (!_disposed) onIssue?.call(message);
   }
 
-  Future<void> openSettings() => Geolocator.openAppSettings();
+  Future<void> openSettings() async {
+    if (Platform.isIOS) {
+      await _channel.invokeMethod<void>('openAppSettings');
+    } else if (Platform.isAndroid) {
+      await FlutterForegroundTask.openSystemAlertWindowSettings();
+    }
+  }
 
   /// Updates the existing Android foreground service notification with the
   /// throttled live lane summary without creating any new notification channel.
@@ -157,9 +118,6 @@ class BackgroundKeeper {
   }
 
   Future<void> _stop() async {
-    final subscription = _location;
-    _location = null;
-    await subscription?.cancel();
     if (Platform.isAndroid && await FlutterForegroundTask.isRunningService) {
       await FlutterForegroundTask.stopService();
     }

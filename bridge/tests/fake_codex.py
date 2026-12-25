@@ -258,8 +258,12 @@ for line in sys.stdin:
             continue
         turn.update(status="completed", completedAt=turn["startedAt"] + 1)
         save()
-        completed = dict(turn, itemsView="summary", items=[]) if VERSION in ("0.177.3", "0.177.4") else turn
-        notify("turn/completed", threadId=native, turn=completed)
+        completion = turn
+        if text in ("summary", "notLoaded"):
+            completion = dict(turn, itemsView=text, items=[item] if text == "summary" else [])
+        elif VERSION in ("0.177.3", "0.177.4"):
+            completion = dict(turn, itemsView="summary", items=[])
+        notify("turn/completed", threadId=native, turn=completion)
     elif method == "turn/interrupt":
         native = params["threadId"]
         turn = active[native]

@@ -31,6 +31,22 @@ class CliLoginSteps extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final states = ref.watch(cliAuthProvider(serverId));
     final controller = ref.read(cliAuthProvider(serverId).notifier);
+    final bridgeAuth =
+        ref.watch(bridgeAuthStatusProvider(serverId)).asData?.value ??
+        const <AgentBackendId, bool>{};
+    for (final entry in bridgeAuth.entries) {
+      if (entry.value && !controller.needsLogin(entry.key)) {
+        final flow = controller.flowFor(entry.key);
+        if (flow != null &&
+            flow.state.phase != CliLoginPhase.loggedIn &&
+            flow.state.phase != CliLoginPhase.running &&
+            flow.state.phase != CliLoginPhase.verifying) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (context.mounted) flow.markLoggedIn();
+          });
+        }
+      }
+    }
     final accounts = (backendId == null || backendId == AgentBackendId.claude)
         ? ref.watch(claudeAccountInfoProvider(serverId)).asData?.value ??
               const <BridgeAccount>[]
@@ -639,10 +655,8 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
         context: context,
         isScrollControlled: true,
         showDragHandle: true,
-        builder: (_) => _ClaudeQuotaSheet(
-          serverId: widget.serverId,
-          account: account,
-        ),
+        builder: (_) =>
+            _ClaudeQuotaSheet(serverId: widget.serverId, account: account),
       ),
       onLogin: ssh == null ? null : _startLogin,
       onLogout: widget.onLogout,
@@ -1295,7 +1309,8 @@ class _AntigravityAccountsSectionState
         .watch(connectionManagerProvider)[widget.serverId]
         ?.backends[AgentBackendId.antigravity]
         ?.binary;
-    final accounts = asyncAccounts.asData?.value ?? const <AntigravityAccount>[];
+    final accounts =
+        asyncAccounts.asData?.value ?? const <AntigravityAccount>[];
     if (binary == null) return const SizedBox.shrink();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1426,11 +1441,8 @@ class _AntigravityAccountTileState
     final service = widget.account.homeDir == null
         ? baseService
         : baseService.forConfigDir(widget.account.homeDir!);
-    _flow ??= CliLoginFlow(
-      AgentBackendId.antigravity,
-      widget.binary,
-      service,
-    )..addListener(_onFlowChanged);
+    _flow ??= CliLoginFlow(AgentBackendId.antigravity, widget.binary, service)
+      ..addListener(_onFlowChanged);
     setState(() => _showLogin = true);
     _flow!.chooseLogin();
     unawaited(_flow!.start());
@@ -1607,10 +1619,7 @@ class _AntigravityAccountTileState
 }
 
 class _ClaudeQuotaSheet extends ConsumerStatefulWidget {
-  const _ClaudeQuotaSheet({
-    required this.serverId,
-    required this.account,
-  });
+  const _ClaudeQuotaSheet({required this.serverId, required this.account});
 
   final String serverId;
   final BridgeAccount account;
@@ -1897,17 +1906,16 @@ String _formatResetTime(DateTime local) {
   final dd = local.day.toString().padLeft(2, '0');
   final mo = local.month.toString().padLeft(2, '0');
   final now = DateTime.now();
-  if (local.year == now.year && local.month == now.month && local.day == now.day) {
+  if (local.year == now.year &&
+      local.month == now.month &&
+      local.day == now.day) {
     return 'Hôm nay $hh:$mm';
   }
   return '$dd/$mo $hh:$mm';
 }
 
 class _AntigravityQuotaSheet extends ConsumerStatefulWidget {
-  const _AntigravityQuotaSheet({
-    required this.serverId,
-    required this.account,
-  });
+  const _AntigravityQuotaSheet({required this.serverId, required this.account});
 
   final String serverId;
   final AntigravityAccount account;
@@ -2041,10 +2049,7 @@ class _AntigravityQuotaSheetState
                 for (final group in quota.groups) ...[
                   Padding(
                     padding: const EdgeInsets.only(top: 8, bottom: 6),
-                    child: Text(
-                      group.name,
-                      style: theme.textTheme.titleSmall,
-                    ),
+                    child: Text(group.name, style: theme.textTheme.titleSmall),
                   ),
                   for (final bucket in group.buckets) ...[
                     Builder(

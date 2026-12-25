@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/background/background_keeper.dart';
+import '../../core/notify/apns_service.dart';
 import '../../core/notify/local_notifier.dart';
 import '../../core/live_status/live_status_summary.dart';
 import '../../core/notify/notification_intent.dart';
@@ -143,8 +144,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     } else if (value == null && !state.isLoading) {
       subtitle = 'Cần cập nhật bridge';
     } else {
-      subtitle =
-          'Claude, OpenCode, Antigravity, Codex và phiên con không hỏi xin quyền';
+      subtitle = 'Claude, OpenCode, Antigravity, Codex và phiên con không hỏi xin quyền';
     }
     return GroupedSection(
       title: 'Quyền của agent',
@@ -300,7 +300,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               GroupedRow(
                 key: ValueKey('settings-rules-${server.id}'),
                 title: Text(server.name),
-                subtitle: const Text('Quản lý bộ mẫu, luật lệnh/đường dẫn và thử lệnh'),
+                subtitle: const Text(
+                  'Quản lý bộ mẫu, luật lệnh/đường dẫn và thử lệnh',
+                ),
                 chevron: true,
                 onTap: () => Navigator.of(context).push(
                   CupertinoPageRoute<void>(
@@ -681,7 +683,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       GroupedSection(
         title: 'Tuỳ chọn nâng cao',
         footer: const Text(
-          'Trên iPhone, chọn Vị trí → Luôn luôn để giữ kết nối khi chạy nền. Khi app đang mở, chỉ hiện banner cho câu hỏi, xin quyền hoặc lỗi của lane khác lane đang xem.',
+          'Khi app đang mở, chỉ hiện banner cho câu hỏi, xin quyền hoặc lỗi của lane khác lane đang xem.',
         ),
         children: [
           _switch(
@@ -705,6 +707,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             (value) =>
                 repository.settings(summary.copyWith(hideTransferred: value)),
             enabled: data != null,
+          ),
+          GroupedRow(
+            title: const Text('APNs Push Relay'),
+            subtitle: Text(
+              settings.pushRelayUrl.isNotEmpty
+                  ? settings.pushRelayUrl
+                  : (kDefaultPushRelayUrl.isNotEmpty
+                        ? kDefaultPushRelayUrl
+                        : 'Chưa cấu hình (nhận thông báo khi tắt app)'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            chevron: true,
+            onTap: () => _editPushRelay(settings, controller),
           ),
           GroupedRow(
             title: const Text('Mở Cài đặt của điện thoại'),
@@ -853,6 +869,79 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             .read(settingsControllerProvider.notifier)
             .setStaleLaneThresholdMinutes(selected),
       );
+    }
+  }
+
+  Future<void> _editPushRelay(
+    AppSettings settings,
+    SettingsController controller,
+  ) async {
+    var draft = settings.pushRelayUrl;
+    String? error;
+    final selected = await showCupertinoDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => CupertinoAlertDialog(
+          title: const Text('APNs Push Relay'),
+          content: Column(
+            children: [
+              const SizedBox(height: 8),
+              const Text(
+                'Nhập URL HTTPS của Push Relay (Cloudflare Worker) để nhận thông báo đẩy khi tắt app. Để trống để tắt.',
+              ),
+              const SizedBox(height: 12),
+              CupertinoTextField(
+                autofocus: true,
+                controller: TextEditingController(text: draft)
+                  ..selection = TextSelection.collapsed(offset: draft.length),
+                placeholder: 'https://remote-cli-push.workers.dev',
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                onChanged: (value) => draft = value,
+              ),
+              if (error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    error!,
+                    style: const TextStyle(
+                      color: CupertinoColors.destructiveRed,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Huỷ'),
+            ),
+            CupertinoDialogAction(
+              isDefaultAction: true,
+              onPressed: () {
+                final trimmed = draft.trim();
+                if (trimmed.isNotEmpty) {
+                  final uri = Uri.tryParse(trimmed);
+                  if (uri == null ||
+                      uri.scheme != 'https' ||
+                      uri.host.isEmpty) {
+                    setDialogState(
+                      () => error = 'Cần URL bắt đầu bằng https://',
+                    );
+                    return;
+                  }
+                }
+                Navigator.pop(context, trimmed);
+              },
+              child: const Text('Lưu'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (selected != null && mounted) {
+      await _save(() => controller.setPushRelayUrl(selected));
     }
   }
 

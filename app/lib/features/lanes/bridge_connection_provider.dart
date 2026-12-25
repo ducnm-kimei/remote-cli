@@ -387,6 +387,29 @@ final bridgeBackendsProvider = FutureProvider.family<BridgeBackends?, String>((
   );
 }, retry: (count, error) => null);
 
+final bridgeAuthStatusProvider =
+    FutureProvider.family<Map<AgentBackendId, bool>, String>((
+      ref,
+      serverId,
+    ) async {
+      final connection = ref
+          .watch(bridgeTransportProvider(serverId))
+          .asData
+          ?.value;
+      if (connection == null || !ref.mounted) return const {};
+      try {
+        final info = await connection.client.info(checkAuth: true);
+        return {
+          for (final backend in info.backends)
+            if (backend.loggedIn != null &&
+                AgentBackendId.parse(backend.id) != null)
+              AgentBackendId.parse(backend.id)!: backend.loggedIn!,
+        };
+      } catch (_) {
+        return const {};
+      }
+    }, retry: (count, error) => null);
+
 final controllableBackendsProvider =
     Provider.family<Set<AgentBackendId>, String>((ref, serverId) {
       final connection = ref.watch(connectionManagerProvider)[serverId];

@@ -916,7 +916,9 @@ class HistoryTest(unittest.TestCase):
             result = subprocess.run([sys.executable, str(script), arg], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0)
             self.assertIn(expected, result.stdout)
-        self.assertIn("- ../bridge/rc_bridge.py", (ROOT / "app/pubspec.yaml").read_text())
+        import gzip
+        self.assertEqual(gzip.decompress((ROOT / "app/assets/rc_bridge.gz").read_bytes()), script.read_bytes())
+        self.assertIn("- assets/rc_bridge.gz", (ROOT / "app/pubspec.yaml").read_text())
 
     def test_restart_command_identity_is_strict(self):
         script = "/home/user/.local/share/remote-cli/bridge/rc_bridge.py"

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/services.dart';
@@ -12,7 +13,16 @@ import 'rc_bridge_client.dart';
 import 'rcc_installer.dart';
 
 const rcBridgeRemotePort = 4097;
-const rcBridgeAsset = '../bridge/rc_bridge.py';
+const rcBridgeAsset = 'assets/rc_bridge.gz';
+
+Future<String> loadRcBridgeScript() async {
+  final data = await rootBundle.load(rcBridgeAsset);
+  return utf8.decode(
+    gzip.decode(
+      data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+    ),
+  );
+}
 
 String _quote(String value) => "'${value.replaceAll("'", "'\"'\"'")}'";
 String _login(String command) => r'${SHELL:-/bin/sh} -lc ' + _quote(command);
@@ -55,7 +65,7 @@ class RcBridgeBootstrap {
     this.registerRetryDelay = const Duration(milliseconds: 300),
     this.cancellation,
     this.onAuthRejected,
-  }) : loadScript = loadScript ?? (() => rootBundle.loadString(rcBridgeAsset));
+  }) : loadScript = loadScript ?? loadRcBridgeScript;
 
   final RemoteExecutor executor;
   final SecureStore secureStore;
@@ -211,7 +221,7 @@ if [ ! -f "$rc_script" ]; then rc_script="$rc_dir/rc_bridge.py"; fi
 ''';
   static String get platformCommand => _login('uname -s');
   static String get healthCommand => _login(
-    "curl -sS --connect-timeout 2 --max-time 3 --config - -w '\\n%{http_code}' 'http://127.0.0.1:4097/info?auth=false&bootstrap=managed'",
+    "curl -sS --connect-timeout 2 --max-time 10 --config - -w '\\n%{http_code}' 'http://127.0.0.1:4097/info?auth=false&bootstrap=managed'",
   );
   static String get guardedUpgradeCommand => _withPython(
     '"\$rc_python" -c ${_quote(guardedUpgradeScript)} ${_quote(stopListenerCommand)} ${_quote(startManagedCommand)} ${_quote(startCommand)}',
