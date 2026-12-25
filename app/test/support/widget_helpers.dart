@@ -16,6 +16,19 @@ class RecordingServerRepository extends ServerRepository {
   }
 }
 
+Future<void> openSessionOptions(WidgetTester tester) async {
+  await tester.tap(find.byKey(const ValueKey('session-options')));
+  await tester.pumpAndSettle();
+}
+
+Future<void> selectSessionOption(WidgetTester tester, String key) async {
+  await openSessionOptions(tester);
+  final option = find.byKey(ValueKey(key));
+  expect(tester.widget<PopupMenuItem<String>>(option).enabled, isTrue);
+  await tester.tap(option);
+  await tester.pump();
+}
+
 Future<void> pumpTestApp(
   WidgetTester tester,
   ProviderContainer container, {

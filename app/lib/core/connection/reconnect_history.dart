@@ -17,6 +17,7 @@ const _reasons = {
   'app_resumed',
   'server_reconnect',
   'transport_lost',
+  'http_path_failed',
 };
 
 class AppForeground extends Notifier<bool> {

@@ -4,7 +4,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart' show MaterialApp;
+import 'package:flutter/material.dart' show MaterialApp, PopupMenuButton;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/opencode/models.dart';
@@ -159,7 +159,7 @@ void main() async {
       } else if (mode == 'actions') {
         _triggerLongPress(const ValueKey('session-row-mac/running'));
       } else if (mode == 'new-session') {
-        _triggerPressed(const ValueKey('new-session'));
+        _triggerNewSession();
       }
       request.response.write(mode);
       await request.response.close();
@@ -187,13 +187,14 @@ void _triggerLongPress(Key key) {
   });
 }
 
-void _triggerPressed(Key key) {
+void _triggerNewSession() {
   final root = WidgetsBinding.instance.rootElement;
   if (root == null) return;
   void visit(Element element) {
     final widget = element.widget;
-    if (widget.key == key && widget is CupertinoButton) {
-      widget.onPressed?.call();
+    if (widget.key == const ValueKey('session-options') &&
+        widget is PopupMenuButton<String>) {
+      widget.onSelected?.call('new');
     }
     element.visitChildren(visit);
   }

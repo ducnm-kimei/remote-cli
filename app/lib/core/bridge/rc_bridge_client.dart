@@ -90,8 +90,21 @@ class RcBridgeClient {
   void Function()? onReconnect;
   void Function()? onConnected;
   void Function()? onTransportFailure;
+  // IO failures from either HTTP or SSE. The transport owner confirms the
+  // failing HTTP path independently before replacing only this bridge tunnel.
+  void Function()? onConnectionFailure;
   Future<void> Function()? beforeReconnect;
   void retryEventsNow() => _events.retryNow();
+
+  Future<void> checkTransport() async {
+    await _request(
+      'GET',
+      '/info',
+      query: const {'auth': 'false'},
+      requestTimeout: const Duration(seconds: 3),
+      reportTransport: false,
+    );
+  }
 
   Future<bool> probeHealth() async {
     try {
@@ -105,8 +118,12 @@ class RcBridgeClient {
       return true;
     } on TimeoutException {
       // Only a /info timeout counts as "bridge unresponsive".
+      onConnectionFailure?.call();
       return false;
-    } catch (_) {
+    } catch (error) {
+      if (error is SocketException || error is HttpException) {
+        onConnectionFailure?.call();
+      }
       // HTTP errors, malformed bodies and SSH/tunnel drops mean the tunnel never
       // answered /info: reconnect handles them, they are not a hung bridge.
       return true;
@@ -1294,7 +1311,6 @@ class RcBridgeClient {
         : path.endsWith('/messages')
         ? historyReadTimeout
         : null,
-    reportTransport: !path.endsWith('/messages'),
   );
 
   Future<Object?> _request(
@@ -1384,6 +1400,15 @@ class RcBridgeClient {
         );
       }
       rethrow;
+    } on SocketException {
+      if (reportTransport && !_scope.closed) onConnectionFailure?.call();
+      rethrow;
+    } on HttpException {
+      if (reportTransport && !_scope.closed) onConnectionFailure?.call();
+      rethrow;
+    } on TimeoutException {
+      if (reportTransport && !_scope.closed) onConnectionFailure?.call();
+      rethrow;
     } finally {
       operation.close();
       if (writes) _invalidatePages();
@@ -1439,6 +1464,7 @@ class _BridgeEvents {
   Timer? _retry;
   Completer<void>? _wake;
   bool _closed = false;
+  final _stopped = Completer<void>();
   bool _lost = false;
   Stopwatch? _stable;
 
@@ -1457,8 +1483,10 @@ class _BridgeEvents {
     );
   }
 
-  void disconnected() {
-    if (_closed || _lost) return;
+  void disconnected({bool checkConnection = true}) {
+    if (_closed) return;
+    if (checkConnection) client.onConnectionFailure?.call();
+    if (_lost) return;
     _lost = true;
     _signal('reconnecting');
     client.onTransportFailure?.call();
@@ -1540,7 +1568,12 @@ class _BridgeEvents {
               !client._scope.closed &&
               operation?.superseded != true) {
             _controller.addError(error, stack);
-            disconnected();
+            disconnected(
+              checkConnection:
+                  error is SocketException ||
+                  error is HttpException ||
+                  error is TimeoutException,
+            );
           }
         } finally {
           operation?.close();
@@ -1563,7 +1596,10 @@ class _BridgeEvents {
         _retry = null;
         _wake = null;
         if (!_closed && !client._scope.closed) {
-          await client.beforeReconnect?.call();
+          await Future.any([
+            client.beforeReconnect?.call() ?? Future<void>.value(),
+            _stopped.future,
+          ]);
         }
       }
     } finally {
@@ -1573,6 +1609,7 @@ class _BridgeEvents {
 
   void _stop() {
     _closed = true;
+    if (!_stopped.isCompleted) _stopped.complete();
     _operation?.close();
     _retry?.cancel();
     if (_wake?.isCompleted == false) _wake!.complete();

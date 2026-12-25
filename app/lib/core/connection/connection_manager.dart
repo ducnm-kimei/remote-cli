@@ -1346,6 +1346,17 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     unawaited(checkHealth(serverId, backend: backend));
   }
 
+  /// A new local bridge tunnel also failed its independent HTTP check. Race a
+  /// replacement for the read path without discarding clients or healthy SSE.
+  /// Keepalive pings can succeed even when forwarding channels are unusable.
+  void repairHttpPath(String serverId) {
+    final attempt = _attempts[serverId];
+    if (attempt == null || state[serverId]?.status != ConnectionStatus.ready) {
+      return;
+    }
+    attempt.routes?.pathFor(false).replace('http_path_failed');
+  }
+
   // Providers that own additional tunnels register the health endpoint for that
   // tunnel. The registration cannot outlive its connection attempt.
   void Function() registerHealthProbe(

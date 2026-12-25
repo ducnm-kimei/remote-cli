@@ -29,6 +29,7 @@ String _reconnectReason(String reason) => switch (reason) {
   'app_resumed' => 'Mở lại ứng dụng',
   'server_reconnect' => 'Nối lại toàn bộ server',
   'transport_lost' => 'Gián đoạn kết nối SSH',
+  'http_path_failed' => 'Đường HTTP không hoạt động',
   _ => 'Kết nối lại',
 };
 

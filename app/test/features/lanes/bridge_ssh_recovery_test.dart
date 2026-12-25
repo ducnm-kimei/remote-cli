@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +10,7 @@ import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/connection/dual_ssh_connection.dart';
 import 'package:remote_cli/core/opencode/opencode_connection.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
+import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/lanes/backend_lanes.dart';
 import 'package:remote_cli/features/lanes/bridge_connection_provider.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
@@ -27,6 +29,13 @@ const _server = 'server';
 const _lane = 'claude:${FakeBridge.sessionId}';
 const _transportError = BridgeOpenException(BridgeOpenStage.tunnel, 'tunnel');
 
+class _RepairManager extends FakeConnectionManager {
+  _RepairManager(super.initial);
+  final repairs = <String>[];
+  @override
+  void repairHttpPath(String serverId) => repairs.add(serverId);
+}
+
 class _BridgeClient extends RcBridgeClient {
   _BridgeClient()
     : super(baseUrl: Uri.parse('http://localhost'), password: 'fixture');
@@ -40,6 +49,14 @@ class _BridgeClient extends RcBridgeClient {
   Object? listError;
   Completer<void>? listGate;
   bool empty = false;
+  Object? transportError;
+  int transportProbes = 0;
+
+  @override
+  Future<void> checkTransport() async {
+    transportProbes++;
+    if (transportError case final error?) throw error;
+  }
 
   @override
   Stream<BridgeEvent> get events => stream.stream;
@@ -76,16 +93,257 @@ class _BridgeClient extends RcBridgeClient {
   }
 }
 
-Future<void> _until(bool Function() condition) async {
+Future<void> _until(
+  bool Function() condition, {
+  String description = 'Recovery',
+  String Function()? diagnostics,
+}) async {
   final deadline = DateTime.now().add(const Duration(seconds: 3));
   while (!condition()) {
-    if (DateTime.now().isAfter(deadline)) fail('Recovery did not settle');
+    if (DateTime.now().isAfter(deadline)) {
+      fail('$description did not settle ${diagnostics?.call() ?? ''}');
+    }
     await Future<void>.delayed(const Duration(milliseconds: 5));
   }
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('dead bridge HTTP recovers automatically while SSH and native remain alive', () async {
+    final previousHttp = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = previousHttp);
+    final stale = FakeBridge();
+    final fresh = FakeBridge();
+    await stale.start();
+    await fresh.start();
+    fresh.history.add({
+      'id': 'after-recovery',
+      'role': 'assistant',
+      'createdAt': '2026-12-05T12:00:00Z',
+      'parts': [
+        {
+          'id': 'after-recovery:text',
+          'type': 'text',
+          'text': 'Bridge tự phục hồi',
+        },
+      ],
+    });
+    final ssh = FakeSshConnection()
+      ..execHandler = (command) => execOutput(
+        command.contains('command -v claude')
+            ? '__RC_BINARY__/usr/local/bin/claude'
+            : '2.1.337',
+      );
+    final connector = FakeSshConnector(ssh);
+    final native = FakeChatClient()..history = [textMessage('native', 'Kept')];
+    final streams = <FakeSseClient>[];
+    var opens = 0;
+    final container = ProviderContainer(
+      overrides: [
+        secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        sshConnectorProvider.overrideWithValue(connector),
+        openOpencodeProvider.overrideWithValue(
+          (_, {onStage, options}) async => OpencodeConnection(
+            tunnel: FakeTunnel(),
+            client: native,
+            version: '1.19.6',
+          ),
+        ),
+        openBridgeProvider.overrideWithValue((_, _) async {
+          final bridge = ++opens == 1 ? stale : fresh;
+          return RcBridgeConnection(
+            bridge.client,
+            FakeTunnel(),
+            await bridge.client.info(),
+          );
+        }),
+        sseClientFactoryProvider.overrideWithValue((uri) {
+          final stream = FakeSseClient(uri);
+          streams.add(stream);
+          return stream;
+        }),
+        autoSessionArchiveEnabledProvider.overrideWithValue(false),
+      ],
+    );
+    final manager = container.read(connectionManagerProvider.notifier);
+    addTearDown(() async {
+      await manager.disconnect(_server);
+      container.dispose();
+      await stale.close();
+      await fresh.close();
+    });
+    await container
+        .read(serverRepositoryProvider.notifier)
+        .save(
+          testServer(
+            id: _server,
+            hostKeyFingerprint: testFingerprint,
+          ).withBackends({AgentBackendId.claude, AgentBackendId.opencode}),
+          secret: testPasswordSecret,
+        );
+    await manager.connect(_server);
+    final connection = manager.sshFor(_server);
+    final lanes = container.listen(allBackendLanesProvider(_server), (_, _) {});
+    await _until(
+      () => lanes.read().lanes.containsKey(_lane),
+      description: 'Initial bridge list',
+      diagnostics: () =>
+          'opens=$opens lanes=${lanes.read().error} transport=${container.read(bridgeTransportProvider(_server)).error}',
+    );
+    final key = (serverId: _server, sessionId: _lane);
+    final chat = container.listen(chatControllerProvider(key), (_, _) {});
+    final nativeChat = container.listen(
+      chatControllerProvider((serverId: _server, sessionId: chatKey.sessionId)),
+      (_, _) {},
+    );
+    await _until(
+      () =>
+          chat.read().messages.isNotEmpty &&
+          nativeChat.read().messages.isNotEmpty,
+      description: 'Initial chat transcripts',
+    );
+    final oldIds = chat
+        .read()
+        .messages
+        .map((message) => message.info.id)
+        .toSet();
+    final nativeReads = native.historyDirectories.length;
+    await stale.connected.future;
+    var lostEvents = 0;
+    final onLost = stale.client.onTransportFailure;
+    stale.client.onTransportFailure = () {
+      lostEvents++;
+      onLost?.call();
+    };
+    // Keep the old SSE socket open: an ordinary chat read must be enough to
+    // discover that new HTTP channels no longer work.
+    await stale.server.close(force: false);
+    await expectLater(
+      stale.client.permissions(),
+      throwsA(isA<SocketException>()),
+    );
+    expect(lostEvents, 0);
+    // No reload, path replacement, or manual health check is requested here.
+    await _until(
+      () =>
+          opens == 2 &&
+          chat.read().messages.any(
+            (message) => message.text == 'Bridge tự phục hồi',
+          ),
+      description: 'Automatic reopen',
+      diagnostics: () =>
+          'opens=$opens callback=${stale.client.onConnectionFailure != null} requests=${stale.requests} fresh=${fresh.requests} chat=${chat.read().error}',
+    );
+    expect(chat.read().error, isNull);
+    expect(
+      chat.read().messages.map((message) => message.info.id),
+      containsAll(oldIds),
+    );
+    expect(lanes.read().lanes, contains(_lane));
+    expect(manager.sshFor(_server), same(connection));
+    expect(connector.calls, 2);
+    expect(ssh.closed, isFalse);
+    expect(streams, hasLength(1));
+    expect(streams.single.closed, isFalse);
+    expect(native.historyDirectories.length, nativeReads);
+    expect(fresh.prompts, isEmpty);
+  });
+
+  testWidgets(
+    'established recovery outlives bootstrap retries and repairs a broken read path',
+    (tester) async {
+      final old = _BridgeClient()
+        ..transportError = const SocketException('fixture');
+      final fresh = _BridgeClient();
+      final manager = _RepairManager({
+        _server: const ServerConnection(status: ConnectionStatus.ready),
+      })..sshConnections[_server] = FakeSshConnection();
+      var opens = 0;
+      final container = ProviderContainer(
+        overrides: [
+          connectionManagerProvider.overrideWith(() => manager),
+          openBridgeProvider.overrideWithValue((_, _) async {
+            opens++;
+            if (opens > 1 && opens < 5) throw _transportError;
+            final client = opens == 1 ? old : fresh;
+            return RcBridgeConnection(
+              client,
+              FakeTunnel(),
+              await client.info(),
+            );
+          }),
+        ],
+      );
+      final view = container.listen(
+        bridgeTransportProvider(_server),
+        (_, _) {},
+      );
+      await tester.pump();
+      old.onConnectionFailure!();
+      await tester.pump(bridgeRecoveryDelay);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(opens, 2);
+      expect(manager.repairs, [_server]);
+      await tester.pump(const Duration(seconds: 5));
+      expect(opens, 3);
+      await tester.pump(const Duration(seconds: 15));
+      expect(opens, 4);
+      await tester.pump(const Duration(seconds: 30));
+      expect(opens, 5);
+      expect(view.read().requireValue?.client, same(fresh));
+      expect(manager.disconnectCalls, isEmpty);
+      container.dispose();
+      await tester.pump(const Duration(minutes: 1));
+    },
+  );
+
+  for (final error in [
+    null,
+    const RcBridgeException('unauthorized', 'Fixture', status: 401),
+    const SocketException('stale tunnel'),
+  ]) {
+    testWidgets(
+      'live bridge confirms and coalesces recovery: ${error.runtimeType}',
+      (tester) async {
+        final bridge = _BridgeClient()..transportError = error;
+        final fresh = _BridgeClient();
+        var opens = 0;
+        final manager = FakeConnectionManager({
+          _server: const ServerConnection(status: ConnectionStatus.ready),
+        })..sshConnections[_server] = FakeSshConnection();
+        final container = ProviderContainer(
+          overrides: [
+            connectionManagerProvider.overrideWith(() => manager),
+            openBridgeProvider.overrideWithValue((_, _) async {
+              final client = ++opens == 1 ? bridge : fresh;
+              return RcBridgeConnection(
+                client,
+                FakeTunnel(),
+                await client.info(),
+              );
+            }),
+          ],
+        );
+        final view = container.listen(
+          bridgeTransportProvider(_server),
+          (_, _) {},
+        );
+        await tester.pump();
+        for (var i = 0; i < 5; i++) {
+          bridge.onConnectionFailure!();
+        }
+        await tester.pump(bridgeRecoveryDelay);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(opens, error is SocketException ? 2 : 1);
+        expect(bridge.transportProbes, error is SocketException ? 2 : 1);
+        expect(view.read().hasError, isFalse);
+        container.dispose();
+        await tester.pump(const Duration(minutes: 1));
+      },
+    );
+  }
 
   test('old SSH paths coalesce bridge recovery; bulk replacement preserves '
       'clients, SSE and the last session snapshot', () async {
@@ -225,6 +483,8 @@ void main() {
       (_, _) {},
     );
     await tester.pump();
+    // The transport owner serializes initial open with any previous cleanup.
+    await tester.pumpAndSettle();
     expect(subscription.read().lanes, isEmpty);
     expect(subscription.read().hasSnapshot, isFalse);
     expect(subscription.read().error, contains('rc-bridge'));

@@ -8,7 +8,9 @@ import 'package:flutter/material.dart'
         DismissDirection,
         LinearProgressIndicator,
         RefreshIndicator,
-        Tooltip;
+        PopupMenuButton,
+        PopupMenuItem,
+        PopupMenuPosition;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -104,47 +106,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   final _search = TextEditingController();
   String? _filter;
   AgentBackendId? _backendFilter;
-  bool _resyncing = false;
-
-  Future<void> _resyncAll() async {
-    if (_resyncing) return;
-    setState(() => _resyncing = true);
-    try {
-      final manager = ref.read(connectionManagerProvider.notifier);
-      final connections = ref.read(connectionManagerProvider);
-      final profiles =
-          ref.read(serverRepositoryProvider).asData?.value ??
-          const <ServerProfile>[];
-      final targets = <String>{
-        if (_filter != null)
-          _filter!
-        else ...[
-          for (final entry in connections.entries)
-            if (entry.value.status != ConnectionStatus.idle) entry.key,
-          if (connections.values.every(
-            (c) => c.status == ConnectionStatus.idle,
-          ))
-            for (final profile in profiles) profile.id,
-        ],
-      };
-      await Future.wait([
-        for (final id in targets) manager.resync(id, force: true),
-      ]);
-      if (!mounted) return;
-      final updated = ref.read(connectionManagerProvider);
-      for (final id in targets) {
-        ref.invalidate(bridgeTransportProvider(id));
-      }
-      await Future.wait([
-        for (final id in targets)
-          if (updated[id]?.status == ConnectionStatus.ready)
-            ref.read(lanesControllerProvider(id).notifier).refresh(),
-      ]);
-    } finally {
-      if (mounted) setState(() => _resyncing = false);
-    }
-  }
-
   bool _editing = false;
   bool _showArchived = false;
   bool _showCompleted = false;
@@ -179,6 +140,66 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     _clock?.cancel();
     _search.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshSessions(String? selectedFilter) async {
+    if (_scanning) return;
+    _scanning = true;
+    try {
+      final manager = ref.read(connectionManagerProvider.notifier);
+      final connections = ref.read(connectionManagerProvider);
+      final profiles = ref.read(serverRepositoryProvider).asData?.value ?? [];
+      final targets = <String>{
+        if (selectedFilter != null)
+          selectedFilter
+        else ...[
+          for (final entry in connections.entries)
+            if (entry.value.status != ConnectionStatus.idle) entry.key,
+          if (connections.values.every(
+            (value) => value.status == ConnectionStatus.idle,
+          ))
+            for (final profile in profiles) profile.id,
+        ],
+      };
+      await Future.wait([
+        for (final id in targets)
+          () async {
+            try {
+              var reconnect =
+                  connections[id]?.status != ConnectionStatus.ready ||
+                  ref.read(bridgeTransportProvider(id)).hasError;
+              if (!reconnect) {
+                try {
+                  await ref
+                      .read(lanesControllerProvider(id).notifier)
+                      .scanAndRefresh();
+                  if (!mounted) return;
+                  reconnect =
+                      ref.read(allBackendLanesProvider(id)).error != null ||
+                      ref.read(bridgeTransportProvider(id)).hasError ||
+                      ref.read(connectionManagerProvider)[id]?.status !=
+                          ConnectionStatus.ready;
+                } catch (_) {
+                  reconnect = true;
+                }
+              }
+              if (!mounted || !reconnect) return;
+              await manager.resync(id, force: true);
+              if (!mounted) return;
+              ref.invalidate(bridgeTransportProvider(id));
+              if (ref.read(connectionManagerProvider)[id]?.status ==
+                  ConnectionStatus.ready) {
+                await ref.read(lanesControllerProvider(id).notifier).refresh();
+              }
+            } catch (_) {
+              // Each server owns its error state and cached rows. A failed
+              // recovery must not stop another server's refresh.
+            }
+          }(),
+      ]);
+    } finally {
+      _scanning = false;
+    }
   }
 
   @override
@@ -345,50 +366,50 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       title: 'Chat',
       lazy: archived.length > 20,
       scrollKey: const PageStorageKey('global-lanes-scroll'),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Tooltip(
-            message: 'Kết nối lại',
-            child: CupertinoButton(
-              key: const ValueKey('global-resync'),
-              minimumSize: const Size(44, 44),
-              padding: EdgeInsets.zero,
-              onPressed: _resyncing ? null : _resyncAll,
-              child: _resyncing
-                  ? const CupertinoActivityIndicator(radius: 9)
-                  : const Icon(
-                      Icons.sync_rounded,
-                      size: 22,
-                      semanticLabel: 'Kết nối lại',
-                    ),
-            ),
+      trailing: PopupMenuButton<String>(
+        key: const ValueKey('session-options'),
+        tooltip: 'Tùy chọn session',
+        useRootNavigator: true,
+        padding: EdgeInsets.zero,
+        position: PopupMenuPosition.under,
+        icon: Icon(
+          Icons.more_vert,
+          size: 24,
+          color: IosColors.resolve(IosColors.accent, context),
+        ),
+        onSelected: (action) {
+          switch (action) {
+            case 'cleanup':
+              openCleanup(context, serverId: selectedFilter);
+            case 'edit':
+              setState(() {
+                _editing = !_editing;
+                _selected.clear();
+              });
+            case 'new':
+              unawaited(_newSession());
+          }
+        },
+        itemBuilder: (context) => [
+          const PopupMenuItem(
+            key: ValueKey('cleanup-sessions'),
+            value: 'cleanup',
+            child: Text('Dọn dẹp'),
           ),
-          CupertinoButton(
+          PopupMenuItem(
             key: const ValueKey('edit-sessions'),
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            onPressed: () => setState(() {
-              _editing = !_editing;
-              _selected.clear();
-            }),
+            value: 'edit',
             child: Text(_editing ? 'Xong' : 'Sửa'),
           ),
-          CupertinoButton(
+          PopupMenuItem(
             key: const ValueKey('new-session'),
-            minimumSize: const Size(44, 44),
-            padding: EdgeInsets.zero,
-            onPressed: canCreate ? _newSession : null,
-            child: const Text('＋ Session mới'),
+            value: 'new',
+            enabled: canCreate,
+            child: const Text('Session mới'),
           ),
         ],
       ),
       children: [
-        if (_editing || selectedFilter != null)
-          CupertinoButton(
-            key: const ValueKey('cleanup-sessions'),
-            onPressed: () => openCleanup(context, serverId: selectedFilter),
-            child: const Text('Dọn dẹp'),
-          ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: CupertinoSearchTextField(
@@ -494,15 +515,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             child: Text(
               'Kết nối với một máy ở tab Connect để xem session.',
               textAlign: TextAlign.center,
-            ),
-          ),
-        if (servers.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: CupertinoButton.filled(
-              key: const ValueKey('new-session-primary'),
-              onPressed: canCreate ? _newSession : null,
-              child: const Text('＋ Session mới'),
             ),
           ),
         if (pinnedRoots.isNotEmpty)
@@ -662,23 +674,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       },
       child: RefreshIndicator(
         key: const ValueKey('refresh-sessions'),
-        onRefresh: () async {
-          if (_scanning) return;
-          _scanning = true;
-          try {
-            await Future.wait([
-              for (final server in servers)
-                if (server.connection.status == ConnectionStatus.ready &&
-                    (selectedFilter == null ||
-                        server.profile.id == selectedFilter))
-                  ref
-                      .read(lanesControllerProvider(server.profile.id).notifier)
-                      .scanAndRefresh(),
-            ]);
-          } finally {
-            _scanning = false;
-          }
-        },
+        onRefresh: () => _refreshSessions(selectedFilter),
         child: ScrollConfiguration(
           behavior: const ScrollBehavior().copyWith(
             physics: const AlwaysScrollableScrollPhysics(

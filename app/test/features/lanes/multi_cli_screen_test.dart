@@ -26,6 +26,7 @@ import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/sheet_test_support.dart';
+import '../../support/widget_helpers.dart' show selectSessionOption;
 
 void main() {
   setUpAll(loadSheetTestFonts);
@@ -342,7 +343,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('new-session')));
+    await selectSessionOption(tester, 'new-session');
     await tester.pumpAndSettle();
     final sheet = find.byKey(const ValueKey('new-session-capture'));
     expect(
@@ -382,17 +383,14 @@ void main() {
             .backend,
         AgentBackendId.codex,
       );
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       final picker = find.byKey(const ValueKey('session-cli-codex'));
       await tester.ensureVisible(picker);
       await tester.tap(picker);
       await tester.pumpAndSettle();
       expect(
-        find.descendant(
-          of: picker,
-          matching: find.byIcon(Icons.check),
-        ),
+        find.descendant(of: picker, matching: find.byIcon(Icons.check)),
         findsOneWidget,
       );
       expect(
@@ -485,7 +483,7 @@ void main() {
         find.byKey(const ValueKey('claude-account-filters')),
         findsNothing,
       );
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('session-cli-claude')));
       await tester.pumpAndSettle();
@@ -521,7 +519,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('session-cli-claude')));
       await tester.pumpAndSettle();

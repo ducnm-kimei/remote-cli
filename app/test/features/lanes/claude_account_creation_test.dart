@@ -187,7 +187,7 @@ void main() {
       location: '/chat?serverId=one',
       size: const Size(430, 1100),
     );
-    await tester.tap(find.byKey(const ValueKey('new-session')));
+    await selectSessionOption(tester, 'new-session');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
   }
