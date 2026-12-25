@@ -858,12 +858,17 @@ void main() {
       failed.completeError(StateError('Fixture scan failed'));
       await tester.pumpAndSettle();
       expect(loaders, findsNothing);
-      expect(container.read(lanesControllerProvider('mac')).error, isNotNull);
-      expect(find.textContaining('Không quét được danh sách'), findsOneWidget);
+      expect(manager.disconnectCalls, ['mac']);
+      expect(manager.connectCalls, ['mac']);
       expect(
         find.byKey(const ValueKey('session-row-mac/external')),
         findsOneWidget,
       );
+      manager.emit(
+        'mac',
+        const ServerConnection(status: ConnectionStatus.ready),
+      );
+      await tester.pumpAndSettle();
       await pull();
       await tester.pumpAndSettle();
       expect(bridges.values.map((bridge) => bridge.scans), [4, 4]);
@@ -880,7 +885,7 @@ void main() {
     },
   );
 
-  testWidgets('pull scans the selected server and skips servers not ready', (
+  testWidgets('pull scans the selected server and skips unrelated idle', (
     tester,
   ) async {
     await show(tester, location: '/chat?serverId=mac', bridgeScans: true);

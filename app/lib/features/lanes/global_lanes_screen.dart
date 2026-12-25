@@ -142,6 +142,66 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     super.dispose();
   }
 
+  Future<void> _refreshSessions(String? selectedFilter) async {
+    if (_scanning) return;
+    _scanning = true;
+    try {
+      final manager = ref.read(connectionManagerProvider.notifier);
+      final connections = ref.read(connectionManagerProvider);
+      final profiles = ref.read(serverRepositoryProvider).asData?.value ?? [];
+      final targets = <String>{
+        if (selectedFilter != null)
+          selectedFilter
+        else ...[
+          for (final entry in connections.entries)
+            if (entry.value.status != ConnectionStatus.idle) entry.key,
+          if (connections.values.every(
+            (value) => value.status == ConnectionStatus.idle,
+          ))
+            for (final profile in profiles) profile.id,
+        ],
+      };
+      await Future.wait([
+        for (final id in targets)
+          () async {
+            try {
+              var reconnect =
+                  connections[id]?.status != ConnectionStatus.ready ||
+                  ref.read(bridgeTransportProvider(id)).hasError;
+              if (!reconnect) {
+                try {
+                  await ref
+                      .read(lanesControllerProvider(id).notifier)
+                      .scanAndRefresh();
+                  if (!mounted) return;
+                  reconnect =
+                      ref.read(allBackendLanesProvider(id)).error != null ||
+                      ref.read(bridgeTransportProvider(id)).hasError ||
+                      ref.read(connectionManagerProvider)[id]?.status !=
+                          ConnectionStatus.ready;
+                } catch (_) {
+                  reconnect = true;
+                }
+              }
+              if (!mounted || !reconnect) return;
+              await manager.resync(id, force: true);
+              if (!mounted) return;
+              ref.invalidate(bridgeTransportProvider(id));
+              if (ref.read(connectionManagerProvider)[id]?.status ==
+                  ConnectionStatus.ready) {
+                await ref.read(lanesControllerProvider(id).notifier).refresh();
+              }
+            } catch (_) {
+              // Each server owns its error state and cached rows. A failed
+              // recovery must not stop another server's refresh.
+            }
+          }(),
+      ]);
+    } finally {
+      _scanning = false;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final profiles =
@@ -614,23 +674,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       },
       child: RefreshIndicator(
         key: const ValueKey('refresh-sessions'),
-        onRefresh: () async {
-          if (_scanning) return;
-          _scanning = true;
-          try {
-            await Future.wait([
-              for (final server in servers)
-                if (server.connection.status == ConnectionStatus.ready &&
-                    (selectedFilter == null ||
-                        server.profile.id == selectedFilter))
-                  ref
-                      .read(lanesControllerProvider(server.profile.id).notifier)
-                      .scanAndRefresh(),
-            ]);
-          } finally {
-            _scanning = false;
-          }
-        },
+        onRefresh: () => _refreshSessions(selectedFilter),
         child: ScrollConfiguration(
           behavior: const ScrollBehavior().copyWith(
             physics: const AlwaysScrollableScrollPhysics(
