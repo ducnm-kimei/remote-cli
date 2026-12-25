@@ -49,6 +49,7 @@ import '../lanes/bridge_connection_provider.dart';
 import '../lanes/bridge_keychain_warning.dart';
 import '../lanes/lanes_controller.dart';
 import '../lanes/backend_lanes.dart';
+import '../../core/connection/recovery_notice.dart';
 import '../lanes/session_actions.dart';
 import '../lanes/session_cleanup.dart';
 import '../lanes/stale_lane_monitor.dart';
@@ -1546,6 +1547,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(chatControllerProvider(_key));
+    final recoveryWindow = ref.watch(recoveryNoticeProvider(widget.serverId));
+    final recovering =
+        recoveryWindow &&
+        !state.authRequired &&
+        (state.error == null || hideRecoveryError(state.error, true));
     final pendingReplies = ref.watch(pendingReplyControllerProvider(_key));
     final accountLimited =
         widget.lane.backend != AgentBackendId.opencode &&
@@ -2277,6 +2283,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           ),
                         ),
                       SlowNetworkNotice(connection: serverConnection),
+                      if (recovering &&
+                          (!state.connected || state.error != null) &&
+                          serverConnection.status !=
+                              ConnectionStatus.reconnecting)
+                        const Text('Đang nối lại…'),
                       if (serverConnection.status ==
                           ConnectionStatus.reconnecting)
                         ReconnectingBanner(
@@ -2285,7 +2296,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               .read(connectionManagerProvider.notifier)
                               .retryNow(widget.serverId),
                         ),
-                      if (!state.connected &&
+                      if (!recovering &&
+                          !state.connected &&
                           serverConnection.status !=
                               ConnectionStatus.reconnecting)
                         Padding(
@@ -2332,7 +2344,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ),
                       if (state.loading) const LinearProgressIndicator(),
                       if (state.error case final error?
-                          when !state.authRequired)
+                          when !state.authRequired && !recovering)
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
                           child: Column(

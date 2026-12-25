@@ -6,6 +6,7 @@ import 'lane_state.dart';
 import 'lanes_controller.dart';
 import 'bridge_connection_provider.dart';
 import '../../core/bridge/models.dart';
+import '../../core/connection/recovery_notice.dart';
 import 'project_directories.dart';
 
 // Bridge adapters supply one normalized snapshot per backend here. Keeping the
@@ -15,16 +16,28 @@ final additionalBackendLanesProvider =
       (ref, serverId) => const {},
     );
 
+final laneRecoveryNoticeProvider = Provider.autoDispose.family<bool, String>((
+  ref,
+  serverId,
+) {
+  final recovering = ref.watch(recoveryNoticeProvider(serverId));
+  if (!recovering) return false;
+  final bridgeError = ref.watch(bridgeBackendsProvider(serverId)).error;
+  if (bridgeError != null && !isTemporaryBridgeFailure(bridgeError)) {
+    return false;
+  }
+  final error = ref.watch(allBackendLanesProvider(serverId)).error;
+  return error == null || hideRecoveryError(error, true);
+});
+
 final allBackendLanesProvider = Provider.family<LaneState, String>((
   ref,
   serverId,
 ) {
   final opencode = ref.watch(visibleLanesProvider(serverId));
   final additional = ref.watch(additionalBackendLanesProvider(serverId));
-  final bridgeError = ref
-      .watch(bridgeBackendsProvider(serverId))
-      .asError
-      ?.error;
+  final bridge = ref.watch(bridgeBackendsProvider(serverId));
+  final bridgeError = bridge.error;
   final profile = ref
       .watch(serverRepositoryProvider)
       .asData
@@ -37,12 +50,20 @@ final allBackendLanesProvider = Provider.family<LaneState, String>((
     for (final entry in additional.entries)
       if (enabled.contains(entry.key)) entry.value,
   ];
+  final errors = [
+    ?opencode.error,
+    if (bridgeError != null)
+      switch (bridgeError) {
+        RcBridgeException(:final message) => 'rc-bridge: $message',
+        BridgeOpenException(stage: BridgeOpenStage.ssh) =>
+          'rc-bridge: chưa chuẩn bị được bridge qua SSH.',
+        BridgeOpenException(:final message) => 'rc-bridge: $message',
+        _ => 'rc-bridge: không tải được danh sách phiên.',
+      },
+  ];
   return opencode.copyWith(
-    error: bridgeError == null
-        ? null
-        : bridgeError is RcBridgeException
-        ? bridgeError.message
-        : 'Không kết nối được rc-bridge. Hãy kết nối lại server.',
+    isLoading: opencode.isLoading || (bridge.isLoading && !bridge.hasValue),
+    error: errors.isEmpty ? null : errors.join(' '),
     projects: mergeProjectDirectories([
       for (final source in sources) ...source.projects,
     ]),

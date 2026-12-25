@@ -41,7 +41,11 @@ class TunnelHttpOperation {
 
   final TunnelHttpScope _scope;
   final String? exclusive;
-  final http = HttpClient()..findProxy = (_) => 'DIRECT';
+  // Dart negotiates gzip and decompresses the response stream, including
+  // responses replayed byte-for-byte by ConnectionForwarder.
+  final http = HttpClient()
+    ..autoUncompress = true
+    ..findProxy = (_) => 'DIRECT';
   final _cancelled = Completer<Never>();
   HttpClientRequest? _request;
   bool closed = false;

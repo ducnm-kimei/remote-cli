@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:dartssh2/dartssh2.dart' show SSHSocketError;
 import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/agents/agent_backend.dart';
 import '../../core/bridge/bootstrap.dart';
@@ -158,31 +160,117 @@ final retryBridgeDiscoveryProvider = Provider.family<void Function(), String>((
   };
 });
 
-// Adding a CLI refreshes adapters, but keeps the active tunnel and sessions.
+bool isTemporaryBridgeFailure(Object error) => switch (error) {
+  BridgeOpenException(:final status, :final code) =>
+    status == null
+        ? const {'tunnel', 'health_timeout', 'disconnected'}.contains(code)
+        : _isTemporaryBridgeHttpFailure(status, code),
+  RcBridgeException(:final status, :final code) =>
+    _isTemporaryBridgeHttpFailure(status, code),
+  SocketException() ||
+  SSHSocketError() ||
+  HttpException() ||
+  TimeoutException() => true,
+  _ => false,
+};
+
+bool _isTemporaryBridgeHttpFailure(int? status, String? code) =>
+    const {408, 502, 503, 504}.contains(status) &&
+    !const {
+      'unauthorized',
+      'register_failed',
+      'bridge_auth_rejected',
+      'protocol_mismatch',
+      'python_missing',
+      'port_occupied',
+      'upload_failed',
+      'start_failed',
+      'unsupported',
+    }.contains(code);
+
+const bridgeRecoveryDelay = Duration(milliseconds: 500);
+const _bridgeOpenBackoff = [Duration(seconds: 5), Duration(seconds: 15)];
+
+final _bridgeSshProvider = Provider.family<SshConnection?, String>((
+  ref,
+  serverId,
+) {
+  final manager = ref.read(connectionManagerProvider.notifier);
+  return ref.watch(
+    connectionManagerProvider.select((states) {
+      return states[serverId]?.status == ConnectionStatus.ready
+          ? manager.sshFor(serverId)
+          : null;
+    }),
+  );
+});
+
+class _BridgeOpenBudget {
+  int timedRetries = 0;
+}
+
+final _bridgeOpenBudgetProvider = Provider.family<_BridgeOpenBudget, String>((
+  ref,
+  serverId,
+) {
+  ref.watch(_bridgeSshProvider(serverId));
+  return _BridgeOpenBudget();
+});
+
 final bridgeTransportProvider =
     FutureProvider.family<RcBridgeConnection?, String>((ref, serverId) async {
-      final manager = ref.read(connectionManagerProvider.notifier);
-      final ssh = ref.watch(
-        connectionManagerProvider.select((states) {
-          return states[serverId]?.status == ConnectionStatus.ready
-              ? manager.sshFor(serverId)
-              : null;
-        }),
-      );
+      final ssh = ref.watch(_bridgeSshProvider(serverId));
       if (ssh == null) return null;
-      var disposed = false;
+      final budget = ref.watch(_bridgeOpenBudgetProvider(serverId));
       RcBridgeConnection? opened;
+      Timer? retry;
+      var recovered = false;
+      var failedTemporarily = false;
+      var hasRecoveryRetry = false;
+
+      void retryAfterRecovery() {
+        if (hasRecoveryRetry) return;
+        hasRecoveryRetry = true;
+        retry?.cancel();
+        retry = Timer(bridgeRecoveryDelay, ref.invalidateSelf);
+      }
+
+      final recovery = ref
+          .read(connectionManagerProvider.notifier)
+          .recoveredPaths
+          .listen((id) {
+            if (id != serverId || opened != null) return;
+            recovered = true;
+            if (failedTemporarily) retryAfterRecovery();
+          });
       ref.onDispose(() {
-        disposed = true;
+        retry?.cancel();
+        unawaited(recovery.cancel());
         unawaited(opened?.close());
       });
-      final connection = await ref.read(openBridgeProvider)(ssh, serverId);
-      opened = connection;
-      if (disposed) {
-        await connection.close();
-        return null;
+      try {
+        final connection = await ref.read(openBridgeProvider)(ssh, serverId);
+        if (!ref.mounted) {
+          await connection.close();
+          return null;
+        }
+        opened = connection;
+        budget.timedRetries = 0;
+        return connection;
+      } catch (error) {
+        if (ref.mounted && isTemporaryBridgeFailure(error)) {
+          failedTemporarily = true;
+          if (recovered) {
+            retryAfterRecovery();
+          } else if (budget.timedRetries < _bridgeOpenBackoff.length) {
+            retry = Timer(_bridgeOpenBackoff[budget.timedRetries], () {
+              budget.timedRetries++;
+              ref.invalidateSelf();
+            });
+          }
+        }
+        rethrow;
       }
-      return connection;
     }, retry: (count, error) => null);
 
 /// Server-wide permission bypass as reported by the bridge's `/info`; null when

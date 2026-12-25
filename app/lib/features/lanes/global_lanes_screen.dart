@@ -523,7 +523,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             _serverGroup(server, const [], showSummary: selectedFilter == null),
         for (final server in servers)
           if ((selectedFilter == null || selectedFilter == server.profile.id) &&
-              server.state.error != null)
+              server.state.error != null &&
+              !ref.watch(laneRecoveryNoticeProvider(server.profile.id)))
             Padding(
               padding: const EdgeInsets.all(16),
               child: Text('${server.profile.name}: ${server.state.error}'),
@@ -534,7 +535,15 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           bucket: 'active',
           searchKeep: searchKeep,
         ),
-        if (activeRoots.isEmpty && doneRoots.isEmpty && servers.isNotEmpty)
+        if (activeRoots.isEmpty &&
+            doneRoots.isEmpty &&
+            servers.isNotEmpty &&
+            !servers.any(
+              (server) =>
+                  (selectedFilter == null ||
+                      selectedFilter == server.profile.id) &&
+                  (server.state.error != null || server.state.isLoading),
+            ))
           Padding(
             padding: const EdgeInsets.all(32),
             child: Text(
@@ -707,6 +716,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   );
 
   Widget _connectionSummary(_ServerLanes server) {
+    final recovering = ref.watch(laneRecoveryNoticeProvider(server.profile.id));
     final ready = server.connection.status == ConnectionStatus.ready;
     final sessions = ref.watch(activeSessionsProvider(server.profile.id));
     final running = sessions.where((lane) => lane.countsAsRunning).length;
@@ -734,8 +744,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                 '/servers/${Uri.encodeComponent(server.profile.id)}',
               ),
         child: Text(
-          ready
-              ? '● Đã kết nối · ${sessions.length} session · $running đang chạy · $waiting chờ bạn$updated'
+          recovering
+              ? 'Đang nối lại…'
+              : ready
+              ? sessions.isEmpty && server.state.error != null
+                    ? '● Đã kết nối · Không tải được danh sách session'
+                    : sessions.isEmpty && server.state.isLoading
+                    ? '● Đã kết nối · Đang tải danh sách session…'
+                    : '● Đã kết nối · ${sessions.length} session · $running đang chạy · $waiting chờ bạn$updated'
               : '○ Chưa kết nối — Kết nối',
           style: IosTypography.caption.copyWith(
             color: IosColors.resolve(

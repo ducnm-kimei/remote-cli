@@ -12,6 +12,7 @@ import fcntl
 import faulthandler
 from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError as FutureTimeout
 import hashlib
+import gzip
 import hmac
 import json
 import logging
@@ -47,7 +48,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -24650,11 +24651,33 @@ class Handler(BaseHTTPRequestHandler):
         code = error.get("code") if isinstance(error, dict) else None
         self.response_error = code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code) else "-"
         raw = encode(body).encode()
+        # Only finite JSON responses negotiate compression; events() writes its
+        # stream directly. Bootstrap curl sends no Accept-Encoding.
+        accepts_gzip = False
+        for entry in getattr(self, "headers", {}).get("Accept-Encoding", "").split(","):
+            coding, *parameters = entry.strip().lower().split(";")
+            if coding != "gzip":
+                continue
+            quality = 1.0
+            for parameter in parameters:
+                if parameter.strip().startswith("q="):
+                    try:
+                        quality = float(parameter.strip()[2:])
+                    except ValueError:
+                        quality = 0.0
+            accepts_gzip = 0 < quality <= 1
+            break
+        compressed = accepts_gzip and len(raw) >= 1024
+        if compressed:
+            raw = gzip.compress(raw, compresslevel=6, mtime=0)
         started = time.monotonic()
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Vary", "Accept-Encoding")
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             for key, value in (headers or {}).items():

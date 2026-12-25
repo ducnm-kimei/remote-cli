@@ -92,6 +92,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
       }
     });
     final state = ref.watch(allBackendLanesProvider(widget.serverId));
+    final recovering = ref.watch(laneRecoveryNoticeProvider(widget.serverId));
     final connection = ref.watch(
       connectionManagerProvider.select(
         (connections) =>
@@ -233,6 +234,10 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                 ],
               ),
             SlowNetworkNotice(connection: connection),
+            if (recovering &&
+                state.error != null &&
+                connection.status != ConnectionStatus.reconnecting)
+              const _StatusBanner(icon: Icons.sync, message: 'Đang nối lại…'),
             if (connection.status == ConnectionStatus.reconnecting)
               ReconnectingBanner(
                 connection: connection,
@@ -240,21 +245,22 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                     .read(connectionManagerProvider.notifier)
                     .retryNow(widget.serverId),
               ),
-            if (state.reconnecting &&
+            if (!(recovering && state.error != null) &&
+                state.reconnecting &&
                 connection.status != ConnectionStatus.reconnecting)
               const _StatusBanner(
                 icon: Icons.sync,
                 message: 'Đang kết nối lại luồng cập nhật…',
               ),
-            if (state.sessionTreeStale)
+            if (!recovering && state.sessionTreeStale)
               const _StatusBanner(
                 icon: Icons.account_tree_outlined,
                 message: 'Cây phiên có thể đã cũ (chưa đồng bộ được).',
               ),
-            if (state.error case final error?)
+            if (!recovering && state.error != null)
               _StatusBanner(
                 icon: Icons.error_outline,
-                message: error,
+                message: state.error!,
                 onRetry: () => ref
                     .read(lanesControllerProvider(widget.serverId).notifier)
                     .refresh(),
@@ -290,6 +296,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         );
 
   Widget _laneList(LaneState state) {
+    final recovering = ref.watch(laneRecoveryNoticeProvider(widget.serverId));
     final preferences = ref.watch(sessionPreferencesProvider).asData?.value;
     bool pinned(Lane lane) =>
         preferences?.flags((
@@ -368,8 +375,12 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                       const Icon(Icons.forum_outlined, size: 48),
                       const SizedBox(height: 12),
                       Text(
-                        state.isLoading
+                        recovering
                             ? 'Đang tải lane…'
+                            : state.isLoading
+                            ? 'Đang tải lane…'
+                            : state.lanes.isEmpty && state.error != null
+                            ? 'Không tải được danh sách lane'
                             : state.lanes.isEmpty
                             ? 'Chưa có lane nào'
                             : 'Không có lane hiển thị',
