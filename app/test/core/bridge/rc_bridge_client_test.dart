@@ -590,7 +590,9 @@ void main() {
       }, status: 500),
     );
     var failures = 0;
+    var connectionFailures = 0;
     client.onTransportFailure = () => failures++;
+    client.onConnectionFailure = () => connectionFailures++;
     for (var i = 0; i < 5; i++) {
       await expectLater(
         client.permissions(),
@@ -598,7 +600,30 @@ void main() {
       );
     }
     expect(failures, 0);
+    expect(connectionFailures, 0);
   });
+
+  test(
+    'socket failures notify the owner but health probes do not recurse',
+    () async {
+      await server.close(force: true);
+      var failures = 0;
+      client.onConnectionFailure = () => failures++;
+      await expectLater(client.permissions(), throwsA(isA<SocketException>()));
+      expect(failures, 1);
+      await expectLater(client.messages('s1'), throwsA(isA<SocketException>()));
+      expect(failures, 2);
+      await expectLater(
+        client.checkTransport(),
+        throwsA(isA<SocketException>()),
+      );
+      expect(failures, 2);
+      // The hung-daemon indicator stays false for socket errors, but the
+      // connection owner must still hear that the HTTP path failed.
+      expect(await client.probeHealth(), isTrue);
+      expect(failures, 3);
+    },
+  );
 
   test(
     'REST deadlines do not interrupt the event stream or SSH transport',
@@ -738,6 +763,33 @@ void main() {
     await Future.wait(pending);
     expect(requests, 1);
   });
+
+  test(
+    'close cancels an SSE retry waiting for an external health check',
+    () async {
+      server.listen((request) => respond(request, {}, status: 503));
+      final entered = Completer<void>();
+      final health = Completer<void>();
+      final retrying =
+          RcBridgeClient(
+              baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+              password: password,
+              retryDelay: (_) => Duration.zero,
+            )
+            ..beforeReconnect = () {
+              if (!entered.isCompleted) entered.complete();
+              return health.future;
+            };
+      final subscription = retrying.events.listen(
+        (_) {},
+        onError: (Object _) {},
+      );
+      await entered.future.timeout(const Duration(seconds: 1));
+      await retrying.close().timeout(const Duration(seconds: 1));
+      await subscription.cancel();
+      health.complete();
+    },
+  );
 
   test('different session pages run at most two at a time', () async {
     var active = 0;

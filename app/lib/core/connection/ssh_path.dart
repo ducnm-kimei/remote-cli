@@ -52,6 +52,11 @@ class SshPath {
   bool lost = false;
   bool _closed = false;
   bool _initial = false;
+  bool _forwardingFailed = false;
+  final _retiring = <SshConnection>{};
+  final _socketClosures = Expando<Future<void>>();
+  final _stopped = Completer<void>();
+  Future<void>? _closing;
   int revision = 0;
   bool get recovering => _candidate != null;
 
@@ -60,6 +65,7 @@ class SshPath {
 
   void _adopt(SshConnection ssh) {
     active = ssh;
+    _forwardingFailed = false;
     lost = false;
     slow = false;
     _monitor?.stop();
@@ -92,7 +98,7 @@ class SshPath {
   void received(SshConnection source) {
     if (_closed || !identical(source, active)) return;
     _monitor?.received();
-    if (_candidate != null) {
+    if (_candidate != null && !_forwardingFailed) {
       _cancelRace();
       _record('old_recovered');
       lost = false;
@@ -126,6 +132,10 @@ class SshPath {
 
   void replace(String reason) {
     if (_closed) return;
+    // Confirmed HTTP-channel failures are not disproved by a keepalive reply
+    // or successful exec on the same SSH socket. Keep it until a new one wins.
+    if (reason == 'http_path_failed') _forwardingFailed = true;
+    if (reason == 'http_path_failed' && _retiring.isNotEmpty) return;
     if (_candidate != null) {
       if (reason != 'network_changed' && reason != 'socket_closed') return;
       _cancelRace();
@@ -152,7 +162,7 @@ class SshPath {
         if (_closed ||
             cancellation.isCancelled ||
             !identical(_candidate, cancellation)) {
-          await ssh.close();
+          await _closeSocket(ssh);
           return;
         }
         final previous = active;
@@ -160,16 +170,27 @@ class SshPath {
         _cancelRace();
         _adopt(ssh);
         revision++;
-        if (previous != null) await beforeRetire?.call(ssh);
-        if (_closed || !identical(active, ssh)) return;
-        if (!_initial) _record('replacement_ready');
-        _initial = false;
-        changes.add(null);
-        onChange();
-        // Notify subscribers first: they can start new streams before disposing
-        // the old channel. The application clients and their URLs stay stable.
         if (previous != null && !identical(previous, ssh)) {
-          unawaited(previous.close());
+          _retiring.add(previous);
+        }
+        try {
+          if (previous != null) {
+            await Future.any([
+              beforeRetire?.call(ssh) ?? Future<void>.value(),
+              _stopped.future,
+            ]);
+          }
+          if (_closed || !identical(active, ssh)) return;
+          if (!_initial) _record('replacement_ready');
+          _initial = false;
+          changes.add(null);
+          onChange();
+          // Notify subscribers before retiring the previous SSH socket.
+        } finally {
+          if (previous != null && _retiring.contains(previous)) {
+            await _closeSocket(previous);
+            _retiring.remove(previous);
+          }
         }
       } catch (_) {
         if (_closed ||
@@ -193,17 +214,24 @@ class SshPath {
     _retry = null;
   }
 
-  Future<void> close() async {
+  Future<void> _closeSocket(SshConnection ssh) =>
+      _socketClosures[ssh] ??= Future<void>.sync(ssh.close)
+          .catchError((Object _) {});
+
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     if (_closed) return;
     _closed = true;
+    _stopped.complete();
     _cancelRace();
     _monitor?.stop();
     unawaited(_activity?.cancel());
     final connected = active;
     active = null;
-    if (connected != null) {
-      unawaited(connected.close().catchError((Object _) {}));
-    }
+    final owned = {?connected, ..._retiring};
+    _retiring.clear();
     unawaited(changes.close());
+    await Future.wait([for (final ssh in owned) _closeSocket(ssh)]);
   }
 }

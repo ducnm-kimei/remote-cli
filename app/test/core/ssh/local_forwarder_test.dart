@@ -12,6 +12,7 @@ class SocketChannel implements SshForwardChannel {
   SocketChannel(this.socket);
   final Socket socket;
   bool destroyed = false;
+  int destroyCalls = 0;
 
   @override
   Stream<List<int>> get stream => socket;
@@ -19,12 +20,42 @@ class SocketChannel implements SshForwardChannel {
   StreamSink<List<int>> get sink => socket;
   @override
   void destroy() {
+    destroyCalls++;
     destroyed = true;
     socket.destroy();
   }
 }
 
 void main() {
+  test('concurrent starts cannot create a second listener; close waits for late bind', () async {
+    final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = listener.port;
+    final binding = Completer<ServerSocket>();
+    var binds = 0;
+    final tunnel = LocalForwarder(
+      FakeSshConnection(),
+      bind: (_, _) {
+        binds++;
+        return binding.future;
+      },
+    );
+    final pending = expectLater(
+      tunnel.start(4097),
+      throwsA(isA<ConnectionCancelled>()),
+    );
+    await expectLater(tunnel.start(4097), throwsStateError);
+    var closed = false;
+    final closing = tunnel.close().then((_) => closed = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(closed, isFalse);
+    expect(binds, 1);
+    binding.complete(listener);
+    await pending;
+    await closing;
+    final rebound = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
+    await rebound.close();
+  });
+
   test('forwards concurrent HTTP requests over byte streams and closes the listener', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
@@ -53,6 +84,7 @@ void main() {
     expect(channels, hasLength(3));
     await tunnel.close();
     expect(channels.every((channel) => channel.destroyed), isTrue);
+    expect(channels.map((channel) => channel.destroyCalls), everyElement(1));
     await expectLater(
       Socket.connect('127.0.0.1', port),
       throwsA(isA<SocketException>()),
@@ -88,6 +120,7 @@ void main() {
       lateChannel.complete(channel);
       await Future<void>.delayed(Duration.zero);
       expect(channel.destroyed, isTrue);
+      expect(channel.destroyCalls, 1);
     },
   );
 }

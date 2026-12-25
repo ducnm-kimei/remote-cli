@@ -609,6 +609,7 @@ class SessionAutomationController extends Notifier<SessionAutomationState> {
         }
       }
     }
+    if (!ref.mounted) return;
     if (!_bridgeSupported) {
       // Missing automation is only a global error when a policy is enabled or
       // a device choice still needs acknowledgement. Manual cards keep their

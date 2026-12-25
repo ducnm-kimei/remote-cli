@@ -172,6 +172,24 @@ void main() {
     manager = container.read(connectionManagerProvider.notifier);
   });
 
+  test('confirmed forwarding failure races the read path without reopening clients', () async {
+    await manager.connect(serverId);
+    await flush();
+    final connection = manager.sshFor(serverId)! as DualSshConnection;
+    final urgent = connection.urgent.active!;
+    final bulk = connection.bulk.active!;
+    final client = manager.clientFor(serverId);
+    manager.repairHttpPath(serverId);
+    await flush();
+    expect(connection.urgent.active, same(urgent));
+    expect(connection.bulk.active, isNot(same(bulk)));
+    expect(connector.calls, 3);
+    expect(manager.clientFor(serverId), same(client));
+    expect(clients, hasLength(1));
+    expect(tunnels.single.closed, isFalse);
+    expect(state().status, ConnectionStatus.ready);
+  });
+
   test(
     'SSH closure replaces just its path and retains clients, URL and tunnel',
     () async {

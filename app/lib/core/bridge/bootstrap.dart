@@ -45,11 +45,17 @@ class RcBridgeConnection {
   final bool? keychain;
   final RccStatus? rcc;
   final Timer? upgradeTimer;
+  Future<void>? _closing;
 
-  Future<void> close() async {
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     upgradeTimer?.cancel();
-    await client.close();
-    await forwarder.close();
+    // Stop accepting sockets even when SSE is awaiting a health probe.
+    await Future.wait([
+      Future<void>.sync(client.close),
+      Future<void>.sync(forwarder.close),
+    ]);
   }
 }
 

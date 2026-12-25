@@ -6,6 +6,15 @@ import 'package:remote_cli/core/ssh/ssh_connector.dart';
 
 import '../../support/fake_ssh.dart';
 
+class _CountedSsh extends FakeSshConnection {
+  int closeCalls = 0;
+  @override
+  Future<void> close() async {
+    closeCalls++;
+    await super.close();
+  }
+}
+
 Future<void> closePath(WidgetTester tester, SshPath path) async {
   await tester.runAsync(path.close);
 }
@@ -94,6 +103,27 @@ void main() {
   });
 
   testWidgets(
+    'a ping reply cannot cancel repair of confirmed broken forwarding',
+    (tester) async {
+      setup();
+      path.replace('http_path_failed');
+      old.receiveBytes();
+      expect(candidate.isCancelled, isFalse);
+      expect(old.closed, isFalse);
+      final fresh = FakeSshConnection();
+      replacement.complete(fresh);
+      await tester.pump();
+      expect(path.active, same(fresh));
+      expect(old.closed, isTrue);
+      expect(
+        events.map((event) => event.reason),
+        isNot(contains('old_recovered')),
+      );
+      await closePath(tester, path);
+    },
+  );
+
+  testWidgets(
     'raw bytes trickle for 90s despite a hung ping, never reconnect',
     (tester) async {
       setup();
@@ -119,6 +149,59 @@ void main() {
     expect(opens, 2);
     expect(path.active, isNull);
     await closePath(tester, path);
+  });
+
+  testWidgets(
+    'duplicate repairs coalesce and disconnect closes both handoff sockets',
+    (tester) async {
+      final old = _CountedSsh();
+      final fresh = _CountedSsh();
+      final opening = Completer<SshConnection>();
+      final handoff = Completer<void>();
+      var opens = 0;
+      final path = SshPath(
+        kind: SshPathKind.bulk,
+        initial: old,
+        connect: (_) {
+          opens++;
+          return opening.future;
+        },
+        beforeRetire: (_) => handoff.future,
+        onChange: () {},
+        onEvent: (_) {},
+      );
+      for (var retry = 0; retry < 50; retry++) {
+        path.replace('http_path_failed');
+      }
+      expect(opens, 1);
+      opening.complete(fresh);
+      await tester.pump();
+      expect(path.active, same(fresh));
+      for (var retry = 0; retry < 50; retry++) {
+        path.replace('http_path_failed');
+      }
+      expect(opens, 1);
+      await closePath(tester, path);
+      expect(old.closed, isTrue);
+      expect(fresh.closed, isTrue);
+      handoff.complete();
+      await tester.pump();
+      expect(old.closeCalls, 1);
+      expect(fresh.closeCalls, 1);
+    },
+  );
+
+  testWidgets('disconnect rejects and closes a late SSH replacement', (
+    tester,
+  ) async {
+    setup();
+    path.replace('http_path_failed');
+    await closePath(tester, path);
+    final fresh = FakeSshConnection();
+    replacement.complete(fresh);
+    await tester.pump();
+    expect(old.closed, isTrue);
+    expect(fresh.closed, isTrue);
   });
 
   testWidgets('failed bulk is optional and its retry cannot reset deadline', (

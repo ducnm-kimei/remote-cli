@@ -29,6 +29,7 @@ import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/sheet_test_support.dart';
+import '../../support/widget_helpers.dart' show selectSessionOption;
 
 const _opencode = AgentBackendState(availability: AgentAvailability.ready);
 const _initial = ServerConnection(
@@ -201,13 +202,7 @@ Future<void> _show(
     ),
   );
   await tester.pumpAndSettle();
-  expect(
-    tester
-        .widget<CupertinoButton>(find.byKey(const ValueKey('new-session')))
-        .onPressed,
-    isNotNull,
-  );
-  await tester.tap(find.byKey(const ValueKey('new-session')));
+  await selectSessionOption(tester, 'new-session');
   await tester.pumpAndSettle();
 }
 
