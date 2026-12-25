@@ -16,12 +16,18 @@ import test_multi_account as accounts
 
 
 class OfficialStateTest(unittest.TestCase):
-    setUp = accounts.MultiAccountTest.setUp
-    tearDown = accounts.MultiAccountTest.tearDown
     open_bridge = accounts.MultiAccountTest.open_bridge
     stop_bridge = accounts.MultiAccountTest.stop_bridge
     transcript = accounts.MultiAccountTest.transcript
     request = accounts.MultiAccountTest.request
+
+    def setUp(self):
+        accounts.MultiAccountTest.setUp(self)
+        # Sleeper cleanups run before HOME removal: startup can still write cache.
+        self.addCleanup(self.temp.cleanup)
+
+    def tearDown(self):
+        self.stop_bridge()
 
     def current(self, sid):
         self.bridge.single_at.clear()

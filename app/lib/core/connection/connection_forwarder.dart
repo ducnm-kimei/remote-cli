@@ -58,11 +58,11 @@ class ConnectionForwarder implements PortForwarder {
     _server = server;
     _listener = server.listen(
       (socket) {
+        final connection = _TunnelSocket(socket);
         if (_closed) {
-          socket.destroy();
+          connection.close();
           return;
         }
-        final connection = _TunnelSocket(socket);
         _connections.add(connection);
         unawaited(_pipe(connection, remotePort, remoteHost: remoteHost));
       },
@@ -109,9 +109,7 @@ class ConnectionForwarder implements PortForwarder {
       final futureChannel = raw && ssh is DualSshConnection
           ? ssh.forwardRawLocal(remoteHost, remotePort)
           : ssh.forwardLocal(remoteHost, remotePort);
-      final opening = futureChannel.then((
-        channel,
-      ) {
+      final opening = futureChannel.then((channel) {
         if (connection.closed || _closed) {
           channel.destroy();
         } else {
@@ -168,7 +166,12 @@ class ConnectionForwarder implements PortForwarder {
 }
 
 class _TunnelSocket {
-  _TunnelSocket(this.socket);
+  _TunnelSocket(this.socket) {
+    // A write-side reset can arrive independently of the read subscription.
+    unawaited(
+      socket.done.then<void>((_) => close(), onError: (Object _) => close()),
+    );
+  }
 
   final Socket socket;
   final done = Completer<void>();

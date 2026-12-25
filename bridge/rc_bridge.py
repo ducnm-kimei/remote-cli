@@ -47,7 +47,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.6.0"
+VERSION = "1.6.3"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -3961,10 +3961,12 @@ CODEX_CAPABILITIES = {key: False for key in (
     "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup",
     "compact", "forceArchive")}
 CODEX_PROTOCOL = "app-server-v2-0.161.0"
+CODEX_TURN_HISTORY_PROTOCOL = "app-server-v2-0.177.3"
 # Surveyed schemas only. An unknown hash is rejected even if --version looks recent.
 CODEX_PROTOCOLS = {
     "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6": "app-server-v2-0.161.0",
     "d60a49a16685d533adca034f43a5782668c1fc67f752fd774482dd5b838adea6": "app-server-v2-0.174.0",
+    "07815987d36dbce253fcbc4d09a1cc1e375c724be0ebd4a7eb42df714cd2d890": CODEX_TURN_HISTORY_PROTOCOL,
 }
 CODEX_FALLBACK_VERSION = "0.161.0"
 # SHA-256 values published with OpenAI's rust-v0.161.0 release assets.
@@ -8660,13 +8662,16 @@ class CodexAdapter:
             return self.model_options
         with self.checked():
             models = [row for page in self.pages("model/list", {"limit": 100, "includeHidden": False}) for row in page]
+            supported_inputs = {"text", "image"}
+            native_inputs = supported_inputs | {"audio"} if self.protocol == CODEX_TURN_HISTORY_PROTOCOL else supported_inputs
             for model in models:
                 if (not isinstance(model, dict) or any(not isinstance(model.get(key), str) or not model[key]
                         for key in ("id", "model", "displayName")) or type(model.get("isDefault")) is not bool or
                         not isinstance(model.get("inputModalities"), list) or
-                        any(mode not in ("text", "image") for mode in model["inputModalities"])):
+                        any(not isinstance(mode, str) or mode not in native_inputs for mode in model["inputModalities"])):
                     raise codex_protocol_error()
-            self.model_options = [model for model in models if model.get("hidden") is not True]
+            self.model_options = [dict(model, inputModalities=[mode for mode in model["inputModalities"]
+                                  if mode in supported_inputs]) for model in models if model.get("hidden") is not True]
             self.models_at = time.monotonic()
             return self.model_options
 
@@ -9121,7 +9126,6 @@ class CodexAdapter:
     def messages(self, value, limit, before):
         if value["id"] in self.drafts:
             return self.overlay(value["id"], [], limit, before)
-        turns = {turn["id"]: turn for turn in self.turns(value["nativeId"])}
         local_cutoff = None
         if before:
             with self._database():
@@ -9130,27 +9134,43 @@ class CodexAdapter:
             if cursor and cursor["role"] == "system":
                 local_cutoff = cursor["createdAt"]
         result, found = [], before is None or local_cutoff is not None
-        for page in self.pages("thread/items/list", {"threadId": value["nativeId"], "limit": 100, "sortDirection": "desc"}):
-            for entry in page:
-                item, turn = entry["item"], turns[entry["turnId"]]
-                mid = item.get("clientId") or item["id"] if item.get("type") == "userMessage" else item["id"]
-                if not found:
-                    found = mid == before
-                    continue
-                created = timestamp(entry["startedAtMs"] / 1000) if type(entry.get("startedAtMs")) is int else timestamp(turn.get("startedAt") or timestamp_seconds(value["createdAt"]))
-                if local_cutoff and created >= local_cutoff:
-                    continue
-                completed = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else None
-                message = self.message(item, turn, created, completed)
-                if message:
-                    message["id"] = mid
-                    if mid != item["id"]:
-                        for part in message["parts"]:
-                            part["id"] = mid + part["id"][len(item["id"]):]
-                    result.append(message)
-                    if len(result) == limit:
-                        return self.overlay(value["id"], list(reversed(result)), limit, before)
+        for item, turn, started_ms in self.history_items(value["nativeId"]):
+            mid = item.get("clientId") or item["id"] if item.get("type") == "userMessage" else item["id"]
+            if not found:
+                found = mid == before
+                continue
+            created = (timestamp(started_ms / 1000) if type(started_ms) is int else
+                       timestamp(turn.get("startedAt") or timestamp_seconds(value["createdAt"])))
+            if local_cutoff and created >= local_cutoff:
+                continue
+            completed = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else None
+            message = self.message(item, turn, created, completed)
+            if message:
+                message["id"] = mid
+                if mid != item["id"]:
+                    for part in message["parts"]:
+                        part["id"] = mid + part["id"][len(item["id"]):]
+                result.append(message)
+                if len(result) == limit:
+                    break
         return self.overlay(value["id"], list(reversed(result)), limit, before)
+
+    def history_items(self, native):
+        params = {"threadId": native, "limit": 100, "sortDirection": "desc"}
+        if self.protocol == CODEX_TURN_HISTORY_PROTOCOL:
+            # 0.177 exposes thread/items/list in its schema but rejects that RPC.
+            # Full turn pages keep items and status together.
+            for page in self.pages("thread/turns/list", dict(params, itemsView="full")):
+                for turn in page:
+                    if turn.get("itemsView") != "full" or not isinstance(turn.get("items"), list):
+                        raise codex_protocol_error()
+                    for item in reversed(turn["items"]):
+                        yield item, turn, item.get("startedAtMs")
+            return
+        turns = {turn["id"]: turn for turn in self.turns(native)}
+        for page in self.pages("thread/items/list", params):
+            for entry in page:
+                yield entry["item"], turns[entry["turnId"]], entry.get("startedAtMs")
 
     def overlay(self, sid, native, limit, before):
         with self._database():
@@ -9566,8 +9586,8 @@ class CodexTurn:
     def finish(self, status, turn=None):
         self.bridge.reject_permissions(self.sid, "Lượt Codex đã kết thúc.", cancelled=True)
         turn = turn or {"status": status, "items": [item for item, _ in self.items.values()]}
-        # turn/completed can omit or summarize items. The view on that
-        # notification does not describe the items collected from the stream.
+        # turn/completed can omit or summarize items; its view does not describe
+        # the full item frames collected from item/started and item/completed.
         if turn.get("itemsView", "full") not in ("full", "summary", "notLoaded"):
             raise codex_protocol_error()
         turn = dict(turn, itemsView="full", items=[item for item, _ in self.items.values()])

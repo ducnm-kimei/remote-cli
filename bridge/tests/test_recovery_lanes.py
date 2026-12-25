@@ -70,7 +70,10 @@ class RecoveryLaneTest(unittest.TestCase):
         self.plain_created = "2026-01-02T03:04:05Z"
         self.store(self.plain_sid, self.plain_native, "Plain Lane", None,
                    directory=str(self.plain_dir), created=self.plain_created)
-        wait_for(lambda: self.bridge.live_watcher.state)
+        # Initial scans treat existing transcripts as a baseline. Wait for this
+        # account to be primed before tests write transcripts.
+        watcher = self.bridge.live_watcher
+        wait_for(lambda: watcher.state.get("claude:" + self.aid, {}).get("primed"))
 
     def store(self, sid, native, title, recovery, directory=None, created=None):
         value = {"id": sid, "backend": "claude", "account": self.aid,
