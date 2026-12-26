@@ -40,22 +40,46 @@ List<SlashCommandItem> defaultSlashCommandsFor(String backend) {
   final extra = switch (backend) {
     'antigravity' => const [
       SlashCommandItem(command: '/plan', description: 'Lập kế hoạch chi tiết'),
-      SlashCommandItem(command: '/goal', description: 'Chạy tới khi xong mục tiêu'),
-      SlashCommandItem(command: '/boost', description: 'Suy luận sâu & kiểm chứng kỹ'),
-      SlashCommandItem(command: '/grill-me', description: 'Phỏng vấn chốt thiết kế'),
-      SlashCommandItem(command: '/learn', description: 'Lưu bài học vào quy ước'),
+      SlashCommandItem(
+        command: '/goal',
+        description: 'Chạy tới khi xong mục tiêu',
+      ),
+      SlashCommandItem(
+        command: '/boost',
+        description: 'Suy luận sâu & kiểm chứng kỹ',
+      ),
+      SlashCommandItem(
+        command: '/grill-me',
+        description: 'Phỏng vấn chốt thiết kế',
+      ),
+      SlashCommandItem(
+        command: '/learn',
+        description: 'Lưu bài học vào quy ước',
+      ),
       SlashCommandItem(command: '/model', description: 'Đổi model phiên'),
     ],
     'claude' => const [
       SlashCommandItem(command: '/model', description: 'Đổi model phiên'),
       SlashCommandItem(command: '/cost', description: 'Xem chi phí & token'),
-      SlashCommandItem(command: '/context', description: 'Xem mức dùng context'),
+      SlashCommandItem(
+        command: '/context',
+        description: 'Xem mức dùng context',
+      ),
       SlashCommandItem(command: '/review', description: 'Review code hiện tại'),
     ],
     'opencode' => const [
-      SlashCommandItem(command: '/init', description: 'Khởi tạo cấu hình dự án'),
-      SlashCommandItem(command: '/undo', description: 'Hoàn tác thay đổi gần nhất'),
-      SlashCommandItem(command: '/redo', description: 'Làm lại thay đổi vừa hoàn tác'),
+      SlashCommandItem(
+        command: '/init',
+        description: 'Khởi tạo cấu hình dự án',
+      ),
+      SlashCommandItem(
+        command: '/undo',
+        description: 'Hoàn tác thay đổi gần nhất',
+      ),
+      SlashCommandItem(
+        command: '/redo',
+        description: 'Làm lại thay đổi vừa hoàn tác',
+      ),
       SlashCommandItem(command: '/models', description: 'Xem/đổi model'),
     ],
     'codex' => const [

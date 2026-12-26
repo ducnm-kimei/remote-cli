@@ -92,7 +92,10 @@ class VoiceListeningBar extends StatelessWidget {
               ),
               CupertinoButton(
                 key: const ValueKey('voice-stop'),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 2,
+                ),
                 minimumSize: const Size(0, 28),
                 color: const Color(0xFFFF3B30),
                 borderRadius: BorderRadius.circular(14),

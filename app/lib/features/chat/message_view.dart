@@ -435,9 +435,12 @@ class TurnFooterView extends StatelessWidget {
   Widget build(BuildContext context) {
     final showUsage =
         !busy && footer.completed && (footer.tokens > 0 || footer.cost > 0);
-    final durationLabel = !busy && footer.completed ? _turnDurationLabel() : null;
+    final durationLabel = !busy && footer.completed
+        ? _turnDurationLabel()
+        : null;
     final usageParts = <String>[
-      if (showUsage && footer.tokens > 0) '${_formatTokens(footer.tokens)} token',
+      if (showUsage && footer.tokens > 0)
+        '${_formatTokens(footer.tokens)} token',
       if (showUsage && footer.cost > 0) '\$${footer.cost.toStringAsFixed(5)}',
       ?durationLabel,
     ];

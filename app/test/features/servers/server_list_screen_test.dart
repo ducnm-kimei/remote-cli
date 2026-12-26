@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart' show PopupMenuButton;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_failure.dart';
@@ -10,6 +11,7 @@ import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/servers/server_repository.dart';
 import 'package:remote_cli/router.dart';
+import 'package:remote_cli/features/terminal/terminal_screen.dart';
 import 'package:remote_cli/features/servers/connection_screen.dart';
 import 'package:remote_cli/features/lanes/global_lanes_screen.dart';
 
@@ -18,6 +20,7 @@ import '../../support/fake_connection_manager.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/widget_helpers.dart';
 import '../../support/fake_lanes.dart';
+import '../../support/fake_terminal.dart';
 
 void main() {
   late FakeSecureStore store;
@@ -31,6 +34,7 @@ void main() {
       overrides: [
         secureStoreProvider.overrideWithValue(store),
         connectionManagerProvider.overrideWith(() => manager),
+        connectivityEventsProvider.overrideWithValue(const Stream.empty()),
       ],
     );
     addTearDown(container.dispose);
@@ -43,6 +47,49 @@ void main() {
   Future<void> swipeServer(WidgetTester tester) async {
     await tester.drag(find.byType(Dismissible), const Offset(-500, 0));
     await tester.pumpAndSettle();
+  }
+
+  for (final status in [
+    ConnectionStatus.idle,
+    ConnectionStatus.ready,
+    ConnectionStatus.reconnecting,
+    ConnectionStatus.failed,
+  ]) {
+    testWidgets('terminal menu is available only when ready: ${status.name}', (
+      tester,
+    ) async {
+      await addServer();
+      await pumpTestApp(tester, container);
+      manager.emit(testServer().id, ServerConnection(status: status));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.byType(PopupMenuButton<String>));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        find.text('Terminal'),
+        status == ConnectionStatus.ready ? findsOneWidget : findsNothing,
+      );
+      if (status == ConnectionStatus.ready) {
+        final ssh = FakeTerminalSsh();
+        manager.sshConnections[testServer().id] = ssh;
+        addTearDown(ssh.close);
+        await tester.tap(find.text('Terminal'));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalScreen), findsOneWidget);
+        expect(
+          tester.widget<TerminalScreen>(find.byType(TerminalScreen)).directory,
+          isNull,
+        );
+        expect(ssh.commands, hasLength(1));
+        await tester.tap(find.byTooltip('Đóng terminal'));
+        await tester.pumpAndSettle();
+        await tester.runAsync(flushTerminal);
+        expect(ssh.ptys.single.closed, isTrue);
+        expect(find.byType(TerminalScreen), findsNothing);
+      }
+      expect(tester.takeException(), isNull);
+    });
   }
 
   testWidgets('list shows empty state then updates after adding a server', (

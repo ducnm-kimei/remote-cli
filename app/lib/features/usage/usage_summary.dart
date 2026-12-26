@@ -131,8 +131,7 @@ class UsageSession {
   final double? cost;
   final bool free;
 
-  String get effectiveAccountId =>
-      accountId ?? 'provider:${model.providerId}';
+  String get effectiveAccountId => accountId ?? 'provider:${model.providerId}';
 
   String get effectiveAccountLabel =>
       accountLabel ?? providerName ?? model.providerId;

@@ -89,11 +89,13 @@ class PortPreviewState {
   );
 }
 
-typedef PreviewForwarderFactory =
-    ConnectionForwarder Function(SshConnection ssh);
+typedef PreviewForwarderFactory = ConnectionForwarder Function(
+  SshConnection ssh,
+);
 
 final previewForwarderFactoryProvider = Provider<PreviewForwarderFactory>(
-  (ref) => (ssh) => ConnectionForwarder(ssh, raw: true),
+  (ref) =>
+      (ssh) => ConnectionForwarder(ssh, raw: true),
 );
 
 /// Holds formatted preview error text to insert into a specific lane's chat input.
@@ -131,7 +133,8 @@ class PortPreviewManager extends Notifier<PortPreviewState>
 
   final String serverId;
   final _forwarders = <int, ConnectionForwarder>{};
-  final _desiredRemotePorts = <int, ({int preferredLocalPort, String remoteHost})>{};
+  final _desiredRemotePorts =
+      <int, ({int preferredLocalPort, String remoteHost})>{};
   Timer? _periodicTimer;
   Timer? _mentionRetryTimer;
   int _watchers = 0;
@@ -252,9 +255,10 @@ class PortPreviewManager extends Notifier<PortPreviewState>
   Future<void> _rebuildTunnelsAfterReconnect() async {
     final ssh = ref.read(connectionManagerProvider.notifier).sshFor(serverId);
     if (ssh == null || _disposed) return;
-    final desired = Map<int, ({int preferredLocalPort, String remoteHost})>.from(
-      _desiredRemotePorts,
-    );
+    final desired =
+        Map<int, ({int preferredLocalPort, String remoteHost})>.from(
+          _desiredRemotePorts,
+        );
     for (final entry in desired.entries) {
       if (_disposed) return;
       final remotePort = entry.key;
@@ -277,19 +281,20 @@ class PortPreviewManager extends Notifier<PortPreviewState>
           remoteHost: entry.value.remoteHost,
         );
         final next = {...state.tunnels};
-        next[remotePort] = (existing ??
-                PreviewTunnel(
-                  remotePort: remotePort,
+        next[remotePort] =
+            (existing ??
+                    PreviewTunnel(
+                      remotePort: remotePort,
+                      localPort: localPort,
+                      remoteHost: entry.value.remoteHost,
+                      status: PreviewTunnelStatus.active,
+                    ))
+                .copyWith(
                   localPort: localPort,
-                  remoteHost: entry.value.remoteHost,
                   status: PreviewTunnelStatus.active,
-                ))
-            .copyWith(
-              localPort: localPort,
-              status: PreviewTunnelStatus.active,
-              clearError: true,
-              reloadToken: (existing?.reloadToken ?? 0) + 1,
-            );
+                  clearError: true,
+                  reloadToken: (existing?.reloadToken ?? 0) + 1,
+                );
         state = state.copyWith(tunnels: next);
         developer.log(
           'event=preview_rebuilt port=$remotePort local=$localPort count=${_forwarders.length}',
@@ -361,11 +366,7 @@ class PortPreviewManager extends Notifier<PortPreviewState>
         excludedPorts: _excludedPorts(),
       );
 
-      final pids = filtered
-          .map((p) => p.pid)
-          .whereType<int>()
-          .toSet()
-          .toList()
+      final pids = filtered.map((p) => p.pid).whereType<int>().toSet().toList()
         ..sort();
       if (pids.isNotEmpty) {
         final cwds = await _resolveCwds(ssh, pids, isLinux: isSs);
@@ -491,9 +492,7 @@ class PortPreviewManager extends Notifier<PortPreviewState>
         _forwarders.containsKey(remotePort)) {
       return existing;
     }
-    final activeCount = state.tunnels.keys
-        .where((p) => p != remotePort)
-        .length;
+    final activeCount = state.tunnels.keys.where((p) => p != remotePort).length;
     if (activeCount >= maxPreviewTunnelsPerServer) {
       throw StateError(
         'Đã đạt giới hạn tối đa $maxPreviewTunnelsPerServer tunnel trên máy chủ này. Hãy đóng bớt tunnel cũ trước.',

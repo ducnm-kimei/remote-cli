@@ -1,5 +1,6 @@
 """Unit tests for GET /system/stats host metric collectors."""
 import unittest
+from unittest import mock
 
 from test_bridge import rc
 
@@ -71,7 +72,29 @@ class SystemStatsParsersTest(unittest.TestCase):
     def test_bridge_system_stats_shape(self):
         bridge = object.__new__(rc.Bridge)
         bridge.clock = lambda: 1700000000.0
-        stats = bridge.system_stats(limit=3)
+        # This is a collector contract test, not a probe of the runner's kernel
+        # or private process list (macOS deliberately has no Linux /proc files).
+        proc = {
+            "/proc/stat": "cpu  1000 100 200 5000 300 0 50 0 0 0\n",
+            "/proc/loadavg": "0.1 0.2 0.3 1/100 123\n",
+            "/proc/uptime": "1234.56 789.00\n",
+            "/proc/meminfo": "MemTotal: 16000000 kB\nMemAvailable: 6000000 kB\n",
+        }
+        disks = [{"mount": "/", "totalBytes": 1000, "usedBytes": 400,
+                  "freeBytes": 600, "percent": 40.0}]
+        with mock.patch.object(rc.Path, "read_text", autospec=True,
+                               side_effect=lambda path, **kwargs: proc[str(path)]), \
+                mock.patch.object(rc.subprocess, "run", return_value=mock.Mock(
+                    stdout="200 python3 42.5 512000\n201 node 12.3 1024000\n")), \
+                mock.patch.object(rc, "_read_os_pretty_name", return_value="Fixture Linux"), \
+                mock.patch.object(rc, "_read_battery_status", return_value=None), \
+                mock.patch.object(rc, "_read_cpu_temperature", return_value=None), \
+                mock.patch.object(rc, "_read_disk_usage", return_value=disks), \
+                mock.patch.object(rc.socket, "gethostname", return_value="fixture"), \
+                mock.patch.object(rc.os, "cpu_count", return_value=4), \
+                mock.patch.object(rc.os, "uname", return_value=mock.Mock(release="fixture", machine="arm64")), \
+                mock.patch.object(rc.time, "sleep"):
+            stats = bridge.system_stats(limit=3)
         self.assertIsInstance(stats["hostname"], str)
         self.assertIn("cpu", stats)
         self.assertGreaterEqual(stats["cpu"]["cores"], 1)
@@ -82,6 +105,10 @@ class SystemStatsParsersTest(unittest.TestCase):
         self.assertLessEqual(len(stats["topCpu"]), 3)
         self.assertLessEqual(len(stats["topMemory"]), 3)
         self.assertEqual(stats["collectedAt"], 1700000000000)
+        self.assertEqual(stats["memory"]["totalBytes"], 16000000 * 1024)
+        self.assertEqual(stats["cpu"]["cores"], 4)
+        self.assertEqual([p["name"] for p in stats["topCpu"]], ["python3", "node"])
+        self.assertEqual(stats["disks"], disks)
 
 
 if __name__ == "__main__":

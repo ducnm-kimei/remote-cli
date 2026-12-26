@@ -116,6 +116,36 @@ class PermissionRulesContractTest(unittest.TestCase):
         self.assertEqual(result["decision"], "ask")
         self.assertLess(elapsed_ms, 50.0, f"Evaluation took {elapsed_ms:.2f} ms (limit 50 ms)")
 
+    def test_literal_fast_path_preserves_shell_boundaries_and_safety_decisions(self):
+        commands = [
+            "safe99 " + "a" * 9950,
+            "git status && git diff",
+            "printf '%s' 'literal $() ; | < >' \"quoted $VALUE\"",
+            "echo before$(git status)after",
+            "echo before`git status`after",
+            "echo escaped\\ word \\\nnext",
+            "cat <input >output",
+            "bash -c 'git status; git merge topic'",
+            "sudo rm -rf /fixture",
+            "echo $PASSWORD",
+            "echo 'unclosed",
+        ]
+        rules = _preset_rules(["dangerous"])
+        for command in commands:
+            with self.subTest(command=command[:80]):
+                def evaluate():
+                    return rc_bridge.evaluate_permission_rules(
+                        rules, session_dir="/proj", tool="Bash",
+                        tool_input={"command": command}, auto_access=True, auto_merge=False,
+                    )
+
+                with mock.patch.object(rc_bridge._ShellParser, "_literal_word") as literal:
+                    literal.match.return_value = None
+                    expected_entries = rc_bridge.extract_shell_commands(command)
+                    expected_decision = evaluate()
+                self.assertEqual(rc_bridge.extract_shell_commands(command), expected_entries)
+                self.assertEqual(evaluate(), expected_decision)
+
 
 class PermissionRulesBridgeApiTest(unittest.TestCase):
     def setUp(self):

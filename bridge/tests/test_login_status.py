@@ -21,7 +21,11 @@ class LoginStatusTest(unittest.TestCase):
 
     def probe_output(self, output, interactive=True):
         fake = self.home / "agy"
-        fake.write_text("#!" + sys.executable + "\nimport signal\nprint(" + repr(output) + ", flush=True)\n" +
+        fake.write_text("#!" + sys.executable + "\nimport signal, sys\n"
+                        "if len(sys.argv) > 1:\n"
+                        " print('unknown command: login', file=sys.stderr)\n"
+                        " sys.exit(2)\n"
+                        "print(" + repr(output) + ", flush=True)\n" +
                         ("signal.pause()\n" if interactive else ""))
         fake.chmod(0o700)
         return rc.agy_login_status(str(fake), self.env)
@@ -39,7 +43,8 @@ class LoginStatusTest(unittest.TestCase):
             path.write_text(content)
             self.assertIsNone(self.probe_output("Unfamiliar renderer", interactive=False))
         path.write_text(json.dumps({"refresh_token": secrets.token_urlsafe(24)}))
-        with mock.patch.object(rc.subprocess, "Popen") as launch:
+        with mock.patch.object(rc.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 2, "", "unknown command: login")), mock.patch.object(rc.subprocess, "Popen") as launch:
             self.assertTrue(rc.agy_login_status("unused", self.env))
             launch.assert_not_called()
 

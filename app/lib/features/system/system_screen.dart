@@ -244,9 +244,10 @@ class _SystemScreenState extends ConsumerState<SystemScreen>
       borderRadius: BorderRadius.circular(4),
       child: Container(
         height: 8,
-        color: IosColors.resolve(IosColors.separator, context).withValues(
-          alpha: 0.4,
-        ),
+        color: IosColors.resolve(
+          IosColors.separator,
+          context,
+        ).withValues(alpha: 0.4),
         alignment: Alignment.centerLeft,
         child: FractionallySizedBox(
           widthFactor: clamped,
@@ -666,9 +667,8 @@ class _SystemScreenState extends ConsumerState<SystemScreen>
       ref.watch(bridgeTransportProvider(activeServerId));
     }
     final secondary = IosColors.resolve(IosColors.secondaryLabel, context);
-    final textStyle = CupertinoTheme.of(context).textTheme.textStyle.copyWith(
-      color: IosColors.resolve(IosColors.label, context),
-    );
+    final textStyle = CupertinoTheme.of(context).textTheme.textStyle
+        .copyWith(color: IosColors.resolve(IosColors.label, context));
 
     return DefaultTextStyle(
       style: textStyle,

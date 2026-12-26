@@ -23,7 +23,9 @@ class MethodChannelLiveActivityChannel implements LiveActivityChannel {
     try {
       final res = await _channel.invokeMethod<Object?>('current');
       if (res is String && res.isNotEmpty) return res;
-      if (res is Map && res['id'] is String && (res['id'] as String).isNotEmpty) {
+      if (res is Map &&
+          res['id'] is String &&
+          (res['id'] as String).isNotEmpty) {
         return res['id'] as String;
       }
       return null;
@@ -39,7 +41,9 @@ class MethodChannelLiveActivityChannel implements LiveActivityChannel {
     try {
       final res = await _channel.invokeMethod<Object?>('start', payload);
       if (res is String && res.isNotEmpty) return res;
-      if (res is Map && res['id'] is String && (res['id'] as String).isNotEmpty) {
+      if (res is Map &&
+          res['id'] is String &&
+          (res['id'] as String).isNotEmpty) {
         return res['id'] as String;
       }
       return null;
@@ -68,10 +72,7 @@ class MethodChannelLiveActivityChannel implements LiveActivityChannel {
   @override
   Future<void> end(String activityId, Map<String, dynamic> payload) async {
     try {
-      await _channel.invokeMethod<void>('end', {
-        'id': activityId,
-        ...payload,
-      });
+      await _channel.invokeMethod<void>('end', {'id': activityId, ...payload});
     } on PlatformException {
       // Unsupported or already ended; ignore silently.
     } on MissingPluginException {

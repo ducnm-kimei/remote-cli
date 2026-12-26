@@ -10,7 +10,8 @@ import 'package:remote_cli/features/settings/permission_rules_screen.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 class _FakeRulesBridgeClient extends RcBridgeClient {
-  _FakeRulesBridgeClient() : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: '');
+  _FakeRulesBridgeClient()
+    : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: '');
 
   List<BridgeAutomationRule> rules = [];
   List<BridgeAutomationPreset> presets = [
@@ -105,63 +106,81 @@ class _FakeRulesBridgeClient extends RcBridgeClient {
 void main() {
   group('permission_automation_policy helpers', () {
     test('suggests first two words and strips env/sudo wrappers', () {
-      expect(suggestedAllowPatternForCommand('npm test -- --watch'), 'npm test');
+      expect(
+        suggestedAllowPatternForCommand('npm test -- --watch'),
+        'npm test',
+      );
       expect(suggestedAllowPatternForCommand('git status -s'), 'git status');
-      expect(suggestedAllowPatternForCommand('CI=1 env sudo pytest -q'), 'pytest');
-      expect(suggestedAllowPatternForCommand('flutter test test/a.dart'), 'flutter test');
+      expect(
+        suggestedAllowPatternForCommand('CI=1 env sudo pytest -q'),
+        'pytest',
+      );
+      expect(
+        suggestedAllowPatternForCommand('flutter test test/a.dart'),
+        'flutter test',
+      );
     });
 
-    test('hides always-allow rule for merge commands and always-ask matches', () {
-      expect(
-        canOfferAlwaysAllowRule(
-          command: 'npm test',
-          automationReason: 'yêu cầu truy cập — Auto access đang tắt cho session này',
-        ),
-        isTrue,
-      );
-      expect(
-        canOfferAlwaysAllowRule(
-          command: 'git merge feature',
-          automationReason: 'lệnh merge — Auto merge đang tắt',
-        ),
-        isFalse,
-      );
-      expect(
-        canOfferAlwaysAllowRule(
-          command: 'git push -f origin main',
-          automationReason: 'khớp luật Luôn hỏi: git push -f',
-        ),
-        isFalse,
-      );
-    });
+    test(
+      'hides always-allow rule for merge commands and always-ask matches',
+      () {
+        expect(
+          canOfferAlwaysAllowRule(
+            command: 'npm test',
+            automationReason:
+                'yêu cầu truy cập — Auto access đang tắt cho session này',
+          ),
+          isTrue,
+        );
+        expect(
+          canOfferAlwaysAllowRule(
+            command: 'git merge feature',
+            automationReason: 'lệnh merge — Auto merge đang tắt',
+          ),
+          isFalse,
+        );
+        expect(
+          canOfferAlwaysAllowRule(
+            command: 'git push -f origin main',
+            automationReason: 'khớp luật Luôn hỏi: git push -f',
+          ),
+          isFalse,
+        );
+      },
+    );
   });
 
   group('PermissionRulesScreen widget', () {
-    testWidgets('shows upgrade notice when bridge lacks automationRules capability', (tester) async {
-      final client = _FakeRulesBridgeClient();
-      await tester.pumpWidget(
-        ProviderScope(
-          child: MaterialApp(
-            theme: IosTheme.material(Brightness.light),
-            home: PermissionRulesScreen(
-              serverId: 'srv1',
-              bridgeClientOverride: client,
-              supportsAutomationRulesOverride: false,
+    testWidgets(
+      'shows upgrade notice when bridge lacks automationRules capability',
+      (tester) async {
+        final client = _FakeRulesBridgeClient();
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              theme: IosTheme.material(Brightness.light),
+              home: PermissionRulesScreen(
+                serverId: 'srv1',
+                bridgeClientOverride: client,
+                supportsAutomationRulesOverride: false,
+              ),
             ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
 
-      expect(
-        find.byKey(const ValueKey('rules-bridge-upgrade-required')),
-        findsOneWidget,
-      );
-      expect(find.text('Cần cập nhật bridge'), findsOneWidget);
-      expect(find.byKey(const ValueKey('add-permission-rule')), findsNothing);
-    });
+        expect(
+          find.byKey(const ValueKey('rules-bridge-upgrade-required')),
+          findsOneWidget,
+        );
+        expect(find.text('Cần cập nhật bridge'), findsOneWidget);
+        expect(find.byKey(const ValueKey('add-permission-rule')), findsNothing);
+      },
+    );
 
-    testWidgets('renders presets, toggles preset, and runs preview tester', (tester) async {
+    testWidgets('renders presets, toggles preset, and runs preview tester', (
+      tester,
+    ) async {
       final client = _FakeRulesBridgeClient();
       await tester.pumpWidget(
         ProviderScope(
@@ -178,7 +197,10 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Lệnh chỉ đọc'), findsOneWidget);
-      expect(find.byKey(const ValueKey('preset-toggle-readonly')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('preset-toggle-readonly')),
+        findsOneWidget,
+      );
 
       await tester.tap(find.byKey(const ValueKey('preset-toggle-readonly')));
       await tester.pumpAndSettle();
@@ -198,103 +220,117 @@ void main() {
   });
 
   group('PermissionCard always-allow rule button', () {
-    testWidgets('offers always-allow button with suggested pattern and saves edited pattern', (tester) async {
-      String? savedPattern;
-      final req = ExplainedPermissionRequest(
-        PermissionRequest(
-          id: 'p1',
+    testWidgets(
+      'offers always-allow button with suggested pattern and saves edited pattern',
+      (tester) async {
+        String? savedPattern;
+        final req = ExplainedPermissionRequest(
+          PermissionRequest(
+            id: 'p1',
+            sessionId: 's1',
+            permission: 'Bash',
+            patterns: const ['npm test -- --watch'],
+            metadata: const {'command': 'npm test -- --watch'},
+            always: const [],
+          ),
+          'yêu cầu truy cập — Auto access đang tắt cho session này',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: IosTheme.material(Brightness.light),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: PermissionCard(
+                  request: req,
+                  onReply: (_) {},
+                  onAlwaysAllowCommand: (pattern) async {
+                    savedPattern = pattern;
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final btn = find.byKey(const ValueKey('p1-always-allow-rule'));
+        expect(btn, findsOneWidget);
+        await tester.tap(btn);
+        await tester.pumpAndSettle();
+
+        expect(find.text('npm test'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('always-allow-pattern-save')),
+        );
+        await tester.pumpAndSettle();
+        expect(savedPattern, 'npm test');
+      },
+    );
+
+    testWidgets(
+      'hides always-allow button for merge commands and when capability is absent',
+      (tester) async {
+        final mergeReq = ExplainedPermissionRequest(
+          PermissionRequest(
+            id: 'p2',
+            sessionId: 's1',
+            permission: 'Bash',
+            patterns: const ['git merge feature'],
+            metadata: const {'command': 'git merge feature'},
+            always: const [],
+          ),
+          'lệnh merge — Auto merge đang tắt',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: IosTheme.material(Brightness.light),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: PermissionCard(
+                  request: mergeReq,
+                  onReply: (_) {},
+                  onAlwaysAllowCommand: (_) async {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('p2-always-allow-rule')),
+          findsNothing,
+        );
+
+        final normalReq = PermissionRequest(
+          id: 'p3',
           sessionId: 's1',
           permission: 'Bash',
-          patterns: const ['npm test -- --watch'],
-          metadata: const {'command': 'npm test -- --watch'},
+          patterns: const ['npm test'],
+          metadata: const {'command': 'npm test'},
           always: const [],
-        ),
-        'yêu cầu truy cập — Auto access đang tắt cho session này',
-      );
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: IosTheme.material(Brightness.light),
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PermissionCard(
-                request: req,
-                onReply: (_) {},
-                onAlwaysAllowCommand: (pattern) async {
-                  savedPattern = pattern;
-                },
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: IosTheme.material(Brightness.light),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: PermissionCard(
+                  request: normalReq,
+                  onReply: (_) {},
+                  onAlwaysAllowCommand: null,
+                ),
               ),
             ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      final btn = find.byKey(const ValueKey('p1-always-allow-rule'));
-      expect(btn, findsOneWidget);
-      await tester.tap(btn);
-      await tester.pumpAndSettle();
-
-      expect(find.text('npm test'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('always-allow-pattern-save')));
-      await tester.pumpAndSettle();
-      expect(savedPattern, 'npm test');
-    });
-
-    testWidgets('hides always-allow button for merge commands and when capability is absent', (tester) async {
-      final mergeReq = ExplainedPermissionRequest(
-        PermissionRequest(
-          id: 'p2',
-          sessionId: 's1',
-          permission: 'Bash',
-          patterns: const ['git merge feature'],
-          metadata: const {'command': 'git merge feature'},
-          always: const [],
-        ),
-        'lệnh merge — Auto merge đang tắt',
-      );
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: IosTheme.material(Brightness.light),
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PermissionCard(
-                request: mergeReq,
-                onReply: (_) {},
-                onAlwaysAllowCommand: (_) async {},
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('p2-always-allow-rule')), findsNothing);
-
-      final normalReq = PermissionRequest(
-        id: 'p3',
-        sessionId: 's1',
-        permission: 'Bash',
-        patterns: const ['npm test'],
-        metadata: const {'command': 'npm test'},
-        always: const [],
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: IosTheme.material(Brightness.light),
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PermissionCard(
-                request: normalReq,
-                onReply: (_) {},
-                onAlwaysAllowCommand: null,
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('p3-always-allow-rule')), findsNothing);
-    });
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('p3-always-allow-rule')),
+          findsNothing,
+        );
+      },
+    );
   });
 }

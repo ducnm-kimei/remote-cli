@@ -140,7 +140,10 @@ void main() {
       ]);
       expect(summary.lanes.first.title.length, lessThanOrEqualTo(40));
       expect(summary.lanes.first.title.endsWith('…'), isTrue);
-      expect(summary.lanes.first.deepLink, 'remotecli://server/srv-b/session/s-wait');
+      expect(
+        summary.lanes.first.deepLink,
+        'remotecli://server/srv-b/session/s-wait',
+      );
     });
 
     test('hides titles on lock screen and reports reconnecting state', () {

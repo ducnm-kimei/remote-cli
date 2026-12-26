@@ -101,7 +101,8 @@ void paintMarkupStroke(
 }) {
   if (stroke.points.isEmpty) return;
 
-  Offset map(Offset p) => Offset(offset.dx + p.dx * scale, offset.dy + p.dy * scale);
+  Offset map(Offset p) =>
+      Offset(offset.dx + p.dx * scale, offset.dy + p.dy * scale);
 
   final paint = Paint()
     ..color = stroke.color.color
@@ -123,7 +124,8 @@ void paintMarkupStroke(
         );
         return;
       }
-      final path = Path()..moveTo(map(stroke.points.first).dx, map(stroke.points.first).dy);
+      final path = Path()
+        ..moveTo(map(stroke.points.first).dx, map(stroke.points.first).dy);
       for (var i = 1; i < stroke.points.length; i++) {
         final p = map(stroke.points[i]);
         path.lineTo(p.dx, p.dy);
@@ -142,7 +144,10 @@ void paintMarkupStroke(
       final length = math.sqrt(dx * dx + dy * dy);
       if (length < 1) return;
       final angle = math.atan2(dy, dx);
-      final headLen = math.max(paint.strokeWidth * 3.5, math.min(length * 0.35, paint.strokeWidth * 6));
+      final headLen = math.max(
+        paint.strokeWidth * 3.5,
+        math.min(length * 0.35, paint.strokeWidth * 6),
+      );
       const headAngle = math.pi / 6;
       final leftWing = Offset(
         end.dx - headLen * math.cos(angle - headAngle),

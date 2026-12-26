@@ -353,10 +353,7 @@ class _SessionCliPickerState extends ConsumerState<SessionCliPicker> {
                         if (busy || (!connected && connection.isBusy))
                           const CupertinoActivityIndicator()
                         else if (isReady && widget.selected == id)
-                          const Icon(
-                            Icons.check,
-                            color: IosColors.accent,
-                          )
+                          const Icon(Icons.check, color: IosColors.accent)
                         else if (!isReady)
                           Text(action),
                       ],

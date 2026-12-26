@@ -205,8 +205,7 @@ class SpeechSessionController extends ChangeNotifier {
           _state.copyWith(
             isListening: false,
             permissionDenied: true,
-            error:
-                'Chưa được cấp quyền micro hoặc nhận dạng giọng nói. Hãy mở Cài đặt để bật quyền.',
+            error: 'Chưa được cấp quyền micro hoặc nhận dạng giọng nói. Hãy mở Cài đặt để bật quyền.',
           ),
         );
         return false;
@@ -229,7 +228,10 @@ class SpeechSessionController extends ChangeNotifier {
   }
 
   Future<void> _beginEngineListen(int gen) async {
-    if (_disposed || _userStopped || gen != _sessionGen || !_state.isListening) {
+    if (_disposed ||
+        _userStopped ||
+        gen != _sessionGen ||
+        !_state.isListening) {
       return;
     }
     try {
@@ -257,7 +259,10 @@ class SpeechSessionController extends ChangeNotifier {
   }
 
   void _handleResult(int gen, String words, bool isFinal) {
-    if (_disposed || _userStopped || gen != _sessionGen || !_state.isListening) {
+    if (_disposed ||
+        _userStopped ||
+        gen != _sessionGen ||
+        !_state.isListening) {
       return;
     }
     _resetSilenceTimer();
@@ -271,7 +276,10 @@ class SpeechSessionController extends ChangeNotifier {
   }
 
   void _handleSoundLevel(int gen, double level) {
-    if (_disposed || _userStopped || gen != _sessionGen || !_state.isListening) {
+    if (_disposed ||
+        _userStopped ||
+        gen != _sessionGen ||
+        !_state.isListening) {
       return;
     }
     // Normalize typical dB range (-2..10) into 0..1 for waveform bars.
@@ -298,8 +306,7 @@ class SpeechSessionController extends ChangeNotifier {
         _state.copyWith(
           isListening: false,
           permissionDenied: true,
-          error:
-              'Chưa được cấp quyền micro hoặc nhận dạng giọng nói. Hãy mở Cài đặt để bật quyền.',
+          error: 'Chưa được cấp quyền micro hoặc nhận dạng giọng nói. Hãy mở Cài đặt để bật quyền.',
         ),
       );
       return;

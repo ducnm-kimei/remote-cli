@@ -282,8 +282,9 @@ List<ListeningPort> filterListeningPorts(
     if (preferNew) {
       byPort[item.port] = ListeningPort(
         port: item.port,
-        bindAddress:
-            existing.bindAddress != '::1' ? existing.bindAddress : item.bindAddress,
+        bindAddress: existing.bindAddress != '::1'
+            ? existing.bindAddress
+            : item.bindAddress,
         pid: item.pid ?? existing.pid,
         process: (isDockerNew && (existing.process == null || isDockerProxyOld))
             ? item.process

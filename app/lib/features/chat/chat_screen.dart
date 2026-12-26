@@ -82,6 +82,7 @@ import 'session_automation_controls.dart';
 import 'permission_automation_policy.dart';
 import 'session_view_heartbeat.dart';
 import 'terminal_queue_controller.dart';
+import '../terminal/terminal_controller.dart' show terminalLocation;
 
 class _AutoApprovalProgress extends ConsumerWidget {
   const _AutoApprovalProgress({required this.chatKey});
@@ -1142,12 +1143,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         (lane.backend == AgentBackendId.antigravity ||
             lane.backend == AgentBackendId.claude ||
             lane.backend == AgentBackendId.opencode);
+    final canOpenAppTerminal =
+        ref.read(connectionManagerProvider)[widget.serverId]?.status ==
+        ConnectionStatus.ready;
     final action = await showCupertinoModalPopup<String>(
       context: context,
       builder: (context) => CupertinoActionSheet(
         title: const Text('Thao tác với chat'),
         actions: [
           SessionAutomationControls(chatKey: _key),
+          if (canOpenAppTerminal)
+            CupertinoActionSheetAction(
+              key: const ValueKey('chat-open-app-terminal'),
+              onPressed: () => Navigator.pop(context, 'app-terminal'),
+              child: const Text('Terminal trong app'),
+            ),
           if (canOpenTerminal)
             CupertinoActionSheetAction(
               key: const ValueKey('chat-open-terminal'),
@@ -1189,7 +1199,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ),
     );
     if (!mounted || action == null) return;
-    if (action == 'preview') {
+    if (action == 'app-terminal') {
+      context.push(terminalLocation(widget.serverId, lane.directory));
+    } else if (action == 'preview') {
       final sid = Uri.encodeQueryComponent(widget.lane.id);
       final srv = Uri.encodeQueryComponent(widget.serverId);
       context.push('/servers/$srv/ports?sessionId=$sid');

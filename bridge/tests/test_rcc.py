@@ -17,6 +17,8 @@ import termios
 import time
 import unittest
 
+import isolate_env  # noqa: F401
+
 RCC = Path(__file__).resolve().parents[1] / "rcc"
 loader = importlib.machinery.SourceFileLoader("rcc", str(RCC))
 rcc = importlib.util.module_from_spec(importlib.util.spec_from_loader("rcc", loader))
