@@ -16,6 +16,7 @@ import 'features/lanes/lanes_screen.dart';
 import 'core/connection/connection_manager.dart';
 import 'features/system/system_screen.dart';
 import 'features/usage/usage_screen.dart';
+import 'features/terminal/terminal_screen.dart';
 import 'ui/shell/app_shell.dart';
 import 'ui/shell/session_selection.dart';
 
@@ -95,6 +96,17 @@ final routerProvider = Provider<GoRouter>((ref) {
       return null;
     },
     routes: [
+      GoRoute(
+        path: '/servers/:id/terminal',
+        pageBuilder: (context, state) => _page(
+          state,
+          TerminalScreen(
+            key: state.pageKey,
+            serverId: state.pathParameters['id']!,
+            directory: state.uri.queryParameters['directory'],
+          ),
+        ),
+      ),
       StatefulShellRoute.indexedStack(
         builder: (context, state, shell) => AppShell(navigationShell: shell),
         branches: [

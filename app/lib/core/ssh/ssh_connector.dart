@@ -127,14 +127,39 @@ abstract interface class SshPtySession {
 }
 
 abstract interface class SshPtyConnection {
-  Future<SshPtySession> openPty(String command, {int width = 120});
+  Future<SshPtySession> openPty(
+    String command, {
+    int width = 120,
+    int height = 40,
+    String term = 'xterm-256color',
+  });
+}
+
+/// Optional capability so existing CLI login sessions need not implement resize.
+abstract interface class SshResizablePtySession implements SshPtySession {
+  Future<void> resize(int width, int height);
+}
+
+/// The actual transport may be retired independently of a dual SSH connection.
+abstract interface class SshPtyTransport {
+  Future<void> get transportDone;
 }
 
 extension SshPtyAccess on SshConnection {
-  Future<SshPtySession> openInteractive(String command, {int width = 120}) {
+  Future<SshPtySession> openInteractive(
+    String command, {
+    int width = 120,
+    int height = 40,
+    String term = 'xterm-256color',
+  }) {
     final connection = this;
     if (connection is SshPtyConnection) {
-      return (connection as SshPtyConnection).openPty(command, width: width);
+      return (connection as SshPtyConnection).openPty(
+        command,
+        width: width,
+        height: height,
+        term: term,
+      );
     }
     throw UnsupportedError('Kết nối SSH không hỗ trợ đăng nhập tương tác.');
   }

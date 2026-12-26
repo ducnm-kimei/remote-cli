@@ -307,13 +307,18 @@ class _DartSshConnection
   Future<RemoteSftp> openSftp() async => _DartRemoteSftp(await _client.sftp());
 
   @override
-  Future<SshPtySession> openPty(String command, {int width = 120}) async =>
-      _DartSshPtySession(
-        await _client.execute(
-          command,
-          pty: SSHPtyConfig(width: width, height: 40),
-        ),
-      );
+  Future<SshPtySession> openPty(
+    String command, {
+    int width = 120,
+    int height = 40,
+    String term = 'xterm-256color',
+  }) async => _DartSshPtySession(
+    await _client.execute(
+      command,
+      pty: SSHPtyConfig(width: width, height: height, type: term),
+    ),
+    _client.done,
+  );
 
   @override
   Future<SshForwardChannel> forwardLocal(String host, int port) async =>
@@ -348,8 +353,8 @@ class _ObservedSocket implements SSHSocket {
   void destroy() => socket.destroy();
 }
 
-class _DartSshPtySession implements SshPtySession {
-  _DartSshPtySession(this._session) {
+class _DartSshPtySession implements SshResizablePtySession, SshPtyTransport {
+  _DartSshPtySession(this._session, this.transportDone) {
     var remaining = 2;
     void ended() {
       if (--remaining == 0 && !_output.isClosed) unawaited(_output.close());
@@ -370,6 +375,8 @@ class _DartSshPtySession implements SshPtySession {
   }
 
   final SSHSession _session;
+  @override
+  final Future<void> transportDone;
   final _output = StreamController<List<int>>();
   final _subscriptions = <StreamSubscription<List<int>>>[];
   late final Future<int> _exitCode;
@@ -379,6 +386,11 @@ class _DartSshPtySession implements SshPtySession {
   Stream<List<int>> get output => _output.stream;
   @override
   Future<int> get exitCode => _exitCode;
+  @override
+  Future<void> resize(int width, int height) async {
+    if (!_closed) _session.resizeTerminal(width, height);
+  }
+
   @override
   Future<void> write(List<int> bytes) async {
     if (_closed) throw StateError('Phiên đăng nhập đã đóng.');

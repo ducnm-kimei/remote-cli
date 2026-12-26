@@ -161,8 +161,32 @@ class DualSshConnection
   @override
   Future<RemoteSftp> openSftp() => _background.openRemoteSftp();
   @override
-  Future<SshPtySession> openPty(String command, {int width = 120}) =>
-      _background.openInteractive(command, width: width);
+  Future<SshPtySession> openPty(
+    String command, {
+    int width = 120,
+    int height = 40,
+    String term = 'xterm-256color',
+  }) async {
+    if (_closed) throw const SocketException('SSH đã đóng.');
+    final path = pathFor(false);
+    final connection = path.active;
+    if (connection == null || path.lost) {
+      throw const SocketException('SSH đang nối lại.');
+    }
+    final session = await connection.openInteractive(
+      command,
+      width: width,
+      height: height,
+      term: term,
+    );
+    if (_closed || path.lost || !identical(path.active, connection)) {
+      await session.close();
+      throw const SocketException('Đường SSH đã thay đổi.');
+    }
+    // Unlike replayable HTTP reads, a PTY belongs to exactly one transport.
+    return _BoundPtySession(session, connection, path);
+  }
+
   @override
   Future<void> close() async {
     if (_closed) return;
@@ -176,6 +200,57 @@ class DualSshConnection
     _primed.clear();
     await Future.wait([urgent.close(), bulk.close()]);
     _done.complete();
+  }
+}
+
+class _BoundPtySession implements SshResizablePtySession, SshPtyTransport {
+  _BoundPtySession(this.session, SshConnection connection, SshPath path) {
+    _changes = path.changes.stream.listen((_) {
+      if (path.lost || !identical(path.active, connection)) _lost();
+    });
+    unawaited(
+      connection.done.then<void>(
+        (_) => _lost(),
+        onError: (Object _) => _lost(),
+      ),
+    );
+  }
+
+  final SshPtySession session;
+  final _transport = Completer<void>();
+  late final StreamSubscription<void> _changes;
+  bool _closed = false;
+
+  void _lost() {
+    if (_closed) return;
+    _transport.complete();
+    unawaited(close().catchError((Object _) {}));
+  }
+
+  @override
+  Future<void> get transportDone => _transport.future;
+  @override
+  Stream<List<int>> get output => session.output;
+  @override
+  Future<int> get exitCode =>
+      Future.any([session.exitCode, transportDone.then((_) => -1)]);
+  @override
+  Future<void> write(List<int> bytes) => session.write(bytes);
+  @override
+  Future<void> resize(int width, int height) async {
+    final resizable = session;
+    if (resizable is SshResizablePtySession) {
+      await resizable.resize(width, height);
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    final cancelled = _changes.cancel();
+    await session.close();
+    await cancelled;
   }
 }
 
