@@ -137,49 +137,52 @@ void main() {
   });
 
   group('SpeechSessionController', () {
-    test('automatically restarts engine when cut off mid-dictation and joins text', () async {
-      final engine = _FakeSpeechEngine();
-      final controller = SpeechSessionController(
-        engine,
-        restartDelay: Duration.zero,
-      );
-      addTearDown(controller.dispose);
+    test(
+      'automatically restarts engine when cut off mid-dictation and joins text',
+      () async {
+        final engine = _FakeSpeechEngine();
+        final controller = SpeechSessionController(
+          engine,
+          restartDelay: Duration.zero,
+        );
+        addTearDown(controller.dispose);
 
-      TextInsertionResult? latest;
-      final started = await controller.start(
-        localeId: 'vi-VN',
-        silenceTimeout: const Duration(seconds: 4),
-        initialText: '',
-        selectionStart: 0,
-        selectionEnd: 0,
-        onTextChanged: (r) => latest = r,
-        onCancelled: (_) {},
-      );
-      expect(started, isTrue);
-      expect(engine.listenCalls, 1);
-      expect(engine.lastOnDevice, isTrue);
+        TextInsertionResult? latest;
+        final started = await controller.start(
+          localeId: 'vi-VN',
+          silenceTimeout: const Duration(seconds: 4),
+          initialText: '',
+          selectionStart: 0,
+          selectionEnd: 0,
+          onTextChanged: (r) => latest = r,
+          onCancelled: (_) {},
+        );
+        expect(started, isTrue);
+        expect(engine.listenCalls, 1);
+        expect(engine.lastOnDevice, isTrue);
 
-      engine.emitResult('sửa lỗi', isFinal: true);
-      expect(latest?.text, 'sửa lỗi');
+        engine.emitResult('sửa lỗi', isFinal: true);
+        expect(latest?.text, 'sửa lỗi');
 
-      // Simulate iOS cutting off after ~1 min or pause.
-      engine.emitStatus('done');
-      await Future<void>.delayed(Duration.zero);
-      expect(engine.listenCalls, 2);
-      expect(controller.state.isListening, isTrue);
+        // Simulate iOS cutting off after ~1 min or pause.
+        engine.emitStatus('done');
+        await Future<void>.delayed(Duration.zero);
+        expect(engine.listenCalls, 2);
+        expect(controller.state.isListening, isTrue);
 
-      engine.emitResult('ở màn đăng nhập', isFinal: false);
-      expect(latest?.text, 'sửa lỗi ở màn đăng nhập');
-      expect(controller.state.partialText, 'ở màn đăng nhập');
+        engine.emitResult('ở màn đăng nhập', isFinal: false);
+        expect(latest?.text, 'sửa lỗi ở màn đăng nhập');
+        expect(controller.state.partialText, 'ở màn đăng nhập');
 
-      engine.emitResult('ở màn đăng nhập', isFinal: true);
-      expect(latest?.text, 'sửa lỗi ở màn đăng nhập');
-      expect(controller.state.partialText, '');
+        engine.emitResult('ở màn đăng nhập', isFinal: true);
+        expect(latest?.text, 'sửa lỗi ở màn đăng nhập');
+        expect(controller.state.partialText, '');
 
-      await controller.stop();
-      expect(controller.state.isListening, isFalse);
-      expect(latest?.text, 'sửa lỗi ở màn đăng nhập');
-    });
+        await controller.stop();
+        expect(controller.state.isListening, isFalse);
+        expect(latest?.text, 'sửa lỗi ở màn đăng nhập');
+      },
+    );
 
     test('stops automatically when silence exceeds threshold', () async {
       final engine = _FakeSpeechEngine();
@@ -235,40 +238,43 @@ void main() {
       expect(engine.cancelCalls, 1);
     });
 
-    test('sets permissionDenied and does not re-prompt repeatedly when denied', () async {
-      final engine = _FakeSpeechEngine()..allowInit = false;
-      final controller = SpeechSessionController(
-        engine,
-        restartDelay: Duration.zero,
-      );
-      addTearDown(controller.dispose);
+    test(
+      'sets permissionDenied and does not re-prompt repeatedly when denied',
+      () async {
+        final engine = _FakeSpeechEngine()..allowInit = false;
+        final controller = SpeechSessionController(
+          engine,
+          restartDelay: Duration.zero,
+        );
+        addTearDown(controller.dispose);
 
-      final first = await controller.start(
-        localeId: 'vi-VN',
-        silenceTimeout: const Duration(seconds: 4),
-        initialText: '',
-        selectionStart: 0,
-        selectionEnd: 0,
-        onTextChanged: (_) {},
-        onCancelled: (_) {},
-      );
-      expect(first, isFalse);
-      expect(controller.state.permissionDenied, isTrue);
-      expect(controller.state.error, isNotNull);
-      expect(engine.initCalls, 1);
+        final first = await controller.start(
+          localeId: 'vi-VN',
+          silenceTimeout: const Duration(seconds: 4),
+          initialText: '',
+          selectionStart: 0,
+          selectionEnd: 0,
+          onTextChanged: (_) {},
+          onCancelled: (_) {},
+        );
+        expect(first, isFalse);
+        expect(controller.state.permissionDenied, isTrue);
+        expect(controller.state.error, isNotNull);
+        expect(engine.initCalls, 1);
 
-      // Calling start again while denied should not re-trigger OS prompt.
-      final second = await controller.start(
-        localeId: 'vi-VN',
-        silenceTimeout: const Duration(seconds: 4),
-        initialText: '',
-        selectionStart: 0,
-        selectionEnd: 0,
-        onTextChanged: (_) {},
-        onCancelled: (_) {},
-      );
-      expect(second, isFalse);
-      expect(engine.initCalls, 1);
-    });
+        // Calling start again while denied should not re-trigger OS prompt.
+        final second = await controller.start(
+          localeId: 'vi-VN',
+          silenceTimeout: const Duration(seconds: 4),
+          initialText: '',
+          selectionStart: 0,
+          selectionEnd: 0,
+          onTextChanged: (_) {},
+          onCancelled: (_) {},
+        );
+        expect(second, isFalse);
+        expect(engine.initCalls, 1);
+      },
+    );
   });
 }

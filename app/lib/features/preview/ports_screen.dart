@@ -12,11 +12,7 @@ import '../../core/preview/port_preview_manager.dart';
 import '../servers/server_repository.dart';
 
 class PortsScreen extends ConsumerStatefulWidget {
-  const PortsScreen({
-    super.key,
-    required this.serverId,
-    this.sessionId,
-  });
+  const PortsScreen({super.key, required this.serverId, this.sessionId});
 
   final String serverId;
   final String? sessionId;
@@ -77,7 +73,9 @@ class _PortsScreenState extends ConsumerState<PortsScreen> {
       }
     } catch (error) {
       if (mounted) {
-        setState(() => _error = error.toString().replaceFirst('Bad state: ', ''));
+        setState(
+          () => _error = error.toString().replaceFirst('Bad state: ', ''),
+        );
       }
     } finally {
       if (mounted) setState(() => _opening = false);
@@ -92,7 +90,9 @@ class _PortsScreenState extends ConsumerState<PortsScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Đã sao chép URL preview (thiết bị không hỗ trợ mở Safari).'),
+          content: Text(
+            'Đã sao chép URL preview (thiết bị không hỗ trợ mở Safari).',
+          ),
         ),
       );
     }
@@ -101,9 +101,9 @@ class _PortsScreenState extends ConsumerState<PortsScreen> {
   Future<void> _copyUrl(PreviewTunnel tunnel) async {
     await Clipboard.setData(ClipboardData(text: tunnel.localUri.toString()));
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('Đã sao chép ${tunnel.localUri}')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('Đã sao chép ${tunnel.localUri}')));
   }
 
   void _openManual() {
@@ -162,7 +162,9 @@ class _PortsScreenState extends ConsumerState<PortsScreen> {
           IconButton(
             key: const ValueKey('ports-refresh'),
             tooltip: 'Quét lại cổng',
-            onPressed: preview.scanning ? null : () => unawaited(_manager.scanPorts()),
+            onPressed: preview.scanning
+                ? null
+                : () => unawaited(_manager.scanPorts()),
             icon: preview.scanning
                 ? const SizedBox(
                     width: 18,
@@ -299,9 +301,8 @@ class _PortTile extends StatelessWidget {
               children: [
                 Text(
                   ':$port',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style: Theme.of(context).textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 const Spacer(),
                 FilledButton.tonal(

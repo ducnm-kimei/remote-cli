@@ -276,9 +276,7 @@ class LiveStatusSummary {
       errored: errored,
       doneRecently: doneRecently,
       connectionState: connectionState,
-      lanes: [
-        for (final entry in ranked.take(maxLiveStatusLanes)) entry.item,
-      ],
+      lanes: [for (final entry in ranked.take(maxLiveStatusLanes)) entry.item],
     );
   }
 

@@ -48,10 +48,12 @@ class MethodChannelClipboardImageService implements ClipboardImageService {
       if (raw is! Map) return null;
       final bytes = raw['bytes'];
       if (bytes is! Uint8List || bytes.isEmpty) return null;
-      final filename = raw['filename'] is String && (raw['filename'] as String).isNotEmpty
+      final filename =
+          raw['filename'] is String && (raw['filename'] as String).isNotEmpty
           ? raw['filename'] as String
           : 'clipboard.jpg';
-      final mimeType = raw['mimeType'] is String && (raw['mimeType'] as String).isNotEmpty
+      final mimeType =
+          raw['mimeType'] is String && (raw['mimeType'] as String).isNotEmpty
           ? raw['mimeType'] as String
           : 'image/jpeg';
       return ClipboardImageData(

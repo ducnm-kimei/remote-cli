@@ -33,10 +33,7 @@ final _idEffortSuffixPattern = RegExp(
   if (rawName != null && rawName.isNotEmpty) {
     final match = _parenSuffixPattern.firstMatch(rawName);
     if (match != null) {
-      return (
-        baseName: match.group(1)!.trim(),
-        level: match.group(2)!.trim(),
-      );
+      return (baseName: match.group(1)!.trim(), level: match.group(2)!.trim());
     }
     return (baseName: rawName, level: null);
   }
@@ -98,7 +95,11 @@ class ModelVariantGroup {
 /// Groups models that share `(providerId, baseName)` with >= 2 variant levels.
 List<ModelVariantGroup> groupModelsByBase(List<ChatModel> models) {
   final order = <String>[];
-  final buckets = <String, ({String providerId, String baseName, List<ModelLevelOption> levels})>{};
+  final buckets =
+      <
+        String,
+        ({String providerId, String baseName, List<ModelLevelOption> levels})
+      >{};
   for (final model in models) {
     final parsed = splitModelVariant(model);
     if (parsed.level == null) continue;
@@ -125,8 +126,9 @@ List<ModelVariantGroup> groupModelsByBase(List<ChatModel> models) {
     );
     if (allKnownEffort) {
       sorted.sort(
-        (a, b) => (_effortOrder[a.level.toLowerCase()] ?? 99)
-            .compareTo(_effortOrder[b.level.toLowerCase()] ?? 99),
+        (a, b) => (_effortOrder[a.level.toLowerCase()] ?? 99).compareTo(
+          _effortOrder[b.level.toLowerCase()] ?? 99,
+        ),
       );
     }
     groups.add(
@@ -306,7 +308,8 @@ class _ChatModelPickerState extends ConsumerState<_ChatModelPicker> {
         continue;
       }
       if (!seenGroups.add(group)) continue;
-      final representative = group.levels.any((e) => e.model.id == widget.selected?.id)
+      final representative =
+          group.levels.any((e) => e.model.id == widget.selected?.id)
           ? widget.selected!
           : group.pickVariant(preferredLevel: preferredLevel);
       if (group.levels.any((e) => e.model.id == widget.selected?.id)) {

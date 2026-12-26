@@ -143,10 +143,7 @@ final liveStatusRuntimeProvider = Provider<void>((ref) {
     (_, next) => syncSubscriptions(next),
     fireImmediately: true,
   );
-  ref.listen(
-    settingsControllerProvider,
-    (_, _) => recompute(),
-  );
+  ref.listen(settingsControllerProvider, (_, _) => recompute());
 
   ref.onDispose(() {
     doneExpiryTimer?.cancel();

@@ -12,10 +12,7 @@ import 'image_markup_geometry.dart';
 /// Supports freehand brush, rectangle, arrow, 3 high-contrast colors
 /// (red, yellow, blue), undo, clear, and full-resolution PNG export.
 class ImageMarkupScreen extends StatefulWidget {
-  const ImageMarkupScreen({
-    super.key,
-    required this.imagePath,
-  });
+  const ImageMarkupScreen({super.key, required this.imagePath});
 
   final String imagePath;
 
@@ -175,7 +172,9 @@ class _ImageMarkupScreenState extends State<ImageMarkupScreen> {
           ),
           TextButton(
             key: const ValueKey('markup-done'),
-            onPressed: _decodedImage == null || _exporting ? null : _exportAndPop,
+            onPressed: _decodedImage == null || _exporting
+                ? null
+                : _exportAndPop,
             child: _exporting
                 ? const CupertinoActivityIndicator(color: Colors.white)
                 : const Text(
@@ -238,7 +237,8 @@ class _ImageMarkupScreenState extends State<ImageMarkupScreen> {
                         icon: Icons.edit_rounded,
                         label: 'Bút',
                         selected: _tool == MarkupTool.freehand,
-                        onTap: () => setState(() => _tool = MarkupTool.freehand),
+                        onTap: () =>
+                            setState(() => _tool = MarkupTool.freehand),
                       ),
                       const SizedBox(width: 8),
                       _ToolButton(
@@ -246,7 +246,8 @@ class _ImageMarkupScreenState extends State<ImageMarkupScreen> {
                         icon: Icons.crop_square_rounded,
                         label: 'Khung',
                         selected: _tool == MarkupTool.rectangle,
-                        onTap: () => setState(() => _tool = MarkupTool.rectangle),
+                        onTap: () =>
+                            setState(() => _tool = MarkupTool.rectangle),
                       ),
                       const SizedBox(width: 8),
                       _ToolButton(

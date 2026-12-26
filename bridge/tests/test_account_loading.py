@@ -99,7 +99,8 @@ class AccountLoadingTest(unittest.TestCase):
             health = pool.submit(self.request, "GET", "/info?auth=false")
             try:
                 self.assertTrue(entered.wait(2))
-                code, info = health.result(timeout=0.5)
+                # Allow slow hosts, but stay below the version probe's 5s hold.
+                code, info = health.result(timeout=3)
                 self.assertEqual(code, 200)
                 self.assertTrue(info["backends"][0]["capabilities"]["sessions"])
                 self.assertTrue(info["backends"][0]["discoveryPending"])

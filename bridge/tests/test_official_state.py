@@ -303,7 +303,7 @@ class AgyOfficialStateTest(unittest.TestCase):
         with mock.patch.object(rc.AntigravityAdapter, "profile"):
             credentials = mock.Mock()
             credentials.environment.return_value = {"FIXTURE_ENV": "selected"}
-            bridge = mock.Mock(credentials=credentials, state=Path(__file__).parent)
+            bridge = mock.Mock(credentials=credentials, state=Path(__file__).parent, agy_accounts=None)
             adapter = rc.AntigravityAdapter(bridge, "fixture-agy", {"BASE": "fixture"})
             sid = str(uuid.uuid4())
             output = "ID                                    STATUS  SIZE  MODIFIED  TITLE\n" + sid + "  active  1     now       Fixture"

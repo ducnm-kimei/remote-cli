@@ -1,4 +1,5 @@
 """143: parent links from the allowlisted environment of direct child CLIs."""
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -102,6 +103,9 @@ class OpencodePluginTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="env-plugin-", dir=ROOT / "bridge")
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
+        environment = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / ".config")})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.plugin_dir = self.home / ".config/opencode/plugin"
 
     def test_installs_a_managed_plugin_and_keeps_user_files(self):

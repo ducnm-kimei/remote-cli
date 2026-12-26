@@ -58,19 +58,24 @@ class _PermissionRulesScreenState extends ConsumerState<PermissionRulesScreen> {
 
   RcBridgeClient? get _client {
     if (widget.bridgeClientOverride != null) return widget.bridgeClientOverride;
-    return ref.read(bridgeTransportProvider(widget.serverId)).asData?.value?.client;
+    return ref
+        .read(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value
+        ?.client;
   }
 
   bool get _supportsRules {
     if (widget.supportsAutomationRulesOverride != null) {
       return widget.supportsAutomationRulesOverride!;
     }
-    final conn = ref.read(bridgeTransportProvider(widget.serverId)).asData?.value;
+    final conn = ref
+        .read(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value;
     if (conn == null) return false;
     return conn.info.automationRules ||
-        conn.info.backends.any(
-          (b) => b.capabilities?.automationRules == true,
-        );
+        conn.info.backends.any((b) => b.capabilities?.automationRules == true);
   }
 
   Future<void> _load() async {
@@ -106,7 +111,10 @@ class _PermissionRulesScreenState extends ConsumerState<PermissionRulesScreen> {
     }
   }
 
-  Future<void> _togglePreset(BridgeAutomationPreset preset, bool enabled) async {
+  Future<void> _togglePreset(
+    BridgeAutomationPreset preset,
+    bool enabled,
+  ) async {
     final client = _client;
     if (client == null || _busy) return;
     setState(() => _busy = true);
@@ -358,7 +366,9 @@ class _PermissionRulesScreenState extends ConsumerState<PermissionRulesScreen> {
               GroupedRow(
                 key: ValueKey('rules-server-disconnected'),
                 title: Text('Chưa kết nối tới bridge của server'),
-                subtitle: Text('Hãy kết nối server trước khi xem hoặc sửa luật.'),
+                subtitle: Text(
+                  'Hãy kết nối server trước khi xem hoặc sửa luật.',
+                ),
               ),
             ],
           )
@@ -399,9 +409,13 @@ class _PermissionRulesScreenState extends ConsumerState<PermissionRulesScreen> {
               'Luật Luôn hỏi áp dụng kể cả khi Auto access đang bật. Luật Cho phép chỉ tự duyệt khi Auto access tắt và không bao giờ duyệt lệnh merge.',
             ),
             children: [
-              for (final preset in _snapshot?.presets ?? const <BridgeAutomationPreset>[])
+              for (final preset
+                  in _snapshot?.presets ?? const <BridgeAutomationPreset>[])
                 GroupedRow(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 4,
+                  ),
                   title: Text(preset.name),
                   subtitle: Text(
                     '${preset.enabledCount}/${preset.count} luật đang bật · ${preset.kind == 'ask' ? 'Luôn hỏi' : 'Cho phép'}',
@@ -472,7 +486,9 @@ class _PermissionRulesScreenState extends ConsumerState<PermissionRulesScreen> {
                           fontSize: 14,
                           fontWeight: FontWeight.w600,
                           color: IosColors.resolve(
-                            res.isOnce ? IosColors.accent : IosColors.destructive,
+                            res.isOnce
+                                ? IosColors.accent
+                                : IosColors.destructive,
                             context,
                           ),
                         ),

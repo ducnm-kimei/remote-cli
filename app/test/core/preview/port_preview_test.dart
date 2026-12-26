@@ -17,7 +17,9 @@ import 'package:remote_cli/features/servers/server_repository.dart';
 import '../../support/fake_connection_manager.dart';
 
 class _FakeSsh implements SshConnection {
-  _FakeSsh({this.execReply = const ExecResult(stdout: '', stderr: '', exitCode: 0)});
+  _FakeSsh({
+    this.execReply = const ExecResult(stdout: '', stderr: '', exitCode: 0),
+  });
 
   ExecResult execReply;
   final forwarded = <(String, int)>[];
@@ -33,7 +35,10 @@ class _FakeSsh implements SshConnection {
   }) async => execReply;
 
   @override
-  Future<SshForwardChannel> forwardLocal(String remoteHost, int remotePort) async {
+  Future<SshForwardChannel> forwardLocal(
+    String remoteHost,
+    int remotePort,
+  ) async {
     forwarded.add((remoteHost, remotePort));
     throw UnimplementedError();
   }
@@ -103,10 +108,7 @@ Bad2:    http://localhost:99999
 Bad3:    http://localhost:0
 Also:    https://127.0.0.1:3001?foo=bar
 ''';
-      expect(
-        extractLocalhostPortsFromText(text),
-        equals({5173, 8080, 3001}),
-      );
+      expect(extractLocalhostPortsFromText(text), equals({5173, 8080, 3001}));
     });
 
     test('portMatchesProject matches exact or nested project directories', () {
@@ -121,26 +123,41 @@ Also:    https://127.0.0.1:3001?foo=bar
       expect(portMatchesProject(port, '/home/user/proj2'), isFalse);
     });
 
-    test('formatPreviewErrorsForAgent includes URL, logs, and caps at 4000 chars', () {
-      final short = formatPreviewErrorsForAgent(
-        url: 'http://127.0.0.1:5173/',
-        logs: const ['[error] TypeError: x is undefined'],
-      );
-      expect(short, contains('http://127.0.0.1:5173/'));
-      expect(short, contains('TypeError: x is undefined'));
+    test(
+      'formatPreviewErrorsForAgent includes URL, logs, and caps at 4000 chars',
+      () {
+        final short = formatPreviewErrorsForAgent(
+          url: 'http://127.0.0.1:5173/',
+          logs: const ['[error] TypeError: x is undefined'],
+        );
+        expect(short, contains('http://127.0.0.1:5173/'));
+        expect(short, contains('TypeError: x is undefined'));
 
-      final huge = formatPreviewErrorsForAgent(
-        url: 'http://127.0.0.1:5173/',
-        logs: List.filled(200, 'A' * 50),
-      );
-      expect(huge.length, lessThanOrEqualTo(4000));
-    });
+        final huge = formatPreviewErrorsForAgent(
+          url: 'http://127.0.0.1:5173/',
+          logs: List.filled(200, 'A' * 50),
+        );
+        expect(huge.length, lessThanOrEqualTo(4000));
+      },
+    );
 
     test('IosBrowser.isSupportedUri allows https and loopback http only', () {
-      expect(IosBrowser.isSupportedUri(Uri.parse('https://example.com')), isTrue);
-      expect(IosBrowser.isSupportedUri(Uri.parse('http://127.0.0.1:5173')), isTrue);
-      expect(IosBrowser.isSupportedUri(Uri.parse('http://localhost:3000')), isTrue);
-      expect(IosBrowser.isSupportedUri(Uri.parse('http://example.com')), isFalse);
+      expect(
+        IosBrowser.isSupportedUri(Uri.parse('https://example.com')),
+        isTrue,
+      );
+      expect(
+        IosBrowser.isSupportedUri(Uri.parse('http://127.0.0.1:5173')),
+        isTrue,
+      );
+      expect(
+        IosBrowser.isSupportedUri(Uri.parse('http://localhost:3000')),
+        isTrue,
+      );
+      expect(
+        IosBrowser.isSupportedUri(Uri.parse('http://example.com')),
+        isFalse,
+      );
     });
   });
 
@@ -176,7 +193,10 @@ Also:    https://127.0.0.1:3001?foo=bar
       final notifier = container.read(portPreviewProvider('srv1').notifier);
 
       // Same-port bind on an available high port
-      final probeSock = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final probeSock = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
       final freePort = probeSock.port;
       await probeSock.close();
 
@@ -230,13 +250,18 @@ Also:    https://127.0.0.1:3001?foo=bar
         const ServerConnection(status: ConnectionStatus.ready),
       );
       await Future<void>.delayed(const Duration(milliseconds: 50));
-      final rebuilt = container.read(portPreviewProvider('srv1')).tunnels[freePort];
+      final rebuilt = container
+          .read(portPreviewProvider('srv1'))
+          .tunnels[freePort];
       expect(rebuilt?.status, PreviewTunnelStatus.active);
       expect(rebuilt?.localPort, freePort);
       expect(rebuilt!.reloadToken, greaterThan(oldToken));
 
       // Manual disconnect closes all tunnels
-      fakeManager.emit('srv1', const ServerConnection(status: ConnectionStatus.idle));
+      fakeManager.emit(
+        'srv1',
+        const ServerConnection(status: ConnectionStatus.idle),
+      );
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(container.read(portPreviewProvider('srv1')).tunnels, isEmpty);
     });

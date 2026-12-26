@@ -48,7 +48,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -583,6 +583,11 @@ class _ShellCommand:
 
 
 class _ShellParser:
+    # Consume plain, unquoted text in C rather than revisiting every character
+    # through the shell-state machine. All syntax/expansion boundaries stay on
+    # the existing conservative path below.
+    _literal_word = re.compile(r"""[^ \t\r\n;|&()<>"'\\$`]+""")
+
     def __init__(self, source, depth, index=0):
         self.source, self.depth, self.index = source, depth, index
         self._end = None
@@ -863,6 +868,13 @@ class _ShellParser:
         while not self.ended:
             if quote is None and (self.char == self._end or self.char in " \t\r\n;|&()<>"):
                 break
+            if quote is None:
+                literal = self._literal_word.match(self.source, self.index)
+                if literal is not None:
+                    started = True
+                    text.append(literal.group())
+                    self.index = literal.end()
+                    continue
             started = True
             if self.char == "\\" and quote != "'":
                 self.index += 1
@@ -18186,13 +18198,15 @@ class Bridge:
         elif session.get("backend") == "antigravity":
             native = self.agy.conversation(sid)
             # Native discovery may retain active after an owned or terminal interrupt.
-            # Keep the session idle/stopped until the transcript advances past the stop time.
+            # Keep it stopped until fresh transcript or native MODIFIED evidence
+            # proves a later turn. A cached active label alone is not evidence.
             stopped_at = max(
                 timestamp_seconds(session.get("stoppedAt")),
                 self.terminal_stopped_at.get(sid, 0.0),
             )
             transcript_mtime = self._antigravity_transcript_mtime(native) if stopped_at > 0 else 0.0
-            if stopped_at > 0 and transcript_mtime > stopped_at + 1.0:
+            native_modified = timestamp_seconds(self.agy.status_modified.get(native))
+            if stopped_at > 0 and (transcript_mtime > stopped_at + 1.0 or native_modified > stopped_at):
                 self.terminal_stopped_at.pop(sid, None)
                 stopped_at = 0.0
             app_stopped = (session.get("origin") == "app" and session.get("stoppedAt") and

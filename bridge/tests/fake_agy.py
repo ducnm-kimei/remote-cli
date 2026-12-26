@@ -11,6 +11,12 @@ import uuid
 root = Path(os.environ["RC_FAKE_AGY_ROOT"])
 fixtures = Path(os.environ["RC_FAKE_AGY_FIXTURES"])
 
+# This fixture emulates the older CLI: exercise the production PTY fallback,
+# rather than failing with a Python traceback on the newer status command.
+if sys.argv[1:3] == ["login", "--status"]:
+    print("unknown command: login", file=sys.stderr)
+    sys.exit(2)
+
 
 def send(row):
     print(json.dumps(row, ensure_ascii=False), flush=True)

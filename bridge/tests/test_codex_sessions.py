@@ -956,7 +956,7 @@ class CodexSessionsTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, "codex_protocol_unsupported")
 
     def test_bridge_release_version(self):
-        self.assertEqual(rc.VERSION, "1.6.4")
+        self.assertEqual(rc.VERSION, "1.6.5")
 
     def test_daemon_and_unrelated_cwd_writers_do_not_block_display_write_or_archive(self):
         sid, archived = self.native_thread(), self.native_thread()

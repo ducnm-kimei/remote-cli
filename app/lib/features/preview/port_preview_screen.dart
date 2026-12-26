@@ -209,7 +209,9 @@ class _PortPreviewScreenState extends ConsumerState<PortPreviewScreen> {
               const Divider(height: 1),
               Expanded(
                 child: _logs.isEmpty
-                    ? const Center(child: Text('Chưa ghi nhận lỗi console nào.'))
+                    ? const Center(
+                        child: Text('Chưa ghi nhận lỗi console nào.'),
+                      )
                     : ListView.separated(
                         controller: controller,
                         padding: const EdgeInsets.all(12),
@@ -234,9 +236,8 @@ class _PortPreviewScreenState extends ConsumerState<PortPreviewScreen> {
   @override
   Widget build(BuildContext context) {
     final tunnel = ref.watch(
-      portPreviewProvider(widget.serverId).select(
-        (s) => s.tunnels[widget.remotePort],
-      ),
+      portPreviewProvider(widget.serverId)
+          .select((s) => s.tunnels[widget.remotePort]),
     );
     final profile = ref
         .watch(serverRepositoryProvider)

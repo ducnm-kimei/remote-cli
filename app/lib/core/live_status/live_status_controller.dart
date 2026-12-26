@@ -4,12 +4,11 @@ import 'live_status_channel.dart';
 import 'live_status_summary.dart';
 
 typedef LiveStatusClock = DateTime Function();
-typedef AndroidNotificationUpdater =
-    Future<void> Function({
-      required String title,
-      required String text,
-      String? deepLink,
-    });
+typedef AndroidNotificationUpdater = Future<void> Function({
+  required String title,
+  required String text,
+  String? deepLink,
+});
 
 /// Coordinates throttling and lifecycle for iOS Live Activity & Android
 /// foreground status notification.
