@@ -7,10 +7,44 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/request_cards.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
+import 'package:remote_cli/features/chat/session_automation_controls.dart';
+import 'package:remote_cli/features/lanes/bridge_connection_provider.dart';
 
+import '../../support/fake_bypass_bridge.dart';
 import 'automation_test_support.dart';
 
 void main() {
+  testWidgets('server bypass replaces the two automation switches', (
+    tester,
+  ) async {
+    final bridge = BypassBridgeClient(true);
+    final h = AutomationHarness(transport: bridge.connection);
+    addTearDown(h.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: h.container,
+        child: MaterialApp(
+          home: Scaffold(
+            body: SessionAutomationControls(
+              chatKey: AutomationHarness.key(AgentBackendId.claude),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Đang bỏ qua quyền (cài đặt server)'), findsOneWidget);
+    expect(find.byKey(const ValueKey('auto-access')), findsNothing);
+    expect(find.byKey(const ValueKey('auto-merge')), findsNothing);
+
+    bridge.enabled = false;
+    h.container.invalidate(bypassPermissionsProvider('server'));
+    await tester.pumpAndSettle();
+    expect(find.text('Đang bỏ qua quyền (cài đặt server)'), findsNothing);
+    expect(find.byKey(const ValueKey('auto-access')), findsOneWidget);
+    expect(find.byKey(const ValueKey('auto-merge')), findsOneWidget);
+  });
+
   testWidgets(
     'bridge manual reason is displayed; resolution removes pending card/count',
     (tester) async {

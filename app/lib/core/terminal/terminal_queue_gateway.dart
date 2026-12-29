@@ -9,6 +9,7 @@ abstract interface class TerminalQueueGateway {
     required String id,
     required String text,
     required TerminalQueueMode mode,
+    String? model,
   });
 
   Future<void> cancelTerminalQueueItem(String sessionId, String itemId);

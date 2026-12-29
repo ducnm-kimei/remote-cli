@@ -2,7 +2,9 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/background/background_keeper.dart';
+import '../../core/notify/apns_service.dart';
 import '../../core/notify/local_notifier.dart';
+import '../../core/live_status/live_status_summary.dart';
 import '../../core/notify/notification_intent.dart';
 import '../../core/notify/notification_permission.dart';
 import '../../ui/theme/ios_theme.dart';
@@ -10,11 +12,14 @@ import '../../ui/widgets/grouped_page.dart';
 import '../../ui/widgets/widgets.dart';
 import '../handoff/handoff_policy.dart';
 import '../handoff/handoff_repository.dart';
+import '../lanes/bridge_connection_provider.dart';
 import '../servers/provider_profile.dart';
 import '../servers/provider_repository.dart';
 import '../servers/server_repository.dart';
 import '../servers/server_cli_settings.dart';
+import '../servers/server_profile.dart';
 import 'app_settings.dart';
+import 'permission_rules_screen.dart';
 import 'settings_controller.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -25,8 +30,18 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String? _serverId;
+  String? _bypassServerId;
   bool _saving = false;
   bool _enablingNotifications = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // A chat below this screen may still hold an older answer.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) ref.invalidate(bypassPermissionsProvider);
+    });
+  }
 
   Future<void> _enableNotifications() async {
     setState(() => _enablingNotifications = true);
@@ -69,6 +84,104 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ],
     ),
   );
+
+  Future<void> _setBypass(String serverId, bool enabled) async {
+    if (enabled) {
+      final confirmed = await showCupertinoDialog<bool>(
+        context: context,
+        builder: (context) => CupertinoAlertDialog(
+          title: const Text('Bỏ qua quyền?'),
+          content: const Text(
+            'Agent sẽ chạy lệnh, sửa/xoá file, merge trên server mà không hỏi. Codex chạy không sandbox. Luật duyệt và Auto merge không còn tác dụng.',
+          ),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Huỷ'),
+            ),
+            CupertinoDialogAction(
+              key: const ValueKey('bypass-permissions-confirm'),
+              isDestructiveAction: true,
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Bật'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    if (!mounted) return;
+    final client = ref
+        .read(bridgeTransportProvider(serverId))
+        .asData
+        ?.value
+        ?.client;
+    if (client == null) throw StateError('Bridge disconnected');
+    try {
+      await client.setBypassPermissions(enabled);
+    } finally {
+      // Show what the bridge says now, including after a lost reply.
+      if (mounted) {
+        ref.invalidate(bypassPermissionsProvider(serverId));
+        await ref
+            .read(bypassPermissionsProvider(serverId).future)
+            .then<void>((_) {}, onError: (_) {});
+      }
+    }
+  }
+
+  Widget _bypassSection(List<ServerProfile> servers) {
+    final server =
+        servers.where((s) => s.id == _bypassServerId).firstOrNull ??
+        servers.first;
+    final connected =
+        ref.watch(bridgeTransportProvider(server.id)).asData?.value != null;
+    final state = ref.watch(bypassPermissionsProvider(server.id));
+    final value = connected ? state.value : null;
+    final String subtitle;
+    if (!connected || (state.hasError && value == null)) {
+      subtitle = 'Chưa kết nối';
+    } else if (value == null && !state.isLoading) {
+      subtitle = 'Cần cập nhật bridge';
+    } else {
+      subtitle = 'Claude, OpenCode, Antigravity, Codex và phiên con không hỏi xin quyền';
+    }
+    return GroupedSection(
+      title: 'Quyền của agent',
+      children: [
+        _value('bypass-server', 'Server', server.name, () async {
+          final id = await showCupertinoModalPopup<String>(
+            context: context,
+            builder: (context) => CupertinoActionSheet(
+              title: const Text('Server'),
+              actions: [
+                for (final server in servers)
+                  CupertinoActionSheetAction(
+                    onPressed: () => Navigator.pop(context, server.id),
+                    child: Text(server.name),
+                  ),
+              ],
+              cancelButton: CupertinoActionSheetAction(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Huỷ'),
+              ),
+            ),
+          );
+          if (!mounted || id == null) return;
+          ref.invalidate(bypassPermissionsProvider(id));
+          setState(() => _bypassServerId = id);
+        }),
+        _switch(
+          'bypass-permissions',
+          'Bỏ qua quyền',
+          value == true,
+          (enabled) => _setBypass(server.id, enabled),
+          subtitle: subtitle,
+          enabled: value != null,
+        ),
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) => GroupedPage(
@@ -120,8 +233,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       GroupedRow(
         key: ValueKey(key),
         title: Text(title),
-        trailing: Text(
+        detail: Text(
           value,
+          textAlign: TextAlign.end,
           style: TextStyle(
             fontSize: 17,
             color: IosColors.resolve(IosColors.secondaryLabel, context),
@@ -175,6 +289,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
           ],
         ),
+      if (servers.isNotEmpty)
+        GroupedSection(
+          title: 'Luật duyệt quyền',
+          footer: const Text(
+            'Tự cho phép lệnh an toàn khi Auto access tắt, và luôn hỏi với lệnh nguy hiểm kể cả khi Auto access bật.',
+          ),
+          children: [
+            for (final server in servers)
+              GroupedRow(
+                key: ValueKey('settings-rules-${server.id}'),
+                title: Text(server.name),
+                subtitle: const Text(
+                  'Quản lý bộ mẫu, luật lệnh/đường dẫn và thử lệnh',
+                ),
+                chevron: true,
+                onTap: () => Navigator.of(context).push(
+                  CupertinoPageRoute<void>(
+                    builder: (_) => PermissionRulesScreen(serverId: server.id),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      if (servers.isNotEmpty) _bypassSection(servers),
       GroupedSection(
         title: 'Chạy nền',
         footer: const Text('App không lưu và không gửi vị trí của bạn đi đâu.'),
@@ -185,6 +323,129 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             settings.keepBackgroundConnection,
             controller.setKeepBackground,
             subtitle: 'Dùng định vị để iOS không dừng app',
+          ),
+        ],
+      ),
+      GroupedSection(
+        title: 'Live Activity',
+        footer: const Text(
+          'Hiện số lane đang chạy, chờ duyệt và lỗi trên màn hình khoá / Dynamic Island (Android dùng thông báo chạy nền). Không hiện nội dung tin nhắn.',
+        ),
+        children: [
+          _value(
+            'live-activity-mode',
+            'Live Activity',
+            switch (settings.liveActivityMode) {
+              LiveActivityMode.auto => 'Tự động',
+              LiveActivityMode.always => 'Luôn hiện khi có kết nối',
+              LiveActivityMode.off => 'Tắt',
+            },
+            () async {
+              final value = await showCupertinoModalPopup<LiveActivityMode>(
+                context: context,
+                builder: (context) => CupertinoActionSheet(
+                  title: const Text('Live Activity'),
+                  actions: [
+                    CupertinoActionSheetAction(
+                      onPressed: () =>
+                          Navigator.pop(context, LiveActivityMode.auto),
+                      child: const Text('Tự động'),
+                    ),
+                    CupertinoActionSheetAction(
+                      onPressed: () =>
+                          Navigator.pop(context, LiveActivityMode.always),
+                      child: const Text('Luôn hiện khi có kết nối'),
+                    ),
+                    CupertinoActionSheetAction(
+                      onPressed: () =>
+                          Navigator.pop(context, LiveActivityMode.off),
+                      child: const Text('Tắt'),
+                    ),
+                  ],
+                  cancelButton: CupertinoActionSheetAction(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Huỷ'),
+                  ),
+                ),
+              );
+              if (mounted && value != null) {
+                await _save(() => controller.setLiveActivityMode(value));
+              }
+            },
+          ),
+          _switch(
+            'hide-live-activity-titles',
+            'Ẩn tiêu đề trên màn hình khoá',
+            settings.hideLiveActivityTitles,
+            controller.setHideLiveActivityTitles,
+            subtitle: 'Thay tiêu đề phiên bằng tên project',
+          ),
+        ],
+      ),
+      GroupedSection(
+        title: 'Nhập giọng nói',
+        footer: const Text(
+          'Nhận dạng giọng nói trực tiếp trên máy (Apple Speech / Android SpeechRecognizer), không lưu hay gửi âm thanh qua server.',
+        ),
+        children: [
+          _value(
+            'speech-locale',
+            'Ngôn ngữ nhận dạng',
+            settings.speechLocale == 'en-US'
+                ? 'English (en-US)'
+                : 'Tiếng Việt (vi-VN)',
+            () async {
+              final value = await showCupertinoModalPopup<String>(
+                context: context,
+                builder: (context) => CupertinoActionSheet(
+                  title: const Text('Ngôn ngữ nhận dạng'),
+                  actions: [
+                    CupertinoActionSheetAction(
+                      onPressed: () => Navigator.pop(context, 'vi-VN'),
+                      child: const Text('Tiếng Việt (vi-VN)'),
+                    ),
+                    CupertinoActionSheetAction(
+                      onPressed: () => Navigator.pop(context, 'en-US'),
+                      child: const Text('English (en-US)'),
+                    ),
+                  ],
+                  cancelButton: CupertinoActionSheetAction(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Huỷ'),
+                  ),
+                ),
+              );
+              if (mounted && value != null) {
+                await _save(() => controller.setSpeechLocale(value));
+              }
+            },
+          ),
+          _value(
+            'speech-silence-seconds',
+            'Tự dừng sau im lặng',
+            '${settings.speechSilenceSeconds} giây',
+            () async {
+              final value = await showCupertinoModalPopup<int>(
+                context: context,
+                builder: (context) => CupertinoActionSheet(
+                  title: const Text('Tự dừng sau im lặng'),
+                  actions: [
+                    for (var sec = 2; sec <= 10; sec++)
+                      CupertinoActionSheetAction(
+                        onPressed: () => Navigator.pop(context, sec),
+                        child: Text('$sec giây'),
+                      ),
+                  ],
+                  cancelButton: CupertinoActionSheetAction(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Huỷ'),
+                  ),
+                ),
+              );
+              if (mounted && value != null) {
+                await _save(() => controller.setSpeechSilenceSeconds(value));
+              }
+            },
           ),
         ],
       ),
@@ -387,6 +648,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             data == null ? null : () => _chooseRatio(summary),
           ),
           _value(
+            'context-meter-mode',
+            'Hiển thị % context',
+            settings.contextMeterMode == ContextMeterMode.fixedBudget
+                ? 'Cố định (${tokenLabel(summary.budget)})'
+                : 'Theo /context (PC)',
+            () => _chooseContextMeterMode(settings, summary),
+          ),
+          _value(
             'handoff-budget',
             'Ngân sách context',
             tokenLabel(summary.budget),
@@ -414,7 +683,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       GroupedSection(
         title: 'Tuỳ chọn nâng cao',
         footer: const Text(
-          'Trên iPhone, chọn Vị trí → Luôn luôn để giữ kết nối khi chạy nền. Khi app đang mở, chỉ hiện banner cho câu hỏi, xin quyền hoặc lỗi của lane khác lane đang xem.',
+          'Khi app đang mở, chỉ hiện banner cho câu hỏi, xin quyền hoặc lỗi của lane khác lane đang xem.',
         ),
         children: [
           _switch(
@@ -440,6 +709,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             enabled: data != null,
           ),
           GroupedRow(
+            title: const Text('APNs Push Relay'),
+            subtitle: Text(
+              settings.pushRelayUrl.isNotEmpty
+                  ? settings.pushRelayUrl
+                  : (kDefaultPushRelayUrl.isNotEmpty
+                        ? kDefaultPushRelayUrl
+                        : 'Chưa cấu hình (nhận thông báo khi tắt app)'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            chevron: true,
+            onTap: () => _editPushRelay(settings, controller),
+          ),
+          GroupedRow(
             title: const Text('Mở Cài đặt của điện thoại'),
             chevron: true,
             onTap: () async {
@@ -455,6 +738,47 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ],
       ),
     ];
+  }
+
+  Future<void> _chooseContextMeterMode(
+    AppSettings settings,
+    HandoffSettings summary,
+  ) async {
+    final chosen = await showCupertinoModalPopup<ContextMeterMode>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Cách tính % context cạnh model'),
+        message: const Text(
+          'Chọn xem % theo cửa sổ model giống lệnh /context trên PC, hoặc theo mức token cố định ở mục Ngân sách context.',
+        ),
+        actions: [
+          CupertinoActionSheetAction(
+            onPressed: () =>
+                Navigator.pop(context, ContextMeterMode.modelWindow),
+            child: Text(
+              'Theo /context của PC (cửa sổ model)${settings.contextMeterMode == ContextMeterMode.modelWindow ? ' ✓' : ''}',
+            ),
+          ),
+          CupertinoActionSheetAction(
+            onPressed: () =>
+                Navigator.pop(context, ContextMeterMode.fixedBudget),
+            child: Text(
+              'Theo mức cố định (${tokenLabel(summary.budget)})${settings.contextMeterMode == ContextMeterMode.fixedBudget ? ' ✓' : ''}',
+            ),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    await _save(
+      () => ref
+          .read(settingsControllerProvider.notifier)
+          .setContextMeterMode(chosen),
+    );
   }
 
   Future<void> _chooseRatio(HandoffSettings settings) async {
@@ -545,6 +869,79 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             .read(settingsControllerProvider.notifier)
             .setStaleLaneThresholdMinutes(selected),
       );
+    }
+  }
+
+  Future<void> _editPushRelay(
+    AppSettings settings,
+    SettingsController controller,
+  ) async {
+    var draft = settings.pushRelayUrl;
+    String? error;
+    final selected = await showCupertinoDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => CupertinoAlertDialog(
+          title: const Text('APNs Push Relay'),
+          content: Column(
+            children: [
+              const SizedBox(height: 8),
+              const Text(
+                'Nhập URL HTTPS của Push Relay (Cloudflare Worker) để nhận thông báo đẩy khi tắt app. Để trống để tắt.',
+              ),
+              const SizedBox(height: 12),
+              CupertinoTextField(
+                autofocus: true,
+                controller: TextEditingController(text: draft)
+                  ..selection = TextSelection.collapsed(offset: draft.length),
+                placeholder: 'https://remote-cli-push.workers.dev',
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                onChanged: (value) => draft = value,
+              ),
+              if (error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    error!,
+                    style: const TextStyle(
+                      color: CupertinoColors.destructiveRed,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Huỷ'),
+            ),
+            CupertinoDialogAction(
+              isDefaultAction: true,
+              onPressed: () {
+                final trimmed = draft.trim();
+                if (trimmed.isNotEmpty) {
+                  final uri = Uri.tryParse(trimmed);
+                  if (uri == null ||
+                      uri.scheme != 'https' ||
+                      uri.host.isEmpty) {
+                    setDialogState(
+                      () => error = 'Cần URL bắt đầu bằng https://',
+                    );
+                    return;
+                  }
+                }
+                Navigator.pop(context, trimmed);
+              },
+              child: const Text('Lưu'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (selected != null && mounted) {
+      await _save(() => controller.setPushRelayUrl(selected));
     }
   }
 

@@ -191,4 +191,26 @@ void main() {
       },
     );
   }
+
+  test('managed SSE reports a server that never answers', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    var requests = 0;
+    server.listen((_) => requests++);
+    final lost = Completer<void>();
+    final client =
+        SseClient(
+            baseUrl: Uri.parse('http://127.0.0.1:${server.port}'),
+            connectTimeout: const Duration(seconds: 1),
+            reconnectAutomatically: false,
+          )
+          ..onTransportFailure = () {
+            if (!lost.isCompleted) lost.complete();
+          };
+    final subscription = client.events.listen((_) {});
+    await lost.future.timeout(const Duration(seconds: 5));
+    await client.close();
+    await subscription.cancel();
+    expect(requests, 1);
+  });
 }

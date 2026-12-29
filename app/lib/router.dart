@@ -5,13 +5,18 @@ import 'package:go_router/go_router.dart';
 import 'features/servers/server_form_screen.dart';
 import 'features/servers/server_list_screen.dart';
 import 'features/servers/connection_screen.dart';
+import 'features/settings/permission_rules_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/servers/provider_profiles_screen.dart';
 import 'features/onboarding/model_provider_screen.dart';
+import 'features/preview/port_preview_screen.dart';
+import 'features/preview/ports_screen.dart';
 import 'features/lanes/global_lanes_screen.dart';
 import 'features/lanes/lanes_screen.dart';
 import 'core/connection/connection_manager.dart';
+import 'features/system/system_screen.dart';
 import 'features/usage/usage_screen.dart';
+import 'features/terminal/terminal_screen.dart';
 import 'ui/shell/app_shell.dart';
 import 'ui/shell/session_selection.dart';
 
@@ -91,6 +96,17 @@ final routerProvider = Provider<GoRouter>((ref) {
       return null;
     },
     routes: [
+      GoRoute(
+        path: '/servers/:id/terminal',
+        pageBuilder: (context, state) => _page(
+          state,
+          TerminalScreen(
+            key: state.pageKey,
+            serverId: state.pathParameters['id']!,
+            directory: state.uri.queryParameters['directory'],
+          ),
+        ),
+      ),
       StatefulShellRoute.indexedStack(
         builder: (context, state, shell) => AppShell(navigationShell: shell),
         branches: [
@@ -121,6 +137,50 @@ final routerProvider = Provider<GoRouter>((ref) {
                         action: state.uri.queryParameters['action'],
                       ),
                     ),
+                  ),
+                  GoRoute(
+                    path: 'servers/:id/ports',
+                    parentNavigatorKey: root,
+                    pageBuilder: (context, state) => _page(
+                      state,
+                      PortsScreen(
+                        key: ValueKey('ports-${state.pathParameters['id']}'),
+                        serverId: state.pathParameters['id']!,
+                        sessionId: state.uri.queryParameters['sessionId'],
+                      ),
+                    ),
+                  ),
+                  GoRoute(
+                    path: 'servers/:id/permission-rules',
+                    parentNavigatorKey: root,
+                    pageBuilder: (context, state) => _page(
+                      state,
+                      PermissionRulesScreen(
+                        key: ValueKey(
+                          'permission-rules-${state.pathParameters['id']}',
+                        ),
+                        serverId: state.pathParameters['id']!,
+                      ),
+                    ),
+                  ),
+                  GoRoute(
+                    path: 'servers/:id/ports/:port',
+                    parentNavigatorKey: root,
+                    pageBuilder: (context, state) {
+                      final port =
+                          int.tryParse(state.pathParameters['port'] ?? '') ?? 0;
+                      return _page(
+                        state,
+                        PortPreviewScreen(
+                          key: ValueKey(
+                            'preview-${state.pathParameters['id']}-$port',
+                          ),
+                          serverId: state.pathParameters['id']!,
+                          remotePort: port,
+                          sessionId: state.uri.queryParameters['sessionId'],
+                        ),
+                      );
+                    },
                   ),
                   GoRoute(
                     path: 'servers/:id/models',
@@ -219,6 +279,16 @@ final routerProvider = Provider<GoRouter>((ref) {
                 path: '/usage',
                 pageBuilder: (context, state) =>
                     _page(state, const UsageScreen()),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            observers: [unfocusObserver()],
+            routes: [
+              GoRoute(
+                path: '/system',
+                pageBuilder: (context, state) =>
+                    _page(state, const SystemScreen()),
               ),
             ],
           ),

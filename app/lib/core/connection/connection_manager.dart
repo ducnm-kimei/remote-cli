@@ -63,8 +63,10 @@ class ServerConnection {
     this.cliSetup = CliSetupPhase.none,
     this.enabledBackends = const {AgentBackendId.opencode},
     this.slowNetwork = false,
+    this.transportRecovering = false,
     this.lostPaths = const {},
     this.reconnectEvents = const [],
+    this.opencodeUpdate,
   });
 
   final ConnectionStatus status;
@@ -85,8 +87,12 @@ class ServerConnection {
   final CliSetupPhase cliSetup;
   final Set<AgentBackendId> enabledBackends;
   final bool slowNetwork;
+  final bool transportRecovering;
   final Set<SshPathKind> lostPaths;
   final List<SshPathEvent> reconnectEvents;
+
+  /// Installed versus running opencode, as last observed over SSH.
+  final OpencodeUpdateStatus? opencodeUpdate;
 
   Set<AgentBackendId> get readyBackends => status != ConnectionStatus.ready
       ? const {}
@@ -115,12 +121,14 @@ class ServerConnection {
     nextRetryAt: nextRetryAt,
     lastError: lastError,
     restartStatus: restartStatus,
+    opencodeUpdate: opencodeUpdate,
     backends: Map.unmodifiable(attempt.backends),
     cliSetup: attempt.cliSetup,
     enabledBackends: Set.unmodifiable(attempt.enabledBackends),
     slowNetwork:
         attempt.routes?.urgent.slow == true ||
         attempt.routes?.bulk.slow == true,
+    transportRecovering: attempt.routes?.urgent.recovering == true,
     lostPaths: {
       if (attempt.routes?.urgent.lost == true) SshPathKind.urgent,
       if (attempt.routes?.bulk.lost == true) SshPathKind.bulk,
@@ -176,10 +184,14 @@ final connectionManagerProvider =
 
 class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
   final _attempts = <String, _ConnectionAttempt>{};
+  // App-lifetime successes only; never persisted and never bypass SSH trust.
+  final _discovery = <String, Map<AgentBackendId, AgentBackendState>>{};
   final _manuallyDisconnected = <String>{};
   final _cleanups = <String, Future<void>>{};
   final _transportRetries = StreamController<String>.broadcast();
   Stream<String> get transportRetries => _transportRetries.stream;
+  final _recoveredPaths = StreamController<String>.broadcast();
+  Stream<String> get recoveredPaths => _recoveredPaths.stream;
   Set<ConnectivityResult>? _lastConnectivity;
   bool _networkAvailable = true;
   bool _restored = false;
@@ -194,6 +206,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       }
       _attempts.clear();
       unawaited(_transportRetries.close());
+      unawaited(_recoveredPaths.close());
     });
     return const {};
   }
@@ -234,7 +247,13 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     );
   }
 
-  Future<void> restartOpencode(String serverId) async {
+  Future<void> restartOpencode(String serverId) =>
+      _reconnectOpencode(serverId, forceRestart: true);
+
+  Future<void> _reconnectOpencode(
+    String serverId, {
+    required bool forceRestart,
+  }) async {
     if (state[serverId]?.isBusy == true ||
         state[serverId]?.operationBusy == true) {
       return;
@@ -247,7 +266,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       serverId,
       _ConnectionAttempt()
         ..cleanup = cleanup
-        ..forceRestart = true,
+        ..forceRestart = forceRestart,
       reconnecting: false,
     );
   }
@@ -263,6 +282,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     attempt.retryTimer = null;
     attempt.running = true;
     attempt.reconnecting = reconnecting;
+    if (reconnecting) {
+      recordRecovery(serverId, 'server_reconnect', trigger: 'transport_lost');
+    }
     attempt.reconnectAttempt = reconnectAttempt;
     _attempts[serverId] = attempt;
     final prior = state[serverId];
@@ -438,6 +460,10 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           if (!_isCurrent(serverId, attempt)) return;
           attempt.reconnectEvents.add(event);
           ref.read(reconnectHistoryProvider(serverId).notifier).record(event);
+          if (event.reason == 'old_recovered' ||
+              event.reason == 'replacement_ready') {
+            _recoveredPaths.add(serverId);
+          }
           if (event.path == SshPathKind.urgent &&
               event.reason == 'replacement_ready') {
             _transportRetries.add(serverId);
@@ -453,6 +479,13 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       attempt.routes = routes;
       attempt.ssh = routes;
       attempt.enabledBackends = profile.enabledBackends;
+      attempt.discoveryKey =
+          '$serverId/${profile.host}/${profile.port}/${profile.username}';
+      final cachedDiscovery = _discovery[attempt.discoveryKey];
+      if (cachedDiscovery != null) {
+        attempt.backends.addAll(cachedDiscovery);
+        attempt.knownBinary = cachedDiscovery[AgentBackendId.opencode]?.binary;
+      }
       attempt.cancellation.check();
 
       if (!profile.hasSelectedBackends || profile.cliChoiceVersion < 1) {
@@ -480,7 +513,26 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         );
         attempt.cliSetup = CliSetupPhase.complete;
       } else {
-        await _prepareEnabledBackends(serverId, attempt);
+        await Future.wait([
+          _prepareEnabledBackends(serverId, attempt),
+          if (attempt.enabledBackends.contains(AgentBackendId.opencode))
+            _openAttempt(
+              serverId,
+              attempt,
+              routes,
+              knownBinary: attempt.knownBinary,
+            ).catchError((Object error) {
+              if (error is ConnectionCancelled ||
+                  attempt.enabledBackends.length == 1) {
+                throw error;
+              }
+              attempt.backends[AgentBackendId.opencode] = _backendFailure(
+                AgentBackendId.opencode,
+                error,
+                attempt,
+              );
+            }),
+        ]);
         if (attempt.cliSetup == CliSetupPhase.preparing) {
           attempt.cliSetup = CliSetupPhase.complete;
         }
@@ -503,11 +555,30 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         routes.startBulk();
         return;
       }
+      if (attempt.opencode != null) {
+        // Native bootstrap may have finished before another CLI's installer.
+        // Publish the final CLI phase and release its operation-busy flag.
+        final current = state[serverId];
+        _set(
+          serverId,
+          attempt,
+          ServerConnection(
+            status: ConnectionStatus.ready,
+            version: current?.version,
+            protocol: current?.protocol ?? OpencodeProtocol.v1,
+            localPort: attempt.opencode?.localPort,
+            operationLog: current?.operationLog ?? '',
+            restartStatus: current?.restartStatus ?? OpencodeRestartStatus.none,
+            opencodeUpdate: current?.opencodeUpdate,
+          ),
+        );
+        return;
+      }
       await _openAttempt(
         serverId,
         attempt,
         routes,
-        knownBinary: reconnecting ? attempt.knownBinary : null,
+        knownBinary: attempt.knownBinary,
       );
     } on ConnectionCancelled {
       await attempt.close();
@@ -606,25 +677,33 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     if (attempt.detectingBackends) return;
     attempt.detectingBackends = true;
     final previousPhase = attempt.cliSetup;
-    attempt.cliSetup = CliSetupPhase.detecting;
-    _set(serverId, attempt, state[serverId] ?? const ServerConnection());
-    for (final backend in ref.read(agentBackendsProvider).values) {
-      try {
-        final detected = await attempt.cancellation.bind(backend.detect(ssh));
-        attempt.cancellation.check();
-        if (attempt.agentConnections.containsKey(backend.id)) continue;
-        attempt.backends[backend.id] = detected;
-      } on ConnectionCancelled {
-        rethrow;
-      } catch (error) {
-        attempt.backends[backend.id] = _backendFailure(
-          backend.id,
-          error,
-          attempt,
-        );
-      }
+    final silentRefresh = previousPhase == CliSetupPhase.complete;
+    if (!silentRefresh) {
+      attempt.cliSetup = CliSetupPhase.detecting;
       _set(serverId, attempt, state[serverId] ?? const ServerConnection());
     }
+    await Future.wait(
+      ref.read(agentBackendsProvider).values.map((backend) async {
+        try {
+          final detected = await attempt.cancellation.bind(backend.detect(ssh));
+          attempt.cancellation.check();
+          if (attempt.agentConnections.containsKey(backend.id)) return;
+          attempt.backends[backend.id] = detected;
+          _cacheDiscovery(attempt, backend.id, detected);
+        } on ConnectionCancelled {
+          rethrow;
+        } catch (error) {
+          attempt.backends[backend.id] = _backendFailure(
+            backend.id,
+            error,
+            attempt,
+          );
+        }
+        if (!silentRefresh) {
+          _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+        }
+      }),
+    );
     attempt.detectingBackends = false;
     attempt.cliSetup = previousPhase;
     _set(serverId, attempt, state[serverId] ?? const ServerConnection());
@@ -694,6 +773,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             protocol: current?.protocol ?? OpencodeProtocol.v1,
             localPort: attempt.opencode?.localPort,
             operationLog: current?.operationLog ?? '',
+            opencodeUpdate: current?.opencodeUpdate,
           ),
         );
       }
@@ -720,72 +800,96 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     bool installCodex = false,
   }) async {
     final backends = ref.read(agentBackendsProvider);
-    for (final backendId in attempt.enabledBackends) {
-      if (backendId == AgentBackendId.opencode && !installOpencode) continue;
-      final backend = backends[backendId]!;
-      try {
-        final cached = attempt.backends[backendId];
-        var detected =
-            cached == null || cached.availability == AgentAvailability.failed
-            ? await attempt.cancellation.bind(backend.detect(attempt.ssh!))
-            : cached;
-        if (!detected.installed) {
-          if (backendId == AgentBackendId.codex && !installCodex) {
-            attempt.backends[backendId] = detected;
-            continue;
-          }
-          attempt.cliSetup = CliSetupPhase.preparing;
-          attempt.backends[backendId] = const AgentBackendState(
-            availability: AgentAvailability.installing,
-          );
-          _beginOperation(id, attempt);
-          _appendOperationLog(id, attempt, 'Cài ${backendId.label}…\n');
-          detected = await attempt.cancellation.bind(
-            backend.install(
-              attempt.ssh!,
-              onOutput: (chunk) => _appendOperationLog(id, attempt, chunk),
-            ),
-          );
-          _finishOperationLog(id, attempt);
-        }
-        attempt.cancellation.check();
-        attempt.backends[backendId] = detected;
-        if (backend.supportsControl && backendId != AgentBackendId.opencode) {
-          final connection = await attempt.cancellation.bind(
-            backend.open(attempt.ssh!),
-          );
-          if (connection != null) {
-            attempt.agentConnections[backendId] = connection;
-            attempt.backends[backendId] = AgentBackendState(
-              availability: AgentAvailability.ready,
-              binary: detected.binary,
-              version: detected.version,
-              login: detected.login,
+    await Future.wait(
+      attempt.enabledBackends.map((backendId) async {
+        if (backendId == AgentBackendId.opencode && !installOpencode) return;
+        final backend = backends[backendId]!;
+        try {
+          final cached = attempt.backends[backendId];
+          var detected =
+              cached == null || cached.availability == AgentAvailability.failed
+              ? await attempt.cancellation.bind(backend.detect(attempt.ssh!))
+              : cached;
+          if (!detected.installed) {
+            if (backendId == AgentBackendId.codex && !installCodex) {
+              attempt.backends[backendId] = detected;
+              return;
+            }
+            attempt.cliSetup = CliSetupPhase.preparing;
+            attempt.backends[backendId] = const AgentBackendState(
+              availability: AgentAvailability.installing,
             );
+            _beginOperation(id, attempt);
+            _appendOperationLog(id, attempt, 'Cài ${backendId.label}…\n');
+            detected = await attempt.cancellation.bind(
+              backend.install(
+                attempt.ssh!,
+                onOutput: (chunk) => _appendOperationLog(id, attempt, chunk),
+              ),
+            );
+            _finishOperationLog(id, attempt);
           }
+          attempt.cancellation.check();
+          attempt.backends[backendId] = detected;
+          _cacheDiscovery(attempt, backendId, detected);
+          if (backend.supportsControl && backendId != AgentBackendId.opencode) {
+            AgentBackendConnection? connection;
+            try {
+              connection = await attempt.cancellation.bind(
+                backend.open(attempt.ssh!, knownBinary: detected.binary),
+              );
+            } on ConnectionCancelled {
+              rethrow;
+            } catch (_) {
+              if (!identical(cached, detected)) rethrow;
+              // A stale successful lookup gets exactly one fresh discovery/open.
+              _discovery[attempt.discoveryKey]?.remove(backendId);
+              detected = await attempt.cancellation.bind(
+                backend.detect(attempt.ssh!),
+              );
+              attempt.backends[backendId] = detected;
+              connection = await attempt.cancellation.bind(
+                backend.open(attempt.ssh!, knownBinary: detected.binary),
+              );
+              _cacheDiscovery(attempt, backendId, detected);
+            }
+            if (connection != null) {
+              attempt.agentConnections[backendId] = connection;
+              attempt.backends[backendId] = AgentBackendState(
+                availability: AgentAvailability.ready,
+                binary: detected.binary,
+                version: detected.version,
+                login: detected.login,
+              );
+            }
+          }
+        } on ConnectionCancelled {
+          rethrow;
+        } catch (error) {
+          _finishOperationLog(id, attempt);
+          attempt.backends[backendId] = _backendFailure(
+            backendId,
+            error,
+            attempt,
+          );
         }
-      } on ConnectionCancelled {
-        rethrow;
-      } catch (error) {
-        _finishOperationLog(id, attempt);
-        attempt.backends[backendId] = _backendFailure(
-          backendId,
-          error,
+        _set(
+          id,
           attempt,
+          state[id] ??
+              const ServerConnection(status: ConnectionStatus.locatingOpencode),
         );
-      }
-      _set(
-        id,
-        attempt,
-        ServerConnection(
-          status: state[id]?.status ?? ConnectionStatus.locatingOpencode,
-          version: state[id]?.version,
-          protocol: state[id]?.protocol ?? OpencodeProtocol.v1,
-          localPort: state[id]?.localPort,
-          operationLog: state[id]?.operationLog ?? '',
-        ),
-      );
-    }
+      }),
+    );
+  }
+
+  void _cacheDiscovery(
+    _ConnectionAttempt attempt,
+    AgentBackendId id,
+    AgentBackendState detected,
+  ) {
+    if (!detected.installed || attempt.cancellation.isCancelled) return;
+    (_discovery[attempt.discoveryKey] ??= {})[id] = detected;
   }
 
   AgentBackendState _backendFailure(
@@ -843,6 +947,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           final safe = _appendOperationLog(serverId, attempt, chunk);
           if (safe.isNotEmpty) onOutput?.call(safe);
         },
+        ensureV2Password: () => ref
+            .read(serverRepositoryProvider.notifier)
+            .ensureOpencodePassword(serverId),
       );
       final tail = _finishOperationLog(serverId, attempt);
       if (tail.isNotEmpty) onOutput?.call(tail);
@@ -903,6 +1010,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           operationBusy: current?.operationBusy ?? false,
           operationLog: current?.operationLog ?? '',
           restartStatus: current?.restartStatus ?? OpencodeRestartStatus.none,
+          opencodeUpdate: current?.opencodeUpdate,
         ),
       );
     }
@@ -934,13 +1042,24 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       },
     );
     final backend = ref.read(agentBackendsProvider)[AgentBackendId.opencode]!;
-    final backendConnection = await backend.open(
+    Future<AgentBackendConnection?> open(String? binary) => backend.open(
       ssh,
-      reconnecting: attempt.reconnecting,
-      knownBinary: knownBinary,
+      reconnecting: attempt.reconnecting || binary != null,
+      knownBinary: binary,
       onStage: onStage,
       options: options,
-    ) as OpencodeBackendConnection;
+    );
+    OpencodeBackendConnection backendConnection;
+    try {
+      backendConnection = await open(knownBinary) as OpencodeBackendConnection;
+    } on ConnectionCancelled {
+      rethrow;
+    } catch (_) {
+      if (knownBinary == null) rethrow;
+      _discovery[attempt.discoveryKey]?.remove(AgentBackendId.opencode);
+      attempt.knownBinary = null;
+      backendConnection = await open(null) as OpencodeBackendConnection;
+    }
     final opened = backendConnection.connection;
     if (attempt.cancellation.isCancelled) {
       await opened.close();
@@ -955,6 +1074,11 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       login: AgentLoginStatus.notRequired,
     );
     attempt.knownBinary = opened.binaryPath ?? attempt.knownBinary;
+    _cacheDiscovery(
+      attempt,
+      AgentBackendId.opencode,
+      attempt.backends[AgentBackendId.opencode]!,
+    );
     attempt.reconnecting = false;
     attempt.reconnectAttempt = 0;
     attempt.lossHandled = false;
@@ -971,12 +1095,57 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         restartStatus: attempt.recovery.used
             ? OpencodeRestartStatus.succeeded
             : OpencodeRestartStatus.none,
+        opencodeUpdate: opened.update,
       ),
     );
     attempt.recovery = OpencodeRecoveryBudget();
     attempt.forceRestart = false;
+    _scheduleStaleCheck(serverId, attempt);
     unawaited(_rememberConnected(serverId));
     attempt.routes?.startBulk();
+  }
+
+  /// A server kept on an old opencode because it was busy is restarted at the
+  /// next check that finds it idle.
+  void _scheduleStaleCheck(String serverId, _ConnectionAttempt attempt) {
+    attempt.staleTimer?.cancel();
+    attempt.staleTimer = null;
+    if (state[serverId]?.opencodeUpdate?.upgrade != true) return;
+    attempt.staleTimer = Timer(const Duration(minutes: 1), () async {
+      if (!_isCurrent(serverId, attempt)) return;
+      if (attempt.running || state[serverId]?.operationBusy == true) {
+        _scheduleStaleCheck(serverId, attempt);
+        return;
+      }
+      if (state[serverId]?.status != ConnectionStatus.ready) return;
+      final opened = attempt.opencode;
+      final ssh = attempt.ssh;
+      if (opened == null || ssh == null) return;
+      try {
+        final idle =
+            await OpencodeBootstrap(
+              ssh,
+              cancellation: attempt.cancellation,
+            ).serverIsIdle(
+              protocol: opened.protocol,
+              password: opened.serverPassword,
+            );
+        if (!_isCurrent(serverId, attempt)) return;
+        if (idle &&
+            !attempt.running &&
+            state[serverId]?.operationBusy != true &&
+            state[serverId]?.status == ConnectionStatus.ready) {
+          // The reconnect probes versions and activity again before stopping.
+          await _reconnectOpencode(serverId, forceRestart: false);
+          return;
+        }
+      } on ConnectionCancelled {
+        return;
+      } catch (_) {
+        // Stay on the running server; the next check reads it again.
+      }
+      _scheduleStaleCheck(serverId, attempt);
+    });
   }
 
   void _beginOperation(String id, _ConnectionAttempt attempt) {
@@ -995,6 +1164,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationBusy: true,
         operationLog: '',
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
   }
@@ -1021,6 +1191,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationBusy: true,
         operationLog: log.text,
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
     return log.text.startsWith(current.operationLog)
@@ -1067,6 +1238,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         localPort: current.localPort,
         operationLog: current.operationLog,
         operationError: displayFailure.message,
+        opencodeUpdate: current.opencodeUpdate,
       ),
     );
   }
@@ -1172,6 +1344,17 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
 
   void reportSseFailure(String serverId, {String backend = 'opencode'}) {
     unawaited(checkHealth(serverId, backend: backend));
+  }
+
+  /// A new local bridge tunnel also failed its independent HTTP check. Race a
+  /// replacement for the read path without discarding clients or healthy SSE.
+  /// Keepalive pings can succeed even when forwarding channels are unusable.
+  void repairHttpPath(String serverId) {
+    final attempt = _attempts[serverId];
+    if (attempt == null || state[serverId]?.status != ConnectionStatus.ready) {
+      return;
+    }
+    attempt.routes?.pathFor(false).replace('http_path_failed');
   }
 
   // Providers that own additional tunnels register the health endpoint for that
@@ -1285,6 +1468,137 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           }
         }(),
     ]);
+  }
+
+  /// Active resync for one server: reconnects if disconnected/reconnecting,
+  /// or probes the live tunnel and replaces stale SSH routes immediately
+  /// (e.g. after iOS wakes from sleep or user taps the Đồng bộ button).
+  Future<void> resync(
+    String serverId, {
+    String reason = 'manual_retry',
+    bool force = false,
+  }) async {
+    if (force) {
+      recordRecovery(serverId, 'server_reconnect', trigger: reason);
+      await disconnect(serverId);
+      await connect(serverId);
+      return;
+    }
+    final current = state[serverId];
+    final attempt = _attempts[serverId];
+    if (attempt == null ||
+        current == null ||
+        current.status == ConnectionStatus.idle ||
+        current.status == ConnectionStatus.failed) {
+      recordRecovery(serverId, 'server_reconnect', trigger: reason);
+      await connect(serverId);
+      return;
+    }
+    if (attempt.reconnecting) {
+      retryNow(serverId);
+      return;
+    }
+    if (attempt.running || current.status != ConnectionStatus.ready) {
+      return;
+    }
+    _transportRetries.add(serverId);
+    final alive = await _isTunnelResponsive(serverId, attempt);
+    if (!alive && _isCurrent(serverId, attempt)) {
+      if (attempt.routes != null) {
+        attempt.routes!.urgent.replace(reason);
+        attempt.routes!.bulk.replace(reason);
+      } else {
+        await connect(serverId);
+      }
+    }
+  }
+
+  Future<bool> _isTunnelResponsive(
+    String serverId,
+    _ConnectionAttempt attempt,
+  ) async {
+    final probes = <Future<void> Function()>[
+      if (attempt.opencode case final connection?)
+        () async {
+          await connection.client.health();
+        },
+      ...attempt.healthProbes.values,
+    ];
+    if (!_isCurrent(serverId, attempt)) return true;
+    final ssh = attempt.ssh;
+    if (ssh != null) probes.add(ssh.probe);
+    if (probes.isEmpty) return false;
+    final result = Completer<bool>();
+    var remaining = probes.length;
+    for (final probe in probes) {
+      unawaited(() async {
+        var alive = false;
+        try {
+          await attempt.cancellation.bind(
+            probe().timeout(const Duration(seconds: 3)),
+          );
+          alive = true;
+        } on OpencodeHttpException {
+          alive = true;
+        } on FormatException {
+          alive = true;
+        } on ConnectionCancelled {
+          alive = true;
+        } catch (_) {
+          // Other probes are already running; one successful response is enough.
+        }
+        remaining--;
+        if (!result.isCompleted && (alive || remaining == 0)) {
+          result.complete(alive);
+        }
+      }());
+    }
+    return result.future;
+  }
+
+  Future<void> resyncAll({
+    String reason = 'manual_retry',
+    bool force = false,
+  }) async {
+    final ids = <String>{
+      ..._attempts.keys,
+      ...state.entries
+          .where(
+            (e) =>
+                e.value.status == ConnectionStatus.failed ||
+                e.value.status == ConnectionStatus.ready ||
+                e.value.status == ConnectionStatus.reconnecting,
+          )
+          .map((e) => e.key),
+    };
+    await Future.wait([
+      for (final id in ids) resync(id, reason: reason, force: force),
+    ]);
+  }
+
+  void recordRecovery(
+    String serverId,
+    String reason, {
+    String? trigger,
+    Duration? backgroundDuration,
+  }) {
+    ref
+        .read(reconnectHistoryProvider(serverId).notifier)
+        .record(
+          SshPathEvent(
+            SshPathKind.urgent,
+            reason,
+            DateTime.now().toUtc(),
+            trigger: trigger,
+            backgroundMilliseconds: backgroundDuration?.inMilliseconds,
+          ),
+        );
+  }
+
+  void appResumed(Duration backgroundDuration) {
+    for (final id in state.keys) {
+      recordRecovery(id, 'app_resumed', backgroundDuration: backgroundDuration);
+    }
   }
 
   void networkChanged(List<ConnectivityResult> results) {
@@ -1504,6 +1818,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
 }
 
 class _ConnectionAttempt {
+  String discoveryKey = '';
   final cancellation = ConnectionCancellation();
   SshConnection? ssh;
   DualSshConnection? routes;
@@ -1527,6 +1842,7 @@ class _ConnectionAttempt {
   final healthProbes = <String, Future<void> Function()>{};
   Future<void>? cleanup;
   ServerSecret? secret;
+  Timer? staleTimer;
   ConnectionStep? activeStep;
   Stopwatch? stepWatch;
   OpencodeRecoveryBudget recovery = OpencodeRecoveryBudget();
@@ -1539,6 +1855,8 @@ class _ConnectionAttempt {
   Future<void> _close() async {
     retryTimer?.cancel();
     retryTimer = null;
+    staleTimer?.cancel();
+    staleTimer = null;
     cancellation.cancel();
     final answer = hostKeyAnswer;
     if (answer != null && !answer.isCompleted) answer.complete(false);

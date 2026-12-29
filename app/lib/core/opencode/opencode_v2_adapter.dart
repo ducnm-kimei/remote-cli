@@ -238,31 +238,59 @@ Map<String, dynamic> v2Permission(Map<String, dynamic> request) {
   };
 }
 
+List<Map<String, dynamic>> _v2FieldOptions(Map<String, dynamic> field) {
+  final raw = field['options'] ?? field['choices'] ?? field['enum'];
+  if (raw is! List) return const [];
+  final result = <Map<String, dynamic>>[];
+  for (final item in raw) {
+    if (item is String && item.trim().isNotEmpty) {
+      final text = item.trim();
+      result.add({'label': text, 'value': text});
+    } else if (item is Map) {
+      final map = jsonObject(item);
+      final label =
+          jsonString(map['label']) ??
+          jsonString(map['title']) ??
+          jsonString(map['name']) ??
+          (map['value']?.toString() ?? '');
+      if (label.isNotEmpty) {
+        result.add({...map, 'label': label});
+      }
+    }
+  }
+  return result;
+}
+
 Map<String, dynamic> v2Form(Map<String, dynamic> form) => {
   ...form,
+  if (form['sessionID'] == null && form['sessionId'] != null)
+    'sessionID': form['sessionId'],
   'questions': [
     for (final field in jsonObjects(form['fields']))
-      {
-        'header': form['title'],
-        'question': [
-          field['title'] ?? field['key'],
-          if (field['description'] != null) field['description'],
-          if (field['type'] == 'external')
-            'Thực hiện tại ${field['url']} rồi quay lại.',
-        ].join('\n'),
-        'options': field['type'] == 'boolean'
+      () {
+        final options = field['type'] == 'boolean'
             ? [
                 {'label': 'Có', 'value': true},
                 {'label': 'Không', 'value': false},
               ]
-            : jsonObjects(field['options']),
-        'multiple': field['type'] == 'multiselect',
-        'custom':
-            field['type'] != 'external' &&
-            field['type'] != 'boolean' &&
-            (jsonObjects(field['options']).isEmpty || field['custom'] == true),
-        'v2Field': field,
-      },
+            : _v2FieldOptions(field);
+        return {
+          'header': form['title'],
+          'question': [
+            field['title'] ?? field['key'],
+            if (field['description'] != null) field['description'],
+            if (field['type'] == 'external')
+              'Thực hiện tại ${field['url']} rồi quay lại.',
+          ].join('\n'),
+          'options': options,
+          'multiple': field['type'] == 'multiselect',
+          'custom':
+              field['type'] != 'external' &&
+              field['type'] != 'boolean' &&
+              (options.isEmpty || field['custom'] == true),
+          'v2Field': field,
+        };
+      }(),
   ],
 };
 
@@ -359,9 +387,13 @@ class OpencodeV2EventAdapter {
       return [];
     }
     final data = jsonObject(event['data']);
-    final form = jsonObject(data['form']);
+    final rawForm = jsonObject(data['form']);
+    final form = rawForm.isNotEmpty ? rawForm : data;
     final sessionId =
-        jsonString(data['sessionID']) ?? jsonString(form['sessionID']);
+        jsonString(data['sessionID']) ??
+        jsonString(data['sessionId']) ??
+        jsonString(form['sessionID']) ??
+        jsonString(form['sessionId']);
     final location = jsonObject(data['location'] ?? event['location']);
     final directory = jsonString(location['directory']);
     final created = event['created'];

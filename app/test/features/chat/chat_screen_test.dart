@@ -5,12 +5,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
+import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/message_view.dart';
+import 'package:remote_cli/features/terminal/terminal_screen.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
@@ -18,6 +22,8 @@ import 'package:remote_cli/features/lanes/lanes_controller.dart';
 import '../../support/fake_chat.dart';
 import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
+import '../../support/fake_connection_manager.dart';
+import '../../support/fake_terminal.dart';
 import 'activity_fixture.dart';
 
 class _DormantTimer implements Timer {
@@ -34,9 +40,11 @@ void main() {
   late ProviderContainer container;
   late FakeChatClient client;
   late FakeLanesController lanes;
+  late FakeConnectionManager manager;
 
   setUp(() {
     client = FakeChatClient();
+    manager = FakeConnectionManager();
     lanes = FakeLanesController(
       'server',
       LaneState(lanes: {chatLane.id: chatLane}),
@@ -44,6 +52,7 @@ void main() {
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
+        connectionManagerProvider.overrideWith(() => manager),
         outboxTimerProvider.overrideWithValue((_, _) => _DormantTimer()),
         laneClientProvider('server').overrideWithValue(client),
         lanesControllerProvider('server').overrideWith(() => lanes),
@@ -56,6 +65,7 @@ void main() {
     WidgetTester tester, {
     Brightness brightness = Brightness.light,
     Size size = const Size(390, 900),
+    Lane? lane,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -66,7 +76,7 @@ void main() {
         container: container,
         child: MaterialApp(
           theme: IosTheme.material(brightness),
-          home: ChatScreen(serverId: 'server', lane: chatLane),
+          home: ChatScreen(serverId: 'server', lane: lane ?? chatLane),
         ),
       ),
     );
@@ -74,20 +84,115 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
   }
 
-  testWidgets('OpenCode attach is available in the chat actions menu', (
+  for (final backend in AgentBackendId.values) {
+    for (final ready in [false, true]) {
+      testWidgets('app terminal entry: ${backend.name}, connected=$ready', (
+        tester,
+      ) async {
+        container.read(connectionManagerProvider);
+        manager.emit(
+          'server',
+          ServerConnection(
+            status: ready ? ConnectionStatus.ready : ConnectionStatus.idle,
+          ),
+        );
+        await showChat(tester, lane: chatLane.copyWith(backend: backend));
+        await tester.tap(find.byIcon(Icons.more_horiz_rounded));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Terminal trong app'),
+          ready ? findsOneWidget : findsNothing,
+        );
+        expect(find.byKey(const ValueKey('chat-open-terminal')), findsNothing);
+        await tester.tap(find.text('Huỷ'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+
+  testWidgets('chat entry opens terminal at the session directory', (
+    tester,
+  ) async {
+    container.read(connectionManagerProvider);
+    final ssh = FakeTerminalSsh();
+    manager.sshConnections['server'] = ssh;
+    manager.emit(
+      'server',
+      const ServerConnection(status: ConnectionStatus.ready),
+    );
+    addTearDown(ssh.close);
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => ChatScreen(serverId: 'server', lane: chatLane),
+        ),
+        GoRoute(
+          path: '/servers/:id/terminal',
+          builder: (_, state) => TerminalScreen(
+            serverId: state.pathParameters['id']!,
+            directory: state.uri.queryParameters['directory'],
+          ),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.more_horiz_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Terminal trong app'));
+    await tester.pumpAndSettle();
+    final terminal = tester.widget<TerminalScreen>(find.byType(TerminalScreen));
+    expect(terminal.serverId, 'server');
+    expect(terminal.directory, chatLane.directory);
+    expect(ssh.commands, hasLength(1));
+    expect(find.text('Đang chạy'), findsOneWidget);
+  });
+
+  testWidgets('the chat actions menu no longer offers "Gắn điều khiển"', (
     tester,
   ) async {
     await showChat(tester);
     expect(find.byKey(const ValueKey('bg-attach-button')), findsNothing);
     await tester.tap(find.byIcon(Icons.more_horiz_rounded));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Gắn điều khiển'));
-    await tester.pumpAndSettle();
-    expect(find.text('Gắn điều khiển?'), findsOneWidget);
+    expect(find.text('Gắn điều khiển'), findsNothing);
+    expect(find.text('Mở Preview / Danh sách cổng'), findsOneWidget);
     await tester.tap(find.text('Huỷ'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'a question answer which cannot be delivered waits on the card instead of failing',
+    (tester) async {
+      client.questionList = [chatQuestion()];
+      client.failReply = true;
+      await showChat(tester);
+      await tester.tap(find.byKey(const ValueKey('que_1-0-A')));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Đang chờ gửi — app sẽ tự thử lại.'), findsOneWidget);
+      expect(
+        find.text('Không gửi được yêu cầu. Vui lòng thử lại.'),
+        findsNothing,
+      );
+      client.failReply = false;
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+      expect(client.replies.last['answers'], [
+        ['A'],
+      ]);
+      expect(find.text('Đang chờ gửi — app sẽ tự thử lại.'), findsNothing);
+    },
+  );
 
   testWidgets(
     'renders user text, markdown and horizontally scrolling code with copy',
@@ -216,32 +321,23 @@ void main() {
   }
 
   testWidgets(
-    'permission failure shows snackbar and lets another choice retry',
+    'permission failure keeps the reply pending on the card and retries it',
     (tester) async {
       client.permissionList = [chatPermission()];
       client.failReply = true;
       await showChat(tester);
       await tester.tap(find.byKey(const ValueKey('per_1-once')));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Đang chờ gửi — app sẽ tự thử lại.'), findsOneWidget);
       expect(
         find.text('Không gửi được yêu cầu. Vui lòng thử lại.'),
-        findsOneWidget,
-      );
-      expect(
-        tester
-            .widget<CupertinoButton>(
-              find.descendant(
-                of: find.byKey(const ValueKey('per_1-always')),
-                matching: find.byType(CupertinoButton),
-              ),
-            )
-            .onPressed,
-        isNotNull,
+        findsNothing,
       );
       client.failReply = false;
-      await tester.tap(find.byKey(const ValueKey('per_1-reject')));
+      await tester.pump(const Duration(seconds: 3));
       await tester.pump();
-      expect(client.replies.last['reply'], 'reject');
+      expect(client.replies.last['reply'], 'once');
     },
   );
 
@@ -394,7 +490,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('chat-send-busy')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(client.prompts.single['text'], 'Bản nháp');
+      // Busy session: the message waits as a bubble and is not sent yet.
+      expect(client.prompts, isEmpty);
+      expect(find.text('Bản nháp'), findsOneWidget);
+      expect(find.text('Đang chờ'), findsOneWidget);
       expect(container.read(chatPreferencesProvider(chatKey)).draft, '');
       await tester.tap(find.byKey(const ValueKey('chat-stop')));
       await tester.pump();
@@ -407,6 +506,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('chat-send')), findsOneWidget);
+      // Let the queue's delivery hold elapse so no timer outlives the test.
+      await tester.pump(const Duration(seconds: 3));
     },
   );
 
@@ -622,8 +723,13 @@ void main() {
       );
       await tester.pump();
       await tester.tap(find.byKey(const ValueKey('chat-send')));
-      await tester.pumpAndSettle();
-      expect(client.prompts.single['text'], 'Vẫn nhập được');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      // A card is waiting for the user, so the message queues as a bubble
+      // instead of piling onto the server.
+      expect(client.prompts, isEmpty);
+      expect(find.text('Vẫn nhập được'), findsOneWidget);
+      expect(find.text('Đang chờ'), findsOneWidget);
     },
   );
 

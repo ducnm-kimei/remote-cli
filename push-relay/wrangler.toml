@@ -1,0 +1,7 @@
+name = "remote-cli-push-relay"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+APNS_TEAM_ID = "QD7698TVHB"
+APNS_BUNDLE_ID = "vn.kimei.remotecli.app"

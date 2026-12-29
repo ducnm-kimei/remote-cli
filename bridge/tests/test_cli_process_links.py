@@ -26,6 +26,9 @@ class CliProcessLinksTest(unittest.TestCase):
         self.bridge.db.execute('CREATE TABLE project_roots(directory TEXT PRIMARY KEY, root TEXT)')
         self.bridge.session_links = rc.SessionLinks(self.work)
         self.bridge.process_sessions = {}
+        self.bridge.runtimes = {}
+        self.bridge.file_accounts = {}
+        self.bridge.home = self.work
         self.bridge.legacy_projects = False
         self.bridge.default_account = 'fixture'
         self.bridge.accounts = {'fixture': {}}

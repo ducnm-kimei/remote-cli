@@ -10,6 +10,7 @@ import base64
 import http.client
 import threading
 import unittest
+from contextlib import nullcontext
 from unittest import mock
 
 from test_bridge import ROOT, rc
@@ -27,6 +28,109 @@ class SessionLinksTest(unittest.TestCase):
 
     def check(self, key, **options):
         return self.links.check(key, lambda child, seen: self.closed.get(child), **options)
+
+    def snapshot(self, key=None):
+        return rc.Bridge.relation_snapshot(mock.Mock(session_links=self.links), key)
+
+    def test_scoped_snapshot_uses_lineage_and_only_the_root_opener_chain(self):
+        root = "opencode:ses_root"
+        branch = [
+            ("codex:caller", "opencode:launcher"),
+            ("opencode:launcher", root),
+            (root, "claude:acct:old"),
+            ("claude:acct:new", "opencode:ses_leaf"),
+            ("opencode:ses_previous", "codex:worker"),
+        ]
+        self.links.add_many([*branch, ("opencode:launcher", "codex:sibling"),
+                             *(("codex:other-%d" % i, "claude:acct:worker-%d" % i) for i in range(9000))])
+        self.links.add_lineage("opencode:ses_previous", root)
+        self.links.add_lineage("claude:acct:old", "claude:acct:new")
+        with self.links.connect() as db:
+            queries = []
+            db.set_trace_callback(queries.append)
+            with mock.patch.object(self.links, "connect", side_effect=lambda: nullcontext(db)):
+                scoped = self.snapshot(root)
+        self.assertTrue(scoped["scoped"])
+        self.assertEqual({(rc.session_ref(row["opener"]), rc.session_ref(row["opened"]))
+                          for row in scoped["edges"]}, set(branch))
+        self.assertEqual({rc.session_ref(node) for node in scoped["nodes"]},
+                         {key for edge in branch for key in edge} | {"claude:acct:new"})
+        self.assertTrue(any("FROM edges" in query for query in queries))
+        self.assertTrue(all("WHERE" in query for query in queries if "FROM edges" in query))
+        full = self.snapshot()
+        self.assertNotIn("scoped", full)
+        self.assertEqual(len(full["edges"]), 9006)
+        self.assertEqual(self.snapshot("codex:isolated"), {
+            "scoped": True, "degraded": False, "edges": [], "nodes": [rc.ref_json("codex:isolated")]})
+        self.links.native_unknown_projects.add(self.root / "unreadable")
+        self.assertTrue(self.snapshot(root)["degraded"])
+        self.assertTrue(self.snapshot()["degraded"])
+
+    def test_scoped_query_validation_and_http_backlog(self):
+        self.assertEqual(rc.BridgeHTTPServer.request_queue_size, 128)
+        bridge = mock.Mock(relation_key=lambda backend, id: rc.session_ref({"backend": backend, "id": id}))
+        bridge.relation_snapshot.side_effect = self.snapshot
+        handler = mock.Mock(command="GET")
+
+        for query in ("?backend=claude", "?id=child", "?backend=&id=child", "?backend=unknown&id=child",
+                      "?backend=claude&id=", "?backend=claude&id=one&id=two", "?backend=claude&id=%2F",
+                      "?other=value"):
+            with self.subTest(query=query):
+                handler.path = "/session-links" + query
+                rc.Handler.dispatch_authorized(handler, bridge)
+                self.assertEqual(handler.respond.call_args.args[0], 400)
+        bridge.relation_snapshot.assert_not_called()
+        for query, key in (("", None), ("?backend=opencode&id=ses_root", "opencode:ses_root")):
+            handler.path = "/session-links" + query
+            rc.Handler.dispatch_authorized(handler, bridge)
+            bridge.relation_snapshot.assert_called_with(key)
+            self.assertEqual(handler.respond.call_args.args[0], 200)
+
+    def test_scoped_and_full_checks_agree_with_native_children_takeover_and_lineage(self):
+        root, older, newer = "opencode:ses_root", "claude:acct:old", "claude:acct:new"
+        leaf, target = "claude:acct:leaf", "opencode:ses_takeover"
+        native, managed = "opencode:ses_native", "opencode:ses_managed"
+        ledger = [(root, older), (newer, leaf), (root, target), ("codex:other", "claude:acct:other")]
+        app_only = [(root, native), (native, managed)]
+        self.links.add_many(ledger)
+        self.links.add_lineage(older, newer)
+        snapshot = self.snapshot(root)
+        native_edges = [{"opener": rc.ref_json(parent), "opened": rc.ref_json(child)}
+                        for parent, child in app_only]
+        full = self.snapshot()["edges"] + native_edges
+        scoped = snapshot["edges"] + native_edges
+
+        def check(edges, label, closed, takeover, running):
+            # Start both checks with the same database, including release times.
+            links = rc.SessionLinks(self.root / label, lambda: self.at)
+            with self.links.connect() as source, links.connect() as destination:
+                source.backup(destination)
+            if running:
+                links.add(newer, leaf, pid=12345, started=self.at)
+            bridge = mock.Mock(
+                session_links=links, relation_closed=lambda key, seen: closed[key],
+                relation_key=lambda backend, id: rc.session_ref({"backend": backend, "id": id}),
+            )
+            body = {"session": rc.ref_json(root), "edges": edges, "protections": [],
+                    "states": [{"session": rc.ref_json(key), "closed": closed[key]}
+                               for key in (native, managed, target)]}
+            if takeover:
+                body["takeover"] = rc.ref_json(target)
+            with mock.patch.object(rc, "lease_process_started", return_value=self.at):
+                return rc.Bridge.relation_check(bridge, body)
+
+        for index, (opened, takeover, running, reason) in enumerate((
+                (leaf, False, True, "child_running"),
+                (newer, False, False, "child_unarchived"),
+                (native, False, False, "child_unarchived"),
+                (managed, False, False, "child_unarchived"),
+                (target, True, False, "quiet_window"),
+                (target, False, False, "child_unarchived"))):
+            with self.subTest(opened=opened, takeover=takeover, running=running):
+                closed = {key: key != opened for key in (newer, leaf, target, native, managed)}
+                result = check(scoped, "scoped-%s" % index, closed, takeover, running)
+                self.assertEqual(result, check(full, "full-%s" % index, closed, takeover, running))
+                self.assertEqual(result["reason"], reason)
 
     def test_three_mixed_levels_multiple_children_and_restart_close_from_leaves(self):
         root, middle, leaf, sibling = "opencode:ses_root", "claude:worker", "opencode:ses_leaf", "antigravity:agy:sibling"

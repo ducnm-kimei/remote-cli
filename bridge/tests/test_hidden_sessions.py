@@ -75,8 +75,37 @@ class HiddenSessionTest(unittest.TestCase):
 
     def test_unknown_id_still_returns_404(self):
         unknown = str(uuid.uuid4())
+
+        def snapshot():
+            with self.bridge.lock:
+                tables = [row[0] for row in self.bridge.db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+                return {table: self.bridge.db.execute('SELECT * FROM "' + table + '"').fetchall()
+                        for table in tables}
+
+        before = snapshot()
+        with self.bridge.session_links.connect() as db:
+            links_before = list(db.iterdump())
         for method, path, body in [("PATCH", "/sessions/" + unknown, {"archived": True}),
+                                   ("PATCH", "/sessions/" + unknown, {"archived": True, "force": True}),
                                    ("DELETE", "/sessions/" + unknown, None),
+                                   ("GET", "/sessions/" + unknown, None),
                                    ("GET", "/sessions/" + unknown + "/messages", None)]:
             code, error = self.request(method, path, body)
             self.assertEqual(404, code, (method, code, error))
+        self.assertEqual(before, snapshot())
+        with self.bridge.session_links.connect() as db:
+            self.assertEqual(links_before, list(db.iterdump()))
+
+    def test_known_transcriptless_child_can_still_be_archived_and_force_closed(self):
+        parent, child = str(uuid.uuid4()), str(uuid.uuid4())
+        self.bridge.session_links.add("claude:" + parent, "claude:" + child)
+        code, result = self.request("PATCH", "/sessions/" + child, {"archived": True})
+        self.assertEqual(200, code, result)
+        self.assertTrue(result["archived"])
+        result = self.bridge.force_archive(child, allow_missing=True)
+        self.assertEqual(child, result["id"])
+        self.assertTrue(result["archived"])
+        with self.bridge.lock:
+            self.assertTrue(self.bridge.flag(child)["forceClosedAt"])
+            self.assertFalse(self.bridge.flag(parent).get("archived", False))

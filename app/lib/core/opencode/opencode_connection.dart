@@ -39,13 +39,25 @@ class OpencodeConnection {
     required this.version,
     this.protocol = OpencodeProtocol.v1,
     this.binaryPath,
+    this.installedVersion,
+    this.update = OpencodeUpdateStatus.unknown,
+    this.serverPassword,
   });
 
   final PortForwarder tunnel;
   final OpencodeClient client;
+
+  /// Version the running server reports.
   final String version;
   final OpencodeProtocol protocol;
   final String? binaryPath;
+
+  /// Version of the CLI on disk, which may be newer than [version].
+  final String? installedVersion;
+  final OpencodeUpdateStatus update;
+
+  /// In-memory only; used to read the v2 server before a restart.
+  final String? serverPassword;
 
   int get localPort => tunnel.localPort;
 
@@ -128,7 +140,7 @@ class OpencodeConnection {
       client = bootstrap.protocol == OpencodeProtocol.v2
           ? OpencodeV2Client(
               baseUrl: baseUrl,
-              password: bootstrap.serverPassword!,
+              password: bootstrap.serverPassword ?? '',
               timeout: timeout,
             )
           : OpencodeV1Client(baseUrl: baseUrl, timeout: timeout);
@@ -138,6 +150,22 @@ class OpencodeConnection {
     try {
       if (!reconnecting || settings.forceRestart) {
         await ensure(forceRestart: settings.forceRestart);
+      } else {
+        // Follow the server that is up now: opencode may have been updated
+        // while the app was disconnected.
+        try {
+          binaryPath = await cancellation.bind(
+            bootstrap.inspect(
+              knownBinary: binaryPath,
+              ensureV2Password: settings.ensureV2Password,
+            ),
+          );
+        } on ConnectionCancelled {
+          rethrow;
+        } catch (_) {
+          // The tunnel's health check below reports the actual failure.
+        }
+        if (bootstrap.update.upgrade) await ensure();
       }
       OpencodeHealth health;
       try {
@@ -145,7 +173,7 @@ class OpencodeConnection {
       } catch (error) {
         await closeTransport();
         cancellation.check();
-        if (error is TimeoutException) {
+        if (error is TimeoutException && !bootstrap.update.stale) {
           await ensure(forceRestart: true);
         } else if (reconnecting) {
           await ensure();
@@ -160,14 +188,18 @@ class OpencodeConnection {
         version: health.version,
         protocol: bootstrap.protocol,
         binaryPath: binaryPath,
+        installedVersion: bootstrap.detectedVersion?.value,
+        update: OpencodeUpdateStatus.compare(
+          installed: bootstrap.detectedVersion?.value,
+          running: health.version,
+        ),
+        serverPassword: bootstrap.serverPassword,
       );
     } catch (error) {
+      await closeTransport();
       if (error is OpencodeProtocolMismatchException) {
-        throw const ConnectionFailure(
-          ConnectionErrorCode.opencodeProtocolMismatch,
-          'Phiên bản opencode không khớp giao thức.',
-          step: ConnectionStep.health,
-          detail: 'HTTP 200 trả về HTML thay vì JSON.',
+        throw OpencodeBootstrap.protocolMismatchFailure(
+          installedVersion: bootstrap.detectedVersion?.value,
         );
       }
       if (error is OpencodeHttpException && error.statusCode == 401) {
@@ -177,7 +209,6 @@ class OpencodeConnection {
           step: ConnectionStep.health,
         );
       }
-      await closeTransport();
       if (error is ConnectionCancelled) rethrow;
       if (error is ConnectionFailure &&
           error.code == ConnectionErrorCode.opencodeUnhealthy &&

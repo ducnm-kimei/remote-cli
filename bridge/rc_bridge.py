@@ -12,6 +12,7 @@ import fcntl
 import faulthandler
 from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError as FutureTimeout
 import hashlib
+import gzip
 import hmac
 import json
 import logging
@@ -37,8 +38,9 @@ import time
 import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from http.client import HTTPException
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 from urllib.error import HTTPError, URLError
 
 try:
@@ -46,7 +48,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.4"
+VERSION = "1.6.5"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -581,10 +583,17 @@ class _ShellCommand:
 
 
 class _ShellParser:
+    # Consume plain, unquoted text in C rather than revisiting every character
+    # through the shell-state machine. All syntax/expansion boundaries stay on
+    # the existing conservative path below.
+    _literal_word = re.compile(r"""[^ \t\r\n;|&()<>"'\\$`]+""")
+
     def __init__(self, source, depth, index=0):
         self.source, self.depth, self.index = source, depth, index
         self._end = None
         self._documents = []
+        self.parsed_commands = []
+        self.nested_commands = []
 
     @property
     def ended(self):
@@ -602,6 +611,7 @@ class _ShellParser:
             self.invalid()
         self._end = end
         commands = self._list(end=end, allow_empty=True)
+        self.parsed_commands = commands
         if end is not None:
             if self.ended or self.char != end:
                 self.invalid()
@@ -858,6 +868,13 @@ class _ShellParser:
         while not self.ended:
             if quote is None and (self.char == self._end or self.char in " \t\r\n;|&()<>"):
                 break
+            if quote is None:
+                literal = self._literal_word.match(self.source, self.index)
+                if literal is not None:
+                    started = True
+                    text.append(literal.group())
+                    self.index = literal.end()
+                    continue
             started = True
             if self.char == "\\" and quote != "'":
                 self.index += 1
@@ -896,6 +913,8 @@ class _ShellParser:
         nested = _ShellParser(self.source, self.depth + 1,
                               self.index + (1 if backtick else 2))
         result = nested.parse(end="`" if backtick else ")")
+        self.nested_commands.extend(nested.parsed_commands)
+        self.nested_commands.extend(nested.nested_commands)
         self.index = nested.index
         return result
 
@@ -1039,6 +1058,686 @@ def permission_only_merge(tool, tool_input):
     return all(only_merge_command(command) for command in commands)
 
 
+# ---------------------------------------------------------------------------
+# Task 168: Permission Rules (allow / always-ask) — linear matcher, no ReDoS
+# ---------------------------------------------------------------------------
+
+RULE_KINDS = ("allow", "ask")
+RULE_TARGETS = ("command", "path", "tool")
+RULE_SCOPES = ("server", "project")
+
+BUILTIN_RULE_PRESETS = {
+    "readonly": {
+        "id": "readonly",
+        "name": "Lệnh chỉ đọc",
+        "kind": "allow",
+        "rules": [
+            {"kind": "allow", "target": "command", "pattern": "ls"},
+            {"kind": "allow", "target": "command", "pattern": "cat"},
+            {"kind": "allow", "target": "command", "pattern": "head"},
+            {"kind": "allow", "target": "command", "pattern": "tail"},
+            {"kind": "allow", "target": "command", "pattern": "wc"},
+            {"kind": "allow", "target": "command", "pattern": "grep"},
+            {"kind": "allow", "target": "command", "pattern": "rg"},
+            {"kind": "allow", "target": "command", "pattern": "find"},
+            {"kind": "allow", "target": "command", "pattern": "git status"},
+            {"kind": "allow", "target": "command", "pattern": "git diff"},
+            {"kind": "allow", "target": "command", "pattern": "git log"},
+            {"kind": "allow", "target": "command", "pattern": "git show"},
+            {"kind": "allow", "target": "command", "pattern": "git branch"},
+        ],
+    },
+    "build_test": {
+        "id": "build_test",
+        "name": "Build và test",
+        "kind": "allow",
+        "rules": [
+            {"kind": "allow", "target": "command", "pattern": "npm test"},
+            {"kind": "allow", "target": "command", "pattern": "npm run lint"},
+            {"kind": "allow", "target": "command", "pattern": "npm run build"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm test"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm lint"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm build"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm run lint"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm run build"},
+            {"kind": "allow", "target": "command", "pattern": "yarn test"},
+            {"kind": "allow", "target": "command", "pattern": "yarn lint"},
+            {"kind": "allow", "target": "command", "pattern": "yarn build"},
+            {"kind": "allow", "target": "command", "pattern": "yarn run lint"},
+            {"kind": "allow", "target": "command", "pattern": "yarn run build"},
+            {"kind": "allow", "target": "command", "pattern": "flutter analyze"},
+            {"kind": "allow", "target": "command", "pattern": "flutter test"},
+            {"kind": "allow", "target": "command", "pattern": "pytest"},
+            {"kind": "allow", "target": "command", "pattern": "cargo test"},
+            {"kind": "allow", "target": "command", "pattern": "go test"},
+        ],
+    },
+    "dangerous": {
+        "id": "dangerous",
+        "name": "Lệnh nguy hiểm (Luôn hỏi)",
+        "kind": "ask",
+        "rules": [
+            {"kind": "ask", "target": "command", "pattern": "rm -rf"},
+            {"kind": "ask", "target": "command", "pattern": "git push --force"},
+            {"kind": "ask", "target": "command", "pattern": "git push -f"},
+            {"kind": "ask", "target": "command", "pattern": "git push --force-with-lease"},
+            {"kind": "ask", "target": "command", "pattern": "git reset --hard"},
+            {"kind": "ask", "target": "command", "pattern": "git clean -fd"},
+            {"kind": "ask", "target": "command", "pattern": "sudo"},
+            {"kind": "ask", "target": "command", "pattern": "chmod -R"},
+            {"kind": "ask", "target": "command", "pattern": "curl * | sh"},
+            {"kind": "ask", "target": "command", "pattern": "dd"},
+            {"kind": "ask", "target": "command", "pattern": "mkfs*"},
+            {"kind": "ask", "target": "command", "pattern": "psql * DROP TABLE"},
+            {"kind": "ask", "target": "command", "pattern": "psql * DROP DATABASE"},
+            {"kind": "ask", "target": "command", "pattern": "mysql * DROP TABLE"},
+            {"kind": "ask", "target": "command", "pattern": "mysql * DROP DATABASE"},
+            {"kind": "ask", "target": "path", "pattern": "**/.env*"},
+            {"kind": "ask", "target": "path", "pattern": "~/.ssh/**"},
+        ],
+    },
+}
+
+_FILE_PATH_KEYS = (
+    "file_path", "filePath", "path", "target_file", "TargetFile",
+    "AbsolutePath", "absolute_path", "filename", "file",
+)
+_FILE_WRITE_TOOLS = frozenset({
+    "write", "edit", "multiedit", "multi_edit", "notebookedit", "notebook_edit",
+    "write_to_file", "replace_file_content", "multi_replace_file_content",
+    "create_file", "delete_file", "patch", "apply_patch", "file_write", "file_edit",
+    "str_replace_editor", "edit_file", "write_file",
+})
+_FILE_READ_TOOLS = frozenset({
+    "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+    "cat", "open_file", "list_dir", "find_by_name", "grep_search", "glob",
+})
+_ALLOW_WRAPPERS = frozenset({"sudo", "env", "command", "nice", "time", "nohup", "!"})
+
+
+def _wildcard_match(text, pattern):
+    """Linear-time two-pointer wildcard matcher supporting `*` without regex/ReDoS."""
+    ti = pi = 0
+    star_pi = -1
+    star_ti = 0
+    tn, pn = len(text), len(pattern)
+    while ti < tn:
+        if pi < pn and pattern[pi] == text[ti]:
+            ti += 1
+            pi += 1
+        elif pi < pn and pattern[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        else:
+            return False
+    while pi < pn and pattern[pi] == "*":
+        pi += 1
+    return pi == pn
+
+
+def _strip_allow_wrappers(words):
+    """Strips env/sudo/command/nice/time wrappers and leading VAR=val for allow matching."""
+    idx = 0
+    n = len(words)
+    while idx < n:
+        w = words[idx]
+        if "=" in w and not w.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            idx += 1
+            continue
+        base = w.split("/")[-1].lower()
+        if base == "env":
+            idx += 1
+            while idx < n and (words[idx].startswith("-") or ("=" in words[idx] and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[idx]))):
+                if words[idx] in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "sudo":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] in ("-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] in ("-n", "--adjustment") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base in ("command", "time", "nohup", "!"):
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return words[idx:]
+
+
+def _strip_non_sudo_wrappers(words):
+    """Strips env/command/nice/time and VAR=val while keeping `sudo` for ask matching."""
+    idx = 0
+    n = len(words)
+    while idx < n:
+        w = words[idx]
+        if "=" in w and not w.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            idx += 1
+            continue
+        base = w.split("/")[-1].lower()
+        if base == "env":
+            idx += 1
+            while idx < n and (words[idx].startswith("-") or ("=" in words[idx] and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[idx]))):
+                if words[idx] in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] in ("-n", "--adjustment") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base in ("command", "time", "nohup", "!"):
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return words[idx:]
+
+
+def _collect_shell_entries(command, depth, out, parse_state):
+    for child in command.children:
+        _collect_shell_entries(child, depth, out, parse_state)
+    raw_words = [w.text for w in command.words]
+    if not raw_words:
+        return
+    has_dynamic_cmd = False
+    allow_words = _strip_allow_wrappers(raw_words)
+    ask_words = _strip_non_sudo_wrappers(raw_words)
+    if not allow_words:
+        return
+    # Check if executable word itself is dynamic (e.g. $CMD foo)
+    cmd_offset = len(raw_words) - len(allow_words)
+    if cmd_offset < len(command.words) and command.words[cmd_offset].dynamic:
+        has_dynamic_cmd = True
+        parse_state["ok"] = False
+    exe = allow_words[0].split("/")[-1].lower()
+    if exe in ("eval", "source", "."):
+        parse_state["ok"] = False
+    # Handle `bash -c "..."` / `sh -c "..."`
+    if exe in _SHELLS and depth < 4:
+        opt_idx = -1
+        for i in range(1, len(allow_words)):
+            if re.match(r"^-[a-z]*c[a-z]*$", allow_words[i]):
+                opt_idx = i
+                break
+        if opt_idx >= 0 and opt_idx + 1 < len(allow_words):
+            script_word_idx = cmd_offset + opt_idx + 1
+            if script_word_idx < len(command.words) and command.words[script_word_idx].dynamic:
+                parse_state["ok"] = False
+            else:
+                nested_entries, nested_ok = extract_shell_commands(allow_words[opt_idx + 1], depth + 1)
+                if not nested_ok:
+                    parse_state["ok"] = False
+                out.extend(nested_entries)
+        elif opt_idx >= 0:
+            parse_state["ok"] = False
+    piped_from_exe = None
+    if command.piped_from is not None:
+        pf_words = _strip_allow_wrappers([w.text for w in command.piped_from.words])
+        if pf_words:
+            piped_from_exe = pf_words[0].split("/")[-1].lower()
+    out.append({
+        "raw_words": ask_words,
+        "allow_words": allow_words,
+        "exe": exe,
+        "piped_from_exe": piped_from_exe,
+        "dynamic_cmd": has_dynamic_cmd,
+    })
+
+
+def extract_shell_commands(source, depth=0):
+    """Uses the bounded `_ShellParser` to extract all subcommands without execution."""
+    if not isinstance(source, str) or not source.strip():
+        return [], False
+    if depth > 4:
+        return [], False
+    try:
+        parser = _ShellParser(source, depth)
+        parser.parse()
+    except (ValueError, IndexError):
+        return [], False
+    entries = []
+    parse_state = {"ok": True}
+    for cmd in parser.parsed_commands:
+        _collect_shell_entries(cmd, depth, entries, parse_state)
+    for cmd in parser.nested_commands:
+        _collect_shell_entries(cmd, depth + 1, entries, parse_state)
+    return entries, parse_state["ok"]
+
+
+def _word_prefix_matches(cmd_words, pattern_words):
+    """Matches command words against a word-prefix pattern with optional `*` wildcards."""
+    if not cmd_words or not pattern_words or len(cmd_words) < len(pattern_words):
+        return False
+    for i, pat in enumerate(pattern_words):
+        word = cmd_words[i]
+        if i == 0:
+            word = word.split("/")[-1].lower()
+            pat = pat.lower()
+        if not _wildcard_match(word, pat):
+            return False
+    return True
+
+
+def _has_short_flags(words, required_chars):
+    found = set()
+    for w in words[1:]:
+        if w == "--":
+            break
+        if w.startswith("-") and not w.startswith("--") and len(w) > 1:
+            found.update(w[1:])
+    return required_chars.issubset(found)
+
+
+def _command_entry_matches_rule(entry, rule, all_entries=None):
+    pattern = rule["pattern"].strip()
+    if not pattern:
+        return False
+    kind = rule["kind"]
+    words = entry["raw_words"] if kind == "ask" else entry["allow_words"]
+    if not words:
+        return False
+    exe = words[0].split("/")[-1].lower()
+    allow_exe = entry["exe"]
+
+    # Pipe pattern like `curl * | sh`
+    if "|" in pattern:
+        parts = [p.strip() for p in pattern.split("|") if p.strip()]
+        if len(parts) == 2 and entry.get("piped_from_exe"):
+            left_pat = parts[0].split()
+            right_pat = parts[1].split()
+            right_ok = _wildcard_match(allow_exe, right_pat[0].lower()) or (
+                right_pat[0].lower() == "sh" and allow_exe in ("sh", "bash", "zsh", "dash")
+            )
+            left_ok = _wildcard_match(entry["piped_from_exe"], left_pat[0].lower())
+            return left_ok and right_ok
+        return False
+
+    pat_words = pattern.split()
+    pat_exe = pat_words[0].lower()
+
+    # Special safety exclusions for built-in readonly presets (`find`, `git branch`)
+    if kind == "allow":
+        if pat_words == ["find"] and allow_exe == "find":
+            lowered_args = {w.lower() for w in words[1:]}
+            if lowered_args & {"-delete", "-exec", "-execdir", "-ok", "-okdir"}:
+                return False
+            return True
+        if pat_words == ["git", "branch"] and allow_exe == "git":
+            if len(words) >= 2 and words[1] == "branch":
+                for arg in words[2:]:
+                    if arg in ("-D", "--delete", "-d") or (arg.startswith("-") and not arg.startswith("--") and "D" in arg[1:]):
+                        return False
+                return True
+            return False
+
+    # Special flag-order-agnostic matching for `ask` rules on rm, git push, git reset, git clean, chmod, SQL DROP
+    if kind == "ask":
+        # Check both raw words (with sudo) and stripped words (after sudo) for ask rules
+        word_sets = [words]
+        if entry["allow_words"] is not words:
+            word_sets.append(entry["allow_words"])
+        for wset in word_sets:
+            if not wset:
+                continue
+            w_exe = wset[0].split("/")[-1].lower()
+            if pat_words == ["sudo"] and w_exe == "sudo":
+                return True
+            if pat_words == ["rm", "-rf"] and w_exe == "rm":
+                has_r = _has_short_flags(wset, {"r"}) or _has_short_flags(wset, {"R"}) or "--recursive" in wset[1:]
+                has_f = _has_short_flags(wset, {"f"}) or "--force" in wset[1:]
+                if has_r and has_f:
+                    return True
+            if len(pat_words) == 3 and pat_words[:2] == ["git", "push"] and w_exe == "git":
+                sub = _subcommand(wset[1:], {"-C", "-c", "--git-dir", "--work-tree"})
+                if sub is not None and wset[1 + sub] == "push":
+                    flag = pat_words[2]
+                    rest = wset[2 + sub:]
+                    if flag == "-f" and (_has_short_flags(["push"] + rest, {"f"}) or "-f" in rest):
+                        return True
+                    if flag in ("--force", "--force-with-lease") and flag in rest:
+                        return True
+            if pat_words == ["git", "reset", "--hard"] and w_exe == "git":
+                sub = _subcommand(wset[1:], {"-C", "-c", "--git-dir", "--work-tree"})
+                if sub is not None and wset[1 + sub] == "reset" and "--hard" in wset[2 + sub:]:
+                    return True
+            if pat_words == ["git", "clean", "-fd"] and w_exe == "git":
+                sub = _subcommand(wset[1:], {"-C", "-c", "--git-dir", "--work-tree"})
+                if sub is not None and wset[1 + sub] == "clean":
+                    rest = ["clean"] + wset[2 + sub:]
+                    has_f = _has_short_flags(rest, {"f"}) or "--force" in rest[1:]
+                    has_d = _has_short_flags(rest, {"d"})
+                    if has_f and has_d:
+                        return True
+            if pat_words == ["chmod", "-R"] and w_exe == "chmod":
+                if _has_short_flags(wset, {"R"}) or "--recursive" in wset[1:]:
+                    return True
+            if pat_exe in ("psql", "mysql") and w_exe == pat_exe and len(pat_words) >= 3 and pat_words[1] == "*":
+                target_phrase = " ".join(pat_words[2:]).lower()
+                joined = " ".join(wset[1:]).lower()
+                if target_phrase in joined:
+                    return True
+            if _word_prefix_matches(wset, pat_words):
+                return True
+        return False
+
+    return _word_prefix_matches(words, pat_words)
+
+
+def _raw_command_matches_ask(source, pattern):
+    """Fallback word-boundary prefix check on raw shell text for unparsed commands (ask only)."""
+    if not isinstance(source, str) or not pattern:
+        return False
+    # Avoid regex on user input: scan tokens split on shell separators.
+    if "|" in pattern:
+        parts = [p.strip().lower() for p in pattern.split("|") if p.strip()]
+        if len(parts) == 2:
+            left_first = parts[0].split()[0]
+            right_first = parts[1].split()[0]
+            lower = source.lower()
+            li = lower.find(left_first)
+            if li >= 0:
+                pi = lower.find("|", li + len(left_first))
+                if pi >= 0 and right_first in lower[pi + 1:]:
+                    return True
+        return False
+    pat_words = pattern.split()
+    if not pat_words:
+        return False
+    # Tokenize by whitespace and common shell punctuation without regex backtracking
+    cleaned = source
+    for ch in (";", "&", "|", "(", ")", "`", "\n", "\t", '"', "'"):
+        cleaned = cleaned.replace(ch, " ")
+    tokens = [t for t in cleaned.split(" ") if t]
+    plen = len(pat_words)
+    for i in range(0, len(tokens) - plen + 1):
+        if _word_prefix_matches(tokens[i:i + plen], pat_words):
+            return True
+    return False
+
+
+def _normalize_fs_path(raw_path, base_dir=None):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    expanded = os.path.expanduser(raw_path.strip())
+    if not os.path.isabs(expanded):
+        if not base_dir:
+            return None
+        expanded = os.path.join(base_dir, expanded)
+    try:
+        return os.path.realpath(expanded)
+    except OSError:
+        return os.path.normpath(expanded)
+
+
+def _path_is_within(path, root):
+    if not path or not root:
+        return False
+    norm_root = os.path.realpath(root) if os.path.isabs(root) else os.path.normpath(root)
+    norm_path = os.path.realpath(path) if os.path.isabs(path) else os.path.normpath(path)
+    return norm_path == norm_root or norm_path.startswith(norm_root.rstrip("/") + "/")
+
+
+def _path_matches_glob(norm_path, raw_pattern, session_dir=None, kind="allow"):
+    pattern = raw_pattern.strip()
+    if not pattern or not norm_path:
+        return False
+    if pattern.startswith("<project>"):
+        if not session_dir:
+            return False
+        norm_proj = os.path.realpath(session_dir)
+        if kind == "allow" and not _path_is_within(norm_path, norm_proj):
+            return False
+        pattern = norm_proj.rstrip("/") + pattern[len("<project>"):]
+    elif pattern.startswith("~/") or pattern == "~":
+        pattern = os.path.expanduser(pattern)
+    # Collapse `/**/` and leading `**/` into linear `*` matching on normalized POSIX paths
+    posix_path = norm_path.replace("\\", "/")
+    posix_pat = pattern.replace("\\", "/")
+    if posix_pat.startswith("**/"):
+        tail = posix_pat[3:]
+        # Match either at any directory level or basename
+        if _wildcard_match(posix_path, "*/" + tail) or _wildcard_match(os.path.basename(posix_path), tail):
+            return True
+        return False
+    if posix_pat.endswith("/**"):
+        prefix = posix_pat[:-3].rstrip("/")
+        return posix_path == prefix or posix_path.startswith(prefix + "/")
+    collapsed = posix_pat.replace("/**/", "/*")
+    return _wildcard_match(posix_path, collapsed)
+
+
+def _extract_request_paths(tool, tool_input):
+    sources = [tool_input]
+    nested = tool_input.get("input") if isinstance(tool_input, dict) else None
+    if isinstance(nested, dict):
+        sources.append(nested)
+    paths = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in _FILE_PATH_KEYS:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                paths.append(value.strip())
+        files = source.get("files") or source.get("paths")
+        if isinstance(files, list):
+            for item in files:
+                if isinstance(item, str) and item.strip():
+                    paths.append(item.strip())
+    return list(dict.fromkeys(paths))
+
+
+def _rule_applies_to_session(rule, session_dir):
+    if not rule.get("enabled"):
+        return False
+    if rule.get("scope") == "project":
+        rule_dir = rule.get("directory")
+        if not rule_dir or not session_dir:
+            return False
+        return _path_is_within(session_dir, rule_dir)
+    return True
+
+
+def _match_rules_for_request(rules, *, kind, session_dir, tool, tool_input, commands, parsed_entries, parse_ok, paths):
+    """Returns the first matching rule of `kind` (`allow` or `ask`), or None."""
+    active = [r for r in rules if r.get("kind") == kind and _rule_applies_to_session(r, session_dir)]
+    if not active:
+        return None
+    tool_lower = (tool or "").strip().lower()
+
+    # 1. Tool-target rules
+    for rule in active:
+        if rule["target"] == "tool":
+            if tool_lower and _wildcard_match(tool_lower, rule["pattern"].strip().lower()):
+                return rule
+
+    # 2. Path-target rules
+    if paths:
+        norm_paths = [p for p in (_normalize_fs_path(raw, session_dir) for raw in paths) if p]
+        path_rules = [r for r in active if r["target"] == "path"]
+        if norm_paths and path_rules:
+            if kind == "ask":
+                for p in norm_paths:
+                    for rule in path_rules:
+                        if _path_matches_glob(p, rule["pattern"], session_dir=session_dir, kind="ask"):
+                            return rule
+            else:
+                # For allow: every path in the request must match at least one allow path rule
+                first_match = None
+                all_matched = True
+                for p in norm_paths:
+                    matched = next(
+                        (r for r in path_rules if _path_matches_glob(p, r["pattern"], session_dir=session_dir, kind="allow")),
+                        None,
+                    )
+                    if matched is None:
+                        all_matched = False
+                        break
+                    if first_match is None:
+                        first_match = matched
+                if all_matched and first_match is not None:
+                    return first_match
+
+    # 3. Command-target rules
+    cmd_rules = [r for r in active if r["target"] == "command"]
+    if commands and cmd_rules:
+        if kind == "ask":
+            for entry in parsed_entries:
+                for rule in cmd_rules:
+                    if _command_entry_matches_rule(entry, rule, all_entries=parsed_entries):
+                        return rule
+            if not parse_ok or not parsed_entries:
+                for raw_cmd in commands:
+                    for rule in cmd_rules:
+                        if _raw_command_matches_ask(raw_cmd, rule["pattern"]):
+                            return rule
+        else:
+            # Allow ONLY when shell parsing succeeded and EVERY subcommand matches an allow rule
+            if parse_ok and parsed_entries:
+                first_match = None
+                all_matched = True
+                for entry in parsed_entries:
+                    matched = next(
+                        (r for r in cmd_rules if _command_entry_matches_rule(entry, r, all_entries=parsed_entries)),
+                        None,
+                    )
+                    if matched is None:
+                        all_matched = False
+                        break
+                    if first_match is None:
+                        first_match = matched
+                if all_matched and first_match is not None:
+                    return first_match
+
+    return None
+
+
+def evaluate_permission_rules(
+    rules,
+    *,
+    session_dir,
+    tool,
+    tool_input,
+    auto_access,
+    auto_merge,
+):
+    """Evaluates Task 152 + Task 168 decision order.
+
+    Returns dict: {"decision": "once"|"ask", "reason": str|None, "matchedRule": dict|None}.
+    """
+    values = tool_input if isinstance(tool_input, dict) else {}
+    # 1. Agent questions, CLI deny rules, credentials
+    manual = permission_manual_reason(tool, values)
+    if manual:
+        return {"decision": "ask", "reason": manual, "matchedRule": None}
+    replies = values.get("supportedReplies")
+    if isinstance(replies, list) and "once" not in replies:
+        return {
+            "decision": "ask",
+            "reason": "CLI không cung cấp lựa chọn duyệt một lần",
+            "matchedRule": None,
+        }
+
+    commands = _request_commands(tool, values)
+    paths = _extract_request_paths(tool, values)
+    parsed_entries = []
+    parse_ok = True
+    if commands:
+        for cmd in commands:
+            entries, ok = extract_shell_commands(cmd)
+            parsed_entries.extend(entries)
+            if not ok:
+                parse_ok = False
+
+    # 2. Always-ask rules (checked even when Auto access or Auto merge is ON)
+    if rules:
+        ask_rule = _match_rules_for_request(
+            rules,
+            kind="ask",
+            session_dir=session_dir,
+            tool=tool,
+            tool_input=values,
+            commands=commands,
+            parsed_entries=parsed_entries,
+            parse_ok=parse_ok,
+            paths=paths,
+        )
+        if ask_rule is not None:
+            return {
+                "decision": "ask",
+                "reason": "khớp luật Luôn hỏi: " + ask_rule["pattern"],
+                "matchedRule": ask_rule,
+            }
+
+    # 3. Merge requests follow Task 152 (allow rules NEVER approve merge)
+    if permission_merge_label(tool, values) is not None:
+        if not auto_merge:
+            return {
+                "decision": "ask",
+                "reason": "lệnh merge — Auto merge đang tắt",
+                "matchedRule": None,
+            }
+        if not auto_access and not permission_only_merge(tool, values):
+            return {
+                "decision": "ask",
+                "reason": "lệnh có cả truy cập và merge — Auto access đang tắt",
+                "matchedRule": None,
+            }
+        return {"decision": "once", "reason": None, "matchedRule": None}
+
+    # 4. Auto access enabled
+    if auto_access:
+        return {"decision": "once", "reason": None, "matchedRule": None}
+
+    # 5. Allow rules (when Auto access is OFF)
+    if rules:
+        allow_rule = _match_rules_for_request(
+            rules,
+            kind="allow",
+            session_dir=session_dir,
+            tool=tool,
+            tool_input=values,
+            commands=commands,
+            parsed_entries=parsed_entries,
+            parse_ok=parse_ok,
+            paths=paths,
+        )
+        if allow_rule is not None:
+            return {"decision": "once", "reason": None, "matchedRule": allow_rule}
+
+    # 6. Default: ask
+    return {
+        "decision": "ask",
+        "reason": "yêu cầu truy cập — Auto access đang tắt cho session này",
+        "matchedRule": None,
+    }
+
+
 def permission_is_question(tool, tool_input):
     fields = [tool if isinstance(tool, str) else ""]
     for source in (tool_input, tool_input.get("input") if isinstance(tool_input, dict) else None):
@@ -1048,6 +1747,225 @@ def permission_is_question(tool, tool_input):
                 if isinstance(value, str):
                     fields.append(value)
     return re.search(r"question|askuser|ask_user", " ".join(fields).lower()) is not None
+
+
+def _normalize_question_options(raw_options):
+    options = []
+    if not isinstance(raw_options, list):
+        return options
+    for opt in raw_options:
+        if isinstance(opt, str):
+            text = opt.strip()
+            if text:
+                options.append({"label": text, "description": ""})
+        elif isinstance(opt, dict):
+            label = opt.get("label") or opt.get("title") or opt.get("name")
+            if not isinstance(label, str) or not label.strip():
+                value = opt.get("value")
+                label = str(value).strip() if value is not None else ""
+            else:
+                label = label.strip()
+            if label:
+                desc = opt.get("description")
+                options.append({"label": label, "description": desc.strip() if isinstance(desc, str) else ""})
+    return options
+
+
+def extract_bridge_questions(tool, tool_input, acp_options=None):
+    """Extract normalized QuestionInfo list for Claude AskUserQuestion and Antigravity choices."""
+    raw_questions = None
+    for source in (tool_input, tool_input.get("input") if isinstance(tool_input, dict) else None):
+        if not isinstance(source, dict):
+            continue
+        candidate = source.get("questions")
+        if isinstance(candidate, str) and candidate.strip().startswith("["):
+            try:
+                candidate = json.loads(candidate)
+            except ValueError:
+                candidate = None
+        if isinstance(candidate, list) and candidate:
+            raw_questions = candidate
+            break
+    if raw_questions and (permission_is_question(tool, tool_input) or raw_questions):
+        normalized = []
+        for item in raw_questions:
+            if not isinstance(item, dict):
+                continue
+            prompt = item.get("question") or item.get("prompt") or item.get("title") or ""
+            if not isinstance(prompt, str) or not prompt.strip():
+                continue
+            header = item.get("header") if isinstance(item.get("header"), str) else ""
+            opts = _normalize_question_options(item.get("options") or item.get("choices"))
+            multiple = bool(item.get("multiSelect") or item.get("is_multi_select") or item.get("multiple"))
+            normalized.append({
+                "header": header.strip(),
+                "question": prompt.strip(),
+                "options": opts,
+                "multiple": multiple,
+                "custom": item.get("custom", True) is not False,
+            })
+        if normalized:
+            return normalized
+    if isinstance(acp_options, list) and acp_options:
+        standard_kinds = {"allow_once", "allow_always", "reject_once", "reject_always"}
+        custom_opts = []
+        non_reject = []
+        for opt in acp_options:
+            if not isinstance(opt, dict) or not isinstance(opt.get("optionId"), str):
+                continue
+            kind = opt.get("kind")
+            name = (opt.get("name") or opt.get("label") or opt.get("title") or opt["optionId"]).strip()
+            desc = opt.get("description") if isinstance(opt.get("description"), str) else ""
+            entry = {"label": name, "description": desc.strip(), "optionId": opt["optionId"], "kind": kind}
+            if kind not in standard_kinds:
+                custom_opts.append(entry)
+            if kind not in ("reject_once", "reject_always"):
+                non_reject.append(entry)
+        chosen = custom_opts if custom_opts else (non_reject if len(non_reject) > 2 else [])
+        if chosen:
+            title = tool if isinstance(tool, str) and tool.strip() else "Chọn một lựa chọn"
+            return [{
+                "header": "",
+                "question": title,
+                "options": [{"label": e["label"], "description": e["description"]} for e in chosen],
+                "multiple": False,
+                "custom": False,
+            }]
+    return []
+
+
+def detect_pending_terminal_question(backend, native_id, home, claude_path=None):
+    """Detect an unanswered ask_question / AskUserQuestion card in a live terminal transcript.
+
+    Returns (request_id, questions_list) or None when no question is currently awaiting reply.
+    """
+    if backend == "antigravity" and isinstance(native_id, str) and native_id:
+        path = Path(home) / ".gemini" / "antigravity-cli" / "brain" / native_id / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            size = path.stat().st_size
+            if size <= 0:
+                return None
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 65536))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        last = None
+        for raw in reversed(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                last = entry
+                break
+        if not last or last.get("type") != "PLANNER_RESPONSE":
+            return None
+        tool_calls = last.get("tool_calls") or last.get("toolCalls")
+        if not isinstance(tool_calls, list):
+            return None
+        for tc in reversed(tool_calls):
+            if not isinstance(tc, dict):
+                continue
+            name = tc.get("name") or ""
+            if not permission_is_question(name, tc.get("args")):
+                continue
+            questions = extract_bridge_questions(name, tc.get("args") or {})
+            if questions:
+                step = last.get("step_index", "0")
+                return f"tq:antigravity:{native_id}:{step}", questions
+        return None
+    if backend == "claude" and claude_path:
+        path = Path(claude_path)
+        try:
+            size = path.stat().st_size
+            if size <= 0:
+                return None
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 65536))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        answered_ids = set()
+        for raw in reversed(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in reversed(content):
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                    answered_ids.add(block["tool_use_id"])
+                elif btype == "tool_use":
+                    name = block.get("name") or ""
+                    tid = block.get("id") or "0"
+                    if tid in answered_ids:
+                        continue
+                    if permission_is_question(name, block.get("input")):
+                        questions = extract_bridge_questions(name, block.get("input") or {})
+                        if questions:
+                            return f"tq:claude:{native_id}:{tid}", questions
+                    return None
+        return None
+    return None
+
+
+def build_terminal_card_steps(questions, decision, answers=None):
+    """Build rcc answer_card keystroke steps for an interactive terminal choice menu."""
+    if decision == "reject":
+        return ["esc"]
+    steps = []
+    answers = answers or []
+    for index, q in enumerate(questions or []):
+        ans = answers[index] if index < len(answers) else []
+        opts = [o.get("label", "") for o in (q.get("options") or []) if isinstance(o, dict)]
+        if not ans:
+            steps.append("enter")
+            continue
+        if q.get("multiple"):
+            selected_indices = set()
+            custom_values = []
+            for value in ans:
+                if value in opts:
+                    selected_indices.add(opts.index(value))
+                else:
+                    custom_values.append(value)
+            pos = 0
+            for idx in sorted(selected_indices):
+                steps.extend(["down"] * (idx - pos))
+                steps.append("space")
+                pos = idx
+            if custom_values:
+                steps.extend(["down"] * (len(opts) - pos))
+                steps.append("enter")
+                steps.append({"text": ", ".join(custom_values)})
+                steps.append("enter")
+            else:
+                steps.append("enter")
+        else:
+            choice = ans[0]
+            if choice in opts:
+                idx = opts.index(choice)
+                steps.extend(["down"] * idx)
+                steps.append("enter")
+            else:
+                steps.extend(["down"] * len(opts))
+                steps.append("enter")
+                steps.append({"text": choice})
+                steps.append("enter")
+    return steps or ["enter"]
 
 
 def permission_is_denied(tool_input):
@@ -1129,6 +2047,8 @@ class SessionLinks:
                 CREATE TABLE IF NOT EXISTS native_children(id TEXT PRIMARY KEY, path TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS lineage(id TEXT PRIMARY KEY, previous TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS lineage_previous ON lineage(previous);
+                CREATE TABLE IF NOT EXISTS inferred(id TEXT PRIMARY KEY, kind TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS lineage_inferred(id TEXT PRIMARY KEY, kind TEXT NOT NULL);
             """)
         os.chmod(self.database, 0o600)
 
@@ -1164,24 +2084,51 @@ class SessionLinks:
                 cache[key] = row[0] if row else None
             return cache[key]
 
-        for opener, opened, pid, started in edges:
+        for item in edges:
+            opener, opened, pid, started = item[:4]
+            kind = item[4] if len(item) > 4 else None
             if self._newest_in(db, opener) == self._newest_in(db, opened):
                 raise ValueError("A continuation node cannot open itself")
+            marked = db.execute("SELECT kind FROM inferred WHERE id=?", (opened,)).fetchone()
+            if marked and kind is None:
+                # 183: real evidence always wins over an inferred (sprint) edge:
+                # confirm it when it agrees, replace it when it differs.
+                if parent_of(opened) not in (None, opener):
+                    db.execute("DELETE FROM edges WHERE opened=?", (opened,))
+                    cache[opened] = None
+                db.execute("DELETE FROM inferred WHERE id=?", (opened,))
             prior = self.validate_edge(opener, opened, parent_of)
             if not prior:
                 db.execute("INSERT INTO edges VALUES (?,?)", (opened, opener))
                 db.execute("INSERT OR REPLACE INTO releases VALUES (?,NULL)", (opener,))
                 cache[opened] = opener
+                if kind is not None:
+                    db.execute("INSERT OR REPLACE INTO inferred VALUES (?,?)", (opened, kind))
             for key in (opener, opened):
                 db.execute("INSERT OR IGNORE INTO nodes(id) VALUES (?)", (key,))
             if type(pid) is int and pid > 0 and isinstance(started, (float, int)) and not isinstance(started, bool):
                 db.execute("INSERT OR REPLACE INTO leases VALUES (?,?,?)", (opened, pid, started))
 
-    def add(self, opener, opened, pid=None, started=None):
+    def add(self, opener, opened, pid=None, started=None, inferred=None):
+        """Record an opener; ``inferred`` (e.g. "sprint") marks a derived edge
+        that any later real edge of the same child replaces (183)."""
         opener, opened = session_ref(opener), session_ref(opened)
         with self.lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._write_edges(db, [(opener, opened, pid, started)])
+            self._write_edges(db, [(opener, opened, pid, started, inferred)])
+
+    def inferred_kinds(self, keys=None):
+        """opened -> inference source for derived edges (all, or the given keys)."""
+        with self.lock, self.connect() as db:
+            if keys is None:
+                return dict(db.execute("SELECT id,kind FROM inferred"))
+            keys = list(dict.fromkeys(session_ref(key) for key in keys))
+            result = {}
+            for offset in range(0, len(keys), 800):
+                batch = keys[offset:offset + 800]
+                result.update(db.execute("SELECT id,kind FROM inferred WHERE id IN (" +
+                                         ",".join("?" for _ in batch) + ")", batch))
+            return result
 
     def add_many(self, edges):
         """One write transaction for every edge in an app check request."""
@@ -1212,6 +2159,10 @@ class SessionLinks:
                                     ",".join("?" for _ in batch) + ")", batch))
             paths.update(db.execute("SELECT id,path FROM native_children WHERE id IN (" +
                                     ",".join("?" for _ in batch) + ")", batch))
+            # 183: an inferred edge never blocks real native evidence.
+            for (key,) in db.execute("SELECT id FROM inferred WHERE id IN (" +
+                                     ",".join("?" for _ in batch) + ")", batch):
+                edges[key] = None
 
         def parent_of(key):
             if key not in edges:
@@ -1244,7 +2195,8 @@ class SessionLinks:
             # Serialize with hook/wrapper processes only when a write follows.
             db.execute("BEGIN IMMEDIATE")
             added, changed, rejected = self._plan_native(db, relations)
-            db.executemany("INSERT INTO edges VALUES (?,?)", added)
+            db.executemany("INSERT OR REPLACE INTO edges VALUES (?,?)", added)
+            db.executemany("DELETE FROM inferred WHERE id=?", ((opened,) for opened, _ in added))
             db.executemany("INSERT OR REPLACE INTO releases VALUES (?,NULL)",
                            ((key,) for key in {parent for _, parent in added}))
             db.executemany("INSERT OR IGNORE INTO nodes(id) VALUES (?)",
@@ -1373,24 +2325,106 @@ class SessionLinks:
         return [row[0] for row in db.execute("SELECT opened FROM edges WHERE opener=?", (key,))]
 
     @staticmethod
+    def _child_generations_in(db, members, newest):
+        for member in members:
+            for child in SessionLinks._children_in(db, member):
+                yield child, newest(child)
+
+    @staticmethod
     def _opener_in(db, key):
         row = db.execute("SELECT opener FROM edges WHERE opened=?", (key,)).fetchone()
         return row[0] if row else None
 
-    def add_lineage(self, previous, newer):
-        """Record fork/compact continuation; the oldest generation keeps its opener."""
+    def branch_in(self, db, key):
+        """Collect raw generations and edges using the ledger's indexed lookups."""
+        nodes = {key}
+        visited, pending = set(), [self._newest_in(db, key)]
+        while pending:
+            current = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            members = self._members_in(db, current)
+            nodes.update(members)
+            for raw, child in self._child_generations_in(db, members, lambda item: self._newest_in(db, item)):
+                nodes.add(raw)
+                pending.append(child)
+
+        # Follow raw openers of all root generations so conflicts and cycles
+        # remain visible. Do not descend into the ancestors' other branches.
+        ancestors = set()
+        pending = [key, *self._members_in(db, key)]
+        while pending:
+            current = pending.pop()
+            if current in ancestors:
+                continue
+            ancestors.add(current)
+            nodes.add(current)
+            opener = self._opener_in(db, current)
+            if opener:
+                pending.extend([opener, *self._members_in(db, opener)])
+
+        # Look up incoming edges by primary key, even for the ancestors.
+        edges = []
+        for child in sorted(nodes):
+            parent = self._opener_in(db, child)
+            if parent in nodes:
+                edges.append((child, parent))
+        return sorted(nodes), edges
+
+    def add_lineage(self, previous, newer, inferred=None):
+        """Record fork/compact continuation; the oldest generation keeps its opener.
+
+        ``inferred`` (188, e.g. "rollover") marks a continuation derived from
+        circumstantial evidence rather than a native record.
+        """
         previous, newer = session_ref(previous), session_ref(newer)
         with self.lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._add_lineage(db, previous, newer)
+            added = self._add_lineage(db, previous, newer)
+            if added and inferred is not None:
+                db.execute("INSERT OR REPLACE INTO lineage_inferred VALUES (?,?)", (newer, inferred))
+            return added
+
+    def lineage_inferred_kinds(self):
+        """newer generation -> inference source for derived lineage rows."""
+        with self.lock, self.connect() as db:
+            return dict(db.execute("SELECT id,kind FROM lineage_inferred"))
+
+    def drop_edge(self, opened, opener):
+        """Remove one exact edge (188: a stray inherited-id opener of a leader)."""
+        opened, opener = session_ref(opened), session_ref(opener)
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            removed = db.execute("DELETE FROM edges WHERE opened=? AND opener=?", (opened, opener)).rowcount
+            if removed:
+                db.execute("DELETE FROM inferred WHERE id=?", (opened,))
+            return bool(removed)
+
+    def rollover_openers(self, prefix="opencode:"):
+        """opener -> children for openers that have no successor generation yet."""
+        with self.lock, self.connect() as db:
+            rows = db.execute(
+                "SELECT opener,opened FROM edges WHERE opener LIKE ? AND opener NOT IN "
+                "(SELECT previous FROM lineage) ORDER BY rowid", (prefix + "%",)).fetchall()
+        result = {}
+        for opener, opened in rows:
+            result.setdefault(opener, []).append(opened)
+        return result
+
+    def lineage_state(self):
+        """(ids that are already a continuation, ids that already have one)."""
+        with self.lock, self.connect() as db:
+            rows = db.execute("SELECT id,previous FROM lineage").fetchall()
+        return {row[0] for row in rows}, {row[1] for row in rows}
 
     @staticmethod
     def _add_lineage(db, previous, newer):
         if previous == newer:
-            return
+            return False
         row = db.execute("SELECT previous FROM lineage WHERE id=?", (newer,)).fetchone()
         if row:
-            return
+            return False
         # An existing path newer -> ... -> previous would close a cycle.
         seen, current = set(), newer
         while current and current not in seen:
@@ -1401,8 +2435,9 @@ class SessionLinks:
                 break
             current = row[0]
             if current == previous:
-                return
+                return False
         db.execute("INSERT INTO lineage VALUES (?,?)", (newer, previous))
+        return True
 
     def add_lineages(self, pairs):
         normalized = [(session_ref(previous), session_ref(newer)) for previous, newer in pairs]
@@ -1669,10 +2704,8 @@ class SessionLinks:
                 return SessionLinks._newest_in(db, child) if lineage_present else child
 
             def children_of(parent):
-                found = []
-                for member in members_of(parent):
-                    found.extend(SessionLinks._children_in(db, member))
-                return list(dict.fromkeys(newest(child) for child in found))
+                return list(dict.fromkeys(
+                    child for _, child in self._child_generations_in(db, members_of(parent), newest)))
 
             def parent_of(child):
                 for member in members_of(child):
@@ -1957,6 +2990,101 @@ def rcc_launcher(path):
     return found if b"remote-cli" in head or b"rcc: run an agent CLI" in head else None
 
 
+BYPASS_FILE = "bypass-permissions.json"
+BYPASS_SKIP_FLAG = "--dangerously-skip-permissions"
+BYPASS_CODEX_FLAG = "--dangerously-bypass-approvals-and-sandbox"
+# Management subcommands never get a bypass flag. Codex's top-level "review" and
+# OpenCode's "mini" are listed because their parsers do not accept it.
+_BYPASS_ADMIN = {
+    "claude": frozenset("""accept-program agents attach auth auto-mode config doctor gateway help import install
+        kill login logout logs mcp migrate-installer models plugin plugins purge remote-control respawn rm serve
+        setup-token stop ultrareview update upgrade""".split()),
+    "codex": frozenset("""a agents app app-server apply archive cloud completion debug delete doctor exec-server
+        features help login logout mcp mcp-server migrate-nfs-db migrate-rollouts plugin queue remote-control
+        review sandbox unarchive update""".split()),
+    "opencode": frozenset("""acp agent api attach auth completion db debug export github help import login logout
+        machine mcp mini models pair plugin pr reload serve service session stats uninstall update upgrade
+        web""".split()),
+    "agy": frozenset("""acp agent agents agentview auth changelog config conversations help install login logout
+        mcp mic-serve models plugin plugins remote-control serve server update usage""".split()),
+}
+# Options that take the next word, so their value is not read as a subcommand.
+_BYPASS_VALUED = {
+    "claude": frozenset("""--add-dir --agent --agents --allowedTools --allowed-tools --append-system-prompt --betas
+        --debug-file --disallowedTools --disallowed-tools --effort --fallback-model --file --input-format
+        --json-schema --max-budget-usd --mcp-config --model -n --name --output-format --permission-mode
+        --permission-prompt-tool --plugin-dir --plugin-url -r --resume --session-id --setting-sources --settings
+        --system-prompt --tools""".split()),
+    "codex": frozenset("""-c --config --enable --disable --remote --remote-auth-token-env --env -i --image -m --model
+        --local-provider -p --profile -s --sandbox -C --cd --add-dir -a --ask-for-approval --output-schema
+        --color -o --output-last-message""".split()),
+    "opencode": frozenset("""--agent --attach --completions --dir --file -f --format --hostname --log-level -m
+        --model --port --prompt -p --server --session -s --title --variant""".split()),
+    "agy": frozenset("""--add-dir --agent --conversation --effort --hub-port -i --input-format --json-schema
+        --log-file --mode --model --output-format -p --print --print-timeout --project --prompt
+        --prompt-interactive -r --resume --settings""".split()),
+}
+
+
+def bypass_permissions_enabled(state):
+    """The durable switch. A missing or damaged file means OFF."""
+    try:
+        value = json.loads((Path(state) / BYPASS_FILE).read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(value, dict) and value.get("enabled") is True
+
+
+def claude_bypass_refused(environment):
+    """Claude Code refuses to start in bypass mode as root outside a sandbox."""
+    return getattr(os, "geteuid", lambda: -1)() == 0 and not environment.get("IS_SANDBOX")
+
+
+def bypass_cli_args(name, args, binary):
+    """A child CLI's argv with its own bypass flag, or unchanged when unsuitable."""
+    end = args.index("--") if "--" in args else len(args)
+    subcommand, options, skip = None, [], False
+    for word in args[:end]:
+        if skip and not word.startswith("-"):
+            skip = False
+            continue
+        skip = False
+        if word.startswith("-"):
+            options.append(word.split("=", 1)[0])
+            skip = word in _BYPASS_VALUED[name]
+        elif subcommand is None:
+            subcommand = word
+    version = "-V" if name == "codex" else "-v"
+    if subcommand in _BYPASS_ADMIN[name] or {"-h", "--help", "--version", version}.intersection(options):
+        return args
+    if name == "claude":
+        if claude_bypass_refused(os.environ) or {"--permission-mode", BYPASS_SKIP_FLAG}.intersection(options):
+            return args
+        flag = BYPASS_SKIP_FLAG
+    elif name == "codex":
+        if ({"--ask-for-approval", "--sandbox", "--full-auto", "--yolo", BYPASS_CODEX_FLAG}.intersection(options)
+                or any(option.startswith(("-a", "-s")) for option in options)):
+            return args
+        flag = BYPASS_CODEX_FLAG
+    elif name == "agy":
+        if any(option.lstrip("-") == BYPASS_SKIP_FLAG[2:] for option in options):
+            return args
+        # agy stops reading flags at the first positional word.
+        return [BYPASS_SKIP_FLAG] + args
+    else:
+        if "--auto" in options:
+            return args
+        try:
+            result = subprocess.run([binary] + (["run"] if subcommand == "run" else []) + ["--help"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return args
+        if not re.search(r"(?<![\w-])--auto(?![\w-])", result.stdout + result.stderr):
+            return args
+        flag = "--auto"
+    return args[:end] + [flag] + args[end:]
+
+
 def track_cli(name, args):
     """Transparent headless launch capture; no shell/config edits or title matching."""
     backend = {"claude": "claude", "opencode": "opencode", "agy": "antigravity", "codex": "codex"}[name]
@@ -1975,6 +3103,9 @@ def track_cli(name, args):
         command_args = codex_command_args(args)
         headless = command_args[:1] == ["exec"]
         resumed = process_identity(shlex.join([name] + args)).get("resumed", False)
+    # Only a child of a session gets the flag; a command the user typed stays as is.
+    if parent and bypass_permissions_enabled(state):
+        args = bypass_cli_args(name, args, binary)
     if name == "claude" and "--bg" in args:
         # `claude --bg` returns at once; attach the daemon-owned child separately.
         # This is a new daemon-owned session, not the process rcc already wraps.
@@ -2781,7 +3912,7 @@ class BackendCredentials:
         if backend == "claude":
             return [binary, "auth", "login"] if login else [binary, "auth", "status", "--json"]
         if backend == "antigravity":
-            return [binary]
+            return [binary, "login", "--no-browser"] if login else [binary, "login", "--status"]
         if backend == "codex":
             return [binary, "login", "--device-auth" if login else "status"]
         raise ValueError("Backend không được hỗ trợ.")
@@ -2804,7 +3935,7 @@ class BackendCredentials:
                     **{key: value[source][:256] for key, source in
                        (("email", "email"), ("plan", "subscriptionType"))
                        if isinstance(value.get(source), str)}}
-        return {"loggedIn": agy_login_status(binary, environment, cancel)}
+        return agy_login_status_detail(binary, environment, cancel)
 
 
 def credential_file(path):
@@ -2843,10 +3974,12 @@ CODEX_CAPABILITIES = {key: False for key in (
     "stream", "resume", "handoff", "rename", "delete", "imageInput", "archive", "complete", "diskCleanup",
     "compact", "forceArchive")}
 CODEX_PROTOCOL = "app-server-v2-0.161.0"
+CODEX_TURN_HISTORY_PROTOCOL = "app-server-v2-0.177.3"
 # Surveyed schemas only. An unknown hash is rejected even if --version looks recent.
 CODEX_PROTOCOLS = {
     "62f227e897351f20fe8b8984341512d1cc4ebf42def4487bc65d36fb7c40bba6": "app-server-v2-0.161.0",
     "d60a49a16685d533adca034f43a5782668c1fc67f752fd774482dd5b838adea6": "app-server-v2-0.174.0",
+    "07815987d36dbce253fcbc4d09a1cc1e375c724be0ebd4a7eb42df714cd2d890": CODEX_TURN_HISTORY_PROTOCOL,
 }
 CODEX_FALLBACK_VERSION = "0.161.0"
 # SHA-256 values published with OpenAI's rust-v0.161.0 release assets.
@@ -3020,29 +4153,45 @@ def stop_process_group(process):
 
 
 def agy_login_status(binary, environment, cancel=None):
-    """Reopen the real interactive CLI without sending a prompt or billing tokens.
+    return agy_login_status_detail(binary, environment, cancel).get("loggedIn")
 
-    agy has no documented machine-readable auth status command. Only an explicit
-    authenticated banner is proof; an unfamiliar renderer returns unknown.
-    """
+
+def agy_login_status_detail(binary, environment, cancel=None):
+    """Check Antigravity login via `agy login --status`, falling back to PTY probe for older CLIs."""
     def cancelled():
         return cancel is not None and getattr(cancel, "is_set", lambda: False)() is True
 
     if cancelled():
-        return None
+        return {"loggedIn": None}
     if environment.get("GEMINI_API_KEY") or environment.get("GOOGLE_API_KEY"):
-        return True
+        return {"loggedIn": True}
+    probe_env = {**environment, "BROWSER": "false", "NO_COLOR": "1"}
+    try:
+        probe = subprocess.run([binary, "login", "--status"], env=probe_env,
+                               capture_output=True, text=True, timeout=10)
+        combined = (probe.stdout or "") + "\n" + (probe.stderr or "")
+        unsupported = re.search(r"unknown (?:command|flag)|flag provided but not defined|unrecognized", combined, re.I)
+        if not unsupported:
+            if probe.returncode == 0:
+                email_match = re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", combined, re.I)
+                result = {"loggedIn": True}
+                if email_match:
+                    result["email"] = email_match.group(0)[:256]
+                return result
+            return {"loggedIn": False}
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     home = Path(environment.get("HOME") or Path.home())
-    # Gemini CLI's OAuth cache. agy itself currently uses the OS keyring.
+    # Gemini CLI's OAuth cache (fallback when `agy login --status` is unavailable).
     if credential_file(home / ".gemini/oauth_creds.json"):
-        return True
+        return {"loggedIn": True}
     vertex = environment.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true")
     adc_enabled = environment.get("AGY_ADC_AUTH", "").lower() in ("1", "true")
     if vertex or adc_enabled:
         adc = environment.get("GOOGLE_APPLICATION_CREDENTIALS")
         config = Path(environment.get("CLOUDSDK_CONFIG") or home / ".config/gcloud")
         if credential_file(adc if adc else config / "application_default_credentials.json"):
-            return True
+            return {"loggedIn": True}
     import pty
     import select
     master, slave = pty.openpty()
@@ -3051,10 +4200,10 @@ def agy_login_status(binary, environment, cancel=None):
     try:
         try:
             process = subprocess.Popen([binary], stdin=slave, stdout=slave, stderr=slave,
-                                       env={**environment, "BROWSER": "false", "NO_COLOR": "1"},
+                                       env=probe_env,
                                        start_new_session=True)
         except OSError:
-            return None  # Probe failure is unknown, not an authenticated session.
+            return {"loggedIn": None}  # Probe failure is unknown, not an authenticated session.
         os.close(slave)
         slave = None
         started = last_byte = time.monotonic()
@@ -3080,19 +4229,282 @@ def agy_login_status(binary, environment, cancel=None):
             output += chunk.decode("utf-8", errors="replace")
             plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
             if re.search(r"(?:logged|signed)\s+in\s+as\b|authenticated\s+as\b", plain, re.I):
-                return True
-            if re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)", plain, re.I):
-                return True
+                email_match = re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", plain, re.I)
+                result = {"loggedIn": True}
+                if email_match:
+                    result["email"] = email_match.group(0)[:256]
+                return result
+            if (re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", plain, re.I)
+                    and re.search(r"\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)", plain, re.I)):
+                email_match = re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", plain, re.I)
+                result = {"loggedIn": True}
+                if email_match:
+                    result["email"] = email_match.group(0)[:256]
+                return result
             if auth_required(plain, "antigravity") or re.search(
                     r"\bsign[ -]in to continue\b|\b(?:select|choose) (?:an? |your )?auth(?:entication)? method\b", plain, re.I):
-                return False
-        return None
+                return {"loggedIn": False}
+        return {"loggedIn": None}
     finally:
         os.close(master)
         if slave is not None:
             os.close(slave)
         if process is not None:
             stop_process_group(process)
+
+
+class AntigravityAccountStore:
+    """Metadata-only multi-account profiles for Antigravity CLI.
+
+    The 'default' account uses the user's normal HOME & OS keyring.
+    Additional accounts use an isolated HOME under ~/.config/remote-cli/antigravity-accounts/<id>
+    with DBUS_SESSION_BUS_ADDRESS disabled so agy stores each account's OAuth token
+    separately in <homeDir>/.gemini/antigravity-cli/antigravity-oauth-token while
+    symlinking brain/conversations/settings.json back to the user's real ~/.gemini/antigravity-cli.
+    """
+    SHARED_ENTRIES = (
+        "brain", "conversations", "settings.json", "builtin", "bin",
+        "annotations", "implicit", "conversation_summaries.db",
+        "conversation_summaries.db-shm", "conversation_summaries.db-wal",
+        "presence", "history.jsonl", "plugin_cli_shims", "daemon",
+    )
+    SHARED_GEMINI_ENTRIES = (
+        "config", "bin", "antigravity", "antigravity-ide",
+    )
+    SHARED_HOME_ENTRIES = (
+        ".config", ".local", ".ssh", ".gitconfig", ".git-credentials",
+        ".bashrc", ".profile", ".bash_profile", ".zshrc", ".npmrc",
+        ".nvm", ".cargo", ".rustup", ".pub-cache", ".codex", ".claude",
+        ".claude.json", ".gnupg", ".netrc", ".docker", ".kube", ".aws",
+        ".remotecli",
+    )
+
+    def __init__(self, directory=None, home=None):
+        self.home = Path(home or Path.home()).resolve()
+        self.directory = Path(directory or self.home / ".config/remote-cli/antigravity-accounts").resolve()
+        self.registry_path = self.directory / "registry.json"
+        self._lock = threading.Lock()
+
+    def _read_locked(self):
+        data = {"activeId": "default", "accounts": []}
+        try:
+            fd = os.open(str(self.registry_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return data
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MAX_RECORD):
+                raise ValueError("Invalid Antigravity account registry")
+            loaded = json.load(stream)
+        if not isinstance(loaded, dict):
+            return data
+        accounts = []
+        for row in loaded.get("accounts", []):
+            if not isinstance(row, dict):
+                continue
+            aid = row.get("id")
+            label = row.get("label")
+            if (isinstance(aid, str) and re.fullmatch(r"agy-[a-z0-9-]{1,32}", aid)
+                    and isinstance(label, str) and label.strip()):
+                accounts.append({
+                    "id": aid,
+                    "label": label.strip()[:48],
+                    "createdAt": row.get("createdAt") or "",
+                })
+        active_id = loaded.get("activeId")
+        valid_ids = {"default", *(a["id"] for a in accounts)}
+        return {"activeId": active_id if active_id in valid_ids else "default", "accounts": accounts}
+
+    def _save_locked(self, data):
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(str(self.directory), 0o700)
+        private_file(self.registry_path, encode(data))
+
+    def account_home(self, aid):
+        if aid == "default":
+            return self.home
+        if not isinstance(aid, str) or not re.fullmatch(r"agy-[a-z0-9-]{1,32}", aid):
+            raise ValueError("ID tài khoản Antigravity không hợp lệ.")
+        return (self.directory / aid).resolve()
+
+    def is_valid_home_dir(self, path):
+        try:
+            resolved = Path(path).resolve()
+            return (resolved.parent == self.directory
+                    and re.fullmatch(r"agy-[a-z0-9-]{1,32}", resolved.name) is not None)
+        except OSError:
+            return False
+
+    def ensure_overlay(self, aid):
+        if aid == "default":
+            return self.home
+        home_dir = self.account_home(aid)
+        agy_dir = home_dir / ".gemini" / "antigravity-cli"
+        agy_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(str(home_dir), 0o700)
+        os.chmod(str(agy_dir), 0o700)
+        real_agy = self.home / ".gemini" / "antigravity-cli"
+        for name in self.SHARED_ENTRIES:
+            src = real_agy / name
+            dst = agy_dir / name
+            if src.exists() and not dst.exists() and not dst.is_symlink():
+                try:
+                    os.symlink(src, dst)
+                except OSError:
+                    pass
+        real_gemini = self.home / ".gemini"
+        gemini_dir = home_dir / ".gemini"
+        for name in self.SHARED_GEMINI_ENTRIES:
+            src = real_gemini / name
+            dst = gemini_dir / name
+            if src.exists() and not dst.exists() and not dst.is_symlink():
+                try:
+                    os.symlink(src, dst)
+                except OSError:
+                    pass
+        for name in self.SHARED_HOME_ENTRIES:
+            src = self.home / name
+            dst = home_dir / name
+            if src.exists() and not dst.exists() and not dst.is_symlink():
+                try:
+                    os.symlink(src, dst)
+                except OSError:
+                    pass
+        # Workaround for agy CLI bug: `agy login --no-browser` writes to
+        # `antigravity-oauth-token-unified` while `agy login --status` / runtime
+        # reads `antigravity-oauth-token` when OS keyring is disabled.
+        unified = agy_dir / "antigravity-oauth-token-unified"
+        legacy = agy_dir / "antigravity-oauth-token"
+        if unified.is_file() and not legacy.exists() and not legacy.is_symlink():
+            try:
+                os.symlink("antigravity-oauth-token-unified", legacy)
+            except OSError:
+                pass
+        return home_dir
+
+    def env_for(self, aid, base=None):
+        env = dict(os.environ if base is None else base)
+        if aid == "default":
+            return env
+        home_dir = self.ensure_overlay(aid)
+        env["HOME"] = str(home_dir)
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent"
+        env.pop("GEMINI_API_KEY", None)
+        env.pop("GOOGLE_API_KEY", None)
+        return env
+
+    def active_id(self):
+        with self._lock:
+            return self._read_locked()["activeId"]
+
+    def active_env(self, base=None):
+        return self.env_for(self.active_id(), base)
+
+    def entries(self):
+        with self._lock:
+            data = self._read_locked()
+        active_id = data["activeId"]
+        rows = [{
+            "id": "default",
+            "label": "Mặc định",
+            "isDefault": True,
+            "active": active_id == "default",
+            "homeDir": None,
+        }]
+        for item in data["accounts"]:
+            aid = item["id"]
+            rows.append({
+                "id": aid,
+                "label": item["label"],
+                "isDefault": False,
+                "active": active_id == aid,
+                "homeDir": str(self.account_home(aid)),
+            })
+        return rows
+
+    def add(self, label):
+        if not isinstance(label, str):
+            raise ValueError("Tên tài khoản không hợp lệ.")
+        cleaned = re.sub(r"\s+", " ", label.strip())
+        if not cleaned or len(cleaned) > 48:
+            raise ValueError("Tên tài khoản phải dài 1–48 ký tự.")
+        slug = re.sub(r"[^a-z0-9]+", "-", cleaned.lower()).strip("-")[:18] or "account"
+        with self._lock:
+            data = self._read_locked()
+            if len(data["accounts"]) >= 12:
+                raise ValueError("Tối đa 12 tài khoản Antigravity.")
+            if any(row["label"].lower() == cleaned.lower() for row in data["accounts"]):
+                raise ValueError("Tên tài khoản đã tồn tại.")
+            aid = f"agy-{slug}-{uuid.uuid4().hex[:6]}"
+            data["accounts"].append({
+                "id": aid,
+                "label": cleaned,
+                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+            self._save_locked(data)
+        home_dir = self.ensure_overlay(aid)
+        return {
+            "id": aid,
+            "label": cleaned,
+            "isDefault": False,
+            "active": False,
+            "loggedIn": False,
+            "email": None,
+            "homeDir": str(home_dir),
+        }
+
+    def activate(self, aid):
+        with self._lock:
+            data = self._read_locked()
+            valid = {"default", *(row["id"] for row in data["accounts"])}
+            if aid not in valid:
+                raise KeyError(aid)
+            data["activeId"] = aid
+            self._save_locked(data)
+        if aid != "default":
+            self.ensure_overlay(aid)
+        return aid
+
+    def delete(self, aid):
+        if aid == "default":
+            raise ValueError("Không thể xoá tài khoản mặc định.")
+        with self._lock:
+            data = self._read_locked()
+            kept = [row for row in data["accounts"] if row["id"] != aid]
+            if len(kept) == len(data["accounts"]):
+                raise KeyError(aid)
+            data["accounts"] = kept
+            if data["activeId"] == aid:
+                data["activeId"] = "default"
+            self._save_locked(data)
+        home_dir = self.account_home(aid)
+        if home_dir.exists() and home_dir.parent == self.directory:
+            # Remove only the isolated overlay directory (symlinks are unlinked, never followed).
+            shutil.rmtree(home_dir, ignore_errors=True)
+        return data["activeId"]
+
+    def logout(self, aid, binary, base=None):
+        env = self.env_for(aid, base)
+        if binary:
+            try:
+                subprocess.run([binary, "logout"], env={**env, "BROWSER": "false", "NO_COLOR": "1"},
+                               capture_output=True, text=True, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if aid != "default":
+            agy_dir = self.account_home(aid) / ".gemini" / "antigravity-cli"
+            for name in (
+                "antigravity-oauth-token",
+                "antigravity-oauth-token-unified",
+                "antigravity-oauth-token-unified-session",
+            ):
+                token_path = agy_dir / name
+                try:
+                    if token_path.exists() or token_path.is_symlink():
+                        token_path.unlink()
+                except OSError:
+                    pass
 
 
 MAX_DEVICE_PASSWORDS = 16
@@ -3196,14 +4608,31 @@ def auth_cli(args):
         if args.auth_backend == "codex" and args.auth_action not in ("status", "login"):
             raise ValueError("Codex only supports ChatGPT device login")
         config = getattr(args, "auth_config_dir", None)
-        if config and (args.auth_backend != "claude" or not os.path.isabs(config)):
+        if config and (args.auth_backend not in ("claude", "antigravity") or not os.path.isabs(config)):
             raise ValueError("Invalid account directory")
-        scoped = config and Path(config).resolve() != (Path.home() / ".claude").resolve()
-        credentials = BackendCredentials(Path(config) / "remote-cli" if scoped else None)
-        base = {**os.environ, "CLAUDE_CONFIG_DIR": config} if config else None
-        if scoped:
-            base.pop("ANTHROPIC_API_KEY", None)
-            base.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        if args.auth_backend == "antigravity":
+            store = AntigravityAccountStore()
+            if config:
+                if not store.is_valid_home_dir(config):
+                    raise ValueError("Invalid Antigravity account directory")
+                aid = Path(config).resolve().name
+                credentials = BackendCredentials(Path(config) / "remote-cli")
+                base = store.env_for(aid, os.environ)
+            else:
+                active_id = store.active_id()
+                if active_id != "default":
+                    active_home = store.account_home(active_id)
+                    credentials = BackendCredentials(active_home / "remote-cli")
+                else:
+                    credentials = BackendCredentials(None)
+                base = store.env_for(active_id, os.environ)
+        else:
+            scoped = config and Path(config).resolve() != (Path.home() / ".claude").resolve()
+            credentials = BackendCredentials(Path(config) / "remote-cli" if scoped else None)
+            base = {**os.environ, "CLAUDE_CONFIG_DIR": config} if config else None
+            if scoped:
+                base.pop("ANTHROPIC_API_KEY", None)
+                base.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         if args.auth_action == "save":
             credentials.save(args.auth_backend, sys.stdin.read(8194).strip())
             print('{"ok":true}')
@@ -3795,12 +5224,34 @@ def codex_command_args(args):
     return args
 
 
-def process_identity(command):
-    """Project argv immediately to identifiers. Never retain prompt/other arguments."""
+def leading_words(command, limit=64):
+    """186: the words of a ps command line up to the first unparsable one.
+
+    ``ps`` joins argv without quoting, so a long prompt (an apostrophe, a quote)
+    makes ``shlex.split`` fail for the whole line and used to hide the process
+    entirely. The executable and its options come first and parse cleanly; the
+    prompt is the last argument, so stopping at the first bad word loses nothing.
+    """
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words = []
     try:
-        words = shlex.split(command)
+        for word in lexer:
+            words.append(word)
+            if len(words) >= limit:
+                break
     except ValueError:
-        return {}
+        pass
+    return words
+
+
+def process_identity(command):
+    """Project argv immediately to identifiers. Never retain prompt/other arguments.
+
+    The only non-id value kept is an explicit `opencode run --title` (task 182).
+    """
+    words = leading_words(command)
     if not words:
         return {}
     binary = Path(words[0]).name
@@ -3842,9 +5293,27 @@ def process_identity(command):
     valued = {"--model", "--input-format", "--output-format", "--permission-prompt-tool",
               "--mcp-config", "--settings", "--agent", "--permission-mode", "--max-turns",
               "--max-budget-usd", "--allowedTools", "--disallowedTools", "--append-system-prompt"}
+    if backend == "opencode":
+        # `opencode run` options that take a value; skipping them keeps the
+        # value from being mistaken for the positional prompt.
+        valued = valued | {"-m", "--format", "--port", "--hostname", "--attach", "--file", "-f",
+                           "--variant", "--log-level", "--dir", "--command", "--title"}
+    title, attached = None, False
     index = 1
     while index < len(words):
         word = words[index]
+        if backend == "opencode" and "=" in word and word.startswith("--"):
+            # `--flag=value` spelling: a single word, never a prompt.
+            name, value = word.split("=", 1)
+            if name in flags and re.fullmatch(pattern, value):
+                sid = value
+                found.add(sid)
+            elif name == "--title":
+                title = value
+            elif name == "--attach":
+                attached = True
+            index += 1
+            continue
         if word in flags:
             if index + 1 < len(words) and re.fullmatch(pattern, words[index + 1]):
                 sid = words[index + 1]
@@ -3858,12 +5327,23 @@ def process_identity(command):
         elif backend == "opencode" and word == "run":
             headless = True
         elif word in valued:
+            if backend == "opencode" and word == "--title" and index + 1 < len(words):
+                title = words[index + 1]
+            elif backend == "opencode" and word == "--attach":
+                attached = True
             index += 2
             continue
         elif not word.startswith("-") or word == "--":
             break
         index += 1
     result = {"backend": backend, "nativeId": sid, "headless": headless}
+    if backend == "opencode" and headless and not sid:
+        # Task 182: a standalone `opencode run` owns a private server, so its
+        # session is identified later by this explicit title (not the prompt).
+        if title and len(title) <= 512:
+            result["runTitle"] = title
+        if attached:
+            result["attached"] = True
     if len(found) > 1:
         # A process owning multiple sessions must never be stopped for one of them.
         result["shared"] = True
@@ -3881,6 +5361,64 @@ _process_snapshot_at = 0
 _process_files_lock = threading.Lock()
 _process_files_cache = {}
 _relation_process_context = threading.local()
+
+
+OWNER_REPORT_NAME = "OWNER-REPORT.md"
+OWNER_REPORT_TTL = 5.0
+_owner_report_lock = threading.Lock()
+_owner_report_dirs = {}    # relation key -> working directory last reported by the app/bridge
+_owner_report_cache = {}   # directory -> (monotonic time, present)
+
+
+def owner_report_remember(key, directory):
+    """Remember a session's directory so ancestors can be held for its report."""
+    if (isinstance(key, str) and isinstance(directory, str) and directory and
+            os.path.isabs(directory) and len(directory) <= 4096 and "\0" not in directory):
+        with _owner_report_lock:
+            if key not in _owner_report_dirs and len(_owner_report_dirs) >= 8192:
+                _owner_report_dirs.pop(next(iter(_owner_report_dirs)))
+            _owner_report_dirs[key] = directory
+
+
+def owner_report_present(directory):
+    """True when ``directory`` itself holds a regular OWNER-REPORT.md.
+
+    Existence only (lstat, never opened or read); a symlink is not followed and
+    does not count. Results are cached briefly so repeated checks stay cheap.
+    Callers run outside Bridge.lock (relation scans already must).
+    """
+    moment = time.monotonic()
+    with _owner_report_lock:
+        cached = _owner_report_cache.get(directory)
+        if cached and moment - cached[0] < OWNER_REPORT_TTL:
+            return cached[1]
+    try:
+        present = stat.S_ISREG(os.lstat(os.path.join(directory, OWNER_REPORT_NAME)).st_mode)
+    except (OSError, ValueError):
+        present = False
+    with _owner_report_lock:
+        if len(_owner_report_cache) >= 4096:
+            _owner_report_cache.clear()
+        _owner_report_cache[directory] = (moment, present)
+    return present
+
+
+def owner_report_hold(links, key, directory=None):
+    """Hold a session (and so every ancestor) while it or a descendant has an owner report."""
+    owner_report_remember(key, directory)
+    try:
+        keys = [key] + [child for child, _ in links.descendants(key)]
+    except Exception:
+        keys = [key]
+    with _owner_report_lock:
+        directories = [_owner_report_dirs.get(item) for item in keys]
+    return any(item and owner_report_present(item) for item in directories)
+
+
+def with_owner_report(links, result, key, directory=None):
+    if result.get("blocked") or not owner_report_hold(links, key, directory):
+        return result
+    return dict(result, blocked=True, readyAt=None, reason="owner_report")
 
 
 def relation_metadata_only(method):
@@ -3953,17 +5491,27 @@ def _read_process_snapshot():
                 continue
             started = start_second(match[3], local=True)
             if started is not None:
+                cmdline = match[4]
+                first_token = cmdline.lstrip().split(None, 1)[0] if cmdline.strip() else ""
+                exe = first_token.strip("\"'").rsplit("/", 1)[-1].lstrip("-")
+                is_shell = exe in ("bash", "sh", "zsh", "dash", "fish", "ksh", "ash")
+                is_helper = (
+                    "--mcp-stdio" in cmdline
+                    or "rc_bridge" in cmdline
+                    or "--chrome-native-host" in cmdline
+                    or exe in ("crashpad_handler", "chrome_crashpad_handler", "fusermount", "fusermount3")
+                )
                 rows[int(match[1])] = {"ppid": int(match[2]), "started": started,
-                                        **(process_identity(match[4]) if _cli_command_candidate(match[4]) else {})}
+                                        **({"shell": True} if is_shell else {}),
+                                        **({"helper": True} if is_helper else {}),
+                                        **(process_identity(cmdline) if _cli_command_candidate(cmdline) else {})}
                 identity = rows[int(match[1])]
                 if identity.get("backend"):
-                    try:
-                        words = shlex.split(match[4])
-                        flags = ("--session", "-s", "--continue", "-c") if identity["backend"] == "opencode" else ("--resume", "-r", "--continue", "-c")
-                        identity["resumed"] = (any(word.split("=", 1)[0] in flags for word in words[1:]) or
-                                               bool(identity.get("resumed")))
-                    except ValueError:
-                        identity["resumed"] = True
+                    # 186: an unparsable prompt (ps drops quoting) is not evidence of resume.
+                    words = leading_words(match[4], limit=32)
+                    flags = ("--session", "-s", "--continue", "-c") if identity["backend"] == "opencode" else ("--resume", "-r", "--continue", "-c")
+                    identity["resumed"] = (any(word.split("=", 1)[0] in flags for word in words[1:]) or
+                                           bool(identity.get("resumed")))
         rows.available = bool(rows)
         return rows
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
@@ -4014,7 +5562,21 @@ CLI_OPENER_VARIABLES = {
     "opencode": "OPENCODE_PID",
     "antigravity": "ANTIGRAVITY_CONVERSATION_ID",
 }
-CLI_ENVIRONMENT_KEYS = frozenset(CLI_OPENER_VARIABLES.values()) | {"RC_OPENER"}
+# 181: session ids a CLI tool shell exports to the commands it runs. A detached
+# child (nohup, ppid=1) still inherits them, but possibly from several CLIs.
+CLI_SESSION_VARIABLES = {
+    "opencode": "OPENCODE_SESSION_ID",
+    "claude": "CLAUDE_CODE_SESSION_ID",
+}
+CLI_ENVIRONMENT_KEYS = (frozenset(CLI_OPENER_VARIABLES.values()) |
+                        frozenset(CLI_SESSION_VARIABLES.values()) | {"RC_OPENER"})
+# A competing inherited id only names the opener when that session was active
+# shortly before the child started (closest activity wins).
+OPENER_ACTIVITY_WINDOW = 300
+OPENER_ACTIVITY_SLACK = 5
+OPENER_NEGATIVE_RETRY = 30
+LEADER_ROLLOVER_INTERVAL = 10
+LEADER_ROLLOVER_CHILDREN = 16
 OPENCODE_PLUGIN_MARKER = "// remote-cli: session parent link (managed file)\n"
 
 
@@ -4069,9 +5631,9 @@ def read_process_environment(pid):
         result = subprocess.run(["ps", "-E", "-ww", "-p", str(pid), "-o", "command="],
                                 env=dict(os.environ, LC_ALL="C"), capture_output=True,
                                 text=True, timeout=1)
-        return _selected_environment(result.stdout) if result.returncode == 0 else {}
+        return _selected_environment(result.stdout) if result.returncode == 0 else None
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
-        return {}
+        return None  # Unknown, not empty: the caller retries on the next scan.
 
 
 def process_environments(processes, skip=(), cache=None):
@@ -4081,7 +5643,7 @@ def process_environments(processes, skip=(), cache=None):
         for pid in list(cache):
             if pid not in processes:
                 cache.pop(pid, None)
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         if pid in skip or row.get("backend") not in CLI_OPENER_VARIABLES:
             continue
         embedded = row.get("environment")
@@ -4094,20 +5656,83 @@ def process_environments(processes, skip=(), cache=None):
                       if isinstance(row.get(key), str) and row[key]}
         identity = (row.get("started"), row.get("backend"), row.get("nativeId"))
         cached = cache.get(pid) if cache is not None else None
+        read = bool(values)
         if not values and cached and cached[0] == identity:
-            values = cached[1]
-        if not values:
+            values, read = cached[1], True
+        if not read:
             try:
                 values = read_process_environment(pid)
+                # An environment never changes for one process lifetime: an
+                # empty answer is remembered too (181), a failed read is not.
+                read = values is not None and row.get("started") is not None
             except Exception:
-                values = {}
+                values = None
+            values = values or {}
         if values:
             found[pid] = values
-            if cache is not None:
+        if cache is not None:
+            if read:
                 cache[pid] = (identity, values)
-        elif cache is not None:
-            cache.pop(pid, None)
+            else:
+                cache.pop(pid, None)
     return found
+
+
+def detached_opener_candidates(environment):
+    """181: (RC_OPENER pair or None, inherited (backend, id) pairs) of one child."""
+    strong, found = None, []
+    raw = environment.get("RC_OPENER") if isinstance(environment, dict) else None
+    if isinstance(raw, str) and raw:
+        backend, _, value = raw.partition(":")
+        strong = (backend, value) if backend in CLI_OPENER_VARIABLES and value else ("invalid", raw)
+    if not isinstance(environment, dict):
+        return strong, found
+    variables = list(CLI_SESSION_VARIABLES.items()) + [
+        (backend, name) for backend, name in CLI_OPENER_VARIABLES.items()
+        if backend not in CLI_SESSION_VARIABLES]
+    for backend, name in variables:
+        value = environment.get(name)
+        if isinstance(value, str) and value and (backend, value) not in found:
+            found.append((backend, value))
+    pid = environment.get(CLI_OPENER_VARIABLES["opencode"])
+    if isinstance(pid, str) and pid.isdigit():
+        found.append(("opencode_pid", pid))
+    return strong, found
+
+
+def jsonl_activity(path, low, high, limit=8 * 1024 * 1024):
+    """Latest top-level "timestamp" in [low, high] of a JSONL transcript.
+
+    Reads backwards from the end in chunks and stops at the first entry older
+    than ``low``; never more than ``limit`` bytes. Content is never retained.
+    """
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime < low:
+            return None
+        best, consumed, end, carry = None, 0, info.st_size, b""
+        with open(path, "rb") as stream:
+            while end > 0 and consumed < limit:
+                size = min(65536, end)
+                end -= size
+                consumed += size
+                stream.seek(end)
+                lines = (stream.read(size) + carry).split(b"\n")
+                carry = lines.pop(0) if end > 0 else b""
+                for line in reversed(lines):
+                    match = re.search(rb'"timestamp"\s*:\s*"([^"\\]{10,40})"', line)
+                    if not match:
+                        continue
+                    moment = timestamp_seconds(match.group(1).decode("ascii", "ignore"))
+                    if not moment:
+                        continue
+                    if moment < low:
+                        return best
+                    if moment <= high and (best is None or moment > best):
+                        best = moment
+        return best
+    except (OSError, ValueError):
+        return None
 
 
 def process_open_files(pid, writable=False):
@@ -4294,7 +5919,7 @@ def remove_opencode_plugin(path):
 def excluded_processes(processes, roots):
     excluded = set(roots)
     children = {}
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         children.setdefault(row["ppid"], []).append(pid)
     todo = list(excluded)
     while todo:
@@ -4371,7 +5996,7 @@ def session_cli_processes(processes, session, excluded):
     found = {}
     if not getattr(processes, "available", True) or not backend or not native:
         return found
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         if pid in excluded or row.get("server") or row.get("shared"):
             continue
         if row.get("backend") == backend and row.get("nativeId") == native:
@@ -5332,10 +6957,101 @@ def find_cli(name, locations):
     return None
 
 
+_OPENCODE_VERSION = r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?"
+_OPENCODE_VERSION_OUTPUT = re.compile(r"(?<![0-9A-Za-z])" + _OPENCODE_VERSION + r"(?![0-9A-Za-z])")
+
+
+def opencode_version_key(value):
+    match = re.fullmatch(_OPENCODE_VERSION, value.strip()) if isinstance(value, str) else None
+    if match is None:
+        return None
+    prerelease = tuple(int(part) if part.isascii() and part.isdigit() else part
+                       for part in match[4].split(".")) if match[4] else ()
+    return (*map(int, match.groups()[:3]), prerelease)
+
+
+class _NoOpencodeRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class OpencodeVersionCache:
+    def __init__(self, home, clock=time.monotonic):
+        self.home = home
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.next_check = float("-inf")
+        self.report = {"installed": None, "running": None, "state": "unknown"}
+
+    def installed_version(self):
+        nvm = self.home / ".nvm/versions/node"
+        def node_version(path):
+            match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", path.parent.parent.name)
+            return tuple(map(int, match.groups())) if match else ()
+
+        try:
+            binary = find_cli("opencode", [self.home / ".opencode/bin/opencode",
+                              *sorted(nvm.glob("v*/bin/opencode"), key=node_version, reverse=True),
+                              Path("/opt/homebrew/bin/opencode"), Path("/usr/local/bin/opencode"),
+                              self.home / ".local/bin/opencode", self.home / ".bun/bin/opencode"])
+            if binary:
+                result = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                                        env=cli_environment(os.environ, binary), timeout=2)
+                match = _OPENCODE_VERSION_OUTPUT.search(result.stdout) if result.returncode == 0 else None
+                if match:
+                    version = match[0]
+                    return version[1:] if version.startswith("v") else version
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def running_version(self, base):
+        if not base or urlsplit(base).scheme not in ("http", "https"):
+            return None
+        opener = build_opener(ProxyHandler({}), _NoOpencodeRedirect())
+        for path in ("/global/health", "/api/info"):
+            try:
+                request = Request(base + path)
+                if path == "/api/info":
+                    password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+                    if not password:
+                        try:
+                            password = (self.home / ".local/state/remote-cli/opencode.password").read_text().rstrip("\n")
+                        except (OSError, UnicodeError):
+                            pass
+                    if password:
+                        token = base64.b64encode(("opencode:" + password).encode()).decode("ascii")
+                        request.add_header("Authorization", "Basic " + token)
+                with opener.open(request, timeout=1) as response:
+                    data = json.loads(response.read(65536))
+                if isinstance(data, dict) and (path == "/api/info" or data.get("healthy") is True):
+                    version = data.get("version")
+                    if opencode_version_key(version) is not None:
+                        return version
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def read(self, base):
+        if self.clock() >= self.next_check and self.lock.acquire(blocking=False):
+            try:
+                if self.clock() >= self.next_check:
+                    self.next_check = self.clock() + 300
+                    installed = self.installed_version()
+                    running = self.running_version(base)
+                    left, right = opencode_version_key(installed), opencode_version_key(running)
+                    state = "unknown" if left is None or right is None else "current" if left == right else "stale"
+                    self.report = {"installed": installed, "running": running, "state": state}
+            finally:
+                self.lock.release()
+        return dict(self.report)
+
+
 class EventBus:
-    def __init__(self):
+    def __init__(self, on_unobserved=None):
         self.lock = threading.Lock()
         self.listeners = set()
+        self.on_unobserved = on_unobserved
         self.on_subscribe = None
         # Bumped by every event that can change a session row: cached list pages made
         # before it are stale (see Bridge.session_page_coalesced).
@@ -5366,6 +7082,7 @@ class EventBus:
         event = {"id": str(uuid.uuid4()), "type": kind, "backend": backend,
                  "sessionId": sid, "at": now(), "data": data}
         with self.lock:
+            has_listeners = bool(self.listeners)
             if kind.startswith(("session.", "worker.")):
                 self.generation += 1
             for channel in list(self.listeners):
@@ -5377,6 +7094,8 @@ class EventBus:
                     while not channel.empty():
                         channel.get_nowait()
                     channel.put_nowait(None)
+        if not has_listeners and self.on_unobserved is not None:
+            self.on_unobserved(event)
 
     def close(self):
         with self.lock:
@@ -5387,18 +7106,140 @@ class EventBus:
             self.listeners.clear()
 
 
+class PushDispatcher:
+    """Delivers privacy-preserving summary alerts to an HTTPS APNs push relay when no SSE client is attached."""
+
+    def __init__(self, state_dir, sender=None):
+        self.path = Path(state_dir) / "push.json"
+        self.lock = threading.Lock()
+        self.cooldown = {}
+        self.sender = sender or self._post
+        self.targets = self._load()
+
+    def _load(self):
+        try:
+            if self.path.exists() and not self.path.is_symlink():
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_file(self.path, encode(self.targets))
+
+    def register(self, body):
+        token = body.get("deviceToken")
+        relay = body.get("relayUrl")
+        server_id = body.get("serverId")
+        sandbox = bool(body.get("sandbox", False))
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-fA-F]{32,256}", token):
+            raise ApiError(400, "invalid_device_token", "Device token APNs không hợp lệ.")
+        if not isinstance(relay, str) or len(relay) > 512:
+            raise ApiError(400, "invalid_relay_url", "URL Push Relay không hợp lệ.")
+        parsed = urlsplit(relay.strip())
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ApiError(400, "invalid_relay_url", "URL Push Relay phải dùng HTTPS.")
+        if not isinstance(server_id, str) or not 1 <= len(server_id) <= 128:
+            raise ApiError(400, "invalid_server_id", "Thiếu serverId hợp lệ.")
+        with self.lock:
+            self.targets[token.lower()] = {
+                "relayUrl": relay.strip().rstrip("/"),
+                "serverId": server_id,
+                "sandbox": sandbox,
+            }
+            self._save()
+        return {"ok": True}
+
+    def unregister(self, body):
+        token = body.get("deviceToken")
+        with self.lock:
+            if isinstance(token, str) and token:
+                self.targets.pop(token.lower(), None)
+            else:
+                self.targets.clear()
+            self._save()
+        return {"ok": True}
+
+    def notify(self, event):
+        kind = event.get("type")
+        sid = event.get("sessionId") or ""
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        backend = event.get("backend") or "claude"
+        label = "Antigravity" if backend == "antigravity" else "Claude Code"
+        interruption = "active"
+        if kind == "permission.asked":
+            title, body, interruption = f"{label}: Cần duyệt quyền", "Agent đang chờ bạn cho phép thao tác.", "time-sensitive"
+        elif kind == "question.asked":
+            title, body, interruption = f"{label}: Có câu hỏi", "Mở ứng dụng để trả lời câu hỏi.", "time-sensitive"
+        elif kind == "session.error":
+            title, body, interruption = f"{label}: Phiên gặp lỗi", "Mở ứng dụng để xem chi tiết.", "time-sensitive"
+        elif kind == "session.status" and data.get("status") == "idle":
+            title, body = f"{label}: Hoàn tất", "Agent đã trả lời xong."
+        else:
+            return
+        with self.lock:
+            if not self.targets:
+                return
+            if kind == "session.status":
+                now_m = time.monotonic()
+                if now_m - self.cooldown.get(sid, 0) < 10:
+                    return
+                self.cooldown[sid] = now_m
+            snapshot = list(self.targets.items())
+        for token, cfg in snapshot:
+            payload = {
+                "deviceToken": token,
+                "sandbox": bool(cfg.get("sandbox", False)),
+                "title": title,
+                "body": body,
+                "serverId": cfg.get("serverId", ""),
+                "sessionId": sid,
+                "eventType": kind,
+                "interruptionLevel": interruption,
+            }
+            threading.Thread(
+                target=self._send_safe,
+                args=(cfg["relayUrl"] + "/v1/push", payload),
+                daemon=True,
+            ).start()
+
+    def _send_safe(self, url, payload):
+        try:
+            self.sender(url, payload)
+        except Exception:
+            pass  # Never log tokens or disrupt bridge threads on relay outage.
+
+    @staticmethod
+    def _post(url, payload):
+        import urllib.request
+        req = urllib.request.Request(
+            url,
+            data=encode(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as response:
+            response.read(256)
+
+
 class AgyACP:
     """ACP transport; one caller reads replies while cancel can write concurrently."""
-    def __init__(self, adapter, directory, timeout=10, interactive=False, environment=None):
+    def __init__(self, adapter, directory, timeout=10, interactive=False, environment=None, bypass=False):
         self.adapter = adapter
         self.deadline, self.sequence = time.monotonic() + timeout, 0
         self.rows = queue.Queue(1024)
         self.write_lock = threading.Lock()
         command = [adapter.binary]
         if interactive:
-            adapter.require_safe_permissions()
-            # Global settings must precede the acp subcommand (verified on 1.5.25).
-            command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
+            # Global flags precede the acp subcommand (verified on 1.5.25 and 1.6.3).
+            if bypass and adapter.skip_permissions:
+                command += [BYPASS_SKIP_FLAG]
+            else:
+                adapter.require_safe_permissions()
+                command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
         command += ["acp"]
         try:
             self.process = subprocess.Popen(command, cwd=directory, env=environment if environment is not None else adapter.env,
@@ -5426,7 +7267,7 @@ class AgyACP:
                 try:
                     row = json.loads(line)
                     if isinstance(row, dict):
-                        if oauth_required(line):
+                        if row.get("method") != "session/update" and oauth_required(line):
                             self.rows.put(ApiError(401, "auth_required", auth_message("antigravity")))
                         else:
                             content = row.get("params", {}).get("update", {}).get("content") if isinstance(row.get("params"), dict) and isinstance(row["params"].get("update"), dict) else None
@@ -5639,13 +7480,16 @@ class AntigravityAdapter:
         self.status_modified = {}
         self.status_lock = threading.Lock()
         self.status_refresh_requested = threading.Event()
-        self.acp, self.settings = False, False
+        self.models_at, self.models_cache = None, []
+        self.models_lock = threading.Lock()
+        self.acp, self.settings, self.skip_permissions = False, False, False
         self.prompt_capabilities = {}
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                              "stream": False, "resume": False, "permissions": False,
                              "history": True, "permissionMode": "configured-rules", "imageInput": False,
-                             "compact": False,
-                             "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json.",
+                             "terminalQueue": True,
+                             "compact": True,
+                             "compactReason": "Antigravity chỉ hỗ trợ /compact cho phiên đang chạy ở terminal (rcc); chưa hỗ trợ qua ACP/stream-json.",
                              "imageInputReason": "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."}
 
     def record_initialize(self, initialized):
@@ -5666,7 +7510,23 @@ class AntigravityAdapter:
 
     @property
     def env(self):
-        return self.bridge.credentials.environment("antigravity", self.base_env)
+        base = self.bridge.credentials.environment("antigravity", self.base_env)
+        store = getattr(self.bridge, "agy_accounts", None)
+        return store.active_env(base) if store is not None else base
+
+    def reset_for_account_switch(self):
+        with self.active_client_lock:
+            client = self.active_client
+            self.active_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        self.auth_at = None
+        self.auth_signature = None
+        self.logged_in = None
+        self.bridge.info_cache = None
 
     def login_status(self, force=False):
         signature = self.bridge.credentials.signature("antigravity")
@@ -5679,7 +7539,7 @@ class AntigravityAdapter:
             value = None
             if self.binary:
                 try:
-                    status = self.bridge.credentials.status("antigravity", self.binary, self.base_env,
+                    status = self.bridge.credentials.status("antigravity", self.binary, self.env,
                                                             cancel=getattr(self.bridge, "closed", None))
                     value = status.get("loggedIn")
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
@@ -5765,7 +7625,8 @@ class AntigravityAdapter:
                         if key in self.capabilities:
                             candidate.capabilities[key] = self.capabilities[key]
                 self.__dict__.update(binary=candidate.binary, version=candidate.version,
-                    acp=candidate.acp, settings=candidate.settings, capabilities=candidate.capabilities,
+                    acp=candidate.acp, settings=candidate.settings,
+                    skip_permissions=candidate.skip_permissions, capabilities=candidate.capabilities,
                     prompt_capabilities=candidate.prompt_capabilities, profile_at=time.monotonic(),
                     profile_ready=True)
         finally:
@@ -5792,10 +7653,12 @@ class AntigravityAdapter:
             self.capabilities["stream"] = "--input-format" in help_text and "stream-json" in help_text
             self.capabilities["resume"] = "--conversation" in help_text
             self.settings = "--settings" in help_text
+            self.skip_permissions = BYPASS_SKIP_FLAG in help_text
             self.acp = re.search(r"\bacp\b", help_text) is not None
             if self.acp:
                 self.capabilities.update(stream=True, resume=True)
-            self.capabilities.update(permissions=self.acp,
+            self.capabilities.update(models=re.search(r"\bmodels\b", help_text) is not None,
+                                     permissions=self.acp,
                                      permissionMode="interactive" if self.acp else "configured-rules")
             if self.acp:
                 client = AgyACP(self, str(self.bridge.state.resolve()))
@@ -5807,7 +7670,7 @@ class AntigravityAdapter:
             pass
 
     def require_safe_permissions(self):
-        if not self.settings:
+        if not self.settings and not self.bridge.bypass_enabled():
             raise ApiError(503, "agy_unsafe_permissions",
                            "Phiên bản Antigravity này không cho bridge kiểm soát quyền; hãy cập nhật agy")
 
@@ -5943,6 +7806,29 @@ class AntigravityAdapter:
             result["loggedIn"] = self.logged_in
         return result
 
+    def last_transcript_model(self, native):
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return None
+        path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 65536))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        for raw in reversed(lines):
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                model = entry.get("model")
+                if isinstance(model, str) and model.strip():
+                    return model.strip()
+        return None
+
     def sessions(self, discover=True):
         with self.bridge.lock:
             self.bridge.check_open()
@@ -5972,6 +7858,9 @@ class AntigravityAdapter:
                      else session_origin(row.get("entrypoint")),
                      "state": row.get("state") if row.get("state") in
                      ("running", "waiting", "finished", "stopped", "idle") else "idle"}
+            last_model = self.last_transcript_model(native_id)
+            if last_model:
+                value["model"] = last_model
             result[sid] = self.bridge.apply_lane_title(value)
         return result
 
@@ -6020,8 +7909,199 @@ class AntigravityAdapter:
             for message in self.history(session):
                 self.bridge.store_message(session["id"], message)
 
+    @staticmethod
+    def parse_models_output(output, image_input=False):
+        rows = []
+        seen = set()
+        modalities = ["text", "image"] if image_input else ["text"]
+        for raw in (output or "").splitlines():
+            line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).strip()
+            if not line or "\t" not in line:
+                continue
+            model_id, display = [part.strip() for part in line.split("\t", 1)]
+            if not model_id or not display or " " in model_id or model_id in seen:
+                continue
+            seen.add(model_id)
+            rows.append({
+                "model": model_id,
+                "displayName": display,
+                "inputModalities": modalities,
+                "isDefault": len(rows) == 0,
+            })
+        return rows
+
+    def models(self, force=False):
+        self.profile()
+        if not self.binary:
+            return []
+        with self.models_lock:
+            if not force and self.models_at is not None and time.monotonic() - self.models_at < 300:
+                return list(self.models_cache)
+        try:
+            result = subprocess.run(
+                [self.binary, "models"],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            parsed = self.parse_models_output(
+                result.stdout,
+                image_input=self.capabilities.get("imageInput") is True,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            parsed = []
+        with self.models_lock:
+            if parsed:
+                self.models_cache = parsed
+                self.models_at = time.monotonic()
+            return list(self.models_cache)
+
+    @staticmethod
+    def _extract_user_request(content):
+        if not isinstance(content, str):
+            return ""
+        match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
+        return (match.group(1) if match else content).strip()
+
+    def _stored_user_ids(self, sid):
+        """Return [(normalized_text, message_id)] of user prompts stored by the bridge."""
+        try:
+            with self.bridge.lock:
+                self.bridge.check_open()
+                rows = self.bridge.db.execute(
+                    "SELECT id, value FROM messages WHERE session=? ORDER BY rowid",
+                    (sid,),
+                ).fetchall()
+        except Exception:
+            return []
+        result = []
+        for mid, raw in rows:
+            try:
+                msg = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            parts = msg.get("parts") or []
+            text = " ".join(
+                str(p.get("text", "")).strip()
+                for p in parts
+                if isinstance(p, dict) and p.get("type") == "text"
+            ).strip()
+            norm = " ".join(text.split())
+            if norm and isinstance(mid, str) and mid:
+                result.append((norm, mid))
+        return result
+
+    def transcript_messages(self, session):
+        native = self.conversation(session["id"])
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return []
+        path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+                return []
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        stored_users = self._stored_user_ids(session["id"])
+        used_stored = set()
+        rows = []
+        for idx, raw in enumerate(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            kind = entry.get("type")
+            source = entry.get("source")
+            created = entry.get("created_at") if isinstance(entry.get("created_at"), str) else now()
+            mid = "agy:%s:%s:%d" % (native[:8], entry.get("step_index", idx), idx)
+            if kind == "USER_INPUT" and source == "USER_EXPLICIT":
+                text = self._extract_user_request(entry.get("content"))
+                if not text:
+                    continue
+                norm = " ".join(text.split())
+                for s_idx, (s_norm, s_id) in enumerate(stored_users):
+                    if s_idx not in used_stored and s_norm == norm:
+                        mid = s_id
+                        used_stored.add(s_idx)
+                        break
+                rows.append({
+                    "id": mid,
+                    "role": "user",
+                    "createdAt": created,
+                    "parts": [{"id": mid + ":0", "type": "text", "text": text}],
+                })
+            elif kind == "PLANNER_RESPONSE" and source == "MODEL":
+                parts = []
+                thinking = entry.get("thinking")
+                if isinstance(thinking, str) and thinking.strip():
+                    parts.append({"id": mid + ":r", "type": "reasoning", "text": thinking.strip()})
+                content = entry.get("content")
+                if isinstance(content, str) and content.strip():
+                    parts.append({"id": mid + ":t", "type": "text", "text": content.strip()})
+                for t_idx, call in enumerate(entry.get("tool_calls") or []):
+                    if not isinstance(call, dict):
+                        continue
+                    name = call.get("name") or call.get("tool") or "tool"
+                    parts.append({
+                        "id": mid + ":tool:" + str(t_idx),
+                        "type": "tool",
+                        "name": str(name),
+                        "status": "completed",
+                        "input": call.get("args") if isinstance(call.get("args"), dict) else {},
+                    })
+                if not parts:
+                    continue
+                message = {
+                    "id": mid,
+                    "role": "assistant",
+                    "createdAt": created,
+                    "parts": parts,
+                    "turnComplete": entry.get("status") == "DONE" and bool(isinstance(content, str) and content.strip()),
+                }
+                if message["turnComplete"]:
+                    message["completedAt"] = created
+                in_tok = entry.get("input_tokens")
+                out_tok = entry.get("output_tokens")
+                cache_tok = entry.get("cache_read_tokens")
+                if any(isinstance(v, (int, float)) and v > 0 for v in (in_tok, out_tok, cache_tok)):
+                    message["tokens"] = {
+                        "input": int(in_tok) if isinstance(in_tok, (int, float)) and in_tok > 0 else 0,
+                        "output": int(out_tok) if isinstance(out_tok, (int, float)) and out_tok > 0 else 0,
+                        "cache": {
+                            "read": int(cache_tok) if isinstance(cache_tok, (int, float)) and cache_tok > 0 else 0,
+                            "write": 0,
+                        },
+                    }
+                if isinstance(entry.get("model"), str) and entry["model"]:
+                    message["model"] = entry["model"]
+                rows.append(message)
+            elif kind == "CHECKPOINT" and entry.get("status") == "DONE":
+                rows.append({
+                    "id": mid,
+                    "role": "assistant",
+                    "createdAt": created,
+                    "completedAt": created,
+                    "turnComplete": True,
+                    "parts": [{"id": mid + ":t", "type": "text", "text": "Đã nén ngữ cảnh."}],
+                })
+        return rows
+
     def messages(self, session, limit, before):
         sid = session["id"]
+        transcript_rows = self.transcript_messages(session)
+        if transcript_rows:
+            if before:
+                index = next((i for i, row in enumerate(transcript_rows) if row["id"] == before), 0)
+                transcript_rows = transcript_rows[:index]
+            return transcript_rows[-limit:]
         if not self.managed(sid) or session.get("liveOnTerminal") or session.get("liveKind") == "headless":
             rows = self.history(session)
             if before:
@@ -6595,13 +8675,16 @@ class CodexAdapter:
             return self.model_options
         with self.checked():
             models = [row for page in self.pages("model/list", {"limit": 100, "includeHidden": False}) for row in page]
+            supported_inputs = {"text", "image"}
+            native_inputs = supported_inputs | {"audio"} if self.protocol == CODEX_TURN_HISTORY_PROTOCOL else supported_inputs
             for model in models:
                 if (not isinstance(model, dict) or any(not isinstance(model.get(key), str) or not model[key]
                         for key in ("id", "model", "displayName")) or type(model.get("isDefault")) is not bool or
                         not isinstance(model.get("inputModalities"), list) or
-                        any(mode not in ("text", "image") for mode in model["inputModalities"])):
+                        any(not isinstance(mode, str) or mode not in native_inputs for mode in model["inputModalities"])):
                     raise codex_protocol_error()
-            self.model_options = [model for model in models if model.get("hidden") is not True]
+            self.model_options = [dict(model, inputModalities=[mode for mode in model["inputModalities"]
+                                  if mode in supported_inputs]) for model in models if model.get("hidden") is not True]
             self.models_at = time.monotonic()
             return self.model_options
 
@@ -6621,7 +8704,19 @@ class CodexAdapter:
             cursor = following
         raise codex_protocol_error()
 
+    @contextmanager
+    def _database(self):
+        # Entries such as force-close also run outside the facade lock. Own the
+        # complete SQL/cursor/commit scope here; never rely on checked() for it.
+        with self.bridge.lock:
+            self.bridge.check_open()
+            yield
+
     def normalize(self, thread):
+        with self._database():
+            return self._normalize(thread)
+
+    def _normalize(self, thread):
         if (not isinstance(thread, dict) or not isinstance(thread.get("id"), str) or
                 not re.fullmatch(UUID_PATTERN, thread["id"]) or not isinstance(thread.get("cwd"), str) or
                 not os.path.isabs(thread["cwd"]) or any(type(thread.get(key)) is not int for key in ("createdAt", "updatedAt"))):
@@ -6721,14 +8816,17 @@ class CodexAdapter:
         self.response_versions[native] = (version, time.monotonic())
 
     def session(self, sid, processes=None, include_history=True):
+        with self.bridge.lock:
+            self.bridge.check_open()
         result = self.call("thread/read", {"threadId": sid[4:], "includeTurns": False})
         value = self.normalize(result.get("thread"))
         if value["id"] != sid:
             raise codex_protocol_error()
         if include_history:
             self.response_metadata(value)
-        self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
-        self.bridge.db.commit()
+        with self._database():
+            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (sid, encode(value)))
+            self.bridge.db.commit()
         return self.decorate(value, processes)
 
     def decorate(self, value, processes=None):
@@ -6737,9 +8835,12 @@ class CodexAdapter:
         live, _, _ = self.external(value["nativeId"], value.get("directory"), processes)
         if live:
             value.update(liveOnTerminal=True, liveKind="interactive", status="active", state="running")
-        return self.bridge.apply_flags(value, restore=False)
+        with self._database():
+            return self.bridge.apply_flags(value, restore=False)
 
     def session_page(self, limit, before, directory, archived):
+        with self.bridge.lock:
+            self.bridge.check_open()
         if before:
             try:
                 position = json.loads(base64.urlsafe_b64decode(before).decode())
@@ -6761,16 +8862,20 @@ class CodexAdapter:
             for page in self.pages("thread/list", dict(params, archived=bucket)):
                 for thread in page:
                     value = self.normalize(thread)
-                    flag = self.bridge.flag(value["id"])
-                    if bool(flag.get("archived")) != bucket:
-                        self.bridge.set_archive(value["id"], bucket,
-                            self.bridge.activity_time(value, flag), native=False)
+                    with self._database():
+                        flag = self.bridge.flag(value["id"])
+                        if bool(flag.get("archived")) != bucket:
+                            self.bridge.set_archive(value["id"], bucket,
+                                self.bridge.activity_time(value, flag), native=False)
                     rows[value["id"]] = self.decorate(value, processes)
-        selected = self.bridge.list_window(rows.values(), limit)
+        with self._database():
+            selected = self.bridge.list_window(rows.values(), limit)
         for value in selected:
             self.response_metadata(value)
-            self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
-        self.bridge.db.commit()
+        with self._database():
+            for value in selected:
+                self.bridge.db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?)", (value["id"], encode(value)))
+            self.bridge.db.commit()
         return [value for value in selected if (not directory or value["directory"] == directory) and
                 (archived is None or value["archived"] == archived)], None
 
@@ -6781,7 +8886,7 @@ class CodexAdapter:
         available = getattr(processes, "available", True)
         owned = self.rpc is not None and not self.rpc.closed.is_set() and "cdx:" + native in self.loaded
         ambiguous = False
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or row.get("backend") != "codex":
                 continue
             owner = row.get("nativeId")
@@ -6825,6 +8930,11 @@ class CodexAdapter:
     def load(self, value):
         self.require_write(value)
         sid = value["id"]
+        attached_at = self.attached.get(sid)
+        if sid in self.loaded:
+            runtime = self.bridge.runtimes.get(sid)
+            if not (runtime and runtime.status == "busy"):
+                self.refresh_policy(value)
         if sid in self.loaded:
             if sid in self.drafts or sid in self.attached:
                 params = self.workspace_params(value["directory"])
@@ -6844,9 +8954,35 @@ class CodexAdapter:
             self.require_write(current)
             self.loaded[sid] = (os.path.realpath(params["cwd"]), policy)
             self.leases[sid] = lease
+            if attached_at is not None:
+                self.attached[sid] = attached_at
         except BaseException:
             lease.close()
             raise
+
+    def refresh_policy(self, value):
+        """Drop or rewrite an idle thread loaded under the other bypass mode."""
+        sid = value["id"]
+        workspace, policy = self.loaded[sid]
+        full = policy["type"] == "dangerFullAccess"
+        if not full and not self.bridge.bypass_enabled():
+            return
+        params = self.workspace_params(value["directory"])
+        if (params["sandbox"] == "danger-full-access") == full:
+            return
+        if sid not in self.drafts:
+            # A subscribed thread ignores resume overrides, so unsubscribe first.
+            self.release(sid)
+            return
+        # A draft has no rollout to resume; turn/start overrides its policy.
+        if params["sandbox"] == "danger-full-access":
+            policy = {"type": "dangerFullAccess"}
+        elif params["sandbox"] == "read-only":
+            policy = {"type": "readOnly", "networkAccess": False}
+        else:
+            policy = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+                      "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+        self.loaded[sid] = (workspace, policy)
 
     def workspace_params(self, directory):
         reply = self.call("config/read", {"cwd": directory, "includeLayers": False})
@@ -6865,6 +9001,14 @@ class CodexAdapter:
             raise codex_protocol_error()
         profile = config.get("default_permissions")
         managed_profile = (requirements or {}).get("defaultPermissions")
+        if self.bridge.bypass_enabled():
+            # Bypass overrides the user's own config, never a managed requirement.
+            policies = (requirements or {}).get("allowedApprovalPolicies")
+            if ((allowed is None or "danger-full-access" in allowed) and
+                    (policies is None or isinstance(policies, list) and "never" in policies) and
+                    managed_profile in (None, ":workspace", ":danger-full-access")):
+                return {"cwd": directory, "approvalPolicy": "never", "approvalsReviewer": "user",
+                        "sandbox": "danger-full-access"}
         mode = ("read-only" if sandbox == "read-only" or
                 any(name not in (None, ":workspace") for name in (profile, managed_profile)) else "workspace-write")
         if allowed is not None and mode not in allowed:
@@ -6880,11 +9024,17 @@ class CodexAdapter:
         directory = params["cwd"]
         value = self.normalize(reply.get("thread"))
         policy = reply.get("sandbox", {})
-        if (reply.get("approvalPolicy") != "untrusted" or reply.get("approvalsReviewer") != "user" or
-                not isinstance(policy, dict) or policy.get("networkAccess") is not False or
+        full = params["sandbox"] == "danger-full-access"
+        if (reply.get("approvalPolicy") != ("never" if full else "untrusted") or
+                reply.get("approvalsReviewer") != "user" or not isinstance(policy, dict) or
+                not full and policy.get("networkAccess") is not False or
                 os.path.realpath(value["directory"]) != os.path.realpath(directory) or
                 native and value["nativeId"] != native):
             raise codex_protocol_error()
+        if full:
+            if policy.get("type") != "dangerFullAccess":
+                raise codex_protocol_error()
+            return value, {"type": "dangerFullAccess"}
         if policy.get("type") == "readOnly":
             return value, {"type": "readOnly", "networkAccess": False}
         roots = policy.get("writableRoots")
@@ -6911,12 +9061,16 @@ class CodexAdapter:
         draft = isinstance(rollout, str) and os.path.isabs(rollout) and not os.path.isfile(rollout)
         lease = self.lock_session(sid) if draft else None
         try:
-            self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (sid, encode(value)))
-            if create_key:
-                self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, sid))
-            self.bridge.db.commit()
+            with self._database():
+                try:
+                    self.bridge.db.execute("INSERT INTO sessions VALUES (?,?)", (sid, encode(value)))
+                    if create_key:
+                        self.bridge.db.execute("INSERT INTO session_creates VALUES (?,?,?)", (*create_key, sid))
+                    self.bridge.db.commit()
+                except BaseException:
+                    self.bridge.db.rollback()
+                    raise
         except BaseException:
-            self.bridge.db.rollback()
             if lease:
                 lease.close()
             raise
@@ -6985,46 +9139,63 @@ class CodexAdapter:
     def messages(self, value, limit, before):
         if value["id"] in self.drafts:
             return self.overlay(value["id"], [], limit, before)
-        turns = {turn["id"]: turn for turn in self.turns(value["nativeId"])}
         local_cutoff = None
         if before:
-            cursor = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (value["id"], before)).fetchone()
+            with self._database():
+                cursor = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (value["id"], before)).fetchone()
             cursor = json.loads(cursor[0]) if cursor else None
             if cursor and cursor["role"] == "system":
                 local_cutoff = cursor["createdAt"]
         result, found = [], before is None or local_cutoff is not None
-        for page in self.pages("thread/items/list", {"threadId": value["nativeId"], "limit": 100, "sortDirection": "desc"}):
-            for entry in page:
-                item, turn = entry["item"], turns[entry["turnId"]]
-                mid = item.get("clientId") or item["id"] if item.get("type") == "userMessage" else item["id"]
-                if not found:
-                    found = mid == before
-                    continue
-                created = timestamp(entry["startedAtMs"] / 1000) if type(entry.get("startedAtMs")) is int else timestamp(turn.get("startedAt") or timestamp_seconds(value["createdAt"]))
-                if local_cutoff and created >= local_cutoff:
-                    continue
-                completed = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else None
-                message = self.message(item, turn, created, completed)
-                if message:
-                    message["id"] = mid
-                    if mid != item["id"]:
-                        for part in message["parts"]:
-                            part["id"] = mid + part["id"][len(item["id"]):]
-                    result.append(message)
-                    if len(result) == limit:
-                        return self.overlay(value["id"], list(reversed(result)), limit, before)
+        for item, turn, started_ms in self.history_items(value["nativeId"]):
+            mid = item.get("clientId") or item["id"] if item.get("type") == "userMessage" else item["id"]
+            if not found:
+                found = mid == before
+                continue
+            created = (timestamp(started_ms / 1000) if type(started_ms) is int else
+                       timestamp(turn.get("startedAt") or timestamp_seconds(value["createdAt"])))
+            if local_cutoff and created >= local_cutoff:
+                continue
+            completed = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else None
+            message = self.message(item, turn, created, completed)
+            if message:
+                message["id"] = mid
+                if mid != item["id"]:
+                    for part in message["parts"]:
+                        part["id"] = mid + part["id"][len(item["id"]):]
+                result.append(message)
+                if len(result) == limit:
+                    break
         return self.overlay(value["id"], list(reversed(result)), limit, before)
 
+    def history_items(self, native):
+        params = {"threadId": native, "limit": 100, "sortDirection": "desc"}
+        if self.protocol == CODEX_TURN_HISTORY_PROTOCOL:
+            # 0.177 exposes thread/items/list in its schema but rejects that RPC.
+            # Full turn pages keep items and status together.
+            for page in self.pages("thread/turns/list", dict(params, itemsView="full")):
+                for turn in page:
+                    if turn.get("itemsView") != "full" or not isinstance(turn.get("items"), list):
+                        raise codex_protocol_error()
+                    for item in reversed(turn["items"]):
+                        yield item, turn, item.get("startedAtMs")
+            return
+        turns = {turn["id"]: turn for turn in self.turns(native)}
+        for page in self.pages("thread/items/list", params):
+            for entry in page:
+                yield entry["item"], turns[entry["turnId"]], entry.get("startedAtMs")
+
     def overlay(self, sid, native, limit, before):
-        stored = [json.loads(row[0]) for row in self.bridge.db.execute(
-            "SELECT value FROM messages WHERE session=? ORDER BY rowid DESC LIMIT ?", (sid, limit * 2))]
-        cutoff = None
-        if before:
-            row = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (sid, before)).fetchone()
-            cutoff = json.loads(row[0])["createdAt"] if row else None
-            if cutoff is None:
-                # Native cursor timestamps are stable even when item timestamps are absent.
-                cutoff = native[-1]["createdAt"] if native else None
+        with self._database():
+            stored = [json.loads(row[0]) for row in self.bridge.db.execute(
+                "SELECT value FROM messages WHERE session=? ORDER BY rowid DESC LIMIT ?", (sid, limit * 2))]
+            cutoff = None
+            if before:
+                row = self.bridge.db.execute("SELECT value FROM messages WHERE session=? AND id=?", (sid, before)).fetchone()
+                cutoff = json.loads(row[0])["createdAt"] if row else None
+                if cutoff is None:
+                    # Native cursor timestamps are stable even when item timestamps are absent.
+                    cutoff = native[-1]["createdAt"] if native else None
         merged = {message["id"]: message for message in native}
         for message in reversed(stored):
             if native and message["id"] not in merged and message["role"] != "system" and message["createdAt"] < native[0]["createdAt"]:
@@ -7178,18 +9349,23 @@ class CodexAdapter:
     def force_archive(self, sid):
         """Close one Codex turn regardless of protection, then archive its thread."""
         value = self.session(sid, include_history=False)
-        runtime = self.bridge.runtimes.get(sid)
-        if runtime is not None and runtime.status == "busy":
-            runtime.stopping = True
-            self.bridge.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
+        with self._database():
+            runtime = self.bridge.runtimes.get(sid)
+            busy = runtime is not None and runtime.status == "busy"
+            if busy:
+                runtime.stopping = True
+                turn_id = runtime.turn_id
+                self.bridge.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
+        if busy:
             try:
-                self.call("turn/interrupt", {"threadId": value["nativeId"], "turnId": runtime.turn_id})
+                self.call("turn/interrupt", {"threadId": value["nativeId"], "turnId": turn_id})
             except ApiError:
                 pass
             runtime.turn_done.wait(8)
         self.call("thread/archive", {"threadId": value["nativeId"]})
-        self.bridge.runtimes.pop(sid, None)
-        self.forget_loaded(sid)
+        with self._database():
+            self.bridge.runtimes.pop(sid, None)
+            self.forget_loaded(sid)
 
     def delete(self, sid, body):
         if body.get("confirmed") is not True:
@@ -7201,12 +9377,14 @@ class CodexAdapter:
         # Native deletion requires an archived thread. Both actions belong to the
         # explicit permanent-delete confirmation; no filesystem deletion fallback.
         if not value.get("archived"):
-            self.bridge.set_archive(sid, True, self.bridge.activity_time(value, self.bridge.flag(sid)), manual=True)
+            with self._database():
+                self.bridge.set_archive(sid, True, self.bridge.activity_time(value, self.bridge.flag(sid)), manual=True)
         self.call("thread/delete", {"threadId": value["nativeId"]})
-        for table, column in (("sessions", "id"), ("messages", "session"), ("prompts", "session"),
-                              ("session_flags", "id"), ("session_creates", "session")):
-            self.bridge.db.execute("DELETE FROM " + table + " WHERE " + column + "=?", (sid,))
-        self.bridge.db.commit()
+        with self._database():
+            for table, column in (("sessions", "id"), ("messages", "session"), ("prompts", "session"),
+                                  ("session_flags", "id"), ("session_creates", "session")):
+                self.bridge.db.execute("DELETE FROM " + table + " WHERE " + column + "=?", (sid,))
+            self.bridge.db.commit()
         self.bridge.runtimes.pop(sid, None)
         self.forget_loaded(sid)
         self.response_versions.pop(value["nativeId"], None)
@@ -7218,7 +9396,7 @@ class CodexAdapter:
             return 0
         cutoff = time.time() - self.bridge.auto_archive_minutes * 60
         changed = 0
-        with self.bridge.lock:
+        with self._database():
             stored = list(self.bridge.db.execute("SELECT id,value FROM sessions WHERE id LIKE 'cdx:%'"))
             for sid, raw in stored:
                 flag, value = self.bridge.flag(sid), json.loads(raw)
@@ -7284,6 +9462,34 @@ class CodexAdapter:
             raise ApiError(503, "interrupt_failed", "Chưa xác nhận được lượt Codex đã dừng.")
         return {"ok": True}
 
+    def steer(self, sid, pid, text, model=None):
+        """Add a message to the running turn (`turn/steer`); only for the exact turn in progress.
+
+        Raises ApiError when nothing was accepted, so the caller may interrupt and start a new turn.
+        """
+        with self.bridge.lock, self.checked():
+            value = self.session(sid, include_history=False)
+            self.require_write(value)
+            runtime = self.bridge.runtimes.get(sid)
+            if (not runtime or runtime.status != "busy" or runtime.stopping or runtime.compacting or
+                    not isinstance(runtime.turn_id, str) or not runtime.turn_id):
+                raise ApiError(409, "steer_unavailable", "Không có lượt Codex đang chạy để chèn tin vào.")
+            expected = runtime.turn_id
+            digest = hashlib.sha256(encode([text, model]).encode()).hexdigest()
+            if self.bridge.db.execute("SELECT 1 FROM prompts WHERE session=? AND id=?", (sid, pid)).fetchone():
+                raise ApiError(409, "id_conflict", "ID đã được dùng.")
+            result = self.call("turn/steer", {"threadId": value["nativeId"], "expectedTurnId": expected,
+                                              "input": [{"type": "text", "text": text, "text_elements": []}]})
+            if isinstance(result, dict) and result.get("turnId") not in (None, expected):
+                raise ApiError(409, "steer_unavailable", "Codex không nhận tin vào lượt hiện tại.")
+            self.bridge.db.execute("INSERT INTO prompts VALUES (?,?,?,?)", (sid, pid, digest, pid))
+            user = {"id": pid, "role": "user", "createdAt": now(),
+                    "parts": [{"id": pid + ":text", "type": "text", "text": text}]}
+            self.bridge.store_message(sid, user)
+            self.bridge.db.commit()
+        self.bridge.bus.emit("message.created", sid, user, "codex")
+        return {"id": pid, "accepted": True}
+
     def close(self):
         with self.setup_lock:
             if self.rpc:
@@ -7320,7 +9526,8 @@ class CodexTurn:
         self.items, self.started = {}, now()
         self.emit("session.status", {"status": "busy", "state": "running"})
         result = self.adapter.call("turn/start", {"threadId": self.native, "clientUserMessageId": pid, "cwd": self.workspace,
-            "input": [{"type": "text", "text": text, "text_elements": []}] if text else [], "approvalPolicy": "untrusted",
+            "input": [{"type": "text", "text": text, "text_elements": []}] if text else [],
+            "approvalPolicy": "never" if self.sandbox["type"] == "dangerFullAccess" else "untrusted",
             "approvalsReviewer": "user", "sandboxPolicy": self.sandbox,
             **({"model": model} if model else {})}, images=images)
         turn = result.get("turn", {})
@@ -7392,7 +9599,11 @@ class CodexTurn:
     def finish(self, status, turn=None):
         self.bridge.reject_permissions(self.sid, "Lượt Codex đã kết thúc.", cancelled=True)
         turn = turn or {"status": status, "items": [item for item, _ in self.items.values()]}
-        turn = dict(turn, items=[item for item, _ in self.items.values()])
+        # turn/completed can omit or summarize items; its view does not describe
+        # the full item frames collected from item/started and item/completed.
+        if turn.get("itemsView", "full") not in ("full", "summary", "notLoaded"):
+            raise codex_protocol_error()
+        turn = dict(turn, itemsView="full", items=[item for item, _ in self.items.values()])
         at = timestamp(turn["completedAt"]) if type(turn.get("completedAt")) is int else now()
         final = self.adapter.final_item(turn)
         for item, message in self.items.values():
@@ -7453,13 +9664,18 @@ class TerminalQueue:
 
     PROTOCOL = 1
     LIMIT = 20
+    # Errors of `Bridge.prompt` that only mean "not now": nothing was accepted, so wait.
+    WAIT_CODES = ("session_busy", "terminal_busy", "session_stopping", "session_active", "interrupt_failed")
     AUTO_USER_PREFIXES = (
         "<local-command-caveat>", "<command-name>", "<command-message>", "<command-args>",
         "<local-command-stdout>", "<local-command-stderr>", "<system-reminder>", "[Request interrupted")
 
-    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0, compact_confirm_seconds=60.0):
+    def __init__(self, bridge, directory, tick=1.0, confirm_seconds=10.0, compact_confirm_seconds=60.0,
+                 attach_seconds=30.0):
         self.bridge, self.directory = bridge, Path(directory)
         self.tick, self.confirm_seconds = tick, confirm_seconds
+        self.attach_seconds = attach_seconds
+        self.attaching = {}  # session id -> monotonic start of the one attach we asked for
         self.compact_confirm_seconds = compact_confirm_seconds
         self.wake = threading.Event()
         self.delivery = threading.Lock()
@@ -7473,6 +9689,12 @@ class TerminalQueue:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN mode TEXT NOT NULL DEFAULT 'idle'")
             if "interrupted" not in columns:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0")
+            if "model" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN model TEXT")
+            if "deliverer" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN deliverer TEXT")
+            if "attachments" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN attachments TEXT")
             bridge.db.execute("UPDATE terminal_queue SET state='unknown', error=CASE WHEN text='/compact'"
                               " THEN 'compact_unconfirmed' ELSE 'inject_not_delivered' END WHERE state='sending'")
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -7520,7 +9742,7 @@ class TerminalQueue:
                     path.unlink()
                     path.with_suffix(".sock").unlink()
                     continue
-                if value["backend"] == "claude" and value["protocol"] == self.PROTOCOL:
+                if value["backend"] in ("claude", "agy") and value["protocol"] == self.PROTOCOL:
                     found.append(dict(value, socket=path.with_suffix(".sock")))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -7528,43 +9750,134 @@ class TerminalQueue:
 
     def find(self, session):
         """(socket, status) of the one terminal that runs this exact session, else None."""
-        if session.get("backend") != "claude":
-            return None
-        native = session.get("nativeId", session["id"].split(":")[-1])
-        config = os.path.realpath(self.bridge.accounts[self.bridge.account_for(session)]["configDir"])
-        matches = []
-        for terminal in self.terminals():
-            if os.path.realpath(str(terminal.get("configDir"))) != config:
-                continue
-            try:
-                status = self.call(terminal["socket"], op="status")
-            except (OSError, ValueError):
-                continue
-            if status.get("ok") and status.get("session") == native:
-                matches.append((terminal["socket"], status))
-        # Two terminals on one session: there is no telling which one the user means.
-        return matches[0] if len(matches) == 1 else None
+        backend = session.get("backend")
+        if backend == "claude":
+            native = session.get("nativeId", session["id"].split(":")[-1])
+            config = os.path.realpath(self.bridge.accounts[self.bridge.account_for(session)]["configDir"])
+            matches = []
+            for terminal in self.terminals():
+                if terminal.get("backend") != "claude":
+                    continue
+                if os.path.realpath(str(terminal.get("configDir"))) != config:
+                    continue
+                try:
+                    status = self.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                if status.get("ok") and status.get("session") == native:
+                    matches.append((terminal["socket"], status))
+            # Two terminals on one session: there is no telling which one the user means.
+            return matches[0] if len(matches) == 1 else None
+        if backend == "antigravity":
+            native = self.bridge.agy.conversation(session["id"])
+            if not native:
+                return None
+            session_dir = session.get("directory")
+            session_real = os.path.realpath(session_dir) if isinstance(session_dir, str) and session_dir else None
+            exact_matches = []
+            cwd_matches = []
+            for terminal in self.terminals():
+                if terminal.get("backend") != "agy":
+                    continue
+                try:
+                    status = self.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                if not status.get("ok"):
+                    continue
+                if status.get("session") == native:
+                    exact_matches.append((terminal["socket"], status))
+                elif (status.get("session") is None and session_real and
+                      os.path.realpath(str(terminal.get("cwd", ""))) == session_real):
+                    cwd_matches.append((terminal["socket"], status))
+            if exact_matches:
+                return exact_matches[0] if len(exact_matches) == 1 else None
+            return cwd_matches[0] if len(cwd_matches) == 1 else None
+        return None
 
     def rows(self, sid):
         return [{"id": row[0], "text": row[1], "state": row[2], "error": row[3], "createdAt": row[4],
-                 "mode": row[5]}
+                 "mode": row[5], "deliverer": row[6], "imageCount": self.image_count(row[7])}
                 for row in self.bridge.db.execute(
-                    "SELECT id,text,state,error,created,mode FROM terminal_queue WHERE session=? ORDER BY seq",
-                    (sid,))]
+                    "SELECT id,text,state,error,created,mode,deliverer,attachments FROM terminal_queue"
+                    " WHERE session=? ORDER BY seq", (sid,))]
+
+    @staticmethod
+    def image_count(raw):
+        try:
+            value = json.loads(raw) if raw else []
+        except ValueError:
+            return 0
+        return len(value) if isinstance(value, list) else 0
+
+    def background(self, session):
+        """Whether this Claude session is a background agent the bridge may attach."""
+        if session.get("backend") != "claude":
+            return False
+        try:
+            aid = self.bridge.account_for(session)
+            native = session.get("nativeId") or session["id"].split(":")[-1]
+            return bool(self.bridge.bg_attachments.is_background(aid, native, session))
+        except (KeyError, OSError, ValueError, AttributeError, ApiError):
+            return False
+
+    def resolve(self, session):
+        """(deliverer, terminal) for one session.
+
+        terminal: typed into an rcc pty; bg-attach: a background Claude that the
+        bridge attaches first, then types; runtime: the bridge's own runtime (or
+        Codex app-server) takes the prompt when idle; none: cannot be delivered.
+        A Claude terminal without rcc has no deliverer at all (None).
+        """
+        backend = session.get("backend")
+        if backend == "codex":
+            return "runtime", None
+        terminal = self.find(session)
+        if backend == "antigravity":
+            if terminal:
+                # agy terminals only count when rcc really sees idle/busy; otherwise
+                # there is no safe moment to type.
+                if terminal[1].get("state") in ("idle", "busy", "waiting"):
+                    return "terminal", terminal
+                return "none", terminal
+            if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+                return "none", None
+            return "runtime", None
+        if terminal:
+            return "terminal", terminal
+        if self.background(session):
+            return "bg-attach", None
+        if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+            return None, None
+        return "runtime", None
 
     def list(self, sid):
         session = self.bridge.session(sid, check_recovery=False)
-        terminal = self.find(session)
-        status = terminal[1] if terminal else None
+        deliverer, terminal = self.resolve(session)
+        status = terminal[1] if terminal and deliverer == "terminal" else None
         with self.bridge.lock:
             items = self.rows(session["id"])
+        runtime = self.bridge.runtimes.get(session["id"])
         for item in items:
-            item["reason"] = self.waiting_reason(session, item, status)
-        return {"injectable": True if terminal else None, "items": items}
+            item["reason"] = self.waiting_reason(session, item, status, deliverer, runtime)
+            if item["state"] == "queued" and deliverer:
+                item["deliverer"] = deliverer
+        return {"injectable": True if terminal and deliverer == "terminal" else None,
+                "deliverer": deliverer, "messageQueue": True, "items": items}
 
-    def waiting_reason(self, session, item, status):
+    def waiting_reason(self, session, item, status, deliverer="terminal", runtime=None):
         """Why a queued message cannot be typed/interrupted yet, or None."""
-        if item.get("state") != "queued" or not status:
+        if item.get("state") != "queued":
+            return None
+        if deliverer == "runtime":
+            if runtime is not None and (runtime.status == "busy" or runtime.stopping):
+                return "runtime_busy"
+            if session.get("backend") == "claude" and session.get("liveKind") == "headless" and runtime is None:
+                return "workflow_active"
+            return None
+        if deliverer == "bg-attach":
+            return "attaching"
+        if not status:
             return None
         if status.get("draft") is True:
             return "terminal_draft"
@@ -7577,32 +9890,52 @@ class TerminalQueue:
 
     def add(self, sid, body):
         pid, text, mode = body.get("id"), body.get("text"), body.get("mode", "idle")
+        raw_model = body.get("model")
+        model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+        if model is not None and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", model):
+            raise ApiError(400, "invalid_request", "Model trong hàng đợi không hợp lệ.")
+        attachments = body.get("attachments", [])
+        if (not isinstance(attachments, list) or len(attachments) > MAX_IMAGE_COUNT or
+                not all(isinstance(value, dict) for value in attachments)):
+            raise invalid_attachment("Mỗi tin nhắn chỉ được đính kèm tối đa 5 ảnh.")
         if (not isinstance(pid, str) or not re.fullmatch(r"[\w-]{1,80}", pid) or mode not in ("idle", "now") or
-                not isinstance(text, str) or not text.strip() or len(text.encode("utf-8", "replace")) > 32768):
+                not isinstance(text, str) or not (text.strip() or attachments) or
+                len(text.encode("utf-8", "replace")) > 32768):
             raise ApiError(400, "invalid_request", "Tin nhắn trong hàng đợi không hợp lệ.")
         session = self.bridge.session(sid, check_recovery=False)
         sid = session["id"]
-        terminal = self.find(session)
+        deliverer, terminal = self.resolve(session)
+        encoded_attachments = encode(attachments) if attachments else None
         with self.bridge.lock:
             self.bridge.check_open()
             existing = [row for row in self.rows(sid) if row["id"] == pid]
             if existing:
                 return existing[0]
-            if not terminal:
+            if deliverer is None:
                 raise ApiError(409, "terminal_unavailable", "Phiên này không chạy qua rcc nên app không gõ vào được.")
+            if attachments and deliverer != "runtime" and deliverer != "none":
+                raise ApiError(400, "image_input_unsupported",
+                               "Tin gõ vào terminal chưa gửi được ảnh. Hãy gửi ảnh khi phiên do bridge điều khiển.")
+            if attachments and deliverer == "runtime":
+                if session.get("backend") == "claude" and not CLAUDE_IMAGE_INPUT:
+                    raise ApiError(400, "image_input_unsupported", "Claude Code chưa được xác nhận đọc ảnh trên server này.")
+                if session.get("backend") == "antigravity" and not self.bridge.agy.capabilities.get("imageInput"):
+                    raise ApiError(400, "image_input_unsupported", "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP.")
             with self.bridge.db:
                 # Finished rows are history for the app; keep only the newest few.
                 self.bridge.db.execute(
-                    "DELETE FROM terminal_queue WHERE session=? AND state='delivered' AND seq NOT IN "
+                    "DELETE FROM terminal_queue WHERE session=? AND state IN ('delivered','failed') AND seq NOT IN "
                     "(SELECT seq FROM terminal_queue WHERE session=? ORDER BY seq DESC LIMIT ?)",
                     (sid, sid, self.LIMIT))
                 if self.bridge.db.execute("SELECT count(*) FROM terminal_queue WHERE session=? AND state='queued'",
                                           (sid,)).fetchone()[0] >= self.LIMIT:
                     raise ApiError(409, "queue_full", "Hàng đợi đã đầy; hãy huỷ bớt tin.")
+                state, error = ("failed", "agy_terminal_unsupported") if deliverer == "none" else ("queued", None)
                 self.bridge.db.execute(
-                    "INSERT INTO terminal_queue (id,session,text,state,created,mode)"
-                    " VALUES (?,?,?,'queued',?,?)", (pid, sid, text, now(), mode))
-        if mode == "now":
+                    "INSERT INTO terminal_queue (id,session,text,state,error,created,mode,model,deliverer,attachments)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (pid, sid, text, state, error, now(), mode, model, deliverer, encoded_attachments))
+        if deliverer == "terminal" and mode == "now":
             self.interrupt_queued(session, terminal)
         self.wake.set()
         with self.bridge.lock:
@@ -7653,24 +9986,26 @@ class TerminalQueue:
                 "SELECT seq,interrupted FROM terminal_queue WHERE session=? AND state='queued'"
                 " AND mode='now' ORDER BY seq LIMIT 1", (sid,)).fetchone()
         if not row or row[1] or not self.responded(session):
-            return  # The oldest `now` message already had its one Escape.
+            return False  # The oldest `now` message already had its one Escape.
         # Claim the attempt first, so a concurrent add/worker cannot Escape twice.
         with self.bridge.lock, self.bridge.db:
             claimed = self.bridge.db.execute(
                 "UPDATE terminal_queue SET interrupted=1 WHERE seq=? AND state='queued' AND interrupted=0",
                 (row[0],)).rowcount
         if not claimed:
-            return
+            return False
         try:
             reply = self.call(terminal[0], op="interrupt")
         except (OSError, ValueError):
-            return  # It may have reached the terminal; never risk a second Escape.
+            return False  # It may have reached the terminal; never risk a second Escape.
         if not reply.get("ok"):
             # rcc refuses before writing, so a later tick may try again.
             with self.bridge.lock, self.bridge.db:
                 self.bridge.db.execute(
                     "UPDATE terminal_queue SET interrupted=0 WHERE seq=? AND state='queued' AND interrupted=1",
                     (row[0],))
+            return False
+        return True
 
     def cancel(self, sid, pid):
         sid = self.bridge.session(sid, check_recovery=False)["id"]
@@ -7690,13 +10025,22 @@ class TerminalQueue:
                                           (state, error, seq, expected)).rowcount
 
     def transcript(self, session):
+        if session.get("backend") == "antigravity":
+            native = self.bridge.agy.conversation(session["id"])
+            if not native:
+                return None
+            path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                    native / ".system_generated" / "logs" / "transcript.jsonl")
+            return path if path.exists() else None
         files = self.bridge.file_accounts[self.bridge.account_for(session)]
         native = files.find(session.get("nativeId", session["id"].split(":")[-1]))
         return Path(native[1]) if native else None
 
     @staticmethod
     def compact_acknowledged(row):
-        """A slash command row or compact boundary proves `/compact` reached Claude."""
+        """A slash command row, checkpoint, or compact boundary proves `/compact` reached the CLI."""
+        if row.get("type") == "CHECKPOINT":
+            return True
         if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
             return True
         if row.get("type") != "user" or row.get("isSidechain"):
@@ -7728,6 +10072,10 @@ class TerminalQueue:
                         row = json.loads(raw)
                         if compact and self.compact_acknowledged(row):
                             return True
+                        if row.get("type") == "USER_INPUT" and isinstance(row.get("content"), str):
+                            if wanted in " ".join(row["content"].split()):
+                                return True
+                            continue
                         if row.get("type") != "user" or row.get("isSidechain"):
                             continue
                         content = row["message"]["content"]
@@ -7751,6 +10099,10 @@ class TerminalQueue:
         Escape before that makes Claude put the old prompt back into the input
         box, where the next message would be appended to it.
         """
+        if session.get("backend") == "antigravity":
+            # Antigravity does not restore the previous prompt into the input
+            # box on Escape, so interrupting a busy turn is always safe.
+            return True
         try:
             path = self.transcript(session)
             with path.open("rb") as stream:
@@ -7761,9 +10113,18 @@ class TerminalQueue:
         for raw in reversed(lines):
             try:
                 row = json.loads(raw)
+                kind = row.get("type")
+                if kind == "PLANNER_RESPONSE":
+                    if ((isinstance(row.get("content"), str) and row["content"].strip()) or
+                            (isinstance(row.get("thought"), str) and row["thought"].strip()) or
+                            row.get("tool_calls") or row.get("toolCalls")):
+                        return True
+                    continue
+                if kind == "USER_INPUT":
+                    return False
                 if (row.get("isSidechain") or row.get("isMeta") or
                         row.get("isVisibleInTranscriptOnly") is True or
-                        row.get("type") not in ("user", "assistant")):
+                        kind not in ("user", "assistant")):
                     continue
                 content = row["message"]["content"]
                 if row["type"] == "assistant":
@@ -7788,6 +10149,19 @@ class TerminalQueue:
             text = ""
         return text.lstrip().startswith(cls.AUTO_USER_PREFIXES)
 
+    def fail_session(self, sid, reason):
+        """Waiting messages of a session that can no longer take them become failed."""
+        self.attaching.pop(sid, None)
+        with self.bridge.lock, self.bridge.db:
+            return self.bridge.db.execute(
+                "UPDATE terminal_queue SET state='failed', error=? WHERE session=? AND state='queued'",
+                (reason[:40], sid)).rowcount
+
+    def set_deliverer(self, seq, deliverer):
+        with self.bridge.lock, self.bridge.db:
+            self.bridge.db.execute("UPDATE terminal_queue SET deliverer=? WHERE seq=? AND state='queued'",
+                                   (deliverer, seq))
+
     def deliver(self):
         """Try the oldest waiting message of each session once."""
         with self.delivery:
@@ -7795,48 +10169,188 @@ class TerminalQueue:
                 if self.bridge.closed.is_set():
                     return
                 waiting = {}
-                for seq, sid, text, mode in self.bridge.db.execute(
-                        "SELECT seq,session,text,mode FROM terminal_queue WHERE state='queued' ORDER BY seq"):
+                for seq, sid, text, mode, model, attachments in self.bridge.db.execute(
+                        "SELECT seq,session,text,mode,model,attachments FROM terminal_queue"
+                        " WHERE state='queued' ORDER BY seq"):
                     current = waiting.get(sid)
                     if current is None or (mode == "now" and current[2] != "now"):
-                        waiting[sid] = (seq, text, mode)
-            for sid, (seq, text, _mode) in waiting.items():
+                        waiting[sid] = (seq, text, mode, model, attachments)
+            for sid, row in waiting.items():
                 try:
                     session = self.bridge.session(sid, check_recovery=False)
-                    terminal = self.find(session)
-                    if not terminal:
-                        continue
-                    self.interrupt_queued(session, terminal)
-                    if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
-                        continue
-                    path = self.transcript(session)
-                    if path is None:
-                        continue
-                    offset = path.stat().st_size
+                except ApiError as error:
+                    if error.code == "session_not_found":
+                        self.fail_session(sid, "session_closed")
+                    continue
+                except (OSError, KeyError):
+                    continue
+                if session.get("archived"):
+                    self.fail_session(sid, "session_archived")
+                    continue
+                try:
+                    self.deliver_one(session, sid, *row)
                 except (ApiError, OSError, KeyError):
                     continue
-                if not self.mark(seq, "sending", expected="queued"):
-                    continue  # Cancelled meanwhile.
-                try:
-                    reply = self.call(terminal[0], op="send", text=text)
-                except (OSError, ValueError):
-                    self.mark(seq, "unknown", "inject_not_delivered")
-                    continue
-                if reply.get("ok"):
-                    if self.delivered(path, offset, text, compact=text == "/compact"):
-                        self.mark(seq, "delivered")
-                    elif text == "/compact":
-                        # The command was typed exactly once. A slow native
-                        # compaction is unknown, not a delivery failure.
-                        self.mark(seq, "unknown", "compact_unconfirmed")
-                    else:
-                        self.mark(seq, "unknown", "inject_not_delivered")
-                elif reply.get("typed") is False and reply.get("error") in ("terminal_busy", "terminal_draft"):
-                    self.mark(seq, "queued")  # Nothing was typed, so it is safe to wait.
+
+    def deliver_one(self, session, sid, seq, text, mode, model, attachments):
+        deliverer, terminal = self.resolve(session)
+        if deliverer == "bg-attach":
+            terminal = self.attach_background(session)
+            if terminal is None:
+                self.set_deliverer(seq, "bg-attach")
+                return
+            deliverer = "terminal"
+        else:
+            self.attaching.pop(sid, None)
+        if deliverer is None:
+            self.fail_session(sid, "terminal_unavailable")
+        elif deliverer == "none":
+            self.fail_session(sid, "agy_terminal_unsupported")
+        elif deliverer == "runtime":
+            self.set_deliverer(seq, "runtime")
+            self.deliver_runtime(session, sid, seq, text, mode, model, attachments)
+        else:
+            self.set_deliverer(seq, "terminal")
+            self.deliver_terminal(session, sid, seq, text, mode, model, terminal, attachments)
+
+    def attach_background(self, session):
+        """The terminal of a background Claude, attaching it once; None while waiting or failed."""
+        sid = session["id"]
+        started = self.attaching.get(sid)
+        if started is None:
+            try:
+                self.bridge.bg_attachments.attach(session)
+            except ApiError as error:
+                self.fail_session(sid, error.code if error.code.startswith("attach") else "attach_" + error.code)
+                return None
+            self.attaching[sid] = time.monotonic()
+            started = self.attaching[sid]
+        terminal = self.find(session)
+        if terminal:
+            self.attaching.pop(sid, None)
+            return terminal
+        if time.monotonic() - started > self.attach_seconds:
+            # One attach per message window: stop what we started so nothing lingers.
+            try:
+                self.bridge.bg_attachments.detach(session)
+            except (ApiError, OSError):
+                pass
+            self.fail_session(sid, "attach_timeout")
+        return None
+
+    def deliver_runtime(self, session, sid, seq, text, mode, model, attachments):
+        """Wait for the runtime to be idle, then hand the message to the bridge prompt path."""
+        backend = session.get("backend")
+        runtime = self.bridge.runtimes.get(sid)
+        busy = runtime is not None and (runtime.status == "busy" or runtime.stopping)
+        if backend == "claude" and session.get("liveKind") == "headless" and runtime is None:
+            return  # A workflow owns it; typing over its transcript could lose messages.
+        if busy and mode != "now":
+            return
+        if not self.mark(seq, "sending", expected="queued"):
+            return  # Cancelled meanwhile.
+        images = json.loads(attachments) if attachments else []
+        body = {"id": self.item_id(seq), "text": text}
+        if model:
+            body["model"] = model
+        if images:
+            body["attachments"] = images
+        if session.get("liveKind") != "headless":
+            body["confirmActive"] = True
+        try:
+            if busy:
+                # `now`: Codex takes steer without stopping the turn; the rest stop first.
+                if backend == "codex" and not images and self.steer_codex(sid, body["id"], text, model):
+                    self.mark(seq, "delivered")
+                    self.bridge.bus.emit("message.refresh", sid, {"source": "message_queue"}, backend)
+                    return
+                self.bridge.interrupt(sid)
+            self.bridge.prompt(sid, body)
+        except ApiError as error:
+            if error.code in self.WAIT_CODES:
+                self.mark(seq, "queued")  # Nothing was accepted; wait for the next turn gap.
+            else:
+                self.mark(seq, "failed", error.code[:40])
+            return
+        except Exception as error:  # Unknown outcome: never send it again.
+            self.bridge.log.info("message.queue_error type=%s", type(error).__name__)
+            self.mark(seq, "unknown", "inject_not_delivered")
+            return
+        self.mark(seq, "delivered")
+        self.bridge.bus.emit("message.refresh", sid, {"source": "message_queue"}, backend)
+        self.bridge.log.info("message.queue attempt session=%s", sid.split(":")[-1][:8])
+
+    def item_id(self, seq):
+        with self.bridge.lock:
+            return self.bridge.db.execute("SELECT id FROM terminal_queue WHERE seq=?", (seq,)).fetchone()[0]
+
+    def steer_codex(self, sid, pid, text, model):
+        try:
+            self.bridge.codex.steer(sid, pid, text, model)
+            return True
+        except ApiError:
+            return False  # Not accepted, so the interrupt + start path may take over.
+
+    def deliver_terminal(self, session, sid, seq, text, _mode, model, terminal, attachments=None):
+        if attachments:
+            self.mark_queued_failed(seq, "image_input_unsupported")
+            return
+        try:
+            did_interrupt = bool(self.interrupt_queued(session, terminal))
+            if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                if _mode == "now" and did_interrupt:
+                    for _ in range(6):
+                        self.bridge.closed.wait(0.25)
+                        terminal = self.find(session)
+                        if not terminal or (terminal[1].get("state") == "idle" and terminal[1].get("draft") is False):
+                            break
+                    if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                        return
                 else:
-                    # The text may be sitting in the input box: never type it again.
-                    self.mark(seq, "failed", str(reply.get("error") or "inject_not_delivered")[:40])
-                self.bridge.log.info("terminal.queue attempt session=%s", sid.split(":")[-1][:8])
+                    return
+            path = self.transcript(session)
+            if path is None:
+                return
+            offset = path.stat().st_size
+        except (ApiError, OSError, KeyError):
+            return
+        if not self.mark(seq, "sending", expected="queued"):
+            return  # Cancelled meanwhile.
+        try:
+            if session.get("backend") == "antigravity" and isinstance(model, str) and model:
+                native = self.bridge.agy.conversation(sid)
+                current_model = (self.bridge.agy.last_transcript_model(native) if native else None) or session.get("model")
+                if current_model != model:
+                    self.call(terminal[0], op="send", text="/model " + model)
+                    self.bridge.closed.wait(0.4)
+            reply = self.call(terminal[0], op="send", text=text)
+        except (OSError, ValueError):
+            self.mark(seq, "unknown", "inject_not_delivered")
+            return
+        if reply.get("ok"):
+            if self.delivered(path, offset, text, compact=text == "/compact"):
+                self.mark(seq, "delivered")
+                self.bridge.bus.emit(
+                    "message.refresh",
+                    sid,
+                    {"source": "terminal_queue"},
+                    session.get("backend", "claude"),
+                )
+            elif text == "/compact":
+                # The command was typed exactly once. A slow native
+                # compaction is unknown, not a delivery failure.
+                self.mark(seq, "unknown", "compact_unconfirmed")
+            else:
+                self.mark(seq, "unknown", "inject_not_delivered")
+        elif reply.get("typed") is False and reply.get("error") in ("terminal_busy", "terminal_draft"):
+            self.mark(seq, "queued")  # Nothing was typed, so it is safe to wait.
+        else:
+            # The text may be sitting in the input box: never type it again.
+            self.mark(seq, "failed", str(reply.get("error") or "inject_not_delivered")[:40])
+        self.bridge.log.info("terminal.queue attempt session=%s", sid.split(":")[-1][:8])
+
+    def mark_queued_failed(self, seq, reason):
+        self.mark(seq, "failed", reason, expected="queued")
 
     def run(self):
         while not self.bridge.closed.is_set():
@@ -8753,6 +11267,12 @@ class LiveSessionWatcher:
             cursor = entry.get("probe_cursor", 0) % max(1, len(files))
             batch = (files[cursor:cursor + self.FILE_BUDGET] + files[:cursor])[:min(self.FILE_BUDGET, len(files))]
             entry["probe_cursor"] = cursor + len(batch)
+            if spec["kind"] == "antigravity-transcript" and len(files) > len(batch):
+                seen = {name for name, _ in batch}
+                recent = sorted(files, key=lambda item: item[1][0], reverse=True)[:16]
+                for item in recent:
+                    if item[0] not in seen:
+                        batch.append(item)
             for name, fingerprint in batch:
                 try:
                     info = os.stat(name)
@@ -8778,6 +11298,10 @@ class LiveSessionWatcher:
     def _opencode_match(name):
         return bool(re.fullmatch(r"ses_[\w-]+\.json", name))
 
+    @staticmethod
+    def _antigravity_transcript_match(name):
+        return name == "transcript.jsonl"
+
     def _specs(self, registry_only=False):
         specs = []
         with self.bridge.lock:
@@ -8798,9 +11322,12 @@ class LiveSessionWatcher:
         codex_root = Path(codex_home) if codex_home else home / ".codex"
         specs.append({"kind": "codex", "root": codex_root / "sessions", "depth": 3,
                       "match": self._codex_match, "backend": "codex", "account": None})
-        data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
-        specs.append({"kind": "opencode", "root": data / "opencode" / "storage" / "session", "depth": 2,
+        specs.append({"kind": "opencode", "root": self.bridge._opencode_storage() / "session", "depth": 2,
                       "match": self._opencode_match, "backend": "opencode", "account": None})
+        agy_brain = home / ".gemini" / "antigravity-cli" / "brain"
+        if agy_brain.is_dir():
+            specs.append({"kind": "antigravity-transcript", "root": agy_brain, "depth": 3,
+                          "match": self._antigravity_transcript_match, "backend": "antigravity", "account": None})
         agy = os.environ.get("RC_AGY_HOME")
         roots = [Path(agy)] if agy else [home / name for name in
                 (".antigravity", ".config/antigravity", ".local/share/antigravity", ".local/state/antigravity")]
@@ -8932,6 +11459,16 @@ class LiveSessionWatcher:
         if kind == "opencode":
             match = re.fullmatch(r"(ses_[\w-]+)\.json", path.name)
             return match.group(1) if match else None
+        if kind == "antigravity-transcript":
+            native = self._antigravity_uuid(path)
+            return "agy:" + native if native else None
+        return None
+
+    @staticmethod
+    def _antigravity_uuid(path):
+        for part in reversed(path.parts[:-1]):
+            if re.fullmatch(UUID_PATTERN, part):
+                return part
         return None
 
     def _handle(self, spec, path, info):
@@ -8945,6 +11482,8 @@ class LiveSessionWatcher:
                 self._codex_file(path, info)
             elif kind == "opencode":
                 self._opencode_file(path, info)
+            elif kind == "antigravity-transcript":
+                self._antigravity_transcript(path, info)
             elif kind == "antigravity":
                 self._antigravity()
         except Exception:
@@ -8979,7 +11518,21 @@ class LiveSessionWatcher:
             value.pop("title", None)
         return value
 
-    def _emit(self, backend, sid, value, fingerprint):
+    def _emit_message_refresh(self, backend, sid, source="transcript"):
+        with self.bridge.lock:
+            if self.bridge.closed.is_set():
+                return
+            runtime = self.bridge.runtimes.get(sid)
+            if runtime is not None and (runtime.status == "busy" or runtime.stopping):
+                return
+        self.bridge.bus.emit("message.refresh", sid, {"source": source}, backend)
+        if backend in ("antigravity", "claude"):
+            try:
+                self.bridge.sync_terminal_question(backend, sid)
+            except Exception:
+                pass
+
+    def _emit(self, backend, sid, value, fingerprint, emit_refresh=False):
         key = self._key(backend, sid)
         created = key not in self.known
         if not created and self.known.get(key) == fingerprint:
@@ -8990,6 +11543,8 @@ class LiveSessionWatcher:
         value = self._session_value(sid, value)
         self.bridge.bus.emit("session.created" if created else "session.updated",
                              sid, value, backend)
+        if emit_refresh and not created:
+            self._emit_message_refresh(backend, sid)
 
     def _claude_transcript(self, spec, path, info):
         aid = spec["account"]
@@ -9036,7 +11591,7 @@ class LiveSessionWatcher:
             self.bridge._note_session(value)
             value = self.bridge.classify_session(value, owned is not None,
                                                  tree_known=tree_known)
-        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
+        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size), emit_refresh=True)
         # A parent that arrives after its child resolves the edge now and
         # republishes the child instead of leaving it stuck at the root.
         for child_key in self.bridge._resolve_tree_pending(native):
@@ -9131,7 +11686,7 @@ class LiveSessionWatcher:
                 title = stored.get("title")
                 if isinstance(title, str) and not temporary_session_title(title):
                     value["title"] = title
-        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
+        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size), emit_refresh=True)
 
     def _codex_file(self, path, info):
         match = re.search(UUID_PATTERN, path.name)
@@ -9151,7 +11706,7 @@ class LiveSessionWatcher:
         except Exception:
             return
         if isinstance(value, dict):
-            self._emit("codex", sid, value, (info.st_mtime_ns, info.st_size))
+            self._emit("codex", sid, value, (info.st_mtime_ns, info.st_size), emit_refresh=True)
 
     def _opencode_file(self, path, info):
         match = re.fullmatch(r"(ses_[\w-]+)\.json", path.name)
@@ -9211,7 +11766,20 @@ class LiveSessionWatcher:
             except Exception:
                 pass
         self._emit("opencode", sid, self.bridge.apply_lane_title(value),
-                   (info.st_mtime_ns, info.st_size))
+                   (info.st_mtime_ns, info.st_size), emit_refresh=True)
+
+    def _antigravity_transcript(self, path, info):
+        native = self._antigravity_uuid(path)
+        if not native:
+            return
+        with self.bridge.lock:
+            self.bridge.check_open()
+            row = self.bridge.db.execute(
+                "SELECT session FROM agy_sessions WHERE conversation=?", (native,)
+            ).fetchone()
+        sid = row[0] if row else "agy:" + native
+        self._emit_message_refresh("antigravity", sid)
+        self._antigravity()
 
     def _antigravity(self, baseline=False):
         with self.bridge.lock:
@@ -9224,11 +11792,12 @@ class LiveSessionWatcher:
             if not isinstance(value, dict):
                 continue
             fingerprint = (value.get("updatedAt"), value.get("title"),
-                           value.get("status"), value.get("state"))
+                           value.get("status"), value.get("state"),
+                           value.get("model"), value.get("liveOnTerminal"))
             if baseline:
                 self.known.setdefault(self._key("antigravity", sid), fingerprint)
             else:
-                self._emit("antigravity", sid, value, fingerprint)
+                self._emit("antigravity", sid, value, fingerprint, emit_refresh=True)
 
     def _process_hints(self):
         now = time.monotonic()
@@ -9393,15 +11962,53 @@ class OpenCodePermissions:
     """OpenCode 1.x global SSE envelope: {directory, payload:{type,properties}}."""
     def __init__(self, bridge):
         self.bridge = bridge
+        self.stopped = threading.Event()
+        self.transport_lock = threading.Lock()
+        self.sockets = set()
         self.thread = threading.Thread(target=self.run, name="opencode-permissions", daemon=True)
 
     def start(self):
         self.thread.start()
 
+    @staticmethod
+    def cancel_socket(connection):
+        # HTTPResponse.close() can wait on the buffered reader's lock. Shutdown
+        # the socket instead; its owner unwinds and closes the response itself.
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    @contextmanager
+    def request(self, request, sse=False):
+        if self.stopped.is_set() or self.bridge.closed.is_set():
+            raise URLError("Bridge closing")
+        # Connection/header acquisition is bounded separately from SSE idle
+        # reads. A response arriving after stop must never enter the consumer.
+        with urlopen(request, timeout=2) as response:
+            connection = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+            with self.transport_lock:
+                stopped = self.stopped.is_set() or self.bridge.closed.is_set()
+                if connection is not None and not stopped:
+                    if sse:
+                        connection.settimeout(35)
+                    self.sockets.add(connection)
+            try:
+                if stopped:
+                    if connection is not None:
+                        self.cancel_socket(connection)
+                    raise URLError("Bridge closing")
+                yield response
+            finally:
+                with self.transport_lock:
+                    self.sockets.discard(connection)
+
     def consume(self, stream):
+        if self.stopped.is_set() or self.bridge.closed.is_set():
+            return
         data = []
         for line in stream:
-            if self.bridge.closed.is_set():
+            if self.stopped.is_set() or self.bridge.closed.is_set():
                 return
             if len(line) > MAX_RECORD:
                 raise ValueError("Oversized OpenCode event")
@@ -9416,6 +12023,8 @@ class OpenCodePermissions:
                 payload = event.get("payload", event)
                 kind = payload.get("type")
                 if kind == "server.connected":
+                    if self.bridge.bypass_enabled():
+                        self.bridge.opencode_full_sweep = True
                     self.bridge.sweep_opencode_automation()
                 elif kind in ("session.created", "session.updated"):
                     properties = payload.get("properties", {})
@@ -9428,21 +12037,304 @@ class OpenCodePermissions:
                     self.bridge.process_opencode_permission(row, directory)
 
     def run(self):
-        while not self.bridge.closed.is_set():
+        while not self.stopped.is_set() and not self.bridge.closed.is_set():
             try:
                 base = self.bridge.opencode_base()
                 if base:
-                    with urlopen(Request(base + "/global/event", headers={"Accept": "text/event-stream"}),
-                                 timeout=35) as stream:
+                    with self.request(Request(base + "/global/event", headers={"Accept": "text/event-stream"}),
+                                      sse=True) as stream:
                         self.consume(stream)
-            except (OSError, ValueError, TypeError, AttributeError, URLError):
+            except (OSError, ValueError, TypeError, AttributeError, URLError, HTTPException):
                 pass  # No event bodies or server credentials in logs.
-            self.bridge.closed.wait(1)
+            if not self.bridge.closed.is_set():
+                self.stopped.wait(1)
 
     def close(self):
-        # The daemon can be blocked in a bounded native read; consume checks
-        # closed before touching SQLite after the read wakes up.
-        self.thread.join(timeout=1)
+        with self.transport_lock:
+            self.stopped.set()
+            connections = list(self.sockets)
+        for connection in connections:
+            self.cancel_socket(connection)
+        # No Bridge.lock while joining. Even if connection/header acquisition
+        # outlasts this join, every subsequent native DB section checks closed
+        # under the same lock as DB close; a timed join is not a lifecycle fence.
+        if self.thread.ident is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=1)
+
+
+def _parse_proc_stat_cpu(text):
+    """Parse aggregate CPU (total, idle) jiffies from /proc/stat text."""
+    for line in text.splitlines():
+        if line.startswith("cpu "):
+            parts = line.split()[1:]
+            values = []
+            for token in parts:
+                try:
+                    values.append(int(token))
+                except ValueError:
+                    return None
+            if len(values) < 4:
+                return None
+            idle = values[3] + (values[4] if len(values) > 4 else 0)
+            total = sum(values)
+            return total, idle
+    return None
+
+
+def _compute_cpu_percent(prev_sample, curr_sample):
+    """Compute CPU utilization percentage (0..100) from two (total, idle) samples."""
+    if not prev_sample or not curr_sample:
+        return None
+    delta_total = curr_sample[0] - prev_sample[0]
+    delta_idle = curr_sample[1] - prev_sample[1]
+    if delta_total <= 0:
+        return 0.0
+    busy = max(0, delta_total - delta_idle)
+    return round(min(100.0, max(0.0, (busy / delta_total) * 100.0)), 1)
+
+
+def _parse_proc_meminfo(text):
+    """Parse RAM and Swap metrics (in bytes) from /proc/meminfo text."""
+    values = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        tokens = rest.strip().split()
+        if not tokens:
+            continue
+        try:
+            amount = int(tokens[0])
+        except ValueError:
+            continue
+        unit = tokens[1].lower() if len(tokens) > 1 else "kb"
+        values[key] = amount * 1024 if unit == "kb" else amount
+    total = values.get("MemTotal", 0)
+    if "MemAvailable" in values:
+        available = values["MemAvailable"]
+    else:
+        available = values.get("MemFree", 0) + values.get("Buffers", 0) + values.get("Cached", 0)
+    available = min(total, max(0, available))
+    used = max(0, total - available)
+    percent = round((used / total) * 100.0, 1) if total > 0 else 0.0
+    swap_total = values.get("SwapTotal", 0)
+    swap_free = min(swap_total, max(0, values.get("SwapFree", 0)))
+    swap_used = max(0, swap_total - swap_free)
+    swap_percent = round((swap_used / swap_total) * 100.0, 1) if swap_total > 0 else 0.0
+    return {
+        "totalBytes": total,
+        "usedBytes": used,
+        "availableBytes": available,
+        "percent": percent,
+        "swapTotalBytes": swap_total,
+        "swapUsedBytes": swap_used,
+        "swapPercent": swap_percent,
+    }
+
+
+def _parse_ps_processes(text, limit=5):
+    """Parse `ps -eo pid=,comm=,pcpu=,rss=` into topCpu and topMemory lists."""
+    rows = []
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            cpu = float(parts[-2])
+            rss_kb = int(parts[-1])
+        except ValueError:
+            continue
+        name = " ".join(parts[1:-2]).strip()
+        if not name or name == "ps":
+            continue
+        if rss_kb <= 0 and cpu <= 0:
+            continue
+        rows.append({
+            "pid": pid,
+            "name": name,
+            "cpuPercent": round(cpu, 1),
+            "memoryBytes": rss_kb * 1024,
+        })
+    top_cpu = sorted(rows, key=lambda r: (r["cpuPercent"], r["memoryBytes"]), reverse=True)[:limit]
+    top_mem = sorted(rows, key=lambda r: (r["memoryBytes"], r["cpuPercent"]), reverse=True)[:limit]
+    return top_cpu, top_mem
+
+
+def _read_os_pretty_name():
+    try:
+        for line in Path("/etc/os-release").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    try:
+        uname = os.uname()
+        return f"{uname.sysname} {uname.release}"
+    except AttributeError:
+        return sys.platform
+
+
+def _read_cpu_temperature():
+    """Return CPU temperature in Celsius from Linux thermal/hwmon sysfs, or None."""
+    preferred = ("x86_pkg_temp", "coretemp", "k10temp", "zenpower", "cpu-thermal", "soc_thermal", "acpitz")
+    candidates = []
+    thermal_root = Path("/sys/class/thermal")
+    if thermal_root.is_dir():
+        for zone in sorted(thermal_root.glob("thermal_zone*")):
+            try:
+                raw_temp = int((zone / "temp").read_text(encoding="utf-8").strip())
+                zone_type = (zone / "type").read_text(encoding="utf-8").strip().lower()
+            except (OSError, ValueError):
+                continue
+            temp_c = raw_temp / 1000.0 if raw_temp > 1000 else float(raw_temp)
+            if 5.0 <= temp_c <= 125.0:
+                rank = next((i for i, name in enumerate(preferred) if name in zone_type), len(preferred))
+                candidates.append((rank, -temp_c, round(temp_c, 1)))
+    if not candidates:
+        hwmon_root = Path("/sys/class/hwmon")
+        if hwmon_root.is_dir():
+            for hw in sorted(hwmon_root.glob("hwmon*")):
+                try:
+                    name = (hw / "name").read_text(encoding="utf-8").strip().lower()
+                except OSError:
+                    name = ""
+                if not any(tag in name for tag in ("coretemp", "k10temp", "zenpower", "cpu", "acpitz")):
+                    continue
+                for temp_file in sorted(hw.glob("temp*_input")):
+                    try:
+                        raw_temp = int(temp_file.read_text(encoding="utf-8").strip())
+                    except (OSError, ValueError):
+                        continue
+                    temp_c = raw_temp / 1000.0 if raw_temp > 1000 else float(raw_temp)
+                    if 5.0 <= temp_c <= 125.0:
+                        candidates.append((0, -temp_c, round(temp_c, 1)))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][2]
+
+
+def _read_battery_status():
+    """Return battery dict {percent, status} if present, else None."""
+    ps_root = Path("/sys/class/power_supply")
+    if not ps_root.is_dir():
+        return None
+    for entry in sorted(ps_root.glob("BAT*")):
+        try:
+            capacity = int((entry / "capacity").read_text(encoding="utf-8").strip())
+            status = (entry / "status").read_text(encoding="utf-8").strip()
+            return {"percent": max(0, min(100, capacity)), "status": status}
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _read_disk_usage():
+    """Return disk usage for / and /home (if /home is on a separate filesystem)."""
+    disks = []
+    seen_devs = set()
+    for mount in ("/", "/home"):
+        try:
+            st = os.stat(mount)
+            if st.st_dev in seen_devs:
+                continue
+            seen_devs.add(st.st_dev)
+            usage = shutil.disk_usage(mount)
+        except OSError:
+            continue
+        percent = round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0
+        disks.append({
+            "mount": mount,
+            "totalBytes": usage.total,
+            "usedBytes": usage.used,
+            "freeBytes": usage.free,
+            "percent": percent,
+        })
+    return disks
+
+
+class LockMeter:
+    """Bridge.lock plus the time one background tick spent waiting for and holding it.
+
+    One meter belongs to one tick on one thread. Re-entrant holds inside an outer
+    hold are not counted twice, so `held_ms` is the time light HTTP routes were
+    excluded from the lock. It never guards anything itself.
+    """
+    __slots__ = ("lock", "depth", "wait_ms", "held_ms", "max_held_ms")
+
+    def __init__(self, lock):
+        self.lock, self.depth = lock, 0
+        self.wait_ms = self.held_ms = self.max_held_ms = 0.0
+
+    @contextmanager
+    def hold(self):
+        started = time.monotonic()
+        with self.lock:
+            now = time.monotonic()
+            self.wait_ms += (now - started) * 1000
+            if self.depth:
+                yield
+                return
+            self.depth += 1
+            try:
+                yield
+            finally:
+                self.depth -= 1
+                held = (time.monotonic() - now) * 1000
+                self.held_ms += held
+                self.max_held_ms = max(self.max_held_ms, held)
+
+
+class PendingPermissions(dict):
+    """Pending permission cards. Light readers take no lock at all.
+
+    Writers normally hold Bridge.lock, but the CLI reader thread's turn end
+    (``reject_permissions``) cannot: a lock holder may be waiting for that process.
+    So every mutation from any thread also takes this tiny writer lock and then
+    republishes ``snapshot``, an immutable tuple of the current entries. Readers
+    only read that tuple, never the dict. Lock order is Bridge.lock -> writer lock;
+    the writer lock never wraps anything but one dict mutation.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._writers = threading.Lock()
+        self.snapshot = ()
+
+    def _write(self, action):
+        with self._writers:
+            result = action()
+            self.snapshot = tuple(self.values())
+        return result
+
+    def __setitem__(self, key, value):
+        self._write(lambda: dict.__setitem__(self, key, value))
+
+    def __delitem__(self, key):
+        self._write(lambda: dict.__delitem__(self, key))
+
+    def pop(self, *args):
+        return self._write(lambda: dict.pop(self, *args))
+
+    def popitem(self):
+        return self._write(lambda: dict.popitem(self))
+
+    def update(self, *args, **kwargs):
+        self._write(lambda: dict.update(self, *args, **kwargs))
+
+    def setdefault(self, *args):
+        return self._write(lambda: dict.setdefault(self, *args))
+
+    def clear(self):
+        self._write(lambda: dict.clear(self))
+
+
+# Light reads wait at most this long for Bridge.lock when they already have a
+# published answer; a longer hold means a background tick is running.
+LIGHT_LOCK_WAIT = 0.2
+_TERMINAL_SYNC_LOCK = threading.Lock()
+_TREE_SYNC_LOCK = threading.Lock()  # Guard display-tree row caches; never taken with Bridge.lock.
 
 
 class Bridge:
@@ -9455,6 +12347,11 @@ class Bridge:
     background_pending = ()
     _native_map_generation = 0
     _native_map_cache = None
+    _cpu_sample = None
+    # Readers that never take Bridge.lock tolerate fixtures that skip __init__.
+    # The coalescing flag of the background terminal-question probe; the module
+    # lock below only guards this one boolean (never taken with Bridge.lock held).
+    terminal_sync_running = False
 
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -9529,6 +12426,17 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS session_automation (
                     id TEXT PRIMARY KEY, auto_access INTEGER, auto_merge INTEGER);
+                CREATE TABLE IF NOT EXISTS automation_rules (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    pattern TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    directory TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    preset TEXT,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS opencode_automation_sent (
                     session TEXT, request TEXT, PRIMARY KEY(session,request));
                 CREATE TABLE IF NOT EXISTS opencode_automation_completed (
@@ -9561,12 +12469,28 @@ class Bridge:
                     self.db.execute("ALTER TABLE session_flags ADD COLUMN " + name + " " + kind)
             self.db.execute("UPDATE session_flags SET archive_activity=? WHERE archived=1 AND archive_activity IS NULL",
                             (time.time(),))
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS prompt_queue ("
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "session TEXT NOT NULL,"
+                "id TEXT NOT NULL,"
+                "text TEXT NOT NULL,"
+                "model TEXT,"
+                "digest TEXT NOT NULL,"
+                "created REAL NOT NULL,"
+                "UNIQUE(session, id))"
+            )
             self.db.commit()
         with self.lock:
             self.force_closed = {row[0]: row[1] for row in self.db.execute(
                 "SELECT id,force_closed_at FROM session_flags WHERE archived=1 AND force_closed_at IS NOT NULL")}
         self.legacy_projects = projects is not None
         self.home = Path(home or Path.home())
+        # An explicit HOME is an isolated profile. Only the default daemon
+        # profile inherits ambient XDG; bind the choice for this bridge lifetime.
+        self.data_home = (Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local/share"))
+                          if home is None else self.home / ".local/share")
+        self.opencode_versions = OpencodeVersionCache(self.home)
         self.attach_policy = load_attach_policy(self.home, self.log)
         self.account_registry = AccountRegistry(self.state, self.home)
         self.login_session = login_session_info(self.home)
@@ -9615,12 +12539,15 @@ class Bridge:
                         self.db.execute("UPDATE " + table + " SET session=? WHERE session=?", (value["id"], sid))
                 self.db.commit()
         self.credentials = BackendCredentials(self.state / "credentials" if state is not None else None)
+        self.agy_accounts = AntigravityAccountStore(
+            self.state / "antigravity-accounts" if state is not None else None, home=self.home)
         self.auth_signature = None
         self.claude_disabled = binary is False
         self.binary = None if self.claude_disabled else binary or find_claude()
         self.info_cache = None
         self.info_at = 0
-        self.bus = EventBus()
+        self.push = PushDispatcher(self.state)
+        self.bus = EventBus(on_unobserved=self.push.notify)
         with self.lock:
             self.helper_ids = {row[0] for row in self.db.execute("SELECT native FROM handoff_helpers")}
         self.agy = AntigravityAdapter(self, agy_binary, agy_env)
@@ -9662,7 +12589,7 @@ class Bridge:
         self.background_phantoms = set()
         self.background_processes = {}
         self.background_pending = []
-        self.last_live, self.missing_since = {}, {}
+        self.last_live, self.missing_since, self.terminal_stopped_at = {}, {}, {}
         self.single_at = {}
         self.scan_interval = 300
         try:
@@ -9685,8 +12612,11 @@ class Bridge:
         self.disk_cache = {}
         self.project_roots_cache = {}
         self.terminal_ids, self.terminal_at = set(), 0
-        self.pending = {}
+        self.pending = PendingPermissions()
         self.always = set()
+        # (session, request) -> {"done": Event, "result": dict|None} for an OpenCode
+        # auto-approval whose POST is in flight. Guarded by Bridge.lock.
+        self.opencode_inflight = {}
         self.idle_seconds, self.permission_seconds = idle_seconds, permission_seconds
         self.heartbeat_seconds = heartbeat_seconds
         self.clear_recovery_flags()
@@ -10354,6 +13284,264 @@ class Bridge:
         rows = self.claude_account_info(check_auth, refresh, time.monotonic() + 1)
         return [row for row in rows if include_hidden or not row["hidden"]]
 
+    def list_antigravity_accounts(self, refresh=False, check_auth=True):
+        entries = self.agy_accounts.entries()
+        binary = self.agy.binary
+        if not check_auth or not binary:
+            return [{**row, "loggedIn": None, "email": None} for row in entries]
+
+        def probe(row):
+            env = self.agy_accounts.env_for(row["id"], self.agy.base_env)
+            try:
+                detail = agy_login_status_detail(binary, env, cancel=self.closed)
+                return {**row, "loggedIn": detail.get("loggedIn"), "email": detail.get("email")}
+            except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                return {**row, "loggedIn": None, "email": None}
+
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(entries)))) as pool:
+            return list(pool.map(probe, entries))
+
+    def claude_account_usage(self, aid):
+        account = self.require_account(aid)
+        local_limit = self.account_limit(aid)
+        config_dir = Path(account["configDir"])
+        oauth = None
+        cred_path = config_dir / ".credentials.json"
+        try:
+            raw_cred = json.loads(cred_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cred, dict) and isinstance(raw_cred.get("claudeAiOauth"), dict):
+                oauth = raw_cred["claudeAiOauth"]
+        except (OSError, ValueError):
+            oauth = None
+        token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+        if not token:
+            env_token = self.account_environment(aid).get("CLAUDE_CODE_OAUTH_TOKEN")
+            if isinstance(env_token, str) and env_token.strip():
+                token = env_token.strip()
+        plan = (oauth.get("subscriptionType") if isinstance(oauth, dict) else None) or account.get("plan")
+        tier = oauth.get("rateLimitTier") if isinstance(oauth, dict) else None
+        if not token:
+            return {
+                "accountId": aid,
+                "source": "local",
+                "plan": plan,
+                "rateLimitTier": tier,
+                "windows": [],
+                "breakdown": [],
+                "extraUsage": None,
+                "localLimit": local_limit,
+                "note": "Tài khoản chưa có OAuth token (có thể đang dùng API key hoặc chưa đăng nhập).",
+            }
+        req = Request(
+            "https://api.anthropic.com/api/oauth/usage",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json",
+                "User-Agent": "claude-code/2.0",
+            },
+        )
+        try:
+            with urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as err:
+            if err.code in (401, 403):
+                raise ApiError(401, "auth_required", "Token OAuth của Claude đã hết hạn hoặc không hợp lệ; hãy đăng nhập lại.") from None
+            raise ApiError(503, "usage_failed", f"Không tải được giới hạn Claude (HTTP {err.code}).") from None
+        except (URLError, OSError, TimeoutError, ValueError):
+            raise ApiError(503, "usage_failed", "Không kết nối được tới máy chủ giới hạn Claude.") from None
+        if not isinstance(data, dict):
+            raise ApiError(503, "usage_failed", "Dữ liệu giới hạn Claude không hợp lệ.")
+        windows = []
+        window_defs = (
+            ("five_hour", "Giới hạn 5 giờ"),
+            ("seven_day", "Giới hạn 7 ngày (tất cả)"),
+            ("seven_day_sonnet", "Giới hạn 7 ngày (Sonnet)"),
+            ("seven_day_opus", "Giới hạn 7 ngày (Opus)"),
+            ("seven_day_oauth_apps", "Giới hạn 7 ngày (OAuth apps)"),
+        )
+        for key, label in window_defs:
+            entry = data.get(key)
+            if not isinstance(entry, dict):
+                continue
+            util = entry.get("utilization_precise")
+            if not isinstance(util, (int, float)):
+                util = entry.get("utilization")
+            if not isinstance(util, (int, float)):
+                continue
+            windows.append({
+                "id": key,
+                "name": label,
+                "utilization": float(util),
+                "resetsAt": entry.get("resets_at") if isinstance(entry.get("resets_at"), str) else None,
+                "lockedReason": entry.get("locked_reason") if isinstance(entry.get("locked_reason"), str) else None,
+            })
+        if not windows and isinstance(data.get("limits"), list):
+            for idx, entry in enumerate(data["limits"]):
+                if not isinstance(entry, dict):
+                    continue
+                pct = entry.get("percent_precise")
+                if not isinstance(pct, (int, float)):
+                    pct = entry.get("percent")
+                if not isinstance(pct, (int, float)):
+                    continue
+                if not entry.get("is_active") and pct <= 0:
+                    continue
+                kind = str(entry.get("kind") or f"limit_{idx}")
+                scope = entry.get("scope") if isinstance(entry.get("scope"), dict) else {}
+                model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+                display = model.get("display_name") or kind
+                windows.append({
+                    "id": kind,
+                    "name": str(display),
+                    "utilization": float(pct),
+                    "resetsAt": entry.get("resets_at") if isinstance(entry.get("resets_at"), str) else None,
+                    "lockedReason": None,
+                })
+        breakdown = []
+        bd = data.get("seven_day_breakdown")
+        if isinstance(bd, dict) and isinstance(bd.get("rows"), list):
+            for row in bd["rows"]:
+                if not isinstance(row, dict):
+                    continue
+                pct_of_limit = row.get("percent_of_limit")
+                pct = row.get("percent")
+                if isinstance(pct_of_limit, (int, float)) and pct_of_limit > 0:
+                    breakdown.append({
+                        "key": str(row.get("key") or ""),
+                        "name": str(row.get("display_name") or row.get("key") or ""),
+                        "percent": float(pct) if isinstance(pct, (int, float)) else 0.0,
+                        "percentOfLimit": float(pct_of_limit),
+                    })
+        extra = None
+        raw_extra = data.get("extra_usage")
+        if isinstance(raw_extra, dict):
+            extra = {
+                "enabled": bool(raw_extra.get("is_enabled")),
+                "utilization": float(raw_extra["utilization"]) if isinstance(raw_extra.get("utilization"), (int, float)) else None,
+                "usedCredits": float(raw_extra["used_credits"]) if isinstance(raw_extra.get("used_credits"), (int, float)) else None,
+                "monthlyLimit": float(raw_extra["monthly_limit"]) if isinstance(raw_extra.get("monthly_limit"), (int, float)) else None,
+                "currency": raw_extra.get("currency") if isinstance(raw_extra.get("currency"), str) else None,
+            }
+        return {
+            "accountId": aid,
+            "source": "oauth",
+            "plan": plan,
+            "rateLimitTier": tier,
+            "windows": windows,
+            "breakdown": breakdown,
+            "extraUsage": extra,
+            "localLimit": local_limit,
+            "note": None,
+        }
+
+    def antigravity_account_usage(self, aid):
+        entries = {row["id"]: row for row in self.agy_accounts.entries()}
+        if aid not in entries:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        binary = self.agy.binary
+        if not binary:
+            raise ApiError(503, "agy_missing", "Không tìm thấy Antigravity; hãy cài agy.")
+        env = self.agy_accounts.env_for(aid, self.agy.base_env)
+        probe_env = {**env, "BROWSER": "false", "NO_COLOR": "1"}
+        try:
+            proc = subprocess.run(
+                [binary, "usage", "--json"],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ApiError(503, "usage_failed", "Không tải được giới hạn của tài khoản Antigravity.") from None
+        raw_out = (proc.stdout or "").strip()
+        raw_err = (proc.stderr or "").strip()
+        if auth_required(raw_out + "\n" + raw_err, "antigravity"):
+            raise ApiError(401, "auth_required", "Tài khoản Antigravity này chưa đăng nhập.")
+        data = None
+        if raw_out:
+            try:
+                data = json.loads(raw_out)
+            except ValueError:
+                data = None
+        if not isinstance(data, dict):
+            if proc.returncode != 0:
+                raise ApiError(503, "usage_failed", "Không đọc được giới hạn của tài khoản Antigravity.")
+            return {"accountId": aid, "groups": [], "summary": raw_out}
+        cmd = data.get("command") if isinstance(data.get("command"), dict) else {}
+        cmd_data = cmd.get("data") if isinstance(cmd.get("data"), dict) else {}
+        groups = []
+        for group in cmd_data.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            buckets = []
+            for bucket in group.get("buckets") or []:
+                if not isinstance(bucket, dict):
+                    continue
+                frac = bucket.get("remaining_fraction")
+                buckets.append({
+                    "id": str(bucket.get("id") or ""),
+                    "name": str(bucket.get("name") or ""),
+                    "window": str(bucket.get("window") or ""),
+                    "remainingFraction": float(frac) if isinstance(frac, (int, float)) else None,
+                    "resetTime": bucket.get("reset_time") if isinstance(bucket.get("reset_time"), str) else None,
+                    "description": bucket.get("description") if isinstance(bucket.get("description"), str) else None,
+                })
+            groups.append({
+                "name": str(group.get("name") or ""),
+                "description": group.get("description") if isinstance(group.get("description"), str) else None,
+                "buckets": buckets,
+            })
+        return {
+            "accountId": aid,
+            "groups": groups,
+            "summary": data.get("response") if isinstance(data.get("response"), str) else "",
+        }
+
+    def add_antigravity_account(self, body):
+        if not isinstance(body, dict):
+            raise ApiError(400, "invalid_request", "Dữ liệu tài khoản không hợp lệ.")
+        try:
+            row = self.agy_accounts.add(body.get("label"))
+        except ValueError as error:
+            raise ApiError(400, "invalid_account", str(error))
+        self.accounts_changed()
+        return row
+
+    def activate_antigravity_account(self, aid):
+        try:
+            self.agy_accounts.activate(aid)
+        except KeyError:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        except ValueError as error:
+            raise ApiError(400, "invalid_account", str(error))
+        self.agy.reset_for_account_switch()
+        self.accounts_changed()
+        return {"ok": True, "activeId": aid}
+
+    def logout_antigravity_account(self, aid):
+        entries = {row["id"] for row in self.agy_accounts.entries()}
+        if aid not in entries:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        self.agy_accounts.logout(aid, self.agy.binary, self.agy.base_env)
+        if self.agy_accounts.active_id() == aid:
+            self.agy.reset_for_account_switch()
+        self.accounts_changed()
+        return {"ok": True, "id": aid, "loggedIn": False}
+
+    def delete_antigravity_account(self, aid):
+        was_active = self.agy_accounts.active_id() == aid
+        try:
+            active_id = self.agy_accounts.delete(aid)
+        except KeyError:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        except ValueError as error:
+            raise ApiError(400, "invalid_account", str(error))
+        if was_active:
+            self.agy.reset_for_account_switch()
+        self.accounts_changed()
+        return {"ok": True, "activeId": active_id}
+
     def update_terminal_ids(self):
         # Compatibility for embedders: process discovery belongs to refresh_snapshot.
         return self.terminal_ids
@@ -10469,6 +13657,7 @@ class Bridge:
             self.scan_thread_id = threading.get_ident()
             self._snapshot_scan_ok = False
         started, new_relations = time.monotonic(), 0
+        meter = LockMeter(self.lock)
         steps, step_at = {}, started
 
         def mark(name):
@@ -10481,7 +13670,7 @@ class Bridge:
             relation_only = getattr(self.relation_context, "reading", False)
             processes = self.processes if relation_only else process_snapshot()
             mark("procs_ms")
-            with self.lock:
+            with meter.hold():
                 self.check_open()
                 roots = {runtime.process.pid: sid for sid, runtime in self.runtimes.items()
                          if runtime.process is not None and runtime.process.poll() is None}
@@ -10536,8 +13725,9 @@ class Bridge:
                 live = self.process_live
             else:
                 link_excluded = self._link_process_exclusions(processes, excluded, registry)
-                environments = process_environments(processes, background_pids | link_excluded,
-                                                    self.process_environment_cache)
+                environments = process_environments(
+                    processes, background_pids | link_excluded | self._linked_process_pids(processes),
+                    self.process_environment_cache)
                 live = self._process_signals(processes, excluded, indexes, registry, links,
                                              environments=environments, background=background_pids)
             mark("signals_ms")
@@ -10547,7 +13737,7 @@ class Bridge:
                                                  registry_dirs=registry_dirs)
             except Exception as error:
                 log_internal_error(self.log, "sessions.process_worker_error", error)
-            with self.lock:
+            with meter.hold():
                 self.check_open()
                 if not relation_only and observed_at >= self.signals_at:
                     self.processes, self.process_live = processes, live
@@ -10572,14 +13762,15 @@ class Bridge:
             mark("attach_ms")
             # Reuse the same metadata/process snapshot; never open transcripts here.
             if refresh and self.auto_archive_minutes:
-                with self.lock:
+                with meter.hold():
                     self.archive_input = indexes
                 self.scan_wake.set()
             mark("archive_ms")
         finally:
             duration_ms = (time.monotonic() - started) * 1000
-            if duration_ms >= 1000 or new_relations:
-                self.log.info("sessions.refresh_snapshot duration_ms=%.1f new_relations=%d %s", duration_ms, new_relations,
+            if duration_ms >= 1000 or new_relations or meter.held_ms > 200:
+                self.log.info("sessions.refresh_snapshot duration_ms=%.1f lock_held_ms=%.1f lock_max_ms=%.1f "
+                              "new_relations=%d %s", duration_ms, meter.held_ms, meter.max_held_ms, new_relations,
                               " ".join("%s=%.0f" % (name, steps.get(name, 0)) for name in (
                                   "procs_ms", "index_ms", "children_ms", "signals_ms", "attach_ms", "archive_ms")))
             with self.scan_condition:
@@ -10588,9 +13779,13 @@ class Bridge:
                 self.scan_condition.notify_all()
 
     def flag(self, sid):
-        row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
-                              "archive_activity,restore_hold,archive_reason,force_closed_at"
-                              " FROM session_flags WHERE id=?", (sid,)).fetchone()
+        # Force-archive and relation callbacks also call this without an outer
+        # lock. Protect the complete cursor lifetime, not just native execute.
+        with self.lock:
+            self.check_open()
+            row = self.db.execute("SELECT archived,archived_by,archived_at,restored_at,activity_at,viewed_at,"
+                                  "archive_activity,restore_hold,archive_reason,force_closed_at"
+                                  " FROM session_flags WHERE id=?", (sid,)).fetchone()
         return dict(zip(("archived", "archivedBy", "archivedAt", "restoredAt", "activityAt", "viewedAt",
                          "archiveActivity", "restoreHold", "archiveReason", "forceClosedAt"), row)) if row else {}
 
@@ -11071,10 +14266,12 @@ class Bridge:
 
     def _stored_directory(self, key):
         backend, sid = key.split(":", 1)
-        try:
-            row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
-        except sqlite3.Error:
-            row = None
+        with self.lock:
+            self.check_open()
+            try:
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            except sqlite3.Error:
+                row = None
         if row:
             try:
                 value = json.loads(row[0])
@@ -11087,20 +14284,23 @@ class Bridge:
             native = sid.split(":")[-1]
             files = self.file_accounts.get(account)
             if files is not None:
-                path = files.paths.get(native)
-                if path is None:
-                    name = self._indexed_names(files).get(native)
-                    path = Path(name) if name is not None else None
-                if path is None:
-                    found = files.find(native)
-                    return found[0].get("directory") if found else None
-                cached = files.cache.get(str(path))
-                if cached:
-                    return cached[1].get("directory")
-                try:
-                    return files.metadata(path, path.stat(), bounded=True).get("directory")
-                except (OSError, ValueError):
-                    return None
+                # ClaudeFiles shares this DB too: even a warm find() commits.
+                with self.lock:
+                    self.check_open()
+                    path = files.paths.get(native)
+                    if path is None:
+                        name = self._indexed_names(files).get(native)
+                        path = Path(name) if name is not None else None
+                    if path is None:
+                        found = files.find(native)
+                        return found[0].get("directory") if found else None
+                    cached = files.cache.get(str(path))
+                    if cached:
+                        return cached[1].get("directory")
+                    try:
+                        return files.metadata(path, path.stat(), bounded=True).get("directory")
+                    except (OSError, ValueError):
+                        return None
         return None
 
     def _leader_rooted(self, key, directory, directories=None, check_lineage=True):
@@ -11411,6 +14611,7 @@ class Bridge:
         """
         sid = self.session_id(sid)
         with self.lock:
+            self.check_open()
             row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
             flag = self.flag(sid)
             runtime = self.runtimes.get(sid)
@@ -11444,7 +14645,9 @@ class Bridge:
         account = (value or {}).get("account", sid.split(":")[0] if ":" in sid else self.default_account)
         files = self.file_accounts.get(account)
         if files is not None and (value or {}).get("backend", "claude") == "claude":
-            native = files.find((value or {}).get("nativeId", sid.split(":")[-1]))
+            with self.lock:
+                self.check_open()
+                native = files.find((value or {}).get("nativeId", sid.split(":")[-1]))
             if native:
                 fresh = self.scoped_session(native[0], account)
                 if value is None:
@@ -11755,10 +14958,14 @@ class Bridge:
             self.session_links.add_many(edges)
             self.session_links.protect_many(protections)
             self.session_links.observe_many(states)
+            self._link_sprint_lanes_of(key)
             if key.startswith("claude:"):
                 self.discover_session_children(key.split(":", 1)[1])
-            return self.session_links.check(key, lambda child, seen: supplied.get(child)
+            for value in body.get("directories", []):
+                owner_report_remember(self.relation_key(**value["session"]), value["directory"])
+            result = self.session_links.check(key, lambda child, seen: supplied.get(child)
                 if child in supplied else self.relation_closed(child, seen), takeover)
+            return with_owner_report(self.session_links, result, key)
         except (ValueError, KeyError, TypeError):
             raise ApiError(400, "invalid_relationship", "Quan hệ phiên không hợp lệ hoặc tạo chu trình.")
 
@@ -11794,10 +15001,12 @@ class Bridge:
         if ((self.background_work.get(session["id"]) or {}).get("count") or
                 self._active_sprint_descendant(session)):
             return {"blocked": True, "readyAt": None, "hasChildren": True, "reason": "child_running"}
+        key = self.relation_key(session["backend"], session["id"])
+        self._link_sprint_lanes_of(key, session.get("directory"))
         if session["backend"] == "claude":
             self.discover_session_children(session["id"])
-        return self.session_links.check(self.relation_key(session["backend"], session["id"]),
-                                        self.relation_closed, except_opened)
+        result = self.session_links.check(key, self.relation_closed, except_opened)
+        return with_owner_report(self.session_links, result, key, session.get("directory"))
 
     @relation_metadata_only
     def relation_hold_detail(self, session):
@@ -11814,28 +15023,101 @@ class Bridge:
             return ("relation", result.get("reason") or "child_unknown")
         return None
 
-    def relation_snapshot(self):
+    def relation_snapshot(self, key=None):
         self.session_links.import_files()
         with self.session_links.connect() as db:
-            return {"edges": [{"opener": ref_json(parent), "opened": ref_json(child)}
-                              for child, parent in db.execute("SELECT opened,opener FROM edges")],
-                    "degraded": self.session_links.degraded or self.session_links.native_degraded or
-                                bool(self.session_links.native_unknown_projects)}
+            result = {"degraded": self.session_links.degraded or self.session_links.native_degraded or
+                                  bool(self.session_links.native_unknown_projects)}
+            if key is None:
+                edges = db.execute("SELECT opened,opener FROM edges")
+            else:
+                db.execute("BEGIN")
+                nodes, edges = self.session_links.branch_in(db, key)
+                result.update(nodes=[ref_json(node) for node in nodes], scoped=True)
+            edges = list(edges)
+            # 188: continuations let the app see that children recorded under an
+            # older generation belong to the newest one (omitted while there are none).
+            members = None if key is None else set(nodes)
+            lineage = [(newer, previous) for newer, previous in db.execute("SELECT id,previous FROM lineage")
+                       if members is None or newer in members or previous in members]
+            if lineage:
+                result["lineage"] = [{"previous": ref_json(previous), "newer": ref_json(newer)}
+                                     for newer, previous in sorted(lineage)]
+            inferred = dict(db.execute("SELECT id,kind FROM inferred"))
+            result["edges"] = [dict({"opener": ref_json(parent), "opened": ref_json(child)},
+                                    **({"inferred": inferred[child]} if child in inferred else {}))
+                               for child, parent in edges]
+            return result
+
+    def _tree_sync_remember(self, etag, rows):
+        """Keep at most eight row sets (<= 1024 rows each) for this bridge process."""
+        with _TREE_SYNC_LOCK:
+            caches = self.__dict__.setdefault("tree_syncs", {})
+            order = self.__dict__.setdefault("tree_sync_order", [])
+            if etag not in caches:
+                order.append(etag)
+                if len(order) > 8:
+                    caches.pop(order.pop(0), None)
+            caches[etag] = rows
 
     def display_session_parents(self, body):
-        """Resolve app-visible rows without adding guessed edges to the ledger."""
-        sessions = body.get("sessions")
-        if not isinstance(sessions, list) or len(sessions) > 1024:
+        """Resolve app-visible rows without adding guessed edges to the ledger.
+
+        ``{"sessions": [rows]}`` is the full (legacy) request. With ``etag`` the
+        bridge reuses the row set it was sent last time, so the app sends only
+        changed rows (``sessions``), removed keys (``remove``) or nothing. Edges are
+        always resolved again (the relation ledger moves on its own); ``version``
+        is the digest of the edges the app holds and gets ``unchanged`` when they
+        still match. ``final: false`` stores a partial upload and returns its etag, so a large first sync goes in small
+        requests instead of one body that can time out or arrive truncated.
+        """
+        sessions = body.get("sessions", [] if "etag" in body else None)  # omitted: nothing changed
+        remove, requested = body.get("remove", []), body.get("etag")
+        if (not isinstance(sessions, list) or len(sessions) > 1024 or not isinstance(remove, list) or
+                len(remove) > 1024 or requested is not None and not isinstance(requested, str)):
             raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.")
-        rows = {}
-        try:
-            for row in sessions:
+        with _TREE_SYNC_LOCK:
+            base = self.__dict__.get("tree_syncs", {}).get(requested)
+        if requested is not None and base is None:
+            return {"reset": True}  # Bridge restarted or the cache moved on: resend.
+        rows = {key: dict(row) for key, row in (base or {}).items()}
+        skipped = 0
+        for key in remove:
+            try:
+                rows.pop(session_ref(key), None)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                skipped += 1
+                self.log.info("sessions.tree_row_skipped reason=invalid_remove_key")
+        fresh = {}
+        for row in sessions:
+            # One bad row must not reject the whole upload (task 187).
+            try:
                 key = session_ref(row)
-                if not isinstance(row.get("directory"), str) or len(row["directory"]) > 4096:
-                    raise ValueError("Invalid directory")
-                rows.setdefault(key, row)
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.") from None
+                directory, title = row.get("directory"), row.get("title")
+                if not isinstance(directory, str):
+                    raise ValueError("directory")
+                if len(directory) > 4096:
+                    raise ValueError("directory_too_long")
+                if title is not None and not isinstance(title, str):
+                    raise ValueError("title")
+                if isinstance(title, str) and len(title) > 8192:
+                    raise ValueError("title_too_long")
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                skipped += 1
+                reason = "invalid_reference" if not isinstance(row, (dict, str)) or \
+                    str(error) == "Invalid session reference" else str(error)
+                self.log.info("sessions.tree_row_skipped reason=%s", reason)
+                continue
+            fresh.setdefault(key, {"directory": directory, "title": title,
+                                   "explicitParent": row.get("explicitParent") is True})
+        rows.update(fresh)
+        if len(rows) > 1024:
+            raise ApiError(400, "invalid_relationship", "Danh sách cây phiên không hợp lệ.")
+        # The etag is the content of the row set, so identical rows always share it.
+        etag = hashlib.sha256(encode(sorted(rows.items())).encode()).hexdigest()[:32]
+        self._tree_sync_remember(etag, rows)
+        if body.get("final", True) is False:
+            return {"etag": etag, "partial": len(rows)}
 
         # The native app snapshot includes OpenCode leaders outside of the
         # bridge's process-only rows. Apply the same server sprint configuration
@@ -11870,8 +15152,13 @@ class Bridge:
                               identity.match(rows[candidate]["title"])]
             if len(candidates) == 1:
                 parents[key] = candidates[0]
-        return {"parents": [{"child": ref_json(key), "parent": ref_json(parent)}
-                            for key, parent in parents.items() if parent]}
+        edges = [{"child": ref_json(key), "parent": ref_json(parent)}
+                 for key, parent in parents.items() if parent]
+        edges.sort(key=lambda edge: (edge["child"]["backend"], edge["child"]["id"]))
+        version = hashlib.sha256(encode(edges).encode()).hexdigest()[:32]
+        if body.get("version") == version:
+            return {"parents": [], "etag": etag, "version": version, "unchanged": True}
+        return {"parents": edges, "etag": etag, "version": version}
 
     def discover_native_children(self, indexes):
         with self.session_links.native_scan_lock:
@@ -12702,10 +15989,93 @@ class Bridge:
             return False
         return False
 
+    OPENCODE_RUN_RETRY = 10.0
+    OPENCODE_RUN_DEADLINE = 0.25
+
+    def _opencode_run_session(self, pid, row):
+        """Task 182: match a live `opencode run --title X` to its one session_v2 row.
+
+        Evidence: same title, same directory as the process cwd, and written
+        after the process started. Several candidates are ambiguous and stay
+        unmatched (counted in the log); nothing is guessed. Results are
+        remembered per (pid, start) and the read never holds ``Bridge.lock``.
+        """
+        started = row.get("started")
+        title = row.get("runTitle")
+        if not title or started is None:
+            return None
+        key = (pid, started)
+        matches = self.__dict__.setdefault("opencode_run_matches", {})
+        if key in matches:
+            return matches[key]
+        misses = self.__dict__.setdefault("opencode_run_misses", {})
+        moment = time.monotonic()
+        if key in misses and moment - misses[key][0] < self.OPENCODE_RUN_RETRY:
+            return None
+        cwd = row.get("cwd") or process_cwd(pid, timeout=0.2)
+        outcome, candidates = "unmatched", ()
+        if cwd:
+            candidates = self._opencode_run_candidates(title, cwd, started)
+            outcome = ("matched" if candidates is not None and len(candidates) == 1 else
+                       "unreadable" if candidates is None else
+                       "ambiguous" if candidates else "unmatched")
+        else:
+            outcome = "no_cwd"
+        if outcome == "matched":
+            matches[key] = candidates[0]
+            misses.pop(key, None)
+            self.log.info("opencode.run_match matched pid=%s", pid)
+            return candidates[0]
+        previous = misses.get(key, (0, None))[1]
+        misses[key] = (moment, outcome)
+        if outcome != previous:
+            counts = self.__dict__.setdefault("opencode_run_counts", {})
+            counts[outcome] = counts.get(outcome, 0) + 1
+            if outcome != "unmatched":
+                self.log.info("opencode.run_match %s pid=%s candidates=%d total=%d", outcome, pid,
+                              len(candidates or ()), counts[outcome])
+        return None
+
+    def _opencode_run_candidates(self, title, cwd, started):
+        """Read-only, time-boxed lookup in OpenCode's session_v2 (never message/part)."""
+        path = Path(getattr(self, "data_home", self.home / ".local/share")) / "opencode" / "opencode.db"
+        if not path.is_file():
+            return None
+        try:
+            real = os.path.realpath(cwd)
+        except (OSError, ValueError):
+            return None
+        deadline = time.monotonic() + self.OPENCODE_RUN_DEADLINE
+        db = None
+        try:
+            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=self.OPENCODE_RUN_DEADLINE,
+                                 check_same_thread=False)
+            db.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 1000)
+            rows = db.execute("SELECT id,directory FROM session_v2 WHERE title=? AND time_updated>=?",
+                              (title, int((started - 1) * 1000))).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            return None
+        finally:
+            if db is not None:
+                db.close()
+        found = []
+        for sid, directory in rows:
+            if (isinstance(sid, str) and re.fullmatch(r"ses_[A-Za-z0-9]+", sid) and isinstance(directory, str)
+                    and os.path.realpath(directory) == real and sid not in found):
+                found.append(sid)
+        return found
+
+    def _prune_opencode_run_matches(self, processes):
+        for name in ("opencode_run_matches", "opencode_run_misses"):
+            cache = self.__dict__.get(name)
+            if cache:
+                for pid, started in list(cache):
+                    if processes.get(pid, {}).get("started") != started:
+                        cache.pop((pid, started), None)
+
     def _opencode_session_exists(self, sid):
         try:
-            data = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
-            root = data / "opencode" / "storage" / "session"
+            root = self._opencode_storage() / "session"
             if not root.is_dir():
                 return False
             for project in root.iterdir():
@@ -12753,15 +16123,31 @@ class Bridge:
         """Replace the background snapshot; keep `since` stable while count stays up."""
         previous = self.background_work
         updated = {}
-        for sid, count in work.items():
+        for sid, raw in work.items():
+            if isinstance(raw, dict):
+                subagents = max(0, int(raw.get("subagents") or 0))
+                shells = max(0, int(raw.get("shells") or 0))
+                count = max(int(raw.get("count") or 0), subagents + shells)
+            else:
+                count = max(0, int(raw or 0))
+                subagents = count
+                shells = 0
             if count <= 0:
                 continue
             old = previous.get(sid)
             since = old.get("since") if old and old.get("count") else time.time()
-            updated[sid] = {"count": count, "since": since}
-        previous_counts = {sid: (row.get("count") or 0) for sid, row in previous.items()}
-        changed = [sid for sid in set(previous_counts) | set(updated)
-                   if previous_counts.get(sid, 0) != (updated.get(sid) or {}).get("count", 0)]
+            updated[sid] = {
+                "count": count,
+                "subagents": subagents,
+                "shells": shells,
+                "since": since,
+            }
+        def _sig(row):
+            if not row:
+                return (0, 0, 0)
+            return (row.get("count") or 0, row.get("subagents") or 0, row.get("shells") or 0)
+        changed = [sid for sid in set(previous) | set(updated)
+                   if _sig(previous.get(sid)) != _sig(updated.get(sid))]
         self.background_work = updated
         previous_suppressed = getattr(self, "background_suppressed", frozenset())
         self.background_suppressed = set(suppressed)
@@ -12835,7 +16221,225 @@ class Bridge:
     def background_work_value(self, sid):
         row = self.background_work.get(sid) or {}
         count = row.get("count") or 0
-        return {"count": count, "since": row.get("since") if count else None}
+        subagents = row.get("subagents") or 0
+        shells = row.get("shells") or 0
+        return {
+            "count": count,
+            "subagents": subagents if count else 0,
+            "shells": shells if count else 0,
+            "since": row.get("since") if count else None,
+        }
+
+    def _antigravity_brain_roots(self):
+        roots = []
+        seen = set()
+        candidates = [self.home / ".gemini" / "antigravity-cli" / "brain"]
+        for overlay_root in (
+            self.home / ".config" / "remote-cli" / "antigravity-accounts",
+            self.home / ".local" / "share" / "remote-cli" / "antigravity-accounts",
+        ):
+            if overlay_root.is_dir():
+                try:
+                    for child in overlay_root.iterdir():
+                        candidates.append(child / ".gemini" / "antigravity-cli" / "brain")
+                except OSError:
+                    pass
+        for cand in candidates:
+            if not cand.is_dir():
+                continue
+            try:
+                key = str(cand.resolve())
+            except OSError:
+                key = str(cand)
+            if key in seen:
+                continue
+            seen.add(key)
+            roots.append(cand)
+        return roots
+
+    def _collect_background_breakdown(self, processes, pids, records, headless_work):
+        """Per-session counts of running subagents and background shells."""
+        subagents = {sid: int(cnt) for sid, cnt in headless_work.items() if cnt > 0}
+        shells = {}
+        session_pids = {}
+        for pid, sid in pids.items():
+            session_pids[pid] = sid
+        with self.lock:
+            runtimes_snapshot = list(self.runtimes.items())
+        for sid, runtime in runtimes_snapshot:
+            proc = getattr(runtime, "process", None)
+            if proc is not None:
+                try:
+                    if proc.poll() is None and proc.pid:
+                        session_pids[proc.pid] = sid
+                except Exception:
+                    pass
+        # Also include live rcc-wrapped terminals (e.g. `rcc agy` / `rcc claude`)
+        # whose CLI argv did not contain `--resume <id>`.
+        tq = getattr(self, "terminal_queue", None)
+        if tq is not None:
+            try:
+                terminals = tq.terminals()
+            except Exception:
+                terminals = ()
+            config_to_aid = {}
+            for aid, acct in getattr(self, "accounts", {}).items():
+                cdir = acct.get("configDir")
+                if cdir:
+                    try:
+                        config_to_aid[os.path.realpath(str(cdir))] = aid
+                    except OSError:
+                        pass
+            for terminal in terminals:
+                tpid = terminal.get("pid")
+                if not isinstance(tpid, int) or tpid <= 0 or tpid in session_pids:
+                    continue
+                try:
+                    status = tq.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                native = status.get("session") if isinstance(status, dict) else None
+                if not (isinstance(status, dict) and status.get("ok") and isinstance(native, str) and native):
+                    continue
+                tbackend = str(terminal.get("backend") or "")
+                if tbackend in ("agy", "antigravity"):
+                    sid = native if native.startswith("agy:") else f"agy:{native}"
+                elif tbackend == "codex":
+                    sid = native if native.startswith("cdx:") else f"cdx:{native}"
+                elif tbackend == "opencode":
+                    sid = native
+                elif tbackend == "claude":
+                    if ":" in native or getattr(self, "legacy_projects", False):
+                        sid = native
+                    else:
+                        cdir = os.path.realpath(str(terminal.get("configDir") or ""))
+                        aid = config_to_aid.get(cdir, getattr(self, "default_account", ""))
+                        sid = f"{aid}:{native}" if aid else native
+                else:
+                    continue
+                session_pids[tpid] = sid
+        # 1) Live shell / background command processes owned by a specific session process.
+        #    Count direct non-helper, non-CLI children (covers bash `exec`-optimized commands
+        #    like `iloader` or `python`) as well as shell processes under a non-shell wrapper,
+        #    while never double-counting nested subshells.
+        for pid, row in processes.items():
+            if row.get("helper") or row.get("backend"):
+                continue
+            parent_pid = row.get("ppid")
+            if parent_pid in session_pids:
+                owner = session_pids[parent_pid]
+                shells[owner] = shells.get(owner, 0) + 1
+                continue
+            if not row.get("shell"):
+                continue
+            ancestor, visited = parent_pid, {pid}
+            while ancestor and ancestor not in visited:
+                visited.add(ancestor)
+                anc_row = processes.get(ancestor)
+                if anc_row is None:
+                    break
+                if anc_row.get("shell") or anc_row.get("helper"):
+                    break
+                if anc_row.get("ppid") in session_pids:
+                    # Parent itself is already counted as a direct child of the session.
+                    break
+                owner = session_pids.get(ancestor)
+                if owner:
+                    shells[owner] = shells.get(owner, 0) + 1
+                    break
+                if ancestor in records and records[ancestor].get("backend"):
+                    break
+                ancestor = anc_row.get("ppid")
+        # 2) Active Claude native subagents (<transcript_stem>/subagents/*.jsonl) and
+        #    Antigravity native subagents (<brain>/<native>/.system_generated/subagents/*.json).
+        now = time.time()
+        candidate_sids = set(session_pids.values()) | {sid for sid, _ in runtimes_snapshot}
+        brain_roots = None
+        for sid in candidate_sids:
+            backend = self._session_backend(sid)
+            if backend == "claude":
+                aid = sid.split(":")[0] if ":" in sid else self.default_account
+                native = sid.split(":")[-1]
+                tpath = self._worker_transcript(aid, native)
+                if tpath is None:
+                    continue
+                sub_dir = tpath.with_suffix("") / "subagents"
+                if not sub_dir.is_dir():
+                    continue
+                try:
+                    with os.scandir(sub_dir) as entries:
+                        for entry in entries:
+                            if not entry.name.endswith(".jsonl") or not entry.is_file(follow_symlinks=False):
+                                continue
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if now - st.st_mtime >= 600:
+                                continue
+                            state, _ = self._native_agent_state(entry.path)
+                            if state == "running":
+                                subagents[sid] = subagents.get(sid, 0) + 1
+                except OSError:
+                    continue
+            elif backend == "antigravity" and sid.startswith("agy:"):
+                native = sid[4:]
+                if not re.fullmatch(UUID_PATTERN, native):
+                    continue
+                if brain_roots is None:
+                    brain_roots = self._antigravity_brain_roots()
+                seen_sub = set()
+                for root in brain_roots:
+                    sub_dir = root / native / ".system_generated" / "subagents"
+                    if not sub_dir.is_dir():
+                        continue
+                    try:
+                        with os.scandir(sub_dir) as entries:
+                            for entry in entries:
+                                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                                    continue
+                                try:
+                                    meta = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+                                except (OSError, ValueError):
+                                    continue
+                                sub_id = meta.get("conversationId") if isinstance(meta, dict) else None
+                                if not isinstance(sub_id, str) or not re.fullmatch(UUID_PATTERN, sub_id) or sub_id in seen_sub:
+                                    continue
+                                seen_sub.add(sub_id)
+                                sub_tpath = root / sub_id / ".system_generated" / "logs" / "transcript.jsonl"
+                                try:
+                                    st = sub_tpath.stat()
+                                except OSError:
+                                    continue
+                                if now - st.st_mtime >= 120:
+                                    continue
+                                if self._antigravity_transcript_state_from_path(sub_tpath) == "running":
+                                    subagents[sid] = subagents.get(sid, 0) + 1
+                    except OSError:
+                        continue
+        # 3) Running child sessions linked via session_links (e.g. OpenCode subagents).
+        if candidate_sids:
+            try:
+                live_sids = set(session_pids.values())
+                for sid, runtime in runtimes_snapshot:
+                    if getattr(runtime, "status", None) == "busy":
+                        live_sids.add(sid)
+                keys = [self.relation_key(self._session_backend(sid), sid) for sid in candidate_sids]
+                by_parent = self.session_links.child_nodes_many(keys)
+                for sid, key in zip(candidate_sids, keys):
+                    for child_key in by_parent.get(key, ()):
+                        child_sid = self._key_session_id(child_key)
+                        if child_sid and child_sid != sid and child_sid in live_sids:
+                            subagents[sid] = subagents.get(sid, 0) + 1
+            except Exception:
+                pass
+        result = {}
+        for sid in set(subagents) | set(shells):
+            sub = subagents.get(sid, 0)
+            sh = shells.get(sid, 0)
+            if sub + sh > 0:
+                result[sid] = {"count": sub + sh, "subagents": sub, "shells": sh}
+        return result
 
     def is_background_phantom(self, backend, native):
         return (backend, native) in self.background_phantoms
@@ -12869,8 +16473,27 @@ class Bridge:
         """Runtime ownership excludes the root, not the sessions it launches."""
         roots = set(registry) & set(excluded)
         descendants = excluded_processes(processes, roots) - roots
+        owned_descendants = set()
+        for pid in descendants:
+            row = processes.get(pid, {})
+            native = row.get("nativeId")
+            if not native:
+                continue
+            ancestor, seen = row.get("ppid"), {pid}
+            while ancestor and ancestor not in seen:
+                seen.add(ancestor)
+                parent = processes.get(ancestor, {})
+                if ancestor in roots:
+                    owner = parent.get("nativeId") or str(registry[ancestor]).split(":")[-1]
+                    backend = parent.get("backend") or self.automation_backend(registry[ancestor])
+                    if row.get("backend") == backend and native.split(":")[-1] == owner.split(":")[-1]:
+                        # An inherited same-session CLI below the owned pipe is
+                        # still ours; a distinct child session remains visible.
+                        owned_descendants.add(pid)
+                    break
+                ancestor = parent.get("ppid")
         helpers = {process.pid for process in getattr(self, "helper_processes", ())}
-        return (set(excluded) - descendants) | excluded_processes(processes, helpers)
+        return (set(excluded) - descendants) | owned_descendants | excluded_processes(processes, helpers)
 
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None,
                          environments=None, background=()):
@@ -12879,7 +16502,8 @@ class Bridge:
         excluded = self._link_process_exclusions(processes, excluded, registry)
         if environments is None:
             cache = getattr(self, "process_environment_cache", None)
-            environments = process_environments(processes, set(background) | excluded, cache)
+            environments = process_environments(
+                processes, set(background) | excluded | self._linked_process_pids(processes), cache)
         matches, pids = {}, dict(registry)
         exact = set(registry) | {pid for pid, row in processes.items() if row.get("nativeId")}
         unidentified = {pid: process_cwd(pid) for pid, row in processes.items() if pid not in excluded
@@ -12945,6 +16569,10 @@ class Bridge:
                 owner = stored_keys[leased[pid]]
                 native = owner.get("nativeId") or self._key_session_id(leased[pid]).split(":")[-1]
             headless = bool(row.get("headless"))
+            if (not native and backend == "opencode" and headless and row.get("runTitle")
+                    and not row.get("attached") and not row.get("server")):
+                # Standalone runs never appear on the shared server (task 182).
+                native = self._opencode_run_session(pid, row)
             opened_native, ambiguous_files = None, False
             if not native and backend in ("codex", "antigravity") and not row.get("server") and _alive(pid):
                 # The child CLI writes exactly one rollout/conversation file while
@@ -12961,7 +16589,8 @@ class Bridge:
                         prior and prior[0] == row.get("started") and prior[1].startswith("codex:")):
                     native = prior[1].split(":", 1)[1]
                 if (not native and not ambiguous_files and backend == "codex" and headless and
-                        not row.get("server") and not row.get("resumed")):
+                        not row.get("server") and not row.get("resumed") and
+                        isinstance(row.get("started"), (int, float))):
                     recent = [(candidate, directory) for candidate, directory, created in codex_candidates
                               if 0 <= created - row["started"] <= 5]
                     cwd = codex_cwd(pid) if recent else None
@@ -13022,10 +16651,12 @@ class Bridge:
                     "headless": headless, "readable": readable}
 
         records = {}
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or not row.get("backend"):
                 continue
             records[pid] = resolve(pid, row)
+        if target is None and getattr(processes, "available", True):
+            self._prune_opencode_run_matches(processes)
 
         # A headless child with no readable session is background work of its
         # nearest readable ancestor session. It never becomes a list entry and
@@ -13071,7 +16702,7 @@ class Bridge:
                 if sid in suppressed:
                     pids.pop(pid, None)
 
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or not row.get("backend"):
                 continue
             record = records.get(pid)
@@ -13096,6 +16727,8 @@ class Bridge:
             elif backend != "claude" or sid not in registry.values():
                 matches.setdefault(sid, {"status": "active", "state": "running", "liveOnTerminal": True,
                                          "liveKind": "interactive", "backend": backend})
+        breakdown = (self._collect_background_breakdown(processes, pids, records, work)
+                     if getattr(processes, "available", True) and target is None else {})
         with self.lock:
             self.process_sessions = {
                 pid: (processes.get(pid, {}).get("started"),
@@ -13104,7 +16737,7 @@ class Bridge:
             # Only a full scan sees every registry entry. A single-session read (opening one
             # session) knows just that session's signals and would wipe the grouping of the rest.
             if getattr(processes, "available", True) and target is None:
-                self._apply_background_work(work, suppressed, phantoms, children)
+                self._apply_background_work(breakdown, suppressed, phantoms, children)
         for pid, sid in pids.items():
             if sid not in matches:
                 continue
@@ -13139,6 +16772,19 @@ class Bridge:
         except Exception as error:
             # A failed environment read or probe must never drop the session list.
             log_internal_error(self.log, "sessions.environment_link_error", error)
+        try:
+            self._sync_sprint_links(processes, pids, matches, background)
+        except Exception as error:
+            log_internal_error(self.log, "sessions.sprint_link_error", error)
+        try:
+            self._sync_leader_rollover()
+        except Exception as error:
+            log_internal_error(self.log, "sessions.lineage_rollover_error", error)
+        if target is None and getattr(processes, "available", True):
+            try:
+                self._sync_opencode_restores(processes, pids, matches, background)
+            except Exception as error:
+                log_internal_error(self.log, "sessions.restore_error", error)
         # Publish only the immutable opener accepted by the ledger. A process
         # resume or a wrapper conflict must not leak a different display parent.
         keys = {sid: self.relation_key(row["backend"], sid) for sid, row in matches.items()}
@@ -13208,38 +16854,768 @@ class Bridge:
                 roots.append(row[0] if row else directory)
             return os.path.realpath(roots[0]) == os.path.realpath(roots[1])
 
+    def _linked_process_pids(self, processes):
+        """PIDs whose session (same process lifetime) already has an opener.
+
+        Their environment is never read again (181/116: no rescans per cycle).
+        """
+        with self.lock:
+            recorded = dict(getattr(self, "process_sessions", None) or {})
+        current = {pid: key for pid, (started, key) in recorded.items()
+                   if started is not None and processes.get(pid, {}).get("started") == started}
+        if not current:
+            return set()
+        try:
+            parents = self.session_links.parents(current.values())
+        except Exception:
+            return set()
+        return {pid for pid, key in current.items() if parents.get(session_ref(key))}
+
+    def _note_link_skip(self, kind, child_key, reason, candidates=0):
+        """184: say once per (kind, session, reason) why no edge was written.
+
+        Ids and a reason only: never a title, path, prompt or environment value.
+        """
+        seen = self.__dict__.setdefault("link_skip_seen", set())
+        counts = self.__dict__.setdefault("link_skip_counts", {})
+        token = (kind, child_key, reason)
+        if token in seen:
+            return
+        if len(seen) >= 2048:
+            seen.clear()
+        seen.add(token)
+        total = counts[(kind, reason)] = counts.get((kind, reason), 0) + 1
+        self.log.info("sessions.link_skip kind=%s opened=%s reason=%s candidates=%d total=%d",
+                      kind, child_key, reason, candidates, total)
+
+    def _detached_environment_opener(self, processes, pid, environment, child_key):
+        """181: the opener of a detached child from its inherited session ids.
+
+        RC_OPENER wins when it names an existing, valid session. Otherwise one
+        valid candidate is accepted; several (or a contradicted RC_OPENER) need
+        independent evidence: activity just before the child started, closest
+        wins. Never guess by variable order; no evidence means no edge.
+        """
+        started = processes.get(pid, {}).get("started")
+        cache = getattr(self, "detached_opener_cache", None)
+        if cache is None:
+            self.detached_opener_cache = cache = {}
+        for item in list(cache):
+            if processes.get(item[0], {}).get("started") != item[1]:
+                cache.pop(item, None)
+        token = (pid, started, child_key)
+        cached = cache.get(token)
+        now = time.monotonic()
+        if cached and (cached[0] or now - cached[1] < OPENER_NEGATIVE_RETRY):
+            return cached[0]
+        why = []
+        try:
+            result, scored = self._resolve_detached_opener(processes, environment, child_key, started, why)
+            if not result:
+                self._note_link_skip("environment", child_key, why[0] if why else "unresolved",
+                                     why[1] if len(why) > 1 else 0)
+        except Exception as error:
+            log_internal_error(self.log, "sessions.environment_opener_error", error)
+            result, scored = None, False
+        # Cheap validity answers follow metadata that may still arrive; only an
+        # activity comparison (transcript/database reads) is remembered.
+        if started is not None and (result or scored):
+            if len(cache) >= 1024:
+                cache.clear()
+            cache[token] = (result, now)
+        return result
+
+    def _resolve_detached_opener(self, processes, environment, child_key, started, why=None):
+        strong, inherited = detached_opener_candidates(environment)
+        why = [] if why is None else why
+
+        def resolve(backend, value):
+            if backend == "opencode_pid":
+                recorded = self.process_sessions.get(int(value))
+                if recorded and recorded[0] == processes.get(int(value), {}).get("started"):
+                    return recorded[1]
+                return None
+            if backend not in CLI_OPENER_VARIABLES:
+                return None
+            return self._environment_key(backend, value)
+
+        keys, named = [], set()
+        for backend, value in inherited:
+            key = resolve(backend, value)
+            named.add(key or (backend, value))
+            if key and key not in keys and self._opener_candidate_valid(key, child_key):
+                keys.append(key)
+        # Several distinct inherited ids (even unusable ones) always need evidence.
+        contested = len(named) > 1
+        if strong is not None:
+            key = resolve(*strong)
+            if key and self._opener_candidate_valid(key, child_key):
+                return key, False
+            if key and not [other for other in keys if other != key] and \
+                    self._opener_candidate_valid(key, child_key, require_exists=False):
+                # An explicit, well-formed RC_OPENER may name a parent whose
+                # metadata has not been seen yet (child observed first).
+                return key, False
+            contested = True  # A named but unusable RC_OPENER contradicts a lone inherited id.
+        if not keys:
+            why[:] = ["no_valid_candidate" if inherited or strong else "no_inherited_ids", len(named)]
+            return None, False
+        if strong is None and keys and (contested or len(keys) > 1):
+            # 186: two inherited ids (OpenCode's own plus a stray Claude one) are
+            # settled by the lane's directory: exactly one valid candidate that
+            # leads this sprint is the opener. A leader blocked in one long tool
+            # call has no recent messages, so activity cannot decide this.
+            narrowed = self._sprint_leading_keys(child_key, keys)
+            if len(narrowed) == 1:
+                return narrowed[0], False
+        if len(keys) == 1 and not contested:
+            return keys[0], False
+        if not isinstance(started, (int, float)) or isinstance(started, bool):
+            why[:] = ["no_start_time", len(keys)]
+            return None, False
+        scored = []
+        for key in keys:
+            moment = self._session_activity_before(key, started)
+            if moment is not None:
+                scored.append((moment, key))
+        if not scored:
+            why[:] = ["no_activity_before_start", len(keys)]
+            return None, True
+        scored.sort(reverse=True)
+        if len(scored) > 1 and scored[0][0] == scored[1][0]:
+            why[:] = ["equal_activity", len(scored)]
+            return None, True  # Equal evidence is still a guess.
+        return scored[0][1], True
+
+    def _sprint_leading_keys(self, child_key, keys):
+        """186: the candidates among ``keys`` that lead the sprint owning the child's directory."""
+        try:
+            directory = self._relation_directory(child_key)
+            if not isinstance(directory, str):
+                return []
+            leaders = self._sprint_leader_candidates(directory)
+            if not leaders:
+                return []
+            result = []
+            for key in keys:
+                try:
+                    members = self.session_links.node_members(key) or [key]
+                except Exception:
+                    members = [key]
+                if key in leaders or any(item in leaders for item in members):
+                    result.append(key)
+            return result
+        except Exception:
+            return []
+
+    def _opener_candidate_valid(self, key, child_key, require_exists=True):
+        if not key or key == child_key:
+            return False
+        ancestor, seen = key, set()
+        while ancestor and len(seen) < 256:
+            if ancestor == child_key or ancestor in seen:
+                return False  # The edge would close a cycle.
+            seen.add(ancestor)
+            ancestor = self.session_links.parent(ancestor)
+        if not self._process_link_project_matches(key, child_key):
+            return False
+        return not require_exists or self._opener_candidate_exists(key)
+
+    def _opener_candidate_exists(self, key):
+        sid = self._key_session_id(key)
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
+                return True
+        backend, value = key.split(":", 1)
+        if backend == "opencode":
+            return self._opencode_db_session_exists(value) or self._opencode_session_exists(value)
+        if backend == "claude":
+            return self._claude_transcript_for_key(key) is not None
+        if backend == "codex":
+            return self._native_rollout_exists(value)
+        if backend == "antigravity":
+            return self._antigravity_session_exists(value.removeprefix("agy:"))
+        return False
+
+    def _claude_transcript_for_key(self, key):
+        value = key.split(":", 1)[1] if key.startswith("claude:") else None
+        if not value:
+            return None
+        aid, _, native = value.rpartition(":")
+        aid = aid or getattr(self, "default_account", None)
+        files = getattr(self, "file_accounts", {}).get(aid)
+        if files is None:
+            return None
+        path = files.paths.get(native)
+        if path is None:
+            name = self._indexed_names(files).get(native)
+            path = Path(name) if name is not None else None
+        if path is None:
+            try:
+                with os.scandir(files.projects) as projects:
+                    for project in projects:
+                        candidate = Path(project.path) / (native + ".jsonl")
+                        if project.is_dir(follow_symlinks=False) and candidate.is_file():
+                            path = candidate
+                            break
+            except OSError:
+                return None
+        return path
+
+    def _opencode_database(self):
+        base = getattr(self, "data_home", None) or (self.home / ".local/share")
+        return Path(base) / "opencode" / "opencode.db"
+
+    def _opencode_query(self, sql, parameters):
+        """Read-only query of OpenCode's own database; failures are unknown."""
+        path = self._opencode_database()
+        try:
+            if not path.is_file():
+                return None
+            db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=1)
+            try:
+                return db.execute(sql, parameters).fetchone()
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error):
+            return None
+
+    def _opencode_db_session_exists(self, sid):
+        if not re.fullmatch(r"ses_[\w-]+", sid or ""):
+            return False
+        # 184: OpenCode 2.x keeps sessions in session_v2 only (no storage files,
+        # nothing in the legacy table), so both tables count as proof of existence.
+        for table in ("session", "session_v2"):
+            if self._opencode_query("SELECT 1 FROM " + table + " WHERE id=?", (sid,)):
+                return True
+        return False
+
+    def _session_activity_before(self, key, started):
+        """Latest message/tool activity of one session in the window before ``started``."""
+        low, high = started - OPENER_ACTIVITY_WINDOW, started + OPENER_ACTIVITY_SLACK
+        backend, value = key.split(":", 1)
+        best = None
+        if backend == "opencode":
+            # 184: session_message/session_part are where OpenCode 2.x (and every
+            # `opencode run --standalone`) writes; message/part stay for 1.x.
+            for table in ("message", "part", "session_message", "session_part"):
+                row = self._opencode_query(
+                    "SELECT MAX(time_created) FROM " + table +
+                    " WHERE session_id=? AND time_created BETWEEN ? AND ?",
+                    (value, int(low * 1000), int(high * 1000)))
+                if row and isinstance(row[0], (int, float)):
+                    best = max(best or 0, row[0] / 1000)
+        elif backend == "claude":
+            path = self._claude_transcript_for_key(key)
+            best = jsonl_activity(path, low, high) if path is not None else None
+        if best is None:
+            with self.lock:
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?",
+                                      (self._key_session_id(key),)).fetchone()
+            try:
+                stored = json.loads(row[0]) if row else {}
+            except ValueError:
+                stored = {}
+            for field in ("updatedAt", "lastUserAt"):
+                moment = timestamp_seconds(stored.get(field))
+                if moment and low <= moment <= high:
+                    best = max(best or 0, moment)
+        return best
+
     def _sync_environment_links(self, processes, pids, matches, environments, background):
         """Add process-environment edges only when both sessions are known."""
         if not environments:
             return
+        keys = {pid: self.relation_key(matches[sid]["backend"], sid)
+                for pid, sid in pids.items() if sid in matches and environments.get(pid)}
+        try:
+            linked = self.session_links.parents(keys.values()) if keys else {}
+        except Exception:
+            linked = {}
         for pid, sid in pids.items():
             if pid in background or sid not in matches or processes.get(pid, {}).get("resumed"):
+                if environments.get(pid) and sid in matches:
+                    self._note_link_skip("environment", self.relation_key(matches[sid]["backend"], sid),
+                                         "background" if pid in background else "resumed")
                 continue
-            opener = environment_opener(processes, pid, environments.get(pid))
-            if not opener:
+            environment = environments.get(pid)
+            if not environment:
                 continue
-            backend, value = opener
-            if backend == "opencode_pid":
-                recorded = self.process_sessions.get(int(value)) if value.isdigit() else None
-                if not recorded or recorded[0] != processes.get(int(value), {}).get("started"):
-                    continue
-                parent_key = recorded[1]
+            child_key = keys[pid]
+            if linked.get(child_key):
+                continue  # 086: one immutable opener; nothing left to discover.
+            nearest, _ = nearest_cli_backend(processes, pid)
+            lease = ()
+            if nearest is None:
+                # 181: detached child (nohup, ppid=1 or a broken chain).
+                parent_key = self._detached_environment_opener(processes, pid, environment, child_key)
+                started = processes.get(pid, {}).get("started")
+                if isinstance(started, (int, float)) and not isinstance(started, bool):
+                    lease = (pid, started)
             else:
-                parent_key = self._environment_key(backend, value)
+                opener = environment_opener(processes, pid, environment)
+                if not opener:
+                    continue
+                backend, value = opener
+                if backend == "opencode_pid":
+                    recorded = self.process_sessions.get(int(value)) if value.isdigit() else None
+                    if not recorded or recorded[0] != processes.get(int(value), {}).get("started"):
+                        continue
+                    parent_key = recorded[1]
+                else:
+                    parent_key = self._environment_key(backend, value)
             if not parent_key:
                 continue
-            child_key = self.relation_key(matches[sid]["backend"], sid)
             if parent_key == child_key or not self._process_link_project_matches(parent_key, child_key):
+                self._note_link_skip("environment", child_key, "project_mismatch")
+                continue
+            if self._environment_leader_root(child_key, parent_key):
+                # 188: a sprint leader is always a root; an inherited id (often a
+                # stray CLAUDE_CODE_SESSION_ID) is no evidence of who opened it.
+                self._note_link_skip("environment", child_key, "leader_root")
                 continue
             try:
-                self.session_links.add(parent_key, child_key)
+                self.session_links.add(parent_key, child_key, *lease)
             except ValueError:
+                self._note_link_skip("environment", child_key, "link_refused")
                 continue  # An immutable existing opener is never rewritten.
+            if lease:
+                self.log.info("sessions.environment_link opener=%s opened=%s", parent_key, child_key)
             if not matches[sid].get("parentSessionId"):
                 parent_backend, parent_id = parent_key.split(":", 1)
                 display = self._key_session_id(parent_key)
                 matches[sid]["parentSessionId"] = (display if parent_backend == matches[sid]["backend"]
                                                     else parent_key)
+
+    def _environment_leader_root(self, child_key, parent_key):
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return False
+        directory = self._relation_directory(child_key)
+        if not isinstance(directory, str) or not policy.is_leader(directory):
+            return False
+        return not policy.is_leader(self._relation_directory(parent_key))
+
+    # 183: sprint lanes started without any inherited opener id -------------
+    def _opencode_rows(self, sql, parameters, deadline=0.25):
+        """Read-only, time-boxed multi-row query of OpenCode's own database."""
+        path = self._opencode_database()
+        if not path.is_file():
+            return None
+        limit = time.monotonic() + deadline
+        db = None
+        try:
+            db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=deadline,
+                                 check_same_thread=False)
+            db.set_progress_handler(lambda: 1 if time.monotonic() > limit else 0, 1000)
+            return db.execute(sql, parameters).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            return None
+        finally:
+            if db is not None:
+                db.close()
+
+    def _relation_directory(self, key, fallback=None):
+        """Working directory of a ledger node from metadata only (never secrets)."""
+        try:
+            with self.lock:
+                directory = self._stored_directory(key)
+        except Exception:
+            directory = None
+        if not directory and key.startswith("opencode:"):
+            native = key.split(":", 1)[1]
+            for table in ("session", "session_v2"):
+                rows = self._opencode_rows("SELECT directory FROM " + table + " WHERE id=?", (native,))
+                if rows and isinstance(rows[0][0], str) and rows[0][0]:
+                    directory = rows[0][0]
+                    break
+        return directory or fallback
+
+    def _sprint_leader_candidates(self, task_directory):
+        """Distinct leader nodes (newest generation) whose sprint owns ``task_directory``."""
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not policy.is_task(task_directory):
+            return []
+        found = []
+
+        def accept(key):
+            try:
+                members = self.session_links.node_members(key)
+            except Exception:
+                members = [key]
+            newest = members[0] if members else key
+            if newest not in found:
+                found.append(newest)
+
+        for key, directory in list((getattr(self, "tree_dirs", None) or {}).items()):
+            if self._sprint_matches(task_directory, directory):
+                accept(key)
+        with self.lock:
+            rows = self.db.execute("SELECT id,value FROM sessions").fetchall()
+        for sid, value in rows:
+            try:
+                value = json.loads(value)
+                if self._sprint_matches(task_directory, value.get("directory")):
+                    accept(self.relation_key(value.get("backend") or "claude", sid))
+            except (ValueError, TypeError, AttributeError):
+                continue
+        # OpenCode leaders live in OpenCode's own database. A leader directory is
+        # a sibling whose name is a hyphen-prefix of the task's directory name.
+        normalized = os.path.normpath(task_directory)
+        parent, name = os.path.dirname(normalized), os.path.basename(normalized)
+        names = [name[:index] for index, char in enumerate(name) if char == "-" and index]
+        directories = [os.path.join(parent, item) for item in names]
+        directories = [item for item in directories if self._sprint_matches(task_directory, item)]
+        if directories:
+            marks = ",".join("?" for _ in directories)
+            for table in ("session", "session_v2"):
+                rows = self._opencode_rows("SELECT id,directory FROM " + table + " WHERE directory IN (" +
+                                           marks + ") COLLATE NOCASE", directories)
+                for sid, directory in rows or ():
+                    if (isinstance(sid, str) and re.fullmatch(r"ses_[A-Za-z0-9_-]+", sid) and
+                            self._sprint_matches(task_directory, directory)):
+                        accept(self.relation_key("opencode", sid))
+        return found
+
+    def _infer_sprint_opener(self, child_key, started, directory=None):
+        """183: the sprint leader of a lane without any recorded opener.
+
+        Evidence: the lane directory belongs to exactly one leader sprint
+        (``_sprint_matches``) and exactly one such leader session was active in
+        181's window just before the lane started. Several active leaders, or
+        none, mean no edge: nothing is guessed.
+        """
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or not isinstance(started, (int, float)) or isinstance(started, bool):
+            return None
+        directory = self._relation_directory(child_key, directory)
+        if not isinstance(directory, str) or not policy.is_task(directory):
+            return None  # Not a sprint lane at all: nothing to report.
+        cache = self.__dict__.setdefault("sprint_opener_cache", {})
+        token = (child_key, started)
+        now = time.monotonic()
+        cached = cache.get(token)
+        if cached and (cached[0] or now - cached[1] < OPENER_NEGATIVE_RETRY):
+            return cached[0]
+        scored = []
+        leaders = self._sprint_leader_candidates(directory)
+        for key in leaders:
+            # The sprint match is the project evidence (worktrees differ by
+            # design); a cycle is still rejected by the ledger on write.
+            if key == child_key:
+                continue
+            moment = self._session_activity_before(key, started)
+            if moment is not None:
+                scored.append(key)
+        result = scored[0] if len(scored) == 1 else None
+        if len(scored) > 1:
+            self.log.info("sessions.sprint_link ambiguous opened=%s candidates=%d", child_key, len(scored))
+        elif not scored:
+            self._note_link_skip("sprint", child_key,
+                                 "no_leader_activity_before_start" if leaders else "no_leader_candidates",
+                                 len(leaders))
+        if len(cache) >= 1024:
+            cache.clear()
+        cache[token] = (result, now)
+        return result
+
+    def _add_sprint_link(self, parent_key, child_key, pid, started):
+        if not (type(pid) is int and pid > 0 and
+                isinstance(started, (int, float)) and not isinstance(started, bool)):
+            pid = started = None
+        try:
+            # The process lease keeps the lane (and so its leader) held while it runs.
+            self.session_links.add(parent_key, child_key, pid, started, inferred="sprint")
+        except ValueError:
+            return False  # A real opener already exists or the edge would close a cycle.
+        self.log.info("sessions.sprint_link opener=%s opened=%s", parent_key, child_key)
+        return True
+
+    def _sync_sprint_links(self, processes, pids, matches, background):
+        """Link running sprint lanes that 181's environment evidence left unlinked."""
+        if getattr(self, "attach_policy", None) is None:
+            return
+        keys = {pid: self.relation_key(matches[sid]["backend"], sid)
+                for pid, sid in pids.items() if sid in matches and pid not in background}
+        if not keys:
+            return
+        linked = self.session_links.parents(keys.values())
+        for pid, child_key in keys.items():
+            if linked.get(child_key):
+                continue
+            row = processes.get(pid, {})
+            started = row.get("started")
+            parent_key = self._infer_sprint_opener(child_key, started, row.get("cwd"))
+            if parent_key and self._add_sprint_link(parent_key, child_key, pid, started):
+                linked[child_key] = parent_key
+            elif parent_key:
+                self._note_link_skip("sprint", child_key, "link_refused")
+
+    # 188: a sprint runner opens a fresh leader session when the old one runs out
+    # of context. Nothing native links the two, so derive the continuation. ----
+    def _opencode_created(self, native):
+        for table in ("session_v2", "session"):
+            rows = self._opencode_rows("SELECT time_created FROM " + table + " WHERE id=?", (native,))
+            if rows and isinstance(rows[0][0], (int, float)):
+                return rows[0][0] / 1000
+        return None
+
+    def _opencode_last_activity(self, native):
+        best = None
+        for table in ("session_message", "session_part", "message", "part"):
+            row = self._opencode_query("SELECT MAX(time_created) FROM " + table + " WHERE session_id=?", (native,))
+            if row and isinstance(row[0], (int, float)):
+                best = max(best or 0, row[0] / 1000)
+        return best
+
+    def _rollover_leader_directory(self, previous_key, task_directories):
+        """The leader directory of an opener, or None when it is not one single directory."""
+        policy = self.attach_policy
+        directory = self._relation_directory(previous_key)
+        if directory:
+            return os.path.normpath(directory) if policy.is_leader(directory) else None
+        # The old leader is gone from every store: its lanes must agree on one
+        # leader directory that still holds OpenCode sessions.
+        agreed = None
+        for task in task_directories:
+            normalized = os.path.normpath(task)
+            parent, name = os.path.dirname(normalized), os.path.basename(normalized)
+            found = set()
+            for index, char in enumerate(name):
+                if char != "-" or not index:
+                    continue
+                candidate = os.path.join(parent, name[:index])
+                if not self._sprint_matches(task, candidate):
+                    continue
+                for table in ("session_v2", "session"):
+                    rows = self._opencode_rows("SELECT 1 FROM " + table +
+                                               " WHERE directory=? COLLATE NOCASE LIMIT 1", (candidate,))
+                    if rows:
+                        found.add(candidate)
+                        break
+            agreed = found if agreed is None else agreed & found
+            if not agreed:
+                return None
+        return next(iter(agreed)) if agreed and len(agreed) == 1 else None
+
+    def _rollover_successors(self, previous_key, directory, linked, has_next):
+        """Sessions of the leader directory that started after the previous one."""
+        native = previous_key.split(":", 1)[1]
+        created = self._opencode_created(native)
+        title = None
+        for table in ("session_v2", "session"):
+            rows = self._opencode_rows("SELECT title FROM " + table + " WHERE id=?", (native,))
+            if rows:
+                title = rows[0][0] if isinstance(rows[0][0], str) and rows[0][0] else None
+                break
+        found = {}
+        for table in ("session_v2", "session"):
+            for sid, name, parent, moment in self._opencode_rows(
+                    "SELECT id,title,parent_id,time_created FROM " + table +
+                    " WHERE directory=? COLLATE NOCASE", (directory,)) or ():
+                if (not isinstance(sid, str) or not re.fullmatch(r"ses_[A-Za-z0-9_-]+", sid) or
+                        sid == native or parent):
+                    continue
+                key = "opencode:" + sid
+                if key in linked or key in has_next:
+                    continue
+                if created is not None:
+                    newer = isinstance(moment, (int, float)) and moment / 1000 > created
+                else:
+                    # OpenCode ids sort newest-first, so a later session has the smaller id.
+                    newer = len(sid) == len(native) and sid < native
+                if not newer:
+                    continue
+                if created is not None and title and isinstance(name, str) and name and name != title:
+                    continue
+                found[key] = moment
+        return found
+
+    def _sync_leader_rollover(self, force=False):
+        """Record previous -> newer for a sprint leader replaced by a fresh session."""
+        policy = getattr(self, "attach_policy", None)
+        if policy is None or self.closed.is_set():
+            return 0
+        now = time.monotonic()
+        if not force and now - self.__dict__.get("leader_rollover_at", -1e9) < LEADER_ROLLOVER_INTERVAL:
+            return 0
+        self.leader_rollover_at = now
+        try:
+            openers = self.session_links.rollover_openers()
+            linked, has_next = self.session_links.lineage_state()
+        except Exception:
+            return 0
+        recorded = 0
+        for previous, children in openers.items():
+            tasks = []
+            for child in children[:LEADER_ROLLOVER_CHILDREN]:
+                directory = self._relation_directory(child)
+                if isinstance(directory, str) and policy.is_task(directory):
+                    tasks.append(directory)
+            if not tasks:
+                continue  # Not a sprint leader: nothing to say.
+            directory = self._rollover_leader_directory(previous, tasks)
+            if not directory:
+                self._note_link_skip("lineage", previous, "rollover_leader_directory_unknown", len(tasks))
+                continue
+            candidates = self._rollover_successors(previous, directory, linked, has_next)
+            if not candidates:
+                continue
+            if len(candidates) > 1:
+                self._note_link_skip("lineage", previous, "rollover_ambiguous", len(candidates))
+                continue
+            newer = next(iter(candidates))
+            if self.session_links.member_held(previous):
+                self._note_link_skip("lineage", previous, "rollover_previous_active", 1)
+                continue
+            last = self._opencode_last_activity(previous.split(":", 1)[1])
+            started = candidates[newer]
+            if last is not None and isinstance(started, (int, float)) and last > started / 1000:
+                self._note_link_skip("lineage", previous, "rollover_previous_active", 1)
+                continue
+            try:
+                added = self.session_links.add_lineage(previous, newer, inferred="rollover")
+            except (ValueError, TypeError):
+                added = False
+            if not added:
+                self._note_link_skip("lineage", previous, "rollover_refused", 1)
+                continue
+            recorded += 1
+            linked.add(newer)
+            has_next.add(previous)
+            self.log.info("sessions.lineage_link kind=rollover previous=%s newer=%s inferred=1", previous, newer)
+            self._drop_leader_stray_edge(newer, directory)
+        return recorded
+
+    def _drop_leader_stray_edge(self, key, directory):
+        """A leader is always a root: an inherited-id opener of it was never real."""
+        policy = self.attach_policy
+        if not policy.is_leader(directory):
+            return False
+        parent = self.session_links.parent(key)
+        if not parent:
+            return False
+        if policy.is_leader(self._relation_directory(parent)):
+            return False
+        if self.session_links.drop_edge(key, parent):
+            self.log.info("sessions.lineage_stray_edge_dropped opened=%s opener=%s", key, parent)
+            return True
+        return False
+
+    def _link_sprint_lanes_of(self, leader_key, directory=None):
+        """Before a check of a sprint leader, link its still-running unlinked lanes."""
+        policy = getattr(self, "attach_policy", None)
+        if policy is None:
+            return
+        try:
+            directory = directory if policy.is_leader(directory) else self._relation_directory(leader_key)
+            if not policy.is_leader(directory):
+                return
+            self._sync_leader_rollover()
+            with self.lock:
+                recorded = dict(getattr(self, "process_sessions", None) or {})
+            lanes = {pid: value for pid, value in recorded.items() if value[1] != leader_key}
+            if not lanes:
+                return
+            linked = self.session_links.parents(key for _, key in lanes.values())
+            leader = self.session_links.newest(leader_key)
+            for pid, (started, child_key) in lanes.items():
+                if linked.get(child_key):
+                    continue
+                lane_directory = self._relation_directory(child_key)
+                if not self._sprint_matches(lane_directory, directory):
+                    continue
+                parent_key = self._infer_sprint_opener(child_key, started, lane_directory)
+                if parent_key and self.session_links.newest(parent_key) == leader:
+                    self._add_sprint_link(parent_key, child_key, pid, started)
+        except Exception as error:
+            log_internal_error(self.log, "sessions.sprint_link_error", error)
+
+    # 184: a sprint leader archived while quiet, then resumed -----------------
+    OPENCODE_RESTORE_RETRY = 60
+    OPENCODE_RESTORE_SCAN = 30
+    OPENCODE_RESTORE_MARGIN = 2000  # ms: archiving itself touches time_updated
+
+    def _opencode_archived_rows(self, sids):
+        """{sid: (directory, time_archived ms)} of natively archived sessions among ``sids``."""
+        found = {}
+        marks = ",".join("?" for _ in sids)
+        for table in ("session_v2", "session"):
+            rows = self._opencode_rows("SELECT id,directory,time_archived FROM " + table +
+                                       " WHERE time_archived>0 AND id IN (" + marks + ")", tuple(sids))
+            for sid, directory, archived in rows or ():
+                if isinstance(sid, str) and isinstance(archived, (int, float)):
+                    found.setdefault(sid, (directory, archived))
+        return found
+
+    def _opencode_resumed_after_archive(self):
+        """Archived sessions with real messages written after the archive (recent only)."""
+        horizon = int((time.time() - 600) * 1000)
+        found = {}
+        for table in ("session_v2", "session"):
+            rows = self._opencode_rows(
+                "SELECT id,directory,time_archived FROM " + table +
+                " WHERE time_archived>0 AND time_updated>? AND time_updated>time_archived+?",
+                (horizon, self.OPENCODE_RESTORE_MARGIN), deadline=0.5)
+            for sid, directory, archived in rows or ():
+                if not (isinstance(sid, str) and isinstance(archived, (int, float))):
+                    continue
+                for source in ("session_message", "message"):
+                    seen = self._opencode_rows(
+                        "SELECT 1 FROM " + source + " WHERE session_id=? AND time_created>? LIMIT 1",
+                        (sid, archived + self.OPENCODE_RESTORE_MARGIN))
+                    if seen:
+                        found.setdefault(sid, (directory, archived))
+                        break
+        return found
+
+    def _sync_opencode_restores(self, processes, pids, matches, background):
+        """Un-archive an auto/native-archived OpenCode session that is live again.
+
+        A session the user archived by hand (``archived_by=manual``) or force
+        closed is never restored. Runs the HTTP call off the scan thread.
+        """
+        moment = time.monotonic()
+        attempts = self.__dict__.setdefault("opencode_restore_attempts", {})
+        live = {sid for pid, sid in pids.items()
+                if pid not in background and sid in matches and matches[sid].get("backend") == "opencode"
+                and re.fullmatch(r"ses_[A-Za-z0-9_-]+", sid)}
+        candidates = {}
+        if live:
+            candidates.update(self._opencode_archived_rows(sorted(live)))
+        if moment - self.__dict__.get("opencode_restore_scan_at", -1e9) >= self.OPENCODE_RESTORE_SCAN:
+            self.opencode_restore_scan_at = moment
+            for sid, row in self._opencode_resumed_after_archive().items():
+                candidates.setdefault(sid, row)
+        todo = []
+        for sid, (directory, _) in candidates.items():
+            if moment - attempts.get(sid, -1e9) < self.OPENCODE_RESTORE_RETRY:
+                continue
+            flag = self.flag(sid)
+            if flag.get("forceClosedAt") or (flag.get("archived") and flag.get("archivedBy") == "manual"):
+                self._note_link_skip("restore", "opencode:" + sid, "manual_archive")
+                continue
+            attempts[sid] = moment
+            todo.append({"id": sid, "directory": directory, "backend": "opencode"})
+        if len(attempts) > 1024:
+            attempts.clear()
+        if todo:
+            threading.Thread(target=self._restore_opencode_sessions, args=(todo,), daemon=True).start()
+
+    def _restore_opencode_sessions(self, sessions):
+        for session in sessions:
+            try:
+                ok = self._archive_opencode(session, restore=True)
+            except Exception as error:
+                log_internal_error(self.log, "sessions.restore_error", error)
+                continue
+            key = "opencode:" + session["id"]
+            if ok:
+                try:
+                    self.session_links.observe(key, False)
+                except Exception as error:
+                    log_internal_error(self.log, "sessions.restore_error", error)
+            self.log.info("sessions.archive_restore opened=%s ok=%s", key, bool(ok))
 
     def inspect_session(self, sid, force=False):
         """Refresh just the visible/sending session, independently of list scans."""
@@ -13283,8 +17659,9 @@ class Bridge:
                                if live.get(key, {}).get("liveKind") in BACKGROUND_KINDS}
             self.discover_session_children(sid)
         link_excluded = self._link_process_exclusions(processes, excluded, registry)
-        environments = process_environments(processes, background_pids | link_excluded,
-                                                self.process_environment_cache)
+        environments = process_environments(
+            processes, background_pids | link_excluded | self._linked_process_pids(processes),
+            self.process_environment_cache)
         live_processes = self._process_signals(processes, excluded, indexes, registry, links, target=sid,
                                                environments=environments, background=background_pids)
         with self.lock:
@@ -13474,11 +17851,104 @@ class Bridge:
             pass  # Unknown/older CLI stays disabled; never try a prompt as a probe.
         return result
 
+    def system_stats(self, limit=5):
+        """Collect host system metrics (CPU, RAM/Swap, Disk, Uptime, Battery, Top processes)."""
+        try:
+            stat_text = Path("/proc/stat").read_text(encoding="utf-8", errors="replace")
+            sample = _parse_proc_stat_cpu(stat_text)
+        except OSError:
+            sample = None
+        prev = getattr(self, "_cpu_sample", None)
+        if sample is not None and prev is None:
+            time.sleep(0.12)
+            try:
+                sample2 = _parse_proc_stat_cpu(Path("/proc/stat").read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                sample2 = None
+            cpu_percent = _compute_cpu_percent(sample, sample2) if sample2 is not None else 0.0
+            self._cpu_sample = sample2 or sample
+        elif sample is not None:
+            cpu_percent = _compute_cpu_percent(prev, sample)
+            self._cpu_sample = sample
+        else:
+            cpu_percent = None
+
+        try:
+            load_parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()[:3]
+            load_avg = [round(float(x), 2) for x in load_parts]
+        except (OSError, ValueError):
+            load_avg = []
+
+        try:
+            uptime_seconds = int(float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]))
+        except (OSError, ValueError, IndexError):
+            uptime_seconds = None
+
+        try:
+            memory = _parse_proc_meminfo(Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            memory = {
+                "totalBytes": 0, "usedBytes": 0, "availableBytes": 0, "percent": 0.0,
+                "swapTotalBytes": 0, "swapUsedBytes": 0, "swapPercent": 0.0,
+            }
+
+        try:
+            ps_out = subprocess.run(
+                ["ps", "-eo", "pid=,comm=,pcpu=,rss="],
+                capture_output=True, text=True, timeout=3, check=False,
+            ).stdout
+            top_cpu, top_memory = _parse_ps_processes(ps_out, limit=limit)
+        except (OSError, subprocess.SubprocessError):
+            top_cpu, top_memory = [], []
+
+        try:
+            uname = os.uname()
+            kernel = uname.release
+            arch = uname.machine
+        except AttributeError:
+            kernel, arch = "", ""
+
+        return {
+            "hostname": socket.gethostname(),
+            "os": _read_os_pretty_name(),
+            "kernel": kernel,
+            "arch": arch,
+            "uptimeSeconds": uptime_seconds,
+            "battery": _read_battery_status(),
+            "cpu": {
+                "percent": cpu_percent,
+                "cores": os.cpu_count() or 1,
+                "loadAvg": load_avg,
+                "temperatureC": _read_cpu_temperature(),
+            },
+            "memory": memory,
+            "disks": _read_disk_usage(),
+            "topCpu": top_cpu,
+            "topMemory": top_memory,
+            "collectedAt": int(self.clock() * 1000),
+        }
+
+    def _light_lock(self, cached):
+        """Bridge.lock for a light route, waiting at most LIGHT_LOCK_WAIT.
+
+        Returns True once held (the caller releases it in ``finally``), or False
+        when a background tick still holds the lock and ``cached``, a previously
+        published answer, should be served instead. Without one the route still
+        blocks: a cold start has nothing stale to return.
+        """
+        return self.lock.acquire(timeout=LIGHT_LOCK_WAIT if cached is not None else -1)
+
     def info(self, check_auth=True, include_codex=False):
         deadline = time.monotonic() + 1 if check_auth else 0
-        with self.lock:
+        locked = self._light_lock(self.info_cache)
+        try:
+            if not locked:
+                return dict(self.info_cache, stale=True)
             self.check_open()
             refresh = self.info_cache is None
+        finally:
+            if locked:
+                self.lock.release()
         profile_signature = self.credentials.signature("claude")
         self.account_probes.start("profile", profile_signature, self.claude_profile)
         self.account_probes.start("compaction", profile_signature, self.claude_compaction_profile)
@@ -13502,7 +17972,15 @@ class Bridge:
         agy_pending = agy_discovery is None or self.backend_probes.pending("profile", None)
         agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
         codex = self.codex_probes.read(check_auth, self.codex_binary, deadline) if include_codex else None
-        with self.lock:
+        try:
+            opencode_base = self.opencode_base()
+        except ValueError:
+            opencode_base = None
+        opencode = self.opencode_versions.read(opencode_base)
+        locked = self._light_lock(self.info_cache)
+        try:
+            if not locked:
+                return dict(self.info_cache, stale=True)
             self.check_open()
             self.binary = profile.get("binary", self.binary)
             diagnostics = {"claudeProcStartMismatches": sum(
@@ -13545,17 +18023,21 @@ class Bridge:
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       "scriptSha256": SCRIPT_SHA256,
                       "managedBridge": MANAGED_BRIDGE,
+                      "opencode": opencode,
                       "opencodePermissionAutomation": hasattr(self, "opencode_permissions"),
+                      "automationRules": True,
                       "displaySessionTree": True,
+                      "sessionTreeSync": True,
                       "forceCloseTree": True,
                       "guardedUpgrade": True,
+                      "bypassPermissions": self.bypass_enabled(),
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
                       "autoArchiveMinutes": self.auto_archive_minutes}
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(
                     archive=True, complete=True, forceArchive=True, sessionTree=True,
-                    permissionAutomation=True)
+                    permissionAutomation=True, automationRules=True)
             backend["capabilities"]["terminalQueue"] = True
             backend["capabilities"]["bgAttach"] = True
             backend["capabilities"]["sessionTree"] = True
@@ -13571,6 +18053,10 @@ class Bridge:
                     (not codex_row.get("capabilities", {}).get("prompt") and
                      self.codex_probes.pending(check_auth, self.codex_binary))))
             backend["capabilities"]["diskCleanup"] = True
+            for item in result["backends"]:
+                caps = item.setdefault("capabilities", {})
+                if item.get("id") in ("claude", "codex", "antigravity") and caps.get("prompt"):
+                    caps["messageQueue"] = True
             if not check_auth:
                 # SSH login flows perform their own background check. Health
                 # must not depend on a cold auth probe taking twenty seconds.
@@ -13579,6 +18065,9 @@ class Bridge:
                 self.info_at = time.monotonic()
             self.info_cache = result
             return self.info_cache
+        finally:
+            if locked:
+                self.lock.release()
 
     def prepare_upgrade(self):
         with self.lock:
@@ -13708,24 +18197,57 @@ class Bridge:
                         session.update(state=state, status="idle")
         elif session.get("backend") == "antigravity":
             native = self.agy.conversation(sid)
-            # Native discovery may retain active after an owned interrupt. The
-            # durable stopped marker survives reconnect/restart; a discovered
-            # external owner below still takes precedence over this marker.
-            stopped = (session.get("origin") == "app" and session.get("stoppedAt") and
-                       timestamp_seconds(self.agy.status_modified.get(native)) <= timestamp_seconds(session["stoppedAt"]) and
-                       getattr(self.processes, "available", True))
+            # Native discovery may retain active after an owned or terminal interrupt.
+            # Keep it stopped until fresh transcript or native MODIFIED evidence
+            # proves a later turn. A cached active label alone is not evidence.
+            stopped_at = max(
+                timestamp_seconds(session.get("stoppedAt")),
+                self.terminal_stopped_at.get(sid, 0.0),
+            )
+            transcript_mtime = self._antigravity_transcript_mtime(native) if stopped_at > 0 else 0.0
+            native_modified = timestamp_seconds(self.agy.status_modified.get(native))
+            if stopped_at > 0 and (transcript_mtime > stopped_at + 1.0 or native_modified > stopped_at):
+                self.terminal_stopped_at.pop(sid, None)
+                stopped_at = 0.0
+            app_stopped = (session.get("origin") == "app" and session.get("stoppedAt") and
+                           timestamp_seconds(self.agy.status_modified.get(native)) <= timestamp_seconds(session["stoppedAt"]) and
+                           getattr(self.processes, "available", True))
+            terminal_stopped = stopped_at > 0 and transcript_mtime <= stopped_at + 1.0
+            stopped = bool(app_stopped or terminal_stopped)
             if stopped:
-                session.update(status="idle", state="stopped", liveOnTerminal=False)
+                has_terminal = self.terminal_queue.find(session) is not None
+                session.update(status="idle", state="stopped", liveOnTerminal=has_terminal and not app_stopped)
             if self.agy.cached_statuses().get(native) == "active" and not stopped:
-                session.update(status="active", state="running", liveOnTerminal=True)
+                t_state = self._antigravity_transcript_state(native)
+                if t_state == "running":
+                    session.update(status="busy", state="running", liveOnTerminal=True)
+                elif t_state == "waiting":
+                    session.update(status="active", state="waiting", liveOnTerminal=True)
+                elif t_state == "idle":
+                    session.update(status="idle", state="finished", liveOnTerminal=True)
+                else:
+                    session.update(status="active", state="running", liveOnTerminal=True)
+            elif not stopped and self.terminal_queue.find(session) is not None:
+                session["liveOnTerminal"] = True
+                t_state = self._antigravity_transcript_state(native)
+                if t_state == "running":
+                    session.update(status="busy", state="running")
+                elif t_state == "waiting":
+                    session.update(status="active", state="waiting")
+                elif t_state == "idle":
+                    session.update(status="idle", state="finished")
+            last_model = self.agy.last_transcript_model(native)
+            if last_model:
+                session["model"] = last_model
         external = self.process_live.get(sid)
         if external and (not signal_row or external["liveKind"] == "headless"):
-            if session.get("backend") == "claude" and external["liveKind"] != "headless":
+            if session.get("backend") in ("claude", "antigravity") and external["liveKind"] != "headless":
                 # A live interactive PID proves ownership, not an active turn.
                 # Keep job/transcript state; recent writes below cover streaming.
                 session.update({key: value for key, value in external.items()
                                 if key not in ("backend", "status", "state")})
-                session["status"] = "active" if session.get("state") in ("running", "waiting") else "idle"
+                if session.get("backend") == "claude":
+                    session["status"] = "active" if session.get("state") in ("running", "waiting") else "idle"
             else:
                 session.update({key: value for key, value in external.items() if key != "backend"})
             if external["liveKind"] == "headless" and session["origin"] not in ("app", "desktop"):
@@ -13790,17 +18312,106 @@ class Bridge:
         except OSError:
             return False
 
+    def _antigravity_transcript_mtime(self, native):
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return 0.0
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _antigravity_transcript_state(self, native):
+        """Return 'running', 'waiting', or 'idle' from the Antigravity transcript."""
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return None
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        return self._antigravity_transcript_state_from_path(path)
+
+    @staticmethod
+    def _antigravity_transcript_state_from_path(path):
+        try:
+            size = path.stat().st_size
+            if size <= 0:
+                return "idle"
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 32768))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        for raw in reversed(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            kind = entry.get("type")
+            if kind == "CHECKPOINT":
+                return "idle" if entry.get("status") == "DONE" else "running"
+            if kind == "USER_INPUT":
+                return "running"
+            if kind in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
+                return "running"
+            if kind == "PLANNER_RESPONSE":
+                status = entry.get("status")
+                if status in ("CANCELED", "CANCELLED"):
+                    return "idle"
+                if status and status != "DONE":
+                    return "running"
+                calls = entry.get("tool_calls") or entry.get("toolCalls") or []
+                if isinstance(calls, list) and calls:
+                    for call in calls:
+                        name = (call.get("name") or "").lower() if isinstance(call, dict) else ""
+                        if "question" in name or "askuser" in name or "ask_user" in name:
+                            return "waiting"
+                    return "running"
+                content = entry.get("content")
+                if isinstance(content, str) and content.strip():
+                    return "idle"
+                thought = entry.get("thinking") or entry.get("thought")
+                if isinstance(thought, str) and thought.strip():
+                    return "running"
+                return "idle"
+        return "idle"
+
+    def antigravity_transcript_busy(self, session):
+        native = self.agy.conversation(session["id"])
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return False
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            return time.time() - path.stat().st_mtime < 10
+        except OSError:
+            return False
+
     def check_external_prompt(self, session, body):
         if (session["backend"] == "claude" and session.get("liveOnTerminal") and
                 session.get("liveKind") != "headless" and
                 (session.get("state") in ("running", "waiting") or self.terminal_transcript_busy(session))):
             raise ApiError(409, "terminal_busy", "Terminal đang xử lý — chờ xong mới gửi được.")
+        if (session["backend"] == "antigravity" and
+                session.get("liveKind") != "headless" and
+                ((session.get("liveOnTerminal") and session.get("state") in ("running", "waiting")) or
+                 self.antigravity_transcript_busy(session))):
+            raise ApiError(409, "terminal_busy",
+                           "Antigravity trên terminal PC đang xử lý — chờ xong hoặc đóng terminal PC để tránh mất tin nhắn.")
         if ((session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
               session["backend"] == "claude" and not self.legacy_projects and session["status"] == "active")
                 and body.get("confirmActive") is not True):
-            raise ApiError(409, "session_active", (
-                "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
-                if session.get("liveKind") == "headless" else "Tiếp quản phiên đang mở ở terminal?"))
+            if session["backend"] == "antigravity" and session.get("liveKind") != "headless":
+                message = ("Antigravity đang mở ở terminal PC — gửi từ app khi terminal còn mở "
+                           "có thể ghi đè tin nhắn PC. Đóng terminal PC trước hoặc xác nhận tiếp quản?")
+            elif session.get("liveKind") == "headless":
+                message = "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
+            else:
+                message = "Tiếp quản phiên đang mở ở terminal?"
+            raise ApiError(409, "session_active", message)
 
     def live_hint(self, request):
         if request.get("op") != "opened":
@@ -13840,6 +18451,74 @@ class Bridge:
                          turnEnded=state in ("finished", "stopped"))
             self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
+        if state in ("finished", "idle") and status == "idle":
+            if self.db.execute("SELECT 1 FROM prompt_queue WHERE session=? LIMIT 1", (sid,)).fetchone():
+                self.schedule_prompt_queue_drain(sid)
+
+    def enqueue_prompt(self, sid, backend, pid, text, model, digest):
+        existing = self.db.execute(
+            "SELECT digest FROM prompt_queue WHERE session=? AND id=?", (sid, pid)
+        ).fetchone()
+        if existing:
+            if existing[0] != digest:
+                raise ApiError(409, "id_conflict", "ID đã được dùng cho nội dung khác.")
+            return {"id": pid, "accepted": True, "duplicate": True, "queued": True}
+        count = self.db.execute(
+            "SELECT COUNT(*) FROM prompt_queue WHERE session=?", (sid,)
+        ).fetchone()[0]
+        if count >= 20:
+            raise ApiError(409, "queue_full", "Hàng đợi tin nhắn đã đầy (tối đa 20 tin).")
+        self.db.execute(
+            "INSERT INTO prompt_queue (session, id, text, model, digest, created) VALUES (?,?,?,?,?,?)",
+            (sid, pid, text, model, digest, time.time()),
+        )
+        self.db.commit()
+        return {"id": pid, "accepted": True, "duplicate": False, "queued": True}
+
+    def clear_prompt_queue(self, sid):
+        self.db.execute("DELETE FROM prompt_queue WHERE session=?", (sid,))
+        self.db.commit()
+
+    def schedule_prompt_queue_drain(self, sid):
+        if self.closed.is_set():
+            return
+        threading.Thread(target=self._drain_prompt_queue, args=(sid,), daemon=True).start()
+
+    def _drain_prompt_queue(self, sid):
+        deadline = time.monotonic() + 8
+        while not self.closed.is_set():
+            with self.lock:
+                if self.closed.is_set():
+                    return
+                closing = self.completion_closures.get(sid)
+                if closing is None:
+                    runtime = self.runtimes.get(sid)
+                    if runtime and (runtime.status == "busy" or runtime.stopping):
+                        return
+                    row = self.db.execute(
+                        "SELECT seq, id, text, model FROM prompt_queue WHERE session=? ORDER BY seq LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if not row:
+                        return
+                    seq, pid, text, model = row
+                    self.db.execute("DELETE FROM prompt_queue WHERE seq=?", (seq,))
+                    self.db.commit()
+                    try:
+                        session = self.session(sid)
+                        self._prompt(
+                            session,
+                            {"id": pid, "text": text, "model": model, "confirmActive": True, "queueIfBusy": True},
+                            pid,
+                            text,
+                            model,
+                            (),
+                        )
+                    except Exception as error:
+                        self.log.info("prompt_queue.drain_failed session=%s error=%s", sid.split(":")[-1][:8], type(error).__name__)
+                    return
+            if not closing.wait(max(0, deadline - time.monotonic())):
+                return
 
     def recovery_protected(self, session):
         sid = session["id"]
@@ -14357,7 +19036,7 @@ class Bridge:
                 return None
             return directory if isinstance(directory, str) and directory else None
 
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             backend = row.get("backend")
             if backend not in ("claude", "opencode"):
                 continue
@@ -14752,7 +19431,7 @@ class Bridge:
         return session, path
 
     def _opencode_storage(self):
-        base = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
+        base = getattr(self, "data_home", self.home / ".local/share")
         return base / "opencode" / "storage"
 
     def _opencode_session_path(self, sid):
@@ -14803,6 +19482,8 @@ class Bridge:
     def _opencode_session_record(self, sid):
         """Copy an OpenCode session's stored metadata; never keep step text."""
         with self.lock:
+            if self.closed.is_set():
+                return {}
             try:
                 found = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
             except Exception:
@@ -15476,16 +20157,16 @@ class Bridge:
         moment = time.monotonic()
         with self.lock:
             self.check_open()
-            if not sid.startswith("ses_") and moment - self.detail_seen.get(sid, -100) >= 30:
-                self.view_session(sid, strict=False)
-                if len(self.detail_seen) >= 512:
-                    self.detail_seen.pop(next(iter(self.detail_seen)))
-                self.detail_seen[sid] = moment
             cached = self.detail_cache.get(sid)
             generation = self.bus.generation
             if not refresh and cached and cached[0] == generation and moment - cached[1] < 2:
                 return cached[2]
             value = self._session(sid, detail=True)
+            if not sid.startswith("ses_") and moment - self.detail_seen.get(sid, -100) >= 30:
+                self.view_session(sid, strict=False)
+                if len(self.detail_seen) >= 512:
+                    self.detail_seen.pop(next(iter(self.detail_seen)))
+                self.detail_seen[sid] = moment
             if len(self.detail_cache) >= 256:
                 self.detail_cache.pop(next(iter(self.detail_cache)))
             self.detail_cache[sid] = (generation, time.monotonic(), value)
@@ -15897,6 +20578,31 @@ class Bridge:
                     return json.loads(stored[0]), True
             if not allow_missing:
                 raise
+            # Missing metadata/transcripts are valid for an archived/observed
+            # session, a member of a recorded tree, or an explicitly scoped ID
+            # whose backend shape identifies it. A bare unknown ID stays a 404.
+            scoped = self.session_id(sid)
+            key = self.relation_key(backend, sid)
+            with self.lock:
+                stored = self.db.execute(
+                    "SELECT 1 FROM session_flags WHERE id=? LIMIT 1", (scoped,)).fetchone()
+            with self.session_links.lock, self.session_links.connect() as db:
+                tracked = stored or db.execute(
+                    "SELECT 1 FROM nodes WHERE id=? AND seen=1 UNION ALL "
+                    "SELECT 1 FROM edges WHERE opened=? OR opener=? LIMIT 1",
+                    (key, key, key)).fetchone()
+            shaped = False
+            if backend == "codex":
+                shaped = bool(re.fullmatch(r"cdx:" + UUID_PATTERN, sid))
+            elif backend == "antigravity":
+                shaped = bool(re.fullmatch(r"agy:" + UUID_PATTERN, sid))
+            elif backend == "opencode":
+                shaped = bool(re.fullmatch(r"ses_[\w-]+", sid))
+            elif ":" in sid:
+                account = sid.split(":", 1)[0]
+                shaped = account in self.accounts
+            if not (tracked or shaped):
+                raise
             return {"id": sid, "backend": backend, "title": "", "directory": "",
                     "createdAt": now(), "updatedAt": now()}, True
 
@@ -15904,8 +20610,11 @@ class Bridge:
         """Interrupt and archive one verified OpenCode session through its local server."""
         return self._archive_opencode(session, interrupt=True)
 
-    def _archive_opencode(self, session, interrupt=False):
-        """Archive one verified native session; only force close interrupts it."""
+    def _archive_opencode(self, session, interrupt=False, restore=False):
+        """Archive (or, with ``restore``, un-archive) one verified native session.
+
+        Only force close interrupts it; a restore never does.
+        """
         base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
         sid = session["id"]
         directory = session.get("directory")
@@ -15934,7 +20643,11 @@ class Bridge:
                         pass
                 except OSError:
                     stopped = False
-            body = {"archived": True} if prefix else {"time": {"archived": int(time.time() * 1000)}}
+            archived = not restore
+            if prefix:
+                body = {"archived": archived}
+            else:
+                body = {"time": {"archived": int(time.time() * 1000) if archived else 0}}
             try:
                 request = Request(api + query, encode(body).encode(), {"Content-Type": "application/json"},
                                   method="PATCH")
@@ -15943,8 +20656,8 @@ class Bridge:
                 with urlopen(api + query, timeout=2) as response:
                     row = json.load(response)
                 row = row.get("data", row)
-                return bool(stopped and row.get("id") == sid and
-                            (row.get("archived") or (row.get("time") or {}).get("archived")))
+                now_archived = bool(row.get("archived") or (row.get("time") or {}).get("archived"))
+                return bool(stopped and row.get("id") == sid and now_archived == archived)
             except (OSError, ValueError, AttributeError):
                 return False
         return False
@@ -15984,7 +20697,9 @@ class Bridge:
             # May run `claude agents --json`; never under Bridge.lock.
             background = claude and self.bg_attachments.is_background(account, native, session)
             try:
-                for row in self.terminal_queue.rows(sid):
+                with self.lock:
+                    queued = self.terminal_queue.rows(sid)
+                for row in queued:
                     if row["state"] == "queued":
                         try:
                             self.terminal_queue.cancel(sid, row["id"])
@@ -16164,13 +20879,18 @@ class Bridge:
                 if ready:
                     ready.set()
 
-    def poll_completed_sessions(self):
+    def poll_completed_sessions(self, meter=None):
         """Observe known sessions without rescanning projects or launching model turns.
 
         One process/registry snapshot serves the entire bounded batch. The native
-        metadata cache reads a transcript only when its size/mtime changed.
+        metadata cache reads a transcript only when its size/mtime changed. The
+        ``ps``/signal work runs off Bridge.lock; only the apply steps take it, each
+        measured by ``meter`` so a slow hold is attributed in ``bridge.reap``.
         """
-        with self.lock:
+        hold = (lambda: meter.hold()) if meter is not None else (lambda: self.lock)
+        held_before = meter.held_ms if meter is not None else 0.0
+        poll_started = time.monotonic()
+        with hold():
             self.check_open()
             if not self.completion_watch and not self.opencode_watch:
                 return
@@ -16193,7 +20913,7 @@ class Bridge:
         if any(sid.startswith("agy:") for sid in ids):
             self.agy.conversation_statuses()
         live = self._process_signals(processes, excluded, indexes, registry, links)
-        with self.lock:
+        with hold():
             if self.closed.is_set() or observed_at < self.signals_at:
                 return
             self.processes, self.process_live, self.signal_snapshots = processes, live, snapshots
@@ -16205,7 +20925,7 @@ class Bridge:
         self._publish_background()
         for sid in ids:
             try:
-                with self.lock:
+                with hold():
                     value = self.session(sid, check_recovery=False)
                     signature = tuple(value.get(key) for key in
                                       ("updatedAt", "state", "status", "archived", "liveOnTerminal", "waitingFor"))
@@ -16217,10 +20937,16 @@ class Bridge:
                 # Completion polling only publishes state and response updates.
             except ApiError as error:
                 if error.status == 404:
-                    with self.lock:
+                    with hold():
                         self.completion_watch.pop(sid, None)
             except (OSError, ValueError):
                 pass
+        if meter is not None and meter.held_ms - held_before >= 200:
+            # Which tick held Bridge.lock, for how long, and for how many sessions;
+            # ids and titles never enter logs.
+            self.log.info("sessions.completion_poll duration_ms=%.1f lock_held_ms=%.1f lock_max_ms=%.1f sessions=%d",
+                          (time.monotonic() - poll_started) * 1000, meter.held_ms - held_before,
+                          meter.max_held_ms, len(ids))
 
     def disk_page(self, hours=24, limit=100, before=None, account=None):
         if not isinstance(hours, (int, float)) or not 0 <= hours <= 876000:
@@ -16516,6 +21242,9 @@ class Bridge:
                 aid = body.get("account", self.selected_account)
                 self.require_session_account(aid)
                 session = self.scoped_session(session, aid)
+            elif backend == "antigravity":
+                agy_store = getattr(self, "agy_accounts", None)
+                session["account"] = body.get("account") or (agy_store.active_id() if agy_store else "default")
             # The session and its request identity are one durable transaction.
             # A retry waits for the first request, even if its response was lost.
             self.db.execute("SAVEPOINT session_create")
@@ -16774,6 +21503,15 @@ class Bridge:
         with self.lock:
             backend = self.session(sid)["backend"]
         if backend == "antigravity":
+            with self.lock:
+                session = self.session(sid)
+            terminal = self.terminal_queue.find(session)
+            if terminal:
+                return self.terminal_queue.queue_compact(session)
+            if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+                raise ApiError(409, "terminal_control_unavailable",
+                               "Phiên đang chạy trên terminal nhưng chưa gắn điều khiển rcc. "
+                               "Hãy gắn điều khiển hoặc mở lại phiên bằng `rcc agy` rồi thử nén context.")
             raise ApiError(501, "compaction_unsupported", self.agy.capabilities["compactReason"])
         if backend not in ("claude", "codex"):
             raise ApiError(501, "compaction_unsupported", "CLI chưa hỗ trợ nén context qua bridge.")
@@ -16831,7 +21569,7 @@ class Bridge:
         sid, backend = session["id"], session["backend"]
         if backend == "codex":
             with self.codex.checked():
-                return self.codex_prompt(session, pid, text, model, images)
+                return self.codex_prompt(session, pid, text, model, images, queue_if_busy=body.get("queueIfBusy") is True)
         if backend == "claude" and self.account_for(session) in self.logging_out:
             raise ApiError(409, "account_busy", "Tài khoản đang đăng xuất. Hãy chờ rồi thử lại.")
         if backend == "claude" and self.accounts[self.account_for(session)]["hidden"]:
@@ -16858,6 +21596,8 @@ class Bridge:
         if runtime and (runtime.status == "busy" or runtime.stopping):
             if runtime.stopping:
                 raise ApiError(503, "interrupt_failed", "Chưa xác nhận được lượt đã dừng; tin nhắn được giữ để thử lại.")
+            if body.get("queueIfBusy") is True and not images and not compaction:
+                return self.enqueue_prompt(sid, backend, pid, text, model, digest)
             raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
         self.check_external_prompt(session, body)
         if backend == "claude":
@@ -16882,6 +21622,7 @@ class Bridge:
             raise ApiError(409, "session_recovery_required", "Phiên cần hoàn tất khôi phục trước khi nén context.")
         if runtime and (runtime.process is None or runtime.process.poll() is not None or
                         runtime.model != requested_model or not getattr(runtime, "reusable", True) or
+                        getattr(runtime, "bypass", None) is (not self.bypass_enabled()) or
                         getattr(runtime, "auth_signature", None) !=
                         (self.account_credentials(self.account_for(session)).signature("claude")
                          if backend == "claude" else self.credentials.signature(backend))):
@@ -16963,7 +21704,7 @@ class Bridge:
         return {"id": pid, "accepted": True, "duplicate": False,
                 "recovered": session.get("recoveryPromptId") == pid}
 
-    def codex_prompt(self, session, pid, text, model, images):
+    def codex_prompt(self, session, pid, text, model, images, queue_if_busy=False):
         sid = session["id"]
         payload = [text, model]
         if images:
@@ -16976,6 +21717,8 @@ class Bridge:
             return {"id": pid, "accepted": True, "duplicate": True}
         runtime = self.runtimes.get(sid)
         if runtime and (runtime.status == "busy" or runtime.stopping):
+            if not runtime.stopping and queue_if_busy and not images:
+                return self.enqueue_prompt(sid, "codex", pid, text, model, digest)
             raise ApiError(409, "session_busy", "Phiên Codex đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
         models = self.codex.models()
         selected = next((row for row in models if row["model"] == model), None) if model else next(
@@ -17021,9 +21764,12 @@ class Bridge:
     def interrupt(self, sid):
         sid = self.session_id(sid)
         if sid.startswith("cdx:"):
+            with self.lock:
+                self.clear_prompt_queue(sid)
             with self.codex.checked():
                 return self.codex.interrupt(sid)
         with self.lock:
+            self.clear_prompt_queue(sid)
             session = self.session(sid)
             runtime = self.runtimes.get(sid)
             closing = self.completion_closures.get(sid)
@@ -17038,7 +21784,24 @@ class Bridge:
             else:
                 owns_close = False
             if runtime is None and (session.get("liveOnTerminal") or session.get("liveKind") == "headless"):
-                raise ApiError(409, "session_active", "Phiên đang do terminal hoặc workflow điều khiển; chưa dừng phiên đó.")
+                terminal_session = dict(session)
+            else:
+                terminal_session = None
+        if terminal_session is not None:
+            terminal = self.terminal_queue.find(terminal_session)
+            if terminal is not None:
+                reply = self.terminal_queue.call(terminal[0], op="interrupt")
+                if reply.get("ok") or reply.get("error") == "terminal_idle":
+                    with self.lock:
+                        self.terminal_stopped_at[sid] = time.time()
+                        self.save_turn_state(sid, "stopped", "idle")
+                    self.bus.emit("session.status", sid, {"status": "idle", "state": "stopped"},
+                                  terminal_session.get("backend", "claude"))
+                    return {"ok": True}
+                if reply.get("error") == "terminal_draft":
+                    raise ApiError(409, "terminal_draft", "Terminal đang có chữ gõ dở; chưa thể gửi Esc.")
+                raise ApiError(503, "interrupt_failed", "Chưa gửi được phím Esc tới terminal.")
+            raise ApiError(409, "session_active", "Phiên đang do terminal hoặc workflow điều khiển; chưa dừng phiên đó.")
         if owns_close:
             try:
                 runtime.stop(interrupt=True)
@@ -17058,6 +21821,142 @@ class Bridge:
             if not closing.wait(8) or runtime and not self.runtime_stopped(runtime):
                 raise ApiError(503, "interrupt_failed", "Chưa xác nhận được tiến trình CLI đã dừng.")
         return {"ok": True}
+
+    def open_in_terminal(self, sid, body=None):
+        payload = body if isinstance(body, dict) else {}
+        requested_backend = payload.get("backend")
+        is_opencode = (
+            requested_backend == "opencode"
+            or sid.startswith("opencode:")
+            or sid.startswith("ses_")
+        )
+        session = None
+        runtime = None
+        if is_opencode:
+            with self.lock:
+                self.check_open()
+            backend = "opencode"
+            opencode_sid = sid.split(":", 1)[1] if sid.startswith("opencode:") else sid
+            if not opencode_sid or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", opencode_sid):
+                raise ApiError(400, "invalid_session_id", "Mã phiên OpenCode không hợp lệ.")
+            directory = payload.get("directory") or str(self.home)
+            if not isinstance(directory, str) or not Path(directory).is_dir():
+                directory = str(self.home)
+            opencode_bin = shutil.which("opencode")
+            if not opencode_bin:
+                for cand in (
+                    self.home / ".opencode" / "bin" / "opencode",
+                    self.home / ".local" / "bin" / "opencode",
+                    Path("/usr/local/bin/opencode"),
+                ):
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        opencode_bin = str(cand)
+                        break
+            if not opencode_bin:
+                raise ApiError(503, "opencode_missing", "Không tìm thấy opencode trên PC.")
+            launch_cmd = [opencode_bin, "--session", opencode_sid]
+        else:
+            with self.lock:
+                self.check_open()
+                session = self.session(sid)
+                backend = session.get("backend")
+                if backend not in ("antigravity", "claude"):
+                    raise ApiError(400, "unsupported_capability", "CLI này chưa hỗ trợ mở trên terminal PC.")
+                runtime = self.runtimes.get(sid)
+                if runtime is not None and runtime.status == "busy":
+                    raise ApiError(409, "session_busy", "Phiên đang chạy; hãy đợi rảnh hoặc bấm Dừng rồi mở trên terminal PC.")
+            if self.terminal_queue.find(session) is not None:
+                return {"ok": True, "alreadyOpen": True, "message": "Phiên này đã đang mở trên terminal PC."}
+            if runtime is not None:
+                try:
+                    runtime.stop(interrupt=False)
+                except OSError:
+                    pass
+                with self.lock:
+                    if self.runtimes.get(sid) is runtime:
+                        self.runtimes.pop(sid, None)
+            directory = session.get("directory") or str(self.home)
+            if not Path(directory).is_dir():
+                directory = str(self.home)
+            rcc_path = shutil.which("rcc")
+            if not rcc_path:
+                cand = self.home / ".local" / "bin" / "rcc"
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    rcc_path = str(cand)
+            if rcc_path:
+                launch_cmd = [rcc_path]
+            else:
+                rcc_py = self.home / ".local" / "share" / "remote-cli" / "rcc" / "rcc.py"
+                if not rcc_py.is_file():
+                    raise ApiError(503, "rcc_missing", "Chưa cài rcc trên PC để mở phiên terminal.")
+                launch_cmd = [sys.executable, str(rcc_py)]
+            if backend == "antigravity":
+                native = self.agy.conversation(sid)
+                launch_cmd.append("agy")
+                if native and re.fullmatch(UUID_PATTERN, native):
+                    launch_cmd += ["--resume", native]
+            else:
+                native = session.get("nativeId") or (sid.split(":", 1)[1] if ":" in sid else sid)
+                launch_cmd.append("claude")
+                if native and re.fullmatch(UUID_PATTERN, native):
+                    launch_cmd += ["--resume", native]
+        if (backend in ("claude", "antigravity") and self.bypass_enabled() and
+                not (backend == "claude" and claude_bypass_refused(os.environ))):
+            launch_cmd.append(BYPASS_SKIP_FLAG)
+        env = dict(os.environ)
+        env.pop("SSH_CONNECTION", None)
+        env.pop("SSH_CLIENT", None)
+        env.pop("SSH_TTY", None)
+        if backend == "claude" and session is not None:
+            aid = self.account_for(session)
+            config_dir = (self.accounts.get(aid) or {}).get("configDir")
+            if config_dir:
+                env["CLAUDE_CONFIG_DIR"] = config_dir
+        if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+            try:
+                out = subprocess.check_output(
+                    ["systemctl", "--user", "show-environment"],
+                    text=True, stderr=subprocess.DEVNULL, timeout=2,
+                )
+                for line in out.splitlines():
+                    for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
+                        if line.startswith(key + "=") and not env.get(key):
+                            env[key] = line.split("=", 1)[1]
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+            raise ApiError(503, "terminal_unavailable", "PC chưa mở màn hình desktop nên chưa mở được cửa sổ terminal.")
+        term_candidates = [
+            ("gnome-terminal", lambda b: [b, f"--working-directory={directory}", "--", *launch_cmd]),
+            ("kgx", lambda b: [b, "--working-directory", directory, "--", *launch_cmd]),
+            ("kitty", lambda b: [b, "--directory", directory, *launch_cmd]),
+            ("alacritty", lambda b: [b, "--working-directory", directory, "-e", *launch_cmd]),
+            ("konsole", lambda b: [b, "--workdir", directory, "-e", *launch_cmd]),
+            ("xfce4-terminal", lambda b: [b, "--working-directory", directory, "-e", " ".join(shlex.quote(x) for x in launch_cmd)]),
+            ("x-terminal-emulator", lambda b: [b, "-e", *launch_cmd]),
+        ]
+        launched = None
+        for name, build in term_candidates:
+            binary = shutil.which(name)
+            if not binary:
+                continue
+            try:
+                subprocess.Popen(
+                    build(binary),
+                    cwd=directory,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                launched = name
+                break
+            except OSError:
+                continue
+        if not launched:
+            raise ApiError(503, "terminal_unavailable", "Không tìm thấy ứng dụng terminal trên PC.")
+        return {"ok": True, "alreadyOpen": False, "terminal": launched, "message": "Đã mở phiên trên terminal PC."}
 
     def automation_backend(self, sid):
         head = sid.split(":", 1)[0]
@@ -17086,6 +21985,8 @@ class Bridge:
         while current and current not in seen:
             seen.add(current)
             with self.lock:
+                if self.closed.is_set():
+                    return False, False, None, None
                 row = self.db.execute(
                     "SELECT auto_access,auto_merge FROM session_automation WHERE id=?",
                     (current,)).fetchone()
@@ -17113,23 +22014,665 @@ class Bridge:
                 "autoAccessInheritedFrom": access_source if access_source and access_source != key else None,
                 "autoMergeInheritedFrom": merge_source if merge_source and merge_source != key else None}
 
-    def automation_reason(self, sid, backend, tool, tool_input):
-        values = tool_input if isinstance(tool_input, dict) else {}
-        reason = permission_manual_reason(tool, values)
-        if reason:
-            return reason
-        replies = values.get("supportedReplies")
-        if isinstance(replies, list) and "once" not in replies:
-            return "CLI không cung cấp lựa chọn duyệt một lần"
+    def _load_automation_rules(self):
+        with self.lock:
+            try:
+                rows = self.db.execute(
+                    "SELECT id,kind,target,pattern,scope,directory,enabled,preset,created_at "
+                    "FROM automation_rules ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [
+            {
+                "id": row[0],
+                "kind": row[1],
+                "target": row[2],
+                "pattern": row[3],
+                "scope": row[4],
+                **({"directory": row[5]} if row[5] else {}),
+                "enabled": bool(row[6]),
+                **({"preset": row[7]} if row[7] else {}),
+                "createdAt": row[8],
+            }
+            for row in rows
+        ]
+
+    def _preset_summaries(self, rules):
+        summaries = []
+        for pid, spec in BUILTIN_RULE_PRESETS.items():
+            matched = [r for r in rules if r.get("preset") == pid]
+            enabled_count = sum(1 for r in matched if r.get("enabled"))
+            summaries.append({
+                "id": pid,
+                "name": spec["name"],
+                "kind": spec["kind"],
+                "count": len(spec["rules"]),
+                "enabledCount": enabled_count,
+                "enabled": enabled_count > 0,
+            })
+        return summaries
+
+    def _validate_rule_fields(self, body, *, partial=False):
+        if not isinstance(body, dict):
+            raise ApiError(400, "invalid_rule", "Luật duyệt quyền không hợp lệ.")
+        out = {}
+        if "kind" in body or not partial:
+            kind = body.get("kind")
+            if kind not in RULE_KINDS:
+                raise ApiError(400, "invalid_rule", "Loại luật phải là allow hoặc ask.")
+            out["kind"] = kind
+        if "target" in body or not partial:
+            target = body.get("target")
+            if target not in RULE_TARGETS:
+                raise ApiError(400, "invalid_rule", "Đối tượng luật phải là command, path hoặc tool.")
+            out["target"] = target
+        if "pattern" in body or not partial:
+            pattern = body.get("pattern")
+            if not isinstance(pattern, str) or not pattern.strip() or len(pattern.strip()) > 500:
+                raise ApiError(400, "invalid_rule", "Mẫu luật không hợp lệ.")
+            out["pattern"] = pattern.strip()
+        if "scope" in body or not partial:
+            scope = body.get("scope", "server")
+            if scope not in RULE_SCOPES:
+                raise ApiError(400, "invalid_rule", "Phạm vi luật phải là server hoặc project.")
+            out["scope"] = scope
+        if "directory" in body or out.get("scope") == "project":
+            directory = body.get("directory")
+            if out.get("scope") == "project":
+                if not isinstance(directory, str) or not directory.strip() or not os.path.isabs(directory.strip()):
+                    raise ApiError(400, "invalid_rule", "Phạm vi project cần đường dẫn thư mục tuyệt đối.")
+                out["directory"] = os.path.normpath(directory.strip())
+            elif "directory" in body:
+                out["directory"] = os.path.normpath(directory.strip()) if isinstance(directory, str) and directory.strip() else None
+        if "enabled" in body or not partial:
+            enabled = body.get("enabled", True)
+            if type(enabled) is not bool:
+                raise ApiError(400, "invalid_rule", "Trạng thái bật/tắt không hợp lệ.")
+            out["enabled"] = enabled
+        if "preset" in body:
+            preset = body.get("preset")
+            if preset is not None and not isinstance(preset, str):
+                raise ApiError(400, "invalid_rule", "Tên bộ mẫu không hợp lệ.")
+            out["preset"] = preset
+        return out
+
+    def list_automation_rules(self):
+        with self.lock:
+            self.check_open()
+            rules = self._load_automation_rules()
+        return {"rules": rules, "presets": self._preset_summaries(rules)}
+
+    def _parse_agy_usage_file(self, path, sid):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        cache = getattr(self, "_usage_cache", None)
+        if cache is None:
+            cache = self._usage_cache = {}
+        ckey = (str(path), st.st_mtime_ns, st.st_size)
+        if ckey in cache:
+            return cache[ckey]
+        inp = out = cache_read = 0
+        model = None
+        first_ts = None
+        last_ts = None
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    ts = timestamp_seconds(row.get("created_at"))
+                    if ts:
+                        if first_ts is None or ts < first_ts:
+                            first_ts = ts
+                        if last_ts is None or ts > last_ts:
+                            last_ts = ts
+                    if row.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    if isinstance(row.get("model"), str) and row["model"]:
+                        model = row["model"]
+                    for key, target in (("input_tokens", "in"), ("output_tokens", "out"), ("cache_read_tokens", "cr")):
+                        val = row.get(key)
+                        if isinstance(val, (int, float)) and val > 0:
+                            if target == "in":
+                                inp += int(val)
+                            elif target == "out":
+                                out += int(val)
+                            else:
+                                cache_read += int(val)
+        except OSError:
+            return None
+        if inp + out + cache_read <= 0:
+            cache[ckey] = None
+            return None
+        created_ms = int((first_ts or st.st_mtime) * 1000)
+        updated_ms = int((last_ts or st.st_mtime) * 1000)
+        item = {
+            "id": sid,
+            "model": {"providerID": "antigravity", "id": model or "antigravity"},
+            "usageProviderName": "Antigravity",
+            "time": {"created": created_ms, "updated": updated_ms},
+            "tokens": {
+                "input": inp,
+                "output": out,
+                "reasoning": 0,
+                "cache": {"read": cache_read, "write": 0},
+            },
+        }
+        cache[ckey] = item
+        return item
+
+    def _parse_claude_usage_file(self, path, sid):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        cache = getattr(self, "_usage_cache", None)
+        if cache is None:
+            cache = self._usage_cache = {}
+        ckey = (str(path), st.st_mtime_ns, st.st_size)
+        if ckey in cache:
+            return cache[ckey]
+        by_msg = {}
+        model = None
+        first_ts = None
+        last_ts = None
+        seq = 0
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    ts = timestamp_seconds(row.get("timestamp"))
+                    if ts:
+                        if first_ts is None or ts < first_ts:
+                            first_ts = ts
+                        if last_ts is None or ts > last_ts:
+                            last_ts = ts
+                    msg = row.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    usage = msg.get("usage")
+                    if not isinstance(usage, dict):
+                        continue
+                    if isinstance(msg.get("model"), str) and msg["model"]:
+                        model = msg["model"]
+                    mid = msg.get("id") or f"anon:{seq}"
+                    seq += 1
+                    inp = int(usage.get("input_tokens") or 0)
+                    out = int(usage.get("output_tokens") or 0)
+                    cr = int(usage.get("cache_read_input_tokens") or 0)
+                    cw = int(usage.get("cache_creation_input_tokens") or 0)
+                    prev = by_msg.get(mid)
+                    if prev is None or (inp + out + cr + cw) >= sum(prev):
+                        by_msg[mid] = (max(0, inp), max(0, out), max(0, cr), max(0, cw))
+        except OSError:
+            return None
+        inp = sum(v[0] for v in by_msg.values())
+        out = sum(v[1] for v in by_msg.values())
+        cr = sum(v[2] for v in by_msg.values())
+        cw = sum(v[3] for v in by_msg.values())
+        if inp + out + cr + cw <= 0:
+            cache[ckey] = None
+            return None
+        created_ms = int((first_ts or st.st_mtime) * 1000)
+        updated_ms = int((last_ts or st.st_mtime) * 1000)
+        item = {
+            "id": sid,
+            "model": {"providerID": "anthropic", "id": model or "claude"},
+            "usageProviderName": "Claude Code",
+            "time": {"created": created_ms, "updated": updated_ms},
+            "tokens": {
+                "input": inp,
+                "output": out,
+                "reasoning": 0,
+                "cache": {"read": cr, "write": cw},
+            },
+        }
+        cache[ckey] = item
+        return item
+
+    def _usage_session_accounts(self):
+        mapping = {}
+        try:
+            with self.lock:
+                rows = self.db.execute("SELECT id, value FROM sessions").fetchall()
+        except (sqlite3.Error, AttributeError):
+            return mapping
+        for sid, raw in rows:
+            try:
+                val = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(val, dict):
+                continue
+            aid = val.get("account")
+            if isinstance(aid, str) and aid:
+                mapping[sid] = aid
+                native = val.get("nativeId")
+                if isinstance(native, str) and native:
+                    backend = val.get("backend")
+                    if backend == "antigravity":
+                        mapping["agy:" + native] = aid
+                    elif backend == "claude":
+                        mapping["claude:" + native] = aid
+        return mapping
+
+    def usage_sessions(self):
+        """Aggregates token usage across Antigravity and Claude Code transcripts."""
+        results = {}
+        session_accounts = self._usage_session_accounts()
+
+        # 1. Antigravity transcripts (default + account overlays)
+        agy_labels = {}
+        agy_store = getattr(self, "agy_accounts", None)
+        if agy_store is not None:
+            try:
+                for row in agy_store.entries():
+                    if isinstance(row, dict) and row.get("id"):
+                        agy_labels[row["id"]] = row.get("label") or row["id"]
+            except OSError:
+                pass
+        default_brain = self.home / ".gemini" / "antigravity-cli" / "brain"
+        default_brain_real = str(default_brain.resolve()) if default_brain.exists() else str(default_brain)
+        brain_roots = [(default_brain, None)]
+        for overlay_root in (
+            self.home / ".config" / "remote-cli" / "antigravity-accounts",
+            self.home / ".local" / "share" / "remote-cli" / "antigravity-accounts",
+        ):
+            if overlay_root.is_dir():
+                try:
+                    for child in overlay_root.iterdir():
+                        cand = child / ".gemini" / "antigravity-cli" / "brain"
+                        if cand.is_dir():
+                            cand_real = str(cand.resolve())
+                            overlay_aid = None if cand_real == default_brain_real else child.name
+                            brain_roots.append((cand, overlay_aid))
+                except OSError:
+                    pass
+        seen_brain = set()
+        for root, overlay_aid in brain_roots:
+            key = str(root.resolve()) if root.exists() else str(root)
+            if key in seen_brain or not root.is_dir():
+                continue
+            seen_brain.add(key)
+            try:
+                for conv in root.iterdir():
+                    if not re.fullmatch(UUID_PATTERN, conv.name):
+                        continue
+                    tpath = conv / ".system_generated" / "logs" / "transcript.jsonl"
+                    if not tpath.is_file():
+                        continue
+                    sid = "agy:" + conv.name
+                    if sid in results:
+                        continue
+                    item = self._parse_agy_usage_file(tpath, sid)
+                    if item is not None:
+                        aid = overlay_aid or session_accounts.get(sid) or "default"
+                        label = agy_labels.get(aid) or ("Mặc định" if aid == "default" else aid)
+                        results[sid] = {
+                            **item,
+                            "account": {
+                                "id": f"antigravity:{aid}",
+                                "label": f"Antigravity · {label}",
+                                "backend": "antigravity",
+                            },
+                        }
+            except OSError:
+                continue
+
+        # 2. Claude Code transcripts
+        claude_roots = []
+        accounts_map = getattr(self, "accounts", None) or {}
+        file_accounts = getattr(self, "file_accounts", None)
+        if isinstance(file_accounts, dict):
+            for aid, files in file_accounts.items():
+                proj = getattr(files, "projects", None)
+                if proj is not None:
+                    claude_roots.append((Path(proj), aid))
+        default_aid = getattr(self, "default_account", "default")
+        default_claude = self.home / ".claude" / "projects"
+        claude_roots.append((default_claude, default_aid))
+        seen_claude = set()
+        for root, aid in claude_roots:
+            key = str(root.resolve()) if root.exists() else str(root)
+            if key in seen_claude or not root.is_dir():
+                continue
+            seen_claude.add(key)
+            label = (accounts_map.get(aid) or {}).get("label") or ("Mặc định" if aid == "default" else aid)
+            try:
+                for proj in root.iterdir():
+                    if not proj.is_dir():
+                        continue
+                    for jpath in proj.glob("*.jsonl"):
+                        if not re.fullmatch(UUID_PATTERN, jpath.stem):
+                            continue
+                        sid = "claude:" + jpath.stem
+                        if sid in results:
+                            continue
+                        item = self._parse_claude_usage_file(jpath, sid)
+                        if item is not None:
+                            results[sid] = {
+                                **item,
+                                "account": {
+                                    "id": f"claude:{aid}",
+                                    "label": f"Claude · {label}",
+                                    "backend": "claude",
+                                },
+                            }
+            except OSError:
+                continue
+
+        return list(results.values())
+
+    def create_automation_rule(self, body):
+        fields = self._validate_rule_fields(body, partial=False)
+        rule_id = "rule:" + uuid.uuid4().hex[:12]
+        created_at = now()
+        directory = fields.get("directory") if fields["scope"] == "project" else None
+        with self.lock:
+            self.check_open()
+            self.db.execute(
+                "INSERT INTO automation_rules VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    rule_id,
+                    fields["kind"],
+                    fields["target"],
+                    fields["pattern"],
+                    fields["scope"],
+                    directory,
+                    int(fields["enabled"]),
+                    fields.get("preset"),
+                    created_at,
+                ),
+            )
+            self.db.commit()
+            total = self.db.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0]
+        self.sweep_automation()
+        self.log.info("permissions.rules action=create count=%d", total)
+        return {
+            "id": rule_id,
+            "kind": fields["kind"],
+            "target": fields["target"],
+            "pattern": fields["pattern"],
+            "scope": fields["scope"],
+            **({"directory": directory} if directory else {}),
+            "enabled": fields["enabled"],
+            **({"preset": fields["preset"]} if fields.get("preset") else {}),
+            "createdAt": created_at,
+        }
+
+    def update_automation_rule(self, rule_id, body):
+        fields = self._validate_rule_fields(body, partial=True)
+        if not fields:
+            raise ApiError(400, "invalid_rule", "Cần ít nhất một trường để cập nhật.")
+        with self.lock:
+            self.check_open()
+            row = self.db.execute(
+                "SELECT id,kind,target,pattern,scope,directory,enabled,preset,created_at "
+                "FROM automation_rules WHERE id=?",
+                (rule_id,),
+            ).fetchone()
+            if not row:
+                raise ApiError(404, "rule_not_found", "Không tìm thấy luật duyệt quyền.")
+            current = {
+                "kind": row[1],
+                "target": row[2],
+                "pattern": row[3],
+                "scope": row[4],
+                "directory": row[5],
+                "enabled": bool(row[6]),
+                "preset": row[7],
+                "createdAt": row[8],
+            }
+            current.update(fields)
+            if current["scope"] == "project" and (not current.get("directory") or not os.path.isabs(current["directory"])):
+                raise ApiError(400, "invalid_rule", "Phạm vi project cần đường dẫn thư mục tuyệt đối.")
+            if current["scope"] == "server":
+                current["directory"] = None
+            self.db.execute(
+                "UPDATE automation_rules SET kind=?,target=?,pattern=?,scope=?,directory=?,enabled=?,preset=? WHERE id=?",
+                (
+                    current["kind"],
+                    current["target"],
+                    current["pattern"],
+                    current["scope"],
+                    current["directory"],
+                    int(current["enabled"]),
+                    current["preset"],
+                    rule_id,
+                ),
+            )
+            self.db.commit()
+            total = self.db.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0]
+        self.sweep_automation()
+        self.log.info("permissions.rules action=update count=%d", total)
+        return {
+            "id": rule_id,
+            "kind": current["kind"],
+            "target": current["target"],
+            "pattern": current["pattern"],
+            "scope": current["scope"],
+            **({"directory": current["directory"]} if current["directory"] else {}),
+            "enabled": current["enabled"],
+            **({"preset": current["preset"]} if current["preset"] else {}),
+            "createdAt": current["createdAt"],
+        }
+
+    def delete_automation_rule(self, rule_id):
+        with self.lock:
+            self.check_open()
+            exists = self.db.execute("SELECT 1 FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
+            if not exists:
+                raise ApiError(404, "rule_not_found", "Không tìm thấy luật duyệt quyền.")
+            self.db.execute("DELETE FROM automation_rules WHERE id=?", (rule_id,))
+            self.db.commit()
+            total = self.db.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0]
+        self.sweep_automation()
+        self.log.info("permissions.rules action=delete count=%d", total)
+        return {"deleted": True, "id": rule_id}
+
+    def set_automation_preset(self, preset_id, body):
+        spec = BUILTIN_RULE_PRESETS.get(preset_id)
+        if spec is None:
+            raise ApiError(404, "preset_not_found", "Không tìm thấy bộ mẫu luật.")
+        if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
+            raise ApiError(400, "invalid_request", "Cần trường enabled kiểu boolean.")
+        enabled = body["enabled"]
+        created_at = now()
+        with self.lock:
+            self.check_open()
+            existing = self.db.execute(
+                "SELECT id FROM automation_rules WHERE preset=?",
+                (preset_id,),
+            ).fetchall()
+            if enabled:
+                if existing:
+                    self.db.execute(
+                        "UPDATE automation_rules SET enabled=1 WHERE preset=?",
+                        (preset_id,),
+                    )
+                else:
+                    for idx, item in enumerate(spec["rules"]):
+                        rid = f"preset:{preset_id}:{idx}"
+                        self.db.execute(
+                            "INSERT OR REPLACE INTO automation_rules VALUES (?,?,?,?,?,?,?,?,?)",
+                            (
+                                rid,
+                                item["kind"],
+                                item["target"],
+                                item["pattern"],
+                                "server",
+                                None,
+                                1,
+                                preset_id,
+                                created_at,
+                            ),
+                        )
+            else:
+                self.db.execute(
+                    "UPDATE automation_rules SET enabled=0 WHERE preset=?",
+                    (preset_id,),
+                )
+            self.db.commit()
+            rules = self._load_automation_rules()
+        self.sweep_automation()
+        self.log.info("permissions.rules action=preset count=%d", len(rules))
+        return {"rules": rules, "presets": self._preset_summaries(rules)}
+
+    def _session_directory_for_automation(self, sid, backend):
+        with self.lock:
+            try:
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
+            if row:
+                try:
+                    data = json.loads(row[0])
+                    if isinstance(data, dict) and isinstance(data.get("directory"), str):
+                        return data["directory"]
+                except ValueError:
+                    pass
+            if backend == "opencode":
+                bare = sid.split(":", 1)[1] if sid.startswith("opencode:") else sid
+                try:
+                    ctx = self.db.execute(
+                        "SELECT directory FROM opencode_automation_context WHERE session=?",
+                        (bare,),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    ctx = None
+                if ctx and isinstance(ctx[0], str):
+                    return ctx[0]
+        return None
+
+    def evaluate_automation_decision(self, sid, backend, tool, tool_input, *, directory=None):
         key = self.automation_key(backend, sid)
         access, merge, _access_source, _merge_source = self._automation_values(key)
-        if permission_merge_label(tool, values) is not None:
-            if not merge:
-                return "lệnh merge — Auto merge đang tắt"
-            if not access and not permission_only_merge(tool, values):
-                return "lệnh có cả truy cập và merge — Auto access đang tắt"
+        session_dir = directory or self._session_directory_for_automation(sid, backend)
+        rules = self._load_automation_rules()
+        result = evaluate_permission_rules(
+            rules,
+            session_dir=session_dir,
+            tool=tool,
+            tool_input=tool_input,
+            auto_access=access,
+            auto_merge=merge,
+        )
+        if result["matchedRule"] is not None:
+            self.log.info("permissions.rules matched=1 kind=%s", result["matchedRule"]["kind"])
+        return result
+
+    def preview_automation_rules(self, body):
+        if not isinstance(body, dict):
+            raise ApiError(400, "invalid_request", "Yêu cầu thử luật không hợp lệ.")
+        tool = body.get("tool")
+        values = body.get("input")
+        if not isinstance(tool, str) or not isinstance(values, dict):
+            raise ApiError(400, "invalid_request", "Yêu cầu thử luật cần tool và input.")
+        session = body.get("session")
+        directory = body.get("directory") if isinstance(body.get("directory"), str) else None
+        if isinstance(session, str) and session.strip():
+            key = session_ref(session)
+            backend = key.split(":", 1)[0]
+            return self.evaluate_automation_decision(key, backend, tool, values, directory=directory)
+        rules = self._load_automation_rules()
+        auto_access = body.get("autoAccess") is True
+        auto_merge = body.get("autoMerge") is True
+        return evaluate_permission_rules(
+            rules,
+            session_dir=directory,
+            tool=tool,
+            tool_input=values,
+            auto_access=auto_access,
+            auto_merge=auto_merge,
+        )
+
+    def bypass_enabled(self):
+        state = getattr(self, "state", None)  # Fixtures built without __init__ have none.
+        return state is not None and bypass_permissions_enabled(state)
+
+    def set_bypass_permissions(self, body):
+        enabled = body.get("enabled")
+        if type(enabled) is not bool:
+            raise ApiError(400, "invalid_request", "Cần enabled là true hoặc false.")
+        with self.lock:
+            self.check_open()
+            changed = enabled != self.bypass_enabled()
+            private_file(self.state / BYPASS_FILE, encode({"enabled": enabled}))
+        if changed:
+            self.close_stale_runtimes()
+            self.release_idle_codex_threads()
+        if enabled:
+            self.sweep_automation()
+            # The reaper's next tick also looks in directories without any flag.
+            self.opencode_full_sweep = True
+        self.log.info("permissions.bypass enabled=%d", enabled)
+        return {"enabled": enabled}
+
+    def close_stale_runtimes(self):
+        """Stop idle CLI processes started under the other bypass mode."""
+        enabled = self.bypass_enabled()
+
+        def idle(runtime):
+            done = getattr(runtime, "turn_done", None)
+            return (runtime.status != "busy" and not getattr(runtime, "stopping", False) and
+                    (done is None or done.is_set()))
+
+        with self.lock:
+            stale = [(sid, runtime) for sid, runtime in self.runtimes.items()
+                     if getattr(runtime, "bypass", None) is (not enabled) and idle(runtime)]
+        for sid, runtime in stale:
+            # While ON an old process is harmless (every request is allowed), so
+            # keep it for its children. While OFF a bypass process must go.
+            if enabled and self.relation_protected({"backend": runtime.backend, "id": sid}):
+                continue
+            with self.lock:
+                if self.runtimes.get(sid) is not runtime or not idle(runtime):
+                    continue
+                runtime.stopping = True
+            runtime.stop()
+            with self.lock:
+                if self.runtimes.get(sid) is runtime and (
+                        runtime.process is None or runtime.process.poll() is not None):
+                    self.runtimes.pop(sid)
+
+    def release_idle_codex_threads(self):
+        with self.lock:
+            rpc = self.codex.rpc
+            if not rpc or rpc.closed.is_set() or self.codex.unsupported:
+                return
+            for sid in list(self.codex.loaded):
+                runtime = self.runtimes.get(sid)
+                if sid in self.codex.drafts or runtime and (
+                        runtime.status == "busy" or runtime.stopping or not runtime.turn_done.is_set()):
+                    continue
+                try:
+                    with self.codex.checked():
+                        self.codex.release(sid)
+                except ApiError:
+                    self.log.info("permissions.bypass codex_release=failed")
+
+    def automation_reason(self, sid, backend, tool, tool_input, *, directory=None):
+        if self.bypass_enabled() and not permission_is_question(tool, tool_input):
             return None
-        return None if access else "yêu cầu truy cập — Auto access đang tắt cho session này"
+        return self.evaluate_automation_decision(
+            sid, backend, tool, tool_input, directory=directory
+        )["reason"]
 
     def automation_allows(self, sid, backend, tool, tool_input):
         return self.automation_reason(sid, backend, tool, tool_input) is None
@@ -17141,11 +22684,20 @@ class Bridge:
 
     def record_automatic_permission(self, request):
         tool = request["tool"]
+        decision = self.evaluate_automation_decision(
+            request["sessionId"], request["backend"], tool, request["input"]
+        )
+        matched = None if self.bypass_enabled() else decision.get("matchedRule")
         label = permission_merge_label(tool, request["input"])
+        if label is None and matched is not None:
+            label = matched["pattern"]
         if label is None:
             label = tool if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,47}", tool) else "công cụ"
-        self.bus.emit("permission.automated", request["sessionId"],
-                      {"id": request["id"], "decision": "once", "label": label}, request["backend"])
+        payload = {"id": request["id"], "decision": "once", "label": label}
+        if matched is not None:
+            payload["ruleId"] = matched["id"]
+            payload["rulePattern"] = matched["pattern"]
+        self.bus.emit("permission.automated", request["sessionId"], payload, request["backend"])
 
     def evaluate_automation(self, body):
         key = session_ref(body.get("session"))
@@ -17153,12 +22705,15 @@ class Bridge:
         tool, values = body.get("tool"), body.get("input")
         if not isinstance(tool, str) or not isinstance(values, dict):
             raise ApiError(400, "invalid_request", "Yêu cầu quyền không hợp lệ.")
-        reason = self.automation_reason(key, backend, tool, values)
+        directory = body.get("directory", "") if isinstance(body.get("directory"), str) else ""
+        decision = self.evaluate_automation_decision(key, backend, tool, values, directory=directory or None)
         if backend == "opencode" and "requestID" in body:
             row = {"id": body["requestID"], "sessionID": key.split(":", 1)[1],
                    "permission": tool, "metadata": values}
-            return self.process_opencode_permission(row, body.get("directory", ""))
-        return {"decision": "once" if reason is None else "ask", "reason": reason}
+            return self.process_opencode_permission(row, directory)
+        if self.bypass_enabled() and not permission_is_question(tool, values):
+            return {"decision": "once", "reason": None, "matchedRule": None}
+        return decision
 
     def set_automation(self, sid, body):
         if not isinstance(body, dict):
@@ -17197,8 +22752,25 @@ class Bridge:
         base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
         return base if urlsplit(base).hostname in ("127.0.0.1", "localhost", "::1") else None
 
+    @contextmanager
+    def _opencode_request(self, request):
+        worker = getattr(self, "opencode_permissions", None)
+        if self.closed.is_set():
+            raise URLError("Bridge closing")
+        with (worker.request(request) if worker else urlopen(request, timeout=2)) as response:
+            if self.closed.is_set():
+                raise URLError("Bridge closing")
+            yield response
+
     def process_opencode_permission(self, row, directory="", version=1):
-        """SSE, reconnect sweep and app arrivals share the same once reservation."""
+        """SSE, reconnect sweep and app arrivals share the same once reservation.
+
+        The durable ``opencode_automation_sent`` row is that reservation. Only the
+        short SQLite transactions and the reservation take Bridge.lock; the bounded
+        POST to OpenCode runs without it, so a slow CLI cannot stall every light
+        HTTP read. A caller that finds the reservation taken waits off the lock for
+        the owner's real result rather than exposing a card or claiming success.
+        """
         manual = lambda reason: {"decision": "ask", "handled": False, "reason": reason}
         if not isinstance(row, dict) or not isinstance(directory, str):
             return manual("yêu cầu quyền không hợp lệ")
@@ -17218,39 +22790,65 @@ class Bridge:
             patterns = row.get("resources", row.get("patterns", []))
             if isinstance(patterns, list) and len(patterns) == 1 and isinstance(patterns[0], str):
                 values["command"] = patterns[0]
-        # Keep the lock through the bounded POST. A racing app evaluation waits
-        # for the real result rather than exposing a card or claiming success.
+        key = (sid, rid)
         with self.lock:
             if self.closed.is_set():
                 return manual("bridge đang đóng; hãy duyệt tay")
             if self.db.execute("SELECT 1 FROM opencode_automation_completed WHERE session=? AND request=?",
-                               (sid, rid)).fetchone():
+                               key).fetchone():
                 return {"decision": "once", "handled": True, "reason": None}
-            reason = self.automation_reason(sid, "opencode", tool, values)
+            reason = self.automation_reason(sid, "opencode", tool, values, directory=directory or None)
             if reason:
                 return manual(reason)
+            if time.monotonic() < getattr(self, "upgrade_until", 0):
+                return manual("bridge đang cập nhật; hãy duyệt tay")
             base = self.opencode_base()
             if not base:
                 return manual("không kết nối được OpenCode; hãy duyệt tay")
-            cursor = self.db.execute("INSERT OR IGNORE INTO opencode_automation_sent VALUES (?,?)", (sid, rid))
-            self.db.commit()
-            if cursor.rowcount != 1:
-                return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+            # Created here so fixtures built without __init__ stay usable.
+            inflight = self.__dict__.setdefault("opencode_inflight", {})
+            owner = inflight.get(key)
+            claim = None
+            if owner is None:
+                cursor = self.db.execute("INSERT OR IGNORE INTO opencode_automation_sent VALUES (?,?)", key)
+                self.db.commit()
+                if cursor.rowcount != 1:
+                    return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+                owner = claim = {"done": threading.Event(), "result": None}
+                inflight[key] = owner
+                # Native SSE/reaper arrivals bypass the HTTP mutation counter. Keep
+                # guarded upgrade busy while Bridge.lock is released for the POST.
+                self.mutations_in_flight = getattr(self, "mutations_in_flight", 0) + 1
+        if claim is None:
+            owner["done"].wait(3)
+            return owner["result"] or manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+        try:
             path = ("/session/" + sid + "/permission/" + rid + "/reply" if version == 2 else
                     "/permission/" + rid + "/reply")
             query = "?" + urlencode({"directory": directory}) if directory else ""
             body = {"decision" if version == 2 else "reply": "once"}
             try:
-                with urlopen(Request(base + path + query, data=encode(body).encode(),
-                                     headers={"Content-Type": "application/json"}), timeout=2) as response:
+                with self._opencode_request(Request(base + path + query, data=encode(body).encode(),
+                                                   headers={"Content-Type": "application/json"})) as response:
                     response.read()
-            except (OSError, ValueError, URLError):
-                return manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
-            self.db.execute("INSERT OR IGNORE INTO opencode_automation_completed VALUES (?,?)", (sid, rid))
-            self.db.commit()
-            self.record_automatic_permission({"id": rid, "sessionId": sid, "backend": "opencode",
-                                              "tool": tool, "input": values})
-            return {"decision": "once", "handled": True, "reason": None}
+            except (OSError, ValueError, URLError, HTTPException):
+                owner["result"] = manual("chưa xác nhận được kết quả tự duyệt; hãy duyệt tay để tránh gửi trùng")
+            else:
+                with self.lock:
+                    if self.closed.is_set():
+                        owner["result"] = manual("bridge đang đóng; hãy duyệt tay")
+                    else:
+                        self.db.execute("INSERT OR IGNORE INTO opencode_automation_completed VALUES (?,?)", key)
+                        self.db.commit()
+                        self.record_automatic_permission({"id": rid, "sessionId": sid, "backend": "opencode",
+                                                          "tool": tool, "input": values})
+                        owner["result"] = {"decision": "once", "handled": True, "reason": None}
+            return owner["result"]
+        finally:
+            with self.lock:
+                self.__dict__.get("opencode_inflight", {}).pop(key, None)
+                self.mutations_in_flight -= 1
+            owner["done"].set()
 
     def remember_opencode_session(self, row):
         if not isinstance(row, dict):
@@ -17264,59 +22862,73 @@ class Bridge:
                 return
             self.db.execute("INSERT OR REPLACE INTO opencode_automation_context VALUES (?,?)", (sid, directory))
             self.db.commit()
-        if isinstance(parent, str) and parent.startswith("ses_"):
-            self.session_links.add("opencode:" + parent, "opencode:" + sid)
+            if isinstance(parent, str) and parent.startswith("ses_"):
+                self.session_links.add("opencode:" + parent, "opencode:" + sid)
 
     def opencode_automation_directories(self):
         # Global discovery includes children in worktrees and terminal sessions
         # with no explicit flag. Persist SSE context for older native servers.
         base = self.opencode_base()
         cursor, seen = None, set()
-        while base:
+        while base and not self.closed.is_set():
             try:
                 query = {"limit": "200", "archived": "true"}
                 if cursor:
                     query["cursor"] = cursor
-                with urlopen(base + "/experimental/session?" + urlencode(query), timeout=2) as response:
+                with self._opencode_request(base + "/experimental/session?" + urlencode(query)) as response:
                     rows = json.load(response)
                     cursor = response.headers.get("x-next-cursor")
                 rows = rows.get("data", []) if isinstance(rows, dict) else rows
                 if not isinstance(rows, list):
                     break
                 for row in rows:
+                    if self.closed.is_set():
+                        return set()
                     self.remember_opencode_session(row)
                 if not cursor or cursor in seen:
                     break
                 seen.add(cursor)
-            except (OSError, ValueError, AttributeError, URLError):
+            except (OSError, ValueError, AttributeError, URLError, HTTPException):
                 break
+        if self.closed.is_set():
+            return set()
         for path in self._opencode_storage().glob("session/*/ses_*.json"):
+            if self.closed.is_set():
+                return set()
             try:
                 self.remember_opencode_session(json.loads(path.read_text()))
             except (OSError, ValueError):
                 continue
         with self.lock:
+            if self.closed.is_set():
+                return set()
             contexts = list(self.db.execute("SELECT session,directory FROM opencode_automation_context"))
             keys = [row[0] for row in self.db.execute(
                 "SELECT id FROM session_automation WHERE id LIKE 'opencode:%'")]
         directories = {directory for sid, directory in contexts
                        if any(self._automation_values("opencode:" + sid)[:2])}
+        # Asking every known directory is costly: only right after the switch
+        # turns on or the event stream reconnects. New asks arrive as events.
+        if self.__dict__.pop("opencode_full_sweep", False) and self.bypass_enabled():
+            directories.update(directory for _, directory in contexts if os.path.isdir(directory))
         for key in keys:
             row = self._opencode_session_record(key.split(":", 1)[1])
             if isinstance(row.get("directory"), str) and any(self._automation_values(key)[:2]):
                 directories.add(row["directory"])
-        return {"", *directories}
+        return set() if self.closed.is_set() else {"", *directories}
 
     def sweep_opencode_automation(self):
         base = self.opencode_base()
-        if not base:
+        if not base or self.closed.is_set():
             return 0
         approved = 0
         for directory in self.opencode_automation_directories():
             query = "?" + urlencode({"directory": directory}) if directory else ""
             for version, path in ((1, "/permission"), (2, "/permission/request")):
+                if self.closed.is_set():
+                    return approved
                 try:
-                    with urlopen(base + path + query, timeout=2) as response:
+                    with self._opencode_request(base + path + query) as response:
                         rows = json.load(response)
                     rows = rows.get("data", []) if isinstance(rows, dict) else rows
                     if not isinstance(rows, list):
@@ -17328,76 +22940,418 @@ class Bridge:
                         if not isinstance(sid, str) or not isinstance(rid, str):
                             continue
                         with self.lock:
+                            if self.closed.is_set():
+                                return approved
                             before = self.db.execute(
                                 "SELECT 1 FROM opencode_automation_sent WHERE session=? AND request=?",
                                 (sid, rid)).fetchone()
                         result = self.process_opencode_permission(row, directory, version)
                         approved += int(not before and result.get("handled") is True)
                     break
-                except (OSError, ValueError, TypeError, URLError):
+                except (OSError, ValueError, TypeError, URLError, HTTPException):
                     continue
         return approved
 
     def sweep_automation(self):
         with self.lock:
+            if self.closed.is_set():
+                return 0
             pending_requests = list(self.pending.values())
-        approved = self.sweep_opencode_automation() if hasattr(self, "opencode_permissions") else 0
+        approved = 0
+        bypass = self.bypass_enabled()
         for pending in pending_requests:
             request = pending["request"]
+            if bypass and request.get("questions"):
+                continue
             if not self.automation_allows(request["sessionId"], request["backend"],
                                           request["tool"], request.get("input") or {}):
                 self.explain_permission(request)
                 continue
             with self.lock:
+                if self.closed.is_set():
+                    return approved
                 if self.pending.get(request["id"]) is not pending:
                     continue
+                options = pending.get("options") or {}
+                choice = "always" if bypass and "once" not in options and "always" in options else "once"
                 try:
-                    self._resolve(pending, "once", require_write=False)
+                    self._resolve(pending, choice, require_write=False)
                     self.record_automatic_permission(request)
                 except (ApiError, OSError, ValueError):
                     continue
                 approved += 1
+        # Local waiters have their own deadlines. Do not leave them blocked on
+        # unrelated native HTTP discovery before applying inherited flags.
+        if hasattr(self, "opencode_permissions"):
+            approved += self.sweep_opencode_automation()
         if approved:
             self.log.info("permissions.automation approved=%d", approved)
         return approved
 
-    def permissions(self):
+    def sync_terminal_question(self, backend, sid):
+        """Sync any pending live-terminal ask_question / AskUserQuestion into self.pending."""
+        if backend not in ("antigravity", "claude"):
+            return
+        try:
+            session = self.session(sid, check_recovery=False)
+        except Exception:
+            return
+        terminal = self.terminal_queue.find(session)
+        found = None
+        if terminal is not None:
+            if backend == "antigravity":
+                native = self.agy.conversation(session["id"])
+                found = detect_pending_terminal_question("antigravity", native, self.home)
+            elif backend == "claude":
+                native = session["id"]
+                claude_path = None
+                try:
+                    claude_path = self.claude_session_path(session)
+                except Exception:
+                    claude_path = None
+                if claude_path:
+                    found = detect_pending_terminal_question("claude", native, self.home, claude_path=claude_path)
+        prefix = f"tq:{backend}:"
+        to_emit_added = None
+        to_emit_resolved = []
         with self.lock:
-            return [self.explain_permission(value["request"]) for value in self.pending.values()]
+            existing_ids = [
+                pid for pid, item in self.pending.items()
+                if item.get("terminalQuestion") and item["request"]["sessionId"] == session["id"]
+                and pid.startswith(prefix)
+            ]
+            if found is None:
+                for pid in existing_ids:
+                    item = self.pending.pop(pid, None)
+                    if item is not None:
+                        to_emit_resolved.append((item["request"]["sessionId"], pid, backend))
+            else:
+                req_id, questions = found
+                for pid in existing_ids:
+                    if pid != req_id:
+                        item = self.pending.pop(pid, None)
+                        if item is not None:
+                            to_emit_resolved.append((item["request"]["sessionId"], pid, backend))
+                if req_id not in self.pending:
+                    req = {
+                        "id": req_id,
+                        "backend": backend,
+                        "sessionId": session["id"],
+                        "tool": "ask_question" if backend == "antigravity" else "AskUserQuestion",
+                        "input": {"questions": questions},
+                        "questions": questions,
+                        "createdAt": now(),
+                    }
+                    self.explain_permission(req)
+                    self.pending[req_id] = {
+                        "request": req,
+                        "ready": threading.Event(),
+                        "terminalQuestion": True,
+                    }
+                    to_emit_added = req
+        for r_sid, r_id, r_backend in to_emit_resolved:
+            self.bus.emit("permission.resolved", r_sid, {"id": r_id, "decision": "once"}, r_backend)
+        if to_emit_added is not None:
+            self.bus.emit("permission.requested", to_emit_added["sessionId"], to_emit_added, backend)
+
+    def sync_active_terminal_questions(self):
+        """Probe all currently attached rcc terminals for pending interactive choice cards."""
+        try:
+            terminals = self.terminal_queue.terminals()
+        except Exception:
+            return
+        for terminal in terminals:
+            t_backend = terminal.get("backend")
+            if t_backend not in ("agy", "claude"):
+                continue
+            try:
+                status = self.terminal_queue.call(terminal["socket"], op="status")
+            except (OSError, ValueError):
+                continue
+            if not status.get("ok") or not status.get("session"):
+                continue
+            native = status["session"]
+            if t_backend == "agy":
+                self.sync_terminal_question("antigravity", f"agy:{native}")
+            elif t_backend == "claude":
+                self.sync_terminal_question("claude", native)
+
+    def request_terminal_question_sync(self):
+        """Probe rcc terminals for question cards off the HTTP path, coalesced.
+
+        The probe opens a socket per attached terminal and then takes Bridge.lock
+        like every writer. A light GET /permissions must not pay for either, so at
+        most one sync runs in the background; cards still arrive through the
+        permission.requested / permission.resolved events it emits.
+        """
+        if self.closed.is_set():
+            return
+        with _TERMINAL_SYNC_LOCK:
+            if self.terminal_sync_running:
+                return
+            self.terminal_sync_running = True
+        threading.Thread(target=self._terminal_question_sync, daemon=True,
+                         name="terminal-question-sync").start()
+
+    def _terminal_question_sync(self):
+        try:
+            self.sync_active_terminal_questions()
+        except Exception as error:
+            log_internal_error(self.log, "terminal.question_sync_error", error)
+        finally:
+            with _TERMINAL_SYNC_LOCK:
+                self.terminal_sync_running = False
+
+    def permissions(self):
+        """Answer without Bridge.lock: a light read never queues behind a tick.
+
+        Readers take the immutable snapshot of ``pending`` instead of the lock.
+        ``explain_permission`` itself needs Bridge.lock (automation flags and rules
+        live in SQLite), so a card's reason is refreshed when the card is created,
+        by ``sweep_automation`` after every rule/flag change and by every reap tick,
+        never on this path.
+        """
+        self.request_terminal_question_sync()
+        return [value["request"] for value in self._pending_entries()]
+
+    def _pending_entries(self):
+        """Current cards without Bridge.lock (fixtures may keep a plain dict)."""
+        snapshot = getattr(self.pending, "snapshot", None)
+        return list(self.pending.values()) if snapshot is None else snapshot
+
+    @staticmethod
+    def _parse_markdown_meta(path, fallback_name):
+        """Extract (name, description) from YAML frontmatter or first text line (<=4 KB)."""
+        name = fallback_name
+        description = ""
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(4096).decode("utf-8", errors="replace")
+        except OSError:
+            return name, description
+        lines = raw.splitlines()
+        body_start = 0
+        if lines and lines[0].strip() == "---":
+            for idx in range(1, min(len(lines), 40)):
+                line = lines[idx].strip()
+                if line == "---":
+                    body_start = idx + 1
+                    break
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    k = k.strip().lower()
+                    v = v.strip().strip('"').strip("'")
+                    if k == "name" and v and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", v):
+                        name = v
+                    elif k == "description" and v:
+                        description = v
+        if not description:
+            for line in lines[body_start:body_start + 12]:
+                cleaned = line.strip().lstrip("#").strip()
+                if cleaned:
+                    description = cleaned
+                    break
+        return name, description[:140]
+
+    def list_commands(self, backend=None, directory=None):
+        """Return built-in slash commands plus discovered project/global skills."""
+        common = [
+            ("/compact", "Nén context"),
+            ("/clear", "Phiên mới trống"),
+        ]
+        per_backend = {
+            "antigravity": [
+                ("/plan", "Lập kế hoạch chi tiết trước khi làm"),
+                ("/goal", "Chạy tự động tới khi hoàn thành mục tiêu"),
+                ("/boost", "Suy luận sâu & kiểm chứng kỹ"),
+                ("/grill-me", "Phỏng vấn chốt thiết kế"),
+                ("/learn", "Lưu bài học vào bộ nhớ/quy ước"),
+                ("/teamwork", "Phối hợp nhiều agent tự động"),
+                ("/browser", "Duyệt web và thao tác trình duyệt"),
+                ("/schedule", "Đặt lịch hoặc hẹn giờ chạy lại"),
+                ("/model", "Đổi model cho phiên hiện tại"),
+            ],
+            "claude": [
+                ("/model", "Đổi model cho phiên hiện tại"),
+                ("/cost", "Xem chi phí & token phiên"),
+                ("/context", "Xem mức dùng context"),
+                ("/review", "Review code hiện tại"),
+                ("/init", "Khởi tạo CLAUDE.md cho dự án"),
+                ("/memory", "Mở/sửa bộ nhớ dự án"),
+                ("/status", "Xem trạng thái phiên"),
+            ],
+            "opencode": [
+                ("/init", "Khởi tạo cấu hình dự án"),
+                ("/undo", "Hoàn tác thay đổi gần nhất"),
+                ("/redo", "Làm lại thay đổi vừa hoàn tác"),
+                ("/models", "Xem/đổi model"),
+                ("/help", "Xem danh sách lệnh"),
+            ],
+            "codex": [
+                ("/model", "Đổi model cho phiên hiện tại"),
+                ("/diff", "Xem git diff hiện tại"),
+                ("/review", "Review thay đổi"),
+                ("/status", "Xem trạng thái phiên"),
+                ("/init", "Khởi tạo AGENTS.md"),
+            ],
+        }
+        items = {}
+        order = []
+
+        def add_item(cmd, desc, kind, source):
+            if not cmd.startswith("/"):
+                cmd = "/" + cmd
+            key = cmd.lower()
+            if key in items:
+                return
+            items[key] = {
+                "command": cmd,
+                "description": desc,
+                "kind": kind,
+                "source": source,
+            }
+            order.append(key)
+
+        for cmd, desc in common + per_backend.get(backend or "", []):
+            add_item(cmd, desc, "builtin", "builtin")
+
+        skip_internal = {"swarm_monitor", "swarm_pane"}
+        scan_roots = []
+        if isinstance(directory, str) and directory.strip():
+            proj = Path(directory)
+            if proj.is_dir():
+                scan_roots.extend([
+                    (proj / ".agents" / "skills", "skill_dir", "project"),
+                    (proj / ".claude" / "skills", "skill_dir", "project"),
+                    (proj / ".claude" / "commands", "cmd_dir", "project"),
+                    (proj / ".opencode" / "skills", "skill_dir", "project"),
+                    (proj / ".opencode" / "commands", "cmd_dir", "project"),
+                    (proj / ".codex" / "skills", "skill_dir", "project"),
+                ])
+        home = self.home
+        scan_roots.extend([
+            (home / ".gemini" / "config" / "skills", "skill_dir", "global"),
+            (home / ".claude" / "skills", "skill_dir", "global"),
+            (home / ".claude" / "commands", "cmd_dir", "global"),
+            (home / ".codex" / "skills", "skill_dir", "global"),
+            (home / ".config" / "opencode" / "skills", "skill_dir", "global"),
+            (home / ".config" / "opencode" / "commands", "cmd_dir", "global"),
+        ])
+        if backend in (None, "", "antigravity"):
+            scan_roots.append((home / ".gemini" / "antigravity-cli" / "builtin" / "skills", "skill_dir", "builtin"))
+
+        for root, mode, source in scan_roots:
+            if len(order) >= 100 or not root.is_dir():
+                continue
+            try:
+                entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                if len(order) >= 100:
+                    break
+                if mode == "skill_dir" and entry.is_dir():
+                    skill_file = entry / "SKILL.md"
+                    if not skill_file.is_file():
+                        continue
+                    name, desc = self._parse_markdown_meta(skill_file, entry.name)
+                    if name in skip_internal:
+                        continue
+                    add_item("/" + name, desc or "Skill " + name, "skill", source)
+                elif mode == "cmd_dir" and entry.is_file() and entry.suffix.lower() == ".md":
+                    name, desc = self._parse_markdown_meta(entry, entry.stem)
+                    if name in skip_internal:
+                        continue
+                    add_item("/" + name, desc or "Lệnh " + name, "command", source)
+
+        return [items[k] for k in order]
 
     def reply(self, request_id, body):
+        """Resolve one card exactly once.
+
+        Bridge.lock serializes this with every other ``_resolve`` caller (reap
+        expiry, reject_permissions, automation sweep), so two replies for one id
+        cannot both find the entry: the second sees it popped and gets a 404.
+        """
         decision = body.get("decision")
         if decision not in ("once", "always", "reject") or ("message" in body and not isinstance(body["message"], str)):
             raise ApiError(400, "invalid_decision", "Quyết định quyền không hợp lệ.")
+        answers = body.get("answers")
+        if answers is not None:
+            if (not isinstance(answers, list) or
+                    not all(isinstance(row, list) and all(isinstance(v, str) for v in row) for row in answers)):
+                raise ApiError(400, "invalid_answers", "Câu trả lời không hợp lệ.")
+        option_id = body.get("optionId")
+        if option_id is not None and not isinstance(option_id, str):
+            raise ApiError(400, "invalid_option", "Lựa chọn không hợp lệ.")
         with self.lock:
             pending = self.pending.get(request_id)
             if pending is None:
                 raise ApiError(404, "permission_not_found", "Yêu cầu quyền đã kết thúc.")
-            self._resolve(pending, decision, body.get("message"))
+            self._resolve(pending, decision, body.get("message"), answers=answers, option_id=option_id)
         return {"ok": True}
 
-    def _resolve(self, pending, decision, message=None, cancelled=False, require_write=True):
+    def _resolve(self, pending, decision, message=None, cancelled=False, require_write=True,
+                 answers=None, option_id=None):
         request = pending["request"]
-        if "codexId" in pending:
+        if pending.get("terminalQuestion"):
+            if not cancelled:
+                session = self.session(request["sessionId"], check_recovery=False)
+                terminal = self.terminal_queue.find(session)
+                if terminal is None:
+                    raise ApiError(409, "terminal_not_found", "Không tìm thấy cửa sổ terminal rcc để gửi lựa chọn.")
+                steps = build_terminal_card_steps(request.get("questions"), decision, answers=answers)
+                try:
+                    resp = self.terminal_queue.call(terminal[0], op="answer_card", steps=steps)
+                except (OSError, ValueError):
+                    raise ApiError(502, "terminal_send_failed", "Không gửi được lựa chọn tới terminal rcc.")
+                if not resp.get("ok"):
+                    raise ApiError(409, resp.get("error", "terminal_send_failed"),
+                                   "Terminal rcc chưa hỗ trợ gửi lựa chọn — hãy mở lại phiên agy/claude mới trên PC.")
+        elif "codexId" in pending:
             self.codex.reply(pending, decision, cancelled, require_write=require_write)
         elif "options" in pending:
-            option_id = pending["options"].get(decision)
-            if decision != "reject" and option_id is None:
+            chosen_id = None
+            if decision != "reject" and not cancelled:
+                if option_id and option_id in pending.get("raw_option_ids", ()):
+                    chosen_id = option_id
+                elif answers and answers[0]:
+                    label = answers[0][0]
+                    chosen_id = pending.get("option_by_label", {}).get(label)
+                if chosen_id is None:
+                    chosen_id = pending["options"].get(decision)
+            else:
+                chosen_id = pending["options"].get("reject")
+            if decision != "reject" and chosen_id is None:
                 raise ApiError(400, "agy_permission_option_unavailable", "Antigravity không cung cấp lựa chọn quyền này.")
-            pending["decision"] = {"outcome": {"outcome": "cancelled"}} if cancelled or option_id is None else {
-                "outcome": {"outcome": "selected", "optionId": option_id}}
+            pending["decision"] = {"outcome": {"outcome": "cancelled"}} if cancelled or chosen_id is None else {
+                "outcome": {"outcome": "selected", "optionId": chosen_id}}
         else:
             if decision == "always":
                 self.always.add(pending["rule"])
-            pending["decision"] = {"behavior": "deny", "message": message or "Người dùng từ chối quyền."} if decision == "reject" else {
-                "behavior": "allow", "updatedInput": request["input"]}
+            if decision == "reject":
+                pending["decision"] = {"behavior": "deny", "message": message or "Người dùng từ chối quyền."}
+            else:
+                updated_input = dict(request["input"]) if isinstance(request.get("input"), dict) else {}
+                questions = request.get("questions")
+                if answers is not None and isinstance(questions, list) and questions:
+                    answer_map = {}
+                    for index, q in enumerate(questions):
+                        if index < len(answers) and isinstance(q, dict):
+                            q_text = q.get("question")
+                            if isinstance(q_text, str) and q_text:
+                                answer_map[q_text] = ", ".join(answers[index])
+                    updated_input["answers"] = answer_map
+                pending["decision"] = {"behavior": "allow", "updatedInput": updated_input}
         self.pending.pop(request["id"], None)
         self.bus.emit("permission.resolved", request["sessionId"],
                       {"id": request["id"], "decision": decision}, request["backend"])
         pending["ready"].set()
 
     def reject_permissions(self, sid, message, cancelled=False):
-        for pending in list(self.pending.values()):
+        # The CLI reader thread calls this at turn end without Bridge.lock (a holder
+        # may be waiting for that process), so `pending` serializes writers itself.
+        for pending in self._pending_entries():
             if pending["request"]["sessionId"] == sid:
                 self._resolve(pending, "reject", message, cancelled=cancelled)
 
@@ -17409,11 +23363,18 @@ class Bridge:
         if not isinstance(call, dict) or not isinstance(options, list):
             return denied
         mapping = {}
+        raw_option_ids = set()
+        option_by_label = {}
         for option in options:
             if isinstance(option, dict) and isinstance(option.get("optionId"), str):
+                oid = option["optionId"]
+                raw_option_ids.add(oid)
+                label = (option.get("name") or option.get("label") or option.get("title") or oid).strip()
+                if label and label not in option_by_label:
+                    option_by_label[label] = oid
                 decision = {"allow_once": "once", "allow_always": "always", "reject_once": "reject"}.get(option.get("kind"))
                 if decision:
-                    mapping[decision] = option["optionId"]
+                    mapping[decision] = oid
         with self.lock:
             if self.closed.is_set() or runtime.stopping or runtime.status != "busy":
                 return denied
@@ -17425,14 +23386,27 @@ class Bridge:
                        "input": tool_input if isinstance(tool_input, dict) else {"value": tool_input}, "createdAt": now()}
             if isinstance(call.get("toolCallId"), str):
                 request["toolUseId"] = call["toolCallId"]
-            if (self.automation_allows(runtime.sid, "antigravity", request["tool"], request["input"]) and
-                    "once" in mapping):
+            questions = extract_bridge_questions(request["tool"], request["input"], acp_options=options)
+            if questions:
+                request["questions"] = questions
+            choice = mapping.get("once")
+            if choice is None and self.bypass_enabled():
+                choice = mapping.get("always")
+            if (not questions and
+                    self.automation_allows(runtime.sid, "antigravity", request["tool"], request["input"]) and
+                    choice is not None):
                 self.record_automatic_permission(request)
-                return {"outcome": {"outcome": "selected", "optionId": mapping["once"]}}
-            if "once" not in mapping:
+                return {"outcome": {"outcome": "selected", "optionId": choice}}
+            if "once" not in mapping and not questions:
                 request["input"]["supportedReplies"] = list(mapping)
             self.explain_permission(request)
-            pending = {"request": request, "ready": threading.Event(), "options": mapping}
+            pending = {
+                "request": request,
+                "ready": threading.Event(),
+                "options": mapping,
+                "raw_option_ids": raw_option_ids,
+                "option_by_label": option_by_label,
+            }
             self.pending[request["id"]] = pending
             self.bus.emit("permission.requested", runtime.sid, request, "antigravity")
         deadline = time.monotonic() + self.permission_seconds
@@ -17468,6 +23442,9 @@ class Bridge:
                        "tool": tool, "input": tool_input, "createdAt": now()}
             if isinstance(arguments.get("tool_use_id"), str):
                 request["toolUseId"] = arguments["tool_use_id"]
+            questions = extract_bridge_questions(tool, tool_input)
+            if questions:
+                request["questions"] = questions
             self.explain_permission(request)
             pending = {"request": request, "ready": threading.Event(), "rule": rule}
             self.pending[request["id"]] = pending
@@ -17567,11 +23544,15 @@ class Bridge:
         while not self.closed.wait(min(2, max(0.05, self.idle_seconds / 2))):
             started = step_at = time.monotonic()
             steps = {}
+            # Bridge.lock time per step: shows which tick function keeps light reads out.
+            meter, lock_steps, held_at = LockMeter(self.lock), {}, [0.0]
 
             def mark(name):
                 nonlocal step_at
                 moment = time.monotonic()
                 steps[name] = (moment - step_at) * 1000
+                lock_steps[name] = meter.held_ms - held_at[0]
+                held_at[0] = meter.held_ms
                 step_at = moment
 
             try:
@@ -17586,7 +23567,7 @@ class Bridge:
             try:
                 if current - self.last_completion_poll >= poll_interval:
                     self.last_completion_poll = current
-                    self.poll_completed_sessions()
+                    self.poll_completed_sessions(meter)
             except (ApiError, OSError, ValueError):
                 pass
             mark("completion_ms")
@@ -17595,8 +23576,13 @@ class Bridge:
             except (ApiError, OSError, ValueError):
                 pass
             mark("automation_ms")
+            try:
+                self.close_stale_runtimes()  # Turns that were running when the switch changed.
+            except (ApiError, OSError, ValueError):
+                pass
+            mark("bypass_ms")
             expired, idle_candidates = [], []
-            with self.lock:
+            with meter.hold():
                 for pending in list(self.pending.values()):
                     if "codexId" in pending and time.monotonic() >= pending["deadline"]:
                         try:
@@ -17632,7 +23618,7 @@ class Bridge:
                 session = {"backend": "antigravity" if sid.startswith("agy:") else "claude", "id": sid}
                 if self.relation_protected(session):
                     continue
-                with self.lock:
+                with meter.hold():
                     if self.runtimes.get(sid) is not runtime:
                         continue
                     idle = min(self.idle_seconds, self.auto_archive_minutes * 60) if self.auto_archive_minutes else self.idle_seconds
@@ -17647,7 +23633,7 @@ class Bridge:
             mark("relations_ms")
             for runtime in expired:
                 runtime.stop()
-                with self.lock:
+                with meter.hold():
                     if (self.runtimes.get(runtime.sid) is runtime and
                             (runtime.process is None or runtime.process.poll() is not None)):
                         self.runtimes.pop(runtime.sid)
@@ -17660,9 +23646,14 @@ class Bridge:
                     pass
             mark("codex_archive_ms")
             elapsed = (time.monotonic() - started) * 1000
-            if elapsed > 1000:
-                self.log.info("bridge.reap duration_ms=%.1f %s", elapsed,
-                              " ".join("%s=%.1f" % item for item in steps.items()))
+            if elapsed > 1000 or meter.held_ms > 200:
+                # lock_held_ms: time this tick kept light HTTP routes out of Bridge.lock;
+                # <step>_lock_ms names the step that held it.
+                self.log.info("bridge.reap duration_ms=%.1f %s lock_held_ms=%.1f lock_wait_ms=%.1f lock_max_ms=%.1f %s", elapsed,
+                              " ".join("%s=%.1f" % item for item in steps.items()),
+                              meter.held_ms, meter.wait_ms, meter.max_held_ms,
+                              " ".join("%s_lock_ms=%.1f" % (name[:-3], value) for name, value in lock_steps.items()
+                                       if value >= 1))
 
     def close(self):
         with self.lock:
@@ -17675,6 +23666,7 @@ class Bridge:
             runtimes = list(self.runtimes.values())
             self.runtimes.clear()
             helpers = list(self.helper_processes)
+        self.opencode_permissions.close()
         for process in helpers:
             kill_helper(process)
         # Give Claude a bounded opportunity to consume deny and flush tool_result.
@@ -17685,7 +23677,6 @@ class Bridge:
                 done.wait(max(0, deadline - time.monotonic()))
         for runtime in runtimes:
             runtime.stop()
-        self.opencode_permissions.close()
         self.agy.close()
         self.codex.close()
         self.account_probes.close()
@@ -17772,6 +23763,10 @@ class ClaudeProcess:
                    "--resume" if resume else "--session-id", self.native_id]
         if model:
             command += ["--model", model]
+        self.bypass = bridge.bypass_enabled()
+        # AskUserQuestion still reaches the permission tool in this mode (2.1.357).
+        if self.bypass and not claude_bypass_refused(bridge.account_environment(account)):
+            command += ["--permission-mode", "bypassPermissions"]
         try:
             self.process = subprocess.Popen(command, cwd=session["directory"], stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -18146,7 +24141,8 @@ class AntigravityACPProcess(ClaudeProcess):
             prior = bridge.db.execute("SELECT 1 FROM prompts WHERE session=? LIMIT 1", (self.sid,)).fetchone()
         if prior and not self.native:
             raise ApiError(409, "agy_context_unavailable", "Không có conversation ID để tiếp tục; hãy tạo session mới.")
-        self.client = AgyACP(bridge.agy, session["directory"], interactive=True,
+        self.bypass = bridge.bypass_enabled()
+        self.client = AgyACP(bridge.agy, session["directory"], interactive=True, bypass=self.bypass,
                              environment=tracking_environment(bridge.agy.env, "antigravity", self.sid, bridge.state))
         self.process, self.reader = self.client.process, self.client.reader
         try:
@@ -18173,11 +24169,40 @@ class AntigravityACPProcess(ClaudeProcess):
                     values = []
                     for row in config.get("options", []):
                         values.extend(row.get("options", [row]))
-                    selected = next((row.get("value") for row in values if row.get("value") == model or row.get("name") == model), None)
+                    base_model = re.sub(r"-(?:xhigh|high|medium|low)$", "", model)
+                    selected = next(
+                        (row.get("value") for row in values
+                         if row.get("value") in (model, base_model) or row.get("name") == model),
+                        None,
+                    )
                     if selected is None:
                         raise ApiError(400, "agy_model_unavailable", "Model không có trong danh sách Antigravity ACP.")
                     self.client.call("session/set_config_option", {"sessionId": self.native,
                                                                   "configId": config["id"], "value": selected})
+                    effort_match = re.search(r"-(xhigh|high|medium|low)$", model)
+                    if effort_match and selected == base_model:
+                        effort = effort_match.group(1)
+                        effort_cfg = next(
+                            (row for row in setup.get("configOptions", []) if isinstance(row, dict) and
+                             (row.get("category") in ("thought_level", "reasoning_effort") or
+                              row.get("id") in ("effort", "reasoning", "thinking", "thought_level"))),
+                            None,
+                        )
+                        if effort_cfg:
+                            effort_vals = []
+                            for row in effort_cfg.get("options", []):
+                                effort_vals.extend(row.get("options", [row]))
+                            effort_sel = next(
+                                (row.get("value") for row in effort_vals
+                                 if isinstance(row.get("value"), str) and row.get("value").lower() == effort),
+                                None,
+                            )
+                            if effort_sel is not None:
+                                self.client.call("session/set_config_option", {
+                                    "sessionId": self.native,
+                                    "configId": effort_cfg["id"],
+                                    "value": effort_sel,
+                                })
                 else:
                     self.client.call("session/set_model", {"sessionId": self.native, "modelId": model})
         except (ApiError, ValueError, TypeError, AttributeError, KeyError):
@@ -18318,7 +24343,10 @@ class AntigravityProcess(ClaudeProcess):
         self.command = [bridge.agy.binary, "--output-format", "stream-json" if self.reusable else "json"]
         if self.reusable:
             self.command += ["--input-format", "stream-json", "--disable-slash-commands"]
-        if bridge.agy.settings:
+        self.bypass = bridge.bypass_enabled()
+        if self.bypass and bridge.agy.skip_permissions:
+            self.command += [BYPASS_SKIP_FLAG]
+        elif bridge.agy.settings:
             # Keep the user's scoped allow/ask/deny rules; avoid agy's default auto mode.
             self.command += ["--settings", encode({"agentMode": "", "toolPermission": "request-review"})]
         if conversation:
@@ -18500,6 +24528,7 @@ def mcp_stdio(path, sid):
 class BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
     def __init__(self, port, bridge):
         self.bridge = bridge
@@ -18568,14 +24597,15 @@ class Handler(BaseHTTPRequestHandler):
             parts = [unquote(part) for part in urlsplit(self.path).path.strip("/").split("/")]
         except (ValueError, AttributeError):
             return "/:id"
-        routes = ("/events", "/info", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/sessions",
+        routes = ("/events", "/info", "/system/stats", "/codex/recovery", "/upgrade/prepare", "/bypass-permissions", "/accounts", "/permissions", "/models", "/commands", "/sessions",
                   "/session-links", "/session-links/check", "/session-links/protect", "/session-links/tree", "/projects/resolve",
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
-                  "/accounts/:id/restore", "/accounts/:id/logout", "/permissions/:id/reply",
+                  "/accounts/:id/usage", "/accounts/:id/restore", "/accounts/:id/logout",
+                  "/antigravity/accounts/:id/usage", "/permissions/:id/reply",
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
                   "/sessions/:id/automation",
                   "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
-                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/recover",
+                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/open-terminal", "/sessions/:id/recover",
                   "/sessions/:id/view", "/sessions/:id/attach", "/sessions/:id/detach")
         for route in routes:
             template = route.strip("/").split("/")
@@ -18635,11 +24665,33 @@ class Handler(BaseHTTPRequestHandler):
         code = error.get("code") if isinstance(error, dict) else None
         self.response_error = code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code) else "-"
         raw = encode(body).encode()
+        # Only finite JSON responses negotiate compression; events() writes its
+        # stream directly. Bootstrap curl sends no Accept-Encoding.
+        accepts_gzip = False
+        for entry in getattr(self, "headers", {}).get("Accept-Encoding", "").split(","):
+            coding, *parameters = entry.strip().lower().split(";")
+            if coding != "gzip":
+                continue
+            quality = 1.0
+            for parameter in parameters:
+                if parameter.strip().startswith("q="):
+                    try:
+                        quality = float(parameter.strip()[2:])
+                    except ValueError:
+                        quality = 0.0
+            accepts_gzip = 0 < quality <= 1
+            break
+        compressed = accepts_gzip and len(raw) >= 1024
+        if compressed:
+            raw = gzip.compress(raw, compresslevel=6, mtime=0)
         started = time.monotonic()
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Vary", "Accept-Encoding")
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             for key, value in (headers or {}).items():
@@ -18721,12 +24773,27 @@ class Handler(BaseHTTPRequestHandler):
             if len(path) >= 2 and path[0] == "sessions" and not bridge.legacy_projects and re.fullmatch(
                     r"[0-9a-fA-F-]{36}", path[1]):
                 path[1] = bridge.default_account + ":" + path[1]
+            if self.command == "POST" and path == ["bypass-permissions"]:
+                self.respond(200, bridge.set_bypass_permissions(self.body()))
+                return
             if self.command == "POST" and path == ["automation", "evaluate"]:
                 self.respond(200, bridge.evaluate_automation(self.body()))
+                return
+            if self.command == "POST" and path == ["automation", "rules", "preview"]:
+                self.respond(200, bridge.preview_automation_rules(self.body()))
+                return
+            if self.command == "POST" and path == ["automation", "rules"]:
+                self.respond(201, bridge.create_automation_rule(self.body()))
+                return
+            if self.command == "POST" and len(path) == 4 and path[:3] == ["automation", "rules", "presets"]:
+                self.respond(200, bridge.set_automation_preset(path[3], self.body()))
                 return
             if self.command == "GET":
                 if path == ["events"]:
                     self.events()
+                    return
+                if path == ["system", "stats"]:
+                    self.respond(200, bridge.system_stats())
                     return
                 if path == ["info"]:
                     result = bridge.info(check_auth=query.get("auth") != ["false"],
@@ -18745,10 +24812,26 @@ class Handler(BaseHTTPRequestHandler):
                         except OSError:
                             pass
                 elif path == ["session-links"]:
-                    result = bridge.relation_snapshot()
+                    scope = parse_qs(url.query, keep_blank_values=True)
+                    key = None
+                    if url.query:
+                        try:
+                            if set(scope) != {"backend", "id"} or any(len(values) != 1 for values in scope.values()):
+                                raise ValueError()
+                            key = bridge.relation_key(scope["backend"][0], scope["id"][0])
+                        except ValueError:
+                            raise ApiError(400, "invalid_relationship", "Tham chiếu phiên không hợp lệ.") from None
+                    result = bridge.relation_snapshot(key)
                 elif path == ["accounts"]:
                     result = bridge.list_accounts(include_hidden=query.get("includeHidden") == ["1"],
                         refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])
+                elif len(path) == 3 and path[0] == "accounts" and path[2] == "usage":
+                    result = bridge.claude_account_usage(path[1])
+                elif path == ["antigravity", "accounts"]:
+                    result = bridge.list_antigravity_accounts(
+                        refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])
+                elif len(path) == 4 and path[0] == "antigravity" and path[1] == "accounts" and path[3] == "usage":
+                    result = bridge.antigravity_account_usage(path[2])
                 elif path == ["sessions"]:
                     try:
                         limit = int(query.get("limit", ["200"])[0])
@@ -18782,8 +24865,8 @@ class Handler(BaseHTTPRequestHandler):
                         bridge.suppressed_ack(path[1])
                         result = []
                     else:
-                        bridge.view_session(path[1], strict=False)
                         result = bridge.messages(path[1], limit, query.get("before", [None])[0])
+                        bridge.view_session(path[1], strict=False)
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "automation":
                     result = bridge.automation_state(path[1])
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
@@ -18794,18 +24877,33 @@ class Handler(BaseHTTPRequestHandler):
                     result = bridge.session_detail(path[1], refresh=query.get("refresh") == ["1"])
                 elif path == ["permissions"]:
                     result = bridge.permissions()
+                elif path == ["automation", "rules"]:
+                    result = bridge.list_automation_rules()
+                elif path == ["usage"]:
+                    result = bridge.usage_sessions()
                 elif path == ["models"] and query.get("backend") == ["codex"]:
                     with bridge.lock, bridge.codex.checked():
                         result = [{key: row[key] for key in ("model", "displayName", "inputModalities", "isDefault")}
                                   for row in bridge.codex.models()]
+                elif path == ["models"] and query.get("backend") == ["antigravity"]:
+                    result = bridge.agy.models()
+                elif path == ["commands"]:
+                    result = bridge.list_commands(
+                        backend=query.get("backend", [None])[0],
+                        directory=query.get("directory", [None])[0],
+                    )
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, result)
             elif self.command == "DELETE":
-                if len(path) == 4 and path[0] == "sessions" and path[2] == "queue":
+                if len(path) == 3 and path[:2] == ["automation", "rules"]:
+                    self.respond(200, bridge.delete_automation_rule(path[2]))
+                elif len(path) == 4 and path[0] == "sessions" and path[2] == "queue":
                     self.respond(200, bridge.terminal_queue.cancel(path[1], path[3]))
                 elif len(path) == 2 and path[0] == "accounts":
                     self.respond(200, bridge.hide_account(path[1], query.get("mode", ["hide"])[0]))
+                elif len(path) == 3 and path[0] == "antigravity" and path[1] == "accounts":
+                    self.respond(200, bridge.delete_antigravity_account(path[2]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
                     self.respond(200, bridge.cancel_resume(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "attach":
@@ -18822,9 +24920,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
             elif self.command == "PATCH":
-                if len(path) != 2 or path[0] != "sessions":
+                if len(path) == 3 and path[:2] == ["automation", "rules"]:
+                    self.respond(200, bridge.update_automation_rule(path[2], self.body()))
+                elif len(path) == 2 and path[0] == "sessions":
+                    self.respond(200, bridge.archive(path[1], self.body()))
+                else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
-                self.respond(200, bridge.archive(path[1], self.body()))
             else:
                 if self.command == "POST" and path == ["codex", "recovery"]:
                     body = self.body()
@@ -18847,6 +24948,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.restore_account(path[1]))
                 elif len(path) == 3 and path[0] == "accounts" and path[2] == "logout":
                     self.respond(200, bridge.logout_account(path[1]))
+                elif path == ["antigravity", "accounts"]:
+                    self.respond(201, bridge.add_antigravity_account(self.body()))
+                elif len(path) == 4 and path[0] == "antigravity" and path[1] == "accounts" and path[3] == "activate":
+                    self.respond(200, bridge.activate_antigravity_account(path[2]))
+                elif len(path) == 4 and path[0] == "antigravity" and path[1] == "accounts" and path[3] == "logout":
+                    self.respond(200, bridge.logout_antigravity_account(path[2]))
                 elif path == ["sessions"]:
                     self.respond(201, bridge.create(self.body()))
                 elif path == ["sessions", "disk", "delete"]:
@@ -18868,6 +24975,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.detach_session(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "interrupt":
                     self.respond(200, bridge.interrupt(path[1]))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "open-terminal":
+                    body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
+                    self.respond(200, bridge.open_in_terminal(path[1], body=body))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "recover":
                     self.respond(200, bridge.recover(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":
@@ -18877,6 +24987,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.view_session(path[1], interactive=body.get("interactive") is True))
                 elif len(path) == 3 and path[0] == "permissions" and path[2] == "reply":
                     self.respond(200, bridge.reply(path[1], self.body()))
+                elif path == ["push", "register"]:
+                    self.respond(200, bridge.push.register(self.body()))
+                elif path == ["push", "unregister"]:
+                    self.respond(200, bridge.push.unregister(self.body()))
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
         except ApiError as error:

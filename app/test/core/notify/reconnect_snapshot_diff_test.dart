@@ -16,6 +16,7 @@ void main() {
     directory: '/project',
     projectId: 'p',
     updatedAt: now,
+    createdAt: now,
     busySince: now.subtract(const Duration(minutes: 1)),
     status: status,
   );

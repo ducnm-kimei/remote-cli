@@ -89,6 +89,7 @@ void main() {
           ValueKey('usage-price-${usagePriceKey(previewUsageModel)}'),
         );
         await tester.ensureVisible(edit);
+        await tester.pumpAndSettle();
         await tester.tap(edit);
         await tester.pumpAndSettle();
         expectHealthyTextStyles(

@@ -14,7 +14,6 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
-import 'package:remote_cli/features/chat/chat_controls.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
 import 'package:remote_cli/features/lanes/lane_state.dart';
@@ -167,6 +166,10 @@ class _CapabilityClient extends BridgeSessionClient {
   Future<List<PermissionRequest>> permissionRequests({
     required String directory,
   }) async => [];
+  @override
+  Future<List<QuestionRequest>> questionRequests({
+    required String directory,
+  }) async => [];
 }
 
 class _CapabilityBridgeWire extends RcBridgeClient {
@@ -250,10 +253,13 @@ void main() {
             ),
           );
           await tester.pump();
-          final button = tester.widget<ChatComposerButton>(
+          await tester.tap(find.byTooltip('Thêm nội dung'));
+          await tester.pumpAndSettle();
+          expect(
             find.byKey(const ValueKey('chat-attach-image')),
+            imageInput == true ? findsOneWidget : findsNothing,
           );
-          expect(button.onPressed != null, imageInput == true);
+          expect(find.text('Dán văn bản'), findsOneWidget);
           expect(harness.selected.supportsImageInput, imageInput == true);
           expect(
             capabilitiesFor(harness.client, harness.id).imageInput,
@@ -272,10 +278,7 @@ void main() {
             expect(old.supportsImageInput, isFalse);
           }
           if (imageInput == false) {
-            expect(
-              find.byTooltip('CLI chưa báo nhận ảnh qua ACP.'),
-              findsOneWidget,
-            );
+            expect(find.text('CLI chưa báo nhận ảnh qua ACP.'), findsOneWidget);
           }
           await tester.pumpWidget(const SizedBox());
         },

@@ -246,6 +246,7 @@ class LaneState {
     this.isLoading = false,
     this.hasSnapshot = false,
     this.reconnecting = false,
+    this.sessionTreeStale = false,
     this.error,
   }) : projects = List.unmodifiable(projects),
        lanes = Map.unmodifiable(lanes),
@@ -269,6 +270,9 @@ class LaneState {
   final bool isLoading;
   final bool hasSnapshot;
   final bool reconnecting;
+
+  /// The last session-tree sync failed; shown edges are the last confirmed ones.
+  final bool sessionTreeStale;
   final String? error;
 
   late final Map<String, String> worktreeRoots = Map.unmodifiable({
@@ -367,6 +371,7 @@ class LaneState {
     bool? isLoading,
     bool? hasSnapshot,
     bool? reconnecting,
+    bool? sessionTreeStale,
     String? error,
     bool clearError = false,
   }) => LaneState(
@@ -382,6 +387,7 @@ class LaneState {
     isLoading: isLoading ?? this.isLoading,
     hasSnapshot: hasSnapshot ?? this.hasSnapshot,
     reconnecting: reconnecting ?? this.reconnecting,
+    sessionTreeStale: sessionTreeStale ?? this.sessionTreeStale,
     error: clearError ? null : error ?? this.error,
   );
 }

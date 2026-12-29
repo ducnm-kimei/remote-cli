@@ -20,6 +20,7 @@ import '../../ui/widgets/grouped_page.dart';
 import '../../ui/widgets/widgets.dart';
 import '../lanes/lanes_controller.dart';
 import '../settings/settings_controller.dart';
+import '../terminal/terminal_controller.dart' show terminalLocation;
 import 'server_profile.dart';
 import 'server_repository.dart';
 
@@ -360,11 +361,21 @@ class _ServerListScreenState extends ConsumerState<ServerListScreen> {
                   context.go('$path?details=1');
                 } else if (action == 'edit') {
                   context.push('$path/edit');
+                } else if (action == 'terminal') {
+                  context.push(terminalLocation(profile.id));
                 }
               },
-              itemBuilder: (context) => const [
-                PopupMenuItem(value: 'connection', child: Text('Màn kết nối')),
-                PopupMenuItem(value: 'edit', child: Text('Sửa server')),
+              itemBuilder: (context) => [
+                if (ready)
+                  const PopupMenuItem(
+                    value: 'terminal',
+                    child: Text('Terminal'),
+                  ),
+                const PopupMenuItem(
+                  value: 'connection',
+                  child: Text('Màn kết nối'),
+                ),
+                const PopupMenuItem(value: 'edit', child: Text('Sửa server')),
               ],
             ),
           ],

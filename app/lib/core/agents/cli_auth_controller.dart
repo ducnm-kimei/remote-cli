@@ -96,6 +96,13 @@ class CliAuthController extends Notifier<Map<AgentBackendId, CliLoginState>> {
     _flows[id]?.chooseLogin();
   }
 
+  void markLoggedIn(AgentBackendId id) {
+    if (id == AgentBackendId.opencode) return;
+    _required.remove(id);
+    if (_remembered.add(id)) _saveRemembered();
+    _flows[id]?.markLoggedIn();
+  }
+
   void _saveRemembered() {
     final store = ref.read(secureStoreProvider);
     final value = jsonEncode(_remembered.map((id) => id.name).toList());

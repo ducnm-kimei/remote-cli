@@ -26,6 +26,7 @@ import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/sheet_test_support.dart';
+import '../../support/widget_helpers.dart' show selectSessionOption;
 
 void main() {
   setUpAll(loadSheetTestFonts);
@@ -342,7 +343,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('new-session')));
+    await selectSessionOption(tester, 'new-session');
     await tester.pumpAndSettle();
     final sheet = find.byKey(const ValueKey('new-session-capture'));
     expect(
@@ -382,17 +383,14 @@ void main() {
             .backend,
         AgentBackendId.codex,
       );
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       final picker = find.byKey(const ValueKey('session-cli-codex'));
       await tester.ensureVisible(picker);
       await tester.tap(picker);
       await tester.pumpAndSettle();
       expect(
-        find.descendant(
-          of: picker,
-          matching: find.byIcon(CupertinoIcons.check_mark),
-        ),
+        find.descendant(of: picker, matching: find.byIcon(Icons.check)),
         findsOneWidget,
       );
       expect(
@@ -434,7 +432,7 @@ void main() {
   });
 
   testWidgets(
-    'Claude account labels, account filters and terminal activity are visible',
+    'Claude account labels and terminal activity are visible without account filter row',
     (tester) async {
       final container = await setup(tester, withAccounts: true);
       await tester.pumpWidget(
@@ -446,17 +444,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('claude-account-filters')),
-        findsOneWidget,
+        findsNothing,
       );
-      await tester.tap(find.byKey(const ValueKey('account-filter-one/a')));
-      await tester.pumpAndSettle();
       expect(find.text('Rà soát đăng nhập'), findsOneWidget);
-      expect(find.text('Sửa API'), findsNothing);
       expect(find.text('Đang chạy ở terminal'), findsOneWidget);
       expect(find.text('claude3'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('account-filter-one/b')));
-      await tester.pumpAndSettle();
-      expect(find.text('Rà soát đăng nhập'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('filter-two')));
       await tester.pumpAndSettle();
       expect(
@@ -491,7 +483,7 @@ void main() {
         find.byKey(const ValueKey('claude-account-filters')),
         findsNothing,
       );
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('session-cli-claude')));
       await tester.pumpAndSettle();
@@ -527,7 +519,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('session-cli-claude')));
       await tester.pumpAndSettle();

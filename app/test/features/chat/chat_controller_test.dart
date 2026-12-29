@@ -7,6 +7,7 @@ import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
 import 'package:remote_cli/features/chat/chat_state.dart';
+import 'package:remote_cli/features/chat/pending_reply_controller.dart';
 import 'package:remote_cli/features/chat/session_automation.dart';
 import 'package:remote_cli/features/handoff/handoff_controller.dart';
 import 'package:remote_cli/features/handoff/handoff_policy.dart';
@@ -415,20 +416,25 @@ void main() {
       expect(state().replying, isEmpty);
       client.replyGate = null;
       client.failReply = true;
-      await expectLater(
-        controller().replyQuestion(chatQuestion(), [
-          ['A'],
-        ]),
-        throwsStateError,
-      );
-      expect(state().replying, isEmpty);
-      client.failReply = false;
+      // A failed delivery is kept for retry instead of throwing and losing the
+      // answer.
       await controller().replyQuestion(chatQuestion(), [
-        ['B'],
+        ['A'],
       ]);
+      expect(state().replying, isEmpty);
+      final pending = container.read(pendingReplyControllerProvider(chatKey));
+      expect(pending.items['que_1']?.waiting, isTrue);
+      client.failReply = false;
+      await container
+          .read(pendingReplyControllerProvider(chatKey).notifier)
+          .retry('que_1');
       expect(client.replies.last['answers'], [
-        ['B'],
+        ['A'],
       ]);
+      expect(
+        container.read(pendingReplyControllerProvider(chatKey)).items,
+        isEmpty,
+      );
       await controller().stop();
       expect(client.aborts, 1);
       expect(state().stopping, isFalse);
@@ -527,7 +533,6 @@ void main() {
     current = recovering.read(chatControllerProvider(chatKey));
     expect(current.connected, isTrue);
     expect(current.requests.single.id, 'per_1');
-    expect(current.replying, isEmpty);
     expect(current.messages.single.delivery, MessageDelivery.accepted);
     expect(
       replacement.prompts.single['messageID'],
@@ -535,6 +540,8 @@ void main() {
     );
     expect(replacement.prompts, hasLength(1));
     await notifier.replyPermission(chatPermission(), PermissionReply.reject);
-    expect(replacement.replies.single['reply'], 'reject');
+    // The choice made while the old tunnel was failing is delivered once the
+    // replacement client is up; a second tap on the same card is ignored.
+    expect(replacement.replies.single['reply'], 'once');
   });
 }

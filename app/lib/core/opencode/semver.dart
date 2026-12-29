@@ -1,6 +1,68 @@
 const minSupportedOpencode = '1.19.0';
 
+/// Newest opencode release whose v2 protocol the app's tests cover.
+const maxTestedOpencode = '2.4.4';
+
 enum OpencodeProtocol { v1, v2 }
+
+/// `installed` is the CLI on disk, `running` the server on port 4096.
+enum OpencodeUpdateState { current, stale, unknown }
+
+class OpencodeUpdateStatus {
+  const OpencodeUpdateStatus({
+    this.installed,
+    this.running,
+    required this.state,
+  });
+
+  final String? installed;
+  final String? running;
+  final OpencodeUpdateState state;
+
+  static const unknown = OpencodeUpdateStatus(
+    state: OpencodeUpdateState.unknown,
+  );
+
+  bool get stale => state == OpencodeUpdateState.stale;
+
+  /// Only an upgrade is applied automatically. When the running server is
+  /// newer than the installed binary, a restart would downgrade it.
+  bool get upgrade => stale && newerSemver(installed, running);
+
+  factory OpencodeUpdateStatus.compare({String? installed, String? running}) =>
+      OpencodeUpdateStatus(
+        installed: installed,
+        running: running,
+        state: compareOpencodeVersions(installed: installed, running: running),
+      );
+}
+
+/// Pure comparison of the installed CLI version and the running server's.
+OpencodeUpdateState compareOpencodeVersions({
+  required String? installed,
+  required String? running,
+}) {
+  if (installed == null || running == null) return OpencodeUpdateState.unknown;
+  try {
+    final order = SemanticVersion.parse(installed)
+        .compareTo(SemanticVersion.parse(running));
+    return order == 0 ? OpencodeUpdateState.current : OpencodeUpdateState.stale;
+  } on FormatException {
+    return OpencodeUpdateState.unknown;
+  }
+}
+
+/// True when [value] parses and is strictly newer than [other].
+bool newerSemver(String? value, String? other) {
+  if (value == null || other == null) return false;
+  try {
+    return SemanticVersion.parse(value)
+            .compareTo(SemanticVersion.parse(other)) >
+        0;
+  } on FormatException {
+    return false;
+  }
+}
 
 class OpencodeVersion {
   OpencodeVersion(this.value, this.semanticVersion)

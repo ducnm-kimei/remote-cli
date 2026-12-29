@@ -11,6 +11,12 @@ import uuid
 root = Path(os.environ["RC_FAKE_AGY_ROOT"])
 fixtures = Path(os.environ["RC_FAKE_AGY_FIXTURES"])
 
+# This fixture emulates the older CLI: exercise the production PTY fallback,
+# rather than failing with a Python traceback on the newer status command.
+if sys.argv[1:3] == ["login", "--status"]:
+    print("unknown command: login", file=sys.stderr)
+    sys.exit(2)
+
 
 def send(row):
     print(json.dumps(row, ensure_ascii=False), flush=True)
@@ -42,6 +48,7 @@ if "--version" in sys.argv:
     sys.exit(0)
 if "--help" in sys.argv:
     print("-p --output-format json --model")
+    print("--dangerously-skip-permissions Auto-approve all tool permission requests")
     if not (root / "agy-no-settings").exists():
         print("--settings Settings for this session")
     if not (root / "agy-json-only").exists():
@@ -69,8 +76,11 @@ def record(name, value):
 
 
 if "acp" in sys.argv:
-    live = "--settings" in sys.argv
-    if live:
+    live = "--settings" in sys.argv or "--dangerously-skip-permissions" in sys.argv
+    if "--dangerously-skip-permissions" in sys.argv:
+        assert sys.argv.index("--dangerously-skip-permissions") < sys.argv.index("acp")
+        record("agy-invocations.jsonl", {"argv": sys.argv[1:], "cwd": str(Path.cwd())})
+    elif live:
         assert sys.argv.index("--settings") < sys.argv.index("acp")
         assert json.loads(sys.argv[sys.argv.index("--settings") + 1]) == {"agentMode": "", "toolPermission": "request-review"}
         assert "--dangerously-skip-permissions" not in sys.argv

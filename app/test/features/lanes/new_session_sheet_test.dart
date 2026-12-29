@@ -16,6 +16,7 @@ import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/sheet_test_support.dart';
+import '../../support/widget_helpers.dart' show selectSessionOption;
 
 Future<void> _openSessionSheet(WidgetTester tester) async {
   usePhoneViewport(tester);
@@ -60,7 +61,7 @@ Future<void> _openSessionSheet(WidgetTester tester) async {
     ),
   );
   await tester.pumpAndSettle();
-  await tester.tap(find.byKey(const ValueKey('new-session')));
+  await selectSessionOption(tester, 'new-session');
   await tester.pumpAndSettle();
 }
 

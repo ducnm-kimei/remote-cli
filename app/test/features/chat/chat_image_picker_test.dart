@@ -8,12 +8,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/clipboard/clipboard_image_service.dart';
 import 'package:remote_cli/core/opencode/opencode_client.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/storage/chat_image_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
-import 'package:remote_cli/features/chat/chat_controls.dart';
 import 'package:remote_cli/features/chat/chat_image_picker.dart';
 import 'package:remote_cli/features/chat/chat_screen.dart';
 import 'package:remote_cli/features/chat/message_view.dart';
@@ -42,6 +42,14 @@ class _Picker implements ChatImagePicker {
     cameraCalls++;
     return camera;
   }
+}
+
+class _EmptyClipboard implements ClipboardImageService {
+  @override
+  Future<bool> hasImage() async => false;
+
+  @override
+  Future<ClipboardImageData?> readImage() async => null;
 }
 
 class _MemoryXFile extends XFile {
@@ -114,6 +122,7 @@ void main() {
         laneClientProvider('server').overrideWithValue(client),
         lanesControllerProvider('server').overrideWith(() => lanes),
         chatImagePickerProvider.overrideWithValue(picker),
+        clipboardImageServiceProvider.overrideWithValue(_EmptyClipboard()),
         chatImageStoreProvider.overrideWithValue(
           _TestChatImageStore(imageSupport),
         ),
@@ -144,6 +153,8 @@ void main() {
   }
 
   Future<void> openPicker(WidgetTester tester) async {
+    await tester.tap(find.byTooltip('Thêm nội dung'));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('chat-attach-image')));
     await tester.pumpAndSettle();
   }
@@ -272,14 +283,11 @@ void main() {
         LaneState(lanes: {claudeLane.id: claudeLane}),
       );
       await showChat(tester, lane: claudeLane);
-      final attach = tester.widget<ChatComposerButton>(
-        find.byKey(const ValueKey('chat-attach-image')),
-      );
-      expect(attach.onPressed, isNull);
-      expect(
-        find.byTooltip('Backend này chưa hỗ trợ nhận ảnh'),
-        findsOneWidget,
-      );
+      await tester.tap(find.byTooltip('Thêm nội dung'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('chat-attach-image')), findsNothing);
+      expect(find.text('Backend này chưa hỗ trợ nhận ảnh'), findsOneWidget);
+      expect(find.text('Dán văn bản'), findsOneWidget);
     },
   );
 

@@ -107,10 +107,14 @@ OpencodeIdleArchiver createOpencodeIdleArchiver(
               .isEphemeral(id, title: lanes().lanes[id]?.title);
     },
     onArchived: (session) async {
-      await ref.read(sessionPreferencesProvider.notifier).setFlags((
-        serverId: serverId,
-        sessionId: session.id,
-      ), autoArchived: true);
+      await ref
+          .read(sessionPreferencesProvider.notifier)
+          .setFlags(
+            (serverId: serverId, sessionId: session.id),
+            autoArchived: true,
+            clearAutoRestore: true,
+            autoArchiveMark: session.updatedAt,
+          );
       if (!ref.mounted) return;
       onUpdated(
         OpencodeEvent(

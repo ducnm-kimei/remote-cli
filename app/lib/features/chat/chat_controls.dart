@@ -71,6 +71,7 @@ class ChatContextControl extends StatelessWidget {
     required this.onTap,
     this.usageKnown = true,
     this.compacting = false,
+    this.useFixedBudget = false,
   });
 
   final HandoffDecision decision;
@@ -78,15 +79,19 @@ class ChatContextControl extends StatelessWidget {
   final VoidCallback onTap;
   final bool usageKnown;
   final bool compacting;
+  final bool useFixedBudget;
 
   @override
   Widget build(BuildContext context) {
     final showWarning = decision.needed || decision.warning;
-    final knownWindow = decision.contextLimit > 0;
-    final limit = knownWindow ? decision.contextLimit : budget;
+    final knownWindow = useFixedBudget ? budget > 0 : decision.contextLimit > 0;
+    final limit = useFixedBudget
+        ? (budget > 0 ? budget : decision.contextLimit)
+        : (decision.contextLimit > 0 ? decision.contextLimit : budget);
     final fraction = limit > 0
         ? (decision.contextTokens / limit).clamp(0.0, 1.0)
         : 0.0;
+    final percent = (fraction * 100).round();
     final color = IosColors.resolve(
       decision.needed
           ? IosColors.destructive
@@ -99,7 +104,7 @@ class ChatContextControl extends StatelessWidget {
       label: !usageKnown
           ? 'Chưa có số liệu context từ CLI'
           : 'Context ${tokenLabel(decision.contextTokens)}${knownWindow
-                ? ' trên ${tokenLabel(limit)}, ${(fraction * 100).round()} phần trăm'
+                ? ' trên ${tokenLabel(limit)}, $percent phần trăm'
                 : budget > 0
                 ? ', ngân sách ${tokenLabel(budget)}'
                 : ', chưa rõ cửa sổ model'}',
@@ -107,15 +112,17 @@ class ChatContextControl extends StatelessWidget {
         key: const ValueKey('context-meter'),
         label: compacting
             ? 'Đang nén…'
-            : usageKnown
-            ? tokenLabel(decision.contextTokens)
-            : 'Context',
+            : !usageKnown
+            ? 'Context'
+            : knownWindow
+            ? '$percent%'
+            : tokenLabel(decision.contextTokens),
         tooltip: compacting
             ? 'Đang nén…'
             : !usageKnown
             ? 'Chưa có số liệu context từ CLI'
             : knownWindow
-            ? 'Context của lane'
+            ? 'Context ${tokenLabel(decision.contextTokens)} / ${tokenLabel(limit)} ($percent%)'
             : 'Context ${tokenLabel(decision.contextTokens)}${budget > 0 ? ' / ngân sách ${tokenLabel(budget)}' : ' · chưa rõ cửa sổ model'}',
         onPressed: onTap,
         child: showWarning

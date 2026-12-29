@@ -81,7 +81,12 @@ class LoginSsh extends FakeSshConnection implements SshPtyConnection {
   }
 
   @override
-  Future<SshPtySession> openPty(String command, {int width = 120}) async {
+  Future<SshPtySession> openPty(
+    String command, {
+    int width = 120,
+    int height = 40,
+    String term = 'xterm-256color',
+  }) async {
     commands.add(command);
     ptyWidths.add(width);
     if (openGate case final gate?) return gate.future;

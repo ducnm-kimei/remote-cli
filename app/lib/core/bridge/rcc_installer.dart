@@ -1,10 +1,18 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 
 import '../ssh/ssh_connector.dart';
 
-const rccAsset = '../bridge/rcc';
+Future<String> loadRccScript() async {
+  final data = await rootBundle.load('assets/rcc.gz');
+  return utf8.decode(
+    gzip.decode(
+      data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+    ),
+  );
+}
 
 /// State of `rcc` on one server. Aliases are `on`, `off` or `user` (the user
 /// already defines that name, so it is left alone).
@@ -54,7 +62,7 @@ class RccStatus {
 
 class RccInstaller {
   RccInstaller(this.executor, {Future<String> Function()? loadScript})
-    : loadScript = loadScript ?? (() => rootBundle.loadString(rccAsset));
+    : loadScript = loadScript ?? loadRccScript;
 
   final RemoteExecutor executor;
   final Future<String> Function() loadScript;

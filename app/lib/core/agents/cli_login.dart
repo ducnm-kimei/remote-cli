@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 
 import '../bridge/bootstrap.dart';
 import '../bridge/models.dart';
@@ -240,11 +239,11 @@ class LoginOutput {
       caseSensitive: false,
     ).hasMatch(_plain);
     succeeded = RegExp(
-      r'login successful|successfully (?:logged|signed) in|logged in as|signed in as|authentication (?:successful|complete)|[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)',
+      r'login (?:successful|complete)|successfully (?:logged|signed) in|logged in as|signed in as|authentication (?:successful|complete)|[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Google OAuth|Free|Personal|Business|Enterprise)[^)]*\)',
       caseSensitive: false,
     ).hasMatch(_plain);
     failed = RegExp(
-      r'login failed|authentication failed|invalid (?:code|api key)|access denied|authorization failed|token exchange failed|expired code',
+      r'login failed|authentication failed|invalid (?:code|api key|oauth callback)|oauth callback state mismatch|missing authorization code|failed to save|invalid_grant|access denied|authorization failed|token exchange failed|expired code',
       caseSensitive: false,
     ).hasMatch(_plain);
   }
@@ -406,7 +405,7 @@ class CliLoginService {
     this.ssh, {
     Future<String> Function()? loadScript,
     this.configDir,
-  }) : loadScript = loadScript ?? (() => rootBundle.loadString(rcBridgeAsset));
+  }) : loadScript = loadScript ?? loadRcBridgeScript;
   final SshConnection ssh;
   final String? configDir;
   final Future<String> Function() loadScript;
@@ -609,6 +608,15 @@ class CliLoginFlow extends ChangeNotifier {
     _publish(CliLoginState(backendId: id, phase: CliLoginPhase.choosing));
   }
 
+  void markLoggedIn() {
+    if (state.phase == CliLoginPhase.loggedIn && !state.rechecking) return;
+    ++_generation;
+    _verifying = false;
+    unawaited(_stop());
+    _output.clear();
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.loggedIn));
+  }
+
   Future<void> start() async {
     if (state.busy && state.phase != CliLoginPhase.checking) return;
     await _stop();
@@ -658,9 +666,23 @@ class CliLoginFlow extends ChangeNotifier {
                 ),
               );
               if (_output.failed) {
-                _fail('CLI từ chối đăng nhập hoặc mã đã hết hạn. Hãy thử lại.');
+                _fail(
+                  'CLI từ chối đăng nhập hoặc mã không hợp lệ/đã hết hạn. Hãy thử lại.',
+                  detail: _output.display,
+                );
               } else if (_output.succeeded) {
-                unawaited(_verify(generation));
+                if (id == AgentBackendId.antigravity) {
+                  // Allow agy login --no-browser to finish writing its token file before stopping PTY.
+                  Future<void>.delayed(const Duration(seconds: 2), () {
+                    if (!_disposed &&
+                        generation == _generation &&
+                        !_verifying) {
+                      unawaited(_verify(generation));
+                    }
+                  });
+                } else {
+                  unawaited(_verify(generation));
+                }
               }
             },
             onError: (Object _) {
@@ -702,7 +724,7 @@ class CliLoginFlow extends ChangeNotifier {
     if (state.phase != CliLoginPhase.running || _pty == null || _verifying) {
       return;
     }
-    final value = code.trim();
+    final value = code.replaceAll(RegExp(r'[\r\n]+'), '').trim();
     if (value.isEmpty ||
         value.length > 8192 ||
         RegExp(r'[\x00-\x1f\x7f]').hasMatch(value)) {
@@ -745,7 +767,11 @@ class CliLoginFlow extends ChangeNotifier {
         return;
       }
       if (result.$1 == AgentLoginStatus.loggedOut) {
-        _fail('CLI chưa lưu đăng nhập trên server. Hãy thử lại.');
+        final redacted = _output.display.trim();
+        _fail(
+          'CLI chưa lưu đăng nhập trên server. Hãy thử lại.',
+          detail: redacted.isEmpty ? null : redacted,
+        );
         return;
       }
       _output.clear();
@@ -799,19 +825,21 @@ class CliLoginFlow extends ChangeNotifier {
     _publish(CliLoginState(backendId: id, phase: CliLoginPhase.skipped));
   }
 
-  void _fail(String message) {
+  void _fail(String message, {String? detail}) {
+    final safeDetail = detail?.trim();
     ++_generation;
     _verifying = false;
     unawaited(_stop());
     _output.clear();
-    // Details are deliberately categorical, never raw PTY or exception text.
+    // Details are deliberately categorical or already redacted by LoginOutput.display.
     _publish(
       CliLoginState(
         backendId: id,
         phase: CliLoginPhase.failed,
         error: message,
-        detail:
-            'Đăng nhập ${id.label} chưa hoàn tất. Thông tin xác thực đã được ẩn.',
+        detail: (safeDetail != null && safeDetail.isNotEmpty)
+            ? safeDetail
+            : 'Đăng nhập ${id.label} chưa hoàn tất. Thông tin xác thực đã được ẩn.',
       ),
     );
   }

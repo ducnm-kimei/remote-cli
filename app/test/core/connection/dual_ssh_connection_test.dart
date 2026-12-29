@@ -56,6 +56,7 @@ void main() {
       '/api/event',
       '/permissions',
       '/permissions/p/reply',
+      '/bypass-permissions',
       '/session/s/prompt_async',
       '/sessions/s/interrupt',
       '/api/session/s/permission/p/reply',

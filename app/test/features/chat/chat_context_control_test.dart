@@ -76,6 +76,8 @@ void main() {
         ),
       );
       expect(find.bySemanticsLabel(RegExp('25 phần trăm')), findsOneWidget);
+      expect(find.text('25%'), findsOneWidget);
+      expect(find.byTooltip('Context 50K / 200K (25%)'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('context-meter')));
       expect(tapped, isTrue);
       semantics.dispose();

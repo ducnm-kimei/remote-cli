@@ -26,6 +26,9 @@ class SessionFlags {
     this.lastInteractedAt,
     this.completionHoldAt,
     this.autoArchived = false,
+    this.autoRestoreAttempts = 0,
+    this.autoRestoreAt,
+    this.autoArchiveMark,
   });
 
   final bool pinned;
@@ -33,6 +36,14 @@ class SessionFlags {
   final DateTime? lastInteractedAt;
   final DateTime? completionHoldAt;
   final bool autoArchived;
+
+  /// Failed automatic un-archive tries for the current auto-archive (185).
+  final int autoRestoreAttempts;
+  final DateTime? autoRestoreAt;
+
+  /// Server `updatedAt` right after the app archived it. Later server updates
+  /// mean real activity; comparing server times only keeps clock skew out.
+  final DateTime? autoArchiveMark;
 }
 
 const sessionRecency = Duration(days: 7);
@@ -128,6 +139,13 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
                 flags['completionHoldAt'] as String? ?? '',
               ),
               autoArchived: flags['autoArchived'] == true,
+              autoRestoreAttempts: flags['autoRestoreAttempts'] as int? ?? 0,
+              autoRestoreAt: DateTime.tryParse(
+                flags['autoRestoreAt'] as String? ?? '',
+              ),
+              autoArchiveMark: DateTime.tryParse(
+                flags['autoArchiveMark'] as String? ?? '',
+              ),
             ),
           );
         }),
@@ -150,6 +168,10 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
     DateTime? lastInteractedAt,
     DateTime? completionHoldAt,
     bool? autoArchived,
+    int? autoRestoreAttempts,
+    DateTime? autoRestoreAt,
+    DateTime? autoArchiveMark,
+    bool clearAutoRestore = false,
     bool remove = false,
   }) {
     final operation = _tail.then((_) async {
@@ -161,6 +183,14 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
         archived: archived ?? old.archived,
         completionHoldAt: completionHoldAt ?? old.completionHoldAt,
         autoArchived: autoArchived ?? old.autoArchived,
+        autoRestoreAttempts: clearAutoRestore
+            ? 0
+            : autoRestoreAttempts ?? old.autoRestoreAttempts,
+        autoRestoreAt: clearAutoRestore
+            ? null
+            : autoRestoreAt ?? old.autoRestoreAt,
+        autoArchiveMark:
+            autoArchiveMark ?? (clearAutoRestore ? null : old.autoArchiveMark),
         lastInteractedAt:
             lastInteractedAt == null ||
                 (old.lastInteractedAt?.isAfter(lastInteractedAt) ?? false)
@@ -171,6 +201,7 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
           (!next.pinned &&
               !next.archived &&
               !next.autoArchived &&
+              next.autoRestoreAttempts == 0 &&
               next.completionHoldAt == null &&
               next.lastInteractedAt == null)) {
         entries.remove(sessionStorageKey(key));
@@ -187,6 +218,14 @@ class SessionPreferencesController extends AsyncNotifier<SessionPreferences> {
                   'pinned': entry.value.pinned,
                   'archived': entry.value.archived,
                   'autoArchived': entry.value.autoArchived,
+                  if (entry.value.autoRestoreAttempts > 0)
+                    'autoRestoreAttempts': entry.value.autoRestoreAttempts,
+                  'autoRestoreAt': ?entry.value.autoRestoreAt
+                      ?.toUtc()
+                      .toIso8601String(),
+                  'autoArchiveMark': ?entry.value.autoArchiveMark
+                      ?.toUtc()
+                      .toIso8601String(),
                   'completionHoldAt': ?entry.value.completionHoldAt
                       ?.toUtc()
                       .toIso8601String(),

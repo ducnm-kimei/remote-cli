@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/bridge/models.dart';
 
-enum ClaudeAccountAction { login, logout, hide }
+enum ClaudeAccountAction { viewLimit, login, logout, hide }
 
 class ClaudeAccountCard extends StatelessWidget {
   const ClaudeAccountCard({
@@ -12,6 +12,7 @@ class ClaudeAccountCard extends StatelessWidget {
     required this.onLogin,
     required this.onLogout,
     required this.onHide,
+    this.onViewLimit,
     this.working = false,
     this.loginContent,
   });
@@ -21,6 +22,7 @@ class ClaudeAccountCard extends StatelessWidget {
   final VoidCallback? onLogin;
   final VoidCallback? onLogout;
   final VoidCallback? onHide;
+  final VoidCallback? onViewLimit;
   final bool working;
   final Widget? loginContent;
 
@@ -149,11 +151,18 @@ class ClaudeAccountCard extends StatelessWidget {
                     maxWidth: 320,
                   ),
                   onSelected: (action) => switch (action) {
+                    ClaudeAccountAction.viewLimit => onViewLimit?.call(),
                     ClaudeAccountAction.login => onLogin?.call(),
                     ClaudeAccountAction.logout => onLogout?.call(),
                     ClaudeAccountAction.hide => onHide?.call(),
                   },
                   itemBuilder: (_) => [
+                    if (onViewLimit != null)
+                      item(
+                        ClaudeAccountAction.viewLimit,
+                        'Xem giới hạn (Limit)',
+                        null,
+                      ),
                     item(
                       ClaudeAccountAction.login,
                       'Đăng nhập lại / Đổi tài khoản',

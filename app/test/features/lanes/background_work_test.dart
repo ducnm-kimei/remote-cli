@@ -33,4 +33,22 @@ void main() {
     expect(state.lanes.length, 1);
     expect(state.childSessionIds, isEmpty);
   });
+
+  test('background breakdown formats subagents and shells per session', () {
+    var state = LaneState();
+    state = apply(
+      state,
+      _event({'count': 3, 'subagents': 2, 'shells': 1, 'since': 100.0}, 1000),
+    );
+    final both = state.lanes['ses_parent']!.backgroundWork;
+    expect(both.subagents, 2);
+    expect(both.shells, 1);
+    expect(both.summaryLabel, '2 subagent, 1 shell');
+
+    state = apply(
+      state,
+      _event({'count': 1, 'subagents': 0, 'shells': 1, 'since': 100.0}, 2000),
+    );
+    expect(state.lanes['ses_parent']!.backgroundWork.summaryLabel, '1 shell');
+  });
 }

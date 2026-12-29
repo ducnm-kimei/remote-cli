@@ -61,6 +61,9 @@ class RcBridgeClient {
   DateTime? scannedAt;
   bool processSignals = false;
   bool displaySessionTree = false;
+
+  /// The bridge keeps the last session-tree row set per `etag` ([syncSessionTree]).
+  bool sessionTreeSync = false;
   bool forceCloseTree = false;
   int? autoArchiveMinutes;
   Future<void>? _scanning;
@@ -87,8 +90,21 @@ class RcBridgeClient {
   void Function()? onReconnect;
   void Function()? onConnected;
   void Function()? onTransportFailure;
+  // IO failures from either HTTP or SSE. The transport owner confirms the
+  // failing HTTP path independently before replacing only this bridge tunnel.
+  void Function()? onConnectionFailure;
   Future<void> Function()? beforeReconnect;
   void retryEventsNow() => _events.retryNow();
+
+  Future<void> checkTransport() async {
+    await _request(
+      'GET',
+      '/info',
+      query: const {'auth': 'false'},
+      requestTimeout: const Duration(seconds: 3),
+      reportTransport: false,
+    );
+  }
 
   Future<bool> probeHealth() async {
     try {
@@ -102,8 +118,12 @@ class RcBridgeClient {
       return true;
     } on TimeoutException {
       // Only a /info timeout counts as "bridge unresponsive".
+      onConnectionFailure?.call();
       return false;
-    } catch (_) {
+    } catch (error) {
+      if (error is SocketException || error is HttpException) {
+        onConnectionFailure?.call();
+      }
       // HTTP errors, malformed bodies and SSH/tunnel drops mean the tunnel never
       // answered /info: reconnect handles them, they are not a hung bridge.
       return true;
@@ -207,6 +227,11 @@ class RcBridgeClient {
     );
   }
 
+  Future<SystemStats> systemStats() async {
+    final json = bridgeObject(await request('GET', '/system/stats'));
+    return SystemStats.fromJson(json);
+  }
+
   Future<BridgeInfo> info({bool checkAuth = false}) async {
     final json = bridgeObject(
       await measureConnectionStep(
@@ -221,6 +246,7 @@ class RcBridgeClient {
     );
     processSignals = json['processSignals'] == true;
     displaySessionTree = json['displaySessionTree'] == true;
+    sessionTreeSync = json['sessionTreeSync'] == true;
     forceCloseTree = json['forceCloseTree'] == true;
     var info = BridgeInfo.fromJson(json);
     final codex = info.backends.where((row) => row.id == 'codex').firstOrNull;
@@ -359,6 +385,56 @@ class RcBridgeClient {
     await request('POST', '${_accountPath(id)}/logout');
   }
 
+  Future<ClaudeAccountQuota> claudeAccountUsage(String id) async {
+    final decoded = await request('GET', '${_accountPath(id)}/usage');
+    return ClaudeAccountQuota.fromJson(bridgeObject(decoded));
+  }
+
+  Future<List<AntigravityAccount>> antigravityAccounts({
+    bool refresh = false,
+  }) async {
+    final decoded = await request(
+      'GET',
+      '/antigravity/accounts',
+      query: {if (refresh) 'refresh': '1'},
+    );
+    return bridgeList(decoded, AntigravityAccount.fromJson);
+  }
+
+  Future<AntigravityAccountQuota> antigravityAccountUsage(String id) async {
+    final decoded = await request(
+      'GET',
+      '/antigravity/accounts/${Uri.encodeComponent(id)}/usage',
+    );
+    return AntigravityAccountQuota.fromJson(bridgeObject(decoded));
+  }
+
+  Future<AntigravityAccount> addAntigravityAccount(String label) async =>
+      AntigravityAccount.fromJson(
+        bridgeObject(
+          await request(
+            'POST',
+            '/antigravity/accounts',
+            body: {'label': label},
+          ),
+        ),
+      );
+
+  String _antigravityAccountPath(String id) =>
+      '/antigravity/accounts/${Uri.encodeComponent(id)}';
+
+  Future<void> activateAntigravityAccount(String id) async {
+    await request('POST', '${_antigravityAccountPath(id)}/activate');
+  }
+
+  Future<void> logoutAntigravityAccount(String id) async {
+    await request('POST', '${_antigravityAccountPath(id)}/logout');
+  }
+
+  Future<void> deleteAntigravityAccount(String id) async {
+    await request('DELETE', _antigravityAccountPath(id));
+  }
+
   Future<List<BridgeSession>> sessions({
     String? backend,
     int? limit,
@@ -424,6 +500,8 @@ class RcBridgeClient {
 
   /// A write (archive, pin, rename, create...) makes every shared page stale.
   void _invalidatePages() {
+    // A read started before a reply or rule change must not answer later callers.
+    _permissionFlight = null;
     _pageEpoch++;
     _pageCache.clear();
     _pageFlights.clear();
@@ -616,24 +694,156 @@ class RcBridgeClient {
     ),
   );
 
-  Future<List<Map<String, dynamic>>> sessionDisplayParents(
-    List<Map<String, dynamic>> sessions,
+  /// Timeout of `POST /session-links/tree`: the first sync of a large server is
+  /// uploaded in small parts over a slow uplink, far beyond the shared 10 s.
+  static const sessionTreeTimeout = Duration(seconds: 45);
+
+  // One upload part stays well under 32 KB (the bridge reads a fixed byte count).
+  static const _sessionTreePartBytes = 24 * 1024;
+  String? _treeEtag;
+  String? _treeVersion;
+  List<Map<String, dynamic>> _treeParents = const [];
+  // The bridge can learn new links while the app's list stays the same, so an
+  // unchanged list is still confirmed (a tiny etag-only request) after this.
+  static const _treeMaxAge = Duration(seconds: 60);
+  DateTime _treeSyncedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  Map<String, Map<String, dynamic>> _treeRows = const {};
+  String? _treeFingerprint;
+  bool _treeStale = false;
+
+  /// True after a failed sync: the edges shown are the last confirmed ones.
+  bool get sessionTreeStale => _treeStale;
+
+  /// Resolves display parents for [rows] (relation key -> bridge row).
+  ///
+  /// [fingerprint] names the app's current session list (keys and updatedAt). An
+  /// unchanged list synced less than a minute ago sends nothing. Otherwise only
+  /// rows the bridge does not hold under its etag travel, and a full set goes in
+  /// parts below 32 KB. A bridge without [sessionTreeSync] gets the previous
+  /// single request.
+  ///
+  /// On failure the error is logged, [sessionTreeStale] is set and it is
+  /// rethrown: keeping the previous edges must never hide that the tree may be
+  /// out of date.
+  Future<List<Map<String, dynamic>>> syncSessionTree(
+    Map<String, Map<String, dynamic>> rows,
+    String fingerprint,
   ) async {
-    final response = bridgeObject(
-      await request(
-        'POST',
-        '/session-links/tree',
-        body: {'sessions': sessions},
-      ),
-    );
-    return bridgeList(response['parents'], (row) => row);
+    if (!_treeStale &&
+        fingerprint == _treeFingerprint &&
+        DateTime.now().difference(_treeSyncedAt) < _treeMaxAge) {
+      return _treeParents;
+    }
+    try {
+      final response = sessionTreeSync
+          ? await _syncTree(rows)
+          : await _treeRequest({'sessions': rows.values.toList()});
+      if (response['unchanged'] != true) {
+        _treeParents = bridgeList(response['parents'], (row) => row);
+      }
+      _treeEtag = response['etag'] as String?;
+      _treeVersion = response['version'] as String?;
+      _treeRows = Map.unmodifiable(rows);
+      _treeFingerprint = fingerprint;
+      _treeSyncedAt = DateTime.now();
+      _treeStale = false;
+      return _treeParents;
+    } catch (error) {
+      _treeStale = true;
+      _log(
+        'step=session_tree result=error error=${error.runtimeType}'
+        '${error is RcBridgeException ? ' code=${error.code}' : ''}',
+      );
+      rethrow;
+    }
   }
+
+  Future<Map<String, dynamic>> _syncTree(
+    Map<String, Map<String, dynamic>> rows,
+  ) async {
+    final etag = _treeEtag;
+    if (etag == null) return _uploadTree(rows.values.toList());
+    final response = await _treeRequest({
+      'etag': etag,
+      'version': ?_treeVersion,
+      'sessions': [
+        for (final entry in rows.entries)
+          if (!_sameTreeRow(entry.value, _treeRows[entry.key])) entry.value,
+      ],
+      'remove': [
+        for (final key in _treeRows.keys)
+          if (!rows.containsKey(key)) key,
+      ],
+    });
+    // The bridge restarted or forgot this row set: send the whole set again.
+    return response['reset'] == true
+        ? _uploadTree(rows.values.toList())
+        : response;
+  }
+
+  static bool _sameTreeRow(Map<String, dynamic> a, Map<String, dynamic>? b) =>
+      b != null &&
+      a['directory'] == b['directory'] &&
+      a['title'] == b['title'] &&
+      a['explicitParent'] == b['explicitParent'];
+
+  /// The bridge stores every part but the last and resolves the set at the end.
+  Future<Map<String, dynamic>> _uploadTree(
+    List<Map<String, dynamic>> rows,
+  ) async {
+    final parts = <List<Map<String, dynamic>>>[[]];
+    var bytes = 0;
+    for (final row in rows) {
+      final size = utf8.encode(jsonEncode(row)).length + 1;
+      if (bytes + size > _sessionTreePartBytes && parts.last.isNotEmpty) {
+        parts.add([]);
+        bytes = 0;
+      }
+      parts.last.add(row);
+      bytes += size;
+    }
+    var response = <String, dynamic>{};
+    for (final (index, part) in parts.indexed) {
+      response = await _treeRequest({
+        if (index > 0) 'etag': response['etag'] as String,
+        'sessions': part,
+        if (index < parts.length - 1) 'final': false,
+      });
+    }
+    return response;
+  }
+
+  Future<Map<String, dynamic>> _treeRequest(Map<String, dynamic> body) async {
+    // A timeout aborts the connection in _request instead of leaving the
+    // bridge waiting for the rest of a body the app has stopped sending.
+    final response = bridgeObject(
+      await request('POST', '/session-links/tree', body: body),
+    );
+    if (response['reset'] == true) return response;
+    final valid = response['parents'] is List || response['partial'] is int;
+    if (!valid || sessionTreeSync && response['etag'] is! String) {
+      throw const FormatException('Cây phiên rc-bridge không hợp lệ.');
+    }
+    return response;
+  }
+
+  Future<Map<String, dynamic>> sessionLinks({
+    Map<String, dynamic>? root,
+  }) async => bridgeObject(
+    await request(
+      'GET',
+      '/session-links',
+      query: root == null
+          ? const {}
+          : {'backend': root['backend'] as String, 'id': root['id'] as String},
+    ),
+  );
 
   Future<bool> isDirectSessionChild({
     required Map<String, dynamic> opener,
     required Map<String, dynamic> opened,
   }) async {
-    final snapshot = bridgeObject(await request('GET', '/session-links'));
+    final snapshot = await sessionLinks(root: opener);
     if (snapshot['degraded'] != false || snapshot['edges'] is! List) {
       throw const FormatException('Chưa xác minh được cây phiên.');
     }
@@ -749,6 +959,7 @@ class RcBridgeClient {
     List<BridgeAttachment> attachments = const [],
     String? model,
     bool confirmActive = false,
+    bool queueIfBusy = false,
   }) async => BridgePromptReceipt.fromJson(
     bridgeObject(
       await request(
@@ -761,6 +972,7 @@ class RcBridgeClient {
             'attachments': [for (final image in attachments) image.toJson()],
           'model': ?model,
           if (confirmActive) 'confirmActive': true,
+          if (queueIfBusy) 'queueIfBusy': true,
         },
       ),
     ),
@@ -768,6 +980,25 @@ class RcBridgeClient {
 
   Future<void> interrupt(String sessionId) async {
     await request('POST', '${_sessionPath(sessionId)}/interrupt');
+  }
+
+  Future<String> openInTerminal(
+    String sessionId, {
+    String? backend,
+    String? directory,
+  }) async {
+    final payload = <String, dynamic>{
+      if (backend != null && backend.isNotEmpty) 'backend': backend,
+      if (directory != null && directory.isNotEmpty) 'directory': directory,
+    };
+    final body = bridgeObject(
+      await request(
+        'POST',
+        '${_sessionPath(sessionId)}/open-terminal',
+        body: payload.isEmpty ? null : payload,
+      ),
+    );
+    return (body['message'] as String?) ?? 'Đã mở phiên trên terminal PC.';
   }
 
   Future<TerminalQueueSnapshot> terminalQueue(String sessionId) async =>
@@ -780,11 +1011,17 @@ class RcBridgeClient {
     required String id,
     required String text,
     required TerminalQueueMode mode,
+    String? model,
   }) async {
     await request(
       'POST',
       '${_sessionPath(sessionId)}/queue',
-      body: {'id': id, 'text': text, 'mode': mode.name},
+      body: {
+        'id': id,
+        'text': text,
+        'mode': mode.name,
+        if (model != null && model.isNotEmpty) 'model': model,
+      },
     );
   }
 
@@ -795,7 +1032,40 @@ class RcBridgeClient {
     );
   }
 
-  Future<List<BridgePermission>> permissions() async => bridgePermissions(
+  Future<List<Map<String, dynamic>>> commands({
+    required String backend,
+    String? directory,
+  }) async {
+    final params = <String>[
+      'backend=${Uri.encodeQueryComponent(backend)}',
+      if (directory != null && directory.isNotEmpty)
+        'directory=${Uri.encodeQueryComponent(directory)}',
+    ];
+    try {
+      return bridgeList(
+        await request('GET', '/commands?${params.join('&')}'),
+        bridgeObject,
+      );
+    } on RcBridgeException catch (error) {
+      if (error.status == 404) return const [];
+      rethrow;
+    }
+  }
+
+  Future<List<BridgePermission>>? _permissionFlight;
+
+  /// Pending cards from every CLI. Callers that overlap share one request, so the
+  /// per-backend readers of one refresh do not each poll `/permissions`.
+  Future<List<BridgePermission>> permissions() {
+    if (_permissionFlight case final flight?) return flight;
+    late final Future<List<BridgePermission>> flight;
+    flight = _readPermissions().whenComplete(() {
+      if (identical(_permissionFlight, flight)) _permissionFlight = null;
+    });
+    return _permissionFlight = flight;
+  }
+
+  Future<List<BridgePermission>> _readPermissions() async => bridgePermissions(
     await request('GET', '/permissions'),
     onInvalid: () =>
         developer.log('Skipped invalid permission record', name: 'rc-bridge'),
@@ -862,15 +1132,157 @@ class RcBridgeClient {
     ),
   );
 
+  Future<bool> setBypassPermissions(bool enabled) async =>
+      bridgeObject(
+        await request(
+          'POST',
+          '/bypass-permissions',
+          body: {'enabled': enabled},
+        ),
+      )['enabled'] ==
+      true;
+
+  Future<BridgeAutomationRulesSnapshot> automationRules() async =>
+      BridgeAutomationRulesSnapshot.fromJson(
+        bridgeObject(await request('GET', '/automation/rules')),
+      );
+
+  Future<BridgeAutomationRule> createAutomationRule({
+    required String kind,
+    required String target,
+    required String pattern,
+    String scope = 'server',
+    String? directory,
+    bool enabled = true,
+  }) async => BridgeAutomationRule.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '/automation/rules',
+        body: {
+          'kind': kind,
+          'target': target,
+          'pattern': pattern,
+          'scope': scope,
+          if (directory != null && directory.isNotEmpty) 'directory': directory,
+          'enabled': enabled,
+        },
+      ),
+    ),
+  );
+
+  Future<BridgeAutomationRule> updateAutomationRule(
+    String ruleId, {
+    String? kind,
+    String? target,
+    String? pattern,
+    String? scope,
+    String? directory,
+    bool? enabled,
+  }) async => BridgeAutomationRule.fromJson(
+    bridgeObject(
+      await request(
+        'PATCH',
+        '/automation/rules/${Uri.encodeComponent(ruleId)}',
+        body: {
+          'kind': ?kind,
+          'target': ?target,
+          'pattern': ?pattern,
+          'scope': ?scope,
+          'directory': ?directory,
+          'enabled': ?enabled,
+        },
+      ),
+    ),
+  );
+
+  Future<void> deleteAutomationRule(String ruleId) async {
+    await request('DELETE', '/automation/rules/${Uri.encodeComponent(ruleId)}');
+  }
+
+  Future<BridgeAutomationRulesSnapshot> setAutomationPreset(
+    String presetId, {
+    required bool enabled,
+  }) async => BridgeAutomationRulesSnapshot.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '/automation/rules/presets/${Uri.encodeComponent(presetId)}',
+        body: {'enabled': enabled},
+      ),
+    ),
+  );
+
+  Future<BridgeRulePreviewResult> previewAutomationRules({
+    required String tool,
+    required Map<String, dynamic> input,
+    String? session,
+    String? directory,
+    bool autoAccess = false,
+    bool autoMerge = false,
+  }) async => BridgeRulePreviewResult.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '/automation/rules/preview',
+        body: {
+          'tool': tool,
+          'input': input,
+          if (session != null && session.isNotEmpty) 'session': session,
+          if (directory != null && directory.isNotEmpty) 'directory': directory,
+          'autoAccess': autoAccess,
+          'autoMerge': autoMerge,
+        },
+      ),
+    ),
+  );
+
+  Future<List<Map<String, dynamic>>> usageSessions() async {
+    final decoded = await request('GET', '/usage');
+    if (decoded is! List) return const [];
+    return decoded.whereType<Map>().map(bridgeObject).toList();
+  }
+
   Future<void> replyPermission(
     String id,
     BridgePermissionDecision decision, {
     String? message,
+    List<List<String>>? answers,
   }) async {
     await request(
       'POST',
       '/permissions/${Uri.encodeComponent(id)}/reply',
-      body: {'decision': decision.name, 'message': ?message},
+      body: {
+        'decision': decision.name,
+        'message': ?message,
+        'answers': ?answers,
+      },
+    );
+  }
+
+  Future<void> registerPush({
+    required String deviceToken,
+    required String relayUrl,
+    required String serverId,
+    required bool sandbox,
+  }) async {
+    await request(
+      'POST',
+      '/push/register',
+      body: {
+        'deviceToken': deviceToken,
+        'relayUrl': relayUrl,
+        'serverId': serverId,
+        'sandbox': sandbox,
+      },
+    );
+  }
+
+  Future<void> unregisterPush({String? deviceToken}) async {
+    await request(
+      'POST',
+      '/push/unregister',
+      body: {'deviceToken': ?deviceToken},
     );
   }
 
@@ -886,7 +1298,9 @@ class RcBridgeClient {
     query: query,
     body: body,
     onResponse: onResponse,
-    requestTimeout: path.startsWith('/permissions/') && path.endsWith('/reply')
+    requestTimeout: path == '/session-links/tree'
+        ? RcBridgeClient.sessionTreeTimeout
+        : path.startsWith('/permissions/') && path.endsWith('/reply')
         ? const Duration(seconds: 90)
         : path.endsWith('/handoff-packet')
         ? const Duration(seconds: 135)
@@ -897,7 +1311,6 @@ class RcBridgeClient {
         : path.endsWith('/messages')
         ? historyReadTimeout
         : null,
-    reportTransport: !path.endsWith('/messages'),
   );
 
   Future<Object?> _request(
@@ -955,7 +1368,14 @@ class RcBridgeClient {
             }
             return raw.isEmpty ? null : jsonDecode(raw);
           }())
-          .timeout(requestTimeout ?? timeout);
+          .timeout(
+            requestTimeout ??
+                (path == '/info' &&
+                        query['auth'] == 'true' &&
+                        timeout < const Duration(seconds: 25)
+                    ? const Duration(seconds: 25)
+                    : timeout),
+          );
       return result;
     } on RcBridgeException catch (error) {
       if (error.status == 401 && !retried && onUnauthorized != null) {
@@ -979,6 +1399,15 @@ class RcBridgeClient {
           status: 401,
         );
       }
+      rethrow;
+    } on SocketException {
+      if (reportTransport && !_scope.closed) onConnectionFailure?.call();
+      rethrow;
+    } on HttpException {
+      if (reportTransport && !_scope.closed) onConnectionFailure?.call();
+      rethrow;
+    } on TimeoutException {
+      if (reportTransport && !_scope.closed) onConnectionFailure?.call();
       rethrow;
     } finally {
       operation.close();
@@ -1035,6 +1464,7 @@ class _BridgeEvents {
   Timer? _retry;
   Completer<void>? _wake;
   bool _closed = false;
+  final _stopped = Completer<void>();
   bool _lost = false;
   Stopwatch? _stable;
 
@@ -1053,8 +1483,10 @@ class _BridgeEvents {
     );
   }
 
-  void disconnected() {
-    if (_closed || _lost) return;
+  void disconnected({bool checkConnection = true}) {
+    if (_closed) return;
+    if (checkConnection) client.onConnectionFailure?.call();
+    if (_lost) return;
     _lost = true;
     _signal('reconnecting');
     client.onTransportFailure?.call();
@@ -1136,7 +1568,12 @@ class _BridgeEvents {
               !client._scope.closed &&
               operation?.superseded != true) {
             _controller.addError(error, stack);
-            disconnected();
+            disconnected(
+              checkConnection:
+                  error is SocketException ||
+                  error is HttpException ||
+                  error is TimeoutException,
+            );
           }
         } finally {
           operation?.close();
@@ -1159,7 +1596,10 @@ class _BridgeEvents {
         _retry = null;
         _wake = null;
         if (!_closed && !client._scope.closed) {
-          await client.beforeReconnect?.call();
+          await Future.any([
+            client.beforeReconnect?.call() ?? Future<void>.value(),
+            _stopped.future,
+          ]);
         }
       }
     } finally {
@@ -1169,6 +1609,7 @@ class _BridgeEvents {
 
   void _stop() {
     _closed = true;
+    if (!_stopped.isCompleted) _stopped.complete();
     _operation?.close();
     _retry?.cancel();
     if (_wake?.isCompleted == false) _wake!.complete();

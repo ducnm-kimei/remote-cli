@@ -25,6 +25,7 @@ class AntigravityTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="a-", dir=str(ROOT / "bridge"))
         self.work = Path(self.temp.name)
+        helpers.isolate_bridge_home(self, self.work)
         self.state = self.work / "s"
         for name in ("claude", "agy"):
             path = self.work / name
@@ -101,10 +102,12 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(agy["capabilities"], {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                                                "stream": True, "resume": True, "permissions": True,
                                                "history": True, "permissionMode": "interactive", "imageInput": True,
+                                                "terminalQueue": True,
+                                                "messageQueue": True, "automationRules": True,
                                                "archive": True, "complete": True, "forceArchive": True, "bgAttach": True,
                                                "sessionTree": True, "permissionAutomation": True,
-                                               "compact": False,
-                                               "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json."})
+                                               "compact": True,
+                                               "compactReason": "Antigravity chỉ hỗ trợ /compact cho phiên đang chạy ở terminal (rcc); chưa hỗ trợ qua ACP/stream-json."})
         for auth, expected in (("false", False), ("unknown", None)):
             (self.work / "agy-auth").write_text(auth)
             self.refresh()
@@ -128,13 +131,13 @@ class AntigravityTest(unittest.TestCase):
             status.assert_not_called()
 
     def test_info_uses_task_029_status_even_when_acp_discovery_succeeds(self):
-        with mock.patch.object(rc, "agy_login_status", return_value=False) as status:
+        with mock.patch.object(rc, "agy_login_status_detail", return_value={"loggedIn": False}) as status:
             self.assertEqual(self.bridge.agy.list_native(), [])
             self.assertFalse(self.discovered_info()["backends"][1]["loggedIn"])
             self.assertEqual(status.call_count, 1)
             self.assertEqual(status.call_args.args[0], str(self.work / "agy"))
         self.refresh()
-        with mock.patch.object(rc, "agy_login_status", return_value=None):
+        with mock.patch.object(rc, "agy_login_status_detail", return_value={"loggedIn": None}):
             self.assertNotIn("loggedIn", self.discovered_info()["backends"][1])
 
     def test_auth_probe_reaps_child_when_pty_group_signal_is_denied(self):

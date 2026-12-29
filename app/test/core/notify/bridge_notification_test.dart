@@ -98,6 +98,72 @@ void main() {
     RcBridgeConnection(fake.client, _Tunnel(), BridgeInfo.fromJson(fake.info)),
   );
 
+  test('bridge discovery after snapshot keeps 100 old lanes silent; fresh lane notifies once', () async {
+    await coordinator.start();
+    coordinator.setForeground(false);
+    manager.emit('server', ready);
+    finishBootstrap();
+    await fake.connected.future.timeout(const Duration(seconds: 5));
+    await _until(
+      () => container.read(lanesControllerProvider('server')).hasSnapshot,
+    );
+    final initialCount = container
+        .read(lanesControllerProvider('server'))
+        .lanes
+        .length;
+    final now = DateTime.now().toUtc();
+    for (var i = 0; i < 100; i++) {
+      await fake.emit('session.created', {
+        ...fake.session,
+        'id': 'old-$i',
+        'createdAt': now.subtract(Duration(days: i + 2)).toIso8601String(),
+        'createdAtTrusted': true,
+        'status': i.isEven ? 'idle' : 'error',
+        'archived': true,
+        if (i.isOdd) 'error': {'message': 'Historical error'},
+      }, sessionId: 'old-$i');
+    }
+    await _until(
+      () =>
+          container.read(lanesControllerProvider('server')).lanes.length ==
+          initialCount + 100,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(gateway.shown, isEmpty);
+
+    final fresh = {
+      ...fake.session,
+      'id': 'fresh',
+      'createdAt': now.toIso8601String(),
+      'createdAtTrusted': true,
+    };
+    await fake.emit('session.created', fresh, sessionId: 'fresh');
+    await fake.emit('session.created', fresh, sessionId: 'fresh');
+    await _until(() => gateway.shown.isNotEmpty);
+    await fake.emit('session.created', {
+      ...fresh,
+      'id': 'untrusted',
+      'createdAtTrusted': false,
+    }, sessionId: 'untrusted');
+    await _until(
+      () => container
+          .read(lanesControllerProvider('server'))
+          .lanes
+          .containsKey('claude:untrusted'),
+    );
+    expect(gateway.shown, hasLength(1));
+    expect(gateway.shown.single.kind, NotificationKind.created);
+    expect(gateway.shown.single.body, startsWith('Lane mới:'));
+    expect(
+      container
+          .read(lanesControllerProvider('server'))
+          .lanes['claude:fresh']!
+          .createdAt!
+          .millisecondsSinceEpoch,
+      now.millisecondsSinceEpoch,
+    );
+  });
+
   test('cold launch scopes bridge route and drains saved permission after bootstrap', () async {
     // Older payloads may carry a local session ID plus the explicit backend.
     gateway.launch = const NotificationPayload(

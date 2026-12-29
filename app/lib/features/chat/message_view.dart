@@ -403,13 +403,48 @@ class TurnFooterView extends StatelessWidget {
   final bool thinking;
   final String? timeLabel;
 
+  String _formatTokens(int tokens) {
+    if (tokens >= 1000000) {
+      return '${(tokens / 1000000).toStringAsFixed(1).replaceAll('.', ',')}M';
+    }
+    if (tokens >= 1000) {
+      return '${(tokens / 1000).toStringAsFixed(1).replaceAll('.', ',')}K';
+    }
+    return '$tokens';
+  }
+
+  String? _turnDurationLabel() {
+    final first = footer.messages.firstOrNull;
+    final last = footer.messages.lastOrNull;
+    if (first == null || last == null) return null;
+    final start = first.createdAt;
+    final end = last.completedAt;
+    if (start == null || end == null) return null;
+    final diff = end.difference(start);
+    if (diff.inSeconds < 1 || diff.inHours >= 24) return null;
+    if (diff.inMinutes < 1) return '${diff.inSeconds}s';
+    if (diff.inHours < 1) {
+      final secs = diff.inSeconds % 60;
+      return '${diff.inMinutes}m ${secs.toString().padLeft(2, '0')}s';
+    }
+    final mins = diff.inMinutes % 60;
+    return '${diff.inHours}g ${mins.toString().padLeft(2, '0')}m';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final usage =
+    final showUsage =
         !busy && footer.completed && (footer.tokens > 0 || footer.cost > 0);
-    final usageLabel = usage
-        ? '${footer.tokens} token · \$${footer.cost.toStringAsFixed(5)}'
+    final durationLabel = !busy && footer.completed
+        ? _turnDurationLabel()
         : null;
+    final usageParts = <String>[
+      if (showUsage && footer.tokens > 0)
+        '${_formatTokens(footer.tokens)} token',
+      if (showUsage && footer.cost > 0) '\$${footer.cost.toStringAsFixed(5)}',
+      ?durationLabel,
+    ];
+    final usageLabel = usageParts.isEmpty ? null : usageParts.join(' · ');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -481,7 +516,10 @@ class _ActivityLabel extends StatelessWidget {
         ),
         const SizedBox(width: 9),
         if (active) ...[
-          const CupertinoActivityIndicator(radius: 6),
+          CupertinoActivityIndicator(
+            radius: 8,
+            color: IosColors.resolve(IosColors.accent, context),
+          ),
           const SizedBox(width: 8),
         ],
         Expanded(

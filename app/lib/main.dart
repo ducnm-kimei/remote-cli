@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'router.dart';
+import 'core/live_status/live_status_runtime.dart';
 import 'core/notify/notification_host.dart';
 import 'core/connection/connection_runtime.dart';
 import 'ui/theme/ios_theme.dart';
@@ -17,6 +18,7 @@ class RemoteCliApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(connectionRuntimeProvider);
+    ref.watch(liveStatusRuntimeProvider);
     return MaterialApp.router(
       title: 'Remote CLI',
       debugShowCheckedModeBanner: false,

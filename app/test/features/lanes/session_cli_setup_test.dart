@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart' show Icons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend.dart';
@@ -28,6 +29,7 @@ import '../../support/fake_lanes.dart';
 import '../../support/fake_secure_store.dart';
 import '../../support/server_fixtures.dart';
 import '../../support/sheet_test_support.dart';
+import '../../support/widget_helpers.dart' show selectSessionOption;
 
 const _opencode = AgentBackendState(availability: AgentAvailability.ready);
 const _initial = ServerConnection(
@@ -200,13 +202,7 @@ Future<void> _show(
     ),
   );
   await tester.pumpAndSettle();
-  expect(
-    tester
-        .widget<CupertinoButton>(find.byKey(const ValueKey('new-session')))
-        .onPressed,
-    isNotNull,
-  );
-  await tester.tap(find.byKey(const ValueKey('new-session')));
+  await selectSessionOption(tester, 'new-session');
   await tester.pumpAndSettle();
 }
 
@@ -304,7 +300,7 @@ void main() {
       expect(
         find.descendant(
           of: _cli(AgentBackendId.claude),
-          matching: find.byIcon(CupertinoIcons.check_mark),
+          matching: find.byIcon(Icons.check),
         ),
         findsOneWidget,
       );

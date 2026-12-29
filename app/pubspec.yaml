@@ -1,7 +1,7 @@
 name: remote_cli
 description: Ứng dụng điều khiển opencode qua SSH.
 publish_to: none
-version: 1.0.0+1
+version: 1.0.0+2
 
 environment:
   sdk: ^3.13.4
@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   dartssh2: ^4.2.0
+  xterm: ^4.0.0
   flutter_riverpod: ^3.5.0
   flutter_markdown_plus: ^1.0.12
   flutter_local_notifications: ^23.0.4
@@ -23,6 +24,7 @@ dependencies:
   image_picker: ^1.1.2
   path_provider: ^2.1.6
   webview_flutter: ^4.13.0
+  speech_to_text: ^7.0.0
 
 dev_dependencies:
   flutter_test:
@@ -32,8 +34,8 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - ../bridge/rc_bridge.py
-    - ../bridge/rcc
+    - assets/rc_bridge.gz
+    - assets/rcc.gz
     - assets/cli/opencode.png
     - assets/cli/claude.png
     - assets/cli/antigravity.png

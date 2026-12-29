@@ -1,6 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
 
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/bridge/rcc_installer.dart';
 import 'package:remote_cli/core/ssh/ssh_connector.dart';
@@ -36,7 +36,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('rcc ships as an app asset', () async {
-    expect(await rootBundle.loadString(rccAsset), contains('def setup('));
+    expect(await loadRccScript(), await File('../bridge/rcc').readAsString());
   });
 
   test('install uploads the script over stdin and reads the status', () async {

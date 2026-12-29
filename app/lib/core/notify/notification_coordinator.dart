@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:isolate';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../features/lanes/bridge_connection_provider.dart';
 import '../../features/lanes/lane_transition.dart';
 import '../../features/lanes/lanes_controller.dart';
 import '../../features/chat/chat_state.dart';
@@ -19,6 +21,7 @@ import '../connection/connection_manager.dart';
 import '../opencode/ephemeral_session_provider.dart';
 import '../opencode/opencode_client.dart';
 import '../storage/secure_store.dart';
+import 'apns_service.dart';
 import 'local_notifier.dart';
 import 'notification_action_dispatcher.dart';
 import 'notification_banner.dart';
@@ -57,10 +60,13 @@ class NotificationCoordinator {
   final _deduplicator = NotificationDeduplicator();
   final _permissionDecisions = <ChatKey, Future<void>>{};
   final _settleTimers = <Timer>{};
-  final _resolvedPermissions = <(String, String)>{};
+  final _resolvedRequests = <(String, String)>{};
+  int _resumes = 0;
   bool _wasPaused = false;
   bool _returning = false;
   StreamSubscription<AutoPermissionResolution>? _autoApprovals;
+  StreamSubscription<String>? _apnsTokens;
+  StreamSubscription<NotificationPayload>? _apnsTaps;
   Set<String> _readyServers = {};
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
   ProviderSubscription<AsyncValue<AppSettings>>? _settingsSubscription;
@@ -80,9 +86,13 @@ class NotificationCoordinator {
 
   void setLifecycle(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) _wasPaused = true;
-    if (state == AppLifecycleState.resumed) _wasPaused = false;
+    if (state == AppLifecycleState.resumed) {
+      if (_wasPaused) _resumes++;
+      _wasPaused = false;
+    }
     // Only the way back from the background, not leaving or a system overlay.
     _returning =
+        defaultTargetPlatform == TargetPlatform.iOS &&
         _wasPaused &&
         (state == AppLifecycleState.hidden ||
             state == AppLifecycleState.inactive);
@@ -153,6 +163,7 @@ class NotificationCoordinator {
         final enabledNow =
             value.keepBackgroundConnection &&
             !_settings.keepBackgroundConnection;
+        final relayChanged = value.pushRelayUrl != _settings.pushRelayUrl;
         _settings = value;
         for (final target in _progressTargets.values.toList()) {
           if (_settings
@@ -162,12 +173,21 @@ class NotificationCoordinator {
           }
         }
         unawaited(_updateKeeper(requestPermission: enabledNow));
+        if (relayChanged) unawaited(_syncApnsRegistrations());
       });
+      final apns = ref.read(apnsServiceProvider);
+      _apnsTokens = apns.onToken.listen((_) {
+        unawaited(_syncApnsRegistrations());
+      });
+      _apnsTaps = apns.onTap.listen(openLane);
+      final initialApnsTap = await apns.takeInitialTap();
+      if (_disposed) return;
       _connections = ref.container.listen(connectionManagerProvider, (_, next) {
         if (!_disposed) _syncConnections(next);
       });
       _syncConnections(ref.read(connectionManagerProvider));
       if (launch != null) openLane(launch);
+      if (initialApnsTap != null) openLane(initialApnsTap);
       await _restoreActions();
     } catch (_) {
       if (!_disposed) {
@@ -231,6 +251,8 @@ class NotificationCoordinator {
           requestPermission: requestKeeperPermission,
           notificationChecked: true,
         );
+        unawaited(ref.read(apnsServiceProvider).register());
+        unawaited(_syncApnsRegistrations());
       }
     } catch (_) {
       if (!_disposed) {
@@ -291,6 +313,12 @@ class NotificationCoordinator {
     if (_disposed) return;
     final event = transition.event;
     final ChatKey key = (serverId: serverId, sessionId: event.sessionID ?? '');
+    if (event.type == 'question.replied' || event.type == 'question.rejected') {
+      final requestId =
+          jsonString(event.properties['requestID']) ??
+          jsonString(event.properties['id']);
+      if (requestId != null) _resolvedRequests.add((serverId, requestId));
+    }
     if (event.type == 'permission.replied') {
       unawaited(_clearResolvedPermission(serverId, transition));
       return;
@@ -365,7 +393,7 @@ class NotificationCoordinator {
       sessionId: sessionId,
       backend: backendForSession(sessionId),
     );
-    _resolvedPermissions.add((serverId, requestId));
+    _resolvedRequests.add((serverId, requestId));
     final banner = ref.read(notificationBannerProvider);
     if (banner?.kind == NotificationKind.permission &&
         banner?.requestId == requestId &&
@@ -395,7 +423,7 @@ class NotificationCoordinator {
     AutoPermissionResolution resolution,
   ) async {
     if (_disposed) return;
-    _resolvedPermissions.add((resolution.key.serverId, resolution.requestId));
+    _resolvedRequests.add((resolution.key.serverId, resolution.requestId));
     final banner = ref.read(notificationBannerProvider);
     if (banner?.kind == NotificationKind.permission &&
         banner?.requestId == resolution.requestId &&
@@ -524,6 +552,7 @@ class NotificationCoordinator {
     NotificationIntent intent,
     LaneTransition transition,
   ) async {
+    final resumesBefore = _resumes;
     try {
       if (intent.kind == NotificationKind.idle) {
         final lane = transition.after.lanes[intent.target.laneId];
@@ -562,19 +591,25 @@ class NotificationCoordinator {
           _settings.disabledFor(intent.serverId).contains(intent.kind)) {
         return;
       }
-      if ((held || _returning) &&
-          intent.kind == NotificationKind.permission &&
-          _resolvedPermissions.contains((intent.serverId, intent.requestId))) {
+      // Also true when the app finished resuming while this was being held.
+      final returning =
+          _returning ||
+          (defaultTargetPlatform == TargetPlatform.iOS &&
+              _resumes != resumesBefore);
+      if ((held || returning) &&
+          (intent.kind == NotificationKind.permission ||
+              intent.kind == NotificationKind.question) &&
+          _resolvedRequests.contains((intent.serverId, intent.requestId))) {
         return;
       }
       // Reopening the app: the lane list already shows what finished meanwhile.
       // Only requests still waiting for an answer deserve a banner.
-      if (_returning &&
+      if (returning &&
           intent.kind != NotificationKind.permission &&
           intent.kind != NotificationKind.question) {
         return;
       }
-      if (foreground || _returning) {
+      if (foreground || returning) {
         if (!intent.allowsBanner) return;
         final open = _openLane;
         if (open?.serverId == intent.serverId &&
@@ -689,6 +724,39 @@ class NotificationCoordinator {
     });
   }
 
+  Future<void> _syncApnsRegistrations() async {
+    if (_disposed) return;
+    final apns = ref.read(apnsServiceProvider);
+    final token = apns.token;
+    if (!apns.supported || token == null || token.isEmpty) return;
+    final relayUrl = _settings.pushRelayUrl.isNotEmpty
+        ? _settings.pushRelayUrl
+        : kDefaultPushRelayUrl;
+    for (final serverId in _readyServers.toList()) {
+      if (_disposed) return;
+      final client = ref
+          .read(bridgeTransportProvider(serverId))
+          .asData
+          ?.value
+          ?.client;
+      if (client == null) continue;
+      try {
+        if (relayUrl.isEmpty) {
+          await client.unregisterPush(deviceToken: token);
+        } else {
+          await client.registerPush(
+            deviceToken: token,
+            relayUrl: relayUrl,
+            serverId: serverId,
+            sandbox: kDebugMode,
+          );
+        }
+      } catch (_) {
+        // Older bridges or offline relays must never disrupt active chat.
+      }
+    }
+  }
+
   void _notice(String title, {NotificationPayload? target}) {
     if (!_disposed && foreground) {
       ref
@@ -700,6 +768,8 @@ class NotificationCoordinator {
   void dispose() {
     _disposed = true;
     unawaited(_autoApprovals?.cancel());
+    unawaited(_apnsTokens?.cancel());
+    unawaited(_apnsTaps?.cancel());
     _permissionDecisions.clear();
     for (final timer in _settleTimers) {
       timer.cancel();

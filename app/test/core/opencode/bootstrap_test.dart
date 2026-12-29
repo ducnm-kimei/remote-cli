@@ -12,6 +12,282 @@ import '../../support/fake_ssh.dart';
 void main() {
   const binary = '/home/user/.opencode/bin/opencode';
   const healthy = '{"healthy":true,"version":"1.19.6"}\n200';
+  const launchd = OpencodeService(
+    OpencodeServiceKind.launchd,
+    home: '/home/user',
+    path: '/home/user/Library/LaunchAgents/dev.remotecli.opencode.plist',
+  );
+  final managedRestart = OpencodeBootstrap.serviceRestartCommand(
+    launchd,
+    reload: true,
+  );
+  final v2Start = OpencodeBootstrap.startCommand(
+    binary,
+    protocol: OpencodeProtocol.v2,
+  );
+
+  group('installed v2.5.1 with a running v1.19.6 server', () {
+    late String password;
+    late FakeExecutor exec;
+    late bool managed;
+    late bool restarted;
+    late bool failRestart;
+    late String sessions;
+    late String permissions;
+    late String questions;
+    late bool busyWorktree;
+
+    setUp(() {
+      password = OpencodeBootstrap.generateServerPassword();
+      managed = true;
+      restarted = false;
+      failRestart = false;
+      sessions = '{}';
+      permissions = '[]';
+      questions = '[]';
+      busyWorktree = false;
+      exec = FakeExecutor((command) {
+        if (command == '${shellQuote(binary)} --version') {
+          return execOutput('v2.5.1');
+        }
+        if (command == OpencodeBootstrap.healthCommand) {
+          return execOutput(healthy);
+        }
+        if (command == OpencodeBootstrap.v1SessionStatusCommand) {
+          return execOutput('$sessions\n200');
+        }
+        if (command == OpencodeBootstrap.v1PermissionCommand) {
+          return execOutput('$permissions\n200');
+        }
+        if (command == OpencodeBootstrap.v1QuestionCommand) {
+          return execOutput('$questions\n200');
+        }
+        if (command == OpencodeBootstrap.v1GlobalSessionsCommand()) {
+          return execOutput(
+            busyWorktree
+                ? 'HTTP/1.1 200 OK\r\nX-Next-Cursor: page2\r\n\r\n[]\n200'
+                : 'HTTP/1.1 200 OK\r\n\r\n[]\n200',
+          );
+        }
+        if (command ==
+            OpencodeBootstrap.v1GlobalSessionsCommand(cursor: 'page2')) {
+          return execOutput(
+            'HTTP/1.1 200 OK\r\n\r\n'
+            '[{"directory":"/home/user/work tree"}]\n200',
+          );
+        }
+        if (command.contains('/session/status?directory=')) {
+          expect(
+            command,
+            contains(Uri.encodeQueryComponent('/home/user/work tree')),
+          );
+          return execOutput('{"ses_other":{"type":"retry"}}\n200');
+        }
+        if (command == OpencodeBootstrap.serviceInspectCommand) {
+          return execOutput(
+            managed ? '${launchd.home}\nlaunchd\n-\n${launchd.path}' : '',
+          );
+        }
+        if (command == managedRestart ||
+            command == OpencodeBootstrap.restartCommand) {
+          if (failRestart) {
+            return execOutput(
+              '',
+              exitCode: 1,
+              stderr: 'manager failed $password',
+            );
+          }
+          restarted = managed;
+        }
+        if (command == v2Start) restarted = true;
+        if (command == OpencodeBootstrap.v2HealthCommand) {
+          expect(restarted, isTrue);
+          expect(utf8.decode(exec.streamedInput!), contains(password));
+          return execOutput('{"version":"2.5.1"}\n200\napplication/json');
+        }
+        return execOutput('');
+      });
+    });
+
+    test(
+      'reloads the LaunchAgent and reconnects with authenticated v2',
+      () async {
+        final bootstrap = OpencodeBootstrap(exec);
+        await bootstrap.ensureServer(
+          knownBinary: binary,
+          ensureV2Password: () async => password,
+        );
+        expect(exec.commands.first, OpencodeBootstrap.healthCommand);
+        expect(exec.commands, contains(managedRestart));
+        expect(
+          exec.commands,
+          isNot(contains(OpencodeBootstrap.restartCommand)),
+        );
+        expect(exec.commands, isNot(contains(v2Start)));
+        expect(bootstrap.protocol, OpencodeProtocol.v2);
+        expect(bootstrap.update.state, OpencodeUpdateState.current);
+        final write = exec.streamedCommands.indexOf(
+          OpencodeBootstrap.writePasswordCommand,
+        );
+        final plist = exec.streamedCommands.indexOf(
+          OpencodeBootstrap.serviceFileWriteCommand(launchd.path!, plist: true),
+        );
+        expect(utf8.decode(exec.streamedInputs[write]!), '$password\n');
+        final config = utf8.decode(exec.streamedInputs[plist]!);
+        expect(config, contains(opencodePasswordFile));
+        expect(config, isNot(contains(password)));
+        expect(exec.commands.join('\n'), isNot(contains(password)));
+      },
+    );
+
+    for (final activity in ['session', 'permission', 'question']) {
+      test('keeps speaking v1 when a $activity is pending', () async {
+        switch (activity) {
+          case 'session':
+            sessions = '{"ses_1":{"type":"busy"}}';
+          case 'permission':
+            permissions = '[{"id":"req_1"}]';
+          case 'question':
+            questions = '[{"id":"que_1"}]';
+        }
+        final bootstrap = OpencodeBootstrap(exec);
+        await bootstrap.ensureServer(knownBinary: binary);
+        expect(bootstrap.protocol, OpencodeProtocol.v1);
+        expect(bootstrap.update.state, OpencodeUpdateState.stale);
+        expect(bootstrap.update.running, '1.19.6');
+        expect(bootstrap.update.installed, '2.5.1');
+        expect(
+          exec.commands,
+          isNot(contains(OpencodeBootstrap.serviceInspectCommand)),
+        );
+      });
+    }
+
+    test(
+      'stops and starts an unmanaged listener with the detached command',
+      () async {
+        managed = false;
+        final bootstrap = OpencodeBootstrap(exec);
+        await bootstrap.ensureServer(
+          knownBinary: binary,
+          knownPassword: password,
+        );
+        expect(
+          exec.commands,
+          containsAllInOrder([OpencodeBootstrap.restartCommand, v2Start]),
+        );
+        expect(bootstrap.protocol, OpencodeProtocol.v2);
+      },
+    );
+
+    test('checks paginated worktree activity before restarting v1', () async {
+      busyWorktree = true;
+      final bootstrap = OpencodeBootstrap(exec);
+      await bootstrap.ensureServer(knownBinary: binary);
+      expect(bootstrap.protocol, OpencodeProtocol.v1);
+      expect(bootstrap.update.stale, isTrue);
+      expect(exec.commands, isNot(contains(managedRestart)));
+    });
+
+    test(
+      'reports a failed manager restart once and redacts its output',
+      () async {
+        failRestart = true;
+        await expectLater(
+          OpencodeBootstrap(exec)
+              .ensureServer(knownBinary: binary, knownPassword: password),
+          throwsA(
+            isA<ConnectionFailure>().having(
+              (failure) => failure.detail,
+              'details',
+              allOf(contains('manager failed'), isNot(contains(password))),
+            ),
+          ),
+        );
+        expect(
+          exec.commands.where((command) => command == managedRestart),
+          hasLength(1),
+        );
+        expect(exec.commands, isNot(contains(v2Start)));
+      },
+    );
+  });
+
+  test(
+    'service restart scripts use their manager before inspecting PIDs',
+    () async {
+      final home = await Directory('test').absolute.createTemp('opencode-');
+      addTearDown(() => home.delete(recursive: true));
+      for (final executable in ['launchctl', 'systemctl', 'lsof']) {
+        final file = File('${home.path}/$executable');
+        await file.writeAsString(
+          '#!/bin/sh\n[ "\$1" != print ] || exit 1\n'
+          'printf "%s %s\\n" $executable "\$*"\n',
+        );
+        await Process.run('chmod', ['700', file.path]);
+      }
+      const systemd = OpencodeService(
+        OpencodeServiceKind.systemd,
+        unit: 'opencode-remote.service',
+      );
+      for (final (command, expected) in [
+        (managedRestart, ['launchctl bootout', 'launchctl bootstrap']),
+        (
+          OpencodeBootstrap.serviceRestartCommand(launchd),
+          ['launchctl kickstart -k'],
+        ),
+        (
+          OpencodeBootstrap.serviceRestartCommand(systemd, reload: true),
+          [
+            'systemctl --user daemon-reload',
+            'systemctl --user restart opencode-remote.service',
+          ],
+        ),
+      ]) {
+        final result = await Process.run(
+          '/bin/sh',
+          ['-c', command],
+          environment: {
+            'HOME': home.path,
+            'PATH': '${home.path}:/usr/bin:/bin',
+          },
+        );
+        expect(result.exitCode, 0, reason: result.stderr as String);
+        expect(
+          (result.stdout as String).trim().split('\n'),
+          orderedEquals(expected.map(startsWith)),
+        );
+      }
+    },
+  );
+
+  test(
+    'writes the service password through stdin to an actual mode 0600 file',
+    () async {
+      final home = await Directory('test').absolute.createTemp('opencode-');
+      addTearDown(() => home.delete(recursive: true));
+      final password = OpencodeBootstrap.generateServerPassword();
+      final process = await Process.start(
+        '/bin/sh',
+        ['-c', OpencodeBootstrap.writePasswordCommand],
+        environment: {'HOME': home.path},
+      );
+      process.stdin.writeln(password);
+      await process.stdin.close();
+      final output = await Future.wait([
+        utf8.decoder.bind(process.stdout).join(),
+        utf8.decoder.bind(process.stderr).join(),
+      ]);
+      expect(output, ['', '']);
+      expect(await process.exitCode, 0);
+      final file = File('${home.path}/$opencodePasswordFile');
+      expect((await file.stat()).mode & 0x1ff, 0x180);
+      expect(await file.readAsString() == '$password\n', isTrue);
+      final unit = OpencodeBootstrap.systemdUnit(binary, password: true);
+      expect(unit, contains(opencodePasswordFile));
+      expect(unit.contains(password), isFalse);
+    },
+  );
 
   test('locates an executable absolute path via -lc and stops', () async {
     final exec = FakeExecutor(
@@ -130,7 +406,7 @@ void main() {
           ),
         ),
       );
-      expect(exec.commands, hasLength(3));
+      expect(exec.commands, hasLength(5));
     },
   );
 
@@ -231,6 +507,47 @@ void main() {
     expect(exec.commands.join('\n'), isNot(contains(password)));
   });
 
+  test(
+    'reuses the remote v2 credential even when the disk version is unreadable',
+    () async {
+      final password = OpencodeBootstrap.generateServerPassword();
+      var healthCalls = 0;
+      final exec = FakeExecutor((command) {
+        if (command == OpencodeBootstrap.readPasswordCommand) {
+          return execOutput('$password\n');
+        }
+        if (command == OpencodeBootstrap.v2HealthCommand) {
+          return execOutput(
+            ++healthCalls == 1
+                ? '{}\n401\napplication/json'
+                : '{"version":"2.5.1"}\n200\napplication/json',
+          );
+        }
+        if (command.endsWith(' --version')) return execOutput('unavailable');
+        return execOutput('');
+      });
+      final bootstrap = OpencodeBootstrap(exec);
+      await bootstrap.ensureServer(knownBinary: binary);
+      expect(bootstrap.protocol, OpencodeProtocol.v2);
+      expect(bootstrap.update.state, OpencodeUpdateState.unknown);
+      expect(utf8.decode(exec.streamedInput!).contains(password), isTrue);
+      expect(
+        exec.commands,
+        isNot(contains(OpencodeBootstrap.serviceInspectCommand)),
+      );
+    },
+  );
+
+  test('a protocol mismatch above the tested v2 release suggests upgrading the app', () {
+    final failure = OpencodeBootstrap.protocolMismatchFailure(
+      installedVersion: '2.5.1',
+    );
+    expect(
+      failure.message,
+      contains('opencode 2.5.1 mới hơn bản app đã kiểm (≤ $maxTestedOpencode)'),
+    );
+  });
+
   test('v2 401 only restarts verified opencode serve and starts with stdin password', () async {
     final password = OpencodeBootstrap.generateServerPassword();
     var healthy = false;
@@ -243,7 +560,7 @@ void main() {
         );
       }
       if (command == OpencodeBootstrap.v2ListenerCheckCommand ||
-          command == OpencodeBootstrap.v2StopCommand) {
+          command == OpencodeBootstrap.restartCommand) {
         return execOutput('');
       }
       if (command ==
@@ -262,7 +579,7 @@ void main() {
     );
     expect(
       exec.commands.where(
-        (command) => command == OpencodeBootstrap.v2StopCommand,
+        (command) => command == OpencodeBootstrap.restartCommand,
       ),
       hasLength(1),
     );
@@ -299,7 +616,7 @@ void main() {
       ),
     );
     expect(exec.commands, contains(OpencodeBootstrap.v2ListenerCheckCommand));
-    expect(exec.commands, isNot(contains(OpencodeBootstrap.v2StopCommand)));
+    expect(exec.commands, isNot(contains(OpencodeBootstrap.restartCommand)));
     expect(
       exec.streamedCommands,
       isNot(
@@ -372,7 +689,7 @@ void main() {
     );
     expect(
       exec.commands.where(
-        (command) => command == OpencodeBootstrap.v2StopCommand,
+        (command) => command == OpencodeBootstrap.restartCommand,
       ),
       hasLength(1),
     );

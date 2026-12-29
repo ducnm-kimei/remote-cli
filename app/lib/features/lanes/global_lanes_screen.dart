@@ -7,7 +7,10 @@ import 'package:flutter/material.dart'
         Dismissible,
         DismissDirection,
         LinearProgressIndicator,
-        RefreshIndicator;
+        RefreshIndicator,
+        PopupMenuButton,
+        PopupMenuItem,
+        PopupMenuPosition;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -35,11 +38,14 @@ import 'lanes_controller.dart';
 import 'backend_lanes.dart';
 import 'session_actions.dart';
 import 'session_preferences.dart';
+import 'remote_directory_picker.dart';
 import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
+import 'bridge_connection_provider.dart';
 import 'claude_accounts.dart';
 import 'claude_account_picker.dart';
 import 'bridge_keychain_warning.dart';
+import 'opencode_update_banner.dart';
 import 'session_polling.dart';
 import '../../core/notify/notification_banner.dart';
 import '../../core/agents/project_label.dart';
@@ -49,6 +55,18 @@ import 'session_cleanup.dart';
 import 'session_tree.dart';
 import 'project_group_preferences.dart';
 import 'project_directories.dart';
+
+String _formatRunningDuration(DateTime now, DateTime startedAt) {
+  final diff = now.difference(startedAt);
+  if (diff.isNegative) return '0s';
+  if (diff.inMinutes < 1) return '${diff.inSeconds}s';
+  if (diff.inHours < 1) {
+    final secs = diff.inSeconds % 60;
+    return '${diff.inMinutes}m ${secs.toString().padLeft(2, '0')}s';
+  }
+  final mins = diff.inMinutes % 60;
+  return '${diff.inHours}g ${mins.toString().padLeft(2, '0')}m';
+}
 
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -88,7 +106,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   final _search = TextEditingController();
   String? _filter;
   AgentBackendId? _backendFilter;
-  String? _accountFilter;
   bool _editing = false;
   bool _showArchived = false;
   bool _showCompleted = false;
@@ -115,7 +132,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.initialServerId != widget.initialServerId) {
       _filter = widget.initialServerId;
-      _accountFilter = null;
     }
   }
 
@@ -124,6 +140,66 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     _clock?.cancel();
     _search.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshSessions(String? selectedFilter) async {
+    if (_scanning) return;
+    _scanning = true;
+    try {
+      final manager = ref.read(connectionManagerProvider.notifier);
+      final connections = ref.read(connectionManagerProvider);
+      final profiles = ref.read(serverRepositoryProvider).asData?.value ?? [];
+      final targets = <String>{
+        if (selectedFilter != null)
+          selectedFilter
+        else ...[
+          for (final entry in connections.entries)
+            if (entry.value.status != ConnectionStatus.idle) entry.key,
+          if (connections.values.every(
+            (value) => value.status == ConnectionStatus.idle,
+          ))
+            for (final profile in profiles) profile.id,
+        ],
+      };
+      await Future.wait([
+        for (final id in targets)
+          () async {
+            try {
+              var reconnect =
+                  connections[id]?.status != ConnectionStatus.ready ||
+                  ref.read(bridgeTransportProvider(id)).hasError;
+              if (!reconnect) {
+                try {
+                  await ref
+                      .read(lanesControllerProvider(id).notifier)
+                      .scanAndRefresh();
+                  if (!mounted) return;
+                  reconnect =
+                      ref.read(allBackendLanesProvider(id)).error != null ||
+                      ref.read(bridgeTransportProvider(id)).hasError ||
+                      ref.read(connectionManagerProvider)[id]?.status !=
+                          ConnectionStatus.ready;
+                } catch (_) {
+                  reconnect = true;
+                }
+              }
+              if (!mounted || !reconnect) return;
+              await manager.resync(id, force: true);
+              if (!mounted) return;
+              ref.invalidate(bridgeTransportProvider(id));
+              if (ref.read(connectionManagerProvider)[id]?.status ==
+                  ConnectionStatus.ready) {
+                await ref.read(lanesControllerProvider(id).notifier).refresh();
+              }
+            } catch (_) {
+              // Each server owns its error state and cached rows. A failed
+              // recovery must not stop another server's refresh.
+            }
+          }(),
+      ]);
+    } finally {
+      _scanning = false;
+    }
   }
 
   @override
@@ -163,39 +239,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       (server) => ref.watch(sessionSshConnectedProvider(server.profile.id)),
     );
     final query = _search.text.trim().toLowerCase();
-    final accountsByServer = <String, Map<String, String>>{
-      for (final server in servers)
-        server.profile.id: {
-          for (final account in ref.watch(
-            claudeAccountsProvider(server.profile.id),
-          ))
-            account.id: account.label,
-          for (final lane in server.state.lanes.values)
-            if (lane.accountId != null)
-              lane.accountId!: lane.accountLabel ?? lane.accountId!,
-        },
-    };
-    final accounts = <String, String>{
-      for (final server in servers)
-        if ((selectedFilter == null || selectedFilter == server.profile.id) &&
-            accountsByServer[server.profile.id]!.length > 1)
-          for (final account in accountsByServer[server.profile.id]!.entries)
-            '${server.profile.id}/${account.key}': selectedFilter == null
-                ? '${server.profile.name} · ${account.value}'
-                : account.value,
-    };
-    final accountFilter =
-        (_backendFilter == null || _backendFilter == AgentBackendId.claude) &&
-            accounts.containsKey(_accountFilter)
-        ? _accountFilter
-        : null;
     final allEntries = <_SessionEntry>[
       for (final server in servers)
         if (selectedFilter == null || selectedFilter == server.profile.id)
           for (final lane in server.state.lanes.values)
-            if ((_backendFilter == null || lane.backend == _backendFilter) &&
-                (accountFilter == null ||
-                    '${server.profile.id}/${lane.accountId}' == accountFilter))
+            if (_backendFilter == null || lane.backend == _backendFilter)
               _SessionEntry(
                 server,
                 lane,
@@ -318,34 +366,50 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       title: 'Chat',
       lazy: archived.length > 20,
       scrollKey: const PageStorageKey('global-lanes-scroll'),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          CupertinoButton(
+      trailing: PopupMenuButton<String>(
+        key: const ValueKey('session-options'),
+        tooltip: 'Tùy chọn session',
+        useRootNavigator: true,
+        padding: EdgeInsets.zero,
+        position: PopupMenuPosition.under,
+        icon: Icon(
+          Icons.more_vert,
+          size: 24,
+          color: IosColors.resolve(IosColors.accent, context),
+        ),
+        onSelected: (action) {
+          switch (action) {
+            case 'cleanup':
+              openCleanup(context, serverId: selectedFilter);
+            case 'edit':
+              setState(() {
+                _editing = !_editing;
+                _selected.clear();
+              });
+            case 'new':
+              unawaited(_newSession());
+          }
+        },
+        itemBuilder: (context) => [
+          const PopupMenuItem(
+            key: ValueKey('cleanup-sessions'),
+            value: 'cleanup',
+            child: Text('Dọn dẹp'),
+          ),
+          PopupMenuItem(
             key: const ValueKey('edit-sessions'),
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            onPressed: () => setState(() {
-              _editing = !_editing;
-              _selected.clear();
-            }),
+            value: 'edit',
             child: Text(_editing ? 'Xong' : 'Sửa'),
           ),
-          CupertinoButton(
+          PopupMenuItem(
             key: const ValueKey('new-session'),
-            minimumSize: const Size(44, 44),
-            padding: EdgeInsets.zero,
-            onPressed: canCreate ? _newSession : null,
-            child: const Text('＋ Session mới'),
+            value: 'new',
+            enabled: canCreate,
+            child: const Text('Session mới'),
           ),
         ],
       ),
       children: [
-        if (_editing || selectedFilter != null)
-          CupertinoButton(
-            key: const ValueKey('cleanup-sessions'),
-            onPressed: () => openCleanup(context, serverId: selectedFilter),
-            child: const Text('Dọn dẹp'),
-          ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: CupertinoSearchTextField(
@@ -361,6 +425,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           _connectionSummary(
             servers.firstWhere((server) => server.profile.id == selectedFilter),
           ),
+        if (selectedFilter != null)
+          OpencodeUpdateBanner(serverId: selectedFilter),
         if (servers.isNotEmpty)
           SizedBox(
             height: 48,
@@ -419,7 +485,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                             ),
                       onPressed: () => setState(() {
                         _backendFilter = id;
-                        _accountFilter = null;
                       }),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -444,42 +509,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               ],
             ),
           ),
-        if (accounts.length > 1 &&
-            (_backendFilter == null || _backendFilter == AgentBackendId.claude))
-          SizedBox(
-            height: 44,
-            child: ListView(
-              key: const ValueKey('claude-account-filters'),
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              children: [
-                for (final id in [null, ...accounts.keys])
-                  CupertinoButton(
-                    key: ValueKey('account-filter-${id ?? 'all'}'),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    onPressed: () => setState(() => _accountFilter = id),
-                    child: Text(
-                      '${accountFilter == id ? '✓ ' : ''}${accounts[id] ?? 'Mọi tài khoản'}',
-                    ),
-                  ),
-              ],
-            ),
-          ),
         if (servers.isEmpty)
           const Padding(
             padding: EdgeInsets.all(32),
             child: Text(
               'Kết nối với một máy ở tab Connect để xem session.',
               textAlign: TextAlign.center,
-            ),
-          ),
-        if (servers.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: CupertinoButton.filled(
-              key: const ValueKey('new-session-primary'),
-              onPressed: canCreate ? _newSession : null,
-              child: const Text('＋ Session mới'),
             ),
           ),
         if (pinnedRoots.isNotEmpty)
@@ -500,7 +535,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             _serverGroup(server, const [], showSummary: selectedFilter == null),
         for (final server in servers)
           if ((selectedFilter == null || selectedFilter == server.profile.id) &&
-              server.state.error != null)
+              server.state.error != null &&
+              !ref.watch(laneRecoveryNoticeProvider(server.profile.id)))
             Padding(
               padding: const EdgeInsets.all(16),
               child: Text('${server.profile.name}: ${server.state.error}'),
@@ -511,7 +547,15 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           bucket: 'active',
           searchKeep: searchKeep,
         ),
-        if (activeRoots.isEmpty && doneRoots.isEmpty && servers.isNotEmpty)
+        if (activeRoots.isEmpty &&
+            doneRoots.isEmpty &&
+            servers.isNotEmpty &&
+            !servers.any(
+              (server) =>
+                  (selectedFilter == null ||
+                      selectedFilter == server.profile.id) &&
+                  (server.state.error != null || server.state.isLoading),
+            ))
           Padding(
             padding: const EdgeInsets.all(32),
             child: Text(
@@ -630,23 +674,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       },
       child: RefreshIndicator(
         key: const ValueKey('refresh-sessions'),
-        onRefresh: () async {
-          if (_scanning) return;
-          _scanning = true;
-          try {
-            await Future.wait([
-              for (final server in servers)
-                if (server.connection.status == ConnectionStatus.ready &&
-                    (selectedFilter == null ||
-                        server.profile.id == selectedFilter))
-                  ref
-                      .read(lanesControllerProvider(server.profile.id).notifier)
-                      .scanAndRefresh(),
-            ]);
-          } finally {
-            _scanning = false;
-          }
-        },
+        onRefresh: () => _refreshSessions(selectedFilter),
         child: ScrollConfiguration(
           behavior: const ScrollBehavior().copyWith(
             physics: const AlwaysScrollableScrollPhysics(
@@ -684,6 +712,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   );
 
   Widget _connectionSummary(_ServerLanes server) {
+    final recovering = ref.watch(laneRecoveryNoticeProvider(server.profile.id));
     final ready = server.connection.status == ConnectionStatus.ready;
     final sessions = ref.watch(activeSessionsProvider(server.profile.id));
     final running = sessions.where((lane) => lane.countsAsRunning).length;
@@ -711,8 +740,14 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                 '/servers/${Uri.encodeComponent(server.profile.id)}',
               ),
         child: Text(
-          ready
-              ? '● Đã kết nối · ${sessions.length} session · $running đang chạy · $waiting chờ bạn$updated'
+          recovering
+              ? 'Đang nối lại…'
+              : ready
+              ? sessions.isEmpty && server.state.error != null
+                    ? '● Đã kết nối · Không tải được danh sách session'
+                    : sessions.isEmpty && server.state.isLoading
+                    ? '● Đã kết nối · Đang tải danh sách session…'
+                    : '● Đã kết nối · ${sessions.length} session · $running đang chạy · $waiting chờ bạn$updated'
               : '○ Chưa kết nối — Kết nối',
           style: IosTypography.caption.copyWith(
             color: IosColors.resolve(
@@ -786,6 +821,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             ),
           ),
           if (showSummary) _connectionSummary(server),
+          if (showSummary) OpencodeUpdateBanner(serverId: server.profile.id),
           if (entries.isNotEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1286,14 +1322,21 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         },
     ];
     if (entry.flags.pinned) sub.add('Đã ghim');
+    final runningSuffix = lane.countsAsRunning && lane.busySince != null
+        ? ' · ${_formatRunningDuration(DateTime.now(), lane.busySince!)}'
+        : '';
     final activity =
-        (lane.liveKind == 'headless' ? 'Đang chạy (workflow)' : null) ??
+        (lane.liveKind == 'headless'
+            ? 'Đang chạy (workflow)$runningSuffix'
+            : null) ??
         (lane.liveOnTerminal == true
-            ? 'Đang chạy ở terminal${lane.isWaiting
-                  ? ' · Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
+            ? lane.isWaiting
+                  ? 'Terminal · Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
+                  : lane.sessionState == AgentSessionState.finished
+                  ? 'Terminal · Đã hoàn tất'
                   : lane.sessionState == AgentSessionState.idle
-                  ? ' · Đang nghỉ'
-                  : ''}'
+                  ? 'Terminal · Đang nghỉ'
+                  : 'Đang chạy ở terminal$runningSuffix'
             : null) ??
         (lane.isWaiting && !lane.needsAttention
             ? 'Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
@@ -2090,7 +2133,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   final _message = TextEditingController();
   final _messageFocus = FocusNode();
   final _messageTarget = GlobalKey();
-  final _directoryInput = TextEditingController();
   bool _loading = true;
   bool _optionsReady = false;
   bool _creating = false;
@@ -2118,7 +2160,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     WidgetsBinding.instance.removeObserver(this);
     _messageFocus.dispose();
     _message.dispose();
-    _directoryInput.dispose();
     super.dispose();
   }
 
@@ -2141,7 +2182,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
     });
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool reconnect = false}) async {
     final generation = ++_loadGeneration;
     final serverId = _serverId;
     final backend = _backend;
@@ -2151,7 +2192,25 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       _error = null;
       _optionsReady = false;
     });
+    var step = 'danh sách project';
     try {
+      if (reconnect) {
+        step = 'kết nối SSH';
+        await ref
+            .read(connectionManagerProvider.notifier)
+            .resync(serverId, force: true);
+        if (!mounted || generation != _loadGeneration) return;
+        if (ref.read(connectionManagerProvider)[serverId]?.status !=
+            ConnectionStatus.ready) {
+          setState(() {
+            _loading = false;
+            _error = 'Chưa kết nối lại được. Kiểm tra máy trong tab Connect.';
+          });
+          return;
+        }
+        ref.invalidate(bridgeTransportProvider(serverId));
+        step = 'danh sách project';
+      }
       if (_readyBackends.contains(backend)) {
         await ref.read(lanesControllerProvider(serverId).notifier).refresh();
       }
@@ -2159,6 +2218,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
       final state = ref.read(allBackendLanesProvider(serverId));
       final recent = await ref.read(recentProjectProvider.future);
       if (!mounted || generation != _loadGeneration) return;
+      step = 'thư mục project';
       var directory =
           _directory ??
           recent[serverId] ??
@@ -2200,11 +2260,24 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
         throw StateError('Chưa xác định được thư mục project.');
       }
       _directory = directory;
+      step = 'kết nối ${backend.label}';
       final shared = ref.read(laneClientProvider(serverId));
+      if (backend == AgentBackendId.codex &&
+          (shared is! MultiAgentClient ||
+              shared.backends[backend]?.capabilities.prompt != true)) {
+        setState(() {
+          _loading = false;
+          _error = 'Bridge chưa sẵn sàng cho Codex. Hãy thử lại.';
+        });
+        return;
+      }
       final client = shared is MultiAgentClient
           ? shared.forBackend(backend)
           : shared;
       if (client == null) throw StateError('Máy chưa sẵn sàng.');
+      step = backend == AgentBackendId.codex
+          ? 'danh sách model Codex'
+          : 'model và agent của ${backend.label}';
       final options = await client.chatOptions(directory: directory);
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
@@ -2223,11 +2296,14 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
             options.defaultAgent;
         _loading = false;
       });
-    } catch (_) {
+    } catch (error) {
       if (mounted && generation == _loadGeneration) {
         setState(() {
           _loading = false;
-          _error = 'Không tải được project, model hoặc agent.';
+          final failure = error is OpencodeRequestFailure
+              ? error
+              : OpencodeRequestFailure.from(error, endpoint: step);
+          _error = 'Không tải được $step. ${failure.description}.';
         });
       }
     }
@@ -2236,6 +2312,29 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   @override
   Widget build(BuildContext context) {
     final ready = ref.watch(sessionReadyBackendsProvider(_serverId));
+    if (_backend == AgentBackendId.codex) {
+      ref.listen(
+        bridgeBackendsProvider(_serverId).select(
+          (value) =>
+              value
+                  .asData
+                  ?.value
+                  ?.clients[AgentBackendId.codex]
+                  ?.capabilities
+                  .prompt ==
+              true,
+        ),
+        (previous, next) {
+          if (next &&
+              !_loading &&
+              !_optionsReady &&
+              !_creating &&
+              _createdSession == null) {
+            unawaited(_load());
+          }
+        },
+      );
+    }
     final accounts = ref.watch(claudeAccountInfoProvider(_serverId));
     final account = selectedClaudeAccount(
       accounts,
@@ -2440,6 +2539,27 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
                   ),
                 ),
               ),
+            if (_error != null &&
+                !_optionsReady &&
+                !_loading &&
+                _createdSession == null)
+              CupertinoButton(
+                onPressed: () {
+                  if (_backend == AgentBackendId.codex) {
+                    ref.read(retryBridgeDiscoveryProvider(_serverId))();
+                  }
+                  unawaited(_load());
+                },
+                child: const Text('Tải lại cấu hình'),
+              ),
+            if (_error != null &&
+                !_optionsReady &&
+                !_loading &&
+                _createdSession == null)
+              CupertinoButton(
+                onPressed: () => _load(reconnect: true),
+                child: Text('Kết nối lại ${profile.name}'),
+              ),
             if (state.projects.isEmpty && !_loading)
               const Padding(
                 padding: EdgeInsets.all(24),
@@ -2556,36 +2676,18 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet>
   );
 
   Future<void> _chooseDirectory() async {
-    _directoryInput.text = _directory ?? '';
-    final value = await showCupertinoDialog<String>(
-      context: context,
-      builder: (context) => CupertinoAlertDialog(
-        title: const Text('Chọn thư mục khác'),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: CupertinoTextField(
-            key: const ValueKey('project-directory'),
-            controller: _directoryInput,
-            placeholder: '/đường/dẫn/project',
-            autofocus: true,
-          ),
+    final serverId = _serverId;
+    final value = await Navigator.of(context).push<String>(
+      CupertinoPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => RemoteDirectoryPicker(
+          initialPath: _directory,
+          executor: () =>
+              ref.read(connectionManagerProvider.notifier).sshFor(serverId),
         ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Huỷ'),
-          ),
-          CupertinoDialogAction(
-            onPressed: () {
-              final path = _directoryInput.text.trim();
-              if (path.isNotEmpty) Navigator.pop(context, path);
-            },
-            child: const Text('Chọn'),
-          ),
-        ],
       ),
     );
-    if (value != null && mounted) {
+    if (value != null && mounted && serverId == _serverId) {
       setState(() {
         _directory = value;
         _directoryNotice = null;

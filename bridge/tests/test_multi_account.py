@@ -13,7 +13,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from test_bridge import ROOT, rc, wait_for, wait_json
+from test_bridge import ROOT, rc, wait_for, wait_json, isolate_bridge_home
 
 
 class MultiAccountTest(unittest.TestCase):
@@ -22,6 +22,7 @@ class MultiAccountTest(unittest.TestCase):
         self.work = Path(self.temp.name)
         self.home = self.work / "home"
         self.home.mkdir()
+        isolate_bridge_home(self, self.home)
         self.configs = [self.home / name for name in (".claude", ".claude-acc1", ".claude-acc2", ".claude-acc3")]
         for config in self.configs:
             (config / "projects").mkdir(parents=True)

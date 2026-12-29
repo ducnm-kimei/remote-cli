@@ -86,6 +86,12 @@ class HangWatchdogTest(unittest.TestCase):
         return handle
 
     @staticmethod
+    def _read_stream(stream):
+        # faulthandler writes via the file descriptor, not TextIO. Seeking on the
+        # shared descriptor while it dumps can overwrite the header mid-write.
+        return os.pread(stream.fileno(), os.fstat(stream.fileno()).st_size, 0).decode()
+
+    @staticmethod
     def _log():
         class Log:
             def __init__(self):
@@ -106,13 +112,12 @@ class HangWatchdogTest(unittest.TestCase):
                                        interval=0.05, limit=0.15, probe_timeout=0.02)
 
             def dumped():
-                stream.seek(0)
-                return "bridge.hung_detected" in stream.read()
+                text = self._read_stream(stream)
+                return "bridge.hung_detected" in text and "most recent call first" in text
 
             wait_for(dumped, timeout=10, description="hung dump")
             time.sleep(0.6)  # still held: must not dump again
-            stream.seek(0)
-            text = stream.read()
+            text = self._read_stream(stream)
         finally:
             lock.release()
         self.assertEqual(text.count("bridge.hung_detected"), 1)
@@ -127,8 +132,7 @@ class HangWatchdogTest(unittest.TestCase):
         bridge.start_hang_watchdog(self._bridge(lock), stream, log,
                                    interval=0.05, limit=0.2, probe_timeout=0.2)
         time.sleep(0.6)
-        stream.seek(0)
-        self.assertEqual(stream.read(), "")
+        self.assertEqual(self._read_stream(stream), "")
         self.assertFalse(any("auth.failed" in line for line in log.lines), log.lines)
 
     def test_without_a_log_stream_nothing_starts(self):

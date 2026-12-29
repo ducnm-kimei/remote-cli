@@ -375,7 +375,11 @@ class QuestionOption {
   final String label;
   final String description;
   factory QuestionOption.fromJson(Map<String, dynamic> json) => QuestionOption(
-    label: jsonString(json['label']) ?? '',
+    label:
+        jsonString(json['label']) ??
+        jsonString(json['title']) ??
+        jsonString(json['name']) ??
+        (json['value']?.toString() ?? ''),
     description: jsonString(json['description']) ?? '',
   );
 }

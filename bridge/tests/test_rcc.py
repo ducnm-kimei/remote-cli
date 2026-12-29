@@ -17,6 +17,8 @@ import termios
 import time
 import unittest
 
+import isolate_env  # noqa: F401
+
 RCC = Path(__file__).resolve().parents[1] / "rcc"
 loader = importlib.machinery.SourceFileLoader("rcc", str(RCC))
 rcc = importlib.util.module_from_spec(importlib.util.spec_from_loader("rcc", loader))
@@ -521,6 +523,61 @@ class TermiosTest(unittest.TestCase):
                 child.kill()
                 child.wait()
         self.assertEqual(termios.tcgetattr(slave)[:4], before[:4])
+
+
+class AgyTranscriptStateTest(unittest.TestCase):
+    def test_agy_transcript_state_tracks_tools_generic_canceled_and_checkpoint(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("rcc_mod", str(RCC))
+        spec = importlib.util.spec_from_loader("rcc_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        temp = tempfile.TemporaryDirectory(prefix="rcc-agy-", dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        sid = "22222222-2222-2222-2222-222222222222"
+        transcript = Path(temp.name) / ".gemini" / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = temp.name
+        try:
+            # Tool call PLANNER_RESPONSE must be busy so Esc interrupt works mid-turn.
+            transcript.write_text(json.dumps({
+                "type": "PLANNER_RESPONSE", "status": "DONE",
+                "tool_calls": [{"name": "run_command"}], "content": "",
+            }) + "\n", encoding="utf-8")
+            self.assertEqual(mod._agy_transcript_state(sid), "busy")
+
+            # GENERIC tool output must also stay busy until final assistant text.
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "GENERIC", "status": "DONE", "content": "ok"}) + "\n")
+            self.assertEqual(mod._agy_transcript_state(sid), "busy")
+
+            # ask_question tool call is waiting.
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "tool_calls": [{"name": "ask_question"}], "content": "",
+                }) + "\n")
+            self.assertEqual(mod._agy_transcript_state(sid), "waiting")
+
+            # Canceled turn is idle.
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "status": "CANCELED", "content": ""}) + "\n")
+            self.assertEqual(mod._agy_transcript_state(sid), "idle")
+
+            # Compaction checkpoint is idle.
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "status": "DONE", "content": "/compact"}) + "\n")
+                f.write(json.dumps({"type": "CHECKPOINT", "status": "DONE"}) + "\n")
+            self.assertEqual(mod._agy_transcript_state(sid), "idle")
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
 
 
 if __name__ == "__main__":

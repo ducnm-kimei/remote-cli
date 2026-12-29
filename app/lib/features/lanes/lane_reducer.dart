@@ -120,7 +120,9 @@ LaneState laneSnapshot({
   required List<PendingRequest> questions,
   required LaneState previous,
   Map<String, DateTime> activityAt = const {},
+  DateTime? now,
 }) {
+  final observedAt = now ?? DateTime.now().toUtc();
   final permissionMap = {
     for (final request in permissions) request.id: request.sessionId,
   };
@@ -233,9 +235,8 @@ LaneState laneSnapshot({
       staleNotices: old?.staleNotices ?? const [],
       busySince: busy
           ? (old?.status == LaneStatus.busy ? old?.busySince : null) ??
-                session.updatedAt ??
-                activityAt[session.id]
-          : old?.busySince,
+                observedAt
+          : null,
     );
   }
   return LaneState(

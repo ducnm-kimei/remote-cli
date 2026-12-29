@@ -15,6 +15,8 @@ import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/outbox/outbox_controller.dart';
 import 'package:remote_cli/features/lanes/lanes_controller.dart';
+import 'package:remote_cli/features/lanes/cleanup_screen.dart';
+import 'package:remote_cli/features/lanes/session_cli_picker.dart';
 import 'package:remote_cli/features/lanes/opencode_idle_archive.dart';
 import 'package:remote_cli/features/lanes/stale_lane_monitor.dart';
 import 'package:remote_cli/features/lanes/session_preferences.dart';
@@ -50,6 +52,14 @@ class _DormantTimer implements Timer {
 
 class _ServerChatClient extends FakeChatClient {
   _ServerChatClient(this.port);
+  bool failOptions = false;
+
+  @override
+  Future<ChatOptions> chatOptions({required String directory}) async {
+    if (failOptions) throw TimeoutException('test');
+    return super.chatOptions(directory: directory);
+  }
+
   final int port;
 
   @override
@@ -93,6 +103,7 @@ void main() {
     bool emptyMacSessions = false,
     bool singleWaitingMac = false,
     bool bridgeScans = false,
+    bool codexReady = false,
     Size size = const Size(390, 844),
   }) async {
     now = DateTime.utc(2026, 12, 5, 1);
@@ -189,6 +200,9 @@ void main() {
         outboxTimerProvider.overrideWithValue((_, _) => _DormantTimer()),
         secureStoreProvider.overrideWithValue(FakeSecureStore()),
         connectionManagerProvider.overrideWith(() => manager),
+        if (codexReady)
+          sessionReadyBackendsProvider('mac')
+              .overrideWithValue({AgentBackendId.codex}),
         sseClientFactoryProvider.overrideWithValue((uri) {
           final id = uri.port == 11001 ? 'mac' : 'vps';
           return streams[id] = FakeSseClient(uri);
@@ -252,6 +266,53 @@ void main() {
   }
 
   for (final filter in ['', '?serverId=mac']) {
+    testWidgets(
+      'Chat groups page actions in overflow and keeps pull refresh $filter',
+      (tester) async {
+        await show(tester, location: '/chat$filter', bridgeScans: true);
+        expect(find.byKey(const ValueKey('session-options')), findsOneWidget);
+        expect(find.byIcon(Icons.more_vert), findsOneWidget);
+        expect(find.byKey(const ValueKey('global-resync')), findsNothing);
+        expect(find.byKey(const ValueKey('new-session-primary')), findsNothing);
+        expect(find.byKey(const ValueKey('new-session')), findsNothing);
+        expect(find.text('Dọn dẹp'), findsNothing);
+        expect(find.text('Sửa'), findsNothing);
+        await openSessionOptions(tester);
+        expect(find.byType(PopupMenuItem<String>), findsNWidgets(3));
+        expect(find.text('Dọn dẹp'), findsOneWidget);
+        expect(find.text('Sửa'), findsOneWidget);
+        expect(find.text('Session mới'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('edit-sessions')));
+        await tester.pumpAndSettle();
+        await openSessionOptions(tester);
+        expect(find.text('Xong'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('edit-sessions')));
+        await tester.pumpAndSettle();
+        await tester.drag(
+          find.byKey(const PageStorageKey('global-lanes-scroll')),
+          const Offset(0, 600),
+        );
+        await tester.pumpAndSettle();
+        expect(bridges['mac']!.scans, 1);
+        expect(bridges['vps']!.scans, filter.isEmpty ? 1 : 0);
+        expect(manager.disconnectCalls, isEmpty);
+      },
+    );
+
+    testWidgets('Chat cleanup menu preserves server scope $filter', (
+      tester,
+    ) async {
+      await show(tester, location: '/chat$filter', size: const Size(600, 1000));
+      await selectSessionOption(tester, 'cleanup-sessions');
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<CleanupScreen>(find.byType(CleanupScreen))
+            .initialServerId,
+        filter.isEmpty ? null : 'mac',
+      );
+    });
+
     testWidgets(
       'response order survives status, project and pin changes with server filter $filter',
       (tester) async {
@@ -533,6 +594,62 @@ void main() {
     );
   }
 
+  testWidgets('retry options without creating or losing the project', (
+    tester,
+  ) async {
+    await show(tester, location: '/chat?serverId=mac');
+    (mac as _ServerChatClient).failOptions = true;
+    await selectSessionOption(tester, 'new-session');
+    await tester.pumpAndSettle();
+    final retry = find.text('Tải lại cấu hình');
+    await revealNewSessionControl(tester, retry);
+    expect(find.textContaining('hết thời gian chờ'), findsOneWidget);
+    expect(mac.creations, isEmpty);
+    (mac as _ServerChatClient).failOptions = false;
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(retry, findsNothing);
+    expect(
+      tester
+          .widget<CupertinoButton>(find.byKey(const ValueKey('create-session')))
+          .onPressed,
+      isNotNull,
+    );
+    expect(mac.creations, isEmpty);
+  });
+
+  testWidgets(
+    'Codex waits for bridge and reconnects only the selected Mac without losing draft',
+    (tester) async {
+      await show(tester, location: '/chat?serverId=mac', codexReady: true);
+      await selectSessionOption(tester, 'new-session');
+      await tester.pumpAndSettle();
+      final message = find.byKey(const ValueKey('first-session-message'));
+      await revealNewSessionControl(tester, message);
+      await tester.enterText(message, 'Giữ bản nháp');
+      await tester.pumpAndSettle();
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pumpAndSettle();
+      final reconnect = find.text('Kết nối lại Mac mini');
+      await revealNewSessionControl(tester, reconnect);
+      expect(find.textContaining('Bridge chưa sẵn sàng'), findsOneWidget);
+      expect(
+        tester
+            .widget<CupertinoButton>(
+              find.byKey(const ValueKey('create-session')),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(reconnect);
+      await tester.pumpAndSettle();
+      expect(manager.disconnectCalls, ['mac']);
+      expect(manager.connectCalls, ['mac']);
+      expect(find.text('Giữ bản nháp'), findsOneWidget);
+      expect(mac.creations, isEmpty);
+    },
+  );
+
   testWidgets(
     'project header preselects its root instead of the recent project',
     (tester) async {
@@ -576,7 +693,7 @@ void main() {
           ),
           OpencodeProject(id: 'two', worktree: '$root/.claude/worktrees/other'),
         ];
-        await tester.tap(find.byKey(const ValueKey('new-session')));
+        await selectSessionOption(tester, 'new-session');
         await tester.pumpAndSettle();
         expect(find.text(root), findsOneWidget);
         expect(find.text('$root/.worktrees/old'), findsNothing);
@@ -741,12 +858,17 @@ void main() {
       failed.completeError(StateError('Fixture scan failed'));
       await tester.pumpAndSettle();
       expect(loaders, findsNothing);
-      expect(container.read(lanesControllerProvider('mac')).error, isNotNull);
-      expect(find.textContaining('Không quét được danh sách'), findsOneWidget);
+      expect(manager.disconnectCalls, ['mac']);
+      expect(manager.connectCalls, ['mac']);
       expect(
         find.byKey(const ValueKey('session-row-mac/external')),
         findsOneWidget,
       );
+      manager.emit(
+        'mac',
+        const ServerConnection(status: ConnectionStatus.ready),
+      );
+      await tester.pumpAndSettle();
       await pull();
       await tester.pumpAndSettle();
       expect(bridges.values.map((bridge) => bridge.scans), [4, 4]);
@@ -763,7 +885,7 @@ void main() {
     },
   );
 
-  testWidgets('pull scans the selected server and skips servers not ready', (
+  testWidgets('pull scans the selected server and skips unrelated idle', (
     tester,
   ) async {
     await show(tester, location: '/chat?serverId=mac', bridgeScans: true);
@@ -1063,7 +1185,7 @@ void main() {
       expect(mac.sessionPostRequests, isEmpty);
       expect(find.text('Chưa có session nào'), findsOneWidget);
       expect(find.byType(ChatScreen), findsNothing);
-      await tester.tap(find.byKey(const ValueKey('new-session-primary')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle(
         const Duration(milliseconds: 100),
         EnginePhase.sendSemanticsUpdate,
@@ -1201,7 +1323,7 @@ void main() {
     await container
         .read(recentProjectProvider.notifier)
         .remember('mac', '/workspace/web');
-    await tester.tap(find.byKey(const ValueKey('new-session-primary')));
+    await selectSessionOption(tester, 'new-session');
     await tester.pumpAndSettle(
       const Duration(milliseconds: 100),
       EnginePhase.sendSemanticsUpdate,
@@ -1318,7 +1440,7 @@ void main() {
         expect(command, r'printf %s "$HOME"');
         return execOutput('/home/ssh-user');
       };
-    await tester.tap(find.byKey(const ValueKey('new-session-primary')));
+    await selectSessionOption(tester, 'new-session');
     for (var i = 0; i < 8; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
@@ -1356,7 +1478,7 @@ void main() {
       await tester.tap(find.text('Huỷ'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const ValueKey('edit-sessions')));
+      await selectSessionOption(tester, 'edit-sessions');
       await tester.pumpAndSettle();
       for (final id in ['mac/question', 'mac/idle']) {
         final row = find.byKey(ValueKey('session-row-$id'));
@@ -1447,7 +1569,7 @@ void main() {
     'new session selects machine and project, sends first prompt, then opens chat',
     (tester) async {
       await show(tester, location: '/chat?serverId=mac');
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       expect(find.text('Session mới'), findsOneWidget);
       expect(
@@ -1520,7 +1642,7 @@ void main() {
     (tester) async {
       await show(tester, location: '/chat?serverId=vps');
       vps.failPrompt = true;
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       await revealNewSessionControl(
         tester,
@@ -1566,7 +1688,7 @@ void main() {
     (tester) async {
       await show(tester, location: '/chat?serverId=vps');
       vps.promptGate = Completer<void>();
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       await revealNewSessionControl(
         tester,
@@ -1613,7 +1735,7 @@ void main() {
         defaultModel: chatModel,
         defaultAgent: 'build',
       );
-      await tester.tap(find.byKey(const ValueKey('new-session')));
+      await selectSessionOption(tester, 'new-session');
       await tester.pumpAndSettle();
       await tester.tap(find.text('Model'));
       await tester.pumpAndSettle();

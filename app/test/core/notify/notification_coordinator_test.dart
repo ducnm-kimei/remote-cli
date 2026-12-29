@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
@@ -207,6 +209,7 @@ class HandoffNotifyClient extends TestNotifyClient {
   }) async {
     final session = OpencodeSession(
       id: askToolPermission ? 'tmp' : 'next',
+      createdAt: DateTime.now().toUtc(),
       title: title!,
       directory: directory,
       projectId: 'p',
@@ -819,6 +822,9 @@ void main() {
   );
 
   group('reopening the app', () {
+    setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.iOS);
+    tearDown(() => debugDefaultTargetPlatformOverride = null);
+
     Future<FakeSseClient> background() async {
       settleDelay = const Duration(milliseconds: 20);
       await coordinator.start();
@@ -885,6 +891,23 @@ void main() {
       );
     }
 
+    test('drops an old error when resume completes during the hold', () async {
+      final stream = await background();
+      stream.emit(
+        const OpencodeEvent(
+          type: 'session.error',
+          properties: {'sessionID': 'lane'},
+        ),
+      );
+      await flush();
+      coordinator.setLifecycle(AppLifecycleState.hidden);
+      coordinator.setLifecycle(AppLifecycleState.inactive);
+      coordinator.setLifecycle(AppLifecycleState.resumed);
+      await settle();
+      expect(gateway.shown, isEmpty);
+      expect(container.read(notificationBannerProvider), isNull);
+    });
+
     test('skips a permission answered while it was held', () async {
       final stream = await background();
       stream.emit(permission());
@@ -928,6 +951,48 @@ void main() {
     expect(streams.values.every((stream) => stream.closed), isTrue);
   });
 
+  test(
+    'loading the first page of old lanes through snapshot diff stays silent',
+    () async {
+      await coordinator.start();
+      ready('a');
+      await flush();
+      coordinator.setForeground(false);
+      final client = manager.clients['a']! as TestNotifyClient;
+      expect(container.read(lanesControllerProvider('a')).hasSnapshot, isTrue);
+      final now = DateTime.now().toUtc();
+      client.sessionLists['/project'] = [
+        ...client.sessionLists['/project']!,
+        for (var i = 0; i < 100; i++)
+          OpencodeSession.fromJson({
+            'id': 'old-$i',
+            'title': 'Old $i',
+            'projectID': 'p',
+            'directory': '/project',
+            'time': {
+              'created': now
+                  .subtract(Duration(days: i + 2))
+                  .millisecondsSinceEpoch,
+              'updated': now.millisecondsSinceEpoch,
+            },
+          }),
+      ];
+      client.statuses = {
+        for (var i = 1; i < 100; i += 2)
+          'old-$i': const OpencodeSessionStatus(type: 'error'),
+      };
+      await container.read(lanesControllerProvider('a').notifier).refresh();
+      await flush();
+      final loadedLanes = container.read(lanesControllerProvider('a')).lanes;
+      expect(loadedLanes, hasLength(50));
+      expect(
+        loadedLanes.keys.where((id) => id.startsWith('old-')),
+        hasLength(50),
+      );
+      expect(gateway.shown, isEmpty);
+    },
+  );
+
   test('new lanes notify by default once per session across live replay, reconnect and catch-up', () async {
     await coordinator.start();
     ready('a');
@@ -936,14 +1001,16 @@ void main() {
     final stream = streams[11001]!;
     final registry = container.read(ephemeralSessionRegistryProvider('a'));
     registry.register('temporary');
-    const root = OpencodeSession(
+    final root = OpencodeSession(
       id: 'new-lane',
+      createdAt: DateTime.now().toUtc(),
       title: 'Lane mới',
       projectId: 'p',
       directory: '/project',
     );
-    const missed = OpencodeSession(
+    final missed = OpencodeSession(
       id: 'missed-lane',
+      createdAt: DateTime.now().toUtc(),
       title: 'Lane mở khi mất kết nối',
       projectId: 'p',
       directory: '/project',
@@ -1605,11 +1672,12 @@ void main() {
       final registry = container.read(ephemeralSessionRegistryProvider('a'));
       registry.beginHandoffTarget('Lane (tiếp 1)');
       stream.emit(
-        const OpencodeEvent(
+        OpencodeEvent(
           type: 'session.created',
           properties: {
             'info': {
               'id': 'ordinary-same-title',
+              'time': {'created': DateTime.now().millisecondsSinceEpoch},
               'title': 'Lane (tiếp 1)',
               'directory': '/project',
             },
@@ -1617,11 +1685,12 @@ void main() {
         ),
       );
       stream.emit(
-        const OpencodeEvent(
+        OpencodeEvent(
           type: 'session.created',
           properties: {
             'info': {
               'id': 'ordinary',
+              'time': {'created': DateTime.now().millisecondsSinceEpoch},
               'title': 'Another lane',
               'directory': '/project',
             },

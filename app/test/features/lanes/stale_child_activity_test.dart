@@ -45,6 +45,7 @@ void main() {
     permissions: const [],
     questions: const [],
     previous: LaneState(),
+    now: started,
     activityAt:
         activityAt ??
         {'parent': started, 'child': started, 'grandchild': started},

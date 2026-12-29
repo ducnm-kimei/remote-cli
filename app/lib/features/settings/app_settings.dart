@@ -1,6 +1,18 @@
 import 'dart:convert';
 
+import '../../core/live_status/live_status_summary.dart';
 import '../../core/notify/notification_intent.dart';
+import '../../core/speech/speech_service.dart';
+
+enum ContextMeterMode {
+  modelWindow,
+  fixedBudget;
+
+  String get label => switch (this) {
+    ContextMeterMode.modelWindow => 'Theo /context (PC)',
+    ContextMeterMode.fixedBudget => 'Theo mức cố định',
+  };
+}
 
 class AppSettings {
   static const currentNotificationDefaultsVersion = 2;
@@ -17,6 +29,12 @@ class AppSettings {
     this.autoStopStaleLanes = true,
     this.staleLaneThresholdMinutes = 60,
     this.notificationDefaultsVersion = currentNotificationDefaultsVersion,
+    this.pushRelayUrl = '',
+    this.speechLocale = defaultSpeechLocale,
+    this.speechSilenceSeconds = defaultSpeechSilenceSeconds,
+    this.liveActivityMode = LiveActivityMode.auto,
+    this.hideLiveActivityTitles = false,
+    this.contextMeterMode = ContextMeterMode.modelWindow,
   });
 
   final Set<NotificationKind> disabledKinds;
@@ -30,6 +48,12 @@ class AppSettings {
   final bool autoStopStaleLanes;
   final int staleLaneThresholdMinutes;
   final int notificationDefaultsVersion;
+  final String pushRelayUrl;
+  final String speechLocale;
+  final int speechSilenceSeconds;
+  final LiveActivityMode liveActivityMode;
+  final bool hideLiveActivityTitles;
+  final ContextMeterMode contextMeterMode;
 
   bool get needsNotificationDefaultsMigration =>
       notificationDefaultsVersion < currentNotificationDefaultsVersion;
@@ -65,6 +89,12 @@ class AppSettings {
     bool? autoStopStaleLanes,
     int? staleLaneThresholdMinutes,
     int? notificationDefaultsVersion,
+    String? pushRelayUrl,
+    String? speechLocale,
+    int? speechSilenceSeconds,
+    LiveActivityMode? liveActivityMode,
+    bool? hideLiveActivityTitles,
+    ContextMeterMode? contextMeterMode,
   }) => AppSettings(
     disabledKinds: disabledKinds ?? this.disabledKinds,
     serverDisabledKinds: serverDisabledKinds ?? this.serverDisabledKinds,
@@ -81,6 +111,13 @@ class AppSettings {
         staleLaneThresholdMinutes ?? this.staleLaneThresholdMinutes,
     notificationDefaultsVersion:
         notificationDefaultsVersion ?? this.notificationDefaultsVersion,
+    pushRelayUrl: pushRelayUrl ?? this.pushRelayUrl,
+    speechLocale: speechLocale ?? this.speechLocale,
+    speechSilenceSeconds: speechSilenceSeconds ?? this.speechSilenceSeconds,
+    liveActivityMode: liveActivityMode ?? this.liveActivityMode,
+    hideLiveActivityTitles:
+        hideLiveActivityTitles ?? this.hideLiveActivityTitles,
+    contextMeterMode: contextMeterMode ?? this.contextMeterMode,
   );
 
   String encode() => jsonEncode({
@@ -96,6 +133,12 @@ class AppSettings {
     'autoStopStaleLanes': autoStopStaleLanes,
     'staleLaneThresholdMinutes': staleLaneThresholdMinutes,
     'notificationDefaultsVersion': notificationDefaultsVersion,
+    if (pushRelayUrl.isNotEmpty) 'pushRelayUrl': pushRelayUrl,
+    'speechLocale': speechLocale,
+    'speechSilenceSeconds': speechSilenceSeconds,
+    'liveActivityMode': liveActivityMode.name,
+    'hideLiveActivityTitles': hideLiveActivityTitles,
+    'contextMeterMode': contextMeterMode.name,
   });
 
   factory AppSettings.decode(String encoded) {
@@ -129,6 +172,27 @@ class AppSettings {
       lastConnectedServerIds: json['lastConnectedServerIds'] is List
           ? (json['lastConnectedServerIds'] as List).whereType<String>().toSet()
           : const {},
+      pushRelayUrl: json['pushRelayUrl'] is String
+          ? (json['pushRelayUrl'] as String).trim()
+          : '',
+      speechLocale: supportedSpeechLocales.contains(json['speechLocale'])
+          ? json['speechLocale'] as String
+          : defaultSpeechLocale,
+      speechSilenceSeconds: json['speechSilenceSeconds'] is int
+          ? (json['speechSilenceSeconds'] as int).clamp(
+              minSpeechSilenceSeconds,
+              maxSpeechSilenceSeconds,
+            )
+          : defaultSpeechSilenceSeconds,
+      liveActivityMode: LiveActivityMode.values.firstWhere(
+        (m) => m.name == json['liveActivityMode'],
+        orElse: () => LiveActivityMode.auto,
+      ),
+      hideLiveActivityTitles: json['hideLiveActivityTitles'] == true,
+      contextMeterMode: ContextMeterMode.values.firstWhere(
+        (m) => m.name == json['contextMeterMode'],
+        orElse: () => ContextMeterMode.modelWindow,
+      ),
     );
   }
 }

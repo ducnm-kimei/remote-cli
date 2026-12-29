@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/connection/recovery_notice.dart';
 import 'package:remote_cli/core/agents/multi_agent_client.dart';
 import 'package:remote_cli/core/opencode/models.dart';
 import 'package:remote_cli/core/opencode/ephemeral_session_provider.dart';
@@ -69,6 +70,10 @@ void main() {
             final router = GoRouter(
               routes: [
                 GoRoute(path: '/', builder: (_, _) => const SizedBox.shrink()),
+                GoRoute(
+                  path: '/chat',
+                  builder: (_, _) => const SizedBox.shrink(),
+                ),
                 GoRoute(
                   path: '/servers/:id',
                   builder: (_, state) =>
@@ -195,6 +200,58 @@ void main() {
     await tester.pump();
     return (client: client, bridge: bridge);
   }
+
+  testWidgets(
+    'resume shows one neutral line, keeps lanes and later reveals errors',
+    (tester) async {
+      const error =
+          'rc-bridge: luồng sự kiện của CLI bị gián đoạn. Đang thử lại…';
+      await showScreen(tester, example().copyWith(error: error));
+      expect(find.text(error), findsOneWidget);
+      final before = container
+          .read(lanesControllerProvider(server.id))
+          .lanes
+          .keys
+          .toSet();
+      container.read(resumeGraceProvider.notifier).start();
+      await tester.pump();
+      expect(find.text('Đang nối lại…'), findsOneWidget);
+      expect(find.text(error), findsNothing);
+      final manager = container.read(
+        connectionManagerProvider.notifier,
+      ) as FakeConnectionManager;
+      manager.emit(
+        server.id,
+        const ServerConnection(
+          status: ConnectionStatus.reconnecting,
+          reconnectAttempt: 2,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Đang kết nối lại… (lần 2)'), findsOneWidget);
+      expect(find.text('Đang nối lại…'), findsNothing);
+      expect(find.text(error), findsNothing);
+      manager.emit(
+        server.id,
+        const ServerConnection(status: ConnectionStatus.ready),
+      );
+      await tester.pump();
+      expect(
+        container.read(lanesControllerProvider(server.id)).lanes.keys.toSet(),
+        before,
+      );
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pump();
+      expect(find.text(error), findsOneWidget);
+      expect(find.text('Đang nối lại…'), findsNothing);
+      container.read(resumeGraceProvider.notifier).start();
+      lanes.emit(example().copyWith(error: 'Lỗi xác thực: đăng nhập lại.'));
+      await tester.pump();
+      expect(find.text('Lỗi xác thực: đăng nhập lại.'), findsOneWidget);
+      expect(find.text('Đang nối lại…'), findsNothing);
+      await tester.pump(const Duration(seconds: 10));
+    },
+  );
 
   testWidgets('pull keeps one loader through scan, snapshot, error and retry', (
     tester,
@@ -542,7 +599,14 @@ void main() {
     expect(find.byKey(const ValueKey('lane-list')), findsNothing);
     await tester.tap(find.byTooltip('Về danh sách lane'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('lane-list')), findsOneWidget);
+    final uri = container
+        .read(routerProvider)
+        .routeInformationProvider
+        .value
+        .uri;
+    expect(uri.path, '/chat');
+    expect(uri.queryParameters['serverId'], server.id);
+    expect(find.byType(ChatScreen), findsNothing);
   });
 
   testWidgets(

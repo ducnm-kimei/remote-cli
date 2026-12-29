@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:remote_cli/core/bridge/bootstrap.dart';
+import 'package:remote_cli/features/lanes/bridge_connection_provider.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
 import 'package:remote_cli/core/agents/multi_agent_client.dart';
 import 'package:remote_cli/core/bridge/bridge_session_client.dart';
@@ -41,8 +43,15 @@ class _AutomationBridgeWire extends RcBridgeClient {
   bool autoMerge = false;
   Completer<Map<String, dynamic>>? permissionGate;
   final processedPermissions = <String>[];
+  final auditEvents = StreamController<BridgeEvent>.broadcast(sync: true);
   @override
-  Stream<BridgeEvent> get events => const Stream.empty();
+  Stream<BridgeEvent> get events => auditEvents.stream;
+
+  @override
+  Future<void> close() async {
+    await auditEvents.close();
+    await super.close();
+  }
 
   @override
   Future<Map<String, dynamic>> processOpenCodePermission({
@@ -247,6 +256,7 @@ class AutomationHarness {
     bool bridgeAutomation = false,
     bool openCodeBridge = false,
     bool clientAvailable = true,
+    RcBridgeConnection? transport,
   }) : storage = storage ?? FakeSecureStore() {
     claude = AutomationBridgeClient(
       AgentBackendId.claude,
@@ -278,6 +288,9 @@ class AutomationHarness {
     container = ProviderContainer(
       overrides: [
         secureStoreProvider.overrideWithValue(this.storage),
+        if (transport != null)
+          bridgeTransportProvider('server')
+              .overrideWith((ref) async => transport),
         laneClientProvider('server').overrideWith(
           (ref) => ref.watch(clientAvailabilityProvider) ? client : null,
         ),
@@ -349,6 +362,35 @@ class AutomationHarness {
       },
     ),
   );
+
+  // Emit a server audit, never a device reply. Native OpenCode audits reach the
+  // hub directly; CLI audits pass through their real session adapter first.
+  void automated(AgentBackendId backend, PermissionRequest request) {
+    final prefix = '${backend.name}:';
+    String local(String id) =>
+        id.startsWith(prefix) ? id.substring(prefix.length) : id;
+    final event = BridgeEvent.fromJson({
+      'id': 'audit-${request.id}',
+      'type': 'permission.automated',
+      'backend': backend.name,
+      'sessionId': local(request.sessionId),
+      'at': '2026-12-08T00:00:00Z',
+      'data': {
+        'id': local(request.id),
+        'decision': 'once',
+        'label': request.permission,
+      },
+    });
+    if (backend == AgentBackendId.opencode) {
+      (claude.bridge as _AutomationBridgeWire).auditEvents.add(event);
+    } else {
+      final adapter = backend == AgentBackendId.claude ? claude : antigravity;
+      for (final normalized in adapter.normalizeEvent(event)) {
+        lanes.emitEvent(normalized);
+      }
+    }
+  }
+
   void setStatus(AgentBackendId backend, String value) {
     if (backend == AgentBackendId.opencode) {
       opencode.statuses = {

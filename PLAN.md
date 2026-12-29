@@ -149,6 +149,7 @@ Màn hình: Danh sách server · Form server · Danh sách lane (nhóm theo proj
 | Giữ nền | iOS: `geolocator` (background location, accuracy thấp, `pausesLocationUpdatesAutomatically=false`) · Android: `flutter_foreground_task` |
 | Markdown/code | `flutter_markdown` + highlight |
 | Deep link | `go_router` |
+| Giọng nói | `speech_to_text` (nhận dạng trên máy qua Apple Speech / Android SpeechRecognizer, không gửi audio qua server của mình) |
 
 ## 7. Cấu trúc thư mục
 

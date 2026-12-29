@@ -16,6 +16,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -32,13 +33,14 @@ EXIT_CLI_NOT_FOUND = 65
 EXIT_ATTACH_FAILED = 66
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # Keys that answer a permission or question card without touching the input box.
-CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t|[1-9])+\Z")
+CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t| |[1-9])+\Z")
 # Subcommands and flags that never open the interactive screen.
 NON_INTERACTIVE = {
     "claude": {"-p", "--print", "-v", "--version", "-h", "--help", "agents", "auth", "auto-mode", "config",
                "doctor", "install", "mcp", "plugin", "plugins", "project", "setup-token", "update", "upgrade"},
-    "agy": {"-p", "--print", "-v", "--version", "-h", "--help", "auth", "changelog", "config", "doctor",
-            "help", "install", "mcp", "models", "plugin", "plugins", "update"},
+    "agy": {"-p", "--print", "-v", "--version", "-h", "--help", "acp", "auth", "changelog",
+            "config", "doctor", "help", "install", "login", "logout", "mcp", "models",
+            "plugin", "plugins", "update", "usage"},
 }
 
 
@@ -55,6 +57,7 @@ class Draft:
     def __init__(self):
         self.dirty = False
         self.entered = False  # Enter was pressed; waiting for proof that it submitted.
+        self.entered_at = None
         self.in_paste = False
         self.pending = b""  # The start of a sequence split across two reads.
         self.known_state = False  # The CLI has reported idle/busy (or waiting) at least once.
@@ -90,26 +93,28 @@ class Draft:
                 kind, length = parsed
                 data = data[length:]
                 if kind == "dirty":
-                    self.dirty, self.entered = True, False
+                    self.dirty, self.entered, self.entered_at = True, False, None
                 elif kind == "enter":
                     self.entered = self.dirty and idle
+                    self.entered_at = time.monotonic() if self.entered else None
                 elif kind == "clear" and idle:
-                    self.dirty = self.entered = False
+                    self.dirty, self.entered, self.entered_at = False, False, None
                 # "noop" and "keep" leave the draft exactly as it was.
-            elif data[:1] == b"\x03":
-                # Ctrl-C clears the box only while idle; during a turn it interrupts.
+            elif data[:1] in (b"\x03", b"\x15"):
+                # Ctrl-C / Ctrl-U clears the input box while idle.
                 if idle:
-                    self.dirty = self.entered = False
+                    self.dirty, self.entered, self.entered_at = False, False, None
                 data = data[1:]
             elif data[:1] == b"\r":
                 # Enter may pick a menu entry or answer a card instead of sending.
                 self.entered = self.dirty and idle
+                self.entered_at = time.monotonic() if self.entered else None
                 data = data[1:]
             elif data[:1] in (b"\x7f", b"\x08"):
                 # Backspace/Delete only edit text that is already there.
                 data = data[1:]
             else:
-                self.dirty, self.entered = True, False
+                self.dirty, self.entered, self.entered_at = True, False, None
                 data = data[1:]
 
     def _escape(self, data, idle):
@@ -239,8 +244,14 @@ class Draft:
 
     def observe(self, state):
         # A turn that starts after Enter is the proof that the draft was sent.
-        if self.entered and state == "busy":
+        # If a quick turn already finished before the next status poll, clear
+        # the submitted draft once Enter has settled for >= 2s in idle state.
+        if self.entered and (
+            state == "busy"
+            or (state == "idle" and self.entered_at is not None and time.monotonic() - self.entered_at >= 2.0)
+        ):
             self.dirty = self.entered = False
+            self.entered_at = None
 
 
 def claude_status(value):
@@ -399,12 +410,108 @@ def peer_uid(connection):
     return struct.unpack_from("=II", data)[1]
 
 
+_AGY_UUID_RE = re.compile(
+    r"/(?:presence|conversations)/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\.(?:lock|db)$"
+)
+
+
+def _agy_presence_session(pid):
+    """Discover the exact Antigravity conversation UUID held open by this child PID."""
+    if not isinstance(pid, int) or pid <= 1:
+        return None
+    fd_dir = "/proc/%d/fd" % pid
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError:
+        return None
+    fallback = None
+    for name in entries:
+        try:
+            target = os.readlink(os.path.join(fd_dir, name))
+        except OSError:
+            continue
+        match = _AGY_UUID_RE.search(target)
+        if not match:
+            continue
+        if target.endswith(".lock"):
+            return match.group(1)
+        if fallback is None:
+            fallback = match.group(1)
+    return fallback
+
+
+def _agy_transcript_state(session_id):
+    """Return 'busy', 'waiting' (ask_question card open), or 'idle' from transcript."""
+    brain = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+    path = os.path.join(brain, session_id, ".system_generated", "logs", "transcript.jsonl")
+    try:
+        size = os.path.getsize(path)
+        if size <= 0:
+            return "idle"
+        with open(path, "rb") as stream:
+            stream.seek(max(0, size - 32768))
+            lines = stream.read().splitlines()
+    except OSError:
+        return "idle"
+    for raw in reversed(lines):
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("type")
+        if kind == "CHECKPOINT":
+            return "idle" if entry.get("status") == "DONE" else "busy"
+        if kind == "USER_INPUT":
+            return "busy"
+        if kind in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
+            return "busy"
+        if kind == "PLANNER_RESPONSE":
+            status = entry.get("status")
+            if status in ("CANCELED", "CANCELLED"):
+                return "idle"
+            if status and status != "DONE":
+                return "busy"
+            tool_calls = entry.get("tool_calls") or entry.get("toolCalls")
+            if isinstance(tool_calls, list) and tool_calls:
+                for tc in tool_calls:
+                    name = (tc.get("name") or "").lower() if isinstance(tc, dict) else ""
+                    if "question" in name or "askuser" in name or "ask_user" in name:
+                        return "waiting"
+                return "busy"
+            content = entry.get("content")
+            if isinstance(content, str) and content.strip():
+                return "idle"
+            thought = entry.get("thinking") or entry.get("thought")
+            if isinstance(thought, str) and thought.strip():
+                return "busy"
+            return "idle"
+        continue
+    return "idle"
+
+
+def _agy_transcript_busy(session_id):
+    return _agy_transcript_state(session_id) == "busy"
+
+
+def agy_state(started_at, last_output_at, explicit_session=None):
+    """Infer idle/busy/waiting for an rcc-wrapped agy terminal without false positives."""
+    if explicit_session:
+        return _agy_transcript_state(explicit_session), explicit_session
+    return "idle", None
+
+
 class Wrapper:
     def __init__(self, backend, pid, master, stdin, stdout, directory, config, session=None):
         self.backend, self.pid, self.master = backend, pid, master
         self.stdin, self.stdout, self.config = stdin, stdout, config
         self.session = session
         self.draft = Draft()
+        self.started_at = time.time()
+        self.last_output_at = time.monotonic()
         self.path = os.path.join(directory, "%d.sock" % pid)
         self.meta = os.path.join(directory, "%d.json" % pid)
         self.server = None
@@ -480,7 +587,6 @@ class Wrapper:
                     pass
 
     def state(self):
-        # agy has no trusted idle/permission signal yet, so it is never typed into.
         if self.backend == "claude":
             state, session = claude_state(self.config, self.pid)
             if self.session:
@@ -488,6 +594,9 @@ class Wrapper:
                 if session != self.session:
                     state = claude_state_for_session(self.config, self.session)
                 session = self.session
+        elif self.backend == "agy":
+            active_session = self.session or _agy_presence_session(self.pid)
+            state, session = agy_state(self.started_at, self.last_output_at, active_session)
         else:
             state, session = "unknown", None
         self.draft.observe(state)
@@ -516,6 +625,7 @@ class Wrapper:
                 raise
             data = b""
         if data:
+            self.last_output_at = time.monotonic()
             self.write_all(self.stdout, data)
         else:
             self.alive = False
@@ -564,6 +674,38 @@ class Wrapper:
         if state != "busy":
             return {"ok": False, "error": "terminal_busy" if state != "idle" else "terminal_idle"}
         self.write_child(b"\x1b")
+        if self.backend == "agy":
+            # Antigravity TUI sometimes needs a second Escape while running a tool.
+            self.settle(0.25)
+            if self.alive and self.state()[0] == "busy":
+                self.write_child(b"\x1b")
+        return {"ok": True}
+
+    def answer_card(self, steps):
+        if not isinstance(steps, list) or not steps or len(steps) > 128:
+            return {"ok": False, "error": "bad_steps"}
+        key_map = {
+            "down": b"\x1b[B",
+            "up": b"\x1b[A",
+            "right": b"\x1b[C",
+            "left": b"\x1b[D",
+            "space": b" ",
+            "enter": b"\r",
+            "esc": b"\x1b",
+            "tab": b"\t",
+        }
+        for step in steps:
+            if not self.alive:
+                return {"ok": False, "error": "closed"}
+            if isinstance(step, str) and step in key_map:
+                self.write_child(key_map[step])
+            elif isinstance(step, dict) and isinstance(step.get("text"), str):
+                text = sanitize(step["text"])
+                if text:
+                    self.write_child(PASTE_START + text.encode() + PASTE_END)
+            else:
+                return {"ok": False, "error": "bad_step"}
+            self.settle(0.06)
         return {"ok": True}
 
     def handle(self, request):
@@ -573,13 +715,15 @@ class Wrapper:
         if operation == "status":
             state, session = self.state()
             return {"ok": True, "state": state, "draft": self.draft.dirty, "session": session,
-                    "backend": self.backend, "injectable": True if self.backend == "claude" else None}
+                    "backend": self.backend, "injectable": True if self.backend in ("claude", "agy") else None}
         if operation == "send" and isinstance(request.get("text"), str):
-            if self.backend != "claude":
+            if self.backend not in ("claude", "agy"):
                 return {"ok": False, "error": "unsupported_backend", "typed": False}
             return self.send(request["text"])
-        if operation == "interrupt" and self.backend == "claude":
+        if operation == "interrupt" and self.backend in ("claude", "agy"):
             return self.interrupt()
+        if operation == "answer_card" and self.backend in ("claude", "agy"):
+            return self.answer_card(request.get("steps"))
         return {"ok": False, "error": "bad_request"}
 
     def serve(self):
@@ -672,14 +816,138 @@ def find_backend(backend):
     return None
 
 
-def run_wrapped(backend, arguments, session=None, binary=None):
+_AGY_ACCOUNT_ID_RE = re.compile(r"^agy-[a-z0-9-]{1,32}$")
+_AGY_SHARED_ENTRIES = (
+    "brain", "conversations", "settings.json", "builtin", "bin",
+    "annotations", "implicit", "conversation_summaries.db",
+    "conversation_summaries.db-shm", "conversation_summaries.db-wal",
+    "presence", "history.jsonl", "plugin_cli_shims", "daemon",
+)
+_AGY_SHARED_GEMINI_ENTRIES = ("config", "bin", "antigravity", "antigravity-ide")
+_AGY_SHARED_HOME_ENTRIES = (
+    ".config", ".local", ".ssh", ".gitconfig", ".git-credentials",
+    ".bashrc", ".profile", ".bash_profile", ".zshrc", ".npmrc",
+    ".nvm", ".cargo", ".rustup", ".pub-cache", ".codex", ".claude",
+    ".claude.json", ".gnupg", ".netrc", ".docker", ".kube", ".aws",
+    ".remotecli",
+)
+
+
+def _ensure_agy_overlay_links(real_home, home_dir):
+    """Keep isolated Antigravity account HOME synced with shared data & user dotfiles."""
+    agy_dir = os.path.join(home_dir, ".gemini", "antigravity-cli")
+    real_agy = os.path.join(real_home, ".gemini", "antigravity-cli")
+    os.makedirs(agy_dir, mode=0o700, exist_ok=True)
+    for name in _AGY_SHARED_ENTRIES:
+        src = os.path.join(real_agy, name)
+        dst = os.path.join(agy_dir, name)
+        if os.path.exists(src) and not os.path.exists(dst) and not os.path.islink(dst):
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                pass
+    real_gemini = os.path.join(real_home, ".gemini")
+    gemini_dir = os.path.join(home_dir, ".gemini")
+    for name in _AGY_SHARED_GEMINI_ENTRIES:
+        src = os.path.join(real_gemini, name)
+        dst = os.path.join(gemini_dir, name)
+        if os.path.exists(src) and not os.path.exists(dst) and not os.path.islink(dst):
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                pass
+    for name in _AGY_SHARED_HOME_ENTRIES:
+        src = os.path.join(real_home, name)
+        dst = os.path.join(home_dir, name)
+        if os.path.exists(src) and not os.path.exists(dst) and not os.path.islink(dst):
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                pass
+    unified = os.path.join(agy_dir, "antigravity-oauth-token-unified")
+    legacy = os.path.join(agy_dir, "antigravity-oauth-token")
+    if os.path.isfile(unified) and not os.path.exists(legacy) and not os.path.islink(legacy):
+        try:
+            os.symlink("antigravity-oauth-token-unified", legacy)
+        except OSError:
+            pass
+
+
+def agy_active_env(base=None, home=None):
+    """Build child env for `agy` matching the active account chosen on remote-cli.
+
+    Reads ~/.config/remote-cli/antigravity-accounts/registry.json (owned by current uid,
+    mode 0600). Supports RCC_AGY_ACCOUNT=<id|label|default> to override per-command.
+    Returns (env_dict, active_label_or_None).
+    """
+    env = dict(os.environ if base is None else base)
+    real_home = os.path.realpath(home or env.get("RCC_REAL_HOME") or os.path.expanduser("~"))
+    accounts_dir = os.path.join(real_home, ".config", "remote-cli", "antigravity-accounts")
+    registry_path = os.path.join(accounts_dir, "registry.json")
+    try:
+        fd = os.open(registry_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return env, None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 1024 * 1024):
+                return env, None
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return env, None
+    if not isinstance(data, dict):
+        return env, None
+    accounts = {}
+    by_label = {}
+    for row in data.get("accounts", []):
+        if not isinstance(row, dict):
+            continue
+        aid = row.get("id")
+        label = row.get("label")
+        if isinstance(aid, str) and _AGY_ACCOUNT_ID_RE.match(aid) and isinstance(label, str) and label.strip():
+            accounts[aid] = label.strip()
+            by_label[label.strip().lower()] = aid
+    override = (env.get("RCC_AGY_ACCOUNT") or "").strip()
+    if override:
+        if override.lower() == "default":
+            return env, None
+        active_id = override if override in accounts else by_label.get(override.lower())
+    else:
+        active_id = data.get("activeId")
+    if not active_id or active_id == "default" or active_id not in accounts:
+        return env, None
+    home_dir = os.path.realpath(os.path.join(accounts_dir, active_id))
+    if os.path.dirname(home_dir) != os.path.realpath(accounts_dir):
+        return env, None
+    if not os.path.isdir(home_dir):
+        return env, None
+    try:
+        _ensure_agy_overlay_links(real_home, home_dir)
+    except OSError:
+        pass
+    env["HOME"] = home_dir
+    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent"
+    env.pop("GEMINI_API_KEY", None)
+    env.pop("GOOGLE_API_KEY", None)
+    env["RCC_REAL_HOME"] = real_home
+    env["RCC_AGY_ACCOUNT_ID"] = active_id
+    env["RCC_AGY_ACCOUNT_LABEL"] = accounts[active_id]
+    return env, accounts[active_id]
+
+
+def run_wrapped(backend, arguments, session=None, binary=None, env=None):
     binary = binary or find_backend(backend) or backend
     directory, config = rcc_paths()
     original = termios.tcgetattr(0)
     pid, master = pty.fork()
     if pid == 0:
         try:
-            os.execv(binary, [backend] + arguments)
+            if env is not None:
+                os.execve(binary, [backend] + arguments, env)
+            else:
+                os.execv(binary, [backend] + arguments)
         except OSError as error:
             os.write(2, ("rcc: không chạy được %s: %s\n" % (backend, error.strerror)).encode())
             os._exit(127)
@@ -759,17 +1027,46 @@ def run_detached(backend, arguments, session=None, binary=None):
     return 0
 
 
+def _opencode_supports_server_flag(binary):
+    """OpenCode v2 connects via `opencode --server <url> <dir>` instead of `attach --dir`."""
+    try:
+        result = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=3)
+        text = (result.stdout or "") + "\n" + (result.stderr or "")
+        return "--server" in text
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _opencode_v2_password():
+    """Read OPENCODE_PASSWORD from env or the user-only state file written by remote-cli."""
+    password = os.environ.get("OPENCODE_PASSWORD") or os.environ.get("OPENCODE_SERVER_PASSWORD")
+    if password:
+        return password
+    path = os.path.expanduser("~/.local/state/remote-cli/opencode-v2.password")
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        with open(path, "r", encoding="utf-8") as stream:
+            value = stream.read().strip()
+        return value or None
+    except OSError:
+        return None
+
+
 def attach_opencode(binary, arguments):
-    """OpenCode shares the server session through its own attach; nothing is typed."""
+    """OpenCode shares the server session through its own attach/--server; nothing is typed."""
     if arguments and not arguments[0].startswith("-") and not os.path.isdir(arguments[0]):
         os.execv(binary, ["opencode"] + arguments)  # A subcommand such as run or auth.
     if any(value in ("-v", "--version", "-h", "--help") for value in arguments):
         os.execv(binary, ["opencode"] + arguments)
     url = os.environ.get("RCC_OPENCODE_URL") or "http://127.0.0.1:4096"
+    auth_required = False
     try:
         urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url + "/global/health", timeout=3).close()
-    except urllib.error.HTTPError:
-        pass  # The server answered, for example by asking for its password.
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            auth_required = True
     except (OSError, ValueError):
         sys.stderr.write("rcc: không thấy server OpenCode tại %s. Mở app để khởi động server, "
                          "hoặc chạy `command opencode` nếu không cần điều khiển từ app.\n" % url)
@@ -785,6 +1082,34 @@ def attach_opencode(binary, arguments):
             session = word.split("=", 1)[1]
     if session and re.fullmatch(r"ses_[A-Za-z0-9]+", session):
         notify_bridge("opencode", session, directory=directory)
+    if _opencode_supports_server_flag(binary):
+        has_server = any(
+            word in ("--server", "--standalone") or word.startswith("--server=")
+            for word in arguments
+        )
+        if not has_server:
+            if not auth_required:
+                try:
+                    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                        url + "/api/v2/session", timeout=3
+                    ).close()
+                except urllib.error.HTTPError as error:
+                    if error.code == 401:
+                        auth_required = True
+                except (OSError, ValueError):
+                    pass
+            if auth_required:
+                password = _opencode_v2_password()
+                if password:
+                    os.environ["OPENCODE_PASSWORD"] = password
+                else:
+                    sys.stderr.write(
+                        "rcc: server OpenCode tại %s yêu cầu OPENCODE_PASSWORD (cập nhật app iOS mới "
+                        "để tự lưu mật khẩu); tạm mở OpenCode cục bộ.\n" % url
+                    )
+                    os.execv(binary, ["opencode"] + arguments + [directory])
+        prefix = ["opencode"] if has_server else ["opencode", "--server", url]
+        os.execv(binary, prefix + arguments + [directory])
     os.execv(binary, ["opencode", "attach", url, "--dir", directory] + arguments)
 
 
@@ -998,16 +1323,26 @@ def main(argv):
             if not os.isatty(0) or not os.isatty(1):
                 return run_detached(backend, arguments, session=native, binary=binary)
             return run_wrapped(backend, arguments, session=native, binary=binary)
+        child_env = None
+        if backend == "agy":
+            child_env, _account_label = agy_active_env()
         if (not os.isatty(0) or not os.isatty(1) or
                 any(value in NON_INTERACTIVE[backend] for value in arguments[:1]) or
                 any(value in ("-p", "--print") for value in arguments)):
+            if child_env is not None:
+                os.execve(binary, [backend] + arguments, child_env)
             os.execv(binary, [backend] + arguments)
         session = None
-        if backend == "agy":
+        if backend == "agy" or "--fork-session" not in arguments:
+            resume_flags = ("--conversation", "--resume", "-r") if backend == "agy" else ("--resume", "-r")
             for index, word in enumerate(arguments):
-                if word == "--conversation" and index + 1 < len(arguments):
+                if word in resume_flags and index + 1 < len(arguments):
                     session = arguments[index + 1]
-        return run_wrapped(backend, arguments, session=session, binary=binary)
+                else:
+                    for flag in resume_flags:
+                        if len(flag) > 2 and word.startswith(flag + "="):
+                            session = word.split("=", 1)[1]
+        return run_wrapped(backend, arguments, session=session, binary=binary, env=child_env)
     except FileNotFoundError:
         sys.stderr.write("rcc: không tìm thấy %s.\n" % backend)
         return EXIT_CLI_NOT_FOUND

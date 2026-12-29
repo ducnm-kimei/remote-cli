@@ -22,6 +22,7 @@ import 'lanes_controller.dart';
 import 'stale_lane_monitor.dart';
 import 'cleanup_screen.dart';
 import 'bridge_keychain_warning.dart';
+import 'opencode_update_banner.dart';
 import '../../core/agents/project_label.dart';
 import 'backend_lanes.dart';
 import 'session_preferences.dart';
@@ -73,6 +74,9 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
 
   String get _serverPath => '/servers/${Uri.encodeComponent(widget.serverId)}';
 
+  String get _chatPath =>
+      '/chat?serverId=${Uri.encodeComponent(widget.serverId)}';
+
   @override
   Widget build(BuildContext context) {
     ref.listen(handoffControllerProvider(widget.serverId), (before, next) {
@@ -88,6 +92,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
       }
     });
     final state = ref.watch(allBackendLanesProvider(widget.serverId));
+    final recovering = ref.watch(laneRecoveryNoticeProvider(widget.serverId));
     final connection = ref.watch(
       connectionManagerProvider.select(
         (connections) =>
@@ -107,7 +112,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         serverId: widget.serverId,
         lane: selected,
         autoFocusInput: widget.autoFocusInput,
-        onBack: () => context.go(_serverPath),
+        onBack: () => context.go(_chatPath),
       );
     }
     return Scaffold(
@@ -122,10 +127,16 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
               ? 'Về danh sách server'
               : 'Về danh sách lane',
           onPressed: () =>
-              context.go(widget.selectedSessionId == null ? '/' : _serverPath),
+              context.go(widget.selectedSessionId == null ? '/' : _chatPath),
           icon: const Icon(Icons.arrow_back),
         ),
         actions: [
+          IconButton(
+            key: const ValueKey('open-ports-screen'),
+            tooltip: 'Cổng preview',
+            onPressed: () => context.push('$_serverPath/ports'),
+            icon: const Icon(Icons.language),
+          ),
           IconButton(
             tooltip: 'Dọn dẹp',
             onPressed: () => openCleanup(context, serverId: widget.serverId),
@@ -184,6 +195,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
           children: [
             if (!chatOnly) BridgeKeychainWarning(serverId: widget.serverId),
             if (!chatOnly) BridgeUnresponsiveWarning(serverId: widget.serverId),
+            if (!chatOnly) OpencodeUpdateBanner(serverId: widget.serverId),
             if (!chatOnly)
               FreeModelBanner(
                 key: ValueKey('models-${widget.serverId}'),
@@ -222,6 +234,10 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                 ],
               ),
             SlowNetworkNotice(connection: connection),
+            if (recovering &&
+                state.error != null &&
+                connection.status != ConnectionStatus.reconnecting)
+              const _StatusBanner(icon: Icons.sync, message: 'Đang nối lại…'),
             if (connection.status == ConnectionStatus.reconnecting)
               ReconnectingBanner(
                 connection: connection,
@@ -229,16 +245,22 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                     .read(connectionManagerProvider.notifier)
                     .retryNow(widget.serverId),
               ),
-            if (state.reconnecting &&
+            if (!(recovering && state.error != null) &&
+                state.reconnecting &&
                 connection.status != ConnectionStatus.reconnecting)
               const _StatusBanner(
                 icon: Icons.sync,
                 message: 'Đang kết nối lại luồng cập nhật…',
               ),
-            if (state.error case final error?)
+            if (!recovering && state.sessionTreeStale)
+              const _StatusBanner(
+                icon: Icons.account_tree_outlined,
+                message: 'Cây phiên có thể đã cũ (chưa đồng bộ được).',
+              ),
+            if (!recovering && state.error != null)
               _StatusBanner(
                 icon: Icons.error_outline,
-                message: error,
+                message: state.error!,
                 onRetry: () => ref
                     .read(lanesControllerProvider(widget.serverId).notifier)
                     .refresh(),
@@ -274,6 +296,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         );
 
   Widget _laneList(LaneState state) {
+    final recovering = ref.watch(laneRecoveryNoticeProvider(widget.serverId));
     final preferences = ref.watch(sessionPreferencesProvider).asData?.value;
     bool pinned(Lane lane) =>
         preferences?.flags((
@@ -352,8 +375,12 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
                       const Icon(Icons.forum_outlined, size: 48),
                       const SizedBox(height: 12),
                       Text(
-                        state.isLoading
+                        recovering
                             ? 'Đang tải lane…'
+                            : state.isLoading
+                            ? 'Đang tải lane…'
+                            : state.lanes.isEmpty && state.error != null
+                            ? 'Không tải được danh sách lane'
                             : state.lanes.isEmpty
                             ? 'Chưa có lane nào'
                             : 'Không có lane hiển thị',
@@ -645,9 +672,7 @@ class LaneBadges extends ConsumerWidget {
         Text('❓ Chờ trả lời (${lane.pendingQuestion})'),
       if (lane.backgroundWork.active)
         Text(
-          lane.backgroundWork.count > 1
-              ? '⏳ Đang xử lý nền (${lane.backgroundWork.count})'
-              : '⏳ Đang xử lý nền',
+          '⏳ Chạy nền: ${lane.backgroundWork.summaryLabel}',
           style: TextStyle(fontSize: 12, color: Colors.blueGrey.shade600),
         ),
       if (staleLaneLabel(lane, ref.read(staleLaneClockProvider)())

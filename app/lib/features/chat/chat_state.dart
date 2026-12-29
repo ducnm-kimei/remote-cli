@@ -1,4 +1,5 @@
 import '../../core/opencode/chat_models.dart';
+import '../../core/opencode/orphan_question.dart';
 import '../../core/agents/session_classification.dart';
 import '../progress/progress_state.dart';
 import 'agent_timeline.dart';
@@ -36,6 +37,7 @@ class ChatState {
     this.options = const ChatOptions(),
     this.sessionModel,
     this.revision = 0,
+    this.answeredOrphans = const {},
     Map<String, PartAddress> requestAnchors = const {},
     Map<ProgressEntry, PartAddress> progressAnchors = const {},
     AgentTimeline? agentTimeline,
@@ -43,7 +45,16 @@ class ChatState {
     // identity for memoized projections.
     bool freezeMessages = true,
   }) : messages = freezeMessages ? List.unmodifiable(messages) : messages,
-       requests = List.unmodifiable(requests),
+       requests = List.unmodifiable(
+         syncOrphanQuestions(
+           requests,
+           messages,
+           sessionId: sessionId,
+           holderAlive:
+               status == 'busy' || status == 'retry' || liveKind == 'headless',
+           answered: answeredOrphans,
+         ),
+       ),
        replying = Map.unmodifiable(replying),
        todos = List.unmodifiable(todos),
        progressEntries = List.unmodifiable(progressEntries),
@@ -53,7 +64,16 @@ class ChatState {
            agentTimeline ??
            AgentTimeline.build(
              messages,
-             requests: requests,
+             requests: syncOrphanQuestions(
+               requests,
+               messages,
+               sessionId: sessionId,
+               holderAlive:
+                   status == 'busy' ||
+                   status == 'retry' ||
+                   liveKind == 'headless',
+               answered: answeredOrphans,
+             ),
              progressEntries: progressEntries,
              requestAnchors: requestAnchors,
              progressAnchors: progressAnchors,
@@ -105,6 +125,9 @@ class ChatState {
   final ChatOptions options;
   final String? sessionModel;
   final int revision;
+
+  /// Task 187: orphan question cards the user already answered or skipped.
+  final Set<String> answeredOrphans;
 
   ChatModel? get sessionChatModel {
     final id = sessionModel;
@@ -171,6 +194,12 @@ class ChatState {
       ?.info
       .agent;
 
+  static bool _holderAlive(String status, String? liveKind) =>
+      status == 'busy' || status == 'retry' || liveKind == 'headless';
+
+  static bool _sameRequests(List<ChatRequest> a, List<ChatRequest> b) =>
+      a.length == b.length && a.indexed.every((e) => identical(e.$2, b[e.$1]));
+
   ChatState copyWith({
     List<ChatMessage>? messages,
     List<ChatRequest>? requests,
@@ -204,6 +233,7 @@ class ChatState {
     String? sessionModel,
     bool clearSessionModel = false,
     int? revision,
+    Set<String>? answeredOrphans,
     bool clearError = false,
     bool clearSessionError = false,
     bool clearStatusMessage = false,
@@ -243,12 +273,26 @@ class ChatState {
     options: options ?? this.options,
     sessionModel: clearSessionModel ? null : sessionModel ?? this.sessionModel,
     revision: revision ?? this.revision,
+    answeredOrphans: answeredOrphans ?? this.answeredOrphans,
     requestAnchors: requestAnchors ?? this.requestAnchors,
     progressAnchors: progressAnchors ?? this.progressAnchors,
     agentTimeline:
         agentTimeline ??
         (messages == null &&
                 requests == null &&
+                _sameRequests(
+                  syncOrphanQuestions(
+                    this.requests,
+                    this.messages,
+                    sessionId: sessionId,
+                    holderAlive: _holderAlive(
+                      status ?? this.status,
+                      clearLiveKind ? null : liveKind ?? this.liveKind,
+                    ),
+                    answered: answeredOrphans ?? this.answeredOrphans,
+                  ),
+                  this.requests,
+                ) &&
                 progressEntries == null &&
                 requestAnchors == null &&
                 progressAnchors == null

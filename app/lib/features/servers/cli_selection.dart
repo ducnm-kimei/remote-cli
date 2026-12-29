@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -23,6 +25,7 @@ class CliSelection extends ConsumerStatefulWidget {
 class _CliSelectionState extends ConsumerState<CliSelection> {
   Set<AgentBackendId>? _selected;
   bool _saving = false;
+  bool _refreshing = false;
   String? _error;
 
   @override
@@ -30,12 +33,27 @@ class _CliSelectionState extends ConsumerState<CliSelection> {
     super.initState();
     if (widget.settings) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          ref
-              .read(connectionManagerProvider.notifier)
-              .detectBackends(widget.serverId);
+        if (!mounted) return;
+        final connection = ref.read(connectionManagerProvider)[widget.serverId];
+        final alreadyDetected =
+            connection != null &&
+            connection.backends.length >= AgentBackendId.values.length;
+        if (!alreadyDetected) {
+          unawaited(_refreshBackends());
         }
       });
+    }
+  }
+
+  Future<void> _refreshBackends() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    try {
+      await ref
+          .read(connectionManagerProvider.notifier)
+          .detectBackends(widget.serverId);
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
     }
   }
 
@@ -64,9 +82,28 @@ class _CliSelectionState extends ConsumerState<CliSelection> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              widget.settings ? 'CLI' : 'Chọn CLI',
-              style: Theme.of(context).textTheme.titleLarge,
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    widget.settings ? 'CLI' : 'Chọn CLI',
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                ),
+                if (widget.settings)
+                  IconButton(
+                    key: const ValueKey('refresh-cli-backends'),
+                    tooltip: 'Kiểm tra lại CLI',
+                    onPressed: busy || _refreshing ? null : _refreshBackends,
+                    icon: _refreshing
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh, size: 20),
+                  ),
+              ],
             ),
             const SizedBox(height: 8),
             const Text(

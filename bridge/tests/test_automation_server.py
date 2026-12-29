@@ -1,6 +1,7 @@
 """167: transport fakes exercise the actual bridge policy without listeners."""
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -16,6 +17,10 @@ class ServerAutomationTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
         self.addCleanup(self.temp.cleanup)
+        environment = patch.dict(os.environ, {"XDG_DATA_HOME": str(Path(self.temp.name) / "data"),
+                                              "RC_OPENCODE_URL": "http://127.0.0.1:1"})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.path = Path(self.temp.name) / "state.sqlite3"
         self.bridge = self.make_bridge()
         self.addCleanup(lambda: self.bridge.db.close())
@@ -23,7 +28,7 @@ class ServerAutomationTest(unittest.TestCase):
     def make_bridge(self):
         bridge = object.__new__(rc.Bridge)
         bridge.lock = threading.RLock()
-        bridge.db = sqlite3.connect(self.path, check_same_thread=False)
+        bridge.db = sqlite3.connect(self.path, check_same_thread=False, factory=rc.BridgeConnection)
         bridge.db.executescript("""
             CREATE TABLE IF NOT EXISTS session_automation(id TEXT PRIMARY KEY, auto_access INTEGER, auto_merge INTEGER);
             CREATE TABLE IF NOT EXISTS opencode_automation_sent(session TEXT, request TEXT, PRIMARY KEY(session,request));

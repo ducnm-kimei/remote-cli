@@ -384,5 +384,127 @@
       "tool": "Read",
       "label": null
     }
+  ],
+  "ruleCases": [
+    {
+      "name": "readonly preset allows chained read-only git commands when autoAccess off",
+      "presets": ["readonly"],
+      "autoAccess": false,
+      "autoMerge": false,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "git status && git diff"},
+      "decision": "once"
+    },
+    {
+      "name": "readonly preset asks when any subcommand is not allowed",
+      "presets": ["readonly"],
+      "autoAccess": false,
+      "autoMerge": false,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "git status && rm x"},
+      "decision": "ask"
+    },
+    {
+      "name": "readonly preset asks on eval command",
+      "presets": ["readonly"],
+      "autoAccess": false,
+      "autoMerge": false,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "eval \"git status\""},
+      "decision": "ask"
+    },
+    {
+      "name": "readonly preset asks on find -delete",
+      "presets": ["readonly"],
+      "autoAccess": false,
+      "autoMerge": false,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "find . -delete"},
+      "decision": "ask"
+    },
+    {
+      "name": "dangerous preset allows npm i when autoAccess on",
+      "presets": ["dangerous"],
+      "autoAccess": true,
+      "autoMerge": false,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "npm i"},
+      "decision": "once"
+    },
+    {
+      "name": "dangerous preset asks on git push -f origin main even with autoAccess on",
+      "presets": ["dangerous"],
+      "autoAccess": true,
+      "autoMerge": true,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "git push -f origin main"},
+      "decision": "ask"
+    },
+    {
+      "name": "dangerous preset asks on cd x && sudo rm -rf y even with autoAccess on",
+      "presets": ["dangerous"],
+      "autoAccess": true,
+      "autoMerge": true,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "cd x && sudo rm -rf y"},
+      "decision": "ask"
+    },
+    {
+      "name": "dangerous preset asks on command substitution rm -rf",
+      "presets": ["dangerous"],
+      "autoAccess": true,
+      "autoMerge": true,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "echo $(rm -rf /tmp/a)"},
+      "decision": "ask"
+    },
+    {
+      "name": "dangerous preset asks on bash -c rm -rf",
+      "presets": ["dangerous"],
+      "autoAccess": true,
+      "autoMerge": true,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "bash -c \"rm -rf a\""},
+      "decision": "ask"
+    },
+    {
+      "name": "dangerous preset asks on editing .env.local even with autoAccess on",
+      "presets": ["dangerous"],
+      "autoAccess": true,
+      "autoMerge": false,
+      "sessionDir": "/proj",
+      "tool": "Edit",
+      "input": {"file_path": "/proj/.env.local"},
+      "decision": "ask"
+    },
+    {
+      "name": "dangerous preset allows editing normal source file with autoAccess on",
+      "presets": ["dangerous"],
+      "autoAccess": true,
+      "autoMerge": false,
+      "sessionDir": "/proj",
+      "tool": "Edit",
+      "input": {"file_path": "/proj/src/a.ts"},
+      "decision": "once"
+    },
+    {
+      "name": "allow git * rule never approves git merge when autoMerge off",
+      "rules": [{"id": "r1", "kind": "allow", "target": "command", "pattern": "git *", "scope": "server", "enabled": true}],
+      "autoAccess": false,
+      "autoMerge": false,
+      "sessionDir": "/proj",
+      "tool": "Bash",
+      "input": {"command": "git merge x"},
+      "decision": "ask"
+    }
   ]
 }

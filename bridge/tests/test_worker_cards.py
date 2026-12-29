@@ -295,6 +295,8 @@ class WorkerCardsTest(unittest.TestCase):
     def test_hidden_worker_emits_session_update_and_card_event(self):
         parent, native = self.parent()
         child = self.headless_child(parent, [todo_row(todos(1, 2))])
+        # Discovery can publish a normal update before worker classification.
+        self.bridge.bus.emit("session.updated", child, {"id": child}, "claude")
         self.sessions()
         events = []
         deadline = time.monotonic() + 3
@@ -308,8 +310,12 @@ class WorkerCardsTest(unittest.TestCase):
         kinds = {(item["type"], item["sessionId"]) for item in events if item}
         self.assertIn(("worker.updated", parent), kinds)
         update = next(item for item in events if item and item["type"] == "session.updated"
-                      and item["sessionId"] == child)
+                       and item["sessionId"] == child and item["data"].get("worker") is True)
         self.assertIs(update["data"]["worker"], True)
+        self.assertEqual(update["data"]["id"], child)
+        card = next(item for item in events if item and item["type"] == "worker.updated"
+                    and item["sessionId"] == parent and item["data"]["sessionId"] == child)
+        self.assertEqual(card["data"]["progress"], {"done": 1, "total": 2})
 
     def test_requests_never_compute_cards_a_single_background_thread_does(self):
         # 158: every request used to run publish_workers on its own thread; under the app's

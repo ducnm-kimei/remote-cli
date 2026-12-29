@@ -13,6 +13,7 @@ import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/bridge/rcc_installer.dart';
 import '../lanes/bridge_connection_provider.dart';
+import '../lanes/opencode_update_banner.dart';
 import 'cli_login_steps.dart';
 import 'cli_selection.dart';
 import 'server_repository.dart';
@@ -25,6 +26,10 @@ String _reconnectReason(String reason) => switch (reason) {
   'replacement_ready' => 'Chuyển sang kết nối mới',
   'replacement_timeout' => 'Mất kết nối sau hạn phục hồi',
   'manual_retry' => 'Thử lại thủ công',
+  'app_resumed' => 'Mở lại ứng dụng',
+  'server_reconnect' => 'Nối lại toàn bộ server',
+  'transport_lost' => 'Gián đoạn kết nối SSH',
+  'http_path_failed' => 'Đường HTTP không hoạt động',
   _ => 'Kết nối lại',
 };
 
@@ -161,6 +166,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                     ],
                   ),
                 SlowNetworkNotice(connection: connection),
+                OpencodeUpdateBanner(serverId: widget.serverId),
                 if (rcc != null && connection.status == ConnectionStatus.ready)
                   _RccAliasRow(serverId: widget.serverId, rcc: rcc),
                 for (final step in _steps.entries.where(
@@ -279,7 +285,42 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                   ),
                   const SizedBox(height: 12),
                 ],
-                if (connection.error case final error?) ...[
+                if (connection.error?.code ==
+                    ConnectionErrorCode.opencodeProtocolMismatch) ...[
+                  Card(
+                    key: const ValueKey('protocol-mismatch-notice'),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            connection.error!.message,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(connection.error!.detail ?? ''),
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            key: const ValueKey('restart-opencode-mismatch'),
+                            onPressed: connection.isBusy
+                                ? null
+                                : () => ref
+                                      .read(connectionManagerProvider.notifier)
+                                      .restartOpencode(widget.serverId),
+                            icon: const Icon(Icons.restart_alt),
+                            label: const Text('Khởi động lại opencode'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                if (connection.error case final error?
+                    when error.code !=
+                        ConnectionErrorCode.opencodeProtocolMismatch) ...[
                   Text(
                     error.message,
                     style: TextStyle(
@@ -441,9 +482,18 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                         ListTile(
                           dense: true,
                           title: Text(
-                            'Đường ${event.path.name == 'urgent' ? 'gấp' : 'tải'} · ${_reconnectReason(event.reason)}',
+                            '${event.reason == 'app_resumed' || event.reason == 'server_reconnect' ? '' : 'Đường ${event.path.name == 'urgent' ? 'gấp' : 'tải'} · '}${_reconnectReason(event.reason)}'
+                            '${event.trigger == null ? '' : ' · ${_reconnectReason(event.trigger!)}'}',
                           ),
-                          subtitle: Text(event.at.toLocal().toIso8601String()),
+                          subtitle: Text(
+                            '${event.at.toLocal().toIso8601String()} · '
+                            '${event.inForeground == null
+                                ? 'Không rõ trạng thái app (bản cũ)'
+                                : event.inForeground!
+                                ? 'App ở trước'
+                                : 'App ở nền'}'
+                            '${event.backgroundMilliseconds == null ? '' : ' · Đã ở nền ${(event.backgroundMilliseconds! / 1000).toStringAsFixed(1)} giây'}',
+                          ),
                         ),
                     ],
                   ),

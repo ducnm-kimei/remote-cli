@@ -32,6 +32,7 @@ class RefreshIsolationTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="ri-", dir=ROOT / "bridge")
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
+        helpers.isolate_bridge_home(self, self.work)
         self.state = self.work / "s"
         agy = self.work / "agy"
         agy.write_text((ROOT / "bridge/tests/fake_agy.py").read_text().replace(
@@ -101,7 +102,7 @@ class RefreshIsolationTest(unittest.TestCase):
         credentials.environment.return_value = {}
         credentials.signature.return_value = ("fixture",)
         credentials.status.return_value = {"loggedIn": None}
-        bridge = mock.Mock(credentials=credentials, closed=closed, state=self.work)
+        bridge = mock.Mock(credentials=credentials, closed=closed, state=self.work, agy_accounts=None)
         adapter = rc.AntigravityAdapter(bridge, "fixture-agy", {})
         clock = [100.0]
 
@@ -131,7 +132,7 @@ class RefreshIsolationTest(unittest.TestCase):
             client.return_value.initialize.return_value = {
                 "agentCapabilities": {"sessionCapabilities": {"list": True}}}
             client.return_value.call.return_value = {"sessions": [{"sessionId": "s", "cwd": str(self.work)}]}
-            bridge = mock.Mock(credentials=mock.Mock(), closed=threading.Event(), state=self.work)
+            bridge = mock.Mock(credentials=mock.Mock(), closed=threading.Event(), state=self.work, agy_accounts=None)
             adapter = rc.AntigravityAdapter(bridge, "fixture-agy", {})
             adapter.acp, adapter.binary = True, "fixture-agy"
             clock = [100.0]
@@ -154,10 +155,17 @@ class RefreshIsolationTest(unittest.TestCase):
 
     def test_silent_pty_exits_within_three_seconds(self):
         silent = self.work / "silent-agy"
-        silent.write_text("#!" + sys.executable + "\nimport time\ntime.sleep(60)\n")
+        silent.write_text("#!" + sys.executable + "\nimport sys, time\n"
+                          "if len(sys.argv) > 1:\n"
+                          " print('unknown command: login', file=sys.stderr)\n"
+                          " sys.exit(2)\n"
+                          "time.sleep(60)\n")
         silent.chmod(0o700)
         started = time.monotonic()
-        self.assertIsNone(rc.agy_login_status(str(silent), {"HOME": str(self.work), "PATH": os.environ["PATH"]}))
+        # Measure the PTY silence budget, not a separate native-status process.
+        with mock.patch.object(rc.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 2, "", "unknown command: login")):
+            self.assertIsNone(rc.agy_login_status(str(silent), {"HOME": str(self.work), "PATH": os.environ["PATH"]}))
         elapsed = time.monotonic() - started
         self.assertLessEqual(elapsed, 3.5, "silent PTY probe took %.3fs" % elapsed)
 
@@ -167,6 +175,9 @@ class RefreshIsolationTest(unittest.TestCase):
         script.write_text(
             "#!" + sys.executable + "\n"
             "import os, signal, subprocess, sys, time\n"
+            "if len(sys.argv) > 1:\n"
+            " print('unknown command: login', file=sys.stderr)\n"
+            " sys.exit(2)\n"
             "child = subprocess.Popen([sys.executable, '-c',\n"
             "    'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
             "open(os.environ['CHILD_PID_FILE'], 'w').write(str(child.pid))\n"
@@ -180,8 +191,9 @@ class RefreshIsolationTest(unittest.TestCase):
             self.assertIs(rc.agy_login_status(str(script), dict(base, BANNER=banner)), expected)
             self.assert_child_reaped(int(pidfile.read_text()))
 
-        with mock.patch.object(rc, "subprocess") as fake:
-            fake.Popen.side_effect = OSError("fixture launch failure")
+        with mock.patch.object(rc.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 2, "", "unknown command: login")), \
+                mock.patch.object(rc.subprocess, "Popen", side_effect=OSError("fixture launch failure")):
             self.assertIsNone(rc.agy_login_status(str(script), dict(base)))
 
     def assert_child_reaped(self, pid):

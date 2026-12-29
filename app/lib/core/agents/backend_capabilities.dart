@@ -19,6 +19,7 @@ class BackendCapabilities {
     this.compact = false,
     this.compactReason,
     this.terminalQueue = false,
+    this.messageQueue = false,
     this.bgAttach = false,
     this.sessionTree = false,
     this.permissionAutomation = false,
@@ -41,6 +42,7 @@ class BackendCapabilities {
        archive = true,
        forceArchive = true,
        terminalQueue = false,
+       messageQueue = false,
        bgAttach = true,
        sessionTree = false,
        permissionAutomation = false,
@@ -76,6 +78,7 @@ class BackendCapabilities {
         compactReason: values?['compact'] == true
             ? null
             : 'Chưa xác minh được nén context qua giao thức Codex trên server.',
+        messageQueue: values?['messageQueue'] == true,
         bgAttach: values?['bgAttach'] == true,
         sessionTree: values?['sessionTree'] == true,
         permissionAutomation: values?['permissionAutomation'] == true,
@@ -106,6 +109,7 @@ class BackendCapabilities {
           ? null
           : values?['compactReason'] as String? ?? 'Bridge chưa xác minh CLI hỗ trợ nén context. Hãy cập nhật bridge/CLI.',
       terminalQueue: values?['terminalQueue'] == true,
+      messageQueue: values?['messageQueue'] == true,
       bgAttach: values?['bgAttach'] == true,
       sessionTree: values?['sessionTree'] == true,
       permissionAutomation: values?['permissionAutomation'] == true,
@@ -121,6 +125,13 @@ class BackendCapabilities {
   final bool compact;
   final String? compactReason;
   final bool terminalQueue;
+
+  /// The bridge queues messages for every active session (task 173). Older
+  /// bridges only report [terminalQueue], which covers live terminals only.
+  final bool messageQueue;
+
+  /// Whether the bridge exposes `/sessions/{id}/queue` at all.
+  bool get hasQueueEndpoint => terminalQueue || messageQueue;
   final bool bgAttach;
   final bool sessionTree;
   final bool permissionAutomation;

@@ -161,6 +161,91 @@ class LiveSessionsTest(unittest.TestCase):
         finally:
             rc.process_snapshot = original
 
+    def test_claude_transcript_append_emits_message_refresh(self):
+        sid = str(uuid.uuid4())
+        path = self.claude_event("p-project", sid, str(self.work))
+        wait_for(lambda: [e for e in events(self.channel, 0.2)
+                          if e["type"] == "session.created" and e["sessionId"] == sid])
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "synced"}]}}) + "\n")
+        refreshed = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                      if e["type"] == "message.refresh" and e["sessionId"] == sid])
+        self.assertEqual(refreshed[0]["backend"], "claude")
+
+    def test_claude_busy_runtime_suppresses_message_refresh(self):
+        sid = str(uuid.uuid4())
+        path = self.claude_event("p-project", sid, str(self.work))
+        wait_for(lambda: [e for e in events(self.channel, 0.2)
+                          if e["type"] == "session.created" and e["sessionId"] == sid])
+
+        class _BusyRuntime:
+            backend = "claude"
+            process = None
+            status = "busy"
+            stopping = False
+            last_used = time.monotonic()
+
+        with self.bridge.lock:
+            self.bridge.runtimes[sid] = _BusyRuntime()
+        try:
+            with path.open("a") as stream:
+                stream.write(json.dumps({"type": "assistant", "message": {
+                    "role": "assistant", "content": [{"type": "text", "text": "streaming"}]}}) + "\n")
+            seen = events(self.channel, 2.5)
+            self.assertTrue([e for e in seen if e["type"] == "session.updated" and e["sessionId"] == sid])
+            self.assertFalse([e for e in seen if e["type"] == "message.refresh" and e["sessionId"] == sid])
+        finally:
+            with self.bridge.lock:
+                self.bridge.runtimes.pop(sid, None)
+
+    def test_antigravity_brain_transcript_change_emits_message_refresh(self):
+        conv_id = str(uuid.uuid4())
+        logs = self.home / ".gemini/antigravity-cli/brain" / conv_id / ".system_generated/logs"
+        logs.mkdir(parents=True)
+        transcript = logs / "transcript.jsonl"
+        transcript.write_text('{"role":"user","text":"first"}\n')
+        # Trigger a watcher tick so the new brain root is primed.
+        self.bridge.live_watcher.wake.set()
+        events(self.channel, 2.0)
+        with transcript.open("a") as stream:
+            stream.write('{"role":"assistant","text":"second"}\n')
+        self.bridge.live_watcher.wake.set()
+        refreshed = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                      if e["type"] == "message.refresh"
+                                      and e["sessionId"] == "agy:" + conv_id])
+        self.assertEqual(refreshed[0]["backend"], "antigravity")
+
+    def test_opencode_session_update_emits_message_refresh(self):
+        sid = "ses_sync_refresh"
+        path = self.home / ".local/share/opencode/storage/session/p" / (sid + ".json")
+        now_ms = int(time.time() * 1000)
+        path.write_text(json.dumps({
+            "id": sid, "directory": str(self.work), "title": "sync",
+            "time": {"created": now_ms, "updated": now_ms},
+        }))
+        wait_for(lambda: [e for e in events(self.channel, 0.2)
+                          if e["type"] == "session.created" and e["sessionId"] == sid])
+        path.write_text(json.dumps({
+            "id": sid, "directory": str(self.work), "title": "sync",
+            "time": {"created": now_ms, "updated": now_ms + 5000},
+        }))
+        refreshed = wait_for(lambda: [e for e in events(self.channel, 0.2)
+                                      if e["type"] == "message.refresh" and e["sessionId"] == sid])
+        self.assertEqual(refreshed[0]["backend"], "opencode")
+
+    def test_antigravity_recent_transcript_blocks_concurrent_prompt(self):
+        conv_id = str(uuid.uuid4())
+        logs = self.home / ".gemini/antigravity-cli/brain" / conv_id / ".system_generated/logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text('{"role":"user","text":"from pc"}\n')
+        session = {"id": "agy:" + conv_id, "backend": "antigravity",
+                   "liveOnTerminal": False, "status": "idle", "state": "idle"}
+        with self.assertRaises(rc.ApiError) as raised:
+            self.bridge.check_external_prompt(session, {})
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(raised.exception.code, "terminal_busy")
+
 
 if __name__ == "__main__":
     unittest.main()
