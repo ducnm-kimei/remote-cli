@@ -499,12 +499,70 @@ void main() {
     await tester.pump();
   });
 
-  for (final (error, expectedOpens) in [
-    (_transportError, 3),
-    (const BridgeOpenException(BridgeOpenStage.register, 'unauthorized'), 1),
-    (const BridgeOpenException(BridgeOpenStage.ssh, 'python_missing'), 1),
+  testWidgets('tunnel failure keeps retrying while SSH stays ready', (
+    tester,
+  ) async {
+    final manager = FakeConnectionManager({
+      _server: const ServerConnection(status: ConnectionStatus.ready),
+    })..sshConnections[_server] = FakeSshConnection();
+    final bridge = _BridgeClient();
+    var opens = 0;
+    final container = ProviderContainer(
+      overrides: [
+        connectionManagerProvider.overrideWith(() => manager),
+        openBridgeProvider.overrideWithValue((_, _) async {
+          if (++opens < 6) throw _transportError;
+          return RcBridgeConnection(bridge, FakeTunnel(), await bridge.info());
+        }),
+      ],
+    );
+    final view = container.listen(bridgeTransportProvider(_server), (_, _) {});
+    await tester.pump();
+    expect(opens, 1);
+    await tester.pump(const Duration(seconds: 5));
+    expect(opens, 2);
+    await tester.pump(const Duration(seconds: 15));
+    expect(opens, 3);
+    for (final expected in [4, 5, 6]) {
+      await tester.pump(const Duration(seconds: 30));
+      expect(opens, expected);
+    }
+    expect(view.read().requireValue?.client, same(bridge));
+    container.dispose();
+    await tester.pump(const Duration(minutes: 1));
+  });
+
+  testWidgets('a transport retry signal reopens a failed bridge at once', (
+    tester,
+  ) async {
+    final manager = _RetryManager({
+      _server: const ServerConnection(status: ConnectionStatus.ready),
+    })..sshConnections[_server] = FakeSshConnection();
+    var opens = 0;
+    final container = ProviderContainer(
+      overrides: [
+        connectionManagerProvider.overrideWith(() => manager),
+        openBridgeProvider.overrideWithValue((_, _) async {
+          opens++;
+          throw _transportError;
+        }),
+      ],
+    );
+    container.listen(bridgeTransportProvider(_server), (_, _) {});
+    await tester.pump();
+    manager.retries.add(_server);
+    await tester.pump();
+    await tester.pump(bridgeRecoveryDelay);
+    expect(opens, 2);
+    container.dispose();
+    await tester.pump(const Duration(minutes: 1));
+  });
+
+  for (final error in const [
+    BridgeOpenException(BridgeOpenStage.register, 'unauthorized'),
+    BridgeOpenException(BridgeOpenStage.ssh, 'python_missing'),
   ]) {
-    testWidgets('${error.code}: bounded retry while SSH stays ready', (
+    testWidgets('${error.code}: no automatic retry, manual revive reopens', (
       tester,
     ) async {
       final manager = FakeConnectionManager({
@@ -526,17 +584,21 @@ void main() {
       );
       await tester.pump();
       expect(subscription.read().hasError, isTrue);
-      expect(opens, 1);
-      await tester.pump(const Duration(seconds: 5));
-      expect(opens, expectedOpens == 3 ? 2 : 1);
-      await tester.pump(const Duration(seconds: 15));
-      expect(opens, expectedOpens);
       await tester.pump(const Duration(minutes: 2));
-      expect(opens, expectedOpens);
-      expect(subscription.read().hasError, isTrue);
+      expect(opens, 1);
+      container.read(reviveBridgeProvider(_server))();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(opens, 2);
       container.dispose();
     });
   }
+}
+
+class _RetryManager extends FakeConnectionManager {
+  _RetryManager(super.initial);
+  final retries = StreamController<String>.broadcast();
+  @override
+  Stream<String> get transportRetries => retries.stream;
 }
 
 class _Offline implements Exception {

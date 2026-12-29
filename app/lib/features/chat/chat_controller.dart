@@ -20,6 +20,7 @@ import '../../core/opencode/opencode_v2_client.dart';
 import '../../core/opencode/orphan_question.dart';
 import '../../core/opencode/request_failure.dart';
 import '../../core/storage/pending_reply_store.dart';
+import '../lanes/bridge_connection_provider.dart';
 import '../lanes/lanes_controller.dart';
 import '../handoff/handoff_controller.dart';
 import '../handoff/handoff_repository.dart';
@@ -1022,6 +1023,10 @@ class ChatController extends Notifier<ChatState> {
 
   void reconnect() {
     ref.read(connectionManagerProvider.notifier).retryNow(key.serverId);
+    // SSH can be healthy while the bridge behind a CLI chat is gone.
+    if (backendForSession(key.sessionId) != AgentBackendId.opencode) {
+      ref.read(reviveBridgeProvider(key.serverId))();
+    }
   }
 
   Future<void> recoverSession() async {
