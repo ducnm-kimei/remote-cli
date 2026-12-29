@@ -7,7 +7,9 @@ depends: []
 ## Bối cảnh
 Người dùng báo (iPhone, 29/12 13:47): khi mạng/luồng đứt, màn chat một session Claude hiện "Mất kết nối Claude Code. Hãy thử kết nối lại." + nút "Kết nối lại", header "Không phản hồi 42 phút", tin nhắn kẹt "Chưa rõ đã gửi chưa", và "Không đồng bộ được cờ tự duyệt với bridge". App **không tự nối lại**; chỉ khi người dùng thoát ra ngoài và refresh danh sách thì các session mới nối lại.
 
-Quan sát từ code (chưa tái hiện được):
+**Lưu ý:** các quan sát dưới đây (kể cả số dòng) đọc từ code cũ hơn 109 commit. `main` hiện tại đã có task 199, 200 và #136 (tự nối lại bridge). Kiểm tra lại trên code hiện tại trước: phần nào đã được xử lý thì chỉ thêm test xác nhận, không viết trùng cơ chế.
+
+Quan sát từ code cũ (chưa tái hiện được):
 - Banner nằm ở `features/chat/chat_screen.dart` (~dòng 1590): hiện khi `!state.connected` và SSH `ConnectionStatus != reconnecting`, tức tầng SSH coi là `ready` nhưng luồng sự kiện bridge của chat đã mất.
 - `state.connected` chỉ trở lại `true` khi chat nhận `reconnected`/`server.connected` (`chat_controller.dart` ~405–420), phát từ vòng SSE `core/bridge/rc_bridge_client.dart` (`_run`, ~1064–1165).
 - Nút "Kết nối lại" gọi `ConnectionManager.retryNow` (`connection_manager.dart` ~1149). Nhánh không-reconnecting chỉ gọi `checkHealth`, vốn `return` ngay nếu `attempt.running`/status ≠ ready hoặc probe HTTP/SSH thành công; không có đảm bảo nó đánh thức vòng SSE (`retryEventsNow` chỉ gọi qua `transportRetries` ở `lanes_controller.dart` ~297).
