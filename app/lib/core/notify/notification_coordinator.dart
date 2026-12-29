@@ -29,6 +29,12 @@ import 'notification_deduplicator.dart';
 import 'pending_action_queue.dart';
 import 'progress_notifications.dart';
 
+// iOS delivers events buffered during suspension just before it reports the app
+// as resumed. Hold system notifications long enough to see that happen.
+final notificationSettleDelayProvider = Provider<Duration>(
+  (ref) => const Duration(seconds: 1),
+);
+
 final notificationCoordinatorProvider = Provider<NotificationCoordinator>((
   ref,
 ) {
@@ -50,6 +56,10 @@ class NotificationCoordinator {
   final _progress = ProgressNotifications();
   final _deduplicator = NotificationDeduplicator();
   final _permissionDecisions = <ChatKey, Future<void>>{};
+  final _settleTimers = <Timer>{};
+  final _resolvedPermissions = <(String, String)>{};
+  bool _wasPaused = false;
+  bool _returning = false;
   StreamSubscription<AutoPermissionResolution>? _autoApprovals;
   Set<String> _readyServers = {};
   ProviderSubscription<Map<String, ServerConnection>>? _connections;
@@ -66,6 +76,17 @@ class NotificationCoordinator {
     _foreground = value;
     ref.read(automationForegroundProvider.notifier).set(value);
     ref.read(notificationPermissionProvider.notifier).setForeground(value);
+  }
+
+  void setLifecycle(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) _wasPaused = true;
+    if (state == AppLifecycleState.resumed) _wasPaused = false;
+    // Only the way back from the background, not leaving or a system overlay.
+    _returning =
+        _wasPaused &&
+        (state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.inactive);
+    setForeground(state == AppLifecycleState.resumed);
   }
 
   NotificationGateway get _gateway => ref.read(notificationGatewayProvider);
@@ -344,6 +365,7 @@ class NotificationCoordinator {
       sessionId: sessionId,
       backend: backendForSession(sessionId),
     );
+    _resolvedPermissions.add((serverId, requestId));
     final banner = ref.read(notificationBannerProvider);
     if (banner?.kind == NotificationKind.permission &&
         banner?.requestId == requestId &&
@@ -373,6 +395,7 @@ class NotificationCoordinator {
     AutoPermissionResolution resolution,
   ) async {
     if (_disposed) return;
+    _resolvedPermissions.add((resolution.key.serverId, resolution.requestId));
     final banner = ref.read(notificationBannerProvider);
     if (banner?.kind == NotificationKind.permission &&
         banner?.requestId == resolution.requestId &&
@@ -527,11 +550,31 @@ class NotificationCoordinator {
           }
         }
       }
+      // Progress is silent and must not be shown after its run was cleared.
+      var held = false;
+      if (!foreground &&
+          !_returning &&
+          intent.kind != NotificationKind.progress) {
+        held = ref.read(notificationSettleDelayProvider) > Duration.zero;
+        await _settle();
+      }
       if (_disposed ||
           _settings.disabledFor(intent.serverId).contains(intent.kind)) {
         return;
       }
-      if (foreground) {
+      if ((held || _returning) &&
+          intent.kind == NotificationKind.permission &&
+          _resolvedPermissions.contains((intent.serverId, intent.requestId))) {
+        return;
+      }
+      // Reopening the app: the lane list already shows what finished meanwhile.
+      // Only requests still waiting for an answer deserve a banner.
+      if (_returning &&
+          intent.kind != NotificationKind.permission &&
+          intent.kind != NotificationKind.question) {
+        return;
+      }
+      if (foreground || _returning) {
         if (!intent.allowsBanner) return;
         final open = _openLane;
         if (open?.serverId == intent.serverId &&
@@ -549,6 +592,19 @@ class NotificationCoordinator {
         _notice('Không hiển thị được thông báo.', target: intent.target);
       }
     }
+  }
+
+  Future<void> _settle() {
+    final delay = ref.read(notificationSettleDelayProvider);
+    if (delay == Duration.zero) return Future.value();
+    final done = Completer<void>();
+    late final Timer timer;
+    timer = Timer(delay, () {
+      _settleTimers.remove(timer);
+      done.complete();
+    });
+    _settleTimers.add(timer);
+    return done.future;
   }
 
   NotificationPayload? get _openLane {
@@ -645,6 +701,10 @@ class NotificationCoordinator {
     _disposed = true;
     unawaited(_autoApprovals?.cancel());
     _permissionDecisions.clear();
+    for (final timer in _settleTimers) {
+      timer.cancel();
+    }
+    _settleTimers.clear();
     _connections?.close();
     _settingsSubscription?.close();
     for (final timer in _pendingCreated.values) {

@@ -80,6 +80,7 @@ void main() {
       overrides: [
         connectionManagerProvider.overrideWith(() => manager),
         secureStoreProvider.overrideWithValue(store),
+        notificationSettleDelayProvider.overrideWithValue(Duration.zero),
         notificationGatewayProvider.overrideWithValue(gateway),
         backgroundKeeperProvider.overrideWithValue(TestKeeper()),
         sseClientFactoryProvider.overrideWithValue((uri) => FakeSseClient(uri)),
