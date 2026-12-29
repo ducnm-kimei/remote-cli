@@ -95,11 +95,35 @@ String parentRelationId(AgentBackendId childBackend, String raw) {
 String? sessionParentIdFor(Lane lane, {required bool useTreeParentId}) =>
     useTreeParentId ? lane.treeParentId : lane.parentSessionId;
 
-String? displaySessionParent(LaneState state, Lane lane) {
-  return lane.treeParentId ??
-      state.displayParents[laneRelationId(lane)] ??
-      (lane.treeParentVerified ? null : lane.parentSessionId);
+List<String> displaySessionParentCandidates(LaneState state, Lane lane) {
+  final candidates = <String>[];
+  final ownKey = laneRelationId(lane);
+  final displayParent = state.displayParents[ownKey];
+  void add(String? raw) {
+    final value = raw?.trim();
+    if (value == null || value.isEmpty) return;
+    final key = sessionParentRelationKey(lane, value);
+    if (key == ownKey) return;
+    if (candidates.any(
+      (existing) => sessionParentRelationKey(lane, existing) == key,
+    )) {
+      return;
+    }
+    candidates.add(value);
+  }
+
+  add(lane.treeParentId);
+  add(displayParent);
+  if (!lane.treeParentVerified ||
+      lane.treeParentId != null ||
+      displayParent != null) {
+    add(lane.parentSessionId);
+  }
+  return candidates;
 }
+
+String? displaySessionParent(LaneState state, Lane lane) =>
+    displaySessionParentCandidates(state, lane).firstOrNull;
 
 /// Retain parent rows beyond the ordinary visible window for already listed
 /// children. Matching uses this server's qualified session identities only.
@@ -111,11 +135,17 @@ Iterable<Lane> withSessionAncestors(LaneState state, Iterable<Lane> listed) {
   for (final lane in visible.values.toList()) {
     var current = lane;
     while (true) {
-      final parent = displaySessionParent(state, current);
-      if (parent == null) break;
-      final key = sessionParentRelationKey(current, parent);
-      final row = byId[key];
-      if (row == null || visible.containsKey(key)) break;
+      Lane? row;
+      String? key;
+      for (final parent in displaySessionParentCandidates(state, current)) {
+        final candidate = byId[sessionParentRelationKey(current, parent)];
+        if (candidate != null) {
+          key = sessionParentRelationKey(current, parent);
+          row = candidate;
+          break;
+        }
+      }
+      if (row == null || key == null || visible.containsKey(key)) break;
       visible[key] = row;
       current = row;
     }
@@ -131,7 +161,13 @@ SessionTree visibleSessionTree(
   required bool Function(Lane lane) archived,
 }) {
   String? parentOf(Lane lane) => displaySessionParent(state, lane);
-  final complete = buildSessionTree(lanes, parentOf: parentOf);
+  List<String> parentCandidatesOf(Lane lane) =>
+      displaySessionParentCandidates(state, lane);
+  final complete = buildSessionTree(
+    lanes,
+    parentOf: parentOf,
+    parentCandidatesOf: parentCandidatesOf,
+  );
   final context = <String>{};
   for (final node in complete.nodes.values) {
     if (!node.lane.isRunning && !node.lane.isWaiting) continue;
@@ -146,6 +182,7 @@ SessionTree visibleSessionTree(
         .where((node) => context.contains(node.key) || !archived(node.lane))
         .map((node) => node.lane),
     parentOf: parentOf,
+    parentCandidatesOf: parentCandidatesOf,
   );
 }
 
@@ -159,6 +196,7 @@ Iterable<SessionNode> sessionTreeRows(SessionTree tree) sync* {
 SessionTree buildSessionTree(
   Iterable<Lane> lanes, {
   required String? Function(Lane lane) parentOf,
+  List<String> Function(Lane lane)? parentCandidatesOf,
 }) {
   final nodes = <String, SessionNode>{};
   for (final lane in lanes) {
@@ -168,16 +206,27 @@ SessionTree buildSessionTree(
   }
 
   for (final entry in nodes.entries) {
-    final raw = parentOf(entry.value.lane);
-    if (raw == null || raw.trim().isEmpty) continue;
-    final parentKey = sessionParentRelationKey(entry.value.lane, raw);
-    if (parentKey == entry.key) continue;
-    final parent = nodes[parentKey];
-    if (parent == null) {
-      entry.value.orphanParent = raw;
-      continue;
+    final lane = entry.value.lane;
+    final candidates = parentCandidatesOf?.call(lane) ?? [?parentOf(lane)];
+    String? orphanParent;
+    SessionNode? resolved;
+    for (final raw in candidates) {
+      if (raw.trim().isEmpty) continue;
+      final parentKey = sessionParentRelationKey(lane, raw);
+      if (parentKey == entry.key) continue;
+      final parent = nodes[parentKey];
+      if (parent == null) {
+        orphanParent ??= raw;
+        continue;
+      }
+      resolved = parent;
+      break;
     }
-    entry.value.parent = parent;
+    if (resolved != null) {
+      entry.value.parent = resolved;
+    } else if (orphanParent != null) {
+      entry.value.orphanParent = orphanParent;
+    }
   }
 
   // Break cycles deterministically by detaching the first node of the cycle,
