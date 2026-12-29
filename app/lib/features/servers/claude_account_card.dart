@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/bridge/models.dart';
 
-enum ClaudeAccountAction { viewLimit, login, logout, hide }
+enum ClaudeAccountAction { viewLimit, login, logout, hide, remove }
 
 class ClaudeAccountCard extends StatelessWidget {
   const ClaudeAccountCard({
@@ -13,6 +13,7 @@ class ClaudeAccountCard extends StatelessWidget {
     required this.onLogout,
     required this.onHide,
     this.onViewLimit,
+    this.onRemove,
     this.working = false,
     this.loginContent,
   });
@@ -23,6 +24,7 @@ class ClaudeAccountCard extends StatelessWidget {
   final VoidCallback? onLogout;
   final VoidCallback? onHide;
   final VoidCallback? onViewLimit;
+  final VoidCallback? onRemove;
   final bool working;
   final Widget? loginContent;
 
@@ -63,10 +65,14 @@ class ClaudeAccountCard extends StatelessWidget {
         : account.loggedIn == false
         ? Colors.orange.shade800
         : theme.colorScheme.onSurfaceVariant;
-    final reason = account.busy
+    // A bridge that can force close leaves the actions usable while busy.
+    final reason = account.busy && !account.forceClose
         ? 'Tài khoản đang có session chạy'
         : working
         ? 'Đang cập nhật tài khoản'
+        : null;
+    final closes = reason == null && account.busy
+        ? 'Sẽ đóng session đang chạy'
         : null;
     final hideReason =
         reason ??
@@ -96,8 +102,10 @@ class ClaudeAccountCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(title),
-            if (disabledReason != null)
-              Text(disabledReason, style: theme.textTheme.bodySmall),
+            if (disabledReason ??
+                    (action == ClaudeAccountAction.viewLimit ? null : closes)
+                case final note?)
+              Text(note, style: theme.textTheme.bodySmall),
           ],
         ),
       ),
@@ -155,6 +163,7 @@ class ClaudeAccountCard extends StatelessWidget {
                     ClaudeAccountAction.login => onLogin?.call(),
                     ClaudeAccountAction.logout => onLogout?.call(),
                     ClaudeAccountAction.hide => onHide?.call(),
+                    ClaudeAccountAction.remove => onRemove?.call(),
                   },
                   itemBuilder: (_) => [
                     if (onViewLimit != null)
@@ -170,6 +179,14 @@ class ClaudeAccountCard extends StatelessWidget {
                     ),
                     item(ClaudeAccountAction.logout, 'Đăng xuất', reason),
                     item(ClaudeAccountAction.hide, 'Ẩn khỏi app', hideReason),
+                    if (account.forceClose &&
+                        !account.isDefault &&
+                        onRemove != null)
+                      item(
+                        ClaudeAccountAction.remove,
+                        'Xoá tài khoản & alias',
+                        hideReason,
+                      ),
                   ],
                   icon: const Icon(Icons.more_vert),
                 ),
@@ -220,9 +237,12 @@ class ClaudeAccountCard extends StatelessWidget {
                 semanticsLabel: 'Đang cập nhật tài khoản',
               ),
             ],
-            if (reason != null) ...[
+            if (reason != null || account.busy) ...[
               const SizedBox(height: 8),
-              Text(reason, style: theme.textTheme.bodySmall),
+              Text(
+                reason ?? 'Tài khoản đang có session chạy',
+                style: theme.textTheme.bodySmall,
+              ),
             ],
             if (account.loggedIn != true && loginContent == null)
               Align(

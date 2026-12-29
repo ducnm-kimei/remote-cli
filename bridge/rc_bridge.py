@@ -5098,7 +5098,7 @@ class AccountRegistry:
     def __init__(self, state, home):
         self.path = Path(state) / "account-registry.json"
         self.home = Path(home).resolve()
-        self.value = {"added": [], "hidden": [], "hiddenAccounts": []}
+        self.value = {"added": [], "hidden": [], "hiddenAccounts": [], "removed": []}
         try:
             fd = os.open(str(self.path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
@@ -5122,11 +5122,98 @@ class AccountRegistry:
                 account_label(row.get("label"))
         if any(not isinstance(aid, str) or not re.fullmatch(r"[0-9a-f]{16}", aid) for aid in value.get("hidden", [])):
             raise ValueError("Invalid account registry")
+        if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or
+               type(row.get("complete")) is not bool for row in value.get("removed", [])):
+            raise ValueError("Invalid account registry")
         self.value.update(value)
 
     def save(self, value):
         private_file(self.path, encode(value))
         self.value = value
+
+
+def shell_alias_output(environment):
+    outputs = []
+    for shell in ("zsh", "bash"):
+        binary = shutil.which(shell)
+        if binary:
+            try:
+                probe = subprocess.run([binary, "-ic", "alias"], env=environment,
+                                       capture_output=True, text=True, timeout=3)
+                outputs.append(probe.stdout)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return "\n".join(outputs)
+
+
+SHELL_RC_FILES = (".zshrc", ".zprofile", ".zsh_aliases", ".bashrc", ".bash_profile", ".bash_aliases", ".profile")
+
+
+def alias_definition(line, home):
+    """Name and config dir when the line is exactly one Claude alias command, else None."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    if len(tokens) != 2 or tokens[0] != "alias":
+        return None
+    name, separator, value = tokens[1].partition("=")
+    found = claude_aliases(name + "=" + shlex.quote(value), home) if separator else []
+    return found[0] if found else None
+
+
+def remove_shell_aliases(home, config):
+    """Disable the standalone alias lines pointing at config. Returns (names, file names)."""
+    names, files, done = set(), [], set()
+    for filename in SHELL_RC_FILES:
+        path = Path(home) / filename
+        target = Path(os.path.realpath(str(path)))
+        if target in done:
+            continue
+        done.add(target)
+        try:
+            info = target.stat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 1024 * 1024:
+            continue
+        data = target.read_bytes()
+        lines = data.split(b"\n")
+        found, continued = set(), False
+        for index, raw in enumerate(lines):
+            text = raw.decode("utf-8", "surrogateescape")
+            ending = "\r" if text.endswith("\r") else ""
+            text = text[:len(text) - len(ending)]
+            joined, continued = continued, text.endswith("\\")
+            if joined or continued or not text.lstrip().startswith("alias "):
+                continue
+            definition = alias_definition(text, home)
+            if definition and definition[1] == config:
+                found.add(definition[0])
+                # A no-op command, so an enclosing if/function body never becomes empty.
+                indent = text[:len(text) - len(text.lstrip())]
+                lines[index] = (indent + ": # removed by remote-cli: alias " + definition[0] + ending).encode()
+        if not found:
+            continue
+        backup = str(path) + ".rc-bak-" + str(time.time_ns())
+        with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(data)
+        fd, temporary = tempfile.mkstemp(dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode))
+                stream.write(b"\n".join(lines))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, str(target))
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        names |= found
+        files.append(filename)
+    return names, files
 
 
 def discover_claude_accounts(home=None, environment=None, alias_output=None, registry=None, include_hidden=False):
@@ -5146,17 +5233,7 @@ def discover_claude_accounts(home=None, environment=None, alias_output=None, reg
     except OSError:
         pass
     if alias_output is None:
-        outputs = []
-        for shell in ("zsh", "bash"):
-            binary = shutil.which(shell)
-            if binary:
-                try:
-                    probe = subprocess.run([binary, "-ic", "alias"], env=environment,
-                                           capture_output=True, text=True, timeout=3)
-                    outputs.append(probe.stdout)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-        alias_output = "\n".join(outputs)
+        alias_output = shell_alias_output(environment)
     sources = {path: "auto" for path in paths}
     for label, path in sorted(claude_aliases(alias_output, home)):
         if Path(path).is_dir():
@@ -5167,9 +5244,13 @@ def discover_claude_accounts(home=None, environment=None, alias_output=None, reg
     registry = registry or {}
     for row in registry.get("hiddenAccounts", []) + registry.get("added", []):
         accounts[row["id"]] = dict(row)
+    removed = {row["id"]: row["complete"] for row in registry.get("removed", [])}
     for aid, row in accounts.items():
         row.update(hidden=aid in registry.get("hidden", []),
                    isDefault=row["configDir"] == str((home / ".claude").resolve()))
+        # A removed account returns only if an alias is created again after a complete removal.
+        if aid in removed and not row["isDefault"] and not (removed[aid] and row["createdBy"] == "alias"):
+            row.update(hidden=True, removed=True)
     return {aid: row for aid, row in accounts.items() if include_hidden or not row["hidden"]}
 
 
@@ -12493,6 +12574,7 @@ class Bridge:
         self.opencode_versions = OpencodeVersionCache(self.home)
         self.attach_policy = load_attach_policy(self.home, self.log)
         self.account_registry = AccountRegistry(self.state, self.home)
+        self.alias_output = alias_output
         self.login_session = login_session_info(self.home)
         if projects is not None:
             config = str(Path(projects).resolve().parent)
@@ -13150,7 +13232,7 @@ class Bridge:
         aid = account["id"]
         counts = self.account_session_counts() if counts is None else counts
         return dict(account, sessionCount=counts.get(aid),
-                    busy=self.account_busy(aid), limit=self.account_limit(aid))
+                    busy=self.account_busy(aid), limit=self.account_limit(aid), forceClose=True)
 
     def accounts_changed(self):
         self.info_cache = None
@@ -13166,7 +13248,7 @@ class Bridge:
         with self.signals_lock, self.lock:
             self.check_open()
             for row in self.accounts.values():
-                if row["label"].casefold() == label.casefold():
+                if not row.get("removed") and row["label"].casefold() == label.casefold():
                     if row["hidden"]:
                         return self.restore_account(row["id"])
                     return self.account_metadata(row)
@@ -13198,37 +13280,127 @@ class Bridge:
             self.accounts_changed()
             return dict(self.account_metadata(self.accounts[aid]), loggedIn=False)
 
-    def hide_account(self, aid, mode="hide"):
-        self.require_account(aid)
-        if mode != "hide":
-            raise ApiError(400, "invalid_mode", "Chỉ hỗ trợ ẩn tài khoản; không xoá thư mục.")
+    def account_blockers(self, aid):
+        # The caller holds self.lock. Mirrors the evidence used by account_busy.
+        def belongs(sid):
+            return sid.startswith(aid + ":") or self.legacy_projects and aid == self.default_account and not sid.startswith("agy:")
+        found = {sid for sid, runtime in self.runtimes.items() if belongs(sid) and (
+            runtime.status == "busy" or runtime.stopping or
+            runtime.process is not None and runtime.process.poll() is None)}
+        found |= {sid for sid in self.process_live if belongs(sid)}
+        found |= {row["request"]["sessionId"] for row in self.pending.values()
+                  if belongs(row["request"]["sessionId"])}
+        _, live, jobs = self.signal_snapshots.get(aid, (False, {}, {}))
+        native = set(live) | {key for key, row in jobs.items() if
+            row.get("state") in ("working", "running", "blocked") or row.get("needs") or
+            any(type(row.get("inFlight", {}).get(name)) is int and row["inFlight"][name] > 0
+                for name in ("tasks", "queued", "drainableMonitors")
+                if isinstance(row.get("inFlight"), dict))}
+        found |= {key if self.legacy_projects else aid + ":" + key for key in native}
+        return sorted(found)
+
+    def close_account_sessions(self, aid):
+        """Force-close every session keeping this account busy. Only on explicit user request."""
+        with self.lock:
+            self.check_open()
+            self.require_account(aid)
+            if aid in self.logging_out:
+                raise ApiError(409, "account_busy", "Tài khoản đang đăng xuất. Hãy chờ rồi thử lại.")
         self.refresh_snapshot(force=True)
         with self.lock:
-            row = self.require_account(aid)
-            if self.account_busy(aid):
+            sids = self.account_blockers(aid)
+        result = {"closed": 0, "warnings": [], "errors": []}
+        for sid in sids:
+            # Never under Bridge.lock: stopping a process may wait on it.
+            try:
+                closed = self.force_archive(sid, cascade=False, allow_missing=True)
+                result["closed"] += 1
+                result["warnings"] += closed.get("warnings", [])
+                result["errors"] += closed.get("errors", [])
+            except Exception as error:
+                log_internal_error(self.log, "accounts.close_session_error", error)
+                result["errors"].append({"id": sid, "code": getattr(error, "code", "close_failed"),
+                                         "message": getattr(error, "message", "Không đóng được phiên.")})
+        self.accounts_changed()
+        return result
+
+    def hide_account(self, aid, mode="hide", force=False):
+        self.require_account(aid)
+        if mode not in ("hide", "remove"):
+            raise ApiError(400, "invalid_mode", "Chỉ hỗ trợ ẩn hoặc xoá tài khoản; không xoá thư mục.")
+        with self.lock:
+            # Refuse before closing anything when the operation can never succeed.
+            self._require_removable(aid, mode)
+        closing = self.close_account_sessions(aid) if force else None
+        self.refresh_snapshot(force=True)
+        with self.lock:
+            row = self._require_removable(aid, mode)
+            if not force and self.account_busy(aid):
                 raise ApiError(409, "account_busy", "Tài khoản đang có session chạy. Hãy chờ hoặc dừng session trước.")
-            if not row["hidden"] and sum(not a["hidden"] for a in self.accounts.values()) <= 1:
-                raise ApiError(409, "last_account", "Cần giữ ít nhất một tài khoản hiển thị.")
-            value = self.account_registry.value
-            removed = [a for a in value["added"] if a["id"] == aid]
-            self.account_registry.save(dict(value, hidden=sorted(set(value["hidden"]) | {aid}),
-                added=[a for a in value["added"] if a["id"] != aid],
-                hiddenAccounts=[a for a in value["hiddenAccounts"] if a["id"] != aid] +
-                    (removed or [{k: row[k] for k in ("id", "label", "configDir", "createdBy")}]
-                     if row["createdBy"] == "app" else [])))
-            row["hidden"] = True
+            extra = self._remove_account(row) if mode == "remove" else self._hide_account(row)
             for sid in list(self.completion_watch):
                 if sid.startswith(aid + ":") or self.legacy_projects and aid == self.default_account and not sid.startswith("agy:"):
                     self.completion_watch.pop(sid, None)
             if self.selected_account == aid:
                 self.selected_account = next(key for key, a in self.accounts.items() if not a["hidden"])
             self.accounts_changed()
-            return self.account_metadata(row)
+            result = dict(self.account_metadata(row), **extra)
+        if closing:
+            result.update(closeWarnings=closing["warnings"], closeErrors=closing["errors"])
+        return result
+
+    def _require_removable(self, aid, mode):
+        row = self.require_account(aid)
+        if row.get("removed"):
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
+        if mode == "remove" and row["isDefault"]:
+            raise ApiError(409, "default_account", "Không xoá được tài khoản mặc định.")
+        if not row["hidden"] and sum(not a["hidden"] for a in self.accounts.values()) <= 1:
+            raise ApiError(409, "last_account", "Cần giữ ít nhất một tài khoản hiển thị.")
+        return row
+
+    def _hide_account(self, row):
+        aid = row["id"]
+        value = self.account_registry.value
+        removed = [a for a in value["added"] if a["id"] == aid]
+        self.account_registry.save(dict(value, hidden=sorted(set(value["hidden"]) | {aid}),
+            added=[a for a in value["added"] if a["id"] != aid],
+            hiddenAccounts=[a for a in value["hiddenAccounts"] if a["id"] != aid] +
+                (removed or [{k: row[k] for k in ("id", "label", "configDir", "createdBy")}]
+                 if row["createdBy"] == "app" else [])))
+        row["hidden"] = True
+        return {}
+
+    def _alias_names(self, config):
+        output = self.alias_output
+        if output is None:
+            output = shell_alias_output(dict(os.environ, HOME=str(self.home)))
+        return {name for name, path in claude_aliases(output, self.home) if path == config}
+
+    def _remove_account(self, row):
+        """Forget the account and its shell aliases. Config directory and history stay."""
+        aid, config = row["id"], row["configDir"]
+        known = self._alias_names(config)
+        try:
+            names, files = remove_shell_aliases(self.home, config)
+        except OSError:
+            raise ApiError(500, "alias_edit_failed", "Không sửa được file cấu hình shell. Hãy kiểm tra quyền trên server.")
+        remaining = self._alias_names(config) if self.alias_output is None else known - names
+        value = self.account_registry.value
+        self.account_registry.save(dict(value,
+            hidden=[key for key in value["hidden"] if key != aid],
+            added=[a for a in value["added"] if a["id"] != aid],
+            hiddenAccounts=[a for a in value["hiddenAccounts"] if a["id"] != aid],
+            removed=[a for a in value["removed"] if a["id"] != aid] + [{"id": aid, "complete": not remaining}]))
+        row.update(hidden=True, removed=True)
+        return {"removedAliases": sorted(names), "filesChanged": files, "aliasRemaining": bool(remaining)}
 
     def restore_account(self, aid):
         with self.lock:
             self.check_open()
             row = self.require_account(aid)
+            if row.get("removed"):
+                raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Claude.")
             value = self.account_registry.value
             restored = [a for a in value["hiddenAccounts"] if a["id"] == aid]
             self.account_registry.save(dict(value, hidden=[key for key in value["hidden"] if key != aid],
@@ -13238,7 +13410,8 @@ class Bridge:
             self.accounts_changed()
             return self.account_metadata(row)
 
-    def logout_account(self, aid):
+    def logout_account(self, aid, force=False):
+        closing = self.close_account_sessions(aid) if force else None
         with self.lock:
             self.check_open()
             self.require_account(aid)
@@ -13247,7 +13420,7 @@ class Bridge:
         self.refresh_snapshot(force=True)
         with self.lock:
             self.check_open()
-            if self.account_busy(aid):
+            if aid in self.logging_out or not force and self.account_busy(aid):
                 raise ApiError(409, "account_busy", "Tài khoản đang có session chạy. Hãy chờ hoặc dừng session trước.")
             self.logging_out.add(aid)
             binary = self.binary
@@ -13275,7 +13448,10 @@ class Bridge:
                 self.accounts_changed()
         with self.lock:
             self.check_open()
-            return dict(self.account_metadata(self.accounts[aid]), loggedIn=False)
+            result = dict(self.account_metadata(self.accounts[aid]), loggedIn=False)
+        if closing:
+            result.update(closeWarnings=closing["warnings"], closeErrors=closing["errors"])
+        return result
 
     def list_accounts(self, include_hidden=False, refresh=False, check_auth=True):
         # Account auth/metadata does not require process, native-child or
@@ -17809,7 +17985,7 @@ class Bridge:
             counts = self.account_session_counts()
             return [dict(self.account_metadata(account, counts), **statuses.get(aid,
                          {"loggedIn": None, "authState": "unknown", "authReason": "not_checked"}))
-                    for aid, account in self.accounts.items()]
+                    for aid, account in self.accounts.items() if not account.get("removed")]
 
     def claude_profile(self):
         binary = self.binary or (find_claude() if not self.claude_disabled else None)
@@ -24901,7 +25077,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(path) == 4 and path[0] == "sessions" and path[2] == "queue":
                     self.respond(200, bridge.terminal_queue.cancel(path[1], path[3]))
                 elif len(path) == 2 and path[0] == "accounts":
-                    self.respond(200, bridge.hide_account(path[1], query.get("mode", ["hide"])[0]))
+                    self.respond(200, bridge.hide_account(path[1], query.get("mode", ["hide"])[0],
+                                                          force=query.get("force") == ["1"]))
                 elif len(path) == 3 and path[0] == "antigravity" and path[1] == "accounts":
                     self.respond(200, bridge.delete_antigravity_account(path[2]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
@@ -24947,7 +25124,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(path) == 3 and path[0] == "accounts" and path[2] == "restore":
                     self.respond(200, bridge.restore_account(path[1]))
                 elif len(path) == 3 and path[0] == "accounts" and path[2] == "logout":
-                    self.respond(200, bridge.logout_account(path[1]))
+                    self.respond(200, bridge.logout_account(path[1], force=query.get("force") == ["1"]))
+                elif len(path) == 3 and path[0] == "accounts" and path[2] == "close-sessions":
+                    self.respond(200, bridge.close_account_sessions(path[1]))
                 elif path == ["antigravity", "accounts"]:
                     self.respond(201, bridge.add_antigravity_account(self.body()))
                 elif len(path) == 4 and path[0] == "antigravity" and path[1] == "accounts" and path[3] == "activate":

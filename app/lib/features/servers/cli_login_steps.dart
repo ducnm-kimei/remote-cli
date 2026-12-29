@@ -10,7 +10,7 @@ import '../../core/agents/agent_backend.dart';
 import '../../core/agents/cli_auth_controller.dart';
 import '../../core/agents/cli_login.dart';
 import '../../core/agents/ios_browser.dart';
-import '../../core/bridge/models.dart';
+import '../../core/bridge/rc_bridge_client.dart';
 import '../../core/connection/connection_manager.dart';
 import '../lanes/bridge_connection_provider.dart';
 import '../lanes/claude_accounts.dart';
@@ -237,6 +237,7 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
   BridgeAccount? _added;
   String? _autoLogin;
   String? _error;
+  String? _notice;
   bool _adding = false;
   List<BridgeAccount> _lastAccounts = const [];
 
@@ -294,21 +295,12 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
     }
   }
 
-  Future<void> _manage(
-    BridgeAccount account, {
-    bool logout = false,
-    bool restore = false,
-  }) async {
-    if (!restore) {
-      final confirmed = await showDialog<bool>(
+  Future<bool> _confirm(String title, String content, String action) async =>
+      await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text('${logout ? 'Đăng xuất' : 'Ẩn'} ${account.label}?'),
-          content: Text(
-            logout
-                ? 'Đăng xuất Claude trên server. Bạn có thể đăng nhập lại; dữ liệu session vẫn được giữ.'
-                : 'Ẩn tài khoản và các session khỏi app. Không xoá dữ liệu, không đổi alias trong shell. Bạn có thể khôi phục sau.',
-          ),
+          title: Text(title),
+          content: Text(content),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
@@ -316,31 +308,35 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
             ),
             TextButton(
               onPressed: () => Navigator.pop(context, true),
-              child: Text(logout ? 'Đăng xuất' : 'Ẩn khỏi app'),
+              child: Text(action),
             ),
           ],
         ),
-      );
-      if (confirmed != true || !mounted) return;
-    }
+      ) ==
+      true;
+
+  static const _closeWarning =
+      'Các session đang chạy của tài khoản này sẽ bị dừng và lưu trữ, việc đang '
+      'làm dở bị cắt. Lịch sử vẫn được giữ.';
+
+  /// Runs one account mutation and reloads. Returns false when it failed.
+  Future<bool> _run(
+    BridgeAccount account,
+    Future<void> Function(RcBridgeClient api) action,
+  ) async {
     setState(() {
       _working.add(account.id);
       _error = null;
+      _notice = null;
     });
     try {
       final api = await ref.read(
         claudeAccountApiProvider(widget.serverId).future,
       );
       if (api == null) throw StateError('Bridge chưa kết nối');
-      if (restore) {
-        await api.restoreAccount(account.id);
-      } else if (logout) {
-        await api.logoutAccount(account.id);
-      } else {
-        await api.hideAccount(account.id);
-        if (_added?.id == account.id) _added = null;
-      }
+      await action(api);
       if (mounted) await _reload();
+      return true;
     } catch (error) {
       if (mounted) {
         setState(
@@ -349,9 +345,86 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
               : 'Không cập nhật được tài khoản. Hãy thử lại.',
         );
       }
+      return false;
     } finally {
       if (mounted) setState(() => _working.remove(account.id));
     }
+  }
+
+  void _report(AccountActionResult result, [List<String> lines = const []]) {
+    final text = [...lines, ...result.problems].join('\n');
+    if (mounted && text.isNotEmpty) setState(() => _notice = text);
+  }
+
+  Future<bool> _closeSessions(BridgeAccount account) async {
+    final confirmed = await _confirm(
+      'Đóng session của ${account.label}?',
+      _closeWarning,
+      'Đóng và đăng nhập',
+    );
+    if (!confirmed || !mounted) return false;
+    return _run(account, (api) async {
+      _report(await api.closeAccountSessions(account.id));
+    });
+  }
+
+  Future<void> _manage(
+    BridgeAccount account, {
+    bool logout = false,
+    bool restore = false,
+    bool remove = false,
+  }) async {
+    if (restore) {
+      await _run(account, (api) => api.restoreAccount(account.id));
+      return;
+    }
+    final force = account.busy && account.forceClose;
+    final (title, content, action) = remove
+        ? (
+            'Xoá ${account.label}?',
+            'Xoá tài khoản khỏi app và xoá alias trong file cấu hình shell trên '
+                'server (có sao lưu). Thư mục dữ liệu và lịch sử session được giữ '
+                'nguyên.',
+            'Xoá tài khoản',
+          )
+        : logout
+        ? (
+            'Đăng xuất ${account.label}?',
+            'Đăng xuất Claude trên server. Bạn có thể đăng nhập lại; dữ liệu session vẫn được giữ.',
+            'Đăng xuất',
+          )
+        : (
+            'Ẩn ${account.label}?',
+            'Ẩn tài khoản và các session khỏi app. Không xoá dữ liệu, không đổi alias trong shell. Bạn có thể khôi phục sau.',
+            'Ẩn khỏi app',
+          );
+    final confirmed = await _confirm(
+      title,
+      force ? '$content\n\n$_closeWarning' : content,
+      action,
+    );
+    if (!confirmed || !mounted) return;
+    await _run(account, (api) async {
+      if (logout) {
+        _report(await api.logoutAccount(account.id, force: force));
+        return;
+      }
+      if (remove) {
+        final result = await api.removeAccount(account.id, force: force);
+        _report(result, [
+          if (result.removedAliases.isNotEmpty)
+            'Đã xoá alias: ${result.removedAliases.join(', ')}. Terminal đang mở '
+                'vẫn còn alias đến khi mở lại.'
+          else
+            'Đã xoá tài khoản khỏi app.',
+          if (result.aliasRemaining)
+            'Alias còn được định nghĩa ở file khác, hãy tự xoá trên server.',
+        ]);
+      } else {
+        _report(await api.hideAccount(account.id, force: force));
+      }
+      if (_added?.id == account.id) _added = null;
+    });
   }
 
   @override
@@ -484,6 +557,17 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
             onPressed: () => unawaited(_reload().catchError((Object _) {})),
             child: const Text('Kiểm tra lại tài khoản'),
           ),
+        if (_notice case final notice?)
+          Card(
+            child: ListTile(
+              title: Text(notice),
+              trailing: IconButton(
+                tooltip: 'Đóng thông báo',
+                icon: const Icon(Icons.close),
+                onPressed: () => setState(() => _notice = null),
+              ),
+            ),
+          ),
         for (final account in visible)
           if (binary != null)
             _ClaudeAccountLogin(
@@ -500,6 +584,8 @@ class _ClaudeAccountsLoginState extends ConsumerState<ClaudeAccountsLogin> {
               onLoggedIn: _reload,
               onLogout: () => _manage(account, logout: true),
               onHide: () => _manage(account),
+              onRemove: () => _manage(account, remove: true),
+              onCloseSessions: () => _closeSessions(account),
             ),
         OutlinedButton.icon(
           key: const ValueKey('add-claude-account'),
@@ -557,6 +643,8 @@ class _ClaudeAccountLogin extends ConsumerStatefulWidget {
     required this.onLoggedIn,
     required this.onLogout,
     required this.onHide,
+    required this.onRemove,
+    required this.onCloseSessions,
   });
   final String serverId;
   final BridgeAccount account;
@@ -568,6 +656,8 @@ class _ClaudeAccountLogin extends ConsumerStatefulWidget {
   final Future<void> Function() onLoggedIn;
   final VoidCallback onLogout;
   final VoidCallback onHide;
+  final VoidCallback onRemove;
+  final Future<bool> Function() onCloseSessions;
   @override
   ConsumerState<_ClaudeAccountLogin> createState() =>
       _ClaudeAccountLoginState();
@@ -591,8 +681,12 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
     }
   }
 
-  void _startLogin() {
-    if (widget.account.busy || widget.working) return;
+  Future<void> _startLogin() async {
+    if (widget.working) return;
+    if (widget.account.busy) {
+      if (!widget.account.forceClose) return;
+      if (!await widget.onCloseSessions() || !mounted) return;
+    }
     final ssh = ref
         .read(connectionManagerProvider.notifier)
         .sshFor(widget.serverId);
@@ -661,6 +755,7 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
       onLogin: ssh == null ? null : _startLogin,
       onLogout: widget.onLogout,
       onHide: widget.onHide,
+      onRemove: widget.onRemove,
       loginContent: _showLogin && _flow != null
           ? CliLoginCard(
               flow: _flow!,

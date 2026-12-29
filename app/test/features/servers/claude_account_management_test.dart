@@ -60,10 +60,33 @@ class MemoryAccounts extends RcBridgeClient {
     return BridgeAccount.fromJson(row);
   }
 
+  AccountActionResult result = const AccountActionResult();
+
   @override
-  Future<void> hideAccount(String id) async {
-    calls.add('hide:$id');
+  Future<AccountActionResult> hideAccount(
+    String id, {
+    bool force = false,
+  }) async {
+    calls.add('hide:$id${force ? ':force' : ''}');
     rows.firstWhere((row) => row['id'] == id)['hidden'] = true;
+    return result;
+  }
+
+  @override
+  Future<AccountActionResult> removeAccount(
+    String id, {
+    bool force = false,
+  }) async {
+    calls.add('remove:$id${force ? ':force' : ''}');
+    rows.removeWhere((row) => row['id'] == id);
+    return result;
+  }
+
+  @override
+  Future<AccountActionResult> closeAccountSessions(String id) async {
+    calls.add('close:$id');
+    rows.firstWhere((row) => row['id'] == id)['busy'] = false;
+    return result;
   }
 
   @override
@@ -73,13 +96,17 @@ class MemoryAccounts extends RcBridgeClient {
   }
 
   @override
-  Future<void> logoutAccount(String id) async {
-    calls.add('logout:$id');
+  Future<AccountActionResult> logoutAccount(
+    String id, {
+    bool force = false,
+  }) async {
+    calls.add('logout:$id${force ? ':force' : ''}');
     rows.firstWhere((row) => row['id'] == id).addAll({
       'loggedIn': false,
       'email': null,
       'plan': null,
     });
+    return result;
   }
 }
 
@@ -391,6 +418,67 @@ void main() {
           .every((item) => !item.enabled),
       isTrue,
     );
+  });
+
+  Map<String, dynamic> busy(String id) => {
+    ...account(id),
+    'busy': true,
+    'forceClose': true,
+  };
+
+  Future<void> choose(WidgetTester tester, String id, String entry) async {
+    await tap(tester, find.byKey(ValueKey('account-menu-$id')));
+    await tap(tester, find.text(entry));
+  }
+
+  testWidgets('busy account can be logged out after confirmation only', (
+    tester,
+  ) async {
+    final api = MemoryAccounts([account('default'), busy('Work')]);
+    await mount(tester, api);
+    await tester.pumpAndSettle();
+    await choose(tester, 'Work', 'Đăng xuất');
+    expect(find.textContaining('bị dừng và lưu trữ'), findsOneWidget);
+    await tap(tester, find.text('Huỷ'));
+    expect(api.calls.where((call) => call.startsWith('logout')), isEmpty);
+    await choose(tester, 'Work', 'Đăng xuất');
+    await tap(tester, find.widgetWithText(TextButton, 'Đăng xuất'));
+    expect(api.calls, contains('logout:Work:force'));
+  });
+
+  testWidgets('removing an alias account reports what was removed', (
+    tester,
+  ) async {
+    final api = MemoryAccounts([account('default'), busy('Work')])
+      ..result = const AccountActionResult(
+        removedAliases: ['work'],
+        aliasRemaining: true,
+      );
+    await mount(tester, api);
+    await tester.pumpAndSettle();
+    await choose(tester, 'Work', 'Xoá tài khoản & alias');
+    await tap(tester, find.text('Xoá tài khoản'));
+    expect(api.calls, contains('remove:Work:force'));
+    expect(find.textContaining('Đã xoá alias: work'), findsOneWidget);
+    expect(find.textContaining('hãy tự xoá trên server'), findsOneWidget);
+  });
+
+  testWidgets('login on a busy account closes its sessions first', (
+    tester,
+  ) async {
+    final api = MemoryAccounts([account('default'), busy('Work')]);
+    await mount(tester, api);
+    await tester.pumpAndSettle();
+    await choose(tester, 'Work', 'Đăng nhập lại / Đổi tài khoản');
+    await tap(tester, find.text('Huỷ'));
+    expect(api.calls, isNot(contains('close:Work')));
+    await choose(tester, 'Work', 'Đăng nhập lại / Đổi tài khoản');
+    await tester.tap(find.text('Đóng và đăng nhập'));
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(api.calls, contains('close:Work'));
+    expect(find.byType(CliLoginCard), findsOneWidget);
   });
 
   testWidgets(

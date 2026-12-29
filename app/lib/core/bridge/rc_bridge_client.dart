@@ -373,17 +373,42 @@ class RcBridgeClient {
 
   String _accountPath(String id) => '/accounts/${Uri.encodeComponent(id)}';
 
-  Future<void> hideAccount(String id) async {
-    await request('DELETE', _accountPath(id), query: {'mode': 'hide'});
-  }
+  /// [force] closes the account's running sessions first.
+  Future<AccountActionResult> hideAccount(String id, {bool force = false}) =>
+      _accountAction(
+        'DELETE',
+        _accountPath(id),
+        query: {'mode': 'hide', if (force) 'force': '1'},
+      );
+
+  Future<AccountActionResult> removeAccount(String id, {bool force = false}) =>
+      _accountAction(
+        'DELETE',
+        _accountPath(id),
+        query: {'mode': 'remove', if (force) 'force': '1'},
+      );
+
+  Future<AccountActionResult> closeAccountSessions(String id) =>
+      _accountAction('POST', '${_accountPath(id)}/close-sessions');
+
+  Future<AccountActionResult> _accountAction(
+    String method,
+    String path, {
+    Map<String, String> query = const {},
+  }) async => AccountActionResult.fromJson(
+    bridgeObject(await request(method, path, query: query)),
+  );
 
   Future<void> restoreAccount(String id) async {
     await request('POST', '${_accountPath(id)}/restore');
   }
 
-  Future<void> logoutAccount(String id) async {
-    await request('POST', '${_accountPath(id)}/logout');
-  }
+  Future<AccountActionResult> logoutAccount(String id, {bool force = false}) =>
+      _accountAction(
+        'POST',
+        '${_accountPath(id)}/logout',
+        query: {if (force) 'force': '1'},
+      );
 
   Future<ClaudeAccountQuota> claudeAccountUsage(String id) async {
     final decoded = await request('GET', '${_accountPath(id)}/usage');
