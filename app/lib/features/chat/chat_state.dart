@@ -22,6 +22,7 @@ class ChatState {
     this.olderCursor,
     this.connected = false,
     this.synchronizing = false,
+    this.retrying = false,
     this.resumeBlocked = false,
     this.recoveryPromptIds = const {},
     this.liveOnTerminal = false,
@@ -99,6 +100,9 @@ class ChatState {
   final String? olderCursor;
   final bool connected;
   final bool synchronizing;
+
+  /// A connection failure is being retried; nothing for the user to read.
+  final bool retrying;
   final bool resumeBlocked;
   final Set<String> recoveryPromptIds;
   final bool liveOnTerminal;
@@ -215,6 +219,7 @@ class ChatState {
     bool clearOlderCursor = false,
     bool? connected,
     bool? synchronizing,
+    bool? retrying,
     bool? resumeBlocked,
     Set<String>? recoveryPromptIds,
     bool? liveOnTerminal,
@@ -258,6 +263,7 @@ class ChatState {
     olderCursor: clearOlderCursor ? null : olderCursor ?? this.olderCursor,
     connected: connected ?? this.connected,
     synchronizing: synchronizing ?? this.synchronizing,
+    retrying: retrying ?? this.retrying,
     resumeBlocked: resumeBlocked ?? this.resumeBlocked,
     recoveryPromptIds: recoveryPromptIds ?? this.recoveryPromptIds,
     liveOnTerminal: liveOnTerminal ?? this.liveOnTerminal,

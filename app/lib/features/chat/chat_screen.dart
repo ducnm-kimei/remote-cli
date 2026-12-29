@@ -27,7 +27,6 @@ import '../../core/bridge/models.dart'
         TerminalQueueItem,
         TerminalQueueItemState;
 import '../../core/outbox/outbox_controller.dart';
-import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/orphan_question.dart';
 import '../../core/opencode/onboarding_models.dart' show ProviderModelInfo;
@@ -71,6 +70,7 @@ import 'voice_listening_bar.dart';
 import 'agent_timeline.dart';
 import 'chat_controls.dart';
 import 'chat_state.dart';
+import 'chat_status_line.dart';
 import 'message_time.dart';
 import 'message_view.dart';
 import 'model_picker.dart';
@@ -1571,7 +1571,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final automationError = ref.watch(
       sessionAutomationProvider(_key).select((automation) => automation.error),
     );
-    final permissionNotices = [?state.requestNotice, ?automationError];
+    // A bridge that has not received the flag yet is a connection problem.
+    final syncWarning =
+        automationError?.contains('bridge chưa nhận cờ mới') == true
+        ? automationError
+        : null;
+    final permissionNotices = [
+      ?state.requestNotice,
+      if (syncWarning == null) ?automationError,
+    ];
     final login = state.authRequired
         ? ref.watch(cliAuthProvider(widget.serverId))[widget.lane.backend]
         : null;
@@ -2251,6 +2259,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 child: LayoutBuilder(
                   builder: (context, constraints) => Column(
                     children: [
+                      ChatStatusLine(
+                        busy:
+                            !state.authRequired &&
+                            (!state.connected ||
+                                state.synchronizing ||
+                                state.loading ||
+                                state.retrying ||
+                                serverConnection.status ==
+                                    ConnectionStatus.reconnecting ||
+                                serverConnection.lostPaths.isNotEmpty),
+                        error: state.authRequired || recovering
+                            ? null
+                            : state.error,
+                        warning: syncWarning,
+                        onRetry: () {
+                          _controller.reconnect();
+                          unawaited(_controller.reload());
+                        },
+                      ),
                       if (widget.lane.backend != AgentBackendId.opencode)
                         BridgeKeychainWarning(serverId: widget.serverId),
                       if (widget.lane.backend != AgentBackendId.opencode)
@@ -2294,46 +2321,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             ],
                           ),
                         ),
-                      SlowNetworkNotice(connection: serverConnection),
-                      if (recovering &&
-                          (!state.connected || state.error != null) &&
-                          serverConnection.status !=
-                              ConnectionStatus.reconnecting)
-                        const Text('Đang nối lại…'),
-                      if (serverConnection.status ==
-                          ConnectionStatus.reconnecting)
-                        ReconnectingBanner(
-                          connection: serverConnection,
-                          onRetry: () => ref
-                              .read(connectionManagerProvider.notifier)
-                              .retryNow(widget.serverId),
-                        ),
-                      if (!recovering &&
-                          !state.connected &&
-                          serverConnection.status !=
-                              ConnectionStatus.reconnecting)
-                        Padding(
-                          key: const ValueKey('chat-disconnected'),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          child: Column(
-                            children: [
-                              Text(
-                                'Mất kết nối ${widget.lane.backend.label}. Hãy thử kết nối lại.',
-                              ),
-                              TextButton(
-                                onPressed: _controller.reconnect,
-                                child: const Text('Kết nối lại'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      if (state.connected &&
-                          state.synchronizing &&
-                          state.error == null)
-                        const Text('Đang đồng bộ lại với server…'),
                       if (state.resumeBlocked)
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -2350,24 +2337,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 child: const Text(
                                   'Tiếp tục phiên (bỏ lượt chờ quyền)',
                                 ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      if (state.loading) const LinearProgressIndicator(),
-                      if (state.error case final error?
-                          when !state.authRequired && !recovering)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Column(
-                            children: [
-                              Text(error),
-                              TextButton(
-                                key: const ValueKey('chat-reload'),
-                                onPressed: state.loading
-                                    ? null
-                                    : _controller.reload,
-                                child: const Text('Thử lại'),
                               ),
                             ],
                           ),

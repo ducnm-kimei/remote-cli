@@ -404,7 +404,7 @@ void main() {
 
     fake.eventsGate = Completer<void>();
     await fake.dropEvents();
-    await until(() => chat.read().synchronizing && chat.read().error != null);
+    await until(() => chat.read().synchronizing && chat.read().retrying);
     container.read(automationForegroundProvider.notifier).set(true);
     await automation.settled('claude:permission-1');
     await container.pump();
@@ -488,7 +488,7 @@ void main() {
 
     fake.eventsGate = Completer<void>();
     await fake.dropEvents();
-    await until(() => chat.read().synchronizing && chat.read().error != null);
+    await until(() => chat.read().synchronizing && chat.read().retrying);
     expect(progress.read(), 0);
     fake.eventsGate!.complete();
     await until(() => chat.read().canReply && chat.read().busy);
@@ -531,7 +531,7 @@ void main() {
 
       fake.eventsGate = Completer<void>();
       await fake.dropEvents();
-      await until(() => chat.read().synchronizing && chat.read().error != null);
+      await until(() => chat.read().synchronizing && chat.read().retrying);
       fake.eventsGate!.complete();
       await until(() => chat.read().canReply);
       await fake.ask(); // The bridge does not republish a completed native ID.

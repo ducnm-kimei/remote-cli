@@ -100,7 +100,7 @@ void main() {
       expect(offline.thinking, isFalse);
       expect(offline.requests, hasLength(1));
       expect(find.byKey(const ValueKey('pending-activity')), findsNothing);
-      expect(find.text('Kết nối lại'), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-status-line')), findsOneWidget);
       // Replies are never blocked: offline taps are stored and retried.
       for (final choice in PermissionReply.values) {
         expect(
@@ -307,7 +307,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     final state = container.read(chatControllerProvider(chatKey));
     expect(state.connected, isTrue);
-    expect(state.error, contains('hết thời gian chờ'));
-    expect(find.text('Kết nối lại'), findsNothing);
+    expect(state.error, isNull);
+    expect(state.retrying, isTrue);
+    expect(find.text('Thử lại'), findsNothing);
   });
 }

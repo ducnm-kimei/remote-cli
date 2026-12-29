@@ -221,6 +221,7 @@ void main() {
       final result = history.stream.expand((bytes) => bytes).toList();
       await tester.pump();
       await tester.pump(const Duration(seconds: 30));
+      await tester.pump(SshPath.verifyTimeout);
       gate.complete(fresh);
       await tester.pump();
       expect(
@@ -241,11 +242,15 @@ void main() {
       final fresh = FakeSshConnection();
       var prompts = 0;
       var replies = 0;
+      Wire? sending;
       Future<SshForwardChannel> forward(bool replacement) async {
         late Wire wire;
         wire = Wire((bytes) {
           final text = utf8.decode(bytes);
-          if (text.contains('/prompt ')) prompts++;
+          if (text.contains('/prompt ')) {
+            prompts++;
+            sending = wire;
+          }
           if (text.contains('/reply ')) replies++;
           if (replacement) wire.respond('{}');
         });
@@ -269,8 +274,14 @@ void main() {
       ssh.urgent.replace('network_changed');
       gate.complete(fresh);
       await tester.pump();
-      await tester.runAsync(() => sent);
       expect(await tester.runAsync(() => replied), isNotEmpty);
+      // The prompt in flight keeps its socket until the answer arrives.
+      expect(old.closed, isFalse);
+      sending!.respond('{}');
+      expect(await tester.runAsync(() => sent), isNotEmpty);
+      prompt.destroy();
+      await tester.pump();
+      expect(old.closed, isTrue);
       expect(prompts, 1);
       expect(replies, 2);
       await tester.runAsync(ssh.close);

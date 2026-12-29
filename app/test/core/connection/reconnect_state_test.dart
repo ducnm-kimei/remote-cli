@@ -250,13 +250,28 @@ void main() {
       await flush();
       expect(clients.single.checks, 0);
       final client = manager.clientFor(serverId);
+      // A socket that still answers is kept across a connectivity change.
       manager.networkChanged([ConnectivityResult.mobile]);
       await manager.checkHealth(serverId);
+      await flush();
+      expect(connector.calls, 2);
       expect(state().status, ConnectionStatus.ready);
+      void breakSockets() {
+        for (final socket in connector.sockets) {
+          socket.onPing = () async =>
+              throw const SocketException('old network');
+        }
+      }
+
+      breakSockets();
       manager.networkChanged([ConnectivityResult.none]);
       await flush();
-      expect(connector.calls, 4);
+      expect(connector.calls, 2);
       manager.networkChanged([ConnectivityResult.wifi]);
+      await flush();
+      expect(connector.calls, 4);
+      breakSockets();
+      manager.networkChanged([ConnectivityResult.mobile]);
       await flush();
       expect(connector.calls, 6);
       expect(manager.clientFor(serverId), same(client));
@@ -311,7 +326,7 @@ void main() {
       }
       await manager.checkHealth(serverId);
       expect(clients.single.checks, 2);
-      expect(ssh.pings, 1);
+      expect(ssh.pings, 2);
       expect(state().status, ConnectionStatus.ready);
       expect(retries, isEmpty);
       manager.retryNow(serverId);
@@ -331,7 +346,7 @@ void main() {
         if (ssh.pings == 1) throw TimeoutException('delayed main isolate');
       };
       await manager.checkHealth(serverId);
-      expect(ssh.pings, 1);
+      expect(ssh.pings, 2);
       expect(state().status, ConnectionStatus.ready);
       expect(retries, isEmpty);
     },

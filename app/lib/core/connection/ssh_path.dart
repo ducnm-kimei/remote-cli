@@ -31,6 +31,7 @@ class SshPath {
     required this.onChange,
     required this.onEvent,
     this.beforeRetire,
+    this.drain,
     SshConnection? initial,
   }) {
     if (initial != null) _adopt(initial);
@@ -41,6 +42,7 @@ class SshPath {
   final void Function() onChange;
   final void Function(SshPathEvent) onEvent;
   final Future<void> Function(SshConnection next)? beforeRetire;
+  final Future<void> Function(SshConnection previous)? drain;
   final changes = StreamController<void>.broadcast(sync: true);
   SshConnection? active;
   SshKeepalive? _monitor;
@@ -58,6 +60,8 @@ class SshPath {
   final _stopped = Completer<void>();
   Future<void>? _closing;
   int revision = 0;
+  SshConnection? _verifying;
+  static const verifyTimeout = Duration(seconds: 4);
   bool get recovering => _candidate != null;
 
   void _record(String reason) =>
@@ -75,7 +79,8 @@ class SshPath {
         await ssh.probe();
         received(ssh);
       },
-      onLost: () => replace('silent_30s'),
+      // The silence timer is also overdue after iOS suspends the process.
+      onLost: () => unawaited(verify('silent_30s')),
       onSlow: (value) {
         if (_closed || !identical(active, ssh)) return;
         slow = value;
@@ -128,6 +133,27 @@ class SshPath {
     unawaited(
       ssh.probe().then<void>((_) => received(ssh), onError: (Object _) {}),
     );
+  }
+
+  /// Replaces the socket only if it fails a real ping. Connectivity events and
+  /// overdue timers do not prove that the connection is gone.
+  Future<void> verify(String reason) async {
+    final ssh = active;
+    if (_closed) return;
+    if (ssh == null) return replace(reason);
+    if (identical(_verifying, ssh)) return;
+    _verifying = ssh;
+    try {
+      await ssh.probe().timeout(verifyTimeout);
+      if (_closed || !identical(active, ssh)) return;
+      _record('probe_ok');
+      received(ssh);
+    } catch (_) {
+      if (_closed || !identical(active, ssh)) return;
+      replace(reason);
+    } finally {
+      if (identical(_verifying, ssh)) _verifying = null;
+    }
   }
 
   void replace(String reason) {
@@ -186,6 +212,9 @@ class SshPath {
           changes.add(null);
           onChange();
           // Notify subscribers before retiring the previous SSH socket.
+          if (previous != null && drain != null) {
+            await Future.any([drain!(previous), _stopped.future]);
+          }
         } finally {
           if (previous != null && _retiring.contains(previous)) {
             await _closeSocket(previous);
