@@ -1619,8 +1619,16 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
         if (available) retryNow(entry.key);
       } else {
         if (available && (hadConnectivity || restored)) {
-          entry.value.routes?.urgent.replace('network_changed');
-          entry.value.routes?.bulk.replace('network_changed');
+          final routes = entry.value.routes;
+          if (routes == null) continue;
+          // Wake event streams waiting out a backoff, even if SSH is kept.
+          _transportRetries.add(entry.key);
+          unawaited(routes.urgent.verify('network_changed'));
+          if (routes.bulk.active != null) {
+            unawaited(routes.bulk.verify('network_changed'));
+          } else {
+            routes.bulk.replace('network_changed');
+          }
         }
       }
     }

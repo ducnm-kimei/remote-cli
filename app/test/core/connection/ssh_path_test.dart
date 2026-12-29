@@ -51,6 +51,9 @@ void main() {
     await tester.pump(const Duration(seconds: 19));
     expect(opens, 0);
     await tester.pump(const Duration(seconds: 1));
+    // One last ping before racing.
+    expect(opens, 0);
+    await tester.pump(SshPath.verifyTimeout);
     expect(opens, 1);
     expect(old.closed, isFalse);
     expect(path.lost, isFalse);
@@ -90,6 +93,7 @@ void main() {
   ) async {
     setup();
     await tester.pump(const Duration(seconds: 30));
+    await tester.pump(SshPath.verifyTimeout);
     final fresh = FakeSshConnection();
     replacement.complete(fresh);
     await tester.pump();

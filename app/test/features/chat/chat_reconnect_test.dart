@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/features/chat/chat_status_line.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/features/chat/chat_controller.dart';
@@ -70,7 +71,8 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 700));
-      expect(find.text('Đang kết nối lại… (lần 2)'), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-status-line')), findsOneWidget);
+      expect(find.textContaining('Đang kết nối lại'), findsNothing);
       expect(find.bySemanticsLabel('Đang kết nối lại'), findsOneWidget);
       expect(find.byKey(const ValueKey('chat-disconnected')), findsNothing);
       expect(find.textContaining('Claude đang chờ'), findsNothing);
@@ -82,7 +84,9 @@ void main() {
         container.read(chatControllerProvider(chatKey).notifier),
         same(chat),
       );
-      await tester.tap(find.text('Thử ngay'));
+      await tester.pump(ChatStatusLine.patience);
+      await tester.tap(find.text('Thử lại'));
+      await tester.pump();
       expect(manager.retryCalls, ['server']);
 
       final replacement = FakeChatClient()
@@ -96,7 +100,7 @@ void main() {
         const ServerConnection(status: ConnectionStatus.ready),
       );
       await tester.pumpAndSettle();
-      expect(find.text('Đang kết nối lại… (lần 2)'), findsNothing);
+      expect(find.bySemanticsLabel('Đang kết nối lại'), findsNothing);
       expect(scroll.offset, closeTo(offset, 2));
       expect(text.text, 'Bản nháp giữ nguyên');
       expect(replacement.historyDirectories, ['/project']);
@@ -130,8 +134,8 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('chat-disconnected')), findsOneWidget);
-    expect(find.textContaining('Mất kết nối opencode'), findsOneWidget);
+    expect(find.byKey(const ValueKey('chat-status-line')), findsOneWidget);
+    expect(find.textContaining('Mất kết nối'), findsNothing);
     expect(find.textContaining('Claude'), findsNothing);
   });
 }

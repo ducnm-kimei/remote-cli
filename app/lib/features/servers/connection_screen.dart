@@ -20,6 +20,7 @@ import 'server_repository.dart';
 
 String _reconnectReason(String reason) => switch (reason) {
   'silent_30s' => 'Im lặng 30 giây',
+  'probe_ok' => 'Đường cũ vẫn sống, giữ nguyên',
   'socket_closed' => 'Socket đóng',
   'network_changed' => 'Thiết bị đổi mạng',
   'old_recovered' => 'Giữ đường cũ đã hồi phục',

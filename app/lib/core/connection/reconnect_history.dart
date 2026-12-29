@@ -8,6 +8,7 @@ import 'ssh_path.dart';
 
 const _reasons = {
   'silent_30s',
+  'probe_ok',
   'socket_closed',
   'network_changed',
   'old_recovered',

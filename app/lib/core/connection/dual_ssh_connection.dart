@@ -67,12 +67,14 @@ class DualSshConnection
       onChange: onChange,
       onEvent: onEvent,
       beforeRetire: _primeEvents,
+      drain: _drain,
     );
     bulk = SshPath(
       kind: SshPathKind.bulk,
       connect: connect,
       onChange: onChange,
       onEvent: onEvent,
+      drain: _drain,
     );
   }
 
@@ -111,6 +113,18 @@ class DualSshConnection
     ]);
   }
 
+  /// A request that cannot be replayed (a prompt, an upload) finishes on the
+  /// socket that carries it before that socket is retired.
+  Future<void> _drain(SshConnection previous) => Future.wait([
+    for (final channel in _channels)
+      if (!channel._replay &&
+          !channel._sse &&
+          identical(channel._ssh, previous))
+        channel._finished.future,
+  ]).timeout(drainTimeout, onTimeout: () => const []);
+
+  static const drainTimeout = Duration(seconds: 30);
+
   void startBulk() {
     _ready = true;
     bulk.startBulk();
@@ -125,7 +139,13 @@ class DualSshConnection
   @override
   Future<void> get done => _done.future;
   @override
-  Future<void> ping() async => urgent.probe();
+  Future<void> ping() async {
+    final ssh = urgent.active;
+    if (ssh == null) throw const SocketException('SSH đang nối lại.');
+    await ssh.probe().timeout(SshPath.verifyTimeout);
+    urgent.received(ssh);
+  }
+
   @override
   Future<SshForwardChannel> forwardLocal(String host, int port) async {
     if (_closed) throw const SocketException('SSH đã đóng.');
@@ -352,11 +372,12 @@ class _RoutedChannel implements SshForwardChannel {
             // a mutation already using the fallback must finish on that socket.
             if (_priority || lane.kind != SshPathKind.bulk || !_replay) return;
           }
-          if (_sse || !_replay) {
+          if (_sse) {
             destroy();
-          } else {
+          } else if (_replay) {
             unawaited(_open());
           }
+          // Anything else stays on its socket; see [DualSshConnection._drain].
         }),
       );
     }
@@ -387,6 +408,8 @@ class _RoutedChannel implements SshForwardChannel {
   }
 
   SshPath? _path;
+  SshConnection? _ssh;
+  final _finished = Completer<void>();
   Future<void> _open() async {
     final epoch = ++_epoch;
     _channel?.destroy();
@@ -406,6 +429,7 @@ class _RoutedChannel implements SshForwardChannel {
         return;
       }
       _channel = channel;
+      _ssh = ssh;
       _remote = channel.stream.listen(
         (bytes) {
           if (_closed || epoch != _epoch) return;
@@ -463,6 +487,7 @@ class _RoutedChannel implements SshForwardChannel {
       unawaited(subscription.cancel());
     }
     owner._channels.remove(this);
+    _finished.complete();
     _response.clear();
     unawaited(_output.close());
   }

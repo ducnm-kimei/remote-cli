@@ -108,7 +108,8 @@ void main() {
         ConnectionStatus.ready,
       );
       expect(container.read(chatControllerProvider(chatKey)).connected, isTrue);
-      expect(find.textContaining('luồng sự kiện bị gián đoạn'), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-status-line')), findsOneWidget);
+      expect(find.textContaining('luồng sự kiện'), findsNothing);
       expect(find.textContaining('Đang kết nối lại…'), findsNothing);
       await tester.pump(const Duration(seconds: 1));
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -143,8 +144,9 @@ void main() {
       expect(streams, hasLength(4));
       streams.last.emit(const OpencodeEvent(type: 'server.connected'));
       await tester.pumpAndSettle();
-      expect(connector.calls, 4);
-      expect(ssh.closed, isTrue);
+      // SSH still answers, so only the event stream is reopened.
+      expect(connector.calls, 2);
+      expect(ssh.closed, isFalse);
       expect(
         logs.any((line) => line.contains('step=ssh result=ok elapsedMs=')),
         isTrue,

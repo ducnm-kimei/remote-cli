@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -130,6 +131,9 @@ class ChatController extends Notifier<ChatState> {
   bool _sseHealthy = true;
   int _sseEpoch = 0;
   String? _streamError;
+  Timer? _readRetry;
+  int _readRetries = 0;
+  static const _retryDelays = [1, 2, 5, 10, 30];
   final _sends = <String, Future<bool>>{};
   int _stopRevision = 0;
 
@@ -299,6 +303,7 @@ class ChatController extends Notifier<ChatState> {
   }
 
   void _stopTimers() {
+    _stopReadRetry();
     _pendingPoll?.cancel();
     for (final timer in _replyTimers.values) {
       timer.cancel();
@@ -363,7 +368,9 @@ class ChatController extends Notifier<ChatState> {
     // "GET /session/{id}/message: mất kết nối HTTP" would stay on screen for
     // the whole reconnect window even though recovery is already underway.
     _failures.clear();
+    _stopReadRetry();
     state = state.copyWith(
+      retrying: false,
       connected: client != null,
       synchronizing: client != null,
       loading: false,
@@ -1040,7 +1047,9 @@ class ChatController extends Notifier<ChatState> {
 
   void _discardReadFailures() {
     _failures.clear();
+    _stopReadRetry();
     state = state.copyWith(
+      retrying: false,
       error: _outboxError,
       clearError: _outboxError == null,
     );
@@ -1051,15 +1060,55 @@ class ChatController extends Notifier<ChatState> {
       _discardReadFailures();
       return;
     }
+    // Connection trouble is retried quietly; anything else needs to be read.
+    final readable = _failures.values.any((failure) => !_transient(failure))
+        ? '${backendForSession(key.sessionId).label}: ${_failures.values.join(' ')} Bấm Thử lại để phục hồi.'
+        : null;
+    final retrying =
+        readable == null && (_streamError != null || _failures.isNotEmpty);
     state = state.copyWith(
-      error:
-          _streamError ??
-          (_failures.isEmpty
-              ? _outboxError
-              : '${backendForSession(key.sessionId).label}: ${_failures.values.join(' ')} Bấm Thử lại để phục hồi.'),
-      clearError:
-          _streamError == null && _failures.isEmpty && _outboxError == null,
+      retrying: retrying,
+      error: readable ?? _outboxError,
+      clearError: readable == null && _outboxError == null,
     );
+    if (_failures.isEmpty) {
+      _stopReadRetry();
+    } else if (retrying) {
+      _scheduleReadRetry();
+    }
+  }
+
+  bool _transient(OpencodeRequestFailure failure) =>
+      const {
+        'timeout',
+        'socket',
+        'transport',
+        'snapshot_overlap',
+      }.contains(failure.kind) ||
+      const {502, 503, 504}.contains(failure.statusCode);
+
+  void _scheduleReadRetry() {
+    if (_readRetry != null) return;
+    final delay = _retryDelays[min(_readRetries, _retryDelays.length - 1)];
+    _readRetry = Timer(Duration(seconds: delay), () async {
+      _readRetries++;
+      final generation = _generation;
+      final options = _failures.keys.any((key) => key.contains('/config'));
+      await refresh(silent: true);
+      final client = _client;
+      if (options && client != null && _current(generation)) {
+        await _loadOptions(client, generation);
+      }
+      if (!_current(generation)) return;
+      _readRetry = null;
+      _showReadFailures();
+    });
+  }
+
+  void _stopReadRetry() {
+    _readRetry?.cancel();
+    _readRetry = null;
+    _readRetries = 0;
   }
 
   void _applyRequests<T extends ChatRequest>(

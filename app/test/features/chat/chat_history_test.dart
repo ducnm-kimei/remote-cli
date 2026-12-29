@@ -153,10 +153,7 @@ void main() {
     await refresh.timeout(const Duration(seconds: 3));
     expect(client.counts['message'], 3);
     expect(state().messages.single.text, 'pong');
-    expect(
-      state().error,
-      contains('GET /session/ses_chat/message: HTTP 503 (3 lần)'),
-    );
+    expect(state().retrying, isTrue);
     expect(state().loading, isFalse);
     expect(jsonEncode(diagnostics), isNot(contains('private-response-marker')));
     client.history = [textMessage('msg_a', 'pong!')];
@@ -189,7 +186,7 @@ void main() {
         (_) => const HttpException('tunnel closed'),
       );
       await controller().refresh().timeout(const Duration(seconds: 3));
-      expect(state().error, contains('mất kết nối HTTP (3 lần)'));
+      expect(state().retrying, isTrue);
       expect(state().messages.single.text, 'Giữ lại');
 
       lanes.emitEvent(chatEvent('reconnecting'));
@@ -261,7 +258,7 @@ void main() {
       client.counts.clear();
       await controller().refresh().timeout(const Duration(seconds: 3));
       expect(client.counts['message'], 3);
-      expect(state().error, contains('hết thời gian chờ (3 lần)'));
+      expect(state().retrying, isTrue);
       expect(state().messages.single.text, 'Giữ lại');
       gate.complete();
     },
@@ -649,10 +646,7 @@ void main() {
     await refreshing.timeout(const Duration(seconds: 3));
     expect(client.messageCalls, hasLength(3));
     expect(state().messages.single.text, 'po');
-    expect(
-      state().error,
-      contains('GET /session/{id}/message/msg_a: hết thời gian chờ (3 lần)'),
-    );
+    expect(state().retrying, isTrue);
     repair.complete(textMessage('msg_a', 'pong'));
     client.page = (_, _) async => page;
     await controller().reload().timeout(const Duration(seconds: 3));
@@ -693,10 +687,7 @@ void main() {
     await refreshing.timeout(const Duration(seconds: 3));
     expect(confirmations, 2);
     expect(state().messages.single.text, 'pong!!');
-    expect(
-      state().error,
-      contains('tin nhắn đang thay đổi, cần đồng bộ lại (2 lần)'),
-    );
+    expect(state().retrying, isTrue);
     client.page = (_, _) async =>
         MessagePage(messages: [textMessage('msg_a', 'pong!!')]);
     client.messageSnapshot = (_) async => textMessage('msg_a', 'pong!!');
