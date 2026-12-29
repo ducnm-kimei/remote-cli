@@ -162,6 +162,23 @@ final retryBridgeDiscoveryProvider = Provider.family<void Function(), String>((
   };
 });
 
+/// Manual "reconnect" from a CLI chat: reopens a missing bridge, otherwise
+/// rediscovers the CLIs on the live one.
+final reviveBridgeProvider = Provider.family<void Function(), String>((
+  ref,
+  serverId,
+) {
+  return () {
+    final transport = ref.read(bridgeTransportProvider(serverId));
+    if (transport.isLoading) return;
+    if (transport.hasError || transport.value == null) {
+      ref.invalidate(bridgeTransportProvider(serverId));
+    } else {
+      ref.read(retryBridgeDiscoveryProvider(serverId))();
+    }
+  };
+});
+
 bool isTemporaryBridgeFailure(Object error) => switch (error) {
   BridgeOpenException(:final status, :final code) =>
     status == null
@@ -317,10 +334,20 @@ final bridgeTransportProvider = FutureProvider.family<RcBridgeConnection?, Strin
         recovered = true;
         if (failedTemporarily) retryAfterRecovery();
       });
+  // Manual reconnect and app resume: don't wait out the backoff.
+  final retries = ref
+      .read(connectionManagerProvider.notifier)
+      .transportRetries
+      .listen((id) {
+        if (id == serverId && opened == null && failedTemporarily) {
+          retryAfterRecovery();
+        }
+      });
   ref.onDispose(() {
     retry?.cancel();
     opened?.client.onConnectionFailure = null;
     unawaited(recovery.cancel());
+    unawaited(retries.cancel());
     if (opened case final connection?) unawaited(owner.close(connection));
   });
   try {
@@ -353,9 +380,9 @@ final bridgeTransportProvider = FutureProvider.family<RcBridgeConnection?, Strin
           budget.timedRetries++;
           ref.invalidateSelf();
         });
-      } else if (budget.transportRetries > 0) {
-        // A previously established bridge must keep recovering after a
-        // long suspension, even when SSH's keepalive still answers.
+      } else {
+        // Nothing else reopens the bridge while SSH stays ready, so giving up
+        // would leave every CLI chat disconnected until a manual refresh.
         retry = Timer(_bridgeTransportBackoff.last, ref.invalidateSelf);
       }
     }

@@ -122,6 +122,7 @@ class BridgeAccount {
           json['isDefault'] == true ||
           (json['configDir'] as String).endsWith('/.claude'),
       busy = json['busy'] == true,
+      forceClose = json['forceClose'] == true,
       sessionCount = json['sessionCount'] as int?,
       defaultModel =
           json['defaultModel'] as String? ?? json['model'] as String?,
@@ -147,9 +148,44 @@ class BridgeAccount {
   final bool hidden;
   final bool isDefault;
   final bool busy;
+
+  /// The bridge can close this account's sessions and remove its aliases.
+  final bool forceClose;
   final int? sessionCount;
   final String? defaultModel;
   final BridgeAccountLimit? limit;
+}
+
+/// What a force close or alias removal reported back.
+class AccountActionResult {
+  const AccountActionResult({
+    this.problems = const [],
+    this.removedAliases = const [],
+    this.aliasRemaining = false,
+  });
+
+  factory AccountActionResult.fromJson(Map<String, dynamic> json) {
+    final problems = <String>{};
+    for (final key in ['warnings', 'errors', 'closeWarnings', 'closeErrors']) {
+      if (json[key] case final List<dynamic> rows) {
+        for (final row in rows) {
+          if (row case {'message': final String message}) problems.add(message);
+        }
+      }
+    }
+    return AccountActionResult(
+      problems: problems.toList(),
+      removedAliases: [
+        if (json['removedAliases'] case final List<dynamic> names)
+          ...names.whereType<String>(),
+      ],
+      aliasRemaining: json['aliasRemaining'] == true,
+    );
+  }
+
+  final List<String> problems;
+  final List<String> removedAliases;
+  final bool aliasRemaining;
 }
 
 class AntigravityAccount {
