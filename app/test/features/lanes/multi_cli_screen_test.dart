@@ -51,6 +51,7 @@ void main() {
     bool withAccounts = false,
     bool singleAccounts = false,
     bool withCodex = false,
+    String? laneError,
   }) async {
     usePhoneViewport(tester);
     tester.view.physicalSize = const Size(430, 1100);
@@ -191,6 +192,7 @@ void main() {
                   OpencodeProject(id: 'fixture', worktree: '/workspace/demo'),
               ],
               lanes: {oc.id: oc},
+              error: laneError,
             ),
           ),
         ),
@@ -230,6 +232,31 @@ void main() {
     }
     return container;
   }
+
+  testWidgets('a broken OpenCode stream is named and hidden from other CLIs', (
+    tester,
+  ) async {
+    final container = await setup(
+      tester,
+      laneError: 'OpenCode: luồng sự kiện bị gián đoạn. Đang thử lại…',
+    );
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: GlobalLanesScreen()),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Mac mini: OpenCode · Đang nối lại…'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('cli-filter-claude')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('chat-status-line')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('cli-filter-opencode')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('chat-status-line')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'CLI selection shows detection, multi-select and installer consent',

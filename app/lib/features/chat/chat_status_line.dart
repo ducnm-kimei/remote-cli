@@ -10,12 +10,16 @@ class ChatStatusLine extends StatefulWidget {
     required this.busy,
     required this.onRetry,
     this.error,
+    this.busyLabel,
     this.warning,
     this.onAutoRetry,
   });
 
   final bool busy;
   final String? error;
+
+  /// Names what is being retried, next to the spinner.
+  final String? busyLabel;
 
   /// Kept behind an icon: the bridge may still be acting on an old setting.
   final String? warning;
@@ -99,7 +103,11 @@ class _ChatStatusLineState extends State<ChatStatusLine> {
 
   @override
   Widget build(BuildContext context) {
-    final message = widget.error ?? (_overdue ? 'Chưa kết nối được' : null);
+    final message =
+        widget.error ??
+        (_overdue
+            ? [?widget.busyLabel, 'Chưa kết nối được'].join(' · ')
+            : null);
     final warning = widget.warning;
     if (!widget.busy && message == null && warning == null) {
       return const SizedBox.shrink();
@@ -111,7 +119,7 @@ class _ChatStatusLineState extends State<ChatStatusLine> {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           // A failure replaces the spinner; retries keep going underneath.
-          if (widget.busy && message == null)
+          if (widget.busy && message == null) ...[
             const SizedBox.square(
               dimension: 18,
               child: CircularProgressIndicator(
@@ -119,6 +127,18 @@ class _ChatStatusLineState extends State<ChatStatusLine> {
                 semanticsLabel: 'Đang kết nối lại',
               ),
             ),
+            if (widget.busyLabel case final label?) ...[
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  '$label · Đang nối lại…',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            ],
+          ],
           if (message != null) ...[
             const SizedBox(width: 8),
             Flexible(

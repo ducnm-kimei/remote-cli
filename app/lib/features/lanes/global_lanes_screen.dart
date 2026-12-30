@@ -706,9 +706,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     ),
   );
 
-  /// Connection trouble is one spinner; only what the user must act on is text.
+  /// Connection trouble is one spinner naming the backend that is down, so a
+  /// broken OpenCode does not read as a broken server. A CLI filter hides the
+  /// trouble of the other backends.
   Widget _statusLine(List<_ServerLanes> servers, String? selectedFilter) {
     final retrying = <String>[];
+    final reload = <String>[];
     final readable = <String>[];
     for (final server in servers) {
       final id = server.profile.id;
@@ -716,25 +719,52 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       if (selectedFilter != null && selectedFilter != id) continue;
       if (error == null || ref.watch(laneRecoveryNoticeProvider(id))) continue;
       final rest = readableListError(error);
-      if (rest == null) {
-        retrying.add(id);
-      } else {
+      if (rest != null) {
         readable.add('${server.profile.name}: $rest');
+        continue;
       }
+      final sources = retriedListSources(error)
+        ..removeWhere(
+          (source, _) => switch (source) {
+            ListRetrySource.opencode =>
+              _backendFilter != null &&
+                  _backendFilter != AgentBackendId.opencode,
+            ListRetrySource.bridge => _backendFilter == AgentBackendId.opencode,
+            ListRetrySource.list => false,
+          },
+        );
+      if (sources.isEmpty) continue;
+      final names = [
+        for (final source in sources.keys)
+          switch (source) {
+            ListRetrySource.opencode => 'OpenCode',
+            ListRetrySource.bridge => 'rc-bridge',
+            ListRetrySource.list => 'Danh sách session',
+          },
+      ].join(', ');
+      retrying.add(
+        selectedFilter == null ? '${server.profile.name}: $names' : names,
+      );
+      if (sources.containsValue(true)) reload.add(id);
     }
     return ChatStatusLine(
       busy: retrying.isNotEmpty,
+      busyLabel: retrying.isEmpty ? null : retrying.join('; '),
       error: readable.isEmpty ? null : readable.join('\n'),
       onRetry: () => unawaited(_refreshSessions(selectedFilter)),
-      onAutoRetry: () {
-        for (final id in retrying) {
-          unawaited(
-            ref
-                .read(lanesControllerProvider(id).notifier)
-                .refresh(silent: true),
-          );
-        }
-      },
+      // Event streams reconnect on their own backoff; reloading the list would
+      // only add load.
+      onAutoRetry: reload.isEmpty
+          ? null
+          : () {
+              for (final id in reload) {
+                unawaited(
+                  ref
+                      .read(lanesControllerProvider(id).notifier)
+                      .refresh(silent: true),
+                );
+              }
+            },
     );
   }
 
