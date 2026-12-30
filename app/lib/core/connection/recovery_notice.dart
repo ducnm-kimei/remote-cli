@@ -102,3 +102,33 @@ String? readableListError(String error) {
   final rest = error.replaceAll(_retriedListErrors, '').trim();
   return rest.isEmpty ? null : rest;
 }
+
+/// Which part of a server the app is retrying by itself.
+enum ListRetrySource {
+  /// The native OpenCode server.
+  opencode,
+
+  /// rc-bridge: every other CLI.
+  bridge,
+
+  /// The list as a whole; the error does not name a backend.
+  list,
+}
+
+/// Sources of the transient errors [readableListError] takes out. The value is
+/// true when loading the list again can clear the error; a broken event stream
+/// only recovers through its own reconnect.
+Map<ListRetrySource, bool> retriedListSources(String error) {
+  final sources = <ListRetrySource, bool>{};
+  for (final match in _retriedListErrors.allMatches(error)) {
+    final text = match[0]!;
+    final source = text.startsWith('OpenCode:') || text.startsWith('opencode (')
+        ? ListRetrySource.opencode
+        : text.startsWith('rc-bridge:') || text.startsWith('rc-bridge (')
+        ? ListRetrySource.bridge
+        : ListRetrySource.list;
+    final reload = !text.contains('luồng sự kiện');
+    sources.update(source, (old) => old || reload, ifAbsent: () => reload);
+  }
+  return sources;
+}

@@ -30,7 +30,12 @@ class BackendRecovery {
     onFailure();
     final delay = delayFor(_failures++);
     log('reason=sse retry=$_failures delayMs=${delay.inMilliseconds}');
-    _timer = Timer(delay, retryNow);
+    _timer = Timer(delay, () {
+      // Clear a fired timer even when retryNow is a no-op: a slow attempt may
+      // still be running, and its own failure must be able to schedule again.
+      _timer = null;
+      retryNow();
+    });
   }
 
   void connected() {

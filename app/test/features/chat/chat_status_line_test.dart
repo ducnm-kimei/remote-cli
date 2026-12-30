@@ -81,4 +81,41 @@ void main() {
       'rc-bridge: Token không hợp lệ.',
     );
   });
+
+  testWidgets('names what is being retried', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ChatStatusLine(
+            busy: true,
+            busyLabel: 'OpenCode',
+            onRetry: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('OpenCode · Đang nối lại…'), findsOneWidget);
+    await tester.pump(ChatStatusLine.patience);
+    expect(find.text('OpenCode · Chưa kết nối được'), findsOneWidget);
+  });
+
+  test('tells which backend a retried list error belongs to', () {
+    expect(
+      retriedListSources('OpenCode: luồng sự kiện bị gián đoạn. Đang thử lại…'),
+      {ListRetrySource.opencode: false},
+    );
+    expect(
+      retriedListSources(
+        'rc-bridge: luồng sự kiện của CLI bị gián đoạn. Đang thử lại… '
+        'rc-bridge (Claude Code): không tải được danh sách. Hãy thử lại.',
+      ),
+      {ListRetrySource.bridge: true},
+    );
+    expect(
+      retriedListSources(
+        'Không tải được danh sách lane. Kéo xuống để thử lại.',
+      ),
+      {ListRetrySource.list: true},
+    );
+  });
 }
