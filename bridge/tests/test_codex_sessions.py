@@ -786,6 +786,84 @@ class CodexSessionsTest(unittest.TestCase):
         self.done(sid)
         self.assertTrue(self.bridge.runtimes[sid].successful_completion)
 
+    def test_slow_relation_check_during_idle_archive_keeps_the_bridge_responsive(self):
+        sid = self.native_thread()
+        self.assertEqual(self.request("GET", "/sessions/" + sid)[0], 200)
+        with self.bridge.lock:
+            self.bridge.db.execute("UPDATE session_flags SET viewed_at=0")
+            self.bridge.db.commit()
+        self.bridge.auto_archive_minutes = 1
+        entered, release, result = threading.Event(), threading.Event(), []
+
+        def slow(session, except_opened=None):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            return False
+
+        with mock.patch.object(self.bridge, "relation_protected", side_effect=slow):
+            worker = threading.Thread(target=lambda: result.append(self.bridge.codex.archive_inactive()))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                free = self.bridge.lock.acquire(timeout=1)
+                if free:
+                    self.bridge.lock.release()
+                self.assertTrue(free, "Bridge.lock is held during a relation check")
+                started = time.monotonic()
+                code, info = self.request("GET", "/info?auth=false")
+                self.assertEqual(code, 200)
+                self.assertFalse(info.get("stale"))
+                self.assertLess(time.monotonic() - started, 2)
+                # A second pass (manual refresh) joins nothing and never queues up.
+                self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+            finally:
+                release.set()
+                worker.join(10)
+        self.assertEqual(result, [1])
+        with self.bridge.lock:
+            self.assertTrue(self.bridge.flag(sid)["archived"])
+
+    def test_activity_during_the_unlocked_check_cancels_idle_archive(self):
+        def view(sid):
+            self.bridge.view_session(sid)
+
+        def pending(sid):
+            with self.bridge.lock:
+                self.bridge.pending["fixture"] = {"request": {"sessionId": sid}}
+
+        def busy(sid):
+            with self.bridge.lock:
+                self.bridge.process_live[sid] = {"liveKind": "headless"}
+
+        cases = [(change, self.native_thread()) for change in (view, pending, busy)]
+        self.bridge.auto_archive_minutes = 1
+        for change, sid in cases:
+            with self.subTest(change=change.__name__):
+                self.assertEqual(self.request("GET", "/sessions/" + sid)[0], 200)
+                with self.bridge.lock:
+                    self.bridge.db.execute("DELETE FROM sessions WHERE id!=?", (sid,))
+                    self.bridge.db.execute("UPDATE session_flags SET viewed_at=0")
+                    self.bridge.db.commit()
+                checks = []
+
+                def check(session, except_opened=None):
+                    checks.append(session["id"])
+                    if len(checks) == 2:  # The last check before the archive decision.
+                        change(sid)
+                    return False
+
+                try:
+                    with mock.patch.object(self.bridge, "relation_protected", side_effect=check):
+                        self.assertEqual(self.bridge.codex.archive_inactive(), 0)
+                finally:
+                    with self.bridge.lock:
+                        self.bridge.pending.pop("fixture", None)
+                        self.bridge.process_live.pop(sid, None)
+                self.assertEqual(checks, [sid, sid])
+                with self.bridge.lock:
+                    self.assertFalse(self.bridge.flag(sid).get("archived"))
+        self.assertFalse(any(row.get("method") == "thread/archive" for row in self.audit()))
+
     def test_active_older_session_is_in_first_page_once_without_promoting_it(self):
         ids = [self.create() for _ in range(5)]
         oldest = sorted(ids)[-1]
@@ -956,7 +1034,7 @@ class CodexSessionsTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, "codex_protocol_unsupported")
 
     def test_bridge_release_version(self):
-        self.assertEqual(rc.VERSION, "1.6.5")
+        self.assertEqual(rc.VERSION, "1.6.6")
 
     def test_daemon_and_unrelated_cwd_writers_do_not_block_display_write_or_archive(self):
         sid, archived = self.native_thread(), self.native_thread()
