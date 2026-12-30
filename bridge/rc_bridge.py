@@ -48,7 +48,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -2028,6 +2028,7 @@ class SessionLinks:
         self.import_lock = threading.Lock()
         self.imported_mtime = None
         self.database = self.directory / "relations.sqlite3"
+        self._keeper = None
         with self.connect() as db:
             # WAL lets the bridge read the forest while hook/wrapper processes
             # append their own records; readers never block that writer.
@@ -2051,6 +2052,23 @@ class SessionLinks:
                 CREATE TABLE IF NOT EXISTS lineage_inferred(id TEXT PRIMARY KEY, kind TEXT NOT NULL);
             """)
         os.chmod(self.database, 0o600)
+
+    def keep_open(self):
+        """Hold one idle connection for the life of a long-running process.
+
+        When the last connection closes, SQLite checkpoints, syncs and deletes the
+        WAL. With one short connection per call that happened on every write, and
+        each deletion touched the directory mtime, so import_files() read every
+        record again. The keeper has no open transaction and is never queried.
+        """
+        if self._keeper is None:
+            self._keeper = sqlite3.connect(str(self.database), timeout=10, check_same_thread=False)
+            self._keeper.execute("SELECT count(*) FROM sqlite_master").fetchall()  # Opens the WAL.
+
+    def close(self):
+        keeper, self._keeper = self._keeper, None
+        if keeper is not None:
+            keeper.close()
 
     @contextmanager
     def connect(self):
@@ -2245,7 +2263,20 @@ class SessionLinks:
     def observe(self, key, closed, at=None):
         key = session_ref(key)
         with self.lock, self.connect() as db:
-            self._observe(db, key, closed, at)
+            if not self._observed(db, key, closed):
+                self._observe(db, key, closed, at)
+
+    @staticmethod
+    def _observed(db, key, closed):
+        """True when _observe would change nothing, so a repeated check stays read-only."""
+        row = db.execute("SELECT closed_at,seen FROM nodes WHERE id=?", (key,)).fetchone()
+        if not row or not row[1]:
+            return False
+        if closed:
+            return row[0] is not None
+        return row[0] is None and not db.execute(
+            "SELECT 1 FROM edges JOIN releases ON releases.id=edges.opener "
+            "WHERE edges.opened=? AND releases.at IS NOT NULL", (key,)).fetchall()
 
     def _observe(self, db, key, closed, at=None):
         previous = db.execute("SELECT closed_at FROM nodes WHERE id=?", (key,)).fetchone()
@@ -2260,6 +2291,8 @@ class SessionLinks:
         if not normalized:
             return
         with self.lock, self.connect() as db:
+            if all(self._observed(db, key, closed) for key, closed, _ in normalized):
+                return
             db.execute("BEGIN IMMEDIATE")
             for key, closed, at in normalized:
                 self._observe(db, key, closed, at)
@@ -2853,7 +2886,8 @@ class SessionLinks:
                 released = None
             elif released is None:
                 released = latest or moment
-            db.execute("INSERT OR REPLACE INTO releases VALUES (?,?)", (key, released))
+            if row is None or row[0] != released:
+                db.execute("INSERT OR REPLACE INTO releases VALUES (?,?)", (key, released))
             key_held = held(key)
             ready = released + 300 if released is not None else None
             if not blocked and ready is not None and moment < ready:
@@ -8530,6 +8564,7 @@ class CodexAdapter:
         self.schema_hash = None
         self.failure_reason = None
         self.recovery_lock = threading.Lock()
+        self.archive_pass = threading.Lock()
         self.recovery_status = None
         self.recovery_key = None
         self.loaded, self.leases, self.response_versions = {}, {}, {}
@@ -9473,28 +9508,63 @@ class CodexAdapter:
         return {"ok": True}
 
     def archive_inactive(self):
+        """Archive quiet Codex threads without keeping Bridge.lock during relation checks.
+
+        Relation checks read files and SQLite for every descendant; under the lock
+        they stalled all HTTP routes for seconds each minute. Candidates are picked
+        and re-verified under short locks, the slow checks run between them.
+        """
         if not self.bridge.auto_archive_minutes or self.unsupported or not self.rpc or self.rpc.closed.is_set():
             return 0
-        cutoff = time.time() - self.bridge.auto_archive_minutes * 60
-        changed = 0
+        if not self.archive_pass.acquire(blocking=False):
+            return 0  # The reaper and a manual refresh share one pass.
+        try:
+            return self._archive_inactive(time.time() - self.bridge.auto_archive_minutes * 60)
+        finally:
+            self.archive_pass.release()
+
+    def _archive_inactive(self, cutoff):
+        bridge = self.bridge
+
+        def quiet_activity(value):
+            """Activity time of an idle candidate, else None. Requires Bridge.lock."""
+            flag = bridge.flag(value["id"])
+            activity = bridge.activity_time(value, flag)
+            if (flag.get("archived") or not activity or
+                    max(activity, flag.get("restoreHold") or 0, flag.get("viewedAt") or 0) > cutoff or
+                    bridge.own_archive_protected(value)):
+                return None
+            return activity
+
+        def related(value):
+            return (bridge.relation_protected(value) or
+                    bridge.session_links.held(bridge.relation_key("codex", value["id"])))
+
         with self._database():
-            stored = list(self.bridge.db.execute("SELECT id,value FROM sessions WHERE id LIKE 'cdx:%'"))
-            for sid, raw in stored:
-                flag, value = self.bridge.flag(sid), json.loads(raw)
-                activity = self.bridge.activity_time(value, flag)
-                if (changed >= 200 or flag.get("archived") or not activity or
-                        max(activity, flag.get("restoreHold") or 0, flag.get("viewedAt") or 0) > cutoff or
-                        self.bridge.archive_protected(value)):
+            stored = [json.loads(raw) for _, raw in list(
+                bridge.db.execute("SELECT id,value FROM sessions WHERE id LIKE 'cdx:%'"))]
+            candidates = [value for value in stored if quiet_activity(value) is not None]
+        changed = 0
+        for value in candidates:
+            if changed >= 200 or bridge.closed.is_set():
+                break
+            if related(value):
+                continue
+            sid = value["id"]
+            with self.checked():
+                current = self.session(sid)
+                live, ambiguous, available = self.external(current["nativeId"], current.get("directory"))
+                if not available or live or ambiguous or related(current):
                     continue
-                with self.checked():
-                    current = self.session(sid)
-                    live, ambiguous, available = self.external(current["nativeId"], current.get("directory"))
-                    if (not available or live or ambiguous or self.bridge.archive_protected(current) or
-                            self.bridge.activity_time(current, flag) > cutoff):
+                with self._database():
+                    # A prompt, view, approval or restore may have arrived meanwhile.
+                    # set_archive() also reads the native thread again before archiving.
+                    activity = quiet_activity(current)
+                    if activity is None:
                         continue
-                    if not self.bridge.auto_archive_dry_run:
-                        self.bridge.set_archive(sid, True, activity)
-                        self.bridge.bus.emit("session.updated", sid, self.decorate(current), "codex")
+                    if not bridge.auto_archive_dry_run:
+                        bridge.set_archive(sid, True, activity)
+                        bridge.bus.emit("session.updated", sid, self.decorate(current), "codex")
                     changed += 1
         return changed
 
@@ -12485,6 +12555,8 @@ class Bridge:
                                   factory=BridgeConnection)
         self.db.note = self._on_database_statement
         self.session_links = SessionLinks(self.state, self.clock)
+        self._kept_links = self.session_links  # close() releases exactly what was opened here.
+        self._kept_links.keep_open()
         self.session_links.import_files()
         os.chmod(str(self.state / "bridge.sqlite3"), 0o600)
         with self.lock:
@@ -20028,10 +20100,10 @@ class Bridge:
         if order not in (None, "assistant_response"):
             raise ApiError(400, "invalid_order", "Thứ tự danh sách không được hỗ trợ.")
         if backend == "codex":
+            if refresh:
+                self.codex.archive_inactive()  # Takes Bridge.lock only briefly.
             with self.lock, self.codex.checked():
                 self.check_open()
-                if refresh:
-                    self.codex.archive_inactive()
                 rows, cursor = self.codex.session_page(limit, before, directory, archived)
                 keys = [self.relation_key("codex", row["id"]) for row in rows]
                 parents = self.session_links.parents(keys)
@@ -23885,6 +23957,9 @@ class Bridge:
         shutil.rmtree(str(self.runtime_dir), ignore_errors=True)
         with self.lock:
             self.db.close()
+        kept = getattr(self, "_kept_links", None)
+        if kept is not None:
+            kept.close()
         self.log.info("bridge.stopped")
         for handler in self.log.handlers[:]:
             handler.close()

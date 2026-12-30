@@ -89,6 +89,63 @@ class SessionLinksScaleTest(unittest.TestCase):
             self.links.observe_many([("opencode:ses_%d" % index, True, None) for index in range(500)])
         self.assertEqual(sum(sql == "BEGIN IMMEDIATE" for sql in statements), 2)
 
+    def test_repeated_check_and_observation_write_nothing(self):
+        key = "claude:acct0:root-0"
+        child = "opencode:ses_acct0_0"
+        for closed in (True, False):
+            with self.subTest(closed=closed):
+                self.closed[child] = closed
+                first = self.check(key)
+                self.links.observe(child, closed)
+                blocker = sqlite3.connect(str(self.links.database), timeout=0.2, isolation_level=None)
+                try:
+                    blocker.execute("BEGIN IMMEDIATE")  # Any write below would wait ten seconds.
+                    started = time.monotonic()
+                    self.assertEqual(self.check(key), first)
+                    self.links.observe(child, closed)
+                    self.links.observe_many([(child, closed, None)])
+                    self.assertLess(time.monotonic() - started, 1.0)
+                finally:
+                    blocker.rollback()
+                    blocker.close()
+
+    def test_changed_observations_still_restart_the_quiet_window(self):
+        key, child = "claude:acct0:root-0", "opencode:ses_acct0_0"
+        self.assertEqual(self.check(key)["readyAt"], self.at + 300)
+        self.at += 1000
+        self.links.observe(child, False)
+        self.closed[child] = False
+        self.assertTrue(self.check(key)["blocked"])
+        self.at += 1000
+        self.closed[child] = True
+        self.links.observe(child, True)
+        result = self.check(key)
+        self.assertFalse(result["blocked"])
+        self.assertEqual(result["readyAt"], self.at + 300)
+        # A batch that ends closed is applied in order even when it starts unchanged.
+        self.links.observe_many([(child, True, None), (child, False, None)])
+        with self.links.connect() as db:
+            self.assertEqual(db.execute("SELECT closed_at FROM nodes WHERE id=?", (child,)).fetchone(), (None,))
+            self.assertEqual(db.execute("SELECT at FROM releases WHERE id=?", (key,)).fetchone(), (None,))
+
+    def test_kept_connection_preserves_the_wal_and_the_import_cache(self):
+        wal = Path(str(self.links.database) + "-wal")
+        self.links.keep_open()
+        self.addCleanup(self.links.close)
+        self.links.observe("opencode:ses_new", True)
+        self.assertTrue(wal.exists())
+        inode, touched = wal.stat().st_ino, self.links.directory.stat().st_mtime_ns
+        for index in range(20):
+            self.links.observe("opencode:ses_new", bool(index % 2))
+        self.assertEqual(wal.stat().st_ino, inode)
+        self.assertEqual(self.links.directory.stat().st_mtime_ns, touched)
+        # Another process still reads and writes the same ledger.
+        other = rc.SessionLinks(self.root, lambda: self.at)
+        other.add("opencode:ses_new", "opencode:ses_child")
+        self.assertEqual(self.links.parent("opencode:ses_child"), "opencode:ses_new")
+        self.links.close()
+        self.assertFalse(wal.exists())
+
     def test_eight_concurrent_checks_have_p95_under_one_second(self):
         durations, errors = [], []
 
