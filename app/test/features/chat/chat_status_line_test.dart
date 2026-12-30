@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_cli/core/connection/recovery_notice.dart';
 import 'package:remote_cli/features/chat/chat_status_line.dart';
 
 void main() {
@@ -38,5 +39,46 @@ void main() {
     expect(find.text('HTTP 401'), findsOneWidget);
     expect(find.text('Thử lại'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
+  testWidgets('retries by itself with backoff until it is no longer busy', (
+    tester,
+  ) async {
+    var attempts = 0;
+    Widget auto(bool busy) => MaterialApp(
+      home: Scaffold(
+        body: ChatStatusLine(
+          busy: busy,
+          onRetry: () {},
+          onAutoRetry: () => attempts++,
+        ),
+      ),
+    );
+    await tester.pumpWidget(auto(true));
+    await tester.pump(const Duration(seconds: 2));
+    expect(attempts, 1);
+    await tester.pump(const Duration(seconds: 5));
+    expect(attempts, 2);
+    await tester.pumpWidget(auto(false));
+    await tester.pump(const Duration(minutes: 1));
+    expect(attempts, 2);
+  });
+
+  test('keeps only the list errors the user has to read', () {
+    expect(
+      readableListError(
+        'OpenCode: luồng sự kiện bị gián đoạn. Đang thử lại… '
+        'rc-bridge: luồng sự kiện của CLI bị gián đoạn. Đang thử lại… '
+        'opencode (opencode): không tải được danh sách. Hãy thử lại.',
+      ),
+      isNull,
+    );
+    expect(
+      readableListError(
+        'rc-bridge: Token không hợp lệ. '
+        'opencode (opencode): không tải được danh sách. Hãy thử lại.',
+      ),
+      'rc-bridge: Token không hợp lệ.',
+    );
   });
 }

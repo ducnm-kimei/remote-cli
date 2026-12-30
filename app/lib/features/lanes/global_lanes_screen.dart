@@ -15,6 +15,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/recovery_notice.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/cli_logo.dart';
 import '../../core/agents/multi_agent_client.dart';
@@ -31,6 +32,7 @@ import '../../ui/widgets/picker_sheet.dart';
 import '../../ui/widgets/status_dot.dart';
 import '../handoff/handoff_controller.dart';
 import '../chat/chat_controller.dart';
+import '../chat/chat_status_line.dart';
 import '../lanes/lane_state.dart';
 import '../servers/server_profile.dart';
 import '../servers/server_repository.dart';
@@ -517,6 +519,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
               textAlign: TextAlign.center,
             ),
           ),
+        _statusLine(servers, selectedFilter),
         if (pinnedRoots.isNotEmpty)
           GroupedSection(
             title: 'Session ghim',
@@ -533,14 +536,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         for (final server in servers)
           if (selectedFilter == null || selectedFilter == server.profile.id)
             _serverGroup(server, const [], showSummary: selectedFilter == null),
-        for (final server in servers)
-          if ((selectedFilter == null || selectedFilter == server.profile.id) &&
-              server.state.error != null &&
-              !ref.watch(laneRecoveryNoticeProvider(server.profile.id)))
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: Text('${server.profile.name}: ${server.state.error}'),
-            ),
         ..._treeSections(
           groupedRoots,
           query: query,
@@ -711,6 +706,38 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     ),
   );
 
+  /// Connection trouble is one spinner; only what the user must act on is text.
+  Widget _statusLine(List<_ServerLanes> servers, String? selectedFilter) {
+    final retrying = <String>[];
+    final readable = <String>[];
+    for (final server in servers) {
+      final id = server.profile.id;
+      final error = server.state.error;
+      if (selectedFilter != null && selectedFilter != id) continue;
+      if (error == null || ref.watch(laneRecoveryNoticeProvider(id))) continue;
+      final rest = readableListError(error);
+      if (rest == null) {
+        retrying.add(id);
+      } else {
+        readable.add('${server.profile.name}: $rest');
+      }
+    }
+    return ChatStatusLine(
+      busy: retrying.isNotEmpty,
+      error: readable.isEmpty ? null : readable.join('\n'),
+      onRetry: () => unawaited(_refreshSessions(selectedFilter)),
+      onAutoRetry: () {
+        for (final id in retrying) {
+          unawaited(
+            ref
+                .read(lanesControllerProvider(id).notifier)
+                .refresh(silent: true),
+          );
+        }
+      },
+    );
+  }
+
   Widget _connectionSummary(_ServerLanes server) {
     final recovering = ref.watch(laneRecoveryNoticeProvider(server.profile.id));
     final ready = server.connection.status == ConnectionStatus.ready;
@@ -743,9 +770,12 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           recovering
               ? 'Đang nối lại…'
               : ready
-              ? sessions.isEmpty && server.state.error != null
+              ? sessions.isEmpty &&
+                        server.state.error != null &&
+                        readableListError(server.state.error!) != null
                     ? '● Đã kết nối · Không tải được danh sách session'
-                    : sessions.isEmpty && server.state.isLoading
+                    : sessions.isEmpty &&
+                          (server.state.isLoading || server.state.error != null)
                     ? '● Đã kết nối · Đang tải danh sách session…'
                     : '● Đã kết nối · ${sessions.length} session · $running đang chạy · $waiting chờ bạn$updated'
               : '○ Chưa kết nối — Kết nối',
