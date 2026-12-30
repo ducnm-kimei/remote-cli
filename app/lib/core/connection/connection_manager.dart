@@ -1389,6 +1389,8 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     ).whenComplete(() => attempt.healthCheck = null);
   }
 
+  static const _httpProbeTimeout = Duration(seconds: 8);
+
   Future<void> _probeHealth(
     String serverId,
     _ConnectionAttempt attempt,
@@ -1415,7 +1417,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
               measureConnectionStep(
                 log,
                 'probe.$name',
-                () => probes[name]!().timeout(const Duration(seconds: 3)),
+                () => probes[name]!().timeout(_httpProbeTimeout),
               ),
             );
             return;
@@ -1534,9 +1536,7 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
       unawaited(() async {
         var alive = false;
         try {
-          await attempt.cancellation.bind(
-            probe().timeout(const Duration(seconds: 3)),
-          );
+          await attempt.cancellation.bind(probe().timeout(_httpProbeTimeout));
           alive = true;
         } on OpencodeHttpException {
           alive = true;

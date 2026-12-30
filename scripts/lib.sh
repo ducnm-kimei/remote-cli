@@ -76,7 +76,9 @@ run_opencode() {
     log "model $OC_MODEL (${picked#*$'\t'})"
   fi
   local args=(run --format json --model "$OC_MODEL" --agent build)
-  if [[ -n "${OC_ATTACH:-}" ]]; then
+  # opencode 2.x dropped `run --attach/--dir`: it uses its own background service
+  # and the current directory, so only pass them to a CLI that still lists them.
+  if [[ -n "${OC_ATTACH:-}" ]] && opencode run --help 2>&1 | grep -q -- '--attach'; then
     if curl -fsS -m 3 "$OC_ATTACH/global/health" >/dev/null 2>&1; then
       args+=(--attach "$OC_ATTACH" --dir "$wt")
     else

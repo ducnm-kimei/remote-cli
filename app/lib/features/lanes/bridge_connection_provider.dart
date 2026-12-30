@@ -265,9 +265,12 @@ final bridgeTransportProvider = FutureProvider.family<RcBridgeConnection?, Strin
   var failedTemporarily = false;
   var hasRecoveryRetry = false;
   var checkingTransport = false;
+  var aliveSkips = 0;
   final establishedFor = Stopwatch();
 
-  void checkEstablishedTransport() {
+  Timer? recheck;
+  late void Function() checkEstablishedTransport;
+  checkEstablishedTransport = () {
     if (!ref.mounted || retry?.isActive == true || checkingTransport) return;
     final connection = opened;
     if (connection == null) return;
@@ -282,12 +285,14 @@ final bridgeTransportProvider = FutureProvider.family<RcBridgeConnection?, Strin
     retry = Timer(delay, () async {
       checkingTransport = true;
       try {
+        var timedOut = false;
         for (var probe = 0; probe < 2; probe++) {
           if (!ref.mounted) return;
           try {
             await connection.client.checkTransport();
             if (!ref.mounted) return;
             budget.transportRetries = 0;
+            aliveSkips = 0;
             return;
           } catch (error) {
             if (!ref.mounted) return;
@@ -299,12 +304,26 @@ final bridgeTransportProvider = FutureProvider.family<RcBridgeConnection?, Strin
               budget.transportRetries = 0;
               return;
             }
+            timedOut = error is TimeoutException;
             if (probe == 0) {
               await Future<void>.delayed(const Duration(milliseconds: 250));
             }
           }
         }
         if (!ref.mounted) return;
+        // Keep a connection whose event stream still delivers: the server is
+        // just slow. The limit still repairs a path that only fails requests.
+        if (timedOut && connection.client.eventStreamAlive && aliveSkips < 3) {
+          aliveSkips++;
+          ref.read(connectionDiagnosticsProvider)(
+            'step=bridge.transport_recover result=kept_alive',
+          );
+          recheck?.cancel();
+          recheck = Timer(const Duration(seconds: 15), () {
+            if (ref.mounted) checkEstablishedTransport();
+          });
+          return;
+        }
         budget.transportRetries++;
         if (budget.transportRetries >= 2) {
           ref.read(connectionManagerProvider.notifier).repairHttpPath(serverId);
@@ -317,7 +336,7 @@ final bridgeTransportProvider = FutureProvider.family<RcBridgeConnection?, Strin
         checkingTransport = false;
       }
     });
-  }
+  };
 
   void retryAfterRecovery() {
     if (hasRecoveryRetry) return;
@@ -345,6 +364,7 @@ final bridgeTransportProvider = FutureProvider.family<RcBridgeConnection?, Strin
       });
   ref.onDispose(() {
     retry?.cancel();
+    recheck?.cancel();
     opened?.client.onConnectionFailure = null;
     unawaited(recovery.cancel());
     unawaited(retries.cancel());

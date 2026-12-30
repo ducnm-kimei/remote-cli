@@ -44,6 +44,35 @@ void main() {
     );
   }
 
+  testWidgets('a network change takes two failed pings to swap the socket', (
+    tester,
+  ) async {
+    setup();
+    unawaited(path.verify('network_changed'));
+    await tester.pump(SshPath.networkChangeTimeout);
+    expect(opens, 0);
+    await tester.pump(SshPath.networkChangeTimeout);
+    expect(opens, 1);
+    expect(old.closed, isFalse);
+    await closePath(tester, path);
+  });
+
+  testWidgets('a second ping that answers keeps the old socket', (
+    tester,
+  ) async {
+    setup();
+    var pings = 0;
+    old.onPing = () async {
+      if (pings++ == 0) await Completer<void>().future;
+    };
+    unawaited(path.verify('network_changed'));
+    await tester.pump(SshPath.networkChangeTimeout);
+    await tester.pump();
+    expect(opens, 0);
+    expect(events.map((event) => event.reason), ['probe_ok']);
+    await closePath(tester, path);
+  });
+
   testWidgets('29s retains old; 30s races; 60s declares loss', (tester) async {
     setup();
     await tester.pump(const Duration(seconds: 10));

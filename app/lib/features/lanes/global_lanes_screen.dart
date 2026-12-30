@@ -797,7 +797,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                 '/servers/${Uri.encodeComponent(server.profile.id)}',
               ),
         child: Text(
-          recovering
+          // Sessions already on screen stay described as connected: a short
+          // gap is reported by the status line, only if it lasts.
+          recovering && !(ready && sessions.isNotEmpty)
               ? 'Đang nối lại…'
               : ready
               ? sessions.isEmpty &&

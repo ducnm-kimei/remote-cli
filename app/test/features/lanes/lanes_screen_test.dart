@@ -215,6 +215,7 @@ void main() {
           .toSet();
       container.read(resumeGraceProvider.notifier).start();
       await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
       expect(find.text('Đang nối lại…'), findsOneWidget);
       expect(find.text(error), findsNothing);
       final manager = container.read(

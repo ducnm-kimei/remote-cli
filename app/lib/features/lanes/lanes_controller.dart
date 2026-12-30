@@ -4,6 +4,8 @@ import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
+import '../../core/connection/reconnect_history.dart';
+import '../../core/connection/ssh_path.dart';
 import '../../core/connection/backend_recovery.dart';
 import '../../core/connection/connection_diagnostics.dart';
 import '../../core/agents/agent_backend_id.dart';
@@ -83,7 +85,7 @@ final sseClientFactoryProvider = Provider<SseClient Function(Uri)>(
       (uri) => SseClient(
         baseUrl: uri,
         reconnectAutomatically: false,
-        connectTimeout: const Duration(seconds: 70),
+        connectTimeout: const Duration(seconds: 30),
         idleTimeout: const Duration(days: 365),
       ),
 );
@@ -164,6 +166,7 @@ class LanesController extends Notifier<LaneState> {
   bool _hadSnapshot = false;
   int _generation = 0;
   int _nativeGeneration = 0;
+  int _sseEpoch = 0;
   StaleLaneMonitor? _staleMonitor;
   OpencodeIdleArchiver? _idleArchiver;
   final _events = StreamController<OpencodeEvent>.broadcast(sync: true);
@@ -887,6 +890,10 @@ class LanesController extends Notifier<LaneState> {
 
   void _backendConnection(String backend, bool connected) {
     _backendEpochs.update(backend, (epoch) => epoch + 1, ifAbsent: () => 1);
+    // Only transitions are recorded, so one outage takes one line of history.
+    if (connected == _backendErrors.containsKey(backend)) {
+      _recordStream(backend, connected);
+    }
     final message = backend == 'opencode'
         ? 'OpenCode: luồng sự kiện bị gián đoạn. Đang thử lại…'
         : 'rc-bridge: luồng sự kiện của CLI bị gián đoạn. Đang thử lại…';
@@ -906,6 +913,24 @@ class LanesController extends Notifier<LaneState> {
         properties: {'backend': backend, 'message': message},
       ),
     );
+  }
+
+  void _recordStream(String backend, bool connected) {
+    final name = backend == 'opencode' ? 'opencode' : 'bridge';
+    ref
+        .read(reconnectHistoryProvider(serverId).notifier)
+        .record(
+          SshPathEvent(
+            SshPathKind.urgent,
+            '${name}_${connected ? 'back' : 'lost'}',
+            DateTime.now().toUtc(),
+            trigger: connected || backend != 'opencode'
+                ? null
+                : _sseRecovery?.stalled == true
+                ? 'stream_stalled'
+                : 'stream_closed',
+          ),
+        );
   }
 
   /// EventBus has no replay. The new stream is already subscribed before this
@@ -1103,19 +1128,25 @@ class LanesController extends Notifier<LaneState> {
     final subscription = _subscription;
     _sse = null;
     _subscription = null;
+    final epoch = ++_sseEpoch;
     await measureConnectionStep(
       ref.read(connectionDiagnosticsProvider),
       'sse.close',
       () async {
         // Abort the stream before awaiting subscription cancellation; a paused
         // listener may otherwise wait for the producer to finish indefinitely.
-        await Future.wait([
-          if (previous != null) previous.close(),
-          if (subscription != null) subscription.cancel(),
-        ]);
+        try {
+          await Future.wait([
+            if (previous != null) previous.close(),
+            if (subscription != null) subscription.cancel(),
+          ]).timeout(const Duration(seconds: 3));
+        } on TimeoutException {
+          // The old stream is already detached; never let it block the new one.
+        }
       },
     );
-    if (!_currentNative(generation)) return;
+    // A later attempt owns the stream when this one was abandoned as too slow.
+    if (!_currentNative(generation) || epoch != _sseEpoch) return;
     var recovering = previous != null;
     final sse = ref.read(sseClientFactoryProvider)(opencode.baseUrl)
       ..headers.addAll(opencode.requestHeaders);
@@ -1128,6 +1159,7 @@ class LanesController extends Notifier<LaneState> {
     _subscription = sse.events.listen(
       (event) {
         if (!_currentNative(generation) || !identical(_sse, sse)) return;
+        if (event.type != 'reconnecting') _sseRecovery?.heard();
         switch (event.type) {
           case 'reconnecting':
             recovering = true;

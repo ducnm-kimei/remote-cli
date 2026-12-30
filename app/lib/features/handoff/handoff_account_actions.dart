@@ -148,7 +148,7 @@ extension AccountHandoffActions on HandoffController {
         await ref.read(lanesControllerProvider(serverId).notifier).refresh();
         _put(id, LaneHandoffState(link: link, error: link.archiveMessage));
         await notifyAccountHandoff(ref, link);
-        if (link.retrySourceArchive) _retryPendingLater();
+        if (link.retrySourceArchive) _retryPendingLater(cleanup: true);
         return link;
       } catch (error) {
         _put(

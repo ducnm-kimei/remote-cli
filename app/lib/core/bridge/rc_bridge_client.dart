@@ -96,12 +96,16 @@ class RcBridgeClient {
   Future<void> Function()? beforeReconnect;
   void retryEventsNow() => _events.retryNow();
 
+  /// The event stream is open and delivered bytes recently (the bridge sends a
+  /// heartbeat every 5 seconds), so a slow request does not mean a dead link.
+  bool get eventStreamAlive => _events.alive;
+
   Future<void> checkTransport() async {
     await _request(
       'GET',
       '/info',
       query: const {'auth': 'false'},
-      requestTimeout: const Duration(seconds: 3),
+      requestTimeout: const Duration(seconds: 8),
       reportTransport: false,
     );
   }
@@ -112,13 +116,13 @@ class RcBridgeClient {
         'GET',
         '/info',
         query: const {'auth': 'false'},
-        requestTimeout: const Duration(seconds: 3),
+        requestTimeout: const Duration(seconds: 8),
         reportTransport: false,
       );
       return true;
     } on TimeoutException {
       // Only a /info timeout counts as "bridge unresponsive".
-      onConnectionFailure?.call();
+      if (!eventStreamAlive) onConnectionFailure?.call();
       return false;
     } catch (error) {
       if (error is SocketException || error is HttpException) {
@@ -1492,6 +1496,12 @@ class _BridgeEvents {
   final _stopped = Completer<void>();
   bool _lost = false;
   Stopwatch? _stable;
+  Stopwatch? _heard;
+
+  bool get alive =>
+      !_closed &&
+      _heard != null &&
+      _heard!.elapsed < const Duration(seconds: 15);
 
   void _signal(String type) {
     if (_closed || _controller.isClosed) return;
@@ -1510,6 +1520,7 @@ class _BridgeEvents {
 
   void disconnected({bool checkConnection = true}) {
     if (_closed) return;
+    _heard = null;
     if (checkConnection) client.onConnectionFailure?.call();
     if (_lost) return;
     _lost = true;
@@ -1554,6 +1565,7 @@ class _BridgeEvents {
           }
           var received = false;
           final bytes = response.timeout(idleTimeout).map((chunk) {
+            _heard = Stopwatch()..start();
             if (!received) {
               received = true;
               final recovering = reconnecting || _lost;
@@ -1603,6 +1615,7 @@ class _BridgeEvents {
         } finally {
           operation?.close();
           _operation = null;
+          _heard = null;
         }
         if (_closed ||
             client._scope.closed ||
