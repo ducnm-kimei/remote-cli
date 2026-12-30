@@ -30,6 +30,7 @@ import 'project_group_preferences.dart';
 import 'claude_accounts.dart';
 import 'claude_account_picker.dart';
 import 'session_cli_picker.dart';
+import '../../shared/delayed_notice.dart';
 
 String relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
@@ -237,7 +238,12 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
             if (recovering &&
                 state.error != null &&
                 connection.status != ConnectionStatus.reconnecting)
-              const _StatusBanner(icon: Icons.sync, message: 'Đang nối lại…'),
+              const DelayedNotice(
+                child: _StatusBanner(
+                  icon: Icons.sync,
+                  message: 'Đang nối lại…',
+                ),
+              ),
             if (connection.status == ConnectionStatus.reconnecting)
               ReconnectingBanner(
                 connection: connection,

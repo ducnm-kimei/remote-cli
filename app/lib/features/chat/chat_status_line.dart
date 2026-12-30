@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../shared/delayed_notice.dart';
+
 /// The one place a chat reports loading and connection trouble: a spinner
 /// while work is in progress, and a retry button on the same row once it fails.
 class ChatStatusLine extends StatefulWidget {
@@ -11,6 +13,7 @@ class ChatStatusLine extends StatefulWidget {
     required this.onRetry,
     this.error,
     this.busyLabel,
+    this.noticeDelay,
     this.warning,
     this.onAutoRetry,
   });
@@ -20,6 +23,7 @@ class ChatStatusLine extends StatefulWidget {
 
   /// Names what is being retried, next to the spinner.
   final String? busyLabel;
+  final Duration? noticeDelay;
 
   /// Kept behind an icon: the bridge may still be acting on an old setting.
   final String? warning;
@@ -119,26 +123,40 @@ class _ChatStatusLineState extends State<ChatStatusLine> {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           // A failure replaces the spinner; retries keep going underneath.
-          if (widget.busy && message == null) ...[
-            const SizedBox.square(
-              dimension: 18,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                semanticsLabel: 'Đang kết nối lại',
-              ),
-            ),
-            if (widget.busyLabel case final label?) ...[
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  '$label · Đang nối lại…',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall,
+          if (widget.busy && message == null)
+            Flexible(
+              child: DelayedNotice(
+                // Plain loading shows at once; a reconnect only if it lasts.
+                delay:
+                    widget.noticeDelay ??
+                    (widget.busyLabel == null
+                        ? Duration.zero
+                        : reconnectNoticeDelay),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        semanticsLabel: 'Đang kết nối lại',
+                      ),
+                    ),
+                    if (widget.busyLabel case final label?) ...[
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          '$label · Đang nối lại…',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-            ],
-          ],
+            ),
           if (message != null) ...[
             const SizedBox(width: 8),
             Flexible(

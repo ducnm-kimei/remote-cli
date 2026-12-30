@@ -19,6 +19,12 @@ const _reasons = {
   'server_reconnect',
   'transport_lost',
   'http_path_failed',
+  'opencode_lost',
+  'opencode_back',
+  'bridge_lost',
+  'bridge_back',
+  'stream_closed',
+  'stream_stalled',
 };
 
 class AppForeground extends Notifier<bool> {

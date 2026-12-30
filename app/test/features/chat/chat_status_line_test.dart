@@ -94,6 +94,9 @@ void main() {
         ),
       ),
     );
+    // A gap that heals quickly is not announced.
+    expect(find.text('OpenCode · Đang nối lại…'), findsNothing);
+    await tester.pump(const Duration(seconds: 5));
     expect(find.text('OpenCode · Đang nối lại…'), findsOneWidget);
     await tester.pump(ChatStatusLine.patience);
     expect(find.text('OpenCode · Chưa kết nối được'), findsOneWidget);

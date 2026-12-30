@@ -70,6 +70,7 @@ import 'voice_listening_bar.dart';
 import 'agent_timeline.dart';
 import 'chat_controls.dart';
 import 'chat_state.dart';
+import '../../shared/delayed_notice.dart';
 import 'chat_status_line.dart';
 import 'message_time.dart';
 import 'message_view.dart';
@@ -2260,6 +2261,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   builder: (context, constraints) => Column(
                     children: [
                       ChatStatusLine(
+                        noticeDelay: state.loading
+                            ? Duration.zero
+                            : reconnectNoticeDelay,
                         busy:
                             !state.authRequired &&
                             (!state.connected ||

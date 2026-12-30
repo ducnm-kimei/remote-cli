@@ -73,6 +73,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 700));
       expect(find.byKey(const ValueKey('chat-status-line')), findsOneWidget);
       expect(find.textContaining('Đang kết nối lại'), findsNothing);
+      // The spinner waits: a gap that heals quickly is not announced.
+      await tester.pump(const Duration(seconds: 5));
       expect(find.bySemanticsLabel('Đang kết nối lại'), findsOneWidget);
       expect(find.byKey(const ValueKey('chat-disconnected')), findsNothing);
       expect(find.textContaining('Claude đang chờ'), findsNothing);

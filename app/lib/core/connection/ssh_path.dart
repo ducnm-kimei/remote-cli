@@ -62,6 +62,10 @@ class SshPath {
   int revision = 0;
   SshConnection? _verifying;
   static const verifyTimeout = Duration(seconds: 4);
+
+  /// Right after a network change a relayed link often needs longer than one
+  /// ordinary ping, so both a longer wait and a second try precede a swap.
+  static const networkChangeTimeout = Duration(seconds: 8);
   bool get recovering => _candidate != null;
 
   void _record(String reason) =>
@@ -143,14 +147,22 @@ class SshPath {
     if (ssh == null) return replace(reason);
     if (identical(_verifying, ssh)) return;
     _verifying = ssh;
+    final changed = reason == 'network_changed';
     try {
-      await ssh.probe().timeout(verifyTimeout);
-      if (_closed || !identical(active, ssh)) return;
-      _record('probe_ok');
-      received(ssh);
-    } catch (_) {
-      if (_closed || !identical(active, ssh)) return;
-      replace(reason);
+      for (var attempt = changed ? 2 : 1; attempt > 0; attempt--) {
+        try {
+          await ssh.probe().timeout(
+            changed ? networkChangeTimeout : verifyTimeout,
+          );
+          if (_closed || !identical(active, ssh)) return;
+          _record('probe_ok');
+          received(ssh);
+          return;
+        } catch (_) {
+          if (_closed || !identical(active, ssh)) return;
+          if (attempt == 1) return replace(reason);
+        }
+      }
     } finally {
       if (identical(_verifying, ssh)) _verifying = null;
     }

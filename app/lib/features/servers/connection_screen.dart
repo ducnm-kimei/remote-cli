@@ -31,7 +31,23 @@ String _reconnectReason(String reason) => switch (reason) {
   'server_reconnect' => 'Nối lại toàn bộ server',
   'transport_lost' => 'Gián đoạn kết nối SSH',
   'http_path_failed' => 'Đường HTTP không hoạt động',
+  'opencode_lost' => 'Luồng OpenCode đứt',
+  'opencode_back' => 'Luồng OpenCode đã nối lại',
+  'bridge_lost' => 'Luồng rc-bridge đứt',
+  'bridge_back' => 'Luồng rc-bridge đã nối lại',
+  'stream_closed' => 'Luồng bị đóng',
+  'stream_stalled' => 'Không phản hồi',
   _ => 'Kết nối lại',
+};
+
+// Entries that are not about one of the two SSH paths.
+const _pathlessReasons = {
+  'app_resumed',
+  'server_reconnect',
+  'opencode_lost',
+  'opencode_back',
+  'bridge_lost',
+  'bridge_back',
 };
 
 class ConnectionScreen extends ConsumerStatefulWidget {
@@ -483,7 +499,7 @@ class _ConnectionScreenState extends ConsumerState<ConnectionScreen> {
                         ListTile(
                           dense: true,
                           title: Text(
-                            '${event.reason == 'app_resumed' || event.reason == 'server_reconnect' ? '' : 'Đường ${event.path.name == 'urgent' ? 'gấp' : 'tải'} · '}${_reconnectReason(event.reason)}'
+                            '${_pathlessReasons.contains(event.reason) ? '' : 'Đường ${event.path.name == 'urgent' ? 'gấp' : 'tải'} · '}${_reconnectReason(event.reason)}'
                             '${event.trigger == null ? '' : ' · ${_reconnectReason(event.trigger!)}'}',
                           ),
                           subtitle: Text(

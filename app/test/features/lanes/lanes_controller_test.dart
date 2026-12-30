@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/connection/connection_manager.dart';
+import 'package:remote_cli/core/connection/reconnect_history.dart';
 import 'package:remote_cli/core/bridge/bridge_session_client.dart';
 import 'package:remote_cli/core/storage/secure_store.dart';
 import 'package:remote_cli/core/opencode/models.dart';
@@ -232,6 +233,31 @@ void main() {
       expect(state().permissions, isEmpty);
       expect(state().questions, isEmpty);
       expect(client.snapshots, 2);
+    },
+  );
+
+  test(
+    'one outage of the event stream takes one history line each way',
+    () async {
+      ready();
+      await flushAsync();
+      streams.single.emit(const OpencodeEvent(type: 'server.connected'));
+      await flushAsync();
+      streams.single.emit(const OpencodeEvent(type: 'reconnecting'));
+      streams.single.emit(const OpencodeEvent(type: 'reconnecting'));
+      streams.single.emit(const OpencodeEvent(type: 'reconnected'));
+      streams.single.emit(const OpencodeEvent(type: 'server.connected'));
+      await flushAsync();
+      expect(
+        [
+          for (final event in container.read(
+            reconnectHistoryProvider('server'),
+          ))
+            if (event.reason.startsWith('opencode_'))
+              (event.reason, event.trigger),
+        ],
+        [('opencode_lost', 'stream_closed'), ('opencode_back', null)],
+      );
     },
   );
 

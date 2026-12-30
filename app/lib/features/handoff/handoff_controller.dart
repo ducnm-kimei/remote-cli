@@ -3,6 +3,7 @@ import 'dart:developer' as developer;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/connection/backend_recovery.dart';
 import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
@@ -62,6 +63,8 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
   final _checking = <String, Future<HandoffDecision>>{};
   final _transfers = <String, Future<LaneLink?>>{};
   Timer? _recoveryTimer;
+  DateTime? _recoveryDue;
+  final _cleanupRetry = RetryBackoff();
   StreamSubscription<BridgeEvent>? _bridgeEvents;
   @override
   Map<String, LaneHandoffState> build() {
@@ -87,10 +90,21 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
     return client is MultiAgentClient ? client.opencode : client;
   }
 
-  void _retryPendingLater() {
-    if (!ref.mounted || _recoveryTimer?.isActive == true) return;
-    _recoveryTimer = Timer(const Duration(seconds: 5), () {
-      if (ref.mounted) unawaited(recoverPending());
+  /// A cleanup the server keeps refusing (the old session still has open
+  /// children, for example) backs off; a failed handoff retries promptly.
+  void _retryPendingLater({bool cleanup = false}) {
+    if (!ref.mounted) return;
+    final delay = cleanup ? _cleanupRetry.current : _cleanupRetry.first;
+    final due = DateTime.now().add(delay);
+    if (_recoveryTimer?.isActive == true && !due.isBefore(_recoveryDue!)) {
+      return;
+    }
+    _recoveryTimer?.cancel();
+    _recoveryDue = due;
+    _recoveryTimer = Timer(delay, () {
+      if (!ref.mounted) return;
+      if (cleanup) _cleanupRetry.advance();
+      unawaited(recoverPending());
     });
   }
 
@@ -114,6 +128,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
           'question.replied',
           'question.rejected',
         }.contains(event.type)) {
+      _cleanupRetry.reset();
       unawaited(recoverPending());
       return;
     }
@@ -409,7 +424,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
               .handoffCompleted(recovered);
         }
       }
-      if (recovered.retrySourceArchive) _retryPendingLater();
+      if (recovered.retrySourceArchive) _retryPendingLater(cleanup: true);
       return recovered;
     } catch (_) {
       _put(
@@ -508,7 +523,7 @@ class HandoffController extends Notifier<Map<String, LaneHandoffState>> {
       ref
           .read(lanesControllerProvider(serverId).notifier)
           .handoffCompleted(link);
-      if (link.retrySourceArchive) _retryPendingLater();
+      if (link.retrySourceArchive) _retryPendingLater(cleanup: true);
       return link;
     } catch (_) {
       _put(

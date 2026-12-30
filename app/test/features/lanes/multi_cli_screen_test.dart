@@ -248,6 +248,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
     expect(find.text('Mac mini: OpenCode · Đang nối lại…'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('cli-filter-claude')));
     await tester.pump();
