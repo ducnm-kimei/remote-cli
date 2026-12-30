@@ -11,6 +11,7 @@ class ChatStatusLine extends StatefulWidget {
     required this.onRetry,
     this.error,
     this.warning,
+    this.onAutoRetry,
   });
 
   final bool busy;
@@ -19,6 +20,10 @@ class ChatStatusLine extends StatefulWidget {
   /// Kept behind an icon: the bridge may still be acting on an old setting.
   final String? warning;
   final VoidCallback onRetry;
+
+  /// Called with backoff while busy, for work nothing else retries.
+  final VoidCallback? onAutoRetry;
+  static const _backoff = [2, 5, 10, 30];
 
   /// Loading for this long counts as a failure.
   static const patience = Duration(seconds: 30);
@@ -30,6 +35,8 @@ class ChatStatusLine extends StatefulWidget {
 class _ChatStatusLineState extends State<ChatStatusLine> {
   Timer? _timer;
   bool _overdue = false;
+  Timer? _autoRetry;
+  int _attempts = 0;
 
   @override
   void initState() {
@@ -44,7 +51,11 @@ class _ChatStatusLineState extends State<ChatStatusLine> {
   }
 
   void _watch() {
+    if (widget.busy && widget.onAutoRetry != null) _scheduleAutoRetry();
     if (!widget.busy) {
+      _autoRetry?.cancel();
+      _autoRetry = null;
+      _attempts = 0;
       _timer?.cancel();
       _timer = null;
       _overdue = false;
@@ -56,8 +67,26 @@ class _ChatStatusLineState extends State<ChatStatusLine> {
     }
   }
 
+  void _scheduleAutoRetry() {
+    const delays = ChatStatusLine._backoff;
+    _autoRetry ??= Timer(
+      Duration(
+        seconds:
+            delays[_attempts < delays.length ? _attempts : delays.length - 1],
+      ),
+      () {
+        _autoRetry = null;
+        if (!mounted || !widget.busy) return;
+        _attempts++;
+        widget.onAutoRetry?.call();
+        _scheduleAutoRetry();
+      },
+    );
+  }
+
   @override
   void dispose() {
+    _autoRetry?.cancel();
     _timer?.cancel();
     super.dispose();
   }

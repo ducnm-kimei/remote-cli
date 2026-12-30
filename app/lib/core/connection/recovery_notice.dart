@@ -86,3 +86,19 @@ bool hideRecoveryError(String? error, bool recovering) {
     'chưa chuẩn bị được bridge qua ssh',
   ].any(lower.contains);
 }
+
+final _retriedListErrors = RegExp(
+  r'(OpenCode: luồng sự kiện bị gián đoạn\. Đang thử lại…'
+  r'|rc-bridge: luồng sự kiện của CLI bị gián đoạn\. Đang thử lại…'
+  r'|\S+ \([^)]*\): không tải được danh sách\. Hãy thử lại\.'
+  r'|Không quét được danh sách\. Kéo xuống để thử lại\.'
+  r'|rc-bridge hoặc opencode tải danh sách quá thời gian chờ\. Kéo xuống để thử lại\.'
+  r'|Không tải được danh sách lane\. Kéo xuống để thử lại\.)',
+);
+
+/// What is left of a lane-list error once the connection failures the app
+/// retries by itself are taken out; null when nothing needs reading.
+String? readableListError(String error) {
+  final rest = error.replaceAll(_retriedListErrors, '').trim();
+  return rest.isEmpty ? null : rest;
+}
